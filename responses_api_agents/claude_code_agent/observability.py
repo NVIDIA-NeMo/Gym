@@ -834,14 +834,19 @@ def associate_claude_code_error_calls(bundle: AgentObservationBundle, calls: lis
     for call in calls:
         if call.status_code is None or call.status_code < 400 or owners[call.model_call_id]:
             continue
-        candidates = {
-            owner.invocation_id: owner
-            for retry in calls
-            if retry.request == call.request and retry.model_ref == call.model_ref
-            for owner in owners[retry.model_call_id]
-        }
-        if not candidates and len(invocations) == 1 and _request_session(call) == invocations[0].invocation_id:
-            candidates = {invocations[0].invocation_id: invocations[0]}
+        if call.client_session_id:
+            candidates = {
+                owner.invocation_id: owner for owner in invocations if owner.invocation_id == call.client_session_id
+            }
+        else:
+            candidates = {
+                owner.invocation_id: owner
+                for retry in calls
+                if retry.request == call.request and retry.model_ref == call.model_ref
+                for owner in owners[retry.model_call_id]
+            }
+            if not candidates and len(invocations) == 1 and _request_session(call) == invocations[0].invocation_id:
+                candidates = {invocations[0].invocation_id: invocations[0]}
         if len(candidates) != 1:
             continue
         owner = next(iter(candidates.values()))
