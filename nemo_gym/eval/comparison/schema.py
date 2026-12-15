@@ -505,6 +505,11 @@ class ComparisonResult(BaseModel):
     selection: CheckpointSelection | None = Field(default=None, exclude_if=lambda value: value is None)
     selection_unavailable_reason: str | None = Field(default=None, exclude_if=lambda value: value is None)
     confirmation: CheckpointConfirmation | None = Field(default=None, exclude_if=lambda value: value is None)
+    resolved_baseline_paths: dict[Path, Path] | None = Field(
+        default=None,
+        exclude_if=lambda paths: paths is None,
+        description="Baseline rollout and aggregate paths mapped to their targets at load time.",
+    )
     resolved_input_paths: list[Path] | None = Field(
         default=None,
         min_length=1,

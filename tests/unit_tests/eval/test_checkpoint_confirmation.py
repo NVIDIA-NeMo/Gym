@@ -276,6 +276,44 @@ def test_confirmation_reuses_the_complete_baseline_and_its_repeat_uncertainty(tm
     assert (row.candidates[0].delta_ci_low, row.candidates[0].delta_ci_high) == pytest.approx(interval)
 
 
+@pytest.mark.parametrize("explicit_aggregate", [False, True])
+def test_confirmation_identifies_the_baseline_after_latest_moves(tmp_path: Path, explicit_aggregate: bool) -> None:
+    original = Path(_score_run(tmp_path, "A", 20))
+    replacement = Path(_score_run(tmp_path, "B", 12))
+    latest = tmp_path / "latest"
+    latest.symlink_to(original.parent, target_is_directory=True)
+    rollout = latest / original.name
+    screening = ComparisonConfig(
+        baseline_rollouts_jsonl_fpath=str(rollout),
+        baseline_aggregate_metrics_fpath=str(aggregate_metrics_path_for(rollout)) if explicit_aggregate else None,
+        candidate_rollouts_jsonl_fpaths=[_score_run(tmp_path, "screened", 19)],
+        maximize="score",
+        output_dirpath=str(tmp_path / "screen"),
+    )
+    run_comparison(screening, "gym eval compare")
+    latest.unlink()
+    latest.symlink_to(replacement.parent, target_is_directory=True)
+
+    fresh_candidate = _score_run(tmp_path, "fresh", 18)
+
+    def confirm(baseline: Path) -> float:
+        config = ComparisonConfig(
+            baseline_rollouts_jsonl_fpath=str(baseline),
+            candidate_rollouts_jsonl_fpaths=[fresh_candidate],
+            screening_report=tmp_path / "screen" / "compare_report.json",
+        )
+        result, _ = run_comparison(config, "gym eval compare")
+        return result.confirmation.confirmation_delta
+
+    assert confirm(original) == -2
+    assert confirm(latest / replacement.name) == 6
+
+    # Only the original baseline is checked against its recorded screening score.
+    _score_run(tmp_path, "A", 15)
+    with pytest.raises(ConfigError, match="changed since screening"):
+        confirm(original)
+
+
 @pytest.mark.parametrize(
     ("names", "aggregates", "agent"),
     [
@@ -343,6 +381,7 @@ def test_confirmation_accepts_a_screening_report_without_recorded_baseline_preci
     screen = _screen(tmp_path)
     snapshot = orjson.loads(screen.read_bytes())
     selected = snapshot["comparisons"][0]
+    del snapshot["resolved_baseline_paths"]
     del selected["baseline_repeat_count"]
     row = next(row for row in selected["metrics"] if row["metric"] == "score")
     del row["baseline"]["se_across_repeats"]
@@ -389,6 +428,7 @@ def test_confirmation_requires_a_selection_and_shared_metric(tmp_path, invalid):
         ordinary_report = orjson.loads(screen.read_bytes())
         assert "confirmation" not in ordinary_report
         assert "resolved_input_paths" not in ordinary_report
+        assert "resolved_baseline_paths" not in ordinary_report
         message = r"(?i)(selection|selected)"
     else:
         screen = _screen(tmp_path)

@@ -172,7 +172,7 @@ Beside the drop, **Worst-case expected bias** shows the signed estimate from the
 
 The JSON stores these values in `confirmation.screening_delta`, `confirmation.confirmation_delta`, `confirmation.drop` and `confirmation.expected_selection_bias`. If the screening report has no estimate, the table shows a dash (—) and the JSON bias field is `null`.
 
-Screening records the rollout and aggregate paths after following symlinks. When you reuse the complete baseline, Gym checks its input files, selected agents, counts, and selection-metric summary against the screening report. It also protects all screening inputs from overwrite. If the screening JSON lacks `resolved_input_paths`, keep symlinks pointing to their screening targets and supply fresh runs by their own paths. A copy at a different path can pass the freshness check, and changes that preserve the recorded summaries can pass the baseline check.
+Screening records the rollout and aggregate paths after following symlinks. If `latest` moves from run A to a new run B after screening, you can reuse A as the original baseline or use B as a fresh baseline. When you reuse the complete baseline, Gym checks its input files, selected agents, counts, and selection-metric summary against the screening report. It also protects all screening inputs from overwrite. If the screening JSON lacks `resolved_baseline_paths`, keep baseline symlinks pointing to their screening targets and supply a fresh baseline by its own path. If it also lacks `resolved_input_paths`, do the same for candidate symlinks. A copy at a different path can pass the freshness check, and changes that preserve the recorded summaries can pass the baseline check.
 
 ## Read the Report
 

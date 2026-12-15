@@ -147,15 +147,18 @@ def load_agg_metrics_file(
     index: int = 0,
     aggregate_metrics_fpath_override: str | None = None,
     *,
-    resolved_inputs: set[Path] | None = None,
+    resolved_inputs: dict[Path, Path] | None = None,
 ) -> RunFile:
     """Load one run, recording its resolved input paths for screening or confirmation when requested."""
     rollouts = _resolve_under_cwd_or_install(rollouts_jsonl_fpath)
     metrics_path = resolve_aggregate_metrics_fpath(rollouts_jsonl_fpath, aggregate_metrics_fpath_override)
+    metrics_target = metrics_path
     if resolved_inputs is not None:
-        resolved_inputs.update((rollouts.resolve(), metrics_path.resolve()))
+        metrics_target = metrics_path.resolve()
+        resolved_inputs[rollouts] = rollouts.resolve()
+        resolved_inputs[metrics_path] = metrics_target
 
-    if not metrics_path.exists():
+    if not metrics_target.exists():
         raise ConfigPathNotFoundError(
             f"Aggregate metrics not found: '{metrics_path}', derived from '{rollouts_jsonl_fpath}'. "
             "The run may have been collected with --disable-aggregation: run `gym eval aggregate` first, "
@@ -163,7 +166,7 @@ def load_agg_metrics_file(
             "--baseline-agg-metrics for --baseline, --baseline-runs-agg-metrics for --baseline-runs, "
             "or --candidates-agg-metrics for either candidate option."
         )
-    entries_by_agent = _read_agent_entries(metrics_path)
+    entries_by_agent = _read_agent_entries(metrics_target)
     if any("repeat_level_metrics" not in entry for entry in entries_by_agent.values()):
         warnings.warn(
             f"Repeat-level metrics are missing in '{metrics_path}'; calculating them from stored rollout summaries.",

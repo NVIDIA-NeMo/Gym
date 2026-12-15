@@ -69,15 +69,15 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
     candidate_pooled = config.pooled_candidate_rollouts_jsonl_fpaths is not None
     baseline_paths = config.baseline_rollouts_jsonl_fpaths or [config.baseline_rollouts_jsonl_fpath]
     baseline_overrides = config.baseline_aggregate_metrics_fpaths or [config.baseline_aggregate_metrics_fpath]
-    resolved_inputs: set[Path] | None = (
-        set() if config.candidate_groups is not None or config.screening_report is not None else None
-    )
+    record_inputs = config.candidate_groups is not None or config.screening_report is not None
+    baseline_targets: dict[Path, Path] = {}
+    candidate_targets: dict[Path, Path] = {}
     baseline_files = [
         load_agg_metrics_file(
             fpath,
             role="baseline",
             index=index,
-            resolved_inputs=resolved_inputs,
+            resolved_inputs=baseline_targets if record_inputs else None,
             aggregate_metrics_fpath_override=baseline_overrides[index] if index < len(baseline_overrides) else None,
         )
         for index, fpath in enumerate(baseline_paths)
@@ -88,7 +88,7 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
             fpath,
             role="candidate",
             index=index,
-            resolved_inputs=resolved_inputs,
+            resolved_inputs=candidate_targets if record_inputs else None,
             aggregate_metrics_fpath_override=(
                 config.candidate_aggregate_metrics_fpaths[index] if config.candidate_aggregate_metrics_fpaths else None
             ),
@@ -185,10 +185,15 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
         warnings=warnings,
         selection=selection,
         selection_unavailable_reason=selection_unavailable_reason,
-        resolved_input_paths=sorted(resolved_inputs) if resolved_inputs is not None else None,
+        resolved_baseline_paths=baseline_targets if record_inputs else None,
+        resolved_input_paths=sorted({*baseline_targets.values(), *candidate_targets.values()})
+        if record_inputs
+        else None,
     )
     if config.screening_report is not None:
-        apply_confirmation(result, screening_report=config.screening_report)
+        apply_confirmation(
+            result, screening_report=config.screening_report, candidate_inputs=set(candidate_targets.values())
+        )
     return result
 
 

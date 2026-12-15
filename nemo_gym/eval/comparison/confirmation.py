@@ -27,7 +27,6 @@ from nemo_gym.eval.comparison.schema import (
     CheckpointConfirmation,
     ComparisonResult,
     MetricValue,
-    RunFile,
 )
 
 
@@ -43,18 +42,24 @@ def _metric_measurement(
     raise ConfigError(f"The {stage} comparison needs one finite candidate-minus-baseline delta for metric {metric!r}.")
 
 
-def _baseline_sources(baseline: RunFile, agent: str) -> set[tuple[Path, Path, tuple[str, ...]]]:
+def _baseline_sources(result: ComparisonResult, agent: str) -> set[tuple[Path, Path, tuple[str, ...]]]:
     """Identify baseline observations by both artifacts and their selected entries, regardless of pool order."""
+    targets = result.resolved_baseline_paths or {}
+
+    def resolve(path: Path) -> Path:
+        return targets.get(path) or path.resolve()
+
+    baseline = result.baseline
     if baseline.sources:
         return {
             (
-                source.rollouts_jsonl_fpath.resolve(),
-                source.aggregate_metrics_fpath.resolve(),
+                resolve(source.rollouts_jsonl_fpath),
+                resolve(source.aggregate_metrics_fpath),
                 tuple(source.selected_agents),
             )
             for source in baseline.sources
         }
-    return {(baseline.rollouts_jsonl_fpath.resolve(), baseline.aggregate_metrics_fpath.resolve(), (agent,))}
+    return {(resolve(baseline.rollouts_jsonl_fpath), resolve(baseline.aggregate_metrics_fpath), (agent,))}
 
 
 def _matches_recorded_metric(recorded: MetricValue | None, current: MetricValue | None) -> bool:
@@ -71,7 +76,7 @@ def _matches_recorded_metric(recorded: MetricValue | None, current: MetricValue 
     )
 
 
-def apply_confirmation(fresh: ComparisonResult, *, screening_report: Path) -> None:
+def apply_confirmation(fresh: ComparisonResult, *, screening_report: Path, candidate_inputs: set[Path]) -> None:
     """Attach the confirmation and protect every input used to compute it."""
     path = _resolve_under_cwd_or_install(screening_report)
     try:
@@ -101,15 +106,16 @@ def apply_confirmation(fresh: ComparisonResult, *, screening_report: Path) -> No
 
     screening_inputs = screen.input_paths()
     fresh_inputs = fresh.input_paths()
-    if overlap := screening_inputs & fresh.candidates[0].input_paths():
+    if overlap := screening_inputs & candidate_inputs:
         raise ConfigError(
             f"Confirmation reuses screening input '{min(overlap)}' for the selected checkpoint. Supply fresh repeats."
         )
     screened, confirmed = winners[0], fresh.comparisons[0]
-    reuses_baseline = bool(screening_inputs & fresh.baseline.input_paths())
-    if reuses_baseline and _baseline_sources(screen.baseline, screened.baseline_agent) != _baseline_sources(
-        fresh.baseline, confirmed.baseline_agent
-    ):
+    baseline_sources = _baseline_sources(fresh, confirmed.baseline_agent)
+    reuses_baseline = any(
+        rollout in screening_inputs or aggregate in screening_inputs for rollout, aggregate, _ in baseline_sources
+    )
+    if reuses_baseline and baseline_sources != _baseline_sources(screen, screened.baseline_agent):
         raise ConfigError(
             "Confirmation baseline overlaps screening inputs. Reuse the complete screening baseline with the same "
             "rollout files, aggregate-metrics files and selected agents, or supply fresh baseline runs."
