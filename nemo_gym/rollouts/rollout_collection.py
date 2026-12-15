@@ -2111,6 +2111,30 @@ def _quota_exhausted_stop(failures: Iterable[Mapping[str, Any]]) -> IncompleteEv
     )
 
 
+def _saved_quota_stop(store: RolloutStore) -> IncompleteEvaluationError | None:
+    """The quota stop of a run that got no quota refusal itself, read from the failures it resumed with.
+
+    A rollout the model provider refused runs again only while it has attempts left, whatever the provider's state
+    now: when only such rollouts remain and each used every attempt, the stop names that and its remedy.
+    """
+    remaining, spent = [], 0
+    for row in store.iter_failures():
+        if _status_failure_kind(row) != PROVIDER_QUOTA_EXHAUSTED:
+            continue
+        if is_unanswered_agent_quota_failure(row) and store.attempt_count(row) >= store.attempt_cap:
+            spent += 1
+        else:
+            remaining.append(row)
+    if remaining or not spent:
+        return _quota_exhausted_stop(remaining)
+    return IncompleteEvaluationError(
+        f"EVAL STOPPED: {spent} rollout(s) the model provider refused for a spent quota ({PROVIDER_QUOTA_EXHAUSTED}) "
+        f"used every attempt (max_rollout_attempts={store.attempt_cap}), so a resume runs nothing for them. "
+        "Once quota is restored, continue with gym eval resubmit --recover --extend-attempts 1.",
+        retryable=False,
+    )
+
+
 class E2ERolloutCollectionConfig(SharedRolloutCollectionConfig):
     """
     Spin up all necessary servers and perform a batch of rollout collection using each dataset inside the provided configs.
@@ -5575,9 +5599,7 @@ executions → not run again (left to recovery)
                 else ""
             )
             stop = await asyncio.to_thread(
-                lambda: (
-                    _credentials_rejected_stop(store.iter_failures()) or _quota_exhausted_stop(store.iter_failures())
-                )
+                lambda: _credentials_rejected_stop(store.iter_failures()) or _saved_quota_stop(store)
             )
             if stop is not None:
                 raise stop
@@ -5629,9 +5651,7 @@ executions → not run again (left to recovery)
         rejection: Optional[BaseException] = None
         if config.require_complete:
             rejection = await asyncio.to_thread(
-                lambda: (
-                    _credentials_rejected_stop(store.iter_failures()) or _quota_exhausted_stop(store.iter_failures())
-                )
+                lambda: _credentials_rejected_stop(store.iter_failures()) or _saved_quota_stop(store)
             )
         provider_stop = rejection is not None
         if rejection is None:
