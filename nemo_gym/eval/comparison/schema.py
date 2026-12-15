@@ -56,9 +56,10 @@ def _read_path_list(value: object) -> object:
 class ComparisonConfig(BaseNeMoGymCLIConfig):
     """Compare baseline and candidate eval runs, optionally pooling independent collections.
 
-    Reads only each run's `<stem>_aggregate_metrics.json`, derived from the rollouts JSONL path you
-    pass, and writes `compare_report.md` and/or `compare_report.json`. The rollouts JSONL itself is
-    never opened -- it is the run's identity and the handle from which the sibling path is derived. When
+    Reads each run's metrics from its `<stem>_aggregate_metrics.json`, derived from the rollouts JSONL
+    path you pass, and writes `compare_report.md` and/or `compare_report.json`. The rollouts JSONL is
+    read only for the agent and policy model server its records name, which the check of the run's
+    other models, such as a judge, in its `<stem>_provenance.json` needs. When
     a legacy aggregate lacks repeat statistics, they are reconstructed in memory from its embedded
     rollout summaries for this comparison.
 
@@ -82,7 +83,8 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
     baseline_rollouts_jsonl_fpath: Optional[str] = Field(
         default=None,
         description="Baseline run's rollouts JSONL, as passed to `gym eval run --output`. Used to derive "
-        "`<stem>_aggregate_metrics.json`; the JSONL itself is not read.",
+        "`<stem>_aggregate_metrics.json` and `<stem>_provenance.json`; the JSONL itself is read only for the agent "
+        "and policy model server its records name.",
     )
     candidate_rollouts_jsonl_fpaths: Annotated[list[str | _RunGroup], BeforeValidator(_read_path_list)] = Field(
         default_factory=list,

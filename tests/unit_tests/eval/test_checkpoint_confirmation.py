@@ -23,7 +23,8 @@ from scipy.stats import ttest_ind
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.eval.comparison.runner import run_comparison
 from nemo_gym.eval.comparison.schema import ComparisonConfig
-from nemo_gym.utils.path_utils import aggregate_metrics_path_for
+from nemo_gym.rollouts.provenance import RunProvenance
+from nemo_gym.utils.path_utils import aggregate_metrics_path_for, provenance_path_for
 from tests.unit_tests.eval.test_compare import _entry, _selection_entry, _write_run
 
 
@@ -144,6 +145,10 @@ def moved_latest(tmp_path: Path) -> tuple[ComparisonConfig, Path, Path]:
     fresh = Path(_score_run(tmp_path, "fresh", 14))
     original_aggregate = aggregate_metrics_path_for(original).rename(original.with_name("custom.json"))
     aggregate_metrics_path_for(fresh).rename(fresh.with_name("custom.json"))
+    # Screening's model check reads the provenance file beside the winner's rollouts.
+    provenance_path_for(original).write_text(
+        RunProvenance(models={"policy_model.responses_api_models.vllm_model": {"model": "policy"}}).model_dump_json()
+    )
     latest = tmp_path / "latest"
     latest.symlink_to(original.parent, target_is_directory=True)
     inputs = {
@@ -213,8 +218,12 @@ def test_confirmation_rejects_original_target_after_symlink_moves(
     assert str(rollout if reuse_rollout else aggregate) in str(error.value)
 
 
-def test_confirmation_output_cannot_overwrite_original_screening_aggregate(tmp_path: Path, moved_latest) -> None:
-    config, _, target = moved_latest
+@pytest.mark.parametrize("screening_input", ["aggregate", "provenance"])
+def test_confirmation_output_cannot_overwrite_original_screening_input(
+    tmp_path: Path, moved_latest, screening_input: str
+) -> None:
+    config, original, original_aggregate = moved_latest
+    target = original_aggregate if screening_input == "aggregate" else provenance_path_for(original)
     output = Path(config.output_dirpath)
     output.mkdir()
     before = target.read_bytes()

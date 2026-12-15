@@ -26,7 +26,7 @@ from nemo_gym.eval.comparison.loading import LoadedRun
 from nemo_gym.eval.comparison.report import render_key_metrics_tables, render_markdown, summary_lines
 from nemo_gym.eval.comparison.runner import build_comparison_result
 from nemo_gym.eval.comparison.schema import ComparisonConfig
-from nemo_gym.utils.path_utils import aggregate_metrics_path_for
+from nemo_gym.utils.path_utils import aggregate_metrics_path_for, provenance_path_for
 from resources_servers.mcqa.app import MCQAResourcesServer, MCQAResourcesServerConfig
 from tests.unit_tests.eval.test_comparison_pooling import METRIC, _entry, _write_run
 
@@ -381,6 +381,8 @@ def test_all_candidates_compare_independently_with_pooled_sources_and_overrides(
     )
     expected_inputs = {Path(path).resolve() for path in (*base_paths, first, second, third, *aggregates)}
     expected_inputs.update(aggregate_metrics_path_for(Path(path)).resolve() for path in base_paths)
+    # The model check reads each source's provenance file, so a confirmation's reports must not overwrite it either.
+    expected_inputs.update(provenance_path_for(Path(path)).resolve() for path in (*base_paths, first, second, third))
     assert set(result.resolved_input_paths) == expected_inputs
     ordinary = [
         compare(pooled_candidate_rollouts_jsonl_fpaths=[first, second], candidate_agent_names=["a", "z"]),

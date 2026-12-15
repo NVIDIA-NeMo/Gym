@@ -16,6 +16,7 @@
 
 import shlex
 import sys
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Tuple
@@ -35,6 +36,13 @@ from nemo_gym.eval.comparison.loading import (
 )
 from nemo_gym.eval.comparison.pooling import pool_loaded_runs
 from nemo_gym.eval.comparison.report import write_reports
+from nemo_gym.eval.comparison.rollout_rows import EntryRecords, read_entry_records
+from nemo_gym.eval.comparison.run_models import (
+    SideModels,
+    comparison_provenance_path,
+    different_models_check,
+    read_side_models,
+)
 from nemo_gym.eval.comparison.schema import ComparisonConfig, ComparisonResult, RunFile
 from nemo_gym.eval.comparison.selection import load_checkpoints, select_checkpoint
 from nemo_gym.eval.comparison.task_digests import TaskPairCheck, check_task_pairs, task_pair_messages
@@ -44,6 +52,12 @@ from nemo_gym.package_info import __version__
 def invoked_command() -> str:
     """The `gym eval compare` invocation, for provenance in the report."""
     return shlex.join(["gym", "eval", "compare", *hide_secrets_in_overrides(sys.argv[1:])])
+
+
+def _selection_name(baseline_agents: Sequence[str], candidate_agents: Sequence[str]) -> str:
+    """The agents one selection compares, as a note names them: `a`, or `a` vs `b` when the sides' names differ."""
+    baseline, candidate = (", ".join(dict.fromkeys(agents)) for agents in (baseline_agents, candidate_agents))
+    return f"`{baseline}`" if baseline == candidate else f"`{baseline}` vs `{candidate}`"
 
 
 def _candidate_paths(config: ComparisonConfig) -> list[str]:
@@ -101,6 +115,9 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
     # Each side's tasks are those its selected agents' aggregate entries record, paired as its flips pair them: one
     # check for each candidate summary.
     checks: list[TaskPairCheck] = []
+    # And a judge or user simulator that differs changes the score without the policy: for each candidate summary, the
+    # comparisons whose models are checked, each as the baseline's agents and the candidate side's sources and agents.
+    model_selections: list[list[tuple[Sequence[str], list[RunFile], Sequence[str]]]] = []
     selection = None
     selection_unavailable_reason = None
     if config.candidate_groups is not None:
@@ -143,6 +160,9 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
             comparisons.append(comparison)
             candidate_summaries.append(summary.model_copy(update={"index": index}))
             checks.append(check_task_pairs(baseline_run.task_records, checkpoint.run.task_records))
+            model_selections.append(
+                [(baseline_agents, checkpoint.files, tuple(part.agent_name for part in checkpoint.parts))]
+            )
         baseline_agent_selections = [baseline_agents]
         warnings, skipped = [], {}
     else:
@@ -177,17 +197,77 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
         candidate_summaries = _summarize_runs(
             candidate_files, [agents.candidate_agents for agents in selections], pooled=candidate_pooled
         )
+        positions = list(range(len(candidate_files)))
+        model_selections = [
+            [
+                (
+                    agents.baseline_agents,
+                    [candidate_files[position] for position in side],
+                    [agents.candidate_agents[position] for position in side],
+                )
+                for agents in selections
+            ]
+            for side in ([positions] if candidate_pooled else [[position] for position in positions])
+        ]
         baseline_agent_selections = [agents.baseline_agents for agents in selections]
 
     (baseline_summary,) = _summarize_runs(baseline_files, baseline_agent_selections, pooled=baseline_pooled)
-    notes: list[str] = []
-    for check, summary in zip(checks, candidate_summaries, strict=True):
-        task_warnings, note = task_pair_messages(
-            check, baseline_label=baseline_summary.label, candidate_label=summary.label
+    # Each side's models are those its provenance records besides the policy model its records name. Each rollouts
+    # file is read once for each aggregate read with it, since the aggregate's entries group its records, and only
+    # for a source whose provenance can say.
+    entry_records: dict[tuple[Path, Path], Mapping[str, EntryRecords]] = {}
+
+    def records_of(source: RunFile) -> Mapping[str, EntryRecords]:
+        key = (source.rollouts_jsonl_fpath, source.aggregate_metrics_fpath)
+        if key not in entry_records:
+            entry_records[key] = read_entry_records(source)
+        return entry_records[key]
+
+    # The provenance files the model check reads are inputs as well, which a later confirmation's reports must not
+    # overwrite. They stay out of the baseline and candidate paths, which tell whether confirmation repeats are fresh.
+    provenance_paths: set[Path] = set()
+
+    def side_models_of(sources: Sequence[RunFile], agents: Sequence[str]) -> SideModels:
+        provenance_paths.update(
+            path.resolve()
+            for source in sources
+            if (path := comparison_provenance_path(source.rollouts_jsonl_fpath)) is not None
         )
+        return read_side_models(sources, agents, records_of)
+
+    baseline_models: dict[tuple[str, ...], SideModels] = {}
+    notes: list[str] = []
+    for check, summary, side_selections in zip(checks, candidate_summaries, model_selections, strict=True):
+        labels = {"baseline_label": baseline_summary.label, "candidate_label": summary.label}
+        # Candidates that share a label, such as `ckpt1/bench` and `ckpt2/bench`, are told apart by their number, as
+        # the report's headings number them.
+        model_labels = labels
+        if sum(run.label == summary.label for run in candidate_summaries) > 1:
+            model_labels = {**labels, "candidate_label": f"{summary.label}, #{summary.index + 1}"}
+        # Each model difference, with the selections it applies to: one that applies to some only names their agents.
+        model_differences: dict[str, list[str]] = {}
+        model_notes: list[str] = []
+        for baseline_agents, files, agents in side_selections:
+            key = tuple(baseline_agents)
+            if key not in baseline_models:
+                baseline_models[key] = side_models_of(baseline_files, baseline_agents)
+            side_models = side_models_of(files, agents)
+            differences, note = different_models_check(baseline_models[key], side_models, **model_labels)
+            for difference in differences:
+                model_differences.setdefault(difference, []).append(_selection_name(baseline_agents, agents))
+            if note is not None and note not in model_notes:
+                model_notes.append(note)
+        task_warnings, note = task_pair_messages(check, **labels)
         warnings.extend(task_warnings)
         if note is not None:
             notes.append(note)
+        for difference, names in model_differences.items():
+            message = difference if len(names) == len(side_selections) else f"For {', '.join(names)}: {difference}"
+            # A note about the baseline alone, such as one that it pools runs configured with different judges, is the
+            # same for every candidate it is compared with: say it once.
+            if message not in notes:
+                notes.append(message)
+        notes.extend(model_notes)
     result = ComparisonResult(
         generated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         nemo_gym_version=__version__,
@@ -204,7 +284,7 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
         selection=selection,
         selection_unavailable_reason=selection_unavailable_reason,
         resolved_baseline_paths=baseline_targets if record_inputs else None,
-        resolved_input_paths=sorted({*baseline_targets.values(), *candidate_targets.values()})
+        resolved_input_paths=sorted({*baseline_targets.values(), *candidate_targets.values(), *provenance_paths})
         if record_inputs
         else None,
     )

@@ -14,10 +14,11 @@
 # limitations under the License.
 """Reading `*_aggregate_metrics.json` for `gym eval compare`, and picking which agent to compare.
 
-Input file I/O for the compare feature lives here. The rollouts JSONL a user points at is
-never opened: it is the run's identity and the handle from which its `_aggregate_metrics.json`
-sibling is derived. Aggregate files written before repeat-level statistics existed are enriched from
-their already-recorded per-rollout summaries in memory.
+The metrics come from here alone. The rollouts JSONL a user points at is the run's identity and the
+handle from which its `_aggregate_metrics.json` sibling is derived; only the check of the run's other
+models reads it (`rollout_rows`), for the agent and policy model server its records name. Aggregate
+files written before repeat-level statistics existed are enriched from their already-recorded
+per-rollout summaries in memory.
 """
 
 import warnings
