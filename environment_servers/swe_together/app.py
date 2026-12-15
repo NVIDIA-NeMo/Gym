@@ -120,6 +120,9 @@ class SWETConfig(BaseEnvironmentServerConfig):
     interaction_timeout_seconds: float = Field(default=4800, gt=0, allow_inf_nan=False)
     grading_timeout_seconds: float = Field(default=1800, gt=0, allow_inf_nan=False)
     cleanup_timeout_seconds: float = Field(default=300, gt=0, allow_inf_nan=False)
+    # The time kept, before the interaction deadline, for the candidate's reply to an activation that it stops at its
+    # own time limit. 0 gives the candidate the whole remaining budget, and the deadline close then ends the run.
+    activation_reply_reserve_seconds: float = Field(default=60, ge=0, allow_inf_nan=False)
 
 
 def memory_mib(value: str) -> int:
@@ -347,6 +350,16 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
                 turn_deadline = min(monotonic() + self.config.activation_timeout_seconds, state.interaction_deadline)
                 activation_attempted = True
                 started = monotonic()
+                # The candidate stops itself before the interaction deadline, so that its own reply, with its output,
+                # usage and the agent outcome that names its time limit, arrives before the deadline close. It keeps
+                # at least half of what is left of the budget, so an activation that starts late still runs.
+                candidate_deadline = min(
+                    turn_deadline,
+                    max(
+                        state.interaction_deadline - self.config.activation_reply_reserve_seconds,
+                        (started + state.interaction_deadline) / 2,
+                    ),
+                )
                 collection_deadline = min(
                     turn_deadline + self.config.cleanup_timeout_seconds, state.interaction_deadline
                 )
@@ -357,7 +370,9 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
                             self._activation_path(request),
                             json=next_input.model_copy(
                                 update={
-                                    "metadata": {"agent_timeout_sec": str(max(0.001, turn_deadline - monotonic()))},
+                                    "metadata": {
+                                        "agent_timeout_sec": str(max(0.001, candidate_deadline - monotonic()))
+                                    },
                                 }
                             ),
                             headers={AGENT_ACTIVATION_HEADER: str(activation_id)},
@@ -666,7 +681,11 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
         if turn >= self.config.max_resumes:
             return UserTurn(activation_id=activation.activation_id, kind="stop", stop_reason="max_resumes")
         remaining = self._remaining_interaction_seconds(state)
-        if remaining <= 0:
+        # A candidate that stopped at its time limit inside the reply reserve was given what was left of the budget.
+        budget_ended_activation = (
+            activation.stop_reason == "timeout" and remaining <= self.config.activation_reply_reserve_seconds
+        )
+        if remaining <= 0 or budget_ended_activation:
             return UserTurn(
                 activation_id=activation.activation_id, kind="stop", stop_reason="session_budget_exhausted"
             )
