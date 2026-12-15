@@ -54,6 +54,7 @@ step needs `steps/<name>/instruction.md` and a `test.sh` in `steps/<name>/tests/
 | `[steps.verifier].timeout_sec` | `600` | The step's verifier budget. It never falls back to `[verifier].timeout_sec`. |
 | `[steps.verifier].user`, `env` | `[verifier]` | Applied over the task's values. |
 | `[steps.verifier].environment_mode` | resolved per step | `shared` or `separate`. |
+| `[steps.verifier].network_mode`, `allowed_hosts` | `[verifier]` | The step's verifier network, replacing the task's policy whole. |
 | `[steps.verifier.environment]` | none | The step's verifier sandbox, replacing `[verifier.environment]` rather than merging with it. Selects `separate`. |
 | `[[steps.verifier.collect]]` | `[]` | Collect hooks, after the task's. |
 | `[steps.healthcheck]` | none | Polled before the agent. Same keys as `[environment.healthcheck]`; see [Task settings](/main/data/task-folders/task-folder-format#task-settings). |
@@ -157,6 +158,13 @@ A separate turn verifies in a fresh sandbox, as in
 has no `tests/` folder of its own, as Harbor builds it; `gym eval run` and `gym dataset validate` build each one. The
 agent's sandbox keeps running unless this is the last step. The episode's `verifier_mode` is the one every turn used, or `mixed`.
 
+Each separate step's sandbox is created under that step's verifier network: `[steps.verifier]`'s `network_mode` and
+`allowed_hosts`, else `[verifier]`'s, else the network of the environment the step verifies in. So one step can
+grade without network while another keeps it, and each turn reports its own `verifier_network`. The limits are those
+of a [single-step task's separate verifier](/main/data/task-folders/task-folder-verifiers#shared-and-separate-verification):
+OpenSandbox only, and a policy next to a restricted verifier environment must be that environment's. A step that
+verifies shared runs in the agent's sandbox, so its policy must be the agent's.
+
 ## Reward roll-up
 
 | `multi_step_reward_strategy` | Episode reward |
@@ -234,7 +242,9 @@ its conversation state stays on disk in the sandbox, until the session closes be
 | `continue` | The cumulative session | None |
 
 Under `continue`, the episode's `responses_create_params` and `response` hold only the last activation. Read
-`ng_trajectory`, or turn on [model-call capture](/main/model-server/model-call-capture).
+`ng_trajectory`, or turn on [model-call capture](/main/model-server/model-call-capture). The episode's token usage is
+the sum of its turns' `response.usage`, which is what
+[rollout health](/main/evaluation/rollout-health) compares with the captured calls.
 
 ## What is refused
 
@@ -243,8 +253,9 @@ Under `continue`, the episode's `responses_create_params` and `response` hold on
 | A missing `steps/<name>/` folder, `instruction.md` or `test.sh` | Load |
 | A separate step with no `docker_image` in its verifier environment whose verifier folder (`steps/<name>/tests/`, else `tests/`) has no `Dockerfile`, or whose image was not built | Load |
 | `environment_mode = "shared"` with `[steps.verifier.environment]` | Load |
-| A network restriction on `[steps.agent]`, `[steps.verifier]` or its environment | Load |
-| A `[verifier]` network restriction while any step verifies shared | Load |
+| A `[steps.verifier]` or `[verifier]` network policy that differs from the step's own restricted verifier environment | Load |
+| Steps whose agents ask for different networks (`[steps.agent]`, else `[agent]`, else `[environment]`): they share one sandbox | Load |
+| A step that verifies shared under another network than its agent's | Load |
 | `steps/<first step>/trajectory.json`, for every agent but the oracle | Seed |
 | A step user with a group, outside Docker | Seed |
 | `turn_sessions: continue` with a harness that cannot continue, or with steps that switch users | Seed |

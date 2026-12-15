@@ -1609,9 +1609,9 @@ async def test_a_seed_slower_than_the_ready_timeout_leaves_the_turns_their_budge
     await server._resolve_task(request.task.task_id, request.task.task_input.task_data)
     create = server._create_sandbox
 
-    async def slow_create(task, workdir, *, episode_key=None):
+    async def slow_create(task, workdir, *, episode_key=None, network_policy=None):
         await asyncio.sleep(5.5)
-        return await create(task, workdir, episode_key=episode_key)
+        return await create(task, workdir, episode_key=episode_key, network_policy=network_policy)
 
     monkeypatch.setattr(server, "_create_sandbox", slow_create)
     server.server_client.slow_path = "/ng-rollout/r1/v1/responses"
@@ -3318,3 +3318,67 @@ def test_the_budget_counts_a_verifier_sandbox_start_per_separate_turn(tmp_path, 
         {"plan": "P", "build": "B", "check": "C"},
     )
     assert server._post_seed_budget_s(task) == shared_only[0]._post_seed_budget_s(shared_only[1]) + 900
+
+
+STEP_VERIFIER_NETWORKS = """
+[[steps]]
+name = "plan"
+[steps.verifier]
+network_mode = "allowlist"
+allowed_hosts = ["PyPI.org"]
+[steps.verifier.environment]
+docker_image = "org/step-verifier:1"
+
+[[steps]]
+name = "build"
+[steps.verifier.environment]
+docker_image = "org/step-verifier:1"
+allow_internet = false
+
+[[steps]]
+name = "check"
+[steps.verifier.environment]
+docker_image = "org/step-verifier:1"
+"""
+
+
+async def test_each_separate_steps_verifier_sandbox_is_created_under_that_steps_network(tmp_path, monkeypatch):
+    """A step restricts its own verifier with `[steps.verifier]` or, when it names no policy, with its
+    `[steps.verifier.environment]`, as Harbor resolves a step's verifier phase. Each separate step verifies in a
+    sandbox of its own, created under that step's policy, and its turn reports the network; a step without a
+    restriction keeps public internet."""
+    server, task, _, _ = multi_turn_server(
+        tmp_path, monkeypatch, STEP_VERIFIER_NETWORKS, {"plan": "P", "build": "B", "check": "C"}
+    )
+    _, specs = wire_verifier_sandboxes(server, monkeypatch)
+
+    response = await server.run_request(request_for(task))
+
+    assert response.failure is None, response.failure
+    assert [turn.verifier_network for turn in response.result.turns] == ["allowlist", "no-network", "public"]
+    assert [spec.provider_options["network_policy"] for spec in specs] == [
+        {"defaultAction": "deny", "egress": [{"action": "allow", "target": "pypi.org"}]},
+        {"defaultAction": "deny", "egress": []},
+        {"defaultAction": "allow", "egress": []},
+    ]
+
+
+async def test_a_steps_verifier_policy_replaces_the_tasks_with_its_hosts(tmp_path, monkeypatch):
+    """Harbor takes an explicit verifier policy whole from one table (`_explicit_phase_policy`): a step's
+    `no-network` does not keep the task's `allowed_hosts`, which no policy could carry, and a step that names none
+    runs under the task's allowlist."""
+    base = TASK_TOML.replace(
+        "[verifier]\n", '[verifier]\nnetwork_mode = "allowlist"\nallowed_hosts = ["example.com"]\n'
+    ).replace("[agent]\n", '[verifier.environment]\ndocker_image = "org/verifier:1"\n\n[agent]\n')
+    steps = '\n[[steps]]\nname = "plan"\n[steps.verifier]\nnetwork_mode = "no-network"\n\n[[steps]]\nname = "build"\n'
+    server, task, _, _ = multi_turn_server(tmp_path, monkeypatch, steps, {"plan": "P", "build": "B"}, base=base)
+    _, specs = wire_verifier_sandboxes(server, monkeypatch)
+
+    response = await server.run_request(request_for(task))
+
+    assert response.failure is None, response.failure
+    assert [turn.verifier_network for turn in response.result.turns] == ["no-network", "allowlist"]
+    assert [spec.provider_options["network_policy"] for spec in specs] == [
+        {"defaultAction": "deny", "egress": []},
+        {"defaultAction": "deny", "egress": [{"action": "allow", "target": "example.com"}]},
+    ]

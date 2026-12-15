@@ -183,6 +183,11 @@ including compaction summaries that have no policy turn. A call referenced by bo
 excluded. Missing or ambiguous references, or missing usage, make the comparison unobserved rather than treating unknown tokens
 as zero. Response usage must cover the same invocation tree, including child sessions.
 
+A row that keeps each agent turn's own response under `turns` beside its top-level response, as a
+[multi-step task folder](/main/data/task-folders/multi-step-tasks)'s row does, repeats one turn's response at the top
+level. The comparison then sums the usage of the turns that have a response, so a continued session's steps are compared
+with the calls of the whole session. One turn without usage makes the comparison unobserved.
+
 Response usage counts the tokens reported by model responses that finished. A failed call that returned no finished
 response contributes nothing to either side of the comparison, so a rollout whose every call was rejected reports usage of
 zero, not missing usage. Missing usage means a finished response's usage was lost, and only that makes the comparison

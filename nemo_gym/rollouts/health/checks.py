@@ -675,10 +675,25 @@ def _token_count(call: dict[str, Any], key: str) -> int:
 
 
 def _transcript_tokens(record: dict[str, Any]) -> tuple[int, int, bool]:
+    """The prompt and completion tokens the rollout itself reports, and whether it reports both.
+
+    They come from the usage of the top-level ``response``. A row that also keeps each agent turn's own response
+    under ``turns`` reports one of those turns at the top level (the ``harbor`` Environment Server stores the last
+    step that ran), so its totals are the sum over the turns that have a response, and one turn without usage leaves
+    the totals unreported, as a response without usage does. A row without a top-level response reports none.
+    """
     response = record.get("response")
-    usage = response.get("usage") if isinstance(response, dict) else None
-    prompt, completion = _usage_tokens(usage)
-    return prompt or 0, completion or 0, prompt is not None and completion is not None
+    if not isinstance(response, dict):
+        return 0, 0, False
+    turns = record.get("turns")
+    responses = [
+        turn["response"]
+        for turn in (turns if isinstance(turns, list) else [])
+        if isinstance(turn, dict) and isinstance(turn.get("response"), dict)
+    ] or [response]
+    counts = [_usage_tokens(turn_response.get("usage")) for turn_response in responses]
+    reported = all(prompt is not None and completion is not None for prompt, completion in counts)
+    return sum(prompt or 0 for prompt, _ in counts), sum(completion or 0 for _, completion in counts), reported
 
 
 def _rollout_missing_agent_turns(

@@ -3569,6 +3569,72 @@ def test_a_rollout_without_response_usage_leaves_the_token_comparison_unobserved
     assert "rollout_token_count_mismatch" in digest.unobserved
 
 
+STEP_USAGES = [(100, 10), (200, 20), (300, 30)]
+
+
+def _multi_step_record(usages: list[tuple[int, int] | None]) -> tuple[dict, list[dict]]:
+    """A continued multi-step Harbor episode's row and its captured calls: each step's own response under ``turns``
+    (``None`` in ``usages`` is a step whose response states no usage), the last step's response at the top level, and
+    one trajectory for the whole session whose model calls spend ``STEP_USAGES``."""
+    calls = [
+        _call(model_call_id=f"c{step}", response_id=f"r{step}", tokens_in=tokens_in, tokens_out=tokens_out)
+        for step, (tokens_in, tokens_out) in enumerate(STEP_USAGES, start=1)
+    ]
+    record = _record(0, 0, refs=[{"model_call_id": call["model_call_id"]} for call in calls])
+    responses = [
+        {"output": []} | ({"usage": {"input_tokens": usage[0], "output_tokens": usage[1]}} if usage else {})
+        for usage in usages
+    ]
+    record["turns"] = [{"name": f"step-{step}", "response": response} for step, response in enumerate(responses, 1)]
+    record["response"] = responses[-1]
+    return record, calls
+
+
+def test_a_multi_step_rows_token_totals_are_summed_over_its_steps(tmp_path: Path) -> None:
+    """The ``harbor`` Environment Server keeps each step's response on its turn and repeats the last step's at the
+    top level, while the session's trajectory owns every step's model calls. The comparison used the top-level
+    usage alone, the last step's 300 and 30, and reported a mismatch against the calls' 600 and 60."""
+    record, calls = _multi_step_record(STEP_USAGES)
+    # A step whose preparation failed has no response; it adds nothing.
+    record["turns"].insert(1, {"name": "unprepared", "response": None})
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, calls)]), workers=1).rollouts
+    assert not digest.findings
+    assert "rollout_token_count_mismatch" not in digest.unobserved
+    assert (digest.transcript_prompt_tokens, digest.transcript_completion_tokens) == (600, 60)
+
+
+def test_a_multi_step_rows_summed_usage_is_still_compared(tmp_path: Path) -> None:
+    record, calls = _multi_step_record([(100, 10), (200, 20), (300, 31)])
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, calls)]), workers=1).rollouts
+    [finding] = digest.findings
+    assert finding.check == "rollout_token_count_mismatch"
+    assert finding.detail == {
+        "transcript_prompt": 600,
+        "transcript_completion": 61,
+        "capture_prompt": 600,
+        "capture_completion": 60,
+    }
+
+
+def test_a_step_without_usage_leaves_the_token_comparison_unobserved(tmp_path: Path) -> None:
+    """One step's missing usage is unknown tokens, not zero: the steps that report theirs are not compared as the
+    whole episode."""
+    record, calls = _multi_step_record([(100, 10), None, (300, 30)])
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, calls)]), workers=1).rollouts
+    assert "rollout_token_count_mismatch" not in {finding.check for finding in digest.findings}
+    assert "rollout_token_count_mismatch" in digest.unobserved
+
+
+def test_turns_without_a_top_level_response_report_no_token_totals(tmp_path: Path) -> None:
+    """A row with per-turn responses and no top-level response states no totals of its own, as before."""
+    record, calls = _multi_step_record(STEP_USAGES)
+    del record["response"]
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, calls)]), workers=1).rollouts
+    assert "rollout_token_count_mismatch" not in {finding.check for finding in digest.findings}
+    assert "rollout_token_count_mismatch" in digest.unobserved
+    assert (digest.transcript_prompt_tokens, digest.transcript_completion_tokens) == (0, 0)
+
+
 def test_health_cli_reports_config_error_without_traceback(monkeypatch, capsys):
     from nemo_gym.config.config_types import ConfigError
 
