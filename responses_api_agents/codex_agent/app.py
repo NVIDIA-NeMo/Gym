@@ -583,7 +583,7 @@ def parse_exec_jsonl(
     return output_items, metadata
 
 
-def _executed_command(item: dict[str, Any]) -> Optional[str]:
+def _executed_command(item: dict[str, Any]) -> str | None:
     """The command a CLI ``command_execution`` item ran. Codex runs a command as ``<shell> -lc <command>`` (``-c``
     without a login shell) and shows that argv joined with shell quoting; any other form gives None."""
     try:
@@ -599,7 +599,7 @@ def _mcp_callable_name(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_]", "_", name)
 
 
-def _cli_result_key(item: dict[str, Any]) -> Optional[tuple[str, ...]]:
+def _cli_result_key(item: dict[str, Any]) -> tuple[str, ...] | None:
     """What a finished CLI tool item is joined to a model call by: a shell command's text, or an MCP call's
     namespace, tool name and arguments in the form the model called them. None for any other item.
 
@@ -620,7 +620,7 @@ def _cli_result_key(item: dict[str, Any]) -> Optional[tuple[str, ...]]:
     return ("mcp", namespace, _mcp_callable_name(tool), json.dumps(item.get("arguments"), sort_keys=True))
 
 
-def _call_key(item: Any) -> Optional[tuple[str, ...]]:
+def _call_key(item: Any) -> tuple[str, ...] | None:
     """The :func:`_cli_result_key` of a call the model made: an ``exec_command`` call's ``cmd``, or an MCP call's
     namespace, name and arguments. None for any other item."""
     if getattr(item, "type", None) != "function_call":
