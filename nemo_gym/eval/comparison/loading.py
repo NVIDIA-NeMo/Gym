@@ -21,9 +21,9 @@ their already-recorded per-rollout summaries in memory.
 """
 
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, List, Literal, Mapping, Optional, Sequence, Tuple
 
 import orjson
 
@@ -36,6 +36,7 @@ from nemo_gym.config.global_config import (
     ROLLOUT_INFOS_KEY_NAME,
 )
 from nemo_gym.eval.comparison.schema import RunFile, RunSource
+from nemo_gym.eval.comparison.task_digests import TaskRecord, entry_task_records
 from nemo_gym.metrics.metrics_config import COMPLETION_TOKEN_METRIC_NAMES, Stat
 from nemo_gym.rollouts.rollout_records import resolve_rollout_path
 from nemo_gym.utils.path_utils import aggregate_metrics_path_for, task_selection_path_for
@@ -67,6 +68,8 @@ class LoadedRun:
     pooled: bool = False
     notes: Tuple[str, ...] = ()
     flip_unavailable_reason: Optional[str] = None
+    # The task ID and digest of each task index, from the entry's `task_digests` (`entry_task_records`).
+    task_records: Dict[int, FrozenSet[TaskRecord]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -379,6 +382,7 @@ def build_loaded_run(run_file: RunFile, agent_name: str) -> LoadedRun:
         num_tasks=len(group_level_metrics),
         num_repeats=_derive_num_repeats(group_level_metrics, repeat_level_metrics),
         has_repeat_cis=any(key.startswith(Stat.CI_LOW_95.across_repeats_prefix) for key in agent_metrics),
+        task_records=entry_task_records(entry),
     )
 
 

@@ -233,6 +233,16 @@ without IDs of their own share line numbers, so collation warns when two differe
 ID, naming the file and line of each, and collates them all the same. Give those rows a `task_id`. See
 [Routing prepared rows](/main/data/jsonl#routing-prepared-rows).
 
+Every flat row of a dataset that declares a `taskset`, including one collation turns into an episode request,
+also gets `_ng_digest`: the SHA-256 of the row's task fields as canonical JSON, without routing fields and `_ng_*`
+keys. Collation takes it once per source row, before a prompt template fills in the prompt, so one task keeps its
+digest under another template, and it covers the answer key, so fixing an answer changes it. It covers a file's
+URL, not the file, so a file replaced at the same path keeps its digest. It checks a task's version and does not
+name the task. A row supplied as an episode request gets no digest from collation and keeps the one it carries,
+as a Harbor task carries its folder's digest in `task_input.task_data._ng_digest`. Rollout collection copies the
+digest onto the row's result and failures-file row, beside `_ng_task_id`, and the run's aggregate metrics record
+both for every scored task, so `gym eval compare` can check that the tasks it pairs are one task in both runs.
+
 ---
 
 ## Validation Modes

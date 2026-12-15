@@ -136,6 +136,16 @@ def test_eval_sh_accepts_exactly_the_known_versions():
     assert rejecting == "*"
 
 
+def test_eval_sh_keeps_the_taskset_when_it_replaces_the_dataset():
+    # For any other dialect, split, version or prompt format, eval.sh replaces the dataset list. A list without the
+    # taskset gives its rows no task ID or digest, so `gym eval compare` could not pair or check their tasks.
+    script = (BENCHMARK_DIR / "eval.sh").read_text()
+    (replacement,) = re.findall(r"simple_agent\.datasets=\[\{(.*?)\}\]", script)
+    fields = dict(field.split(":", 1) for field in replacement.split(","))
+    _, dataset = _dataset()
+    assert fields["taskset"] == dataset["taskset"]
+
+
 @pytest.mark.parametrize(
     "prepare_script_args",
     [
