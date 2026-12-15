@@ -32,6 +32,10 @@ export VLLM_USE_RUST_FRONTEND=1
 
 export VLLM_MAMBA_EVICT_ON_DIRECT_DESCENDANT=1
 
+# Launch settings this config expects (sbatch_external_vllm.sh defaults to one engine per node):
+#   VLLM_PREFILL_ENGINES_PER_NODE=4 VLLM_DECODE_ENGINES_PER_NODE=1 ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE=1
+# The image's vLLM must accept --dwdp-config, --moe-backend flashinfer_prims and --quantization nvfp4_per_token.
+
 # @bxyu-nvidia: `--skip-mm-profiling` Is needed to get Super VL checkpoint working, even with text benchmarks
 # @bxyu-nvidia: We set --prefix-match-unit 128 because the Mooncake store prefill lookup gets more expensive the smaller this number is
 # and caused prefill bottlenecks as a result when using Mooncake.
