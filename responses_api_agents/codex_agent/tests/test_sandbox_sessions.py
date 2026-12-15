@@ -3956,6 +3956,13 @@ def test_session_uses_native_call_identity_arguments_and_results(setup, custom):
                 "call_id": "provider-call",
                 "output": native_output,
             },
+            # The record holds the reply the CLI events show, so it is not behind them.
+            {
+                "type": "message",
+                "role": "assistant",
+                "id": "msg_1",
+                "content": [{"type": "output_text", "text": "done"}],
+            },
         ]
     )
     if custom:
@@ -3974,6 +3981,8 @@ def test_session_uses_native_call_identity_arguments_and_results(setup, custom):
         session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
         response = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "task"})
         assert response.status_code == 200, response.text
+        # The output is built from the session record: it holds the model's own call.
+        assert "provider-call" in [item.get("call_id") for item in response.json()["output"]]
         payload = json.loads(sandbox.files[f"{sandbox.directory}/input.json"])
         assert "--ephemeral" not in payload["command"]
         assert payload["invocation_id"] == "codex-smoke-a2"
@@ -4639,7 +4648,14 @@ def test_a_killed_run_whose_session_record_lacks_a_finished_mcp_call_keeps_the_c
 
 
 @pytest.mark.parametrize(
-    "case", ["record-ahead", "command-still-running", "completion-shown-twice", "another-shell-tool"]
+    "case",
+    [
+        "record-ahead",
+        "command-still-running",
+        "running-command-not-in-record",
+        "completion-shown-twice",
+        "another-shell-tool",
+    ],
 )
 def test_a_stopped_run_whose_session_record_holds_what_the_cli_shows_finished_keeps_the_models_calls(setup, case):
     agent, sandbox = setup
@@ -4650,6 +4666,11 @@ def test_a_stopped_run_whose_session_record_holds_what_the_cli_shows_finished_ke
         # The second command had not ended: it is not work the record lacks, and its call takes the output so far.
         events = [*events[:5], {"type": "item.updated", "item": events[4]["item"] | {"aggregated_output": "tw"}}]
         record = record[:5]
+    elif case == "running-command-not-in-record":
+        # The record lacks the call of a command that had not ended. Only finished work is counted, so the record is
+        # not behind, and there is no call to give the output so far.
+        events = [*events[:5], {"type": "item.updated", "item": events[4]["item"] | {"aggregated_output": "tw"}}]
+        record = record[:4]
     elif case == "completion-shown-twice":
         events = [*events, events[2]]  # One command under one display ID, not a third command.
     else:
