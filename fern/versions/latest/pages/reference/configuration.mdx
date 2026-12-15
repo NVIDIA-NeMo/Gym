@@ -514,10 +514,10 @@ Masking follows static config references to their source values, including share
 - **Clients in other processes:** on the launcher's host, a client that loads its config from the head server, such as `gym eval` started in another terminal, reads the token from a file under `~/.cache/nemo-gym/run-tokens/` (or the directory `NEMO_GYM_RUN_TOKEN_DIR` names) that only the launcher's user can read. The launcher writes the file once its head server holds its address, and the client keeps the token of the head server it loaded its config from. On another host, set `NEMO_GYM_RUN_TOKEN` in the client's environment, or set it before `gym env start` to give the run a token of your choice. An HTTP client other than Gym's sends the header itself.
 - **At startup:** with `require_run_token: true`, a server whose process has no token fails to start. The launcher refuses a reused venv (`skip_venv_if_present`) whose Gym does not send the token.
 
-The token never enters the config, so the head server never serves it. Docker, OpenSandbox, OpenShell, bwrap and Enroot sandboxes do not get the server's environment. The local and Apptainer providers leave the variable out of the environment they pass.
+The token never enters the config, so the head server never serves it. Docker, OpenSandbox, OpenShell and bwrap sandboxes do not get the server's environment. The local, Apptainer and Enroot providers leave the variable out of the environment they pass.
 
 <Warning>
-Code that the local or Apptainer provider runs shares the server's user, and its process table too unless Apptainer is started with `--containall`. So it can read the token from `/proc` or from the token file: those providers do not keep the token from sandboxed code.
+Code that the local or Apptainer provider runs shares the server's user, and its process table too unless Apptainer is started with `--containall`. So it can read the token from `/proc` or from the token file: those providers do not keep the token from sandboxed code. The same holds for any process a server starts on its own host with its environment, such as a grader that runs model-written code as a child process or a harness that an agent starts on the agent's host: it inherits the token.
 </Warning>
 
 ### Multi-Node Configuration

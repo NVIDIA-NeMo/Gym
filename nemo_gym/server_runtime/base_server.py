@@ -302,8 +302,8 @@ def run_session_secret(server_name: str) -> str:
     (``setup_webserver``) before uvicorn starts the workers, so every worker inherits it and reads the cookies and
     tokens another worker signed, as Environment Servers do with ``episode_token_secret``. A server that starts
     again makes a new one, which ends the sessions signed with the old. Every other process the server starts
-    inherits the variable too; the Apptainer and local sandbox providers leave it out of the environment they pass
-    to the code they run (``nemo_gym.core.run_session_secrets``).
+    inherits the variable too; the Apptainer, Enroot and local sandbox providers leave it out of the environment they
+    pass on (``nemo_gym.core.run_session_secrets``).
     """
     variable = RUN_SESSION_SECRET_ENV_PREFIX + hashlib.sha256(server_name.encode()).hexdigest()[:16].upper()
     secret = environ.get(variable)
@@ -652,10 +652,12 @@ class SimpleServer(BaseServer):
         Only the signing changes: the cookie keeps its name (``get_session_cookie_name()``).
 
         The run's secret keeps a sandbox from forging only where code in it cannot read the server's environment.
-        Docker, OpenSandbox, OpenShell, bwrap and Enroot sandboxes cannot, and the Apptainer and local providers
-        leave the secret out of the environment they pass. But code those two run has the server's user and, unless
-        Apptainer contains it (``--containall``), the host's process table, so they do not isolate the secret from
-        it: it can, for example, read a multi-worker server's secret from its workers' environment.
+        Docker, OpenSandbox, OpenShell and bwrap sandboxes cannot, and the Apptainer, Enroot and local providers
+        leave the secret out of the environment they pass on. But code the Apptainer and local providers run has the
+        server's user and, unless Apptainer contains it (``--containall``), the host's process table, so they do not
+        isolate the secret from it: it can, for example, read a multi-worker server's secret from its workers'
+        environment. Nor is it kept from any process the server starts with its own environment, such as a grader that
+        runs model-written code as a child process.
 
         An override must return the same secret in every worker of the server, because a cookie or token signed by
         one worker is read by another (session routing reads it to find the session's worker). And every cookie and
