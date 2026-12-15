@@ -82,7 +82,14 @@ if TYPE_CHECKING:
     from nemo_gym.agents.utils.sandbox_logs import SandboxLogsDir, copy_sandbox_directory
     from nemo_gym.agents.utils.sandbox_network import SandboxNetworkAccess, restrict_sandbox_network
     from nemo_gym.agents.utils.sandbox_observation import lifecycle_observation
-    from nemo_gym.agents.utils.sandbox_python import SandboxPlatform, SandboxPythonRuntime, probe_sandbox_platform
+    from nemo_gym.agents.utils.sandbox_python import (
+        SandboxPlatform,
+        SandboxPythonRuntime,
+        UnsupportedSandboxPlatformError,
+        download_pinned,
+        probe_sandbox_platform,
+        sandbox_cache_dir,
+    )
     from nemo_gym.agents.utils.sandbox_session import (
         HARNESS_COMMAND_NOT_STARTED,
         HARNESS_RUNNER_FAILED,
@@ -180,6 +187,7 @@ _PUBLIC_API = {
     "SandboxSession": "utils.sandbox_session",
     "SandboxSessionCheckpoint": "utils.sandbox_session",
     "SimpleResponsesAPIAgent": "base_responses_api_agent",
+    "UnsupportedSandboxPlatformError": "utils.sandbox_python",
     "abandon_launch": "utils.supervisor_client",
     "agent_outcome_credentials_rejected": "agent_outcome",
     "agent_outcome_policy": "agent_outcome",
@@ -190,6 +198,7 @@ _PUBLIC_API = {
     "check_sandbox_access_env": "utils.sandbox_env",
     "confirmed_policy_response_timeout": "agent_outcome",
     "copy_sandbox_directory": "utils.sandbox_logs",
+    "download_pinned": "utils.sandbox_python",
     "queued_policy_response_timeout": "agent_outcome",
     "report_rejected_request": "agent_outcome",
     "reported_agent_outcome": "agent_outcome",
@@ -209,6 +218,7 @@ _PUBLIC_API = {
     "restrict_sandbox_network": "utils.sandbox_network",
     "restricted_network_policy": "agent_tools",
     "run_with_checkpoint_pauses": "utils.run_with_checkpoint_pauses",
+    "sandbox_cache_dir": "utils.sandbox_python",
     "sandbox_server_url": "agent_tools",
     "seed_mcp_servers": "agent_tools",
     "shell_assignments": "utils.sandbox_session",
