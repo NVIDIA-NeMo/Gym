@@ -293,6 +293,7 @@ From: debian:trixie
     # every rollout run in it.
     # The snapshot pins the full closure; prevent transitive upstream orjson installs.
     $PIP --no-deps -r "$EFFECTIVE"
+    python /opt/gdpval/verify_gdpval_sandbox.py --dependencies-only
 
     # Fail loud if the pinned install did not land what the prompt advertises.
     # Import names differ from distribution names, hence the explicit mapping.

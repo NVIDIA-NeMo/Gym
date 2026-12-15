@@ -277,6 +277,8 @@ echo "[gdpval sandbox] installing $(wc -l < "$EFFECTIVE") pins on $ARCH"
 $PIP --no-deps -r "$EFFECTIVE"
 EOF
 
+RUN python /opt/gdpval/verify_gdpval_sandbox.py --dependencies-only
+
 # Fail loud if the pinned install did not land what the prompt advertises.
 # Import names differ from distribution names, hence the explicit mapping.
 RUN python - <<'PYCHECK'
