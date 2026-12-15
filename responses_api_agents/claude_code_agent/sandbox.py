@@ -8,6 +8,7 @@ import json
 import logging
 import tarfile
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from shlex import quote
@@ -20,6 +21,7 @@ from nemo_gym.agents import (
     AgentSessionState,
     SandboxCommand,
     SandboxSession,
+    copy_sandbox_directory,
     shell_assignments,
     stage_skills,
 )
@@ -118,6 +120,9 @@ class ClaudeCodeSandboxSession(AgentSessionState):
     sandbox_id: str | None = None
     task: asyncio.Task[NeMoGymResponse] | None = None
     activation_request: NeMoGymResponseCreateParamsNonStreaming | None = None
+    logs_dir: str | None = None
+    # The time SandboxSession allows artifact capture (its close timeout), so the optional copy fits inside it.
+    capture_budget_s: float | None = None
     runtime_info: HarnessProcessInfo | None = None
     observations: AgentObservationBundle | None = None
     stderr: str = ""
@@ -142,6 +147,8 @@ class ClaudeCodeSandboxSession(AgentSessionState):
 
     async def close(self, timeout: float) -> None:
         """Join captured-artifact parsing before returning observations, within a bound."""
+        if self.capture_budget_s is None:
+            self.capture_budget_s = timeout
         await self.session.close(timeout=timeout)
         # Captured artifacts are parsed by the activation after execute() returns.
         # Cancelling that step would discard evidence that close has already retained.
@@ -167,6 +174,7 @@ class ClaudeCodeSandboxSession(AgentSessionState):
         self, payload: dict[str, JsonValue], *, timeout: float, close_timeout: float
     ) -> ClaudeCodeArtifacts:
         """Execute through the common lifecycle, retaining artifacts on failure."""
+        self.capture_budget_s = close_timeout
         artifacts = await self.session.execute(
             stage_activation=lambda: self.stage_activation(payload),
             collect=self.collect_artifacts,
@@ -199,9 +207,26 @@ class ClaudeCodeSandboxSession(AgentSessionState):
             stdin = f"{directory}/prompt.txt"
             await upload_text(self.session.sandbox, path=stdin, text=prompt)
         events = f"{directory}/events.jsonl"
-        command = payload["command"]
+        command, env = payload["command"], payload["env"]
+        access = self.request.sandbox_access
+        access_env = access.env if access else {}
+        # env(1) sets the entries for the CLI alone. The seed has refused an entry whose name is not a shell variable
+        # name. An entry replaces a variable of the same name of the sandbox. No entry becomes a variable of the
+        # runner's shell, where one named like a runner parameter, such as ``command``, would replace it. The names
+        # in ``env`` are left out, so the adapter's own variables keep their values, and so is PWD, which the
+        # runner's ``cd`` sets.
+        assignments = [f"{key}={value}" for key, value in access_env.items() if key not in env and key != "PWD"]
+        if assignments:
+            if "PATH" in env:
+                # The runner searches the PATH of its shell for env(1). That PATH stays the sandbox's, and env(1)
+                # sets the adapter's PATH for the CLI.
+                assignments.append(f"PATH={env['PATH']}")
+                env = {key: value for key, value in env.items() if key != "PATH"}
+            command = ["env", *assignments, *command]
         required_mcp_servers = payload.pop("required_mcp_servers")
         if required_mcp_servers:
+            # The check starts env(1), not env(1) the check, so the entries still reach the CLI alone. env(1) then
+            # replaces itself with the CLI, which is the process the check stops.
             script = f"{directory}/{REQUIRE_MCP_SERVERS_SCRIPT.name}"
             await self.session.sandbox.upload(REQUIRE_MCP_SERVERS_SCRIPT, script)
             command = ["bash", script, events, *required_mcp_servers, "--", *command]
@@ -209,7 +234,7 @@ class ClaudeCodeSandboxSession(AgentSessionState):
         params = {
             "cwd": payload["cwd"],
             "command": command,
-            "env": payload["env"],
+            "env": env,
             "stdin": stdin,
             "stdout": events,
             "stderr": f"{directory}/stderr.log",
@@ -219,6 +244,7 @@ class ClaudeCodeSandboxSession(AgentSessionState):
 
     async def collect_artifacts(self) -> ClaudeCodeArtifacts:
         """Copy dedicated stdout and transcripts after confirmed harness termination."""
+        started = time.monotonic()
         try:
             self.stderr = (await self.read_text("stderr.log"))[-16000:]
         except Exception:
@@ -248,4 +274,15 @@ class ClaudeCodeSandboxSession(AgentSessionState):
                 transcripts = await asyncio.to_thread(local.read_bytes)
         except Exception:
             LOG.warning("Could not collect Claude native transcripts", exc_info=True)
+        # The optional copy of Claude Code's transcripts (CLAUDE_CONFIG_DIR/projects) goes last and ends before the
+        # capture budget does, so a slow copy cannot cost the events or the transcripts.
+        if self.logs_dir:
+            left = None if self.capture_budget_s is None else started + self.capture_budget_s - time.monotonic()
+            await copy_sandbox_directory(
+                self.session.sandbox,
+                f"{directory}/config/projects",
+                f"{self.logs_dir}/sessions/projects",
+                time_left_s=left,
+                name="Claude Code transcripts",
+            )
         return ClaudeCodeArtifacts(events=events, transcripts=transcripts)

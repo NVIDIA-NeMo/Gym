@@ -246,7 +246,7 @@ def _model_visible_tool_calls(
     ]
 
 
-def _has_conversation_branches(events: Iterable[dict[str, Any]]) -> bool:
+def has_conversation_branches(events: Iterable[dict[str, Any]]) -> bool:
     children: dict[str, int] = {}
     for event in events:
         parent_id = event.get("parentId")
@@ -312,7 +312,7 @@ def build_openclaw_observations(
         ]
         bundle.gaps = [gap for gap in bundle.gaps if gap.code != "model_call_ownership_unavailable"]
 
-    if _has_conversation_branches(events):
+    if has_conversation_branches(events):
         bundle.gaps.append(
             ObservationGap(
                 code="agent_conversation_branching_unavailable",
