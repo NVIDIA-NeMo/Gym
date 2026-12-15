@@ -198,6 +198,8 @@ def activation_state(tool_accesses, *, timed_out=False, return_code=0):
             workdir="/app",
             artifacts=None,
             cleanup={"timed_out": timed_out, "return_code": return_code, "cleanup_confirmed": True},
+            # No rollout stop ended the activation: a timeout here is the agent's own deadline.
+            expired=False,
         ),
     )
 
@@ -348,6 +350,35 @@ async def test_a_timeout_after_an_init_event_without_a_required_server_fails_the
     assert (sandbox.outcome, sandbox.error_type) == ("timeout", "required_mcp_server_unavailable")
 
 
+@pytest.mark.asyncio
+async def test_a_context_overflow_without_a_required_server_fails_the_turn(monkeypatch):
+    # A request above the context window alone ends the turn incomplete, to be graded on its partial work. Here the
+    # model worked without the required tool, so that work must not be graded either.
+    overflow = {
+        "type": "result",
+        "subtype": "success",
+        "is_error": True,
+        "result": "Prompt is too long",
+        "terminal_reason": "prompt_too_long",
+        "api_error_status": 400,
+    }
+    state = activation_state([mcp_grant()])
+    mock_execute(monkeypatch, events(init_event(magic="failed"), ANSWER, overflow))
+    with pytest.raises(HTTPException) as error:
+        await respond(agent(), state)
+    assert error.value.status_code == 502
+    assert "magic (failed)" in error.value.detail
+    sandbox = next(record for record in state.observations.records if record.kind == "sandbox")
+    assert (sandbox.outcome, sandbox.error_type) == ("failed", "required_mcp_server_unavailable")
+    # With the server connected, the same turn keeps main's outcome.
+    state = activation_state([mcp_grant()])
+    mock_execute(monkeypatch, events(init_event(magic="connected"), ANSWER, overflow))
+    response = await respond(agent(), state)
+    assert response.status == "incomplete"
+    sandbox = next(record for record in state.observations.records if record.kind == "sandbox")
+    assert sandbox.error_type == "context_limit"
+
+
 def test_parsing_keeps_the_statuses_of_the_first_init_event():
     raw = events(
         {"type": "system", "subtype": "ui_invalidate"},
@@ -365,7 +396,16 @@ def test_parsing_keeps_the_statuses_of_the_first_init_event():
 # The init-event check inside the sandbox, run with the shared bash runner as the sandbox runs it
 
 
-def staged_command(tmp_path: Path, code: str, required: list[str], *, prompt: str | None = None) -> list[str]:
+def staged_command(
+    tmp_path: Path,
+    code: str,
+    required: list[str],
+    *,
+    prompt: str | None = None,
+    access_env: dict[str, str] | None = None,
+) -> list[str]:
+    """Stage a stub CLI with ``required`` MCP servers. ``access_env`` is the borrowed sandbox's SandboxAccess.env."""
+
     async def upload(source, target):
         Path(target).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
@@ -373,8 +413,10 @@ def staged_command(tmp_path: Path, code: str, required: list[str], *, prompt: st
     shutil.copyfile(HARNESS_RUNNER_SCRIPT, tmp_path / HARNESS_RUNNER_FILE)
     child = tmp_path / "child.py"
     child.write_text(code)
+    request = seed()
+    request.sandbox_access.env = access_env or {}
     state = adapter.ClaudeCodeSandboxSession(
-        request=seed(),
+        request=request,
         runtime="/runtime",
         session=SimpleNamespace(session_dir=str(tmp_path), sandbox=SimpleNamespace(upload=upload)),
     )
@@ -442,6 +484,23 @@ def test_the_check_stops_the_cli_when_a_required_server_did_not_connect(tmp_path
     _, metadata = parse_stream_json(raw)
     assert metadata["mcp_servers"] == {"magic": "connected", "search": "failed"}
     assert "Required MCP server search is failed; stopping Claude Code" in (tmp_path / "stderr.log").read_text()
+
+
+@needs_bash
+def test_the_check_stops_a_cli_started_with_sandbox_access_env_entries(tmp_path):
+    # The check starts env(1), which sets the entries and becomes the CLI: the entries reach the CLI alone, and the
+    # process the check stops is the CLI itself.
+    code = "import os\nos.write(1, os.environ['TASK_TOKEN'].encode() + b'\\n')\n" + stub_cli(
+        compact(init_event(magic="failed"))
+    )
+    command = staged_command(tmp_path, code, ["magic"], access_env={"TASK_TOKEN": "x"})
+    check = f"bash {tmp_path}/require_mcp_servers.sh {tmp_path}/events.jsonl magic"
+    assert f"command=({check} -- env TASK_TOKEN=x " in (tmp_path / "params.sh").read_text()
+    completed, elapsed = run_staged(command)
+    assert completed.returncode != 0
+    assert elapsed < 10
+    assert (tmp_path / "events.jsonl").read_text().startswith("x\n")
+    assert "Required MCP server magic is failed; stopping Claude Code" in (tmp_path / "stderr.log").read_text()
 
 
 @needs_bash
