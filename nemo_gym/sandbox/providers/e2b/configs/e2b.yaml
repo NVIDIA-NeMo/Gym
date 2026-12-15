@@ -80,8 +80,15 @@ sandbox:
       restore_login_env: false
       # Secure the sandbox envd service with an access token.
       secure: true
-      # Permit outbound internet access. Set false for offline/untrusted workloads.
-      allow_internet_access: true
+      # The egress rule of a sandbox whose provider_options names no network_policy. model_only denies all
+      # outbound traffic but the hosts of the run's model servers and allowed_hosts; no_network and hosts_only
+      # allow only allowed_hosts; inherit is unrestricted egress.
+      network_rule: model_only
+      allowed_hosts: []
+      # E2B's own switch for outbound access. null leaves egress to network_rule. Set, it takes priority over
+      # the rule: true is unrestricted egress, false denies all of it. A `network` of your own (below) is used
+      # as written in place of the rule.
+      allow_internet_access: null
       # Outbound traffic rules (CIDRs, IPs or hostnames). deny_out 0.0.0.0/0
       # with an allow_out list permits only the listed hosts, e.g.:
       #   network:

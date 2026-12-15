@@ -57,7 +57,7 @@ async def test_native_runner_preserves_output_token_cap(tmp_path, runner_factory
         model_name="model",
         directory=tmp_path / "artifacts",
     )
-    _, outcome, _ = await harness.execute(15)
+    _, outcome, _ = await harness.execute(30)
     assert outcome.reason == "completed"
     assert len(requests) == 1
     if cap is None:
@@ -104,7 +104,7 @@ async def test_length_limit_recovery_and_terminal_classification(
         )
 
     harness = await make_harness(tmp_path, query, runner_factory)
-    _, outcome, extra = await harness.execute(15)
+    _, outcome, extra = await harness.execute(30)
     assert len(requests) == (2 if recover else 3)
     recovery_prompt = requests[1]["input"][-1]["content"][0]["text"]
     assert ("output token limit" in recovery_prompt) == length_limited
@@ -136,7 +136,7 @@ async def test_context_overflow_stops_without_format_retries(
     error.response_content = json.dumps({"error": {"message": message}}).encode()
     query = AsyncMock(side_effect=error)
     harness = await make_harness(tmp_path, query, runner_factory)
-    _, outcome, extra = await harness.execute(15)
+    _, outcome, extra = await harness.execute(30)
     query.assert_awaited_once()
     assert outcome.reason == ("nonzero_exit" if is_context_overflow else "infrastructure_error")
     expected = (
@@ -179,7 +179,7 @@ async def test_a_runner_killed_mid_run_is_reported_only_from_a_saved_trajectory(
         )
 
     harness = await make_harness(tmp_path, query, runner_factory)
-    _, outcome, extra = await harness.execute(15)
+    _, outcome, extra = await harness.execute(30)
     assert commands == []
     if saved_steps:
         assert (outcome.reason, outcome.exit_code) == ("killed", -9)

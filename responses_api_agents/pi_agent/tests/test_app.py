@@ -220,7 +220,7 @@ class TestLocalRuntimeSetup:
         ):
 
             async def launch(*args, **kwargs):
-                install.assert_called_once_with("0.80.2")
+                install.assert_called_once_with("0.80.2", command=["pi"], env={})
                 return processes.pop()
 
             spawn.side_effect = launch
@@ -236,7 +236,7 @@ class TestLocalRuntimeSetup:
                     NeMoGymResponseCreateParamsNonStreaming(input="second"),
                 ),
             )
-            install.assert_called_once_with("0.80.2")
+            install.assert_called_once_with("0.80.2", command=["pi"], env={})
             assert spawn.await_count == 2
             assert all(response.output[0].content[0].text == "done" for response in responses)
 
@@ -260,7 +260,7 @@ class TestLocalRuntimeSetup:
         started = asyncio.Event()
         release = asyncio.Event()
 
-        async def install(*args):
+        async def install(*args, **kwargs):
             started.set()
             await release.wait()
 
@@ -352,6 +352,24 @@ class TestParsePiEvents:
         )
         # Pi writes cacheRead=0 when the backend reported no cache details, so zero is not a measurement.
         assert parse_pi_events(lines)[1]["cached_tokens"] == expected
+
+    def test_compaction_summary_call_usage_is_counted(self) -> None:
+        """Pi reports a compaction's summary call in ``compaction_end``, not in an assistant message."""
+        reply = _msg_end(
+            "assistant", [{"type": "text", "text": "ok"}], usage={"input": 10, "output": 1, "cacheRead": 5}
+        )
+        summary = {"summary": "s", "usage": {"input": 100, "output": 20, "cacheRead": 0, "totalTokens": 120}}
+        lines = [
+            reply,
+            json.dumps({"type": "compaction_end", "reason": "threshold", "result": summary, "aborted": False}),
+            # A compaction that failed or was aborted made no call Pi reports.
+            json.dumps({"type": "compaction_end", "reason": "overflow", "errorMessage": "503", "aborted": False}),
+            json.dumps({"type": "compaction_end", "reason": "threshold", "result": {"summary": "s"}}),
+            reply,
+        ]
+        _, usage = parse_pi_events("\n".join(lines))
+        # The summary call's zero cacheRead leaves the cached tokens of the other calls as they are.
+        assert usage == {"input_tokens": 130, "output_tokens": 22, "cached_tokens": 10}
 
     def test_user_messages_ignored(self) -> None:
         line = _msg_end("user", [{"type": "text", "text": "hi"}])
@@ -840,7 +858,7 @@ class TestConfigYaml:
         assert config.resources_server is None
         assert config.model_server == ModelServerRef(type="responses_api_models", name="policy_model")
         assert config.num_workers == 1
-        assert config.pi_version == "0.80.2"
+        assert config.pi_version == "1.5.2"
 
 
 @pytest.mark.parametrize(

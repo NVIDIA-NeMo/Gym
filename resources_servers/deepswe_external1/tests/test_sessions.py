@@ -447,6 +447,8 @@ async def test_setup_failure_keeps_real_sandbox_owned_until_cleanup(
     monkeypatch.setattr(module, "get_global_config_dict", lambda: {})
     monkeypatch.setattr(module, "resolve_provider_config", lambda *_args: provider)
     monkeypatch.setattr(module, "resolve_provider_metadata", lambda *_args: {})
+    # The agent sandbox is made on the provider every task sandbox shares.
+    monkeypatch.setattr(DeepsweExternal1ResourcesServer, "shared_provider", lambda self: provider)
 
     async def run() -> None:
         if phase == "agent":
@@ -471,8 +473,10 @@ async def test_setup_failure_keeps_real_sandbox_owned_until_cleanup(
         assert "resources-session" not in owned
     else:
         if phase == "agent":
-            with pytest.raises(RuntimeError, match="stop failed"):
+            # The setup's own error is raised, with the failed rollback stop as its context.
+            with pytest.raises(RuntimeError, match="setup failed") as raised:
                 await run()
+            assert "stop failed" in repr(raised.value.__context__)
         else:
             body = DeepsweExternal1VerifyRequest.model_validate(verify_body(task))
             response = await server.verify(request, body)

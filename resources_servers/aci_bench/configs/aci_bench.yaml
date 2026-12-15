@@ -1,0 +1,39 @@
+aci_bench_resources_server:
+  resources_servers:
+    aci_bench:
+      entrypoint: app.py
+      # The jury. Each judge rates accuracy, completeness and clarity from 1 to 5; the score is the mean of all
+      # ratings. A config that uses this server defines these model servers.
+      judges:
+      - type: responses_api_models
+        name: aci_bench_judge_gpt
+      - type: responses_api_models
+        name: aci_bench_judge_llama
+      - type: responses_api_models
+        name: aci_bench_judge_claude
+      judge_chat_completion_params:
+        messages: []
+        temperature: 0.0
+        max_tokens: 4096
+      judge_endpoint_max_concurrency: 64
+      judge_max_attempts: 3
+      judge_timeout_seconds: 300
+      datasets:
+      - name: example
+        type: example
+        jsonl_fpath: resources_servers/aci_bench/data/example.jsonl
+      domain: knowledge
+      verified: false
+      description: Clinical notes written from doctor-patient dialogues, rated by an LLM jury against a reference note
+      value: Measure how accurately, completely and clearly a model documents a clinical visit
+
+aci_bench_agent:
+  responses_api_agents:
+    simple_agent:
+      entrypoint: app.py
+      resources_server:
+        type: resources_servers
+        name: aci_bench_resources_server
+      model_server:
+        type: responses_api_models
+        name: policy_model

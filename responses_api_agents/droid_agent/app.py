@@ -29,7 +29,6 @@ from fastapi import FastAPI, HTTPException, Request
 from pydantic import ConfigDict, Field
 
 from nemo_gym.agents import (
-    AGENT_OUTCOME_METADATA_KEY,
     AGENT_TIMEOUT_METADATA_KEY,
     HARNESS_RUNNER_FILE,
     HARNESS_RUNNER_SCRIPT,
@@ -532,9 +531,7 @@ class DroidAgent(SimpleResponsesAPIAgent):
         )
         response = self.report_rollout_stop(response, state.session)
         if reason == "context_limit":
-            # report_outcome describes failed responses only; the stop still tells the environment its cause.
-            outcome = AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT).model_dump_json(exclude_none=True)
-            return response.model_copy(update={"metadata": {**response.metadata, AGENT_OUTCOME_METADATA_KEY: outcome}})
+            return self.report_context_limit(response)
         return self.report_outcome(response, {"error": run.error})
 
     async def responses(
