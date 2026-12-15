@@ -145,6 +145,21 @@ class OpenHandsAgentConfig(BaseResponsesAPIAgentConfig):
             "a tool call or a run limit can still end the run without submitting."
         ),
     )
+    include_default_tools: Optional[list[str]] = Field(
+        default=None,
+        description=(
+            "Override OpenHands' default built-in tools (e.g. [] to disable FinishTool and ThinkTool so the final "
+            "answer is delivered as a plain assistant message, matching Surge's GDP.pdf v1.1 harness). When None, "
+            "uses ['ThinkTool'] if finish_tool_names is set, otherwise ['FinishTool', 'ThinkTool']."
+        ),
+    )
+    send_reasoning_content: bool = Field(
+        default=False,
+        description=(
+            "Register the configured model in OpenHands' SEND_REASONING_CONTENT_MODELS allowlist so earlier turns' "
+            "reasoning_content is replayed on OpenAI-compatible Chat Completions routes."
+        ),
+    )
     # OpenHands stops every MCP tool call after its own fixed 300 seconds (MCP_TOOL_TIMEOUT_SECONDS), whatever the
     # server's timeout is, so a longer deadline could not take effect.
     mcp_tool_timeout_seconds: float = Field(
@@ -424,6 +439,8 @@ class OpenHandsAgent(SimpleResponsesAPIAgent):
                 if isinstance(access, MCPToolAccess)
             },
             "finish_tool_names": self.config.finish_tool_names,
+            "include_default_tools": self.config.include_default_tools,
+            "send_reasoning_content": self.config.send_reasoning_content,
             "state_dir": state.path("state"),
             "events_path": state.path("events.jsonl"),
             "result_path": state.path("result.json"),

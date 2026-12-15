@@ -188,6 +188,19 @@ def main(argv: list[str]) -> int:
         from openhands.tools.terminal import TerminalTool
 
         result["openhands_version"] = openhands.sdk.__version__
+        if config.get("send_reasoning_content"):
+            try:
+                from openhands.sdk.llm.utils import model_features as _model_features
+
+                allowlist = getattr(_model_features, "SEND_REASONING_CONTENT_MODELS", None)
+                if isinstance(allowlist, list):
+                    model_id = str(config["llm"].get("model", ""))
+                    canonical = str(config["llm"].get("model_canonical_name") or "")
+                    for candidate in (model_id, model_id.removeprefix("openai/"), canonical):
+                        if candidate and candidate not in allowlist:
+                            allowlist.append(candidate)
+            except Exception as error:
+                print(f"OpenHands send_reasoning_content registration skipped: {error!r}", file=sys.stderr)
         llm = LLM(**config["llm"])
         # The subprocess terminal keeps every tool shell a child of this process. The tmux backend would start a
         # tmux server that daemonizes out of the supervised process group and outlives the run.
@@ -208,12 +221,15 @@ def main(argv: list[str]) -> int:
         )
         servers = config.get("mcp_servers") or {}
         check_required_mcp(servers, finish_tool_names=finish_tool_names)
+        include_default_tools = config.get("include_default_tools")
+        if include_default_tools is None:
+            include_default_tools = ["ThinkTool"] if finish_tool_names else ["FinishTool", "ThinkTool"]
         agent = Agent(
             llm=llm,
             tools=tools,
             mcp_config=mcp_config(servers),
             # With task finish tools, OpenHands' own finish would end the run without submitting the work.
-            include_default_tools=["ThinkTool"] if finish_tool_names else ["FinishTool", "ThinkTool"],
+            include_default_tools=include_default_tools,
             agent_context=AgentContext(system_message_suffix=config.get("system_message_suffix")),
             system_prompt_kwargs={"cli_mode": True},
             condenser=condenser,

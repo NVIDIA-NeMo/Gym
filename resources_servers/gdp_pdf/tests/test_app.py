@@ -55,9 +55,11 @@ from resources_servers.gdp_pdf.app import (
     GdpPdfResourcesServer,
     GdpPdfVerifyRequest,
     ParseError,
+    _build_surge_batch_schema,
     _criterion_passes,
     _extract_generated_answer,
     _parse_criterion_result,
+    _parse_surge_batch_result,
     _reasoning_penalty,
     _reasoning_tokens,
 )
@@ -1177,3 +1179,71 @@ class TestReasoningPenalty:
         body = body.model_copy(update={"response": _with_reasoning("wrong", "x", usage_tokens=1000)})
         result = await srv.verify(body)
         assert result.reward == approx(-0.1)
+
+
+class TestSurgeBatchJudge:
+    def test_parse_surge_batch_result_valid_and_fenced(self) -> None:
+        raw = '```json\n{"c001": {"score": "YES", "reasoning": "Matches $71.5B."}, "c002": {"score": "no", "reasoning": "Missing NIM."}}\n```'
+        parsed = _parse_surge_batch_result(raw, ["c001", "c002"])
+        assert parsed == {
+            "c001": (True, "yes", "Matches $71.5B."),
+            "c002": (False, "no", "Missing NIM."),
+        }
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "not json",
+            '{"c001": {"score": "yes", "reasoning": "ok"}}',
+            '{"c001": {"score": "1", "reasoning": "ok"}, "c002": {"score": "no", "reasoning": "no"}}',
+            '{"c001": {"score": "yes", "reasoning": 123}, "c002": {"score": "no", "reasoning": "no"}}',
+        ],
+    )
+    def test_parse_surge_batch_result_rejects_invalid(self, raw: str) -> None:
+        with raises(ParseError):
+            _parse_surge_batch_result(raw, ["c001", "c002"])
+
+    @pytest.mark.asyncio
+    async def test_surge_batch_scores_all_criteria_in_one_call_without_task_prompt(
+        self, config: GdpPdfConfig
+    ) -> None:
+        surge_cfg = config.model_copy(
+            update={
+                "judge_mode": "surge_batch",
+                "judge_prompt_template_fpath": str(SERVER_DIR / "prompt_templates/judge_surge.txt"),
+            }
+        )
+        srv = GdpPdfResourcesServer(config=surge_cfg, server_client=MagicMock(spec=ServerClient))
+        verdict = json.dumps(
+            {
+                "c001": {"score": "yes", "reasoning": "States $5M cap."},
+                "c002": {"score": "no", "reasoning": "Omits carve-out."},
+            }
+        )
+        _mock_judge(srv, verdict)
+        body = _verify_request(
+            "The indemnity cap is $5M.",
+            criteria=[
+                {"index": 0, "criterion": "States the $5M cap."},
+                {"index": 1, "criterion": "Mentions the fraud carve-out."},
+            ],
+        )
+        result = await srv.verify(body)
+        assert srv.server_client.post.await_count == 1
+        sent_params = srv.server_client.post.await_args.kwargs["json"]
+        prompt_sent = sent_params.messages[0]["content"]
+        assert "The indemnity cap is $5M." in prompt_sent
+        assert "c001: States the $5M cap." in prompt_sent
+        assert "c002: Mentions the fraud carve-out." in prompt_sent
+        assert PROMPT not in prompt_sent
+        assert sent_params.response_format["json_schema"]["schema"] == _build_surge_batch_schema(["c001", "c002"])
+        assert result.num_criteria == 2
+        assert result.num_criteria_passed == 1
+        assert result.mean_criterion_pass == approx(0.5)
+        assert result.all_pass == 0.0
+        assert result.reward == approx(0.5)
+        assert [e.passed for e in result.criterion_evaluations] == [True, False]
+        assert [e.score for e in result.criterion_evaluations] == ["yes", "no"]
+        assert result.criterion_evaluations[0].response is not None
+        assert result.criterion_evaluations[1].response is None
+

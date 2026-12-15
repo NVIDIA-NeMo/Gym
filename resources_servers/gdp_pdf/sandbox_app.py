@@ -47,6 +47,8 @@ class GdpPdfSandboxConfig(GdpPdfConfig):
     sandbox_provider: str
     sandbox_image: str
     sandbox_config: SandboxConfig = Field(default_factory=lambda: SandboxConfig(ttl_s=14400))
+    sandbox_workdir: str = WORKDIR
+    sandbox_document_filename: str = "document.pdf"
     documents_base_dir: str = "resources_servers/gdp_pdf/data"
     allow_unisolated_sandbox: bool = False
     # model_only requests egress to the model server's host. inherit keeps the provider's network.
@@ -67,12 +69,13 @@ class GdpPdfSandboxResourcesServer(GdpPdfResourcesServer):
             raise ValueError("GDP.pdf sandboxes require ttl_s for abandoned episodes")
         # The seed of each session that holds a lent sandbox or is starting one.
         self._seeds: dict[str, ResourcesSeedSessionRequest] = {}
+        self._document_path = f"{self.config.sandbox_workdir.rstrip('/')}/{self.config.sandbox_document_filename}"
         model_server = self.config.sandbox_model_server
         self._sandboxes = LentSandboxes(
             self.config.sandbox_provider,
             self.config.sandbox_config,
             image=self.config.sandbox_image,
-            workdir=WORKDIR,
+            workdir=self.config.sandbox_workdir,
             network_access=self.config.sandbox_network_access,
             model_server=model_server.name if model_server is not None else None,
         )
@@ -177,7 +180,7 @@ class GdpPdfSandboxResourcesServer(GdpPdfResourcesServer):
                         resolve_provider_config(self.config.sandbox_provider, get_global_config_dict())
                     )
                     # Only the source document enters the sandbox: no rubric, reference answer or host mounts.
-                    files = {DOCUMENT_PATH: await asyncio.to_thread(pdf.read_bytes)}
+                    files = {self._document_path: await asyncio.to_thread(pdf.read_bytes)}
                     access = await self._sandboxes.lend(session_id, body.task_id, files=files)
                 except BaseException:
                     del self._seeds[session_id]

@@ -434,3 +434,12 @@ def test_a_successful_task_finish_ends_the_run_and_hides_openhands_finish(tmp_pa
         "running",
         "finished",
     ]
+
+
+def test_explicit_empty_include_default_tools_disables_finish_and_think(tmp_path, stub):
+    process, _ = start(tmp_path, stub, "finish", include_default_tools=[])
+    assert process.wait(timeout=60) == 0
+    log = notes(tmp_path)
+    agent = next(entry["agent"] for entry in log if "agent" in entry)
+    assert agent["include_default_tools"] == []
+

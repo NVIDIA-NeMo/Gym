@@ -1,0 +1,19 @@
+Read this json object:
+{{
+  response: {response},
+  criteria: each criterion listed below,
+}}
+
+Score the response based on each criterion.
+If the response perfectly satisfies the criterion, give it a score of "yes".
+If it does not satisfy the criterion at all, give it a score of "no".
+For each criterion, return the score and rationale in a JSON object mapping each criterion key (e.g. "c001") to an object with two keys, 'score' and 'reasoning'.
+'score' should be a string that's either "no" or "yes".
+'reasoning' should be a description of why you gave the response that score.
+
+Here are some examples of how to score a response:
+{{ "score": "yes", "reasoning": "The response is a perfect match for the criteria." }}
+{{ "score": "no", "reasoning": "The response does not satisfy the criteria at all." }}
+Unlike these examples, when you create a rationale, be specific and detailed. Give reasons specific to this response and criteria. Don't be generic.
+
+{criteria}

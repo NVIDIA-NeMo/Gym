@@ -94,6 +94,12 @@ from nemo_gym.verification import (
 # (1 - mixed_reward_alpha) * fraction passed + mixed_reward_alpha * all-pass.
 RewardMode = Literal["mean_criteria", "strict_pass", "mixed"]
 
+# How rubric criteria are judged:
+# - per_criterion: one judge call per criterion with task_prompt (Gym / AA default).
+# - surge_batch: one judge call scoring all criteria in a single JSON object (yes/no + reasoning),
+#   given only the final response and criteria (no task prompt), matching Surge AI's GDP.pdf v1.1 harness.
+JudgeMode = Literal["per_criterion", "surge_batch"]
+
 
 class GdpPdfConfig(BaseResourcesServerConfig):
     name: str = "gdp_pdf"
@@ -108,6 +114,7 @@ class GdpPdfConfig(BaseResourcesServerConfig):
     judge_chat_create_params: NeMoGymChatCompletionCreateParamsNonStreaming
 
     judge_prompt_template_fpath: str = "prompt_templates/judge.txt"
+    judge_mode: JudgeMode = "per_criterion"
 
     # Training reward. Evaluation keeps the default; all_pass and mean_criterion_pass are
     # reported in every mode.
@@ -301,6 +308,64 @@ def _criterion_passes(score: Decimal) -> bool:
     return score.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP) >= 1
 
 
+def _build_surge_batch_schema(keys: List[str]) -> dict[str, Any]:
+    """Strict JSON schema for Surge v1.1 single-call rubric grading (c001..cNNN -> {score, reasoning})."""
+    item_schema = {
+        "type": "object",
+        "required": ["score", "reasoning"],
+        "properties": {
+            "score": {
+                "type": "string",
+                "enum": ["yes", "no"],
+                "description": "Binary verdict: 'yes' (perfectly satisfies) or 'no' (does not satisfy)",
+            },
+            "reasoning": {
+                "type": "string",
+                "description": "Specific, detailed rationale for the verdict",
+            },
+        },
+        "additionalProperties": False,
+    }
+    return {
+        "type": "object",
+        "required": list(keys),
+        "properties": {key: item_schema for key in keys},
+        "additionalProperties": False,
+    }
+
+
+def _parse_surge_batch_result(raw_text: str, keys: List[str]) -> dict[str, tuple[bool, str, str]]:
+    """Strict parse of Surge v1.1 batch judge output. Returns ``{key: (passed, score, reasoning)}``."""
+    cleaned = _FENCE_CLOSE_RE.sub("", _FENCE_OPEN_RE.sub("", raw_text.strip()))
+    try:
+        payload = json.loads(cleaned)
+    except json.JSONDecodeError as e:
+        raise ParseError(f"Invalid JSON: {e}") from e
+
+    if not isinstance(payload, dict):
+        raise ParseError("Surge batch judge output must be a JSON object")
+
+    parsed: dict[str, tuple[bool, str, str]] = {}
+    for key in keys:
+        if key not in payload:
+            raise ParseError(f"Surge batch judge output missing criterion key {key!r}")
+        entry = payload[key]
+        if not isinstance(entry, dict):
+            raise ParseError(f"Criterion {key!r} verdict must be a JSON object")
+        raw_score = entry.get("score")
+        reasoning = entry.get("reasoning")
+        if not isinstance(raw_score, str):
+            raise ParseError(f"Criterion {key!r} 'score' must be a string ('yes' or 'no')")
+        norm_score = raw_score.strip().lower()
+        if norm_score not in ("yes", "no"):
+            raise ParseError(f"Criterion {key!r} 'score' must be 'yes' or 'no', got {raw_score!r}")
+        if not isinstance(reasoning, str):
+            raise ParseError(f"Criterion {key!r} 'reasoning' must be a string")
+        parsed[key] = (norm_score == "yes", norm_score, reasoning)
+
+    return parsed
+
+
 # ---------------------------------------------------------------------------
 # Server
 # ---------------------------------------------------------------------------
@@ -339,13 +404,18 @@ class GdpPdfResourcesServer(SimpleResourcesServer):
         task_prompt = str(meta.get("prompt", ""))
 
         async def grade() -> GdpPdfVerifyResponse:
-            evaluations = await asyncio.gather(
-                *(
-                    self._judge_criterion(criterion=c, generated_answer=generated, task_prompt=task_prompt)
-                    for c in criteria
+            if self.config.judge_mode == "surge_batch":
+                evaluations = await self._judge_criteria_surge_batch(criteria=criteria, generated_answer=generated)
+            else:
+                evaluations = list(
+                    await asyncio.gather(
+                        *(
+                            self._judge_criterion(criterion=c, generated_answer=generated, task_prompt=task_prompt)
+                            for c in criteria
+                        )
+                    )
                 )
-            )
-            return self._build_response(body, list(evaluations))
+            return self._build_response(body, evaluations)
 
         return await observe_llm_judge_grading(grade)
 
@@ -459,6 +529,79 @@ class GdpPdfResourcesServer(SimpleResourcesServer):
         # module docstring.
         raise JudgeError(
             f"criterion {criterion.get('index')!r} unparseable after {cfg.judge_max_attempts} attempts: {last_error}"
+        )
+
+    async def _judge_criteria_surge_batch(
+        self, *, criteria: List[dict], generated_answer: str
+    ) -> List[CriterionEvaluation]:
+        """Score every criterion for a rollout in a single judge call, matching Surge AI's GDP.pdf v1.1 harness.
+
+        The judge receives only ``generated_answer`` and the numbered criteria (``c001``..``cNNN``) — never
+        the task prompt or input PDF — and returns binary ``yes``/``no`` + ``reasoning`` per criterion.
+        """
+        cfg = self.config
+        keys = [f"c{i + 1:03d}" for i in range(len(criteria))]
+        criteria_block = "\n".join(f"{key}: {str(c.get('criterion', ''))}" for key, c in zip(keys, criteria))
+        user_prompt = self._judge_prompt.format(response=generated_answer, criteria=criteria_block)
+
+        params = cfg.judge_chat_create_params.model_copy(deep=True)
+        params.messages = [{"role": "user", "content": user_prompt}]
+        params.response_format = {  # type: ignore[assignment]
+            "type": "json_schema",
+            "json_schema": {
+                "name": "surge_rubric_scores",
+                "strict": True,
+                "schema": _build_surge_batch_schema(keys),
+            },
+        }
+
+        last_error: Optional[Exception] = None
+        for _attempt in range(cfg.judge_max_attempts):
+            async with self._judge_sem:
+                try:
+                    judge_response = await call_judge(
+                        self.server_client,
+                        server_name=cfg.judge_model_server.name,
+                        url_path="/v1/chat/completions",
+                        json=params,
+                        response_model=NeMoGymChatCompletion,
+                    )
+                except JUDGE_FAILURES as e:
+                    if not is_judge_failure(e):
+                        raise
+                    print(f"[gdp_pdf] surge_batch judge HTTP error: {e}", flush=True)
+                    raise
+
+            try:
+                content = judge_response.choices[0].message.content
+                if not isinstance(content, str) or not content.strip():
+                    raise ParseError("judge returned no textual content")
+                verdicts = _parse_surge_batch_result(content, keys)
+            except (ParseError, IndexError, AttributeError) as e:
+                last_error = e
+                continue
+
+            record_parsed_judge_verdict()
+            evaluations: List[CriterionEvaluation] = []
+            for idx, (key, c) in enumerate(zip(keys, criteria)):
+                passed, score, reasoning = verdicts[key]
+                evaluations.append(
+                    CriterionEvaluation(
+                        index=c.get("index"),
+                        criterion=str(c.get("criterion", "")),
+                        passed=passed,
+                        score=score,
+                        rationale=reasoning,
+                        # Store the shared batch prompt/response once to avoid duplicating it N times per row.
+                        chat_create_params=params if idx == 0 else None,
+                        response=judge_response if idx == 0 else None,
+                    )
+                )
+            return evaluations
+
+        raise JudgeError(
+            f"surge_batch rubric ({len(criteria)} criteria) unparseable after {cfg.judge_max_attempts} attempts: "
+            f"{last_error}"
         )
 
     # -------------------------------------------------------------------------

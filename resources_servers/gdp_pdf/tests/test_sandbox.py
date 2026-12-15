@@ -351,3 +351,22 @@ async def test_retirement_releases_sandbox_and_retries_failed_stop(setup):
     await server.retire_session_state(body.resources_session_id)
     assert not server._seeds
     assert sandbox.stop.await_count == 2
+
+
+async def test_custom_workdir_and_document_filename(setup, config):  # noqa: F811
+    _, sandbox, body, pdf = setup
+    server = module.GdpPdfSandboxResourcesServer(
+        config=module.GdpPdfSandboxConfig(
+            **config.model_dump(),
+            sandbox_provider="sandbox",
+            sandbox_image="tools",
+            sandbox_workdir="/app",
+            sandbox_document_filename="input.pdf",
+        ),
+        server_client=MagicMock(spec=ServerClient),
+    )
+    await server.seed_session(Request({"type": "http", "session": {}}), body)
+    spec = sandbox.start.await_args.args[0]
+    assert spec.workdir == "/app"
+    assert spec.files == {"/app/input.pdf": pdf.read_bytes()}
+

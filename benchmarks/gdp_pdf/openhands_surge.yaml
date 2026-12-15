@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+config_paths:
+  - resources_servers/gdp_pdf/configs/openhands_surge.yaml
+  - resources_servers/gdp_pdf/configs/judge_model_surge_gemini.yaml
+
+gdp_pdf_openhands_surge:
+  responses_api_agents:
+    openhands_agent:
+      datasets:
+        - name: gdp_pdf
+          type: benchmark
+          jsonl_fpath: benchmarks/gdp_pdf/data/gdp_pdf_openhands_surge.jsonl
+          prepare_script: benchmarks/gdp_pdf/prepare_openhands_surge.py
+          num_repeats: 5
+          license: MIT
