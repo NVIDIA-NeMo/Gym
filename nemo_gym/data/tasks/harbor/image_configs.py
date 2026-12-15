@@ -111,7 +111,13 @@ def compose_source(task: HarborTask, overlay: HarborComposeOverlay | None = None
     (the files in merge order), or the overlay files alone for a task that declares no Compose file, since a field, a
     bind source or a service the group cannot run may then come from any of them."""
     path = compose_file(task)
-    own = f"environment/{path.name}" if path is not None else None
+    return compose_source_of(f"environment/{path.name}" if path is not None else None, overlay)
+
+
+def compose_source_of(own: str | None, overlay: HarborComposeOverlay | None = None) -> str:
+    """:func:`compose_source` from the name of the task's own Compose file (``own``: ``environment/<file>``, ``None``
+    for a task without one), for the screen prepare runs before a build (``prepare_builds.refused_before_build``),
+    which reads the files of a task that has not loaded yet."""
     extra = overlay_files(overlay)
     if not extra:
         return own or "environment/"

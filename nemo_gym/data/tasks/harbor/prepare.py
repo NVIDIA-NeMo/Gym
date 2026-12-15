@@ -385,17 +385,17 @@ def prepare_target(
     unbuilt: dict[str, str] = {}
     if folder.is_dir():
         # A task with a `privileged: true` service the deployment cannot start is left out before a builder is looked
-        # for, with the reason record_compose_images gives below. An overlay file can change a service's
-        # `privileged`, so with one only that check decides, on the merged document.
-        overlaid = compose_overlay is not None and bool(compose_overlay.files)
+        # for, with the reason record_compose_images gives below. An overlay file can set a service's `privileged`
+        # either way, so the services are read with the overlay files merged on, as that check reads them.
         unbuilt = _build_dockerfiles(
             folder,
             build,
             select=None if is_task_folder(folder) else selected,
-            sandbox_provider=None if overlaid else sandbox_provider,
+            sandbox_provider=sandbox_provider,
             allow_privileged=allow_privileged,
-            gpu_sandbox_provider=None if overlaid else gpu_sandbox_provider,
+            gpu_sandbox_provider=gpu_sandbox_provider,
             gpu_allow_privileged=gpu_allow_privileged,
+            compose_overlay=compose_overlay,
         )
     output_dir = Path(output_root) / taskset
     output_dir.mkdir(parents=True, exist_ok=True)

@@ -836,16 +836,50 @@ class TestPrepareChecksTheFieldsBeforeBuilding:
         for gpu_block in ({"gpu_provider": "docker", "gpu_allow_privileged": True}, {"gpu_provider": "opensandbox"}):
             assert screened(provider="docker", allow_privileged=False, **gpu_block) == {}
 
-    def test_with_an_overlay_file_the_merged_document_decides_privileged_not_the_screen(self, tmp_path, monkeypatch):
-        """An overlay file can turn a service's ``privileged`` off, so with one the task's raw file is not the
-        answer: the screen leaves the task to the check on the merged document, which keeps it here."""
+    @staticmethod
+    def overlay(tmp_path, text: str):
+        """A job-level Compose overlay of one file holding ``text``, and that file's path as the reasons name it."""
         from nemo_gym.data.tasks.harbor.compose_overlay import HarborComposeOverlay
 
+        overlay_file = tmp_path / "overlay.yaml"
+        overlay_file.write_text(text)
+        return HarborComposeOverlay(files=[overlay_file]), overlay_file.resolve()
+
+    def test_an_overlay_file_that_leaves_privileged_alone_does_not_turn_the_screen_off(self, tmp_path, monkeypatch):
+        """Review (#6335): any overlay file used to switch the screen off, one that only adds an ordinary sidecar
+        included, so the privileged task's Dockerfile asked for a builder again and a host without one stopped the
+        pull-only task beside it. The screen reads the services with the overlay files merged on: the task is left
+        out with the reason the loader-time check gives (naming the merged files), and the other task prepares."""
+        folder = tmp_path / "ds"
+        folder.mkdir()
+        write_task(folder, "dind", compose=DIND, dockerfile=BUILD_DOCKERFILE)
+        write_task(folder, "good", compose=GOOD)
+        overlay, overlay_file = self.overlay(tmp_path, "services:\n  cache:\n    image: redis:7-alpine\n")
+        asked = self.no_builder(monkeypatch)
+
+        prepared = prepare_target(
+            str(folder),
+            output_root=tmp_path / "out",
+            sandbox_provider="opensandbox",
+            allow_privileged=False,
+            compose_overlay=overlay,
+        )
+
+        expected = {
+            "dind": f"dind: environment/docker-compose.yaml merged with Compose overlay files [{overlay_file}]: "
+            "service 'main' privileged is not supported by the opensandbox sandbox provider"
+        }
+        assert [task.task_id for task in prepared.tasks] == ["good"] and prepared.skipped == expected
+        assert json.loads((tmp_path / "out" / "ds" / "skipped.json").read_text()) == expected
+        assert asked == [] and not (folder / BUILT_IMAGES_FILE).exists()
+
+    def test_an_overlay_file_that_turns_privileged_off_keeps_the_task_and_builds_it(self, tmp_path, monkeypatch):
+        """An overlay file can turn a service's ``privileged`` off, so the task's raw file alone is not the answer:
+        the merged services have no privileged one, the screen keeps the task and its Dockerfile is built."""
         folder = tmp_path / "ds"
         folder.mkdir()
         dind = write_task(folder, "dind", compose=DIND, dockerfile=BUILD_DOCKERFILE)
-        overlay_file = tmp_path / "overlay.yaml"
-        overlay_file.write_text("services:\n  main:\n    privileged: false\n")
+        overlay, _ = self.overlay(tmp_path, "services:\n  main:\n    privileged: false\n")
         tool = self.docker_tool(monkeypatch)
 
         prepared = prepare_target(
@@ -853,11 +887,73 @@ class TestPrepareChecksTheFieldsBeforeBuilding:
             output_root=tmp_path / "out",
             sandbox_provider="opensandbox",
             allow_privileged=False,
-            compose_overlay=HarborComposeOverlay(files=[overlay_file]),
+            compose_overlay=overlay,
         )
 
         assert [task.task_id for task in prepared.tasks] == ["dind"] and prepared.skipped == {}
         assert any("build" in call and str(dind / "environment") in " ".join(call) for call in tool.calls)
+
+    @pytest.mark.parametrize("compose_file", [True, False], ids=["compose-file", "no-compose-file"])
+    def test_an_overlay_file_that_turns_privileged_on_is_screened_before_a_builder_is_looked_for(
+        self, tmp_path, monkeypatch, compose_file
+    ):
+        """The overlay's ``privileged: true`` is every task's, a task without a Compose file included (the overlay
+        extends Harbor's one-service group for it): the task whose Dockerfile needs a build is refused before a
+        builder is looked for, in the words the loader-time check uses for the pull-only task beside it."""
+        folder = tmp_path / "ds"
+        folder.mkdir()
+        built = write_task(folder, "built", compose=GOOD, dockerfile=BUILD_DOCKERFILE)
+        if not compose_file:
+            (built / "environment" / "docker-compose.yaml").unlink()
+        write_task(folder, "good", compose=GOOD)
+        overlay, overlay_file = self.overlay(tmp_path, "services:\n  main:\n    privileged: true\n")
+        asked = self.no_builder(monkeypatch)
+
+        with pytest.raises(ValueError, match="No runnable task left"):
+            prepare_target(
+                str(folder),
+                output_root=tmp_path / "out",
+                sandbox_provider="opensandbox",
+                allow_privileged=False,
+                compose_overlay=overlay,
+            )
+
+        files = f"Compose overlay files [{overlay_file}]"
+        merged = f"environment/docker-compose.yaml merged with {files}"
+        source = merged if compose_file else f"{files} (the task declares no Compose file of its own)"
+        refusal = "service 'main' privileged is not supported by the opensandbox sandbox provider"
+        assert json.loads((tmp_path / "out" / "ds" / "skipped.json").read_text()) == {
+            "built": f"built: {source}: {refusal}",
+            "good": f"good: {merged}: {refusal}",
+        }
+        assert asked == [] and not (folder / BUILT_IMAGES_FILE).exists()
+
+    def test_the_privileged_screen_reads_the_services_with_the_overlay_files_merged_on(self, tmp_path):
+        """The merge is the loader's, on the raw files: the last file's literal value decides, a ``!reset`` removes
+        the key, and what the raw files do not settle (an overlay value interpolation still resolves, an overlay
+        file that does not load) stays with the check on the loaded task, which reports it in its own words."""
+        folder = tmp_path / "ds"
+        folder.mkdir()
+        write_task(folder, "dind", compose=DIND, dockerfile=BUILD_DOCKERFILE)
+        write_task(folder, "plain", compose=GOOD, dockerfile=BUILD_DOCKERFILE)
+        plan = plan_builds(folder)
+        assert sorted(task for entry in plan for task in entry.tasks) == ["dind", "plain"]
+
+        def screened(text: str) -> list[str]:
+            overlay, overlay_file = self.overlay(tmp_path, text)
+            refused = prepare_builds.refused_before_build(
+                plan, provider="docker", allow_privileged=False, overlay=overlay
+            )
+            source = f"environment/docker-compose.yaml merged with Compose overlay files [{overlay_file}]"
+            assert all(str(error) == f"{task}: {source}: {NOT_ALLOWED}" for task, error in refused.items())
+            return sorted(refused)
+
+        assert screened("services:\n  cache:\n    image: redis:7-alpine\n") == ["dind"]
+        assert screened("services:\n  main:\n    privileged: true\n") == ["dind", "plain"]
+        assert screened("services:\n  main:\n    privileged: false\n") == []
+        assert screened("services:\n  main:\n    privileged: !reset null\n") == []
+        assert screened("services:\n  main:\n    privileged: ${PRIVILEGED:-false}\n") == []
+        assert screened("- not\n- a mapping\n") == []
 
 
 class TestPreparedImages:
