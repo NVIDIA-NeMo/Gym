@@ -1438,8 +1438,8 @@ class VLLMModel(SimpleResponsesAPIModel):
         self._rollout_session_to_client: Dict[str, NeMoGymAsyncOpenAI] = dict()
         self._endpoint_session_counts: Counter[str] = Counter()
         # endpoint_selection=least_sessions with route-around: the failed endpoints each rollout session was moved off,
-        # in the order it left them, until it goes back to one (which also forgets those it left after it). Its next
-        # call after one's retry interval may be that endpoint's trial call.
+        # each once, in the order it first left them, until it goes back to one (which also forgets those it left
+        # after it). Its next call after one's retry interval may be that endpoint's trial call.
         self._rollout_session_moved_from: Dict[str, List[NeMoGymAsyncOpenAI]] = dict()
         # Keyed by base_url so the record outlives a client rebind to the same address.
         self._endpoint_health: Dict[str, _EndpointHealth] = dict()
@@ -3124,7 +3124,11 @@ class VLLMModel(SimpleResponsesAPIModel):
         goes back to it once it serves again or is due for its trial call, as under the hash: once a wave has started,
         such sessions may be the only callers left to probe it. A session moved off several failed endpoints in turn
         keeps them all, in order, and goes back to the earliest that serves; going back to one forgets the ones it
-        left after it, so it does not leave a recovered endpoint again to probe one it only passed through. A new
+        left after it, so it does not leave a recovered endpoint again to probe one it only passed through. A failed
+        endpoint that is due for its trial call while no session is bound to it or was moved off it takes the next
+        call of any session whose own endpoint has not failed, so the sessions already running find it recovered
+        without new ones. That session stays there when the call succeeds; when it fails, the session is moved off
+        like any other and is the one that probes the endpoint from then on, so the rest keep their endpoints. A new
         session goes to the endpoint with the fewest sessions, ties broken by list order. When that endpoint has
         failed, it takes the session only as its trial call once the retry interval has run out, so new sessions probe
         a recovered endpoint; otherwise the session goes to the least-loaded endpoint that has not failed.
@@ -3138,8 +3142,9 @@ class VLLMModel(SimpleResponsesAPIModel):
             back_to = next((i for i, candidate in enumerate(moved_from) if self._endpoint_serves(candidate)), None)
             if back_to is not None:
                 # The endpoints it left before this one are still failed and stay recorded, so it returns to the
-                # earliest once that serves. The ones it left after this one were only stops on the way; their own
-                # sessions and new rollouts probe them, so this session keeps the endpoint it went back to.
+                # earliest once that serves. The ones it left after this one were only stops on the way; a session
+                # bound to one or moved off it probes it, or else the next caller below, so this session keeps the
+                # endpoint it went back to.
                 if back_to:
                     self._rollout_session_moved_from[session_key] = moved_from[:back_to]
                 else:
@@ -3148,8 +3153,26 @@ class VLLMModel(SimpleResponsesAPIModel):
                 self._bind_session(session_key, client)
                 return client
             if not self._endpoint_serves(client):
-                self._rollout_session_moved_from[session_key] = [*moved_from, client]
+                # With every endpoint failed, a session is bound to one it left before: record it once.
+                if all(left is not client for left in moved_from):
+                    self._rollout_session_moved_from[session_key] = [*moved_from, client]
                 client = None
+            elif not self._endpoint_failed(client):
+                # A due endpoint no session is bound to or was moved off has only this call to probe it.
+                # _endpoint_serves comes last: it claims the trial, so one session takes it per interval.
+                unprobed = next(
+                    (
+                        candidate
+                        for candidate in self._clients
+                        if self._trial_due(candidate)
+                        and not self._has_session_to_probe(candidate)
+                        and self._endpoint_serves(candidate)
+                    ),
+                    None,
+                )
+                if unprobed is not None:
+                    self._bind_session(session_key, unprobed)
+                    return unprobed
         if client is not None:
             least = self._least_loaded(serving)
             counts = self._endpoint_session_counts
@@ -3192,6 +3215,12 @@ class VLLMModel(SimpleResponsesAPIModel):
             self._sessions_per_endpoint(),
         )
 
+    def _has_session_to_probe(self, client: NeMoGymAsyncOpenAI) -> bool:
+        """Whether a rollout session is bound to this failed endpoint or was moved off it: its next call probes it."""
+        return self._endpoint_session_counts[client.base_url] > 0 or any(
+            left is client for moved_from in self._rollout_session_moved_from.values() for left in moved_from
+        )
+
     def _sessions_per_endpoint(self) -> Dict[str, int]:
         """The rollout sessions bound to each endpoint, for the logs: what least_sessions balances."""
         return {client.base_url: self._endpoint_session_counts[client.base_url] for client in self._clients}
@@ -3199,6 +3228,16 @@ class VLLMModel(SimpleResponsesAPIModel):
     def _endpoint_failed(self, client: NeMoGymAsyncOpenAI) -> bool:
         health = self._endpoint_health.get(client.base_url)
         return health is not None and health.failed_at is not None
+
+    def _trial_due(self, client: NeMoGymAsyncOpenAI) -> bool:
+        """Whether this endpoint has failed and its retry interval has run out. Unlike ``_endpoint_serves``, asking
+        does not claim the trial call."""
+        health = self._endpoint_health.get(client.base_url)
+        return (
+            health is not None
+            and health.failed_at is not None
+            and monotonic() - health.failed_at >= self.config.endpoint_retry_after_s
+        )
 
     def _endpoint_serves(self, client: NeMoGymAsyncOpenAI) -> bool:
         """Whether a call may go to this endpoint now.

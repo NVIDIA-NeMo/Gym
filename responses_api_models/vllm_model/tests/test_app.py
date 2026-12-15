@@ -2384,6 +2384,205 @@ class TestApp:
         assert self._session_counts(server) == [1, 1, 1]
         assert not server._rollout_session_moved_from
 
+    async def test_least_sessions_running_rollouts_probe_a_failed_endpoint_none_of_them_left(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        """Rollouts moved A -> B -> C forget B when they go back to A. With B's own rollouts finished and no new
+        ones, the rollouts already running must still find B recovered, and session_move_margin then uses it."""
+        clock = [1000.0]
+        monkeypatch.setattr("responses_api_models.vllm_model.app.monotonic", lambda: clock[0])
+        server = self._setup_routing_server(
+            monkeypatch,
+            route_around=True,
+            endpoint_failure_threshold=1,
+            endpoint_retry_after_s=60.0,
+            endpoint_selection="least_sessions",
+            session_move_margin=1,
+        )
+        server._clients = server._clients[:3]
+        first, second, third = server._clients
+        capture_keys = [f"task-{i}-0" for i in range(9)]
+        started_on_first = capture_keys[0::3]
+        started = [self._resolve_rollout(server, capture_key) for capture_key in capture_keys]
+        assert started == [first, second, third] * 3
+        # The second endpoint's own rollouts finish, then the first endpoint fails and the second one after it.
+        for capture_key in capture_keys[1::3]:
+            assert await self._release(server, capture_key)
+        server._note_endpoint_failure(first)
+        assert {self._resolve_rollout(server, capture_key) for capture_key in started_on_first} == {second}
+        clock[0] += 10.0
+        server._note_endpoint_failure(second)
+        assert {self._resolve_rollout(server, capture_key) for capture_key in started_on_first} == {third}
+        assert self._session_counts(server) == [0, 0, 6]
+
+        # The first endpoint recovers and its rollouts go back, which forgets the second endpoint.
+        clock[0] += 50.0
+        assert self._resolve_rollout(server, "task-0-0") is first
+        server._note_endpoint_success(first)
+        assert [self._resolve_rollout(server, capture_key) for capture_key in started_on_first] == [first] * 3
+        assert self._session_counts(server) == [3, 0, 3]
+        assert not server._rollout_session_moved_from
+
+        # The second endpoint's interval runs out. No rollout is bound to it or was moved off it, so the next call
+        # of any running rollout is its trial call, and only that one.
+        clock[0] += 10.0
+        assert self._resolve_rollout(server, "task-2-0") is second
+        assert self._resolve_rollout(server, "task-5-0") is third
+        assert self._resolve_rollout(server, "task-0-0") is first
+        assert self._session_counts(server) == [3, 1, 2]
+        server._note_endpoint_success(second)
+        assert not server._endpoint_failed(second)
+        # The recovered endpoint counts for session_move_margin again: a rollout leaves the busiest endpoint for it.
+        assert self._resolve_rollout(server, "task-0-0") is second
+        assert self._session_counts(server) == [2, 2, 2]
+        running = [capture_key for capture_key in capture_keys if capture_key not in capture_keys[1::3]]
+        bound = [self._resolve_rollout(server, capture_key) for capture_key in running]
+        assert [self._resolve_rollout(server, capture_key) for capture_key in running] == bound
+        assert self._session_counts(server) == [2, 2, 2]
+        for capture_key in running:
+            assert await self._release(server, capture_key)
+        assert self._session_counts(server) == [0, 0, 0]
+
+    def test_least_sessions_running_rollouts_restore_a_forgotten_endpoint_through_the_routes(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        """The same successive failure through the HTTP routes: six running rollouts and no new ones put both
+        failed endpoints back, and session_move_margin evens the endpoints out again."""
+        clock = [1000.0]
+        monkeypatch.setattr("responses_api_models.vllm_model.app.monotonic", lambda: clock[0])
+        server = self._setup_server(
+            monkeypatch,
+            route_around_failing_endpoints=True,
+            endpoint_failure_threshold=1,
+            endpoint_retry_after_s=60.0,
+            endpoint_selection="least_sessions",
+            session_move_margin=1,
+        )
+        clients = [MagicMock(spec=NeMoGymAsyncOpenAI, base_url=f"http://engine-{i}/v1") for i in range(3)]
+        server._clients = clients
+        first, second, _ = clients
+
+        def serve(client: MagicMock, *, up: bool) -> None:
+            client.create_chat_completion = (
+                AsyncMock(return_value=self._served_completion("served"))
+                if up
+                else AsyncMock(side_effect=_engine_bad_request_error("Internal Server Error", status=500))
+            )
+
+        for client in clients:
+            serve(client, up=True)
+        http = TestClient(server.setup_webserver(), raise_server_exceptions=False)
+        chat = {"model": "dummy_model", "messages": [{"role": "user", "content": "hi"}]}
+
+        def call(*capture_keys: str) -> list[bool]:
+            return [
+                http.post(f"/ng-rollout/{capture_key}/v1/chat/completions", json=chat).status_code == 200
+                for capture_key in capture_keys
+            ]
+
+        capture_keys = [f"task-{i}-0" for i in range(9)]
+        started_on_first = capture_keys[0::3]
+        running = [capture_key for capture_key in capture_keys if capture_key not in capture_keys[1::3]]
+        assert all(call(*capture_keys)) and self._session_counts(server) == [3, 3, 3]
+        # The first endpoint fails, the second endpoint's own rollouts finish, then the second fails as well.
+        serve(first, up=False)
+        assert call("task-0-0") == [False] and server._endpoint_failed(first)
+        for capture_key in capture_keys[1::3]:
+            assert http.post("/endpoint_binding/release", json={"session_key": capture_key}).json()["released"]
+        assert all(call(*started_on_first)) and self._session_counts(server) == [0, 3, 3]
+        clock[0] += 10.0
+        serve(second, up=False)
+        assert call("task-0-0") == [False] and server._endpoint_failed(second)
+        assert all(call(*started_on_first)) and self._session_counts(server) == [0, 0, 6]
+        serve(first, up=True)
+        serve(second, up=True)
+
+        # The first endpoint's rollouts go back to it, and nothing has called the second yet.
+        clock[0] += 50.0
+        assert all(call(*started_on_first)) and self._session_counts(server) == [3, 0, 3]
+        assert all(call(*running)) and self._session_counts(server) == [3, 0, 3]
+        assert [server._endpoint_failed(client) for client in clients] == [False, True, False]
+        second.create_chat_completion.assert_not_awaited()
+        # Its interval over, the first call is its trial, and a rollout on the busiest endpoint follows.
+        clock[0] += 10.0
+        assert all(call(*running))
+        assert [server._endpoint_failed(client) for client in clients] == [False, False, False]
+        assert self._session_counts(server) == [2, 2, 2]
+        assert second.create_chat_completion.await_count == 2
+        assert all(call(*running)) and self._session_counts(server) == [2, 2, 2]
+
+    async def test_least_sessions_rollout_whose_trial_call_fails_keeps_probing_that_endpoint(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        """The rollout that took a failed endpoint's trial call is moved off it when the call fails, so it is the
+        one that probes it from then on: the other rollouts keep their endpoints and their prefix caches."""
+        clock = [1000.0]
+        monkeypatch.setattr("responses_api_models.vllm_model.app.monotonic", lambda: clock[0])
+        server = self._setup_routing_server(
+            monkeypatch,
+            route_around=True,
+            endpoint_failure_threshold=1,
+            endpoint_retry_after_s=60.0,
+            endpoint_selection="least_sessions",
+        )
+        server._clients = server._clients[:3]
+        first, failed, third = server._clients
+        assert [self._resolve_rollout(server, f"task-{i}-0") for i in range(2)] == [first, failed]
+        assert [self._resolve_rollout(server, f"task-{i}-0") for i in range(2, 5)] == [third, first, failed]
+        server._note_endpoint_failure(failed)
+        # A rollout still bound to the failed endpoint has yet to call: the due trial is left to it.
+        clock[0] += 60.0
+        assert self._resolve_rollout(server, "task-0-0") is first
+        assert self._resolve_rollout(server, "task-1-0") is failed
+        server._note_endpoint_failure(failed)
+        # So is it while a rollout moved off the endpoint is running.
+        assert self._resolve_rollout(server, "task-1-0") is third
+        assert self._resolve_rollout(server, "task-4-0") is first
+        clock[0] += 60.0
+        assert self._resolve_rollout(server, "task-0-0") is first
+        for capture_key in ("task-1-0", "task-4-0"):
+            assert await self._release(server, capture_key)
+        assert self._session_counts(server) == [2, 0, 1]
+
+        # Nothing is left to probe the endpoint: the next call takes the trial, and the rest stay.
+        assert self._resolve_rollout(server, "task-2-0") is failed
+        assert [self._resolve_rollout(server, f"task-{i}-0") for i in (0, 3)] == [first, first]
+        server._note_endpoint_failure(failed)
+        assert self._resolve_rollout(server, "task-2-0") is third
+        for _ in range(2):
+            clock[0] += 60.0
+            # The other rollouts call first and stay; the rollout whose trial failed takes the next one.
+            assert [self._resolve_rollout(server, f"task-{i}-0") for i in (0, 3)] == [first, first]
+            assert self._resolve_rollout(server, "task-2-0") is failed
+            server._note_endpoint_failure(failed)
+            assert self._resolve_rollout(server, "task-2-0") is third
+        assert server._rollout_session_moved_from == {"task-2-0": [failed]}
+        assert self._session_counts(server) == [2, 0, 1]
+
+    def test_least_sessions_rollout_records_each_failed_endpoint_once(self, monkeypatch: MonkeyPatch) -> None:
+        """With every endpoint failed a rollout is bound to one it already left; leaving it again adds nothing."""
+        clock = [1000.0]
+        monkeypatch.setattr("responses_api_models.vllm_model.app.monotonic", lambda: clock[0])
+        server = self._setup_routing_server(
+            monkeypatch,
+            route_around=True,
+            endpoint_failure_threshold=1,
+            endpoint_retry_after_s=60.0,
+            endpoint_selection="least_sessions",
+        )
+        server._clients = server._clients[:2]
+        first, second = server._clients
+        assert self._resolve_rollout(server, "task-0-0") is first
+        server._note_endpoint_failure(first)
+        assert self._resolve_rollout(server, "task-0-0") is second
+        server._note_endpoint_failure(second)
+
+        for _ in range(6):
+            self._resolve_rollout(server, "task-0-0")
+
+        assert server._rollout_session_moved_from == {"task-0-0": [first, second]}
+        assert sum(self._session_counts(server)) == 1
+
     def test_least_sessions_keeps_the_hash_for_calls_without_a_rollout(self, monkeypatch: MonkeyPatch) -> None:
         server = self._setup_routing_server(monkeypatch, route_around=False, endpoint_selection="least_sessions")
         hashed = self._hashed_client_idx("session-a", 4)
