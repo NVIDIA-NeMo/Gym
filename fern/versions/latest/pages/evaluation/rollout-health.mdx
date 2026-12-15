@@ -270,12 +270,26 @@ Health verification writes two files without changing the selected rollout JSONL
 ### `quality_summary.json`
 
 The summary contains run-level verdict counts, findings, check coverage, raw artifact statistics, and per-task counts and flags.
+A full report records the **health check version** in `run.provenance.health_check.version`. It starts at 1 and
+increases when a change to the checks or their interpretation can affect findings, verdicts, coverage, or statistics
+for the same evidence and settings. The version is independent of the Gym release. The adjacent `gym_commit` identifies
+the Gym checkout or install that ran the checks and is `null` when the commit is unknown. A recheck updates both
+fields and leaves the collection commit in `rollouts_provenance.json` unchanged.
+
+To apply a fix introduced in version 3, for example, run `gym eval health-check RUN_DIR` with version 3 or later
+on runs whose reports predate version 3 or have no recorded version. Skip disabled reports and recheck provisional
+reports after collection stops. Neither records a health check version. Use the same ignored checks and capture
+directory when comparing reports.
+
 This abridged example omits the other check-coverage entries and zero-valued issue entries:
 
 ```json
 {
   "run": {
     "ignored_checks": [],
+    "provenance": {
+      "health_check": {"version": 1, "gym_commit": null}
+    },
     "rollouts": ["rollouts.jsonl"],
     "artifacts": {
       "records": 100,
