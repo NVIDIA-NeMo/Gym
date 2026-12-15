@@ -150,6 +150,7 @@ from responses_api_agents.opencode_agent.pinned import (
     check_package,
 )
 from responses_api_agents.opencode_agent.reprompt import RepromptDecision, reprompt_decision
+from responses_api_agents.opencode_agent.ripgrep import UnsupportedRipgrepPlatform, host_ripgrep
 from responses_api_agents.opencode_agent.runtime import (
     ASSISTANT_MESSAGE_PLUGIN_FILE,
     ASSISTANT_MESSAGE_PLUGIN_SOURCE,
@@ -205,6 +206,8 @@ _CONTEXT_OVERFLOW_ERROR = "ContextOverflowError"
 _ABORTED_MESSAGE_ERROR = "MessageAbortedError"
 # Sandbox-session plugin that drops max_tokens from the session provider's requests.
 _REMAINING_CONTEXT_PLUGIN = "remaining_context.mjs"
+# Sandbox-session plugin that keeps the first date OpenCode renders into its system prompt.
+_CACHED_DATE_PLUGIN = "cached_date.mjs"
 # A lost connection in an error OpenCode could not classify itself.
 _CONNECTION_ERROR = re.compile(
     r"ECONNREFUSED|ECONNRESET|ETIMEDOUT|EPIPE|fetch failed|socket hang up|other side closed|"
@@ -452,6 +455,12 @@ def _is_sandbox_path(path: object) -> bool:
 # Exit status of the plugin check and the pinned-file steps when an owner-supplied input is unusable (a missing plugin
 # file, pinned bytes failing their SHA-256 or health check): a retry cannot succeed.
 _INPUT_REJECTED = REJECTED
+# Exit status of _PROBE_RIPGREP when the task PATH has no rg that answers --version; it then prints `uname -m`.
+_RIPGREP_MISSING = 10
+_PROBE_RIPGREP = f"""if command -v rg >/dev/null 2>&1 && rg --version >/dev/null 2>&1 </dev/null; then exit 0; fi
+uname -m
+exit {_RIPGREP_MISSING}
+"""
 # Prints each owner-staged plugin path ("$@") that is not a regular file and exits _INPUT_REJECTED if any.
 _CHECK_PLUGIN_FILES = f"""missing=
 for path in "$@"; do
@@ -923,6 +932,11 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     # Sandbox sessions only. Without a pinned rg or one on the task PATH, setup fails; true lets OpenCode download
     # ripgrep on demand instead, which works only where the sandbox can reach GitHub.
     sandbox_ripgrep_download: bool = False
+    # Sandbox sessions only. Without a pinned rg, setup first runs `rg --version` on the task PATH and keeps a working
+    # rg. Otherwise the agent server downloads ripgrep 15.1.0 on its own host, checks it against the release's pinned
+    # SHA-256, and uploads it into the session's private cache, so a sandbox without network still gets one. False
+    # leaves a missing rg to the installer's package install (or to sandbox_ripgrep_download, which also turns this off).
+    sandbox_ripgrep_upload: bool = True
     sandbox_plugin_dependencies_path: str | None = None
     sandbox_plugin_dependencies_sha256: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{64}$")
     # Sandbox sessions only. Instead of that archive, an absolute sandbox folder holding the npm tarballs of the
@@ -973,6 +987,9 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     # Sandbox sessions: "remaining_context" sends no max_tokens, so the endpoint chooses the output
     # budget from the context left; "fixed" caps every call at max_output_tokens.
     output_token_policy: Literal["fixed", "remaining_context"] = "fixed"
+    # Sandbox sessions: keep OpenCode's first rendered environment date for the session, including subagent calls.
+    # A date that changes at midnight near the start of the prompt invalidates the endpoint's whole cached prefix.
+    cache_prompt_date: bool = False
     # Sandbox sessions: declare context_window and max_output_tokens as the model's limits. False leaves
     # the model's size unknown to OpenCode, which then compacts only when the endpoint reports an overflow.
     declare_model_limits: bool = True
@@ -2041,6 +2058,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                     ("reasoning_effort", self.config.reasoning_effort is not None),
                     ("interleaved_reasoning_field", self.config.interleaved_reasoning_field != "reasoning_content"),
                     ("output_token_policy", self.config.output_token_policy != "fixed"),
+                    ("cache_prompt_date", self.config.cache_prompt_date),
                     ("declare_model_limits", not self.config.declare_model_limits),
                     ("argv_prompt_quoting", self.config.argv_prompt_quoting),
                 )
@@ -2266,6 +2284,30 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         )
         return _PluginPackages(packages=packages, sandbox_dir=folder, manifests=manifests)
 
+    async def _upload_host_ripgrep(self, sandbox: AsyncSandbox, directory: str) -> _PinnedFile | None:
+        """Keep a working ``rg`` on the task PATH (None); otherwise upload the agent server's pinned ripgrep.
+
+        The upload lands in the session directory and is staged like a pinned rg, so the sandbox checks its SHA-256
+        and ``--version`` before OpenCode uses it.
+        """
+        prefix = ":".join(self.config.sandbox_path_prefix)
+        command = (f'PATH={quote(prefix)}:"$PATH"\n' if prefix else "") + _PROBE_RIPGREP
+        result = await sandbox.exec(command, cwd="/", timeout_s=60)
+        if result.return_code != _RIPGREP_MISSING or result.error_type is not None:
+            self._check_sandbox_setup(command, result)
+            return None
+        machine = (result.stdout or "").strip()
+        try:
+            local, digest = await host_ripgrep(machine)
+        except UnsupportedRipgrepPlatform as error:
+            raise AgentSeedRejectedError(
+                f"{error}; preinstall rg in the task image or pin one with sandbox_ripgrep_path and "
+                "sandbox_ripgrep_sha256"
+            ) from error
+        upload = f"{directory}/ripgrep-upload/rg"
+        await sandbox.upload(local, upload)
+        return _PinnedFile(digest=digest, sandbox_path=upload)
+
     async def _stage_executable(self, sandbox: AsyncSandbox, pin: _PinnedFile, *, target: str, what: str) -> None:
         """Install a pinned executable at ``target`` once a private copy matches its SHA-256 and answers ``--version``."""
         command = (
@@ -2469,6 +2511,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             self._check_sandbox_setup(command, result)
         installer = f"{directory}/{RUNTIME_INSTALLER_FILE}"
         await sandbox.upload(RUNTIME_INSTALLER_SOURCE, installer)
+        if ripgrep is None and self.config.sandbox_ripgrep_upload and not self.config.sandbox_ripgrep_download:
+            ripgrep = await self._upload_host_ripgrep(sandbox, directory)
         # A pinned rg (below) replaces the installer's package install of ripgrep.
         if ripgrep is not None:
             command = "NG_OPENCODE_SKIP_RIPGREP=1 "
@@ -2541,6 +2585,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             await sandbox.upload(OPENCODE2_PLUGIN_SOURCE, f"{plugin}/{OPENCODE2_PLUGIN_SOURCE.name}")
         else:
             await sandbox.upload(TASK_ENVIRONMENT_PLUGIN_SOURCE, f"{directory}/{TASK_ENVIRONMENT_PLUGIN_FILE}")
+            if self.config.cache_prompt_date:
+                await sandbox.upload(
+                    Path(__file__).with_name(_CACHED_DATE_PLUGIN), f"{directory}/{_CACHED_DATE_PLUGIN}"
+                )
             if self.config.output_token_policy == "remaining_context":
                 await sandbox.upload(
                     Path(__file__).with_name(_REMAINING_CONTEXT_PLUGIN), f"{directory}/{_REMAINING_CONTEXT_PLUGIN}"
@@ -3436,8 +3484,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             config["plugin"].append((Path(state.session.session_dir) / "request_gzip_plugin.mjs").as_uri())
         if mcp_servers:
             config["plugin"].append((Path(state.session.session_dir) / REQUIRED_MCP_PLUGIN_FILE).as_uri())
+        # These are uploaded once at seed into the session root, which every activation shares.
+        if self.config.cache_prompt_date:
+            config["plugin"].append((Path(state.persistent_directory) / _CACHED_DATE_PLUGIN).as_uri())
         if self.config.output_token_policy == "remaining_context":
-            # Uploaded once at seed into the session root, which every activation shares.
             config["plugin"].append((Path(state.persistent_directory) / _REMAINING_CONTEXT_PLUGIN).as_uri())
         # Owner-staged plugins load after Gym's; a plugin that matters must fail closed through its own receipt.
         config["plugin"].extend(PurePosixPath(path).as_uri() for path in self.config.plugins)
