@@ -50,6 +50,7 @@ from typing import Any, Awaitable, Callable, Type, TypeVar
 from aiohttp import ClientConnectionError, ClientResponseError, ClientTimeout
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
+from openai import APIStatusError
 from pydantic import BaseModel
 
 from nemo_gym.client.http_client import get_response_json, raise_for_status
@@ -147,8 +148,8 @@ def judge_call_failed(
     http_status: int | None = None,
     failure_kind: str = JUDGE_FAILED,
 ) -> NgFailureEvent:
-    """The resources server boundary's ``judge_failed`` (or a parser's ``judge_unparseable``); what was observed
-    stays on the explicit cause."""
+    """The resources server boundary's ``judge_failed`` (a parser's ``judge_unparseable``, a spent key's
+    ``provider_quota_exhausted``); what was observed stays on the explicit cause."""
     return NgFailureEvent(
         boundary=FailureBoundary.RESOURCES_SERVER,
         failure_kind=failure_kind,
@@ -222,19 +223,24 @@ def _judge_error(
 ) -> JudgeError | NgFailureEvent:
     """The judge failure for a failed judge call; the caller raises it ``from error``.
 
-    A call that failed over HTTP, could not connect or timed out is a typed ``judge_failed``. The kind is not
-    derived from the error's status: a policy that needs the status reads it on the cause. ``call_judge`` names
-    each of its attempts with ``operation_id`` and ``attempt_id`` and records the reply's status.
+    A call that failed over HTTP, could not connect or timed out is a typed ``judge_failed``, whatever its status: a
+    policy that needs the status reads it on the cause. Only a spent key's reply (a 422 or 429 naming budget_exceeded
+    or insufficient_quota) is a ``provider_quota_exhausted`` stop. ``call_judge`` names each of its attempts with
+    ``operation_id`` and ``attempt_id`` and records the reply's status.
     """
     message = f"{type(error).__name__}: {error}"
+    failure_kind = JUDGE_FAILED
+    # Gym's HTTP client keeps the reply body on the error; the OpenAI SDK keeps it on the error's response.
     content = getattr(error, "response_content", None)
+    if content is None and isinstance(error, APIStatusError):
+        content = error.response.content
     if content:
         # The reply's own body names the upstream cause (a rejected credential, say), bounded like the reason.
         text = content.decode(errors="replace") if isinstance(content, bytes) else str(content)
         message += f"; reply: {bounded_text(text, 500)}"
         if _judge_http_status(error) in QUOTA_EXHAUSTION_STATUS_CODES and _error_body_is_permanent_quota(content):
-            # A spent key (a 422 or 429 naming budget_exceeded or insufficient_quota) fails every later grading too.
-            return judge_provider_stopped(message, failure_kind=PROVIDER_QUOTA_EXHAUSTED, operation="judge.request")
+            # A spent key fails every later grading too.
+            failure_kind = PROVIDER_QUOTA_EXHAUSTED
     return judge_call_failed(
         message,
         operation="judge.request",
@@ -242,6 +248,7 @@ def _judge_error(
         operation_id=operation_id,
         attempt_id=attempt_id,
         http_status=_judge_http_status(error) if operation_id is not None else None,
+        failure_kind=failure_kind,
     )
 
 
