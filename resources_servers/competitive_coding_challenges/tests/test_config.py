@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CCC directory env vars: the CCC_-prefixed names win, and the unprefixed names remain fallbacks.
+"""The CCC config and the IOI benchmarks that inherit it verify every submission in a provider sandbox.
 
-The IOI benchmarks inherit these fields from the CCC config, so they are resolved through the real config
-parser as well: a benchmark-level override would silently keep reading only the old variable names.
+The configs are resolved through the real config parser, so a benchmark-level override that drops the
+sandbox settings, or a default that no longer fits the sandbox, fails here rather than at server start.
 """
 
 from pathlib import Path
@@ -12,6 +12,7 @@ import pytest
 from omegaconf import OmegaConf
 
 from nemo_gym.config import GlobalConfigDictParser, GlobalConfigDictParserConfig
+from resources_servers.competitive_coding_challenges.app import CompetitiveCodingChallengesResourcesServerConfig
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -21,12 +22,9 @@ CONFIG_PATHS = {
     "ioi_resources_server": REPO_ROOT / "benchmarks/ioi/config.yaml",
     "ioi26_resources_server": REPO_ROOT / "benchmarks/ioi26/config.yaml",
 }
-DIR_ENV_VARS = ("CCC_SHARED_TEMP_DIR", "SHARED_TEMP_DIR", "CCC_LOCAL_COMPILE_DIR", "LOCAL_COMPILE_DIR")
-LEGACY_ENV = {"SHARED_TEMP_DIR": "/legacy/shared", "LOCAL_COMPILE_DIR": "/legacy/compile"}
-PREFIXED_ENV = {"CCC_SHARED_TEMP_DIR": "/ccc/shared", "CCC_LOCAL_COMPILE_DIR": "/ccc/compile"}
 
 
-def _resolved_dirs(server_instance: str) -> tuple[str, str]:
+def _resolved_server_config(server_instance: str) -> dict:
     resolved = GlobalConfigDictParser().parse(
         GlobalConfigDictParserConfig(
             initial_global_config_dict=OmegaConf.merge(
@@ -39,25 +37,31 @@ def _resolved_dirs(server_instance: str) -> tuple[str, str]:
         )
     )
     server_config = resolved[server_instance].resources_servers.competitive_coding_challenges
-    return server_config.shared_dir, server_config.local_compile_dir
+    return OmegaConf.to_container(server_config, resolve=True)
 
 
 @pytest.mark.parametrize("server_instance", list(CONFIG_PATHS))
-@pytest.mark.parametrize(
-    ("env", "expected"),
-    [
-        pytest.param({}, ("/tmp", "/tmp/nemo-gym-compile"), id="unset"),
-        pytest.param(LEGACY_ENV, ("/legacy/shared", "/legacy/compile"), id="legacy-only"),
-        pytest.param(PREFIXED_ENV, ("/ccc/shared", "/ccc/compile"), id="prefixed-only"),
-        pytest.param({**LEGACY_ENV, **PREFIXED_ENV}, ("/ccc/shared", "/ccc/compile"), id="prefixed-wins"),
-    ],
-)
-def test_dir_env_vars_prefer_ccc_names_with_legacy_fallback(
-    monkeypatch: pytest.MonkeyPatch, server_instance: str, env: dict[str, str], expected: tuple[str, str]
-) -> None:
-    for name in DIR_ENV_VARS:
-        monkeypatch.delenv(name, raising=False)
-    for name, value in env.items():
-        monkeypatch.setenv(name, value)
+def test_configs_verify_in_a_provider_sandbox(monkeypatch: pytest.MonkeyPatch, server_instance: str) -> None:
+    monkeypatch.setenv("CCC_SANDBOX_IMAGE", "ccc-verifier:test")
 
-    assert _resolved_dirs(server_instance) == expected
+    server_config = _resolved_server_config(server_instance)
+    config = CompetitiveCodingChallengesResourcesServerConfig.model_validate(
+        {**server_config, "host": "127.0.0.1", "port": 8080, "name": server_instance}
+    )
+
+    assert config.sandbox_provider == "sandbox"
+    assert config.sandbox_config.image == "ccc-verifier:test"
+    assert config.test_batch_size <= config.sandbox_config.resources.cpu
+
+
+@pytest.mark.parametrize("server_instance", list(CONFIG_PATHS))
+def test_configs_without_a_sandbox_image_fail_validation(
+    monkeypatch: pytest.MonkeyPatch, server_instance: str
+) -> None:
+    monkeypatch.delenv("CCC_SANDBOX_IMAGE", raising=False)
+
+    server_config = _resolved_server_config(server_instance)
+    with pytest.raises(ValueError, match="sandbox_config.image is required"):
+        CompetitiveCodingChallengesResourcesServerConfig.model_validate(
+            {**server_config, "host": "127.0.0.1", "port": 8080, "name": server_instance}
+        )

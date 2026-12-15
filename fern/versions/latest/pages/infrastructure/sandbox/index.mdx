@@ -214,6 +214,35 @@ Inline single-key mappings are also accepted when a caller does not use Hydra co
 provider_config = {"opensandbox": {"connection": {"domain": "sandbox.example"}}}
 ```
 
+## Model-only agent with a sandboxed verifier
+
+For a tool-free agent turn followed by an executable grader, `single_agent_turn` can start a single sandbox
+at verification. Choose this placement with `verifier_sandbox` on the Environment Server.
+
+```yaml
+environment_servers:
+  single_agent_turn:
+    verifier_sandbox:
+      provider: sandbox
+      ttl_s: 25200
+      resources: {cpu: 1, memory_mib: 2048}
+```
+
+The Resources Server declares `verifier_mode = "separate"` at seed. The verifier's image and working directory
+come from the configuration or the Resources seed. The agent must use a reviewed built-in model-only entrypoint
+and a task without tools, tool grants or agent seed context. The Environment Server runs the model-only turn
+without allocating an agent group. After the agent closes, it lends the verifier a fresh group with
+`no_network` and releases it after use. A provisioning failure fails the attempt before grading.
+
+For tasks that use an agent sandbox, keep the existing `sandbox_provider` and `sandbox_config` pair. That
+placement lends the agent its group at seed. A verifier declared `separate` then gets a second group.
+The two placements are mutually exclusive. See the [single-agent-turn Environment Server README](https://github.com/NVIDIA-NeMo/Gym/blob/main/environment_servers/single_agent_turn/README.md#a-sandbox-only-for-grading) for the accepted entrypoints.
+
+A native OpenCode or Pi session can retain its own sandbox profile by setting `require_agent_owned_sandbox: true`
+alongside `verifier_sandbox`. Its agent seed must identify a running sandbox before activation. For an Environment
+Server–owned agent group, a Resources Server can declare a distinct `verifier_group` containing the grader's
+image, workdir and inputs. The grader starts with `no_network` after the agent closes.
+
 ## Network Rule
 
 A server that owns its sandboxes through `self.sandboxes` declares each sandbox's egress in its typed `SandboxConfig` block, and `self.sandboxes.spec(config, ...)` turns the rule into the provider's own options before the sandbox starts. The server lists those blocks in `owned_sandbox_blocks`, each with the config field that names its provider:
@@ -237,7 +266,7 @@ class MyResourcesServer(SimpleResourcesServer):
     owned_sandbox_blocks = {"sandbox_config": "sandbox_provider"}
 ```
 
-E2B supports all five rules. OpenSandbox supports `inherit` by default and the four restricted rules when the operator declares packet-level enforcement for that deployment. Docker supports `inherit` and `no_network`. The other providers support `inherit`. See [OpenSandbox Network Policy](/infrastructure/sandbox/opensandbox#network-policy) for the deployment setting. Startup, a dry run included, checks each listed block against the provider its field names, and refuses a restricted rule in any `SandboxConfig` of the server's config that is not listed, since nothing would apply it there. A provider block whose own settings conflict with the rule (such as Docker's `create.network`) is refused at the block's first `spec()`.
+E2B and OpenSandbox support all five rules. On OpenSandbox the four restricted rules depend on packet-level enforcement in the deployment, which Gym assumes unless the operator sets `networking.enforces_network_policy: false`. Docker supports `inherit` and `no_network`. The other providers support `inherit`. See [OpenSandbox Network Policy](/infrastructure/sandbox/opensandbox#network-policy) for the deployment setting. Startup, a dry run included, checks each listed block against the provider its field names, and refuses a restricted rule in any `SandboxConfig` of the server's config that is not listed, since nothing would apply it there. A provider block whose own settings conflict with the rule (such as Docker's `create.network`) is refused at the block's first `spec()`.
 
 A rule allows a server's whole host, every port on it, since providers allow egress by host. With `default_host` set, every Gym server listens on that one address, so `model_only` also reaches the other servers there; startup logs which servers share a host a rule allows, and you can give the model server its own address when that matters. The model and tool servers must listen on an address a sandbox can reach: a loopback address is refused. A block that sets `network` and also `provider_options.network_policy` is refused. `SandboxConfig.spec()` on its own refuses a restricted rule, since only the owner's `spec()` applies it.
 
