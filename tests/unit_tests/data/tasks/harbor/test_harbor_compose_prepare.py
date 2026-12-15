@@ -750,6 +750,115 @@ class TestPrepareChecksTheFieldsBeforeBuilding:
             "Service 'main': unsupported Compose fields ['devices']"
         }
 
+    @staticmethod
+    def no_builder(monkeypatch) -> list[dict]:
+        """A host without an image builder: constructing prepare_target's builder fails as ``ImageBuilder`` does when
+        no tool is on PATH. Returns the list every attempt is recorded in."""
+        asked: list[dict] = []
+
+        def missing(**kwargs):
+            asked.append(kwargs)
+            raise BuildError("No image builder found: install docker, buildah or podman, or name one with builds.tool")
+
+        monkeypatch.setattr(prepare_builds, "ImageBuilder", missing)
+        return asked
+
+    @pytest.mark.parametrize(
+        ("provider", "allow_privileged", "reason"),
+        [
+            ("opensandbox", False, "service 'main' privileged is not supported by the opensandbox sandbox provider"),
+            ("docker", False, NOT_ALLOWED),
+        ],
+    )
+    def test_a_privileged_task_the_deployment_cannot_start_is_left_out_before_a_builder_is_looked_for(
+        self, tmp_path, monkeypatch, provider, allow_privileged, reason
+    ):
+        """Review (#6335): ``privileged`` is on the allow-list, so the key screen no longer leaves such a task out, and
+        its Dockerfile's build asked for a builder before the permission was read. On a host without one, that stopped
+        the preparation of a pull-only task beside it. The resolved permission is read before the builder is looked
+        for: the task is left out with the reason the loader-time check gives, and the other task prepares."""
+        folder = tmp_path / "ds"
+        folder.mkdir()
+        write_task(folder, "dind", compose=DIND, dockerfile=BUILD_DOCKERFILE)
+        write_task(folder, "good", compose=GOOD)
+        asked = self.no_builder(monkeypatch)
+
+        prepared = prepare_target(
+            str(folder), output_root=tmp_path / "out", sandbox_provider=provider, allow_privileged=allow_privileged
+        )
+
+        expected = {"dind": f"dind: environment/docker-compose.yaml: {reason}"}
+        assert [task.task_id for task in prepared.tasks] == ["good"] and prepared.skipped == expected
+        assert json.loads((tmp_path / "out" / "ds" / "skipped.json").read_text()) == expected
+        assert asked == [] and not (folder / BUILT_IMAGES_FILE).exists()
+
+    def test_a_privileged_task_the_deployment_can_start_still_asks_for_its_builder(self, tmp_path, monkeypatch):
+        """The screen does not refuse more than the check: with the opt-in on Docker the task's Dockerfile is built,
+        so a host without a builder stops the preparation naming the task, as for any task that needs a build."""
+        folder = tmp_path / "ds"
+        folder.mkdir()
+        write_task(folder, "dind", compose=DIND, dockerfile=BUILD_DOCKERFILE)
+        write_task(folder, "good", compose=GOOD)
+        asked = self.no_builder(monkeypatch)
+
+        with pytest.raises(ValueError, match=r"task\(s\) dind: No image builder found"):
+            prepare_target(str(folder), output_root=tmp_path / "out", sandbox_provider="docker", allow_privileged=True)
+
+        assert len(asked) == 1
+
+    def test_the_privileged_screen_answers_only_what_is_known_before_the_task_loads(self, tmp_path):
+        """What the raw file does not settle stays with the check on the loaded task: no provider named, a value
+        interpolation still resolves, and, with a GPU block, a reason that depends on the block the service runs on
+        (a task that declares GPUs runs on the GPU block, which the screen does not read)."""
+        folder = tmp_path / "ds"
+        folder.mkdir()
+        write_task(folder, "dind", compose=DIND, dockerfile=BUILD_DOCKERFILE)
+        write_task(folder, "off", compose=DIND.replace("true", "false"), dockerfile=BUILD_DOCKERFILE)
+        write_task(
+            folder, "variable", compose=DIND.replace("true", "${PRIVILEGED:-true}"), dockerfile=BUILD_DOCKERFILE
+        )
+        plan = plan_builds(folder)
+        assert sorted(task for entry in plan for task in entry.tasks) == ["dind", "off", "variable"]
+
+        def screened(**kwargs) -> dict[str, str]:
+            return {task: str(error) for task, error in prepare_builds.refused_before_build(plan, **kwargs).items()}
+
+        refused = {"dind": f"dind: environment/docker-compose.yaml: {NOT_ALLOWED}"}
+        assert screened(provider="docker", allow_privileged=False) == refused
+        assert screened() == {} and screened(allow_privileged=False) == {}
+        assert screened(provider="docker", allow_privileged=True) == {}
+        # Both blocks refuse it in the same words, so the block the service runs on does not matter.
+        assert (
+            screened(provider="docker", allow_privileged=False, gpu_provider="docker", gpu_allow_privileged=False)
+            == refused
+        )
+        # One block allows it, or the two give different reasons: the routing decides, after the load.
+        for gpu_block in ({"gpu_provider": "docker", "gpu_allow_privileged": True}, {"gpu_provider": "opensandbox"}):
+            assert screened(provider="docker", allow_privileged=False, **gpu_block) == {}
+
+    def test_with_an_overlay_file_the_merged_document_decides_privileged_not_the_screen(self, tmp_path, monkeypatch):
+        """An overlay file can turn a service's ``privileged`` off, so with one the task's raw file is not the
+        answer: the screen leaves the task to the check on the merged document, which keeps it here."""
+        from nemo_gym.data.tasks.harbor.compose_overlay import HarborComposeOverlay
+
+        folder = tmp_path / "ds"
+        folder.mkdir()
+        dind = write_task(folder, "dind", compose=DIND, dockerfile=BUILD_DOCKERFILE)
+        overlay_file = tmp_path / "overlay.yaml"
+        overlay_file.write_text("services:\n  main:\n    privileged: false\n")
+        tool = self.docker_tool(monkeypatch)
+
+        prepared = prepare_target(
+            str(folder),
+            output_root=tmp_path / "out",
+            sandbox_provider="opensandbox",
+            allow_privileged=False,
+            compose_overlay=HarborComposeOverlay(files=[overlay_file]),
+        )
+
+        assert [task.task_id for task in prepared.tasks] == ["dind"] and prepared.skipped == {}
+        assert any("build" in call and str(dind / "environment") in " ".join(call) for call in tool.calls)
+
 
 class TestPreparedImages:
     def test_images_list_sidecars_and_the_separate_verifier_image(self, tmp_path):

@@ -713,18 +713,28 @@ def _check_privileged_services(
         checked, allowed = provider, allow_privileged
         if gpu_provider is not None and name != MAIN_SERVICE and service_gpus(service):
             checked, allowed = gpu_provider, gpu_allow_privileged
-        if checked is None:
-            continue
-        if not provider_supports_privileged(checked):
-            raise ComposeFieldError(
-                "privileged", f"service {name!r} privileged is not supported by the {checked} sandbox provider"
-            )
-        if allowed is False:
-            raise ComposeFieldError(
-                "privileged",
-                f"service {name!r} privileged: true needs `allow_privileged: true` in the {checked} sandbox provider "
-                "config, which the operator sets to accept that a privileged container's root is root on the host",
-            )
+        reason = privileged_refusal(name, checked, allowed)
+        if reason is not None:
+            raise ComposeFieldError("privileged", reason)
+
+
+def privileged_refusal(service_name: str, provider: str | None, allow_privileged: bool | None) -> str | None:
+    """Why the block of sandbox provider ``provider`` cannot start service ``service_name`` privileged, or ``None``
+    when it can: the provider cannot start privileged sandboxes (:func:`provider_supports_privileged`), or its
+    config's ``allow_privileged`` is ``False``. A ``provider`` of ``None`` is not known here and gives ``None`` (the
+    adapter checks the live provider), and so does the opt-in for an ``allow_privileged`` of ``None``. The one
+    decision behind :func:`check_task_compose_fields`, at prepare and at the server's seed, and behind the screen
+    prepare runs before a build (``prepare_builds.refused_before_build``)."""
+    if provider is None:
+        return None
+    if not provider_supports_privileged(provider):
+        return f"service {service_name!r} privileged is not supported by the {provider} sandbox provider"
+    if allow_privileged is False:
+        return (
+            f"service {service_name!r} privileged: true needs `allow_privileged: true` in the {provider} sandbox "
+            "provider config, which the operator sets to accept that a privileged container's root is root on the host"
+        )
+    return None
 
 
 def dockerfile_base_images(folder: Path, *, select: Callable[[str], bool] | None = None) -> dict[str, list[str]]:
