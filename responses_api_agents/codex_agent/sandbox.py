@@ -7,7 +7,7 @@ import json
 import logging
 import shlex
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -241,12 +241,16 @@ class CodexSandboxSession(AgentSessionState):
             raise FileNotFoundError(f"{name}: {(result.stderr or '').strip()[:200] or result.error_type}")
         return await self.read_text(tail)
 
-    async def preserve_failure_artifacts(self, root: str, detail: dict[str, JsonValue]) -> Path | None:
+    async def preserve_failure_artifacts(
+        self, root: str, detail: dict[str, JsonValue], *, redact: Callable[[str], str] | None = None
+    ) -> Path | None:
         """Copy the session's diagnostics to ``root/<episode>-<id>/`` before the sandbox is released.
 
         Best effort: a file that cannot be read is listed in failure.json, and an
-        error here never replaces the activation's own failure.
+        error here never replaces the activation's own failure. ``redact`` removes the session's credentials from
+        each file's text and from failure.json before they are written.
         """
+        redact = redact or (lambda text: text)
         try:
             key = "".join(c if c.isalnum() or c in "-_." else "_" for c in self.request.episode_id.capture_key)
             target = Path(root) / f"{key}-{uuid4().hex[:8]}"
@@ -257,7 +261,7 @@ class CodexSandboxSession(AgentSessionState):
                 except Exception as error:  # noqa: BLE001 - diagnostics only
                     unavailable[name] = f"{type(error).__name__}: {error}"[:300]
                     continue
-                data = text.encode()
+                data = redact(text).encode()
                 if len(data) > FAILURE_ARTIFACT_MAX_BYTES:
                     data = data[-FAILURE_ARTIFACT_MAX_BYTES:]
                 await asyncio.to_thread(_write_file, target / name, data)
@@ -269,7 +273,9 @@ class CodexSandboxSession(AgentSessionState):
                 "copied": copied,
                 "unavailable": unavailable,
             }
-            await asyncio.to_thread(_write_file, target / "failure.json", json.dumps(summary, indent=1).encode())
+            await asyncio.to_thread(
+                _write_file, target / "failure.json", redact(json.dumps(summary, indent=1)).encode()
+            )
             LOG.warning("Codex failure artifacts preserved in %s", target)
             return target
         except Exception:  # noqa: BLE001 - diagnostics only

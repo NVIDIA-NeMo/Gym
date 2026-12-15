@@ -293,6 +293,8 @@ done
 # config.toml refers to (``env_http_headers``). TOKEN is in the name so that the excludes Codex applies by default
 # to its tool commands' environment drop the variables as well as the explicit one the adapter adds.
 _MCP_HEADER_ENV_PREFIX = "NEMO_GYM_MCP_HEADER_TOKEN_"
+# The first word of a header value that names an HTTP authentication scheme (RFC 9110), such as Bearer or Basic.
+_AUTH_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9-]*")
 
 
 def _redact(text: str, values: list[str]) -> str:
@@ -331,6 +333,17 @@ def _redact(text: str, values: list[str]) -> str:
         parts += [text[end:start], "[redacted]"]
         end = stop
     return "".join(parts) + text[end:]
+
+
+def _header_secrets(headers: Mapping[str, str]) -> list[str]:
+    """What an error may repeat of a granted MCP server's headers: each value and, after an auth scheme such as
+    ``Bearer``, the credential by itself (a server that refuses a token often names only the token)."""
+    secrets = []
+    for value in headers.values():
+        value = str(value).strip()
+        scheme, _, credential = value.partition(" ")
+        secrets += [value, credential.strip()] if _AUTH_SCHEME.fullmatch(scheme) else [value]
+    return [secret for secret in secrets if secret]
 
 
 def _codex_mcp_server_name(name: str) -> bool:
@@ -1103,10 +1116,18 @@ class CodexAgent(SimpleResponsesAPIAgent):
         return Path(path)
 
     async def _preserve_failure_artifacts(self, state: CodexSandboxSession, detail: dict[str, Any]) -> None:
-        """Keep a failed activation's logs, bounded by the close budget so a slow read never holds the failure."""
+        """Keep a failed activation's logs, bounded by the close budget so a slow read never holds the failure.
+
+        The logs are saved with the session's MCP grant headers redacted, as the startup error is.
+        """
+        secrets = self._mcp_header_secrets(state.request)
         try:
             async with asyncio.timeout(self.config.session_close_timeout_seconds):
-                await state.preserve_failure_artifacts(self.config.failure_artifacts_dir, detail)
+                await state.preserve_failure_artifacts(
+                    self.config.failure_artifacts_dir,
+                    detail,
+                    redact=(lambda text: _redact(text, secrets)) if secrets else None,
+                )
         except TimeoutError:
             LOG.warning("Codex failure artifacts not preserved within %s s", self.config.session_close_timeout_seconds)
 
@@ -1708,10 +1729,20 @@ class CodexAgent(SimpleResponsesAPIAgent):
             return self.report_context_limit(response)
         return self.report_outcome(response, terminal)
 
+    def _mcp_header_secrets(self, request: AgentSeedSessionRequest) -> list[str]:
+        """The header values of a session's MCP grants and their credentials, to redact from its diagnostics."""
+        return [
+            secret
+            for access in self.effective_tool_accesses(request)
+            if isinstance(access, MCPToolAccess)
+            for secret in _header_secrets(access.connection.headers)
+        ]
+
     async def _startup_stderr_tail(self, state: CodexSandboxSession) -> str:
         """The end of Codex's stderr, with the session's MCP grant headers redacted; empty if unreadable.
 
-        Codex can copy an MCP server's error body to stderr, and such a body may echo the request headers.
+        Codex can copy an MCP server's error body to stderr, and such a body may echo the request headers, or only
+        the credential in one (``invalid token <token>``).
         """
         try:
             stderr = await asyncio.wait_for(
@@ -1720,14 +1751,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
         except Exception as exc:
             LOG.warning("Codex stderr unavailable for the startup failure: %s", type(exc).__name__)
             return ""
-        values = [
-            str(value)
-            for access in self.effective_tool_accesses(state.request)
-            if isinstance(access, MCPToolAccess)
-            for value in access.connection.headers.values()
-            if value
-        ]
-        stderr = _redact(stderr, values)
+        stderr = _redact(stderr, self._mcp_header_secrets(state.request))
         # Codex can repeat an error body of several kilobytes on one line; keep the start, which names the server.
         lines = [line if len(line) <= 500 else f"{line[:400]} ... {line[-100:]}" for line in stderr.splitlines()]
         return "\n".join(lines).strip()[-_STDERR_TAIL_CHARS:]

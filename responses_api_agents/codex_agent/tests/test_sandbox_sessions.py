@@ -780,6 +780,54 @@ def test_startup_failure_stderr_hides_the_grant_tokens(setup):
         assert "required MCP servers failed to initialize: gdpval_resources_server" in text
 
 
+@pytest.mark.parametrize(
+    "token, echo",
+    [
+        ("t0ken-CANARY-123456", "authorization: Bearer t0ken-CANARY-123456"),
+        ("t0ken-CANARY-123456", "invalid token t0ken-CANARY-123456"),
+        ("ABC123", "invalid token ABC123, expected another"),
+    ],
+    ids=["whole-header", "token-only", "short-token-only"],
+)
+def test_a_credential_an_mcp_error_repeats_is_in_no_error_observation_or_saved_log(setup, tmp_path, token, echo):
+    """A server that refuses a credential can repeat the whole header or only the credential after its scheme.
+    Neither reaches the activation error, the close observations or the failure artifacts; the rest stays."""
+    agent, sandbox = setup
+    agent.config.failure_artifacts_dir = str(tmp_path / "failures")
+    sandbox.result["return_code"] = 1
+    sandbox.events = json.dumps([0.0, {"type": "thread.started", "thread_id": "t"}])
+    publish = sandbox.publish
+
+    def publish_with_stderr():
+        publish()
+        sandbox.files[f"{sandbox.directory}/stderr.log"] = (
+            f"HTTP 401 from http://search.example:7100/mcp: {echo}\n"
+            "Error: required MCP servers failed to initialize: search"
+        )
+
+    sandbox.publish = publish_with_stderr
+    grant = mcp_grant("search", url="http://search.example:7100/mcp")
+    grant["connection"]["headers"] = {"Authorization": f"Bearer {token}"}
+    body = seed().model_dump(mode="json")
+    body["tool_accesses"] = [grant]
+    with TestClient(agent.setup_webserver()) as client:
+        assert client.post("/v1/agent_sessions", json=body).status_code == 200
+        result = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "task"})
+        closed = client.post("/v1/agent_sessions/close", json=close_body(body["agent_session_id"])).json()
+    assert result.status_code == 502
+    gap = {gap["code"]: gap["detail"] for gap in closed["agent_observations"]["gaps"]}["agent_startup_failed"]
+    (saved,) = (tmp_path / "failures").iterdir()
+    saved_files = {path.name: path.read_text() for path in saved.iterdir()}
+    assert {"stderr.log", "events.jsonl", "failure.json"} <= set(saved_files)
+    for text in (result.text, json.dumps(closed), *saved_files.values()):
+        assert token not in text
+    # The evidence stays: which server, which status, which error.
+    for text in (result.json()["detail"], gap, saved_files["stderr.log"], saved_files["failure.json"]):
+        assert "HTTP 401 from http://search.example:7100/mcp" in text and "[redacted]" in text
+        assert "required MCP servers failed to initialize: search" in text
+    assert json.loads(saved_files["failure.json"])["copied"]
+
+
 def test_unreadable_startup_stderr_does_not_hold_the_activation(setup):
     agent, sandbox = setup
     sandbox.result["return_code"] = 1
