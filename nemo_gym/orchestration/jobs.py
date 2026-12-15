@@ -55,7 +55,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Literal, NamedTuple
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, field_validator
 
 from nemo_gym._moved_paths import moved_names_getattr
 
@@ -78,15 +78,11 @@ RESOLVED_CONFIG_NAME = "resolved-config.yaml"
 # What a benchmark's directory (`<run dir>/<benchmark>/`) holds, by name. The executors create it, the job script
 # writes into it and the exports read from it, so the names live in one place.
 LOGS_DIRNAME = "logs"
-ARTIFACTS_DIRNAME = "artifacts"
-EXPORTS_DIRNAME = "exports"
 ROLLOUTS_FILENAME = "rollouts.jsonl"
 # The exit code of `gym eval run`, which is also the job's.
 EVAL_EXIT_FILENAME = "eval.exit"
 # Created by the export tail when the evaluation succeeded; one file per attempt, so `.<Slurm job id>` follows.
 EVAL_SUCCEEDED_FILENAME = "eval.succeeded"
-# `<exports dir>/<exporter><suffix>`: the outcome of one export.
-EXPORT_RESULT_SUFFIX = ".result.json"
 
 
 # State files a job writes into its job directory. An executor returns the ones it can read in
@@ -213,6 +209,7 @@ class SubmissionRecord(BaseModel):
     # is the executor's business; a reader keys off `executor` before reading it.
     executor_metadata: dict[str, str] = {}
     environment: SubmissionEnvironment | None = Field(default=None, exclude_if=lambda value: value is None)
+    provenance: dict[str, JsonValue] = Field(default_factory=dict)
     schema_version: int = SCHEMA_VERSION
 
     @property
@@ -289,17 +286,20 @@ def restore_index_entry(gym_job_id: str, run_dir: str | Path) -> SubmissionRecor
     A recycled machine loses its index while the run directory keeps the `gym-job.json` that `persist()` wrote
     there. That record is taken only as this submission's and this directory's: its `gym_job_id` is the one asked
     for and names the directory, its `run_dir` is the directory, and every benchmark's `job_dir` lies inside it.
-    An existing entry is kept as it is, with a warning when it names another run directory. Each restore is
-    journaled in the index (`INDEX_RESTORE_JOURNAL_NAME`) with the source record's SHA-256, the user and the host.
+    An existing entry is kept as it is. One that names another run directory is refused: a copy of a run keeps the
+    submission id, so the command would otherwise act on a directory it was not given. Each restore is journaled in
+    the index (`INDEX_RESTORE_JOURNAL_NAME`) with the source record's SHA-256, the user and the host.
     """
     directory = Path(run_dir).resolve()
-    if (local_index_dir() / f"{gym_job_id}.json").is_file():
+    entry = local_index_dir() / f"{gym_job_id}.json"
+    if entry.is_file():
         record = load_submission_record(gym_job_id)
         if Path(record.run_dir).resolve() != directory:
-            print(
-                f"The job index already has submission {gym_job_id!r} with run_dir {record.run_dir}; "
-                f"{directory} was not used.",
-                file=sys.stderr,
+            raise ValueError(
+                f"This machine's job index has submission {gym_job_id!r} in {record.run_dir}, not in {directory}; "
+                "nothing was done. A copy of a run keeps its submission id, and its saved job script still runs in "
+                f"the original directory, so the copy cannot be resubmitted as a run of its own. Remove {entry} only "
+                "if that entry is stale."
             )
         return record
     manifest = directory / MANIFEST_NAME

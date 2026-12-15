@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-source "$SCRIPT_DIR/_portable_python.sh"
+source "${PORTABLE_PYTHON_SH:-$SCRIPT_DIR/_portable_python.sh}"
 
 : "${DEPS_DIR:?DEPS_DIR must be set}"
 : "${NEMO_GYM_ROOT:?NEMO_GYM_ROOT must be set}"
@@ -27,5 +27,13 @@ if [ ! -x "$DEPS_DIR/bin/node" ]; then
 fi
 
 export PATH="$DEPS_DIR/bin:$PATH"
-npm install -g --prefix "$DEPS_DIR" "opencode-ai@${OPENCODE_VERSION}"
-"$DEPS_DIR/bin/opencode" --version
+case "$OPENCODE_VERSION" in
+    2.*) package="@opencode/cli"; expected="opencode v$OPENCODE_VERSION" ;;
+    *) package="opencode-ai"; expected="$OPENCODE_VERSION" ;;
+esac
+npm install -g --prefix "$DEPS_DIR" "$package@$OPENCODE_VERSION"
+reported=$("$DEPS_DIR/bin/opencode" --version)
+if [[ "$reported" != "$expected" ]]; then
+    echo "Expected OpenCode $OPENCODE_VERSION, got $reported" >&2
+    exit 1
+fi

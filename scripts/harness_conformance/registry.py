@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,7 +31,7 @@ class HarnessDefinition:
     npm_version_key: str | None = None
     npm_version_default: str | None = None
     builtin: bool = False
-    runtime_modules: tuple[str, ...] = ()
+    runtime_info: Callable[[], dict[str, str]] | None = None
     runtime_files: dict[str, str] = field(default_factory=dict)
     runtime_metadata: dict[str, str] = field(default_factory=dict)
     requires_root: bool = False
@@ -68,6 +69,63 @@ class HarnessDefinition:
         )
         overrides = self.scenario_settings.get(getattr(scenario, "name", None))
         return OmegaConf.merge(settings, overrides(scenario)) if overrides else settings
+
+
+def _hermes_runtime() -> dict[str, str]:
+    # Hermes runs from a pinned upstream checkout in its own Python environment, not from this one.
+    from nemo_gym.rollouts.harness_capabilities import digest_file
+    from responses_api_agents.hermes_agent.runtime import HERMES_PYTHON_VERSION, HERMES_SOURCE, source_checkout
+
+    return {
+        "hermes_source": HERMES_SOURCE,
+        "python_version": HERMES_PYTHON_VERSION,
+        "lock_sha256": digest_file(source_checkout() / "uv.lock"),
+    }
+
+
+def _prepare_opencode() -> None:
+    """Build the plugin bundle once for the CI job's local sandbox."""
+    import subprocess
+    import tarfile
+    from tempfile import TemporaryDirectory
+
+    from responses_api_agents.opencode_agent.runtime import OPENCODE_VERSION
+
+    archive = os.environ.get("GYM_OPENCODE_PLUGIN_ARCHIVE")
+    if not archive:
+        return
+    with TemporaryDirectory(dir=Path(archive).parent) as temporary:
+        directory = Path(temporary)
+        subprocess.run(
+            [
+                "npm",
+                "install",
+                "--prefix",
+                temporary,
+                "--ignore-scripts",
+                "--no-audit",
+                "--no-fund",
+                "--save-exact",
+                f"@opencode-ai/plugin@{OPENCODE_VERSION}",
+            ],
+            check=True,
+        )
+        bundle = directory / "plugin.tar.gz"
+        with tarfile.open(bundle, "w:gz") as tar:
+            for member in ("package.json", "package-lock.json", "node_modules"):
+                tar.add(directory / member, arcname=member)
+        bundle.replace(archive)
+
+
+def _opencode_plugin_settings() -> dict[str, str]:
+    from nemo_gym.rollouts.harness_capabilities import digest_file
+
+    if archive := os.environ.get("GYM_OPENCODE_PLUGIN_ARCHIVE"):
+        return {
+            "sandbox_plugin_dependencies_path": archive,
+            "sandbox_plugin_dependencies_sha256": digest_file(Path(archive)),
+        }
+    return {}
 
 
 def _prepare_crewai() -> None:
@@ -111,11 +169,12 @@ HARNESSES = {
     ),
     "opencode": HarnessDefinition(
         agent="OpenCodeAgent",
+        prepare_runtime=_prepare_opencode,
         npm_version_key="opencode_version",
         npm_version_default="responses_api_agents.opencode_agent.runtime:OPENCODE_VERSION",
         base_settings=lambda directory, timeout: {
             "harness_overrides": {"timeout": timeout, "opencode_config": {"permission": {"bash": "allow"}}},
-            "session": {"harness_overrides": {"sandbox_ripgrep_download": True}},
+            "session": {"harness_overrides": {"sandbox_ripgrep_download": True, **_opencode_plugin_settings()}},
             "legacy": {
                 "harness_overrides": {
                     "workspace_root": str(directory / "workspace"),
@@ -126,6 +185,7 @@ HARNESSES = {
         },
         scenario_settings={
             "context_compaction": lambda scenario: {
+                "probe": ".probes:OpenCodeCompactionProbe",
                 "harness_overrides": {"context_window": 32768, "max_output_tokens": 8192},
                 "probe_overrides": {
                     "responses": [
@@ -206,7 +266,7 @@ HARNESSES = {
     ),
     "hermes": HarnessDefinition(
         agent="HermesAgent",
-        runtime_modules=("run_agent", "model_tools"),
+        runtime_info=_hermes_runtime,
         base_settings=lambda directory, timeout: {
             "harness_overrides": {
                 "max_turns": 6,
@@ -222,8 +282,12 @@ HARNESSES = {
             "context_compaction": lambda scenario: {
                 "harness_overrides": {
                     "compression_enabled": True,
-                    "context_length": 32768,
+                    # Hermes refuses windows under 64,000 tokens and raises compression_threshold to at least 0.75
+                    # below 512,000, so only an absolute trigger fires here. It sits between the 1,000-token
+                    # replies and the 27,000-token one.
+                    "context_length": 65536,
                     "compression_threshold": 0.5,
+                    "compression_threshold_tokens": 26000,
                     "max_turns": scenario.tool_steps + 4,
                 },
                 "probe_overrides": {
@@ -340,6 +404,13 @@ HARNESSES = {
             "inherit_adapter_fields": ["nooa"],
             "harness_overrides": {
                 "sandbox_runner_timeout_seconds": timeout,
+                # The probe model as NOOA must know it: the agent server refuses an undescribed policy model.
+                "context_window": 32768,
+                "max_output_tokens": 8192,
+                "temperature": 1.0,
+                "top_p": 1.0,
+                "reasoning_effort": "none",
+                "media_inputs": [],
                 "nooa": {
                     "execution_mode": "sandboxed",
                     "invocation_adapter": "${harness_conformance.nooa_observer:}:invoke_with_witness",

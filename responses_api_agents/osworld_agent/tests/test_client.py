@@ -1191,6 +1191,32 @@ def test_horizon_preserves_evaluated_zero_as_runtime_eligible(monkeypatch) -> No
     assert result.termination_reason == "max_steps"
 
 
+def test_mask_policy_masks_evaluated_horizon_without_terminal_action(monkeypatch) -> None:
+    _patch_client_for_fake_runtime(monkeypatch)
+    FakePromptAgent.next_actions = [{"action_type": "LEFT_CLICK", "x": 753, "varies": 45}]
+
+    result = osworld_client.run_osworld_task(
+        {"id": "task-horizon-mask", "instruction": "Try once, then evaluate."},
+        model_fn=lambda *_args: "unused",
+        runner_name="prompt_agent_computer_13",
+        env_class_path="fake.FakeEnv",
+        agent_class_path="fake.FakePromptAgent",
+        agent_kwargs={"unterminated_episode_policy": "mask"},
+        messages_model_fn=lambda _messages, _payload: "native response",
+        max_steps=1,
+        sleep_after_execution=0,
+        task_timeout=10,
+    )
+
+    assert result.horizon_reached is True
+    assert result.evaluation_completed is True
+    assert result.reward == 1.0
+    assert result.runtime_eligible is False
+    assert result.mask_sample is True
+    assert result.runtime_admission_reason == "unterminated_masked"
+    assert result.termination_reason == "max_steps"
+
+
 def test_prompt_agent_runner_strips_thinking_before_native_agent_parse(monkeypatch) -> None:
     _patch_client_for_fake_runtime(monkeypatch)
 
@@ -1419,6 +1445,7 @@ def test_nemotron_v3_nano_omni_runner_uses_gym_messages_transport(monkeypatch) -
 
     assert result.reward == 1.0
     assert result.finished is True
+    assert result.episode_end == "done"
     assert result.steps[0].model_text == "Nemotron response"
     assert result.steps[0].actions == ["DONE"]
     assert result.steps[0].info["agent"]["thought"] == "Inspect then finish."
@@ -1471,6 +1498,7 @@ def test_nemotron_invalid_sample_stops_without_synthetic_fail(monkeypatch, agent
     assert result.runtime_eligible is True
     assert result.mask_sample is False
     assert result.termination_reason == agent_outcome
+    assert result.episode_end == "unterminated"
     assert result.steps[0].actions == []
     assert FakeEnv.instances[0].actions == []
 
@@ -1510,7 +1538,47 @@ def test_nemotron_model_transport_failure_stops_and_masks(monkeypatch, agent_out
     assert result.runtime_eligible is False
     assert result.mask_sample is True
     assert result.termination_reason == "model_call_failed"
+    assert result.episode_end == "aborted"
     assert "policy endpoint unreachable" in (result.error or "")
+    assert FakeEnv.instances[0].actions == []
+
+
+@pytest.mark.parametrize("model_call_completed", [False, True])
+def test_nemotron_context_limit_stop_is_evaluated_and_trainable(monkeypatch, model_call_completed) -> None:
+    _patch_client_for_fake_runtime(monkeypatch)
+
+    def context_limit(_self, _instruction, _obs):
+        return (
+            "context_length_exceeded",
+            [],
+            {
+                "agent_outcome": "context_limit_reached",
+                "stop_rollout": True,
+                "model_call_completed": model_call_completed,
+                "parse_failure": {"last_error": "context_length_exceeded"},
+                "model_calls": [],
+            },
+        )
+
+    monkeypatch.setattr(FakeNemotronAgent, "predict", context_limit)
+    result = osworld_client.run_osworld_task(
+        {"id": "task-nano-context-limit", "instruction": "Use the scaffold."},
+        model_fn=lambda *_args: pytest.fail("Nemotron should not use model_fn"),
+        runner_name="nemotron_v3_nano_omni_agent",
+        env_class_path="fake.FakeEnv",
+        agent_class_path="fake.FakeNemotronAgent",
+        messages_model_fn=lambda *_args: pytest.fail("predict is stubbed"),
+        policy_model_name="nemotron-3-nano-omni-under-test",
+        sleep_after_execution=0,
+        task_timeout=10,
+    )
+
+    assert result.evaluation_completed is True
+    assert result.runtime_eligible is True
+    assert result.mask_sample is False
+    assert result.termination_reason == "context_limit_reached"
+    assert result.episode_end == "unterminated"
+    assert result.error is None
     assert FakeEnv.instances[0].actions == []
 
 
@@ -1541,7 +1609,41 @@ def test_nemotron_model_authored_fail_remains_unmasked(monkeypatch) -> None:
     assert result.finished is True
     assert result.mask_sample is False
     assert result.termination_reason == "agent_fail"
+    assert result.episode_end == "agent_fail"
     assert result.steps[0].actions == ["FAIL"]
+
+
+@pytest.mark.parametrize("forced_terminal", ["max_steps", "context_limit", "model_response_invalid"])
+def test_nemotron_adapter_forced_fail_is_reported_as_forced(monkeypatch, capsys, forced_terminal) -> None:
+    _patch_client_for_fake_runtime(monkeypatch)
+
+    def forced_fail(_self, _instruction, _obs):
+        return "", ["FAIL"], {"forced_terminal": forced_terminal, "model_calls": []}
+
+    monkeypatch.setattr(FakeNemotronAgent, "predict", forced_fail)
+    result = osworld_client.run_osworld_task(
+        {"id": "task-nano-forced-fail", "instruction": "Use the scaffold."},
+        model_fn=lambda *_args: pytest.fail("Nemotron should not use model_fn"),
+        runner_name="nemotron_v3_nano_omni_agent",
+        env_class_path="fake.FakeEnv",
+        agent_class_path="fake.FakeNemotronAgent",
+        messages_model_fn=lambda *_args: pytest.fail("predict is stubbed"),
+        policy_model_name="nemotron-3-nano-omni-under-test",
+        sleep_after_execution=0,
+        task_timeout=10,
+    )
+
+    assert result.termination_reason == "agent_fail"
+    assert result.episode_end == "forced_fail"
+    episode_lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("OSWORLD_EPISODE_END|")]
+    assert len(episode_lines) == 1
+    assert "|episode_end=forced_fail|" in episode_lines[0]
+    assert f"|forced_terminal={forced_terminal}|" in episode_lines[0]
+
+
+def test_rollout_result_rejects_unknown_episode_end() -> None:
+    with pytest.raises(ValueError, match="episode_end"):
+        osworld_client.RolloutResult(reward=0.0, score=0.0, steps=[], episode_end="quit")
 
 
 def test_qwen3_omni_runner_retries_and_merges_adjacent_pyautogui_actions(monkeypatch) -> None:
@@ -1612,6 +1714,37 @@ def test_stage_setup_cache_links_task_artifacts_without_patching_osworld(monkeyp
     assert linked == 1
     assert destination.is_symlink()
     assert destination.read_bytes() == b"pdf"
+
+
+def test_sanitize_setup_task_config_avoids_pkill_self_match_without_mutation() -> None:
+    command = "pkill -f 'http.server 8539'; rm -rf /home/user/crosstown && mkdir -p /home/user/crosstown"
+    task_config = {
+        "config": [{"parameters": {"command": command}}],
+        "evaluator": {
+            "postconfig": [
+                {
+                    "type": "execute",
+                    "parameters": {
+                        "command": ["/bin/bash", "-c", "killall gnome-terminal-server"],
+                        "expected_returncodes": [0, 1],
+                    },
+                }
+            ]
+        },
+    }
+
+    sanitized = osworld_client._sanitize_setup_task_config(task_config)
+
+    assert task_config["config"][0]["parameters"]["command"] == command
+    assert sanitized["config"][0]["parameters"]["command"] == (
+        "pkill -f '(^|/)python3? -m http[.]server 8539( |$)' 2>/dev/null || true; "
+        "rm -rf /home/user/crosstown && mkdir -p /home/user/crosstown"
+    )
+    assert sanitized["evaluator"]["postconfig"][0]["parameters"]["command"] == [
+        "/bin/bash",
+        "-c",
+        "if command -v killall >/dev/null; then killall gnome-terminal-server; else pkill -x gnome-terminal-; fi",
+    ]
 
 
 def test_stage_setup_cache_does_not_link_evaluator_outputs(monkeypatch, tmp_path: Path) -> None:
@@ -1784,6 +1917,41 @@ def test_chrome_setup_cdp_patch_preserves_newer_upstream_implementation(monkeypa
 
     assert controller_class._chrome_open_tabs_setup is open_tabs
     assert controller_class._chrome_close_tabs_setup is close_tabs
+
+
+def test_evaluate_osworld_env_centers_pointer_before_evaluate() -> None:
+    events: list[str] = []
+
+    class FakeSetupController:
+        def _execute_setup(self, command, shell: bool = False):
+            assert shell is True
+            assert "pyautogui.FAILSAFE=False" in command
+            events.append("center_pointer")
+            return {"returncode": 0}
+
+    class FakeEnv:
+        setup_controller = FakeSetupController()
+
+        def evaluate(self) -> float:
+            events.append("evaluate")
+            return 1.0
+
+    assert osworld_client._evaluate_osworld_env(FakeEnv(), osworld_client.LOG, disable_gpu=False) == 1.0
+    assert events == ["center_pointer", "evaluate"]
+
+
+def test_evaluate_osworld_env_proceeds_when_center_pointer_fails() -> None:
+    class FailingSetupController:
+        def _execute_setup(self, command, shell: bool = False):
+            raise RuntimeError("guest busy")
+
+    class FakeEnv:
+        setup_controller = FailingSetupController()
+
+        def evaluate(self) -> float:
+            return 0.75
+
+    assert osworld_client._evaluate_osworld_env(FakeEnv(), osworld_client.LOG, disable_gpu=False) == 0.75
 
 
 def test_docker_port_lock_timeout_is_configurable(monkeypatch) -> None:
@@ -2600,3 +2768,253 @@ def test_a_guest_start_timeout_is_reported_as_a_sandbox_start_failure(monkeypatc
     assert result.sandbox_start_failure == (expected if reported else None)
     # The score and the runtime mask do not change.
     assert (result.reward, result.mask_sample, result.evaluation_completed) == (0.0, True, False)
+
+
+def test_rollout_timeout_counts_the_agent_loop_and_masks_the_rollout(monkeypatch) -> None:
+    _patch_client_for_fake_runtime(monkeypatch)
+    clock = iter(range(0, 10_000, 100))
+    monkeypatch.setattr(osworld_client.time, "monotonic", lambda: float(next(clock)))
+
+    result = osworld_client.run_osworld_task(
+        {"id": "task-rollout-timeout", "instruction": "Keep clicking."},
+        model_fn=lambda *_args: "```pyautogui.click(1, 1)```",
+        env_class_path="fake.FakeEnv",
+        sleep_after_execution=0,
+        max_steps=50,
+        task_timeout=1_000_000,
+        rollout_timeout_s=1200,
+    )
+
+    assert "rollout_timeout_s exceeded (1200s)" in (result.error or "")
+    assert result.mask_sample is True
+    assert 0 < len(result.steps) < 50
+
+
+class FakeSnapshotController(FakeController):
+    def __init__(self) -> None:
+        super().__init__()
+        self.cache_dirs: list[str] = []
+
+    def reset_cache_dir(self, cache_dir: str) -> None:
+        self.cache_dirs.append(cache_dir)
+
+
+class FakeSnapshotEnv(FakeEnv):
+    """A DesktopEnv whose guest can be snapshotted, with the state ``_reset_snapshot_env`` binds."""
+
+    snapshots: list[str] = []
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.controller = FakeSnapshotController()
+        self.setup_controller = self.controller
+        self._traj_no = 3
+        self._step_no = 7
+        self.action_history = ["stale"]
+        self.enable_proxy = kwargs.get("enable_proxy", False)
+        self.cache_dir = kwargs.get("cache_dir", "cache")
+        self.config: list[Any] = []
+        self.resets: list[dict[str, Any]] = []
+        self.provider = SimpleNamespace(snapshot=self._snapshot)
+
+    def reset(self, task_config: dict[str, Any]) -> dict[str, Any]:
+        self.resets.append(task_config)
+        return super().reset(task_config)
+
+    def _set_task_info(self, task_config: dict[str, Any]) -> None:
+        self.task_config = task_config
+        self.config = task_config.get("config", [])
+
+    def _snapshot(self, *, name: str) -> str:
+        FakeSnapshotEnv.snapshots.append(name)
+        return f"id-{name}"
+
+
+def test_a_rollout_from_a_snapshot_binds_the_task_without_rerunning_setup(monkeypatch) -> None:
+    _patch_client_for_fake_runtime(monkeypatch)
+    real_load_attr = osworld_client.load_attr
+    monkeypatch.setattr(
+        osworld_client,
+        "load_attr",
+        lambda path: FakeSnapshotEnv if path == "fake.FakeSnapshotEnv" else real_load_attr(path),
+    )
+    task = {"id": "task-snapshot", "instruction": "Finish the task.", "config": [{"type": "launch"}]}
+
+    result = osworld_client.run_osworld_task(
+        task,
+        model_fn=lambda *_args: "```DONE```",
+        env_class_path="fake.FakeSnapshotEnv",
+        sandbox_provider_config={"e2b": {}},
+        sandbox_spec={"image": "osworld-slim"},
+        sandbox_snapshot_id="snap-1",
+        sleep_after_execution=0,
+        task_timeout=10,
+    )
+
+    assert result.finished is True
+    env = FakeEnv.instances[0]
+    assert env.kwargs["sandbox_snapshot_id"] == "snap-1"
+    assert env.resets == []
+    assert env.task_config["id"] == "task-snapshot"
+    assert (env._traj_no, env._step_no, env.action_history, env.is_environment_used) == (4, 0, [], True)
+    assert env.controller.cache_dirs == ["cache"]
+
+
+def test_a_snapshot_id_requires_a_sandbox_provider(monkeypatch) -> None:
+    _patch_client_for_fake_runtime(monkeypatch)
+    with pytest.raises(ValueError, match="sandbox_snapshot_id requires sandbox_provider"):
+        osworld_client.run_osworld_task(
+            {"id": "task-snapshot", "instruction": "Finish the task."},
+            model_fn=lambda *_args: "```DONE```",
+            env_class_path="fake.FakeEnv",
+            sandbox_snapshot_id="snap-1",
+            task_timeout=10,
+        )
+
+
+def test_prepare_snapshot_runs_setup_once_settles_snapshots_and_stops_the_guest(monkeypatch) -> None:
+    FakeEnv.instances.clear()
+    FakeSnapshotEnv.snapshots.clear()
+    sleeps: list[float] = []
+    monkeypatch.setattr(
+        osworld_client,
+        "load_attr",
+        lambda path: FakeSnapshotEnv if path == osworld_client.SANDBOX_DESKTOP_ENV_CLASS else pytest.fail(path),
+    )
+    monkeypatch.setattr(osworld_client, "_patch_chrome_setup_cdp_lifecycle", lambda: None)
+    monkeypatch.setattr(osworld_client.time, "sleep", sleeps.append)
+
+    snapshot_id = osworld_client.prepare_osworld_snapshot(
+        {"id": "task-snapshot", "instruction": "Finish the task.", "config": [{"type": "launch"}]},
+        snapshot_name="osworld-group-abc",
+        sandbox_provider_config={"e2b": {}},
+        sandbox_spec={"image": "osworld-slim"},
+        sandbox_vnc_guest_port=6901,
+        post_setup_settle_s=20.0,
+    )
+
+    assert snapshot_id == "id-osworld-group-abc"
+    env = FakeEnv.instances[0]
+    assert env.kwargs["sandbox_provider"] == {"e2b": {}}
+    assert env.kwargs["sandbox_vnc_guest_port"] == 6901
+    assert env.kwargs.get("sandbox_snapshot_id") is None
+    assert [reset["id"] for reset in env.resets] == ["task-snapshot"]
+    assert sleeps == [20.0]
+    assert FakeSnapshotEnv.snapshots == ["osworld-group-abc"]
+    assert env.closed is True
+
+
+def test_prepare_snapshot_returns_snapshot_id_when_close_raises(monkeypatch) -> None:
+    class FailingCloseSnapshotEnv(FakeSnapshotEnv):
+        def close(self) -> None:
+            raise RuntimeError("close timed out")
+
+    FakeEnv.instances.clear()
+    FakeSnapshotEnv.snapshots.clear()
+    monkeypatch.setattr(
+        osworld_client,
+        "load_attr",
+        lambda path: (
+            FailingCloseSnapshotEnv if path == osworld_client.SANDBOX_DESKTOP_ENV_CLASS else pytest.fail(path)
+        ),
+    )
+    monkeypatch.setattr(osworld_client, "_patch_chrome_setup_cdp_lifecycle", lambda: None)
+
+    snapshot_id = osworld_client.prepare_osworld_snapshot(
+        {"id": "task-snapshot", "instruction": "Finish the task.", "config": [{"type": "launch"}]},
+        snapshot_name="osworld-group-close-fail",
+        sandbox_provider_config={"e2b": {}},
+        sandbox_spec={"image": "osworld-slim"},
+    )
+
+    assert snapshot_id == "id-osworld-group-close-fail"
+
+
+def _spy_frozen_evaluators(monkeypatch) -> list[tuple[Any, ...]]:
+    calls: list[tuple[Any, ...]] = []
+
+    def register(task_config: dict[str, Any], root: str) -> list[str]:
+        resets = len(getattr(FakeEnv.instances[-1], "resets", [])) if FakeEnv.instances else 0
+        calls.append(("register", task_config["id"], root, resets))
+        return ["metrics:check_rows"]
+
+    monkeypatch.setattr(osworld_client, "register_frozen_evaluators", register)
+    monkeypatch.setattr(osworld_client, "clear_frozen_evaluators", lambda: calls.append(("clear",)))
+    return calls
+
+
+def test_frozen_evaluators_wrap_the_rollout_and_score_binary_tasks(monkeypatch) -> None:
+    _patch_client_for_fake_runtime(monkeypatch)
+    calls = _spy_frozen_evaluators(monkeypatch)
+    monkeypatch.setattr(FakeEnv, "evaluate", lambda self: 0.5)
+    task = {"id": "task-rlvr", "instruction": "Finish the task.", "metadata": {"binary_final_reward": True}}
+
+    result = osworld_client.run_osworld_task(
+        task,
+        model_fn=lambda *_args: "```DONE```",
+        env_class_path="fake.FakeEnv",
+        sleep_after_execution=0,
+        frozen_evaluator_root="/snapshot/tmp_funcs",
+    )
+    unscored = osworld_client.run_osworld_task(
+        task, model_fn=lambda *_args: "```DONE```", env_class_path="fake.FakeEnv", sleep_after_execution=0
+    )
+
+    assert calls == [("register", "task-rlvr", "/snapshot/tmp_funcs", 0), ("clear",), ("clear",)]
+    assert result.score == 0.0 and result.error is None
+    assert unscored.score == 0.5
+
+
+def test_frozen_evaluators_refuse_the_remote_resources_path(monkeypatch) -> None:
+    _patch_client_for_fake_runtime(monkeypatch)
+    calls = _spy_frozen_evaluators(monkeypatch)
+
+    with pytest.raises(ValueError, match="local resources path"):
+        osworld_client.run_osworld_task(
+            {"id": "task-rlvr", "instruction": "Finish the task."},
+            model_fn=lambda *_args: "```DONE```",
+            provider_name="remote_docker",
+            resources_server_url="http://resources.example",
+            frozen_evaluator_root="/snapshot/tmp_funcs",
+        )
+
+    assert calls == []
+
+
+def test_prepare_snapshot_registers_frozen_evaluators_before_setup(monkeypatch) -> None:
+    FakeEnv.instances.clear()
+    calls = _spy_frozen_evaluators(monkeypatch)
+    monkeypatch.setattr(osworld_client, "load_attr", lambda _path: FakeSnapshotEnv)
+    monkeypatch.setattr(osworld_client, "_patch_chrome_setup_cdp_lifecycle", lambda: None)
+
+    osworld_client.prepare_osworld_snapshot(
+        {"id": "task-rlvr", "instruction": "Finish the task."},
+        snapshot_name="osworld-group-abc",
+        sandbox_provider_config={"e2b": {}},
+        sandbox_spec={"image": "osworld-slim"},
+        frozen_evaluator_root="/snapshot/tmp_funcs",
+    )
+
+    assert calls == [("register", "task-rlvr", "/snapshot/tmp_funcs", 0), ("clear",)]
+    assert len(FakeEnv.instances[0].resets) == 1
+
+
+def test_prepare_snapshot_stops_the_guest_when_setup_fails(monkeypatch) -> None:
+    FakeEnv.instances.clear()
+
+    class FailingSetupEnv(FakeSnapshotEnv):
+        def reset(self, task_config: dict[str, Any]) -> dict[str, Any]:
+            raise RuntimeError("setup failed")
+
+    monkeypatch.setattr(osworld_client, "load_attr", lambda _path: FailingSetupEnv)
+    monkeypatch.setattr(osworld_client, "_patch_chrome_setup_cdp_lifecycle", lambda: None)
+
+    with pytest.raises(RuntimeError, match="setup failed"):
+        osworld_client.prepare_osworld_snapshot(
+            {"id": "task-snapshot", "instruction": "Finish the task."},
+            snapshot_name="osworld-group-abc",
+            sandbox_provider_config={"e2b": {}},
+            sandbox_spec={"image": "osworld-slim"},
+        )
+
+    assert FakeEnv.instances[0].closed is True

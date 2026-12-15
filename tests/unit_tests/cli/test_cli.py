@@ -13,8 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
+import os
 import shlex
+import signal
 import sys
+import time
 import tomllib
 from dataclasses import replace
 from importlib import import_module
@@ -1731,7 +1734,7 @@ class TestListEnvironments:
         manifest_path=Path("environments/alpha/manifest.yaml"),
         version="1.2.3",
         integration_profile="custom-gym-verifier",
-        modality="text",
+        modality=("text", "image"),
         licensing="Apache-2.0",
         lifecycle="active",
         resources_server="alpha",
@@ -1796,7 +1799,7 @@ class TestListEnvironments:
                 "description": "Alpha env",
                 "version": "1.2.3",
                 "integration_profile": "custom-gym-verifier",
-                "modality": "text",
+                "modality": ["text", "image"],
                 "licensing": "Apache-2.0",
                 "lifecycle": "active",
                 "path": str(tmp_path.resolve() / "environments/alpha"),
@@ -2083,6 +2086,17 @@ class TestListEnvironments:
         assert "beta" in out
         assert "alpha" not in out
 
+    def test_modality_filter_keeps_entries_that_list_the_input(self, monkeypatch: MonkeyPatch, capsys) -> None:
+        text_only = replace(self._ALPHA, name="gamma", modality=("text",))
+        self._mock_catalog(monkeypatch, overrides={"modality": "image"}, entries=(self._ALPHA, self._BETA, text_only))
+
+        list_environments()
+
+        out = capsys.readouterr().out
+        assert "alpha" in out
+        assert "beta" not in out
+        assert "gamma" not in out
+
     def test_filter_reports_entries_missing_metadata(self, monkeypatch: MonkeyPatch, capsys) -> None:
         self._mock_catalog(monkeypatch, overrides={"modality": "text"})
 
@@ -2193,7 +2207,7 @@ class TestListEnvironments:
                 "manifest": str(self._ALPHA.manifest_path.resolve()),
                 "version": "1.2.3",
                 "profile": "custom-gym-verifier",
-                "modality": "text",
+                "modality": "text, image",
                 "licensing": "Apache-2.0",
                 "lifecycle": "active",
                 "resources servers": "alpha",
@@ -2329,6 +2343,80 @@ def test_missing_local_lock_does_not_fall_back_to_installed_component(tmp_path, 
     (installed / "uv.lock").touch()
     monkeypatch.setattr(nemo_gym, "component_search_roots", lambda: [tmp_path / "local", tmp_path / "installed"])
     assert _resolve_server_dir(Path("resources_servers/sample")) == local
+
+
+def _gym_env_start(monkeypatch: MonkeyPatch, supervisor: ServerSupervisor) -> None:
+    """Run `gym env start` with this supervisor, and put the SIGTERM handler back after it."""
+    supervisor.shutdown = MagicMock()
+    monkeypatch.setattr(nemo_gym.cli.env, "get_global_config_dict", MagicMock(return_value=OmegaConf.create({})))
+    monkeypatch.setattr(nemo_gym.cli.env, "ServerSupervisor", MagicMock(return_value=supervisor))
+    # If the command sets no handler, a SIGTERM fails the test and does not end pytest.
+    previous = signal.signal(signal.SIGTERM, lambda *_: pytest.fail("gym env start set no SIGTERM handler"))
+    try:
+        run(None)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def _sigterm_arrives(*_: object) -> None:
+    os.kill(os.getpid(), signal.SIGTERM)
+    time.sleep(5)
+    raise AssertionError("SIGTERM did not interrupt gym env start")
+
+
+@pytest.mark.parametrize("stopped_while", ["the servers start", "the servers run"])
+def test_gym_env_start_stopped_by_sigterm_shuts_down_and_exits_143(
+    monkeypatch: MonkeyPatch, stopped_while: str
+) -> None:
+    """Slurm ends a job with SIGTERM: the servers and the config file must not outlive `gym env start`."""
+    supervisor = ServerSupervisor()
+    if stopped_while == "the servers start":
+        supervisor._start = _sigterm_arrives
+    else:
+        supervisor._start = MagicMock()
+        supervisor._server_client = MagicMock(global_config_dict={"dry_run": False})
+        supervisor.poll = _sigterm_arrives
+
+    with raises(SystemExit) as stopped:
+        _gym_env_start(monkeypatch, supervisor)
+
+    assert stopped.value.code == 128 + signal.SIGTERM
+    supervisor.shutdown.assert_called_once_with()
+
+
+def test_gym_env_start_exits_143_after_a_start_that_replaced_the_sigterm_handler(monkeypatch: MonkeyPatch) -> None:
+    """Ray's init, which the start runs when a server uses Ray, sets a handler of its own that exits with 15."""
+    supervisor = ServerSupervisor()
+    supervisor._start = lambda *_: signal.signal(signal.SIGTERM, lambda *_: sys.exit(signal.SIGTERM))
+    supervisor._server_client = MagicMock(global_config_dict={"dry_run": False})
+    supervisor.poll = _sigterm_arrives
+
+    with raises(SystemExit) as stopped:
+        _gym_env_start(monkeypatch, supervisor)
+
+    assert stopped.value.code == 128 + signal.SIGTERM
+    supervisor.shutdown.assert_called_once_with()
+
+
+def test_gym_env_start_stopped_by_ctrl_c_while_the_servers_start_still_raises(monkeypatch: MonkeyPatch) -> None:
+    supervisor = ServerSupervisor()
+    supervisor._start = MagicMock(side_effect=KeyboardInterrupt)
+
+    with raises(KeyboardInterrupt):
+        _gym_env_start(monkeypatch, supervisor)
+
+    supervisor.shutdown.assert_called_once_with()
+
+
+def test_gym_env_start_stopped_by_ctrl_c_while_the_servers_run_still_returns(monkeypatch: MonkeyPatch) -> None:
+    supervisor = ServerSupervisor()
+    supervisor._start = MagicMock()
+    supervisor._server_client = MagicMock(global_config_dict={"dry_run": False})
+    supervisor.poll = MagicMock(side_effect=KeyboardInterrupt)
+
+    _gym_env_start(monkeypatch, supervisor)
+
+    supervisor.shutdown.assert_called_once_with()
 
 
 def test_managed_servers_use_sessions_and_the_configured_shutdown_budget(monkeypatch):

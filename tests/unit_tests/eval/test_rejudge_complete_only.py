@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""A strict run that was rejected as incomplete recomputes no metrics after its re-judge pass until it is complete."""
+"""A strict run needs completeness or the explicit opt-in before saved-answer rejudging recomputes its metrics.
+Its per-agent completion files still require a complete run."""
 
 from types import SimpleNamespace
 
@@ -30,23 +31,27 @@ def pass_settles_one_row(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "complete_only, run_is_complete, recomputed",
+    "complete_only, run_is_complete, aggregate_written, recomputed",
     [
-        pytest.param(True, False, 0, id="rejected-and-still-incomplete"),
-        pytest.param(True, True, 1, id="rejected-and-completed-by-the-pass"),
-        pytest.param(False, False, 1, id="not-a-rejection"),
+        pytest.param(True, False, False, 0, id="rejected-and-still-incomplete"),
+        # A stale aggregate does not authorize publishing without the opt-in.
+        pytest.param(True, False, True, 0, id="rejected-and-still-incomplete-with-stale-aggregate"),
+        pytest.param(True, True, False, 1, id="rejected-and-completed-by-the-pass"),
+        pytest.param(False, False, False, 1, id="not-a-rejection"),
     ],
 )
 def test_metrics_are_recomputed_only_for_a_run_that_may_publish_them(
-    tmp_path, monkeypatch, pass_settles_one_row, complete_only, run_is_complete, recomputed
+    tmp_path, monkeypatch, pass_settles_one_row, complete_only, run_is_complete, aggregate_written, recomputed
 ) -> None:
     reads = []
     monkeypatch.setattr(eval_cli, "_saved_run_complete", lambda output: reads.append(output) or run_is_complete)
+    if aggregate_written:
+        (tmp_path / "rollouts_aggregate_metrics.json").write_text("[]")
 
     returned = eval_cli._rejudge_saved_judge_failures(
         {},
         tmp_path / "rollouts.jsonl",
-        SimpleNamespace(disable_aggregation=False),
+        SimpleNamespace(disable_aggregation=False, allow_incomplete_aggregate=False),
         complete_only=complete_only,
     )
 
@@ -76,7 +81,7 @@ def test_a_pass_that_raises_still_lets_a_completed_strict_run_publish_its_metric
     eval_cli._rejudge_saved_judge_failures(
         {},
         tmp_path / "rollouts.jsonl",
-        SimpleNamespace(disable_aggregation=False),
+        SimpleNamespace(disable_aggregation=False, allow_incomplete_aggregate=False),
         complete_only=complete_only,
     )
 
@@ -97,6 +102,58 @@ def test_disabled_aggregation_is_still_respected_when_the_pass_raised(
     )
 
     assert pass_settles_one_row == []
+
+
+@pytest.mark.parametrize("failing_step", [None, "recompute", "refresh"])
+def test_completion_files_follow_the_recomputed_metrics_or_are_removed(
+    tmp_path, monkeypatch, pass_settles_one_row, failing_step
+) -> None:
+    """Completion files written during collection never keep the scores from before the re-judge pass."""
+    output = tmp_path / "rollouts.jsonl"
+    complete_dir = tmp_path / "rollouts_agent_complete"
+    complete_dir.mkdir()
+    (complete_dir / "alpha.json").write_text("{}")
+    refreshed = []
+
+    class Helper:
+        async def run_from_config(self, config):
+            if failing_step == "recompute":
+                raise OSError("disk full")
+
+    def refresh(path, global_config_dict):
+        if failing_step == "refresh":
+            raise OSError("disk full")
+        refreshed.append(path)
+
+    monkeypatch.setattr("nemo_gym.rollouts.rollout_collection.RolloutAggregationHelper", Helper)
+    monkeypatch.setattr("nemo_gym.rollouts.rollout_collection.refresh_agent_complete_files", refresh)
+
+    eval_cli._rejudge_saved_judge_failures(
+        {}, output, SimpleNamespace(disable_aggregation=False, allow_incomplete_aggregate=False)
+    )
+
+    assert refreshed == ([output] if failing_step is None else [])
+    assert complete_dir.exists() is (failing_step is None)
+
+
+def test_a_strict_run_left_incomplete_by_the_pass_removes_its_completion_files(
+    tmp_path, monkeypatch, pass_settles_one_row
+) -> None:
+    """No run-wide metrics follow the pass, so files written during collection would keep the scores from before it."""
+    complete_dir = tmp_path / "rollouts_agent_complete"
+    complete_dir.mkdir()
+    (complete_dir / "alpha.json").write_text("{}")
+    monkeypatch.setattr(eval_cli, "_saved_run_complete", lambda output: False)
+
+    eval_cli._rejudge_saved_judge_failures(
+        {},
+        tmp_path / "rollouts.jsonl",
+        SimpleNamespace(disable_aggregation=False, allow_incomplete_aggregate=False),
+        complete_only=True,
+    )
+
+    assert pass_settles_one_row == []
+    assert not complete_dir.exists()
 
 
 @pytest.mark.parametrize(
@@ -120,7 +177,10 @@ def test_an_incomplete_strict_run_refreshes_its_quality_summary_without_publishi
     monkeypatch.setattr(eval_cli, "_refresh_settled_source", lambda *args, **kwargs: calls.append(kwargs) or {})
 
     eval_cli._rejudge_saved_judge_failures(
-        {}, tmp_path / "rollouts.jsonl", SimpleNamespace(disable_aggregation=False), complete_only=complete_only
+        {},
+        tmp_path / "rollouts.jsonl",
+        SimpleNamespace(disable_aggregation=False, allow_incomplete_aggregate=False),
+        complete_only=complete_only,
     )
 
     assert len(calls) == refreshed
@@ -151,7 +211,10 @@ def test_a_pass_that_settled_rows_and_then_disconnected_refreshes_the_quality_su
     monkeypatch.setattr(eval_cli, "_refresh_settled_source", lambda *args, **kwargs: calls.append(kwargs) or {})
 
     eval_cli._rejudge_saved_judge_failures(
-        {}, tmp_path / "rollouts.jsonl", SimpleNamespace(disable_aggregation=False), complete_only=complete_only
+        {},
+        tmp_path / "rollouts.jsonl",
+        SimpleNamespace(disable_aggregation=False, allow_incomplete_aggregate=False),
+        complete_only=complete_only,
     )
 
     assert len(calls) == refreshed
@@ -186,7 +249,9 @@ def test_a_pass_that_returns_zero_but_saved_evidence_refreshes_the_quality_summa
     monkeypatch.setattr(eval_cli, "_saved_run_complete", lambda path: False)
     monkeypatch.setattr(eval_cli, "_refresh_settled_source", lambda *args, **kwargs: calls.append(kwargs) or {})
 
-    eval_cli._rejudge_saved_judge_failures({}, output, SimpleNamespace(disable_aggregation=False), complete_only=True)
+    eval_cli._rejudge_saved_judge_failures(
+        {}, output, SimpleNamespace(disable_aggregation=False, allow_incomplete_aggregate=False), complete_only=True
+    )
 
     assert len(calls) == refreshed
     assert all(call["metrics"] is False for call in calls)
