@@ -28,6 +28,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
 import logging
 import os
 from typing import Any
@@ -35,6 +36,7 @@ from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import urlsplit
 
 import orjson
+from aiohttp import ClientResponse, ClientResponseError, web
 from omegaconf import DictConfig, OmegaConf
 from pytest import LogCaptureFixture, MonkeyPatch, mark, raises
 from requests.exceptions import ProxyError
@@ -544,6 +546,63 @@ class TestServerClient:
 
         assert await sent_run_token(server_client, monkeypatch) == "the-token"
         assert await sent_run_token(server_client, monkeypatch, send_run_token=False) is None
+
+    def test_an_error_raised_for_a_reply_never_carries_the_runs_token(self, monkeypatch: MonkeyPatch) -> None:
+        """A caller may raise for the status with aiohttp's own method, whose error keeps the request's headers and
+        shows them in its repr, and an error can reach a log or a model."""
+        for name in ("_GLOBAL_AIOHTTP_CLIENT", "_GLOBAL_AIOHTTP_CLIENT_LOOP", "_GLOBAL_AIOHTTP_CONTROL_CLIENT"):
+            monkeypatch.setattr(f"nemo_gym.client.http_client.{name}", None)
+        monkeypatch.setenv(RUN_TOKEN_ENV, "the-token")
+        received: list[str | None] = []
+
+        async def refuse(request: web.Request) -> web.Response:
+            received.append(request.headers.get(RUN_TOKEN_HEADER))
+            return web.Response(status=500, text="refused")
+
+        async def move(request: web.Request) -> web.Response:
+            raise web.HTTPFound("/gone")
+
+        async def gone(request: web.Request) -> web.Response:
+            return web.Response(status=410, text="gone")
+
+        async def call() -> list[tuple[ClientResponse, ClientResponseError]]:
+            app = web.Application()
+            app.router.add_post("/verify", refuse)
+            app.router.add_post("/moved", move)
+            app.router.add_route("*", "/gone", gone)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            server_client = ServerClient(
+                head_server_config=BaseServerConfig(host="head", port=11000),
+                global_config_dict=DictConfig(
+                    {"remote_server": {"a": {"b": {"host": "127.0.0.1", "port": runner.addresses[0][1]}}}}
+                ),
+            )
+            replies = []
+            try:
+                for path in ("/verify", "/moved"):
+                    response = await server_client.post(server_name="remote_server", url_path=path, json={})
+                    with raises(ClientResponseError) as raised:
+                        response.raise_for_status()
+                    replies.append((response, raised.value))
+                return replies
+            finally:
+                await runner.cleanup()
+
+        try:
+            replies = asyncio.run(call())
+        finally:
+            nemo_gym.client.http_client.global_aiohttp_client_exit()
+
+        assert received == ["the-token"]
+        # The second call was redirected, so its reply keeps the first request too.
+        assert [len(response.history) for response, _ in replies] == [0, 1]
+        for response, error in replies:
+            assert all(RUN_TOKEN_HEADER not in kept.request_info.headers for kept in (*response.history, response))
+            assert RUN_TOKEN_HEADER not in error.request_info.headers
+            assert "the-token" not in repr(error)
 
     async def test_a_process_the_launcher_did_not_start_reads_the_runs_token_from_its_file(
         self, monkeypatch: MonkeyPatch, tmp_path

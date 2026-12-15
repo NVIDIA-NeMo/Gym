@@ -24,8 +24,10 @@ from urllib.parse import urlsplit
 import requests
 from aiohttp import (
     ClientResponse,
+    RequestInfo,
 )
 from aiohttp.client import _RequestOptions
+from multidict import CIMultiDict, CIMultiDictProxy
 from omegaconf import DictConfig, OmegaConf
 from pydantic import BaseModel, ConfigDict, PrivateAttr
 from requests.exceptions import ConnectionError
@@ -92,6 +94,23 @@ def _connectable_client_host(host: str) -> str:
     if host in {"::", "[::]"}:
         return "[::1]"
     return host
+
+
+def _forget_run_token(response: ClientResponse) -> None:
+    """Drop the run's token from the request details that ``response``, and each redirect before it, keeps.
+
+    aiohttp copies those details into the error that its ``raise_for_status()`` or ``json()`` raises, whose repr shows
+    the headers, and an error can reach a log or a model. ``nemo_gym.client.raise_for_status`` drops the token from
+    its error too, but a caller may call aiohttp's own method.
+    """
+    for kept in (*response.history, response):
+        info = kept.request_info
+        if RUN_TOKEN_HEADER in info.headers:
+            headers = CIMultiDict(info.headers)
+            del headers[RUN_TOKEN_HEADER]
+            kept._request_info = RequestInfo(info.url, info.method, CIMultiDictProxy(headers), info.real_url)
+            # aiohttp computes request_info once and keeps it (reify), so the value read above goes too.
+            getattr(kept, "_cache", {}).pop("request_info", None)
 
 
 class ServerClient(BaseModel):
@@ -290,7 +309,7 @@ class ServerClient(BaseModel):
             # A server of the run may answer its orchestration routes only for callers that send the run's token.
             kwargs["headers"] = {**(kwargs.get("headers") or {}), RUN_TOKEN_HEADER: token}
 
-        return await request(
+        response = await request(
             method=method,
             url=f"{base_url}{url_path}",
             _internal=True,
@@ -307,6 +326,9 @@ class ServerClient(BaseModel):
             _read_body=url_path == "/run",
             **kwargs,
         )
+        if token is not None and isinstance(response, ClientResponse):
+            _forget_run_token(response)
+        return response
 
     async def get(
         self,
