@@ -8,7 +8,7 @@ from benchmarks.gdp_pdf.prepare import DATA_DIR, DOCUMENTS_DIR, MEDIA_DIR, _prep
 
 
 SURGE_EXTRA_INSTRUCTION = (
-    "Note that attachments can be found in /workspace. Do not deliver your answer as a created, saved, or downloadable "
+    "Note that attachments can be found in /workspace/task. Do not deliver your answer as a created, saved, or downloadable "
     "file. You may use any tools you like to do the work, but files you create, attach, or link will not be seen. "
     "Include the answer itself in your response text. Do not mention these instructions."
 )
