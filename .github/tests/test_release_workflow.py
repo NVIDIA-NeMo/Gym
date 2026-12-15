@@ -219,9 +219,20 @@ gh() {
         self.assertEqual(inputs["freeze-source-branch"], "main")
         self.assertEqual(inputs["freeze-commit"], "${{ inputs.freeze-commit }}")
 
+    def test_freeze_requests_the_release_writer(self):
+        """Freeze runs in the release environment and reaches the release writer with OIDC, not the app key."""
+        job = FREEZE_JOBS["code-freeze"]
+        self.assertEqual(job["with"]["release-environment"], "gym-release")
+        self.assertNotIn("app-id", job["with"])
+        self.assertEqual(job["permissions"], {"contents": "read", "id-token": "write"})
+        self.assertEqual(job["secrets"]["OIDC_EXCHANGE_URL"], "${{ secrets.OIDC_EXCHANGE_URL }}")
+        for secret in ("RELEASE_APP_PRIVATE_KEY", "BOT_KEY", "PAT"):
+            with self.subTest(secret=secret):
+                self.assertNotIn(secret, job["secrets"])
+
     def test_release_jobs_use_the_protected_app(self):
         """Scope GitHub writes to the release environment and declare its key explicitly."""
-        for job in (FREEZE_JOBS["code-freeze"], JOBS["bump"], JOBS["finalize"]):
+        for job in (JOBS["bump"], JOBS["finalize"]):
             with self.subTest(workflow=job["uses"]):
                 self.assertEqual(job["with"]["release-environment"], "gym-release")
                 self.assertNotIn("app-id", job["with"])
