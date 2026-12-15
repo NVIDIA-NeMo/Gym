@@ -136,6 +136,13 @@ agent's session. A `skills_dir` is not a grant: Claude Code and Codex take it by
 skills folder at seed, so a task with skills and granted MCP servers runs on Codex, which takes the grants. A harness
 that declares neither `supports_task_tool_context` nor `supports_task_skills` is refused the task.
 
+To grade that the agent used the tool, not only what it saved, the example's server appends each `get_greeting` call
+to `/logs/agent/hello-tools-calls.jsonl`, and `tests/test.sh` requires a call for `NeMo Gym`. The log reaches
+`test.sh` because a harness that takes the task starts the `stdio` server in the sandbox, where shared verification
+runs. The agent runs as the same user as the server, so the log shows that the tool ran; it does not stop an agent
+that writes the log itself. `solution/solve.sh` starts the server as `task.toml` declares it and calls the tool with
+the `mcp` package the image installs.
+
 The example's Dockerfile has `RUN` and `COPY` lines, so prepare builds it. With `--sandbox docker`, Gym builds it into
 the local Docker daemon. With OpenSandbox, the image must be pushed to a registry, so set `builds.repository` (see
 [Harbor image builds](/main/reference/configuration#harbor-image-builds)).

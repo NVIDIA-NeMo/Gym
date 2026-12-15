@@ -205,18 +205,42 @@ def test_run_writes_the_local_index(tmp_path, monkeypatch):
 def test_run_dir_is_readable_by_other_users_but_secrets_are_not(tmp_path, monkeypatch):
     # Staging happens in a 0700 temp dir and the copy keeps modes, so without an explicit
     # chmod every run dir lands private to the submitter. job.sh holds the resolved secrets;
-    # the resolved config holds only `host:` references, so it is written like the manifest.
+    # the resolved config follows the submitter's umask (see the private-umask test below).
     conn = _FakeConnection(["__GYM_JOB:bench_a:0:111 "])
     _install(monkeypatch, conn)
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-
-    record = SlurmExecutor().run(_submit_config(tmp_path, ["bench_a"]))
+    previous = os.umask(0o022)
+    try:
+        record = SlurmExecutor().run(_submit_config(tmp_path, ["bench_a"]))
+    finally:
+        os.umask(previous)
 
     run_dir = Path(record.run_dir)
     assert oct(run_dir.stat().st_mode & 0o777) == oct(0o755)
     assert oct((run_dir / "bench_a" / "job.sh").stat().st_mode & 0o777) == oct(0o600)
-    manifest_mode = (run_dir / MANIFEST_NAME).stat().st_mode & 0o777
-    assert oct((run_dir / RESOLVED_CONFIG_NAME).stat().st_mode & 0o777) == oct(manifest_mode)
+    assert oct((run_dir / MANIFEST_NAME).stat().st_mode & 0o777) == oct(0o644)
+    assert oct((run_dir / RESOLVED_CONFIG_NAME).stat().st_mode & 0o777) == oct(0o644)
+
+
+def test_benchmark_folders_stay_readable_when_the_submitter_umask_is_private(tmp_path, monkeypatch):
+    # The copy keeps modes, so folders staged under umask 077 would land owner-only on the cluster.
+    conn = _FakeConnection(["__GYM_JOB:bench_a:0:111 "])
+    _install(monkeypatch, conn)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    previous = os.umask(0o077)
+    try:
+        record = SlurmExecutor().run(_submit_config(tmp_path, ["bench_a"]))
+    finally:
+        os.umask(previous)
+
+    run_dir = Path(record.run_dir)
+    bench_dir = run_dir / "bench_a"
+    for directory in (bench_dir, bench_dir / "logs", bench_dir / "artifacts"):
+        assert oct(directory.stat().st_mode & 0o777) == oct(0o755), directory
+    # Readers find a run by its manifest; job.sh and the resolved config keep the submitter's private mode.
+    assert oct((run_dir / MANIFEST_NAME).stat().st_mode & 0o777) == oct(0o644)
+    assert oct((bench_dir / "job.sh").stat().st_mode & 0o777) == oct(0o600)
+    assert oct((run_dir / RESOLVED_CONFIG_NAME).stat().st_mode & 0o777) == oct(0o600)
 
 
 def test_run_records_a_failed_benchmark_without_disturbing_the_others(tmp_path, monkeypatch):

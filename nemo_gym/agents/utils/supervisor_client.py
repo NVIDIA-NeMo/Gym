@@ -256,6 +256,7 @@ def supervised_launch_command(
     pausable: bool = False,
     max_pause: float | None = None,
     pause_mode: PauseMode = "stop",
+    subreaper_python: str | None = None,
 ) -> str:
     """Fence delayed launches and run a harness command under the shared supervisor.
 
@@ -284,6 +285,7 @@ def supervised_launch_command(
         if pausable
         else ""
     )
+    child_cleanup = f"--subreaper-python {quote(subreaper_python)} " if subreaper_python else ""
     claim_path = quote(f"{session_dir}/{LAUNCH_CLAIM_FILE}")
     return (
         f"[ -d {quote(session_dir)} ] && [ ! -L {claim_path} ] || exit 0; "
@@ -294,7 +296,7 @@ def supervised_launch_command(
         f"--timeout {_seconds(timeout)} --cleanup-timeout {_seconds(cleanup_timeout)} "
         f"--stop-file {quote(f'{session_dir}/{STOP_REQUEST_FILE}')} "
         f"--expire-file {quote(f'{session_dir}/{EXPIRE_REQUEST_FILE}')} "
-        f"--receipt {quote(f'{session_dir}/{CLEANUP_RECEIPT_FILE}')} {pause_options}-- {join(command)} "
+        f"--receipt {quote(f'{session_dir}/{CLEANUP_RECEIPT_FILE}')} {pause_options}{child_cleanup}-- {join(command)} "
         f">{quote(f'{session_dir}/{OUTPUT_LOG_FILE}')} 2>&1"
     )
 

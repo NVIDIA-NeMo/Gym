@@ -191,6 +191,24 @@ def test_provider_errors_keep_their_status_and_classification(tmp_path):
             }
         ),
         "msg_400": failed({"type": "provider.invalid-request", "message": "bad tool schema", "status": 400}),
+        # What OpenCode 2.3.2 stored after a model server reported a model request that failed with HTTP 400 and with
+        # HTTP 500 inside its reply: the reply has the status 200, and the message starts with the status of the failed
+        # request.
+        "msg_reply_400": failed(
+            {
+                "type": "provider.invalid-request",
+                "message": 'HTTP 400: {"error": {"message": "tool call arguments are no valid JSON", "type": "Error", '
+                '"code": 400}}',
+                "status": 200,
+            }
+        ),
+        "msg_reply_500": failed(
+            {
+                "type": "provider.internal",
+                "message": 'HTTP 500: {"error": {"message": "Internal Server Error", "type": "Error", "code": 500}}',
+                "status": 200,
+            }
+        ),
     }
     infos = {}
     for key, value in cases.items():
@@ -211,6 +229,9 @@ def test_provider_errors_keep_their_status_and_classification(tmp_path):
     assert outcomes["msg_net"].failure_kind == MODEL_TRANSPORT_ERROR
     assert outcomes["msg_ctx"].failure_kind == MODEL_CONTEXT_LIMIT
     assert (outcomes["msg_400"].failure_kind, outcomes["msg_400"].status_code) == (MODEL_REQUEST_ERROR, 400)
+    for status in (400, 500):
+        outcome = outcomes[f"msg_reply_{status}"]
+        assert (outcome.failure_kind, outcome.status_code) == (MODEL_REQUEST_ERROR, status)
 
 
 def test_a_failed_or_aborted_tool_records_the_json_the_model_read(tmp_path):

@@ -280,11 +280,38 @@ class TestSandboxAPI:
         with pytest.raises(ValueError, match="opensandbox"):
             AnySweAgent._sandbox_spec(params, agent=True)
 
+    @pytest.mark.parametrize(
+        ("name", "version"),
+        [("hermes", "a" * 40), ("opencode", "2.3.2")],
+    )
+    def test_selected_runtime_reaches_the_task_process(self, name: str, version: str) -> None:
+        params = SimpleNamespace(
+            body=SimpleNamespace(model="model", temperature=None, top_p=None, max_output_tokens=None),
+            agent_kwargs={f"{name}_version": version},
+            model_server_url="http://model",
+            agent_runtime_source="auto",
+            agent_server_module=f"responses_api_agents.{name}_agent.app",
+            agent_server_class="Agent",
+            agent_config_class="Config",
+        )
+        env = AnySweAgent._sandbox_agent_env(params, runtime_dir="/task/portable")
+        if name == "hermes":
+            assert env["HERMES_SPEC"] == f"git+https://github.com/NousResearch/hermes-agent.git@{version}"
+        else:
+            kwargs = json.loads(base64.b64decode(env["NGSWE_AGENT_KWARGS_B64"]))
+            assert kwargs["command"] == "/task/portable/bin/opencode"
+            assert kwargs["opencode_version"] == version
+            for source in ("baked", "/saved.tar.gz", "https://example.com/runtime.tar.gz"):
+                params.agent_runtime_source = source
+                env = AnySweAgent._sandbox_agent_env(params, runtime_dir="/task/portable")
+                assert json.loads(base64.b64decode(env["NGSWE_AGENT_KWARGS_B64"])) == {"opencode_version": version}
+
     def test_agent_config_is_forwarded_without_harness_specific_changes(self) -> None:
         params = SimpleNamespace(
             body=SimpleNamespace(model="model", temperature=1.0, top_p=0.95, max_output_tokens=None),
             agent_kwargs={"model": "configured-model", "custom": {"enabled": True}},
             model_server_url="http://model-host:8000/v1",
+            agent_runtime_source="auto",
             agent_server_module="example.agent",
             agent_server_class="ExampleAgent",
             agent_config_class="ExampleAgentConfig",

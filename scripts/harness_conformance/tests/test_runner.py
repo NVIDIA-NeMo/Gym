@@ -69,15 +69,18 @@ def test_launch_uses_local_endpoints_and_isolated_workspaces(harness, use_agent_
     )
     from omegaconf import OmegaConf
 
-    from nemo_gym.rollouts.rollout_collection import _environment_server_for_agent, _environment_servers_by_agent
+    from nemo_gym.config import environment_server_for_agent, environment_servers_by_agent
 
     assert (
-        _environment_server_for_agent("probe_agent", _environment_servers_by_agent(OmegaConf.create(config)))
+        environment_server_for_agent("probe_agent", environment_servers_by_agent(OmegaConf.create(config)))
         == "probe_environment"
     )
     agent = config["probe_agent"]["responses_api_agents"][f"{harness}_agent"]
     assert agent["model_server"] == {"type": "responses_api_models", "name": "policy_model"}
     assert config["model_call_capture_dir"] == str(tmp_path / "capture")
+    if harness == "openclaw":
+        assert agent["openclaw_version"] == "2026.11.5"
+        assert agent["timeout"] == 12
     environment_type = "single_agent_turn_legacy" if use_agent_sessions else "legacy_agent"
     assert set(config["probe_environment"]["environment_servers"]) == {environment_type}
     if use_agent_sessions:
