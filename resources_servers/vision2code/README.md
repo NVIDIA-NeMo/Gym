@@ -10,6 +10,14 @@ judge-only and pixel-weighted rewards, semantic score caps, and feedback-driven 
 Use your own image manifest with a domain rubric or `generic`. NeMo Gym supplies rollouts
 and rewards; your training framework handles policy updates and checkpointing.
 
+## Catalog selector
+
+Use `--environment vision2code_recreation` to select the image-recreation environment.
+The previous `--environment vision2code` selector and
+`environments/vision2code/config.yaml` path remain compatible and emit a deprecation
+warning when no explicit entry or file uses them. The resources server config path
+shown below is unchanged.
+
 ## Rubrics
 
 Choose a rubric for each reference image in your training or evaluation manifest. Domain

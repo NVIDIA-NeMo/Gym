@@ -15,7 +15,7 @@
 """Read-only catalog for manifest-backed and legacy environments and benchmarks."""
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Dict, Iterable, List, Literal, Optional
 
@@ -23,6 +23,7 @@ import yaml
 from omegaconf import DictConfig, ListConfig, OmegaConf
 
 from nemo_gym import PARENT_DIR, component_search_roots
+from nemo_gym.config.catalog_aliases import CATALOG_ALIASES, catalog_alias, warn_catalog_alias
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.environment.benchmarks import MANIFEST_FILENAME, _benchmark_config_name, _benchmark_config_paths
 from nemo_gym.environment.discovery import iter_server_configs, read_config_metadata
@@ -322,6 +323,17 @@ def _discover_registry_tree(
         if key in claimed or key in entries or config_path.resolve() in manifest_configs:
             continue
         entries[key] = _legacy_entry(name, config_path, kind)
+    for (alias_kind, name), canonical_name in CATALOG_ALIASES.items():
+        key = (kind, name)
+        canonical = entries.get((kind, canonical_name))
+        if (
+            alias_kind == kind
+            and canonical is not None
+            and key not in claimed
+            and key not in entries
+            and folder_in_other_catalog_tree(tree_dir, name) is None
+        ):
+            entries[key] = replace(canonical, name=name, lifecycle="deprecated")
     return entries
 
 
@@ -406,7 +418,10 @@ def resolve_catalog_entry(
     if len(matches) > 1:
         kinds = ", ".join(sorted(entry.kind for entry in matches))
         raise RegistryError(f"Catalog name '{name}' is ambiguous ({kinds}); specify a kind.")
-    return matches[0]
+    entry = matches[0]
+    if entry.lifecycle == "deprecated" and (replacement := catalog_alias(entry.kind, entry.name)) is not None:
+        warn_catalog_alias(entry.kind, entry.name, replacement)
+    return entry
 
 
 def read_environment_details(config_path: Path) -> Dict[str, object]:
