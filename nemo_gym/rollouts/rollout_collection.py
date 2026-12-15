@@ -5249,11 +5249,11 @@ executions → not run again (left to recovery)
                 try:
                     completed = await future
                 except InvalidRolloutResult as error:
-                    # With sidecar routing off a malformed reply raises here; once a quota stop drains its siblings
+                    # With sidecar routing off a malformed reply raises here; once a provider stop drains its siblings
                     # it must not cost their saved results or the stop itself.
-                    if quota_stop is None:
+                    if provider_stop is None:
                         raise
-                    logger.warning("Invalid rollout result while draining after a quota stop: %s", error)
+                    logger.warning("Invalid rollout result while draining after a provider stop: %s", error)
                     continue
                 row, result, rollout_latency_ms = completed.row, completed.result, completed.rollout_latency_ms
                 if _materialized_taskset(row) is not None and _is_episode_response(result):
