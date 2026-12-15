@@ -13,9 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import os
+import signal
 import sys
 from pathlib import Path
+from threading import Thread
 from unittest.mock import MagicMock
 
 from vllm import platforms
@@ -24,7 +27,11 @@ from vllm.platforms import resolve_obj_by_qualname
 import responses_api_models.local_vllm_model.app
 from nemo_gym.global_config import DISALLOWED_PORTS_KEY_NAME, DictConfig
 from responses_api_models.local_vllm_model.app import LocalVLLMModel, LocalVLLMModelConfig
-from responses_api_models.local_vllm_model.local_vllm_model_actor import _get_local_dp_ranks
+from responses_api_models.local_vllm_model.local_vllm_model_actor import (
+    LocalVLLMModelActor,
+    _get_local_dp_ranks,
+    _vllm_api_server_module,
+)
 
 
 class TestApp:
@@ -215,6 +222,41 @@ class TestApp:
         captured.clear()
         LocalVLLMModel.start_vllm_server(build_dummy({"PATH": "/custom/bin"}))
         assert captured["runtime_env"]["env_vars"]["PATH"] == "/custom/bin"
+
+    def test_patch_signal_handler_lets_vllm_serve_from_a_thread(self, monkeypatch) -> None:
+        # The actor runs vLLM's server in a thread, where registering a signal handler raises. The patch must
+        # replace serve_http in the module whose functions call it, so vLLM's own calls go through the wrapper.
+        api_server = _vllm_api_server_module()
+        assert "serve_http" in api_server.build_and_serve.__code__.co_names
+
+        async def fake_serve_http() -> None:
+            asyncio.get_running_loop().add_signal_handler(signal.SIGINT, lambda: None)
+
+        monkeypatch.setattr(api_server, "serve_http", fake_serve_http)
+        monkeypatch.setattr(signal, "signal", signal.signal)
+
+        def serve_in_thread() -> list[BaseException]:
+            errors = []
+
+            async def serve() -> None:
+                await api_server.serve_http()
+
+            def run() -> None:
+                try:
+                    asyncio.run(serve())
+                except BaseException as error:
+                    errors.append(error)
+
+            thread = Thread(target=run)
+            thread.start()
+            thread.join()
+            return errors
+
+        assert serve_in_thread(), "registering a signal handler outside the main thread should fail unpatched"
+
+        LocalVLLMModelActor.__ray_metadata__.modified_class._patch_signal_handler(None)
+
+        assert serve_in_thread() == []
 
     def test_sanity_start_vllm_server(self, monkeypatch) -> None:
         get_global_config_dict_mock = MagicMock()
