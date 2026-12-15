@@ -17,11 +17,9 @@ Reward is `1.0` on match, `0.0` otherwise (including when no value can be
 extracted).
 
 The [Litmus-Bench benchmark](../../benchmarks/litmus-bench/README.md) selects
-the released evaluation data and documents its licenses. Its rows use
-`output_regex`, `answer_type`, and optional `match` rules; the verifier keeps
-release selection in the benchmark configuration and preparation code.
-Both server configs register the full training split under
-`data/litmus-bench/train.jsonl` with its combined dataset license.
+the evaluation data and documents its licenses. Both standalone server configs
+include only example questions. For v0.3 training, follow the preparation and
+collation commands in [config_train.yaml](../../benchmarks/litmus-bench/config_train.yaml).
 
 ### What it deliberately is *not*
 
