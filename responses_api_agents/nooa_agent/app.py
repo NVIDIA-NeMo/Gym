@@ -88,6 +88,7 @@ from nemo_gym.sandbox import (
     SandboxSpec,
     create_provider,
     read_text,
+    resolve_provider_metadata,
     stage_media,
     upload_text,
 )
@@ -279,7 +280,6 @@ class NOOASession(AgentSessionState):
     skills_dir: str | None = None
     # Sandbox folders of the configured agent sources that the worker imports from.
     import_paths: list[str] = field(default_factory=list)
-    model_cookies: dict[str, str] = field(default_factory=dict)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     closing: bool = False
     # The request that owns the single activation; a retry must carry the same one.
@@ -404,6 +404,10 @@ _INCOMPLETE_STOP_REASONS = frozenset(
     }
 )
 
+
+# How long a sandbox this agent creates may outlive the agent's time budget before its provider reclaims it:
+# seeding, verification and cleanup happen outside that budget.
+_OWNED_SANDBOX_TTL_MARGIN_S = 2400
 
 # The version of the payload this agent writes for NOOA's worker, and of the result it reads back.
 PAYLOAD_VERSION = 1
@@ -563,7 +567,22 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         if owns:
             if not self.config.sandbox_provider:
                 raise HTTPException(422, "NOOA requires sandbox_access or a configured sandbox_provider")
-            spec = SandboxSpec(**{"workdir": "/app", **self.config.sandbox_config})
+            settings = dict(self.config.sandbox_config)
+            # The provider's default labels come first; the config's own win. Without a time to live of its
+            # own, the sandbox outlives the agent's time by a margin, so the provider reclaims one that
+            # this server could not stop.
+            metadata = {
+                **resolve_provider_metadata(self.config.sandbox_provider, get_global_config_dict()),
+                **(settings.pop("metadata", None) or {}),
+            }
+            spec = SandboxSpec(
+                **{
+                    "workdir": "/app",
+                    "ttl_s": int(self.config.timeout + _OWNED_SANDBOX_TTL_MARGIN_S),
+                    **settings,
+                    "metadata": metadata,
+                }
+            )
             workdir, provider_ref = spec.workdir, self.config.sandbox_provider
         else:
             if not isinstance(body.sandbox_access.connection, DirectSandboxConnection):
@@ -662,7 +681,9 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         """Stop the harness if one ran, then stop an owned sandbox or disconnect a borrowed one."""
         if state.execution is not None and not state.execution.done():
             state.execution.cancel()
-            await asyncio.gather(state.execution, return_exceptions=True)
+            # An embedded activation is this process's own task: one that does not end when cancelled must
+            # not hold the close. The sandbox is released below either way.
+            await asyncio.wait({state.execution}, timeout=self.config.close_timeout)
         if state.session is not None:
             await state.session.close(timeout=self.config.close_timeout)
             if state.episode is None and isinstance(state.session.artifacts, GymEpisode):
@@ -821,7 +842,6 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             "max_policy_calls": self.config.max_policy_calls,
             "shell_timeout_seconds": self.config.shell_timeout_seconds,
             "workdir": state.workdir,
-            "cookies": state.model_cookies,
             "tools": _tool_schemas(body),
             "tool_access": {
                 "base_url": str(state.tool_access.base_url),
@@ -872,6 +892,12 @@ class NOOAAgent(SimpleResponsesAPIAgent):
                 log = (await session.read_output_log())[-4000:]
                 if session.cleanup["timed_out"]:
                     raise TimeoutError(f"NOOA worker was stopped at its {budget:.0f}s budget; tail: {log}") from error
+                if isinstance(error, (ValueError, KeyError, TypeError)):
+                    # The file is there and cannot be read as a result: say what is wrong with it.
+                    raise RuntimeError(
+                        f"NOOA worker left a result this agent cannot read ({type(error).__name__}: {error}); "
+                        f"output log tail: {log}"
+                    ) from error
                 raise RuntimeError(f"NOOA worker exited without a result; output log tail: {log}") from error
             _check_payload_version(episode)
             # The supervisor's receipt is the authority on budget stops: a `timeout_exceeded` result it

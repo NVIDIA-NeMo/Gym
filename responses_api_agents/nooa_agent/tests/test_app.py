@@ -488,6 +488,7 @@ def seeding(monkeypatch, tmp_path):
             return sandbox
 
     monkeypatch.setattr(app_module, "resolve_provider_config", lambda ref, cfg: {provider.name: {}})
+    monkeypatch.setattr(app_module, "resolve_provider_metadata", lambda ref, cfg: {"team": "provider", "pool": "cpu"})
     monkeypatch.setattr(app_module, "get_global_config_dict", lambda: {})
     monkeypatch.setattr(app_module, "create_provider", lambda cfg: provider)
     monkeypatch.setattr(app_module, "AsyncSandbox", _FakeAsyncSandbox)
@@ -1206,6 +1207,31 @@ def test_a_sandbox_the_agent_creates_takes_sandbox_config_and_works_in_app_by_de
     assert [(spec.image, spec.workdir) for spec in specs] == [("python:3.13-slim", workdir)]
     assert state.owns_sandbox and state.workdir == workdir and state.session.owns_sandbox
     assert sandbox.commands[0] == f"mkdir -p -- {workdir}"  # an image need not have the folder
+
+
+def test_a_sandbox_the_agent_creates_has_the_providers_labels_and_a_time_to_live(seeding):
+    """A sandbox this server could not stop must be reclaimed by its provider, and carry the provider's labels."""
+    agent, provider, sandbox, _, monkeypatch = seeding
+    agent.config.timeout = 600
+    agent.config.sandbox_config = {"image": "python:3.13-slim", "metadata": {"pool": "gpu", "run": "r1"}}
+    specs = []
+    start = app_module.AsyncSandbox.start
+
+    async def recording_start(self, spec, *, take_ownership=None):
+        specs.append(spec)
+        return await start(self, spec, take_ownership=take_ownership)
+
+    monkeypatch.setattr(app_module.AsyncSandbox, "start", recording_start)
+    monkeypatch.setattr(app_module, "stage_runtime", _python)
+    asyncio.run(agent._seed_agent_session_state(_seed_request(borrowed=False)))
+    (spec,) = specs
+    # The provider's defaults, with the config's own values winning.
+    assert spec.metadata == {"team": "provider", "pool": "gpu", "run": "r1"}
+    assert spec.ttl_s == 600 + 2400
+
+    agent.config.sandbox_config = {"image": "python:3.13-slim", "ttl_s": 90}
+    asyncio.run(agent._seed_agent_session_state(_seed_request(borrowed=False)))
+    assert specs[-1].ttl_s == 90  # a time to live the config sets is kept
 
 
 def test_closing_stops_a_sandbox_the_agent_created(seeding):
