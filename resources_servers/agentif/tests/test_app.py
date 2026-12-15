@@ -17,6 +17,7 @@ from typing import Any, Dict, List
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from aiohttp import ClientResponseError
 from pytest import approx
 
 from nemo_gym.client import ServerClient
@@ -26,6 +27,7 @@ from nemo_gym.core import (
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseOutputMessage,
     NeMoGymResponseOutputText,
+    NgFailureEvent,
 )
 from resources_servers.agentif import app as agentif_app
 from resources_servers.agentif.app import (
@@ -192,6 +194,23 @@ def test_verify_llm_judge_failure_is_evaluation_error() -> None:
     assert resp.n_error == 1 and resp.n_skipped == 0 and resp.n_null == 1
     # A judge failure is an evaluation failure for the row, not a silent drop.
     assert resp.isr_counted == 1 and resp.isr_pass == 0 and resp.reward == approx(0.0)
+
+
+def test_verify_raises_a_spent_judge_key_as_a_provider_stop() -> None:
+    """A spent judge key reaches judge_failsafe as itself, which stops the run, not as an erroring constraint."""
+    server = _server()
+    body = b'{"error": {"type": "budget_exceeded", "message": "Budget has been exceeded!"}}'
+    reply = MagicMock(ok=False, status=422)
+    reply.read = AsyncMock(return_value=body)
+    reply.content.read = AsyncMock(return_value=body)
+    reply.raise_for_status = MagicMock(
+        side_effect=ClientResponseError(request_info=MagicMock(), history=(), status=422)
+    )
+    server.server_client.post = AsyncMock(return_value=reply)
+    request = _request([_constraint([{"type": "llm", "exec": "Judge {response}"}])], text="hi")
+    with pytest.raises(NgFailureEvent) as raised:
+        _verify(server, request)
+    assert raised.value.failure_kind == "provider_quota_exhausted"
 
 
 # ── verify: code constraints ──────────────────────────────────────────────
