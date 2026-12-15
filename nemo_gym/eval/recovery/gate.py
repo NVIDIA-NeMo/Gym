@@ -1643,6 +1643,8 @@ _REPIN_STOPS = (
     re.compile(
         r"the pin was kept \(--no-auto-repin\): recover with --repin (?P<commit>[0-9a-f]{40}) --repin-reason TEXT"
     ),
+    # A saved job.sh this launcher cannot queue: the repin renders it again (see ``_job_script_blocker``).
+    re.compile(r"recover with --repin (?P<commit>[0-9a-f]{40}) --repin-reason TEXT to render job\.sh again"),
 )
 
 

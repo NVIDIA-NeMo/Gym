@@ -1206,6 +1206,21 @@ def test_inspect_reports_an_incompatible_job_sh_as_a_stop_before_the_evidence_re
     assert (job_dir / "job.sh").read_text() == script
 
 
+def test_the_verdict_of_an_incompatible_job_sh_names_the_repin_that_renders_it_again(
+    tmp_path: Path, slurm_bin: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    job_dir, _, _ = _without_bounded_budgets(tmp_path, monkeypatch, caplog)
+    commit = "a" * 40
+    monkeypatch.setattr(SlurmExecutor, "gym_pin", lambda self, record: commit)
+    monkeypatch.setattr(SlurmExecutor, "installed_commit", lambda self: commit)
+
+    out = inspect_recovery(*_handle(job_dir))
+
+    assert out.operator_verdict["state"] == "needs_action"
+    assert f"--repin {commit} --repin-reason TEXT" in out.operator_verdict["action"]
+    assert "no recovery command is known" not in out.operator_verdict["action"]
+
+
 def test_recover_refuses_an_incompatible_job_sh_naming_the_commits_and_the_repin(
     tmp_path: Path, slurm_bin: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
