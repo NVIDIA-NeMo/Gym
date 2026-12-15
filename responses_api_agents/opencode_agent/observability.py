@@ -172,8 +172,10 @@ def append_opencode_turns(
             synthetic_parent = any(part.get("type") == "subtask" for _, part in parent_parts) or (
                 bool(parent_parts) and all(part.get("synthetic") is True for _, part in parent_parts)
             )
-            # A pre-stream error or missing provider steps does not establish an empty response.
-            if not synthetic_parent and message_id not in cut_by_time_limit:
+            # A pre-stream error or missing provider steps does not establish an empty response. A step that the time
+            # limit cut before its stream started has no part at all; parts without a step marker stay unexplained.
+            cut_before_stream = message_id in cut_by_time_limit and not message_parts
+            if not synthetic_parent and not cut_before_stream:
                 unavailable.add(message_id)
             continue
         turn_counts[session_id] += 1
