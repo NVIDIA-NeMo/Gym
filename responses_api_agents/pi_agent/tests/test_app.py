@@ -554,7 +554,8 @@ class TestRolloutObservability:
         assert stdout.encode() == payload
         assert events[0][1] == event
 
-    def test_exact_model_calls_parallel_tools_and_compaction(self) -> None:
+    @pytest.mark.parametrize("end_reason", ["threshold", {"unexpected": "object"}])
+    def test_exact_model_calls_parallel_tools_and_compaction(self, end_reason) -> None:
         assistant = {
             "type": "message_end",
             "message": {
@@ -585,7 +586,7 @@ class TestRolloutObservability:
                 7.0,
                 {
                     "type": "compaction_end",
-                    "reason": "threshold",
+                    "reason": end_reason,
                     "result": {
                         "summary": "condensed history",
                         "firstKeptEntryId": "entry-7",
@@ -938,7 +939,7 @@ async def test_task_timeout_reaches_local_subprocess_wait(tmp_path: Path, budget
     assert agent.config.timeout == 1800
 
 
-@pytest.mark.parametrize("mismatch", [None, "other_session", "partial_summary", "duplicate"])
+@pytest.mark.parametrize("mismatch", [None, "other_session", "partial_summary", "duplicate", "policy_reply"])
 def test_compaction_capture_join_requires_unique_session_summary(mismatch):
     from nemo_gym.trajectory import AgentObservationBundle, ModelCallRecord
     from responses_api_agents.pi_agent.app import _associate_pi_compaction_calls
@@ -979,6 +980,14 @@ def test_compaction_capture_join_requires_unique_session_summary(mismatch):
         helper.response["choices"][0]["message"]["content"] = "summary"
     elif mismatch == "duplicate":
         calls.append(helper.model_copy(update={"model_call_id": "another", "call_index": 2}))
+    elif mismatch == "policy_reply":
+        bundle = _build_pi_observations(
+            [(1.0, {"type": "message_end", "message": {"role": "assistant", "responseId": "summary"}})],
+            "session",
+            helper.model_ref,
+            [],
+        )
+        bundle.records.append(event)
     _associate_pi_compaction_calls(bundle, calls)
     assert bool(event.model_calls) is (mismatch is None)
     if mismatch is None:

@@ -555,6 +555,7 @@ def _build_pi_observations(
         elif event_type == "compaction_end":
             reason = event.get("reason")
             started_at, started_reason, before_model_call = compaction_start or (observed_at, None, None)
+            reason = reason if isinstance(reason, str) else started_reason
             raw_result = event.get("result")
             result: dict[str, Any] = raw_result if isinstance(raw_result, dict) else {}
             before = result.get("tokensBefore")
@@ -714,6 +715,14 @@ def _associate_pi_compaction_calls(bundle: AgentObservationBundle, calls: list[M
     """Join a persisted summary to its unique captured call in the same session."""
     owners = {record.invocation_id for record in bundle.records if isinstance(record, AgentInvocation)}
     calls = [call for call in calls if call.client_session_id in owners]
+    # Native message_end references identify policy replies, never summary helpers.
+    policy_responses = {
+        (record.invocation_id, ref.response_id)
+        for record in bundle.records
+        if isinstance(record, AgentInvocation)
+        for ref in record.model_calls
+        if ref.response_id
+    }
     for event in bundle.records:
         if not isinstance(event, ContextCompactionObservation) or event.outcome != "completed":
             continue
@@ -723,6 +732,7 @@ def _associate_pi_compaction_calls(bundle: AgentObservationBundle, calls: list[M
             text = (choices[0].get("message") or {}).get("content") if len(choices) == 1 else None
             if (
                 call.client_session_id == event.invocation_id
+                and (call.client_session_id, call.response_id) not in policy_responses
                 and call.status_code == 200
                 and not (call.request or {}).get("tools")
                 and isinstance(text, str)
