@@ -2193,8 +2193,17 @@ def test_every_harness_preset_is_allowed_and_shares_the_one_deepswe_manifest() -
     config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     allowed = config["deepswe_resources_server"]["resources_servers"]["deepswe"]["allowed_agents"]
 
-    assert {f"{path.stem}_agent" for path in _DEEPSWE_BENCHMARKS.glob("*.yaml")} <= set(allowed)
-    assert [path.parent.name for path in _DEEPSWE_BENCHMARKS.glob("*/manifest.yaml")] == ["opencode"]
+    presets = [path for path in _DEEPSWE_BENCHMARKS.glob("*.yaml") if path.name != "manifest.yaml"]
+    assert {f"{path.stem}_agent" for path in presets} <= set(allowed)
+    # The one manifest sits at the benchmark folder (catalog name `deepswe`) and points at `opencode.yaml`.
+    manifests = [
+        path.relative_to(_DEEPSWE_BENCHMARKS).as_posix() for path in _DEEPSWE_BENCHMARKS.rglob("manifest.yaml")
+    ]
+    assert manifests == ["manifest.yaml"]
+    assert (
+        yaml.safe_load((_DEEPSWE_BENCHMARKS / "manifest.yaml").read_text(encoding="utf-8"))["config_path"]
+        == "opencode.yaml"
+    )
 
 
 @pytest.mark.parametrize(
