@@ -2089,7 +2089,7 @@ def _protocol_violation_stop(server: str, answered: int) -> IncompleteEvaluation
 
 
 def _quota_exhausted_stop(failures: Iterable[Mapping[str, Any]]) -> IncompleteEvaluationError | None:
-    """The end of a run whose grading provider's quota is exhausted: nothing can be graded until it resets."""
+    """The end of a run a spent quota stopped: the model provider's for an unanswered task, else the grader's."""
     exhausted = [row for row in failures if _status_failure_kind(row) == PROVIDER_QUOTA_EXHAUSTED]
     if not exhausted:
         return None

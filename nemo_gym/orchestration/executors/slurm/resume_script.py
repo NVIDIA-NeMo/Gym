@@ -133,8 +133,9 @@ PREPARE_FAILED_REASON = (
     "fix the benchmark's preparation, then continue with gym eval resubmit --recover"
 )
 QUOTA_EXHAUSTED_REASON = (
-    f"{PROVIDER_QUOTA_EXHAUSTED}: the grading provider's quota is exhausted; the chain does not retry it; "
-    "after the reset continue with gym eval resubmit --recover (re-judges the saved answers, no model calls)"
+    f"{PROVIDER_QUOTA_EXHAUSTED}: a provider's quota is exhausted; the chain does not retry it; "
+    "restore the affected provider's quota, then continue with gym eval resubmit --recover "
+    "(it reuses saved answers and runs unanswered tasks)"
 )
 PROTOCOL_VIOLATION_REASON = (
     f"{ENVIRONMENT_PROTOCOL_VIOLATION}: an environment server answered with a reply the collector cannot use; "

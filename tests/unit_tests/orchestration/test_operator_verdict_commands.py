@@ -25,7 +25,7 @@ from nemo_gym.eval.recovery.gate import operator_verdict
 from nemo_gym.eval.recovery.planner import decide_from_collected
 from nemo_gym.orchestration import submit
 from nemo_gym.orchestration.executors import resume_script
-from tests.helpers.recovery_health import _run
+from tests.helpers.recovery_health import _gate, _run
 from tests.unit_tests.orchestration.test_eval_resubmit import _handle
 from tests.unit_tests.orchestration.test_eval_resubmit import _local_index as _local_index
 from tests.unit_tests.orchestration.test_eval_resubmit import slurm_bin as slurm_bin
@@ -95,9 +95,29 @@ def test_a_quota_chain_note_waits_for_the_reset_and_keeps_the_extension(tmp_path
     # The stop is the spent budget; the one open row is missing, not a saved answer waiting on the quota.
     assert verdict["reason"].startswith("recovery stopped with 1 missing: the stored infra-retry budget is used")
     assert verdict["action"] == (
-        "your decision: continue the saved run (completed work is kept): wait until the grading provider's quota "
-        f"resets, then run `{RUN} --extend-retries N`; N is yours to choose"
+        "your decision: continue the saved run (completed work is kept): restore the affected provider's quota, "
+        f"then run `{RUN} --extend-retries N`; N is yours to choose"
     )
+
+
+def test_an_agent_quota_stop_names_the_affected_provider_and_runs_the_unanswered_task():
+    collected = _run(9, settled={"provider_quota_exhausted": 1})
+    # The model provider refused the agent's request: no answer was saved, and the Store plans the task again.
+    collected.failures[0].update(
+        {"_ng_failure_terminal": False, "_ng_failure_counts_as_zero": False, "_ng_failure_stage": "agent"}
+    )
+    collected.managed_selection[-1].attempts, collected.managed_selection[-1].pending = 1, True
+    collected.chain_continuation_note = f"Previous job 100 ended FAILED: {resume_script.QUOTA_EXHAUSTED_REASON}"
+
+    decision, _, task = _gate(collected)
+
+    assert (decision.action, decision.counts) == (RecoveryAction.RESUBMIT, {"scored": 9, "retryable": 1})
+    assert "runs unanswered tasks" in decision.reason and "no model calls" not in decision.reason
+    assert operator_verdict(task, decision) == {
+        "state": "needs_action",
+        "reason": "9 of 10 rollouts are settled; 1 retryable remain",
+        "action": "restore the affected provider's quota, then run `gym eval resubmit GYM_JOB_ID BENCHMARK --recover`",
+    }
 
 
 def _decision(action, reason, counts, **extra):
@@ -138,7 +158,7 @@ def test_the_quota_stop_is_read_from_the_typed_evidence_not_the_reason_text():
     assert operator_verdict(task, decision) == {
         "state": "needs_action",
         "reason": "3 of 10 saved answers wait on the grading provider quota",
-        "action": "wait until 2026-01-02 03:04 UTC, when the grading provider's quota resets, then run "
+        "action": "wait until 2026-01-02 03:04 UTC, when the affected provider's quota resets, then run "
         "`gym eval resubmit GYM_JOB_ID BENCHMARK --recover --judge-partition cpu`",
     }
 

@@ -138,9 +138,9 @@ _DRIVER_FAILURE_STOPS = {
         "--recover"
     ),
     "provider_quota_exhausted": (
-        "Previous job 100 ended FAILED: provider_quota_exhausted: the grading provider's quota is exhausted; the "
-        "chain does not retry it; after the reset continue with gym eval resubmit --recover (re-judges the saved "
-        "answers, no model calls)"
+        "Previous job 100 ended FAILED: provider_quota_exhausted: a provider's quota is exhausted; the chain does "
+        "not retry it; restore the affected provider's quota, then continue with gym eval resubmit --recover (it "
+        "reuses saved answers and runs unanswered tasks)"
     ),
     "environment_protocol_violation": (
         "Previous job 100 ended FAILED: environment_protocol_violation: an environment server answered with a reply "
