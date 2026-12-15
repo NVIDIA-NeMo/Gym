@@ -1761,6 +1761,25 @@ async def test_with_checkpointing_on_a_direct_http_grant_names_the_seeding_attem
     assert str(tool_access.base_url) == "http://resources:8000/ng-rollout/rollout-a2"
 
 
+async def test_with_observability_on_a_direct_http_grant_names_the_rollout() -> None:
+    environment_server, client = _environment_server(resources_tool_transports=["direct_http"])
+    client.global_config_dict["observability_enabled"] = True
+    await environment_server.run_request(_request())
+
+    [tool_access] = AgentSeedSessionRequest.model_validate(client.calls[1][2]["json"]).tool_accesses
+    # Like the seed and verify calls, the agent's tool calls reach the Resources Server under the rollout
+    # prefix, so work done in a tool call (such as a sandbox started there) is attributed to its rollout.
+    assert str(tool_access.base_url) == "http://resources:8000/ng-rollout/rollout-a2"
+
+
+async def test_without_observability_or_checkpointing_a_direct_http_grant_has_no_rollout_prefix() -> None:
+    environment_server, client = _environment_server(resources_tool_transports=["direct_http"])
+    await environment_server.run_request(_request())
+
+    [tool_access] = AgentSeedSessionRequest.model_validate(client.calls[1][2]["json"]).tool_accesses
+    assert str(tool_access.base_url) == "http://resources:8000/"
+
+
 async def test_verify_says_that_the_resources_session_is_closed_afterwards() -> None:
     environment_server, client = _environment_server()
     await environment_server.run_request(_request())
