@@ -384,23 +384,29 @@ still builds its output from the CLI events.
 The record also cannot stand in when it is behind the CLI events. Codex hands each record line to a writer task, so a
 run that is killed, for example at its time limit, can end with lines unwritten for work the CLI has already reported,
 and output built from that record would end before the run did. The CLI and the record do not match item for item, so
-three kinds that do are counted:
-- the CLI's `agent_message` items against the record's assistant messages;
+three kinds that do are compared:
+- the CLI's `agent_message` items against the record's assistant messages, by count;
 - the CLI's finished `command_execution` items of the form `<shell> -lc '<cmd>'` (or `-c`) against the record's
-  `exec_command` calls;
-- the CLI's finished `mcp_tool_call` items against the record's calls in an `mcp__` namespace.
+  `exec_command` calls, by the command's text: each call stands for one finished command of the same `cmd`;
+- the CLI's finished `mcp_tool_call` items against the record's calls in an `mcp__` namespace, by count.
 
-When the CLI shows more of a kind than the record holds, `response.output` is the CLI's, and the
-`tool_calls_in_executed_form` gap says what the record lacks, for example `the session record is behind the CLI events:
-it lacks 1 finished command, 1 agent message`. A command or MCP call that had not ended is not counted (the next
-paragraphs say what result its call gets), and a record that holds more than the CLI shows is used as it is. Commands
-and MCP calls are not compared when the record has a call of a tool other than `exec_command`, `write_stdin`,
-`update_plan`, `apply_patch`, `view_image`, a web search or an MCP tool, such as another shell tool: the CLI can show
-that call's work as commands or MCP calls of its own. Because the kinds are counted, a missing command goes unnoticed
-when the record also holds an `exec_command` call that the CLI shows no finished command for (a patch sent through
-`exec_command`, a command still running). A missing message is still noticed, unless Codex compacted the context
-itself earlier in the run: it records its summary as an assistant message that the CLI does not show. A missing call
-of a tool that is not counted, such as a final `apply_patch`, `update_plan` or web search, is not noticed.
+When the CLI shows a finished command that no call is left for, or more messages or MCP calls than the record holds,
+`response.output` is the CLI's, and the `tool_calls_in_executed_form` gap says what the record lacks, for example
+`the session record is behind the CLI events: it lacks 1 finished command, 1 agent message`. A command or MCP call
+that had not ended is not compared (the next paragraphs say what result its call gets), and a record that holds more
+than the CLI shows is used as it is. Commands and MCP calls are not compared when the record has a call of a tool
+other than `exec_command`, `write_stdin`, `update_plan`, `apply_patch`, `view_image`, a web search or an MCP tool,
+such as another shell tool: the CLI can show that call's work as commands or MCP calls of its own.
+
+What this does not notice:
+- Command texts are compared only when at least one finished command has the text of a call, which shows that the
+  CLI gives a command its call's text in this run. When none does, commands are counted, and a missing command goes
+  unnoticed when the record also holds an `exec_command` call that the CLI shows no finished command for (a patch
+  sent through `exec_command`, a command still running).
+- A missing MCP call, when the record also holds an MCP call that had not ended.
+- A missing message, when Codex compacted the context itself earlier in the run: it records its summary as an
+  assistant message that the CLI does not show.
+- A missing call of a tool that is not compared, such as a final `apply_patch`, `update_plan` or web search.
 
 Codex starts each call while the model's response streams and runs the calls of a batch at once where the tool
 allows it, but writes their results to the record only after the response ends, in call order; the CLI reports each
