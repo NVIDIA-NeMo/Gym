@@ -15,8 +15,10 @@ from nemo_gym.sandbox import SandboxExecResult
 from responses_api_agents.openclaw_agent.app import _mcp_probe_problem
 from responses_api_agents.openclaw_agent.tests.test_sandbox import (  # noqa: F401
     close_body,
+    owned_seed_with_search_grant,
     replay_policy_failure,
     seed,
+    seed_owned,
     served_app,
     setup,
 )
@@ -213,42 +215,105 @@ def test_required_non_mcp_grant_is_still_rejected(setup):  # noqa: F811
     sandbox.exec.assert_not_awaited()
 
 
+STDIO_CONNECTION = {"transport": "stdio", "command": "python3", "args": ["/opt/magic/server.py"]}
+
+
 @pytest.mark.parametrize(
-    ("connection", "unusable"),
+    ("connection", "entry"),
     [
-        ({"transport": "stdio", "command": "python3", "args": ["/opt/magic/server.py"]}, "magic (stdio)"),
-        ({"transport": "sse", "url": "http://memory:9000/sse"}, "magic (sse)"),
+        (
+            {**STDIO_CONNECTION, "env": {"MAGIC_WORD": "pineapple"}},
+            {"command": "python3", "args": ["/opt/magic/server.py"], "env": {"MAGIC_WORD": "pineapple"}},
+        ),
+        ({"transport": "stdio", "command": "magic-server"}, {"command": "magic-server", "args": []}),
+        (
+            {"transport": "sse", "url": "http://memory:9000/sse", "headers": {"x-session": "token"}},
+            # OpenClaw reaches a URL with no transport over SSE.
+            {"url": "http://memory:9000/sse", "headers": {"x-session": "token"}},
+        ),
     ],
+    ids=["stdio", "stdio_command_only", "sse"],
 )
-def test_a_required_stdio_or_sse_grant_is_refused(setup, connection, unusable):  # noqa: F811
-    """The adapter configures OpenClaw with streamable HTTP servers only."""
+def test_a_stdio_or_sse_grant_becomes_an_openclaw_server(setup, connection, entry):  # noqa: F811
+    """OpenClaw starts a stdio grant's command in the sandbox and reaches an SSE grant's URL, as it does for a server
+    the task itself declares."""
     agent, sandbox = setup
+    agent.config.mcp_tool_timeout_seconds = 900
     body = seed().model_dump(mode="json")
     body["tool_accesses"] = [{"kind": "mcp", "name": "magic", "required": True, "connection": connection}]
+    probes = install_probe_fake(sandbox, set(), "exit")
     with TestClient(agent.setup_webserver()) as client:
-        response = client.post("/v1/agent_sessions", json=body)
-    assert response.status_code == 422
-    assert response.json()["detail"] == (
-        "OpenClaw in the task sandbox supports only streamable HTTP MCP tool grants; required grants it cannot use: "
-        + unusable
-    )
-    sandbox.exec.assert_not_awaited()
+        created = client.post("/v1/agent_sessions", json=body)
+        assert created.status_code == 200, created.text
+        session_id = created.json()["agent_session_id"]
+        directory = agent._session_records[session_id].state.session.session_dir
+        result = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
+        assert result.status_code == 200, result.text
+        # The grant is probed before the agent runs, as a streamable HTTP grant is.
+        assert [probe["name"] for probe in probes] == ["magic"]
+        config = json.loads(sandbox.files[f"{directory}/home/.openclaw/openclaw.json"])
+        assert config["mcp"]["servers"] == {"magic": {**entry, "requestTimeoutMs": 900_000}}
+        assert "bundle-mcp" in config["tools"]["allow"]
+        closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
+        assert closed.status_code == 200, closed.text
 
 
-def test_an_optional_stdio_grant_is_left_out(setup):  # noqa: F811
+def test_a_required_stdio_grant_that_does_not_start_fails_the_activation(setup):  # noqa: F811
+    agent, sandbox = setup
+    body = seed().model_dump(mode="json")
+    body["tool_accesses"] = [{"kind": "mcp", "name": "magic", "required": True, "connection": STDIO_CONNECTION}]
+    install_probe_fake(sandbox, {"magic"}, "diagnostic")
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=body)
+        assert created.status_code == 200, created.text
+        result = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
+        assert result.status_code == 502
+        # A stdio server has no URL, so the problem names no origin.
+        assert result.json()["detail"] == "Required Gym MCP tools could not be initialized: magic: connection failed"
+        sandbox.launch.assert_not_awaited()
+        client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
+
+
+def test_an_optional_stdio_grant_is_configured_without_being_required(setup):  # noqa: F811
     agent, _ = setup
     body = seed().model_dump(mode="json")
     body["tool_accesses"] = [
         grant("task_tools", required=True),
-        {
-            "kind": "mcp",
-            "name": "magic",
-            "required": False,
-            "connection": {"transport": "stdio", "command": "python3", "args": ["/opt/magic/server.py"]},
-        },
+        {"kind": "mcp", "name": "magic", "required": False, "connection": STDIO_CONNECTION},
     ]
     servers, required = agent._granted_mcp_servers(AgentSeedSessionRequest.model_validate(body))
-    assert list(servers) == ["task_tools"] and required == {"task_tools"}
+    assert servers["magic"] == {"command": "python3", "args": ["/opt/magic/server.py"]}
+    assert list(servers) == ["task_tools", "magic"] and required == {"task_tools"}
+
+
+@pytest.mark.parametrize(
+    ("network_access", "allowed"),
+    [("model_only", ["model.example"]), ("model_and_tools", ["memory", "model.example"])],
+)
+def test_a_stdio_grant_needs_no_host_in_an_owned_sandbox(setup, network_access, allowed):  # noqa: F811
+    """A stdio server runs in the sandbox beside OpenClaw: model_only takes a required one, and model_and_tools
+    opens only the hosts of the grants that have a URL."""
+    agent, sandbox = setup
+    agent.config.sandbox_provider = "agent-provider"
+    agent.config.sandbox_config = {"image": "test-image", "workdir": "/workspace"}
+    agent.config.network_access = network_access
+    body = owned_seed_with_search_grant()
+    body["tool_accesses"] = [
+        {"kind": "mcp", "name": "magic", "required": True, "connection": STDIO_CONNECTION},
+        {
+            "kind": "mcp",
+            "name": "memory",
+            # model_only refuses a required grant that has a host.
+            "required": network_access == "model_and_tools",
+            "connection": {"transport": "sse", "url": "http://memory:9000/sse"},
+        },
+    ]
+    spec, created = seed_owned(agent, sandbox, body)
+    assert created.status_code == 200, created.text
+    assert spec.provider_options["network_policy"] == {
+        "defaultAction": "deny",
+        "egress": [{"action": "allow", "target": host} for host in allowed],
+    }
 
 
 @pytest.mark.parametrize("lost", ["task_tools", "extra", "both"])

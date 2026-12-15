@@ -109,11 +109,10 @@ from nemo_gym.sandbox import (
 from nemo_gym.server_runtime import (
     BaseRunRequest,
     BaseVerifyResponse,
-    MCPStreamableHTTPConnection,
+    MCPSSEConnection,
+    MCPStdioConnection,
     MCPToolAccess,
-    mcp_grants_over,
     mcp_server_urls,
-    unusable_required_grants,
 )
 from nemo_gym.trajectory import (
     AgentEpisode,
@@ -157,8 +156,6 @@ from responses_api_agents.openclaw_agent.task_context import (
 
 
 LOG = logging.getLogger(__name__)
-# The MCP transport the adapter configures OpenClaw with (`mcp.servers` entries of transport streamable-http).
-OPENCLAW_MCP_TRANSPORTS = frozenset({"streamable_http"})
 _INTERNAL_OBSERVATIONS_KEY = "_ng_agent_observations"
 _SANDBOX_SESSION_KEY = "nemo_gym_openclaw_sandbox_session"
 
@@ -677,11 +674,21 @@ def _mcp_probe_problem(name: str, result: SandboxExecResult, *, url: str | None 
 
 
 def _same_mcp_endpoint(task_server: Mapping[str, Any], grant: MCPToolAccess) -> bool:
-    """Whether a task's MCP server entry and a grant reach one endpoint over streamable HTTP, a grant's transport."""
-    if task_server.get("transport") != "streamable-http":
+    """Whether a task's MCP server entry (from ``task_mcp_servers``) and a grant are one server: a stdio server
+    with the same command and arguments, or one URL reached over the same transport."""
+    connection = grant.connection
+    if isinstance(connection, MCPStdioConnection):
+        return (
+            "url" not in task_server
+            and task_server.get("command") == connection.command
+            and task_server.get("args") == connection.args
+        )
+    # A task's URL entry names streamable HTTP; one with no transport is reached over SSE.
+    transport = None if isinstance(connection, MCPSSEConnection) else "streamable-http"
+    if "url" not in task_server or task_server.get("transport") != transport:
         return False
     try:
-        return MCPStreamableHTTPConnection(url=task_server.get("url")).url == grant.connection.url
+        return type(connection)(url=task_server["url"]).url == connection.url
     except ValidationError:
         return False
 
@@ -991,11 +998,16 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             provider_ref = body.sandbox_access.connection.provider_config_ref
         if not isinstance(workdir, str) or not workdir.startswith("/") or workdir in ("/", "/tmp"):
             raise HTTPException(422, "OpenClaw workdir must be absolute and separate from /tmp runtime storage")
-        unsupported = unusable_required_grants(self.effective_tool_accesses(body), OPENCLAW_MCP_TRANSPORTS)
+        unsupported = [
+            access.name
+            for access in self.effective_tool_accesses(body)
+            if access.required and not isinstance(access, MCPToolAccess)
+        ]
         if unsupported:
-            raise AgentSeedRejectedError(
-                "OpenClaw in the task sandbox supports only streamable HTTP MCP tool grants; required grants it "
-                "cannot use: " + ", ".join(unsupported)
+            raise HTTPException(
+                422,
+                "OpenClaw in the task sandbox supports only MCP tool grants; required grants it cannot use: "
+                + ", ".join(sorted(unsupported)),
             )
         if self.config.model_server is None:
             raise HTTPException(422, "OpenClaw sandbox execution requires a sandbox-reachable Gym model_server")
@@ -1031,14 +1043,15 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                     network_access=self.config.network_access,
                     provider=provider,
                     model_base_url=self.resolve_model_base_url(self.config.model_server.name, trace_context=False),
+                    # A stdio server runs in the sandbox beside OpenClaw, so it needs no host.
                     tool_urls=mcp_server_urls(
-                        mcp_grants_over(self.effective_tool_accesses(body), OPENCLAW_MCP_TRANSPORTS)
+                        access for access in self.effective_tool_accesses(body) if isinstance(access, MCPToolAccess)
                     ),
                     # model_only blocks these hosts, so a required grant is refused before the sandbox exists.
                     required_tool_urls=mcp_server_urls(
                         access
-                        for access in mcp_grants_over(self.effective_tool_accesses(body), OPENCLAW_MCP_TRANSPORTS)
-                        if access.required
+                        for access in self.effective_tool_accesses(body)
+                        if isinstance(access, MCPToolAccess) and access.required
                     ),
                 )
             except BaseException:
@@ -1305,8 +1318,8 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         # The task declares its own MCP servers for its tools: each must connect, as a required grant must.
         task_servers = task_mcp_servers(state.task_context)
         for name, entry in task_servers.items():
-            # A grant of the same name reaches the same endpoint (checked at seed): its entry, with the grant's
-            # headers and timeout, is the one server OpenClaw is given.
+            # A grant of the same name is the same server (checked at seed): its entry, with the grant's headers or
+            # environment and its timeout, is the one server OpenClaw is given.
             mcp_servers.setdefault(name, entry)
         required_grants |= set(task_servers)
         if (skills_dir := task_skills_dir(state.task_context)) is not None:
@@ -1473,8 +1486,9 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         """Refuse at seed a declaration OpenClaw cannot be given, not at the first activation."""
         servers = task_mcp_servers(task_context)
         task_skills_dir(task_context)
-        # An environment server may also grant a server the task declares, under the same name. The two are one
-        # server when they reach the same streamable HTTP endpoint; any other pair of definitions is ambiguous.
+        # An environment server may also grant a server the task declares, under the same name: Harbor grants each
+        # one over its own transport. The two are one server when they reach the same URL over the same transport,
+        # or start the same stdio command with the same arguments; any other pair of definitions is ambiguous.
         conflicting = sorted(
             access.name
             for access in self.effective_tool_accesses(body)
@@ -1489,14 +1503,29 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             )
 
     def _granted_mcp_servers(self, request: AgentSeedSessionRequest) -> tuple[dict[str, Any], set[str]]:
-        """OpenClaw ``mcp.servers`` entries for a session's streamable HTTP MCP tool grants, and the required grant
-        names. Seeding refused a required grant over another transport; an optional one is left out."""
+        """OpenClaw ``mcp.servers`` entries for a session's MCP tool grants, and the required grant names.
+
+        A grant is written as ``task_mcp_servers`` writes a task's own server of the same transport: a streamable
+        HTTP grant as its URL with that transport, an SSE grant as its URL alone, and a stdio grant as the command
+        OpenClaw starts in the sandbox as the user it runs as. The grant adds its headers or its environment.
+        """
         servers = {}
         required = set()
-        for access in mcp_grants_over(self.effective_tool_accesses(request), OPENCLAW_MCP_TRANSPORTS):
-            entry: dict[str, Any] = {"url": str(access.connection.url), "transport": "streamable-http"}
-            if access.connection.headers:
-                entry["headers"] = dict(access.connection.headers)
+        for access in self.effective_tool_accesses(request):
+            if not isinstance(access, MCPToolAccess):
+                continue
+            connection = access.connection
+            entry: dict[str, Any]
+            if isinstance(connection, MCPStdioConnection):
+                entry = {"command": connection.command, "args": list(connection.args)}
+                if connection.env:
+                    entry["env"] = dict(connection.env)
+            else:
+                entry = {"url": str(connection.url)}
+                if not isinstance(connection, MCPSSEConnection):
+                    entry["transport"] = "streamable-http"
+                if connection.headers:
+                    entry["headers"] = dict(connection.headers)
             if self.config.mcp_tool_timeout_seconds is not None:
                 entry["requestTimeoutMs"] = round(self.config.mcp_tool_timeout_seconds * 1000)
             servers[access.name] = entry

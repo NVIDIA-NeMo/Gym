@@ -25,7 +25,7 @@ gym eval run environments/hello_mcp_tool --agent miniswe_sandboxed_agent --sandb
   --model-api-key "$OPENAI_API_KEY"
 ```
 
-The `harbor` Environment Server grants the task's `stdio` MCP server to the agent as a command to start inside the sandbox. mini-SWE, Claude Code, Codex, OpenCode, Hermes and Pi start it there; a harness that cannot, such as Kilo, is refused this task. It uses Docker for a simple local sandbox, which you can replace with another sandbox provider. The command calls OpenAI's `gpt-6.1-sol` with the API key in `OPENAI_API_KEY`; any other OpenAI-compatible endpoint works too: set `--model`, `--model-url` (its base URL) and `--model-api-key`.
+The `harbor` Environment Server grants the task's `stdio` MCP server to the agent as a command to start inside the sandbox. mini-SWE, Claude Code, Codex, OpenCode, Hermes, Pi and OpenClaw start it there; a harness that cannot, such as Kilo, is refused this task. It uses Docker for a simple local sandbox, which you can replace with another sandbox provider. The command calls OpenAI's `gpt-6.1-sol` with the API key in `OPENAI_API_KEY`; any other OpenAI-compatible endpoint works too: set `--model`, `--model-url` (its base URL) and `--model-api-key`.
 
 ## Validate it
 

@@ -318,12 +318,15 @@ Per-session OpenClaw state/config, prompt, transcript, and supervisor output are
 or creating bootstrap files in the task repository. Task HOME, XDG directories, PATH and
 dependencies are preserved for tools and verification.
 The sandbox adapter enables `read`, `write`, `edit`, `exec`, and `process`; subagent/channel and user-plugin
-execution and required direct-HTTP tool grants are unsupported. Streamable HTTP MCP tool grants become
-streamable-HTTP `mcp.servers` entries; a required `sse` or `stdio` grant, such as a Harbor task's own stdio MCP
-server, is refused at seed with a 422 that names it and its transport, and an optional one is left out. The model
-sees the granted tools as `<grant>__<tool>`: the adapter turns off OpenClaw's tool search, which 2026.11.5 enables
-by default to hide them behind `tool_search`. `mcp_tool_timeout_seconds` sets their per-request timeout, written as
-`requestTimeoutMs` (OpenClaw's default is 60 s). Before the agent runs, the adapter connects to each grant with
+execution and required direct-HTTP tool grants are unsupported. MCP tool grants become `mcp.servers` entries over
+their own transport: a streamable HTTP grant its URL with `transport: streamable-http`, an `sse` grant its URL alone
+(OpenClaw reaches a URL with no transport over SSE), each with the grant's headers, and a `stdio` grant, such as a
+Harbor task's own stdio MCP server, the command and arguments that OpenClaw starts in the sandbox as the user it runs
+as, with the grant's environment. OpenClaw leaves the variables it blocks for stdio startup, such as `LD_*` and
+`NODE_OPTIONS`, out of that environment. The model sees the granted tools as `<grant>__<tool>`: the adapter turns
+off OpenClaw's tool search, which 2026.11.5 enables by default to hide them behind `tool_search`.
+`mcp_tool_timeout_seconds` sets their per-request timeout, written as `requestTimeoutMs` (OpenClaw's default is
+60 s). Before the agent runs, the adapter connects to each grant with
 `openclaw mcp probe <grant> --json`: a required grant that does not connect fails the activation, and an optional
 one is left out and reported as an `mcp_server_skipped` gap. `probe --json` exits 0 when a connection fails on
 2026.6.11 and 1 on 2026.11.5, so a grant counts as connected only when the probe exits 0 and its JSON lists the
@@ -333,9 +336,10 @@ the task context file a Harbor environment server writes (`/tmp/.nemo-gym/task.j
 task declares becomes an `mcp.servers` entry beside the grants (a URL over streamable HTTP, or over SSE when the task
 says so; a `stdio` server is started by OpenClaw in the sandbox), and is probed like a required grant: a task server
 that does not connect fails the activation before any model call. A server the environment server also grants
-(Harbor grants a task's streamable HTTP servers), under the same name and for the same streamable HTTP endpoint, is
-configured once: the grant's entry, with its headers and timeout, and it must connect whether or not the grant is
-required. The task's skills directory is loaded through
+(Harbor grants each MCP server a task declares, over its own transport), under the same name and as the same server
+(the same URL over the same transport, or the same `stdio` command and arguments), is configured once: the grant's
+entry, with its headers or environment and its timeout, and it must connect whether or not the grant is required.
+The task's skills directory is loaded through
 `skills.load.extraDirs`, and the session's skill allow list names the skills in it, so none of OpenClaw's bundled
 skills reach the model. A declaration OpenClaw cannot be given (no name, no URL or command, the name of a grant
 for another endpoint, a relative skills path, a skills directory that is missing from the sandbox or cannot be
@@ -519,7 +523,8 @@ setup checks that the runtime's Node satisfies the installed package's engine ra
 tool's compiled process helper loads, and that the package declares
 `openclaw_version` (an exact match), and refuses the seed with a 422 when any of these fails.
 
-Under `model_only`, a required MCP grant is refused at seed with a 422, since the policy would block its host; under
+Under `model_only`, a required MCP grant with a URL is refused at seed with a 422, since the policy would block its
+host (a `stdio` grant runs in the sandbox and needs no host); under
 `model_and_tools`, a grant at an address the sandbox cannot reach, such as loopback, refuses the seed. Under
 `model_only` an optional grant is still written to OpenClaw's configuration and its probe can wait up to 120 seconds
 before it is dropped. The policy is only as strong as the OpenSandbox server's egress mode: in `dns` mode only name
