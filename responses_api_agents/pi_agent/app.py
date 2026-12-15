@@ -722,9 +722,11 @@ class PiAgentConfig(BaseResponsesAPIAgentConfig):
         description=(
             "Leave out of Pi's system prompt the part that points at Pi's documentation, whose paths name the "
             "runtime's folder (a <docs> section in Pi 1.5.2), and the line with the machine's date that Pi 0.80 adds "
-            "before the working directory at the end of its prompt, for tasks whose prompt sets their own time. The "
-            "rest of the prompt stays, the task's own instructions and any date line of theirs included; a prompt "
-            "without either part, as under system_prompt_mode replace on Pi 1.5.2, goes to the model as Pi builds it."
+            "before the working directory at the end of its prompt, for tasks whose prompt sets their own time. Pi "
+            "1.5.2, the version configs/pi_agent.yaml pins, adds no date line, so there the option leaves out the "
+            "documentation part only. The rest of the prompt stays, the task's own instructions and any date line of "
+            "theirs included; a prompt without either part, as under system_prompt_mode replace on Pi 1.5.2, goes to "
+            "the model as Pi builds it."
         ),
     )
     timeout: int = Field(default=900, gt=0)

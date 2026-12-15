@@ -274,7 +274,8 @@ detail, not a separate endpoint or a setup step users must run.
 - `system_prompt`: appended via `--append-system-prompt`
 - `plain_system_prompt`: leave out of Pi's system prompt the part pointing at Pi's documentation, whose paths name
   the runtime's folder (a `<docs>` section in Pi 1.5.2), and the date line Pi 0.80 adds before the working
-  directory at the end of its prompt, for tasks whose prompt sets their own time (default off). The task's own
+  directory at the end of its prompt, for tasks whose prompt sets their own time (default off). Pi 1.5.2, the version
+  `configs/pi_agent.yaml` pins, adds no date line, so there the option leaves out the documentation part only. The task's own
   instructions stay as they are, a date line of theirs included.
 - `timeout`: seconds for the `pi` run
 - `extra_args`: extra Pi flags for local compatibility calls
