@@ -30,7 +30,7 @@ capabilities:
 - tool_and_computer_use/multi_step_tool_use
 domains:
 - mathematics
-primary_metric: pass@1[avg-of-1]/symbolic_accuracy
+primary_metric: pass@1[avg-of-16]/symbolic_accuracy
 requirements:
   gpu: false
   network: no-network
