@@ -83,6 +83,8 @@ class TestFormat:
             "SELECT strftime( '%Y' ) - year FROM t",
             "SELECT x FROM t ORDER BY RANDOM() LIMIT 1",
             'SELECT datetime("now")',
+            "SELECT CAST(unixepoch('subsec') AS INTEGER)",
+            "SELECT julianday('SUBSECOND') - julianday(born) FROM t",
         ],
     )
     def test_a_query_that_reads_the_clock_or_draws_random_numbers_can_change(self, gold_sql) -> None:
