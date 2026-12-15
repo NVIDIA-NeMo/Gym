@@ -277,7 +277,36 @@ class DeepCADResourcesServer(SimpleResourcesServer):
     def code_from_response(self, body: DeepCADVerifyRequest) -> str:
         return extract_code(assistant_text(body))
 
+    def _configuration_error(self, provider: dict[str, Any]) -> str | None:
+        if "opensandbox" not in provider:
+            return None
+        if not self.config.sandbox_user:
+            return "OpenSandbox grading needs sandbox_user, so generated code does not run as root"
+        # Only a deployment that declares packet-level enforcement applies the NO_EGRESS policy.
+        capabilities = provider_capabilities(get_provider_class("opensandbox"), config=provider["opensandbox"] or {})
+        if "no_network" not in capabilities.network_rules:
+            return (
+                "OpenSandbox grading needs networking.enforces_network_policy: true, so generated code has no network"
+            )
+        return None
+
     async def _evaluate(self, code: str, reference_step: str, *, view_mode: str = "axis") -> dict[str, Any]:
+        # A configuration error is the same on every attempt, so it is masked at once, with no retry delay. Any other
+        # error here is left to the attempt below, which masks it after the retries.
+        try:
+            provider = resolve_provider_config(self.config.sandbox_provider, self.server_client.global_config_dict)
+            reason = self._configuration_error(provider)
+        except Exception:
+            reason = None
+        if reason:
+            LOGGER.warning("DeepCAD configuration error: %s", reason)
+            return {
+                "reward": 0.0,
+                "mask_sample": True,
+                "evaluation_completed": False,
+                "failure_kind": PROVIDER_UNAVAILABLE,
+                "failure_reason": reason,
+            }
         # Regrade the same submission; never request another policy sample on an infrastructure failure.
         for attempt in range(self.config.inconclusive_verification_retries + 1):
             result = await self._evaluate_once(code, reference_step, view_mode=view_mode)
@@ -301,18 +330,9 @@ class DeepCADResourcesServer(SimpleResourcesServer):
         try:
             provider = resolve_provider_config(self.config.sandbox_provider, self.server_client.global_config_dict)
             remote = "opensandbox" in provider
-            if remote and not self.config.sandbox_user:
-                raise RuntimeError("OpenSandbox grading needs sandbox_user, so generated code does not run as root")
-            if remote:
-                # Only a deployment that declares packet-level enforcement applies the NO_EGRESS policy.
-                capabilities = provider_capabilities(
-                    get_provider_class("opensandbox"), config=provider["opensandbox"] or {}
-                )
-                if "no_network" not in capabilities.network_rules:
-                    raise RuntimeError(
-                        "OpenSandbox grading needs networking.enforces_network_policy: true, "
-                        "so generated code has no network"
-                    )
+            reason = self._configuration_error(provider)
+            if reason:
+                raise RuntimeError(reason)
             spec = SandboxSpec(
                 image=self.config.sandbox_image,
                 metadata=resolve_provider_metadata(
@@ -381,8 +401,11 @@ class DeepCADResourcesServer(SimpleResourcesServer):
                             "failure_kind": "deepcad:execution",
                             "failure_reason": "Code timed out or did not produce valid solid geometry",
                         }
+                    # The program's user wrote the file and can read it. The image's default user can lack access.
                     check = await sandbox.exec(
-                        "test -f /sandbox/prediction.step && wc -c < /sandbox/prediction.step", timeout_s=10
+                        "test -f /sandbox/prediction.step && wc -c < /sandbox/prediction.step",
+                        timeout_s=10,
+                        **as_user,
                     )
                     if check.error_type:
                         raise RuntimeError(f"Sandbox artifact check failed: {check.error_type}")

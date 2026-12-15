@@ -44,13 +44,18 @@ user, OpenSandbox runs a command as the sandbox default user. The shipped image
 selects `cad`, but another image can select root, and the root seal step
 protects the download only when the program runs as another user.
 `sandbox_user: root` is rejected. The service must run the program as `cad` and
-the seal step as root. Some deployments refuse the switch to root when the image
-user is not root. There, DeepCAD masks each answer that reaches the seal step,
-and a program that fails before that step still counts as a zero. Use a copy of
-the image whose default user is root and that keeps the `cad` user. Before the
-program runs, DeepCAD checks as `sandbox_user` that the user ID is not 0, that
-the user can read the program and the runner, and that it can write `/sandbox`
-and the log. If a check fails, DeepCAD masks the sample.
+the seal step as root. OpenSandbox switches to a named user with `su`. If the
+service runs commands as the image's non-root user, `su` can ask for a password,
+even to switch to that same user. Then the switch fails at the probe, and
+DeepCAD masks the sample before the program runs. Some deployments refuse only
+the switch to root. There, DeepCAD masks each answer that reaches the seal step,
+and a program that fails before that step still counts as a zero. In either
+case, use a copy of the image whose default user is root and that keeps the
+`cad` user, and keep `sandbox_user: cad`.
+
+Before the program runs, DeepCAD checks as `sandbox_user` that the user ID is
+not 0, that the user can read the program and the runner, and that it can write
+`/sandbox` and the log. If a check fails, DeepCAD masks the sample.
 
 Each grading sandbox asks for a deny-all egress policy. Only the deployment can
 enforce it, at the packet level. The provider setting

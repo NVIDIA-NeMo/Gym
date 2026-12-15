@@ -9,6 +9,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -257,35 +258,46 @@ async def test_opensandbox_grading_runs_code_unprivileged_without_egress(server:
     assert result["reward"] == 0.82
     assert factory.call_args.args[1].provider_options == {"network_policy": {"defaultAction": "deny", "egress": []}}
     probe, execution, check, seal = sandbox.exec.call_args_list
-    assert probe.kwargs["user"] == execution.kwargs["user"] == "cad"
-    assert "user" not in check.kwargs and seal.kwargs["user"] == "root"
+    assert probe.kwargs["user"] == execution.kwargs["user"] == check.kwargs["user"] == "cad"
+    assert seal.kwargs["user"] == "root"
 
 
 @pytest.mark.asyncio
 async def test_opensandbox_grading_needs_an_unprivileged_user(server: DeepCADResourcesServer) -> None:
-    server.config.inconclusive_verification_retries = 0
+    # Retries stay on. A configuration error is the same on every attempt, so it gets no retry delay.
+    assert server.config.inconclusive_verification_retries > 0
     server.config.sandbox_provider = {"opensandbox": {}}
-    with patch("resources_servers.deepcad.app.AsyncSandbox") as factory:
+    with (
+        patch("resources_servers.deepcad.app.AsyncSandbox") as factory,
+        patch("resources_servers.deepcad.app.asyncio.sleep", new_callable=AsyncMock) as sleep,
+    ):
         result = await server._evaluate("result=1", "box.step")
     assert result["mask_sample"] and result["failure_kind"] == PROVIDER_UNAVAILABLE
+    assert result["evaluation_completed"] is False
     assert "sandbox_user" in result["failure_reason"]
     factory.assert_not_called()
+    sleep.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("by_name", [False, True], ids=["inline", "named"])
 async def test_opensandbox_grading_needs_network_policy_enforcement(server: DeepCADResourcesServer, by_name) -> None:
-    server.config.inconclusive_verification_retries = 0
+    assert server.config.inconclusive_verification_retries > 0
     block = {"opensandbox": {"networking": {"enforces_network_policy": False}}}
     if by_name:
         server.server_client.global_config_dict = {"sandbox": block}
     server.config.sandbox_provider = "sandbox" if by_name else block
     server.config.sandbox_user = "cad"
-    with patch("resources_servers.deepcad.app.AsyncSandbox") as factory:
+    with (
+        patch("resources_servers.deepcad.app.AsyncSandbox") as factory,
+        patch("resources_servers.deepcad.app.asyncio.sleep", new_callable=AsyncMock) as sleep,
+    ):
         result = await server._evaluate("result=1", "box.step")
     assert result["mask_sample"] and result["failure_kind"] == PROVIDER_UNAVAILABLE
+    assert result["evaluation_completed"] is False
     assert "enforces_network_policy" in result["failure_reason"]
     factory.assert_not_called()
+    sleep.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -311,7 +323,8 @@ async def test_opensandbox_grading_by_name_runs_code_as_the_configured_user(serv
     assert result["reward"] == 0.82
     assert factory.call_args.args[1].provider_options == {"network_policy": {"defaultAction": "deny", "egress": []}}
     probe, execution, check, seal = sandbox.exec.call_args_list
-    assert probe.kwargs["user"] == execution.kwargs["user"] == "builder"
+    assert probe.kwargs["user"] == execution.kwargs["user"] == check.kwargs["user"] == "builder"
+    assert seal.kwargs["user"] == "root"
     assert 'test "$(id -u)" -ne 0' in probe.args[0] and ": > /sandbox/run.log" in probe.args[0]
     assert "test ! -e /sandbox/prediction.step && test ! -L /sandbox/prediction.step" in probe.args[0]
 
@@ -344,12 +357,18 @@ def _run_locally(workspace: Path, command: str, prefix: tuple[str, ...] = ()) ->
     return SandboxExecResult(done.stdout, done.stderr, done.returncode)
 
 
+def _read_only_workspace(workspace: Path) -> None:
+    # A writable log stays, so this case still fails if the probe stops checking the directory.
+    (workspace / "run.log").touch()
+    workspace.chmod(0o555)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "prepare, as_root, masked",
     [
         (lambda workspace: None, False, False),
-        (lambda workspace: workspace.chmod(0o555), False, True),
+        (_read_only_workspace, False, True),
         (lambda workspace: (workspace / "run.log").touch(mode=0o444), False, True),
         (lambda workspace: (workspace / "model.py").chmod(0), False, True),
         (lambda workspace: (workspace / "prediction.step").touch(mode=0o444), False, True),
@@ -363,18 +382,35 @@ async def test_sandbox_user_setup_errors_are_masked_not_scored(
     # The probe and the program's shell run for real here, with /sandbox mapped to a local folder. A setup error
     # must mask the sample. In the program's shell, it counts as a wrong answer.
     if os.geteuid() == 0:
-        pytest.skip("Root ignores file modes")
-    if as_root and not _can_map_root():
-        pytest.skip("Needs an unprivileged user namespace")
-    workspace = tmp_path / "sandbox"
+        # Root ignores file modes, so the file cases run as user ID 65534. The user ID 0 case runs as root.
+        if not as_root and shutil.which("setpriv") is None:
+            pytest.skip("Needs setpriv to run as another user")
+        prefix = () if as_root else ("setpriv", "--reuid=65534", "--regid=65534", "--clear-groups")
+        # The pytest folder is private to root, so the other user gets a folder of its own.
+        base = Path(tempfile.mkdtemp(prefix="deepcad-probe-"))
+        base.chmod(0o755)
+    else:
+        # A user namespace maps this user to user ID 0, like a sandbox_user that names root under another name.
+        if as_root and not _can_map_root():
+            pytest.skip("Needs an unprivileged user namespace")
+        prefix = ("unshare", "--user", "--map-root-user") if as_root else ()
+        base = tmp_path
+    # A stand-in for Python, so that the run needs no access to the test environment.
+    python = base / "python"
+    python.write_text("#!/bin/sh\nexit 0\n")
+    python.chmod(0o755)
+    workspace = base / "sandbox"
     workspace.mkdir()
     (workspace / "model.py").write_text("result = 1\n")
     (workspace / "runner.py").write_text("")
     prepare(workspace)
+    if os.geteuid() == 0 and not as_root:
+        for path in [workspace, *workspace.iterdir()]:
+            os.chown(path, 65534, 65534)
     server.config.inconclusive_verification_retries = 0
     server.config.sandbox_provider = {"opensandbox": {}}
     server.config.sandbox_user = "cad"
-    server.config.sandbox_python = sys.executable
+    server.config.sandbox_python = str(python)
     # The probe and the program run for real. The artifact check and the seal are canned.
     canned = [
         None,
@@ -386,8 +422,7 @@ async def test_sandbox_user_setup_errors_are_masked_not_scored(
     async def run(command: str, **kwargs) -> SandboxExecResult:
         if canned[sandbox.exec.await_count - 1] is not None:
             return canned[sandbox.exec.await_count - 1]
-        # A user namespace maps this user to user ID 0, like a sandbox_user that names root under another name.
-        return _run_locally(workspace, command, ("unshare", "--user", "--map-root-user") if as_root else ())
+        return _run_locally(workspace, command, prefix)
 
     sandbox = AsyncMock()
     sandbox.exec.side_effect = run
@@ -400,6 +435,8 @@ async def test_sandbox_user_setup_errors_are_masked_not_scored(
                 result = await server._evaluate("result = 1", "box.step")
     finally:
         workspace.chmod(0o755)
+        if base != tmp_path:
+            shutil.rmtree(base)
     if masked:
         assert result["mask_sample"] and result["failure_kind"] == PROVIDER_UNAVAILABLE
         assert "Sandbox user cad" in result["failure_reason"]
@@ -407,6 +444,7 @@ async def test_sandbox_user_setup_errors_are_masked_not_scored(
         assert sandbox.exec.await_count == 1
     else:
         assert result["reward"] == 0.82 and not result.get("mask_sample", False)
+        assert sandbox.exec.await_count == 4
 
 
 @pytest.mark.asyncio
