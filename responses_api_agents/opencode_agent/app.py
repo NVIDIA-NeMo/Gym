@@ -1419,6 +1419,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                         clock_domain=f"opencode-wall:{uuid4().hex}",
                         agent_instance=f"opencode-agent:{uuid4().hex}",
                         observation_schema_version="2.0",
+                        ended_at_time_limit=timed_out,
                     )
                 except Exception:
                     LOG.exception("failed to read OpenCode session artifact")
