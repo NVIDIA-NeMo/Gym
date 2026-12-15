@@ -324,6 +324,61 @@ async def test_a_spent_judge_key_is_a_provider_stop_without_retries(example_rows
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("spent_check", ["answer_check", "explanation_quality_check"])
+async def test_a_spent_judge_key_is_a_provider_stop_when_the_other_check_failed_first(
+    example_rows, spent_check: str
+) -> None:
+    """The other check's HTTP 500 fails first; the spent key's stop still reaches judge_failsafe."""
+    from aiohttp import ClientResponseError
+
+    from nemo_gym.core import NgFailureEvent
+
+    other_check_failed = asyncio.Event()
+
+    async def post(**kwargs):
+        if spent_check in kwargs["json"].response_format["json_schema"]["name"]:
+            await other_check_failed.wait()
+            spent = ClientResponseError(request_info=MagicMock(), history=(), status=429)
+            spent.response_content = b'{"error": {"code": "insufficient_quota", "message": "Quota exceeded."}}'
+            raise spent
+        other_check_failed.set()
+        raise ClientResponseError(request_info=MagicMock(), history=(), status=500)
+
+    server, post_mock = make_server(post)
+    request = make_request(example_rows[0], "It cannot be determined.")
+    with pytest.raises(NgFailureEvent) as raised:
+        await server.verify(request)
+    assert raised.value.failure_kind == "provider_quota_exhausted"
+    assert post_mock.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_verify_cancels_both_checks_and_stays_cancelled(example_rows) -> None:
+    started = 0
+    both_started = asyncio.Event()
+    cancelled_checks = 0
+
+    async def post(**kwargs):
+        nonlocal started, cancelled_checks
+        started += 1
+        if started == 2:
+            both_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled_checks += 1
+            raise
+
+    server, _ = make_server(post)
+    verify = asyncio.create_task(server.verify(make_request(example_rows[0], "It cannot be determined.")))
+    await both_started.wait()
+    verify.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await verify
+    assert cancelled_checks == 2
+
+
+@pytest.mark.asyncio
 async def test_unresponsive_internal_judge_is_bounded_by_timeout(example_rows) -> None:
     never = asyncio.Event()
 
