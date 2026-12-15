@@ -16,6 +16,7 @@ from environment_servers.swe_together.app import SWETEnvironmentServer
 from environment_servers.swe_together.evaluation import JudgeMeasurementError
 from environment_servers.swe_together.tests.test_environment import activation, server, state
 from nemo_gym.config import AggregateMetricsRequest
+from nemo_gym.core import accepted_evaluation_exclusion
 from nemo_gym.trajectory import VerifierInvocation
 
 
@@ -276,6 +277,53 @@ async def test_reverification_aggregates_the_rejudged_reply_by_its_task(tmp_path
 
     assert reply["task_id"] == "task"
     assert metrics.agent_metrics["graded"] == 1 and metrics.agent_metrics["MeanJudge"] == 0.9
+
+
+@pytest.mark.asyncio
+async def test_a_rejudged_reply_carries_the_episodes_interaction_metrics(tmp_path, monkeypatch):
+    # Reverification writes the reply as the row, so the aggregate must still count the episode's measurements.
+    episode, body = saved_episode(tmp_path)
+    saved = {"n_simulator_messages": 2, "user_correction": 1.0, "intent_coverage": {"overall_score": 0.5}}
+    (episode / "interaction.json").write_text(json.dumps(saved))
+    environment, _ = rejudge_server(tmp_path, monkeypatch, judge=AsyncMock(return_value={"judge_score": 0.9}))
+    other = {"task_id": "task", "_ng_task_index": 1, "reward": 1.0, "judge_score": 0.8, "user_correction": 0.0}
+    other["intent_coverage"] = {"overall_score": 1.0}
+
+    reply = await environment.verify(body)
+    metrics = await environment.aggregate_metrics(AggregateMetricsRequest(verify_responses=[other, reply]))
+
+    assert {key: reply[key] for key in saved} == saved
+    assert metrics.agent_metrics["tagged_episodes"] == 2 and metrics.agent_metrics["user_correction"] == 0.5
+    assert metrics.agent_metrics["coverage_episodes"] == 2 and metrics.agent_metrics["intent_coverage"] == 0.75
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("accept", [True, False], ids=["accepted", "not_accepted"])
+async def test_a_rejudged_refusal_follows_the_refusal_policy_as_in_the_episode(tmp_path, monkeypatch, accept):
+    episode, body = saved_episode(tmp_path)
+    refusal = JudgeMeasurementError("judge_refused", "the judge refused to grade")
+    environment, calls = rejudge_server(
+        tmp_path, monkeypatch, judge=AsyncMock(side_effect=refusal), accept_judge_refusals=accept
+    )
+
+    result = await environment.verify(body)
+
+    invocation = VerifierInvocation.model_validate(result["ng_verifier_invocations"][0])
+    if accept:
+        assert accepted_evaluation_exclusion(result).policy == "swe_together.accept_judge_refusals"
+        assert "_ng_failure_class" not in result and "_ng_failure_id" not in result
+        # The kept archive is the retained submission a later re-grade reads.
+        assert result["retained_submission"] == MANIFEST | {"archive": "submission/state.tar.gz"}
+        regrade = json.loads((episode / "regrade-task.json").read_text())
+        assert regrade["submission"] == result["retained_submission"] and regrade["task"]["task_id"] == "task"
+        assert invocation.status == "incomplete" and invocation.failure_kind is None
+    else:
+        assert result["failure_kind"] == app.JUDGE_FAILED and result["_ng_failure_id"]
+        assert "evaluation_exclusion" not in result and not (episode / "regrade-task.json").exists()
+        assert invocation.status == "failed"
+    calls.stop.assert_awaited_once()
+    calls.runtime.release.assert_awaited_once()
+    calls.access.revoke.assert_awaited_once()
 
 
 @pytest.mark.asyncio

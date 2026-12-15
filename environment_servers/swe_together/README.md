@@ -155,7 +155,9 @@ checks the archive against its manifest, seals it into a fresh session, restores
 on a fresh judge sandbox of the pinned image, leases the episode's saved dependency
 policy again, and runs the same judge on the saved `final.patch`. Its files go to a
 `rejudge-<id>` folder beside the first judge's. Interaction metrics are not
-measured again; the settled row keeps the saved ones. An episode without a kept
+measured again; the reply carries the episode's saved `interaction.json`. With
+`accept_judge_refusals`, a judge that refuses again excludes the row as in the
+episode, and the episode's `regrade-task.json` names the kept archive. An episode without a kept
 archive, such as one whose freeze failed or one collected before this change, fails
 again as a judge failure (`submission_not_kept`). A re-judge that fails again, the
 end-of-run pass included, spends one attempt of the rollout's cap

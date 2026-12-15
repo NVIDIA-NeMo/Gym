@@ -893,33 +893,13 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
                     result["retained_submission"] = await state.runtime.retain_submission(
                         state.session_id, state.directory / "submission"
                     )
-                (state.directory / "regrade-task.json").write_text(
-                    json.dumps(
-                        {
-                            "source_revision": SOURCE_REVISION,
-                            "task": state.task.model_dump(mode="json"),
-                            "scoring_profile": self.config.scoring_profile,
-                            "protocol_profile": self.config.protocol_profile,
-                            "submission": result["retained_submission"],
-                        },
-                        indent=2,
-                    )
-                )
+                self._accept_judge_refusal(state.task, result, state.directory)
             except Exception as error:
                 LOGGER.exception("SWE-Together could not retain the refused submission")
                 result.update(
                     judge_failure_cause="submission_retention_failed",
                     refusal_retention_error=f"{type(error).__name__}: {error}",
                 )
-            else:
-                result["evaluation_exclusion"] = EvaluationExclusion(
-                    reason="judge_refused", policy="swe_together.accept_judge_refusals"
-                ).model_dump()
-                result["failure_kind"] = None
-                result.pop("_ng_failure_class")
-                result.pop("_ng_failure_judge_error")
-                for key in FailureReportRow.KEYS:
-                    result.pop(key, None)
         (state.directory / "auxiliary-model-calls.json").write_text(
             json.dumps({"simulator": state.simulator_model.calls, "interaction": auxiliary.calls}, indent=2)
         )
@@ -996,6 +976,29 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
             **FailureReportRow.fields(report_for_current_request(failure)),
         )
 
+    def _accept_judge_refusal(self, task: TaskData, result: dict, episode: Path) -> None:
+        """Exclude a refused answer from the score, once ``result["retained_submission"]`` holds its archive."""
+        (episode / "regrade-task.json").write_text(
+            json.dumps(
+                {
+                    "source_revision": SOURCE_REVISION,
+                    "task": task.model_dump(mode="json"),
+                    "scoring_profile": self.config.scoring_profile,
+                    "protocol_profile": self.config.protocol_profile,
+                    "submission": result["retained_submission"],
+                },
+                indent=2,
+            )
+        )
+        result["evaluation_exclusion"] = EvaluationExclusion(
+            reason="judge_refused", policy="swe_together.accept_judge_refusals"
+        ).model_dump()
+        result["failure_kind"] = None
+        result.pop("_ng_failure_class")
+        result.pop("_ng_failure_judge_error")
+        for key in FailureReportRow.KEYS:
+            result.pop(key, None)
+
     async def _keep_submission(self, state: Episode, manifest: dict, result: dict) -> None:
         """Keep the sealed archive with the run, so judge-only recovery can judge this answer again (``verify``)."""
         target = state.directory / "submission" / KEPT_ARCHIVE
@@ -1015,7 +1018,8 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
 
         The judge runs as in the episode, on a fresh judge sandbox of the pinned image restored from the kept archive.
         Its files go to a ``rejudge-<id>`` folder beside the first judge's. Interaction metrics are not measured
-        again: the saved row keeps them. An episode that kept no archive fails again as a judge failure.
+        again: the reply carries the episode's saved ones. A refusal follows ``accept_judge_refusals`` as in the
+        episode. An episode that kept no archive fails again as a judge failure.
         """
         task = TaskData.model_validate({key: body[key] for key in TaskData.model_fields if key in body})
         episode = Path(body["artifact_directory"])
@@ -1040,6 +1044,9 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
             "judge_score": None,
             "rejudge_artifact_directory": str(state.directory),
         }
+        # Reverification writes this reply as the row, so it carries the episode's interaction metrics.
+        if (episode / "interaction.json").is_file():
+            result |= json.loads((episode / "interaction.json").read_text())
         invocation = VerifierInvocation(invocation_id=f"verify-{uuid4().hex}")
         # The grading clock starts once an episode slot is free: waiting for one is no grading timeout.
         grading = asyncio.timeout(None)
@@ -1086,7 +1093,13 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
             invocation.status = "completed"
         except Exception as error:
             self._judge_failed(error, result, grading)
-            invocation.status, invocation.failure_kind = "failed", JUDGE_FAILED
+            if self.config.accept_judge_refusals and result["judge_failure_cause"] == "judge_refused":
+                # The refused answer is the kept archive, checked against its manifest before the judge ran.
+                result["retained_submission"] = {**manifest, "archive": f"submission/{KEPT_ARCHIVE}"}
+                self._accept_judge_refusal(task, result, episode)
+                invocation.status = "incomplete"
+            else:
+                invocation.status, invocation.failure_kind = "failed", JUDGE_FAILED
         result["rejudge_cleanup_receipts"] = state.cleanup_receipts
         if cleanup is not None and cleanup.failure_report.events:
             # A cleanup that failed leaves the grade as it is, and the reply still names it.

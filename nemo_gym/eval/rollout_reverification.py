@@ -83,6 +83,7 @@ from nemo_gym.rollouts.rollout_records import (
     REJUDGED_FAILURE_ID_KEY,
     RUN_ID_KEY,
     coverage_path_for,
+    is_accepted_exclusion,
     is_parsed_judge_abstention,
     journal_path_for,
     logical_rollout_id,
@@ -1789,7 +1790,9 @@ def _validate_rescored_completion(result: object) -> None:
 
 
 def _ungraded_reverification(result: Dict[str, Any]) -> bool:
-    """Whether the re-verification returned neither a usable grade nor a parsed abstention."""
+    """Whether the re-verification returned neither a usable grade, a parsed abstention nor an accepted exclusion."""
+    if is_accepted_exclusion(result):
+        return False
     reward = result.get("reward")
     return (
         result.get(NG_FAILURE_CLASS_KEY) is not None
