@@ -242,6 +242,7 @@ from nemo_gym.utils.task_ids import (
     task_selection_record,
 )
 from nemo_gym.utils.tqdm import tqdm
+from nemo_gym.verification.judge import JUDGE_PROVIDER_STOP_KINDS
 
 
 if TYPE_CHECKING:
@@ -758,12 +759,14 @@ def _episode_record(response: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(result, Mapping):
         raise ValueError(f"environment server reply for task {task_id!r} carries a non-object result: {result!r}")
     # judge_failsafe is a built-in producer of these legacy markers and of a diagnostic failure report.
-    # Accept them only on its declared failure form: the judge_failed class with a judge kind.
+    # Accept them only on its declared failure form: the judge_failed class with a judge kind or a judge provider stop.
     # Other collector-owned keys remain forbidden.
     kind = result.get("failure_kind")
     judge_markers = (
         {NG_FAILURE_CLASS_KEY, NG_FAILURE_JUDGE_ERROR_KEY, *NG_FAILURE_REPORT_KEYS}
-        if result.get(NG_FAILURE_CLASS_KEY) == JUDGE_FAILED and isinstance(kind, str) and kind.startswith("judge_")
+        if result.get(NG_FAILURE_CLASS_KEY) == JUDGE_FAILED
+        and isinstance(kind, str)
+        and (kind.startswith("judge_") or kind in JUDGE_PROVIDER_STOP_KINDS)
         else set()
     )
     # A producer that settles its rollout as a final zero marks it explicitly: a registered failure class, final,
@@ -2131,7 +2134,7 @@ def _protocol_violation_stop(server: str, answered: int) -> IncompleteEvaluation
 
 
 def _quota_exhausted_stop(failures: Iterable[Mapping[str, Any]]) -> IncompleteEvaluationError | None:
-    """The end of a run whose grading provider's quota is exhausted: nothing can be graded until it resets."""
+    """The end of a run a spent quota stopped: the model provider's for an unanswered task, else the grader's."""
     exhausted = [row for row in failures if _status_failure_kind(row) == PROVIDER_QUOTA_EXHAUSTED]
     if not exhausted:
         return None
@@ -2150,6 +2153,30 @@ def _quota_exhausted_stop(failures: Iterable[Mapping[str, Any]]) -> IncompleteEv
         "gym eval resubmit --recover (re-judges the saved answers, no model calls).",
         retryable=False,
         failure_kind=PROVIDER_QUOTA_EXHAUSTED,
+    )
+
+
+def _saved_quota_stop(store: RolloutStore) -> IncompleteEvaluationError | None:
+    """The quota stop of a run that got no quota refusal itself, read from the failures it resumed with.
+
+    A rollout the model provider refused runs again only while it has attempts left, whatever the provider's state
+    now: when only such rollouts remain and each used every attempt, the stop names that and its remedy.
+    """
+    remaining, spent = [], 0
+    for row in store.iter_failures():
+        if _status_failure_kind(row) != PROVIDER_QUOTA_EXHAUSTED:
+            continue
+        if is_unanswered_agent_quota_failure(row) and store.attempt_count(row) >= store.attempt_cap:
+            spent += 1
+        else:
+            remaining.append(row)
+    if remaining or not spent:
+        return _quota_exhausted_stop(remaining)
+    return IncompleteEvaluationError(
+        f"EVAL STOPPED: {spent} rollout(s) the model provider refused for a spent quota ({PROVIDER_QUOTA_EXHAUSTED}) "
+        f"used every attempt (max_rollout_attempts={store.attempt_cap}), so a resume runs nothing for them. "
+        "Once quota is restored, continue with gym eval resubmit --recover --extend-attempts 1.",
+        retryable=False,
     )
 
 
@@ -5219,7 +5246,15 @@ executions → not run again (left to recovery)
             provider_stop = None
             denied_in_a_row: list[int] = []
             while (future := next(pending_results, None)) is not None:
-                completed = await future
+                try:
+                    completed = await future
+                except InvalidRolloutResult as error:
+                    # With sidecar routing off a malformed reply raises here; once a quota stop drains its siblings
+                    # it must not cost their saved results or the stop itself.
+                    if quota_stop is None:
+                        raise
+                    logger.warning("Invalid rollout result while draining after a quota stop: %s", error)
+                    continue
                 row, result, rollout_latency_ms = completed.row, completed.result, completed.rollout_latency_ms
                 if _materialized_taskset(row) is not None and _is_episode_response(result):
                     result = _native_episode_record(row, result)
@@ -5623,9 +5658,7 @@ executions → not run again (left to recovery)
                 else ""
             )
             stop = await asyncio.to_thread(
-                lambda: (
-                    _credentials_rejected_stop(store.iter_failures()) or _quota_exhausted_stop(store.iter_failures())
-                )
+                lambda: _credentials_rejected_stop(store.iter_failures()) or _saved_quota_stop(store)
             )
             if stop is not None:
                 raise stop
@@ -5677,9 +5710,7 @@ executions → not run again (left to recovery)
         rejection: Optional[BaseException] = None
         if config.require_complete:
             rejection = await asyncio.to_thread(
-                lambda: (
-                    _credentials_rejected_stop(store.iter_failures()) or _quota_exhausted_stop(store.iter_failures())
-                )
+                lambda: _credentials_rejected_stop(store.iter_failures()) or _saved_quota_stop(store)
             )
         provider_stop = rejection is not None
         if rejection is None:

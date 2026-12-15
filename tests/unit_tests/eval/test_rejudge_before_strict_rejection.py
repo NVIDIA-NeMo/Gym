@@ -405,3 +405,95 @@ def test_a_strict_run_keeps_the_collections_provider_stop_after_the_saved_answer
         assert "quota is exhausted (provider_quota_exhausted)" in str(raised.value)
     else:
         assert "denied access (HTTP 403)" in str(raised.value) and "Fix the key" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("refused_by", "pass_grades"),
+    [
+        pytest.param("agent", False, id="model-key-spent"),
+        pytest.param("judge", False, id="judge-key-spent"),
+        pytest.param("judge", True, id="judge-key-graded-by-the-pass"),
+    ],
+)
+def test_a_strict_run_keeps_the_collections_quota_stop_after_the_saved_answer_pass(
+    tmp_path, monkeypatch, refused_by, pass_grades
+) -> None:
+    """One task refused for a spent key and two never sent: the strict run still stops with exit 76, the quota reason
+    and its kind for the chain guard, whatever the pass grades. The two untouched tasks alone would make it exit 75."""
+    import orjson
+
+    import nemo_gym.rollouts.rollout_collection as collection
+    from nemo_gym.core.failure_transport import FailureReportRow
+    from nemo_gym.core.typed_exceptions import failure_report_for
+    from nemo_gym.eval.recovery.markers import DRIVER_FAILURE_ENV, record_failure_kind
+    from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig
+    from nemo_gym.verification.judge import judge_provider_stopped
+    from tests.unit_tests.rollouts.test_rollout_collection import AsyncMock, FakeResponse, install_fake_server_client
+
+    if refused_by == "agent":
+        refused = {
+            "_ng_failure_class": "provider_quota_exhausted",
+            "_ng_failure_kind": "provider_quota_exhausted",
+            "_ng_failure_stage": "agent",
+            "_ng_failure_message": "Model HTTP 429: insufficient_quota",
+        }
+    else:
+        stop = judge_provider_stopped(
+            "grading quota exhausted", failure_kind="provider_quota_exhausted", operation="judge.request"
+        )
+        refused = FailureReportRow.fields(failure_report_for(stop)) | {
+            "_ng_failure_class": "judge_failed",
+            "failure_kind": "provider_quota_exhausted",
+            "failure_reason": "grading quota exhausted",
+            "mask_sample": True,
+            "reward": 0.0,
+            "response": ANSWER,
+        }
+    monkeypatch.setattr(collection, "get_global_config_dict", lambda: {})
+    input_fpath = tmp_path / "input.jsonl"
+    input_fpath.write_text(
+        "".join(
+            orjson.dumps(
+                {"responses_create_params": {"input": []}, "agent_ref": {"name": "my_agent"}, "x": i}
+            ).decode()
+            + "\n"
+            for i in range(3)
+        )
+    )
+    output = tmp_path / "rollouts.jsonl"
+    run_config = {
+        "input_jsonl_fpath": str(input_fpath),
+        "output_jsonl_fpath": str(output),
+        "route_failures_to_sidecar": True,
+        "disable_health_check": True,
+        "disable_aggregation": True,
+        "require_complete": True,
+        "num_samples_in_parallel": 1,
+    }
+    calls = []
+
+    async def post(**kwargs):
+        calls.append(kwargs["json"])
+        return FakeResponse(200, refused)
+
+    install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+
+    async def saved_answer_pass(self, config):
+        if pass_grades:
+            for failure in RolloutStore.read(output, import_legacy=False).failures():
+                _settle(output, failure, 1.0)
+
+    monkeypatch.setattr(rollout_reverification.RolloutReverificationHelper, "run_from_config", saved_answer_pass)
+    marker = tmp_path / ".gym_driver_failure.1"
+    monkeypatch.setenv(DRIVER_FAILURE_ENV, str(marker))
+
+    with pytest.raises(IncompleteEvaluationError) as raised:
+        eval_cli._collect_and_rejudge(
+            collection.RolloutCollectionHelper(), RolloutCollectionConfig(**run_config), run_config, output
+        )
+    record_failure_kind(raised.value)  # what the CLI's exit handler leaves for the next segment's guard
+
+    assert len(calls) == 1 and RolloutStore.read(output, import_legacy=False).coverage()["retryable"] > 0
+    assert raised.value.exit_code == 76 and raised.value.failure_kind == "provider_quota_exhausted"
+    assert "quota is exhausted (provider_quota_exhausted)" in str(raised.value)
+    assert marker.read_text() == "provider_quota_exhausted\n"
