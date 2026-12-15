@@ -119,7 +119,9 @@ jobs:
         env:
           HARNESS: ${{ matrix.harness }}
         run: |
-          .venv/bin/python -m pytest -o addopts= --import-mode=importlib -q \
+          # The largest adapter suites take more than five minutes on one worker. Idle workers
+          # take queued tests, so one file's slow tests do not wait behind each other.
+          .venv/bin/python -m pytest -o addopts= --import-mode=importlib -q -n 4 --dist=worksteal \
             scripts/harness_conformance/tests tests/unit_tests/tooling/test_check_suite_artifacts.py \
             tests/unit_tests/rollouts/harness_capabilities \
             "responses_api_agents/${HARNESS}_agent/tests" 2>&1 | tee "$RESULTS/tests.log"
