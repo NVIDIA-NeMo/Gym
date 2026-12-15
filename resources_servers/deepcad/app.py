@@ -343,7 +343,12 @@ class DeepCADResourcesServer(SimpleResourcesServer):
                     await sandbox.start()
                     python = shlex.quote(self.config.sandbox_python)
                     as_user = {"user": self.config.sandbox_user} if self.config.sandbox_user else {}
-                    probe_command = f"{python} -c 'import cadquery'"
+                    # An image can ship an old output. CadQuery does not report a failed overwrite, so a program that
+                    # cannot replace that file has the old shape graded as its answer.
+                    probe_command = (
+                        "test ! -e /sandbox/prediction.step && test ! -L /sandbox/prediction.step && "
+                        f"{python} -c 'import cadquery'"
+                    )
                     if as_user:
                         # Find setup errors here, where they mask the sample. In the program's shell they count as a
                         # wrong answer. A program that runs as root can also change the sealed copy.
@@ -355,10 +360,12 @@ class DeepCADResourcesServer(SimpleResourcesServer):
                     if probe.return_code or probe.error_type:
                         if as_user:
                             raise RuntimeError(
-                                f"Sandbox user {self.config.sandbox_user} is root, cannot read the program or write "
-                                "/sandbox/run.log, or cannot import CadQuery"
+                                f"Sandbox user {self.config.sandbox_user} is root, cannot read the program, write "
+                                "/sandbox/run.log or import CadQuery, or the image already has /sandbox/prediction.step"
                             )
-                        raise RuntimeError("Sandbox image cannot import CadQuery")
+                        raise RuntimeError(
+                            "Sandbox image cannot import CadQuery or already has /sandbox/prediction.step"
+                        )
                     preload_flag = " --preload-cq" if self.config.preload_cq else ""
                     execution_deadline = time.monotonic() + self.config.execution_timeout_s
                     execution = await sandbox.exec(

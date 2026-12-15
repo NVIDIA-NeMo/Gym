@@ -31,19 +31,26 @@ directory are rejected.
 
 The execution sandbox has no network and receives only the submitted program
 and runner. It receives no reference geometry. Host scoring dependencies must
-also be installed separately from the sandbox image.
+also be installed separately from the sandbox image. A custom image must not
+contain `/sandbox/prediction.step`. CadQuery does not report a failed overwrite,
+so the old shape gets graded when the program cannot replace that file. DeepCAD
+masks the sample if the path exists, or is a symbolic link, before the program
+runs.
 
 To grade in OpenSandbox, point `sandbox_provider` at an OpenSandbox block and
 push the [image](Dockerfile) to a registry that the service can pull. Set
-`sandbox_user: cad` too. OpenSandbox runs commands as root by default, and the
-root seal step protects the download only when the program runs as another
-user. `sandbox_user: root` is rejected. The service must run the program as
-`cad` and the seal step as root. Some deployments refuse the switch to root when
-the image user is not root, and then DeepCAD masks every sample. There, use a
-copy of the image whose default user is root and that keeps the `cad` user.
-Before the program runs, DeepCAD checks as `sandbox_user` that the user ID is
-not 0, that the user can read the program and the runner, and that it can write
-`/sandbox` and the log. If a check fails, DeepCAD masks the sample.
+`sandbox_user: cad` too. DeepCAD refuses OpenSandbox grading without it. With no
+user, OpenSandbox runs a command as the sandbox default user. The shipped image
+selects `cad`, but another image can select root, and the root seal step
+protects the download only when the program runs as another user.
+`sandbox_user: root` is rejected. The service must run the program as `cad` and
+the seal step as root. Some deployments refuse the switch to root when the image
+user is not root. There, DeepCAD masks each answer that reaches the seal step,
+and a program that fails before that step still counts as a zero. Use a copy of
+the image whose default user is root and that keeps the `cad` user. Before the
+program runs, DeepCAD checks as `sandbox_user` that the user ID is not 0, that
+the user can read the program and the runner, and that it can write `/sandbox`
+and the log. If a check fails, DeepCAD masks the sample.
 
 Each grading sandbox asks for a deny-all egress policy. Only the deployment can
 enforce it, at the packet level. The provider setting

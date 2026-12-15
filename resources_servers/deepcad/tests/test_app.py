@@ -5,6 +5,8 @@ import asyncio
 import json
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -311,6 +313,7 @@ async def test_opensandbox_grading_by_name_runs_code_as_the_configured_user(serv
     probe, execution, check, seal = sandbox.exec.call_args_list
     assert probe.kwargs["user"] == execution.kwargs["user"] == "builder"
     assert 'test "$(id -u)" -ne 0' in probe.args[0] and ": > /sandbox/run.log" in probe.args[0]
+    assert "test ! -e /sandbox/prediction.step && test ! -L /sandbox/prediction.step" in probe.args[0]
 
 
 def test_sandbox_user_cannot_be_root(tmp_path: Path) -> None:
@@ -333,6 +336,14 @@ def _can_map_root() -> bool:
         return False
 
 
+def _run_locally(workspace: Path, command: str, prefix: tuple[str, ...] = ()) -> SandboxExecResult:
+    # Run a sandbox command with /sandbox mapped to a local folder. The folder is quoted, because a pytest base
+    # folder can contain spaces.
+    local = re.sub(r"(?<![\w/.-])/sandbox", lambda match: shlex.quote(str(workspace)), command)
+    done = subprocess.run([*prefix, "sh", "-c", local], capture_output=True, text=True, timeout=120)
+    return SandboxExecResult(done.stdout, done.stderr, done.returncode)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "prepare, as_root, masked",
@@ -341,9 +352,10 @@ def _can_map_root() -> bool:
         (lambda workspace: workspace.chmod(0o555), False, True),
         (lambda workspace: (workspace / "run.log").touch(mode=0o444), False, True),
         (lambda workspace: (workspace / "model.py").chmod(0), False, True),
+        (lambda workspace: (workspace / "prediction.step").touch(mode=0o444), False, True),
         (lambda workspace: None, True, True),
     ],
-    ids=["usable", "read-only-workspace", "read-only-log", "unreadable-program", "user-id-0"],
+    ids=["usable", "read-only-workspace", "read-only-log", "unreadable-program", "old-output", "user-id-0"],
 )
 async def test_sandbox_user_setup_errors_are_masked_not_scored(
     server: DeepCADResourcesServer, tmp_path: Path, prepare, as_root, masked
@@ -375,10 +387,7 @@ async def test_sandbox_user_setup_errors_are_masked_not_scored(
         if canned[sandbox.exec.await_count - 1] is not None:
             return canned[sandbox.exec.await_count - 1]
         # A user namespace maps this user to user ID 0, like a sandbox_user that names root under another name.
-        prefix = ["unshare", "--user", "--map-root-user"] if as_root else []
-        local = re.sub(r"(?<![\w/.-])/sandbox", str(workspace), command)
-        done = subprocess.run([*prefix, "sh", "-c", local], capture_output=True, text=True, timeout=120)
-        return SandboxExecResult(done.stdout, done.stderr, done.returncode)
+        return _run_locally(workspace, command, ("unshare", "--user", "--map-root-user") if as_root else ())
 
     sandbox = AsyncMock()
     sandbox.exec.side_effect = run
@@ -398,6 +407,62 @@ async def test_sandbox_user_setup_errors_are_masked_not_scored(
         assert sandbox.exec.await_count == 1
     else:
         assert result["reward"] == 0.82 and not result.get("mask_sample", False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "program, old_output, reward",
+    [
+        ((1, 2, 3), None, 1.0),
+        ((1, 1, 1), None, 2 / 9),
+        ((1, 1, 1), (1, 2, 3), None),
+        ((1, 2, 3), (1, 1, 1), None),
+        ((1, 1, 1), "link", None),
+    ],
+    ids=["right-box", "wrong-cube", "wrong-cube-over-old-right-box", "right-box-over-old-cube", "old-link"],
+)
+async def test_an_old_output_in_the_image_is_masked_not_graded(
+    server: DeepCADResourcesServer, tmp_path: Path, program, old_output, reward
+) -> None:
+    # The probe, the program and the size check run for real, with /sandbox mapped to a local folder, and the host
+    # scores the downloaded file. The root seal step is canned and passes the program's file through. The reference
+    # is a 1 x 2 x 3 box. A file that the program cannot replace stays in place, and CadQuery does not report it.
+    workspace = tmp_path / "sandbox"
+    workspace.mkdir()
+    code = f"import cadquery as cq\nresult = cq.Workplane('XY').box{program}\n"
+    (workspace / "model.py").write_text(code)
+    runner = (Path(__file__).resolve().parents[1] / "runner.py").read_text()
+    (workspace / "runner.py").write_text(runner.replace("/sandbox", str(workspace)))
+    output = workspace / "prediction.step"
+    if old_output == "link":
+        output.symlink_to(tmp_path / "missing.step")
+    elif old_output:
+        cq.exporters.export(cq.Workplane("XY").box(*old_output), str(output))
+        output.chmod(0o444)
+    server.config.inconclusive_verification_retries = 0
+    server.config.sandbox_python = sys.executable
+
+    async def run(command: str, **kwargs) -> SandboxExecResult:
+        if kwargs.get("user") == "root":
+            return SandboxExecResult('{"path":"/tmp/deepcad-sealed-test/prediction.step"}', "", 0)
+        return _run_locally(workspace, command)
+
+    sandbox = AsyncMock()
+    sandbox.exec.side_effect = run
+    sandbox.download.side_effect = lambda source, destination: shutil.copyfile(output, destination)
+    context = MagicMock()
+    context.__aenter__ = AsyncMock(return_value=sandbox)
+    context.__aexit__ = AsyncMock(return_value=False)
+    with patch("resources_servers.deepcad.app.AsyncSandbox", return_value=context):
+        result = await server._evaluate(code, "box.step")
+    if reward is None:
+        assert result["mask_sample"] and result["failure_kind"] == PROVIDER_UNAVAILABLE
+        assert "already has /sandbox/prediction.step" in result["failure_reason"]
+        # The program never ran.
+        assert sandbox.exec.await_count == 1
+    else:
+        assert result["reward"] == pytest.approx(reward, abs=1e-4) and not result.get("mask_sample", False)
+        assert sandbox.exec.await_count == 4
 
 
 @pytest.mark.asyncio
