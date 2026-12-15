@@ -485,6 +485,7 @@ codex_agent:
 - `timeout`: per-request wall-clock seconds
 - `model_context_window`: optional served context window for Codex's context accounting
 - `model_auto_compact_token_limit`: optional compaction threshold, at most 90% of an explicit context window
+- `tool_output_token_limit` sets the token budget for each tool result in Codex history, including sandbox sessions. Omit it to keep the Codex default. Individual tool calls can still request less.
 - `system_prompt`: inserted as a `developer` role message via Codex's `developer_instructions` config. The data's system message (if any) is appended after this
 - `reasoning_effort`: passed as `model_reasoning_effort` (e.g. `low`, `medium`, `high`)
 - `codex_version`: **required** — npm version pinned on auto-install. Every config must pin an explicit version so runs are reproducible and cannot silently drift as new Codex releases land; version bumps become explicit, tested changes

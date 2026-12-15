@@ -130,6 +130,21 @@ create an agent-owned sandbox; it is destroyed on close. Verifiers that inspect
 task files must use a Resources-owned sandbox. Missing access and provider is an
 error, never a fallback to local execution.
 
+An EnvironmentServer can stop a run in flight with `POST /rollouts/{rollout_id}/stop`,
+as `single_agent_turn` does with `end_on_task_state` once the episode's task has ended.
+The supervisor ends OpenCode as at its time limit, and the reply is built from what
+OpenCode saved, as for a timeout, with `metadata.ng_rollout_stop` recording the stop;
+a stop that says the task has ended (`"completed": true`) answers `status: completed`.
+As at the time limit, a step the stop cut short (at a task's end, the step whose tool
+call ended it) has no stored usage, so the reply has none (see `model_call_usage_unavailable`
+below). A stop before OpenCode saved anything, or before its launch, answers with no output;
+a saved conversation that cannot be copied out of the sandbox fails the capture instead.
+With [partial-rollout checkpoints](#partial-rollout-checkpoints), a launch that a
+checkpoint stopped is not relaunched after a rollout stop: its output is the reply. That
+holds for a stop that arrives once the launch has ended, while the checkpoint holds the
+activation or while the relaunch is prepared or stages its files; such a stop answers
+`"stopped": true`.
+
 `network_access: model_only` limits an agent-owned sandbox's egress to the model
 server's host; `model_and_tools` also allows the host of each MCP grant. Each
 allowed host is open on every port. The OpenSandbox policy is set when the sandbox
@@ -154,11 +169,16 @@ apt-get or apk when running as root; otherwise preinstall it.
 Online installation needs GitHub access, curl, tar, gzip and a Debian or RHEL CA
 bundle, and `sha256sum` for a release whose digests are pinned (`OPENCODE_RELEASE_SHA256` in `runtime.py`: 1.17.11,
 1.19.6, 2.2.7 and 2.3.2), which setup does not install. Missing required packages are installed with apt-get or apk as root;
-non-root images must preinstall them. OpenCode's grep and glob tools need `rg`:
-setup tries apt-get or apk as root and fails if `rg` is still missing, since those
-tools would otherwise fail inside the trajectory with no failure recorded. Preinstall
-it, pin one (see [Owner extensions](#owner-extensions)), or set
-`sandbox_ripgrep_download: true` to let OpenCode download ripgrep on demand, which
+non-root images must preinstall them. OpenCode's grep and glob tools need `rg`, and
+would otherwise fail inside the trajectory with no failure recorded. Setup runs
+`rg --version` on the task `PATH` and keeps a working `rg`. Without one, the agent
+server downloads ripgrep 15.1.0 on its own host (`x86_64` and `aarch64`), checks the
+release archive against its pinned SHA-256, caches it under
+`~/.cache/nemo_gym/opencode/ripgrep`, and uploads the executable, which is then staged
+like a pinned rg (see [Owner extensions](#owner-extensions)); a sandbox without network
+still gets one (`sandbox_ripgrep_upload`, on by default). With the upload off, setup tries
+apt-get or apk as root and fails if `rg` is still missing, unless
+`sandbox_ripgrep_download: true` lets OpenCode download ripgrep on demand, which
 needs GitHub access from the sandbox. Cached matching OpenCode runtimes need no
 runtime download. A pinned binary is never downloaded. Task dependencies are preserved.
 
@@ -393,6 +413,22 @@ sessions refuse `reasoning_effort`, `interleaved_reasoning_field`, `output_token
   cause (`ng_agent_outcome`) for the Environment Server's outcome policy. Anything else stays an execution
   error and the episode is retried.
 
+## Prompt date
+
+OpenCode 1 writes `Today's date: <date>` into the `<env>` block of its system prompt on every model call. When a
+session runs past midnight, that line changes near the start of the prompt, so the model endpoint can no longer
+reuse its cached prompt prefix (the attention state it computed for the tokens before the change) and recomputes
+the whole conversation. Every session that crosses midnight does so at the same moment.
+
+`cache_prompt_date: true` (sandbox sessions; off by default) stages `cached_date.mjs`, which rewrites that line to
+the first date the session rendered, for every model call of the session, subagents included. Nothing else in the
+system prompt changes, and the date keeps OpenCode's format and the sandbox's time zone, so after midnight the model
+sees that first date. Each activation runs its own OpenCode process, so the plugin saves the date beside itself in
+the session root (`cached-date.txt`), where later activations of a multi-turn session and a relaunch after a
+checkpoint restore read it. A new session, including one that imports an exported session, renders its own date. If
+the date cannot be saved, the process still keeps it for its own calls. OpenCode 2 has no hook that rewrites its
+system prompt, so OpenCode 2 sessions refuse the setting. Local calls ignore it.
+
 ## Configuration compatibility
 
 The shipped YAML now uses `model: ${policy_model_name}`, `thinking: true` (the class
@@ -543,7 +579,7 @@ killer's), is a retryable setup error.
 
 | Item | Fields | Where it goes | How to build it |
 | --- | --- | --- | --- |
-| ripgrep | `sandbox_ripgrep_path`, `sandbox_ripgrep_sha256` | `XDG_CACHE_HOME/opencode/bin/rg` in the session's private directories, where OpenCode 1.17.11 and 1.19.6 look after `PATH`; it stays off task shells' `PATH`. Must answer `--version`. Replaces the installer's package install | ripgrep 15.1.0, which OpenCode 1.17.11 and 1.19.6 would download (`ripgrep-15.1.0-<arch>-unknown-linux-musl`) |
+| ripgrep | `sandbox_ripgrep_path`, `sandbox_ripgrep_sha256` | `XDG_CACHE_HOME/opencode/bin/rg` in the session's private directories, where OpenCode 1.17.11 and 1.19.6 look after `PATH`; it stays off task shells' `PATH`. Must answer `--version`. Replaces the installer's package install and the agent server's upload (`sandbox_ripgrep_upload`) | ripgrep 15.1.0, which OpenCode 1.17.11 and 1.19.6 would download (`ripgrep-15.1.0-<arch>-unknown-linux-musl`) |
 | Plugin dependencies | `sandbox_plugin_dependencies_path`, `sandbox_plugin_dependencies_sha256` | Unpacked into `XDG_CONFIG_HOME/opencode` before launch by the sandbox's `tar`, once the agent server has checked a download of the verified copy: members must be files, folders or links that stay inside it, no member path or link target may pass through a link, and none may carry setuid, setgid or sticky bits; npm's `node_modules/.bin` links pass | See below |
 | Plugin dependency packages | `sandbox_plugin_dependency_packages_dir` | Instead of that archive, the npm tarballs that `plugin_dependencies/<version>/packages.sha256` lists for the configured release, each in that folder as `<SHA-256>.tgz`. Each is checked like the archive, may hold only files and folders under one top folder, and unpacks without it at its `node_modules` path, and the release's `package.json` and `package-lock.json` follow. Suits a store that mirrors npm tarballs | See below |
 

@@ -1,5 +1,5 @@
 name: litmus-bench/config_adme_comparison
-version: 0.2.0
+version: 0.3.0
 experimental: true
 kind: benchmark
 integration_profile: custom-gym-verifier
@@ -10,8 +10,10 @@ modality:
 - text
 licensing: LicenseRef-OpenMDW-1.1
 authors:
+- Dane Corneil
 - Olivia Viessmann
 maintainers:
+- danecor
 - OliviaViessmann
 capabilities:
 - instruction_and_format_following
@@ -42,7 +44,7 @@ datasets:
 - name: adme-tier5-comparison
   type: benchmark
   jsonl_fpath: benchmarks/litmus-bench/data/adme-tier5-comparison_benchmark.jsonl
-  prepare_script: benchmarks/litmus-bench/prepare.py
+  prepare_script: benchmarks/litmus-bench/prepare_adme_comparison.py
   num_repeats: 5
 model_server: policy_model
 canonical_split: validation

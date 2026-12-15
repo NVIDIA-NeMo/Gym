@@ -127,6 +127,7 @@ Other features use some of these words in their own senses and keep them:
 | **Pause mode** | How a harness running in a sandbox is paused for a checkpoint: `pause_mode` on `SandboxSession`. In **stop mode** (`stop`, the default) the harness's supervisor sends SIGSTOP to every process it reaches, and SIGCONT to continue them. In **hold mode** (`hold`) it sends no signal: it only acknowledges the pause and names itself, and the harness keeps running. Hold mode is for a provider whose snapshot keeps processes. See [Make a Harness Checkpointable](/main/agent-server/checkpointable-harness). |
 | **Model relay** | A process that runs beside a harness inside its sandbox and forwards the harness's model calls to the model server named in an endpoint file. It holds new calls while a pause is in effect, and when the endpoint changes after a restore it sends each unanswered call again to the model server now named, so a harness that kept running across the restore continues in place. See [Make a Harness Checkpointable](/main/agent-server/checkpointable-harness). |
 | **Agent** | Model + agent harness. |
+| **Agent outcome** | What an agent states about a run that did not end normally: a failure kind, written as JSON to `response.metadata.ng_agent_outcome`. It names the limit that ended the run or the cause of the failure. A run that ended normally states none. |
 | **Rollout driver** | Coordinates an episode and records its trajectory. |
 | **Multi-turn** | Dialogue across turns where conversation context (and often state) persists. |
 | **Multi-step** | Sequential tool calls or intermediate steps in the agent loop before completion (may be single- or multi-turn). See [Multi-Step Environment](/environment-tutorials/multi-step-environment). |
@@ -160,6 +161,8 @@ The saved `is_looping` field is `true` when severe repetition is detected and `f
 | --- | --- |
 | **Evaluation** | Run an agent on tasks, score results, and measure performance. See [Evaluation](/about/concepts/evaluation) and the [Evaluate](/evaluation) workflow. |
 | **Benchmark** | Repeatable, versioned evaluation built on an environment: canonical dataset split, prompt configuration, metrics, and comparison protocol. Not every environment is used as a benchmark. See [Benchmarks](/evaluation/benchmarks). |
+| **Catalog name** | The name `gym list` prints for a benchmark or environment and `--benchmark` or `--environment` selects: its manifest's `name`, which is the folder path of its `manifest.yaml` under `benchmarks/` or `environments/`, such as `swebench/verified`. It names a taskset, not the harness that runs it. A renamed catalog name keeps working, with a deprecation warning, through `nemo_gym/environment/catalog_renames.py`. |
+| **Run preset** | A config that runs a catalog entry's tasks with another harness or harness route, such as `benchmarks/swebench/verified/hermes.yaml` for `swebench/verified`. It has no manifest; select it by its path, such as `--benchmark swebench/verified/hermes`, or with `--config`. A config that changes the prompt, scoring, task limits, or tools is a catalog entry with its own manifest. |
 | **pass@k** | Fraction of tasks with at least one success among *k* rollouts. See [Aggregate Metrics](/evaluation/aggregate-metrics). |
 
 ### Training

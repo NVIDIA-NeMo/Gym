@@ -678,6 +678,7 @@ class CodexAgentConfig(BaseResponsesAPIAgentConfig):
     model: Optional[str] = None
     model_context_window: Optional[int] = Field(default=None, gt=0, strict=True)
     model_auto_compact_token_limit: Optional[int] = Field(default=None, gt=0, strict=True)
+    tool_output_token_limit: int | None = Field(default=None, gt=0, strict=True)
     openai_api_key: str = ""  # pragma: allowlist secret
     openai_base_url: Optional[str] = None
     sandbox_mode: Literal["read-only", "workspace-write", "danger-full-access"] = "danger-full-access"
@@ -1828,7 +1829,12 @@ class CodexAgent(SimpleResponsesAPIAgent):
         model = self._effective_model()
         if model:
             config["model"] = model
-        for name in ("model_context_window", "model_auto_compact_token_limit", "model_catalog_json"):
+        for name in (
+            "model_context_window",
+            "model_auto_compact_token_limit",
+            "tool_output_token_limit",
+            "model_catalog_json",
+        ):
             value = getattr(self.config, name)
             if value is not None:
                 config[name] = value

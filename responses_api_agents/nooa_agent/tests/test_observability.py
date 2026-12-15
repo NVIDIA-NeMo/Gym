@@ -26,7 +26,6 @@ from nooa.context_blocks.formatter import MarkdownBlockFormatter
 from nooa.context_blocks.render_config import RenderConfig
 from nooa.context_blocks.renderer import render_context
 from nooa.events import ExecutionResult, PythonOutput
-from nooa.runtime.context_builder import _phase_events
 from nooa.runtime.hooks import hooks_scope
 from nooa.strategies.codeact_v2 import CodeActV2
 from pydantic import BaseModel
@@ -323,9 +322,16 @@ async def test_native_feedback_keeps_latest_captured_render_after_mutation(
         await agent.aclose()
 
 
+try:
+    from nooa.runtime.context_builder import _phase_events
+except ModuleNotFoundError:  # NOOA with context views: the renderer takes the events themselves
+    _phase_events = None
+
+
 def _native_messages(agent: Agent) -> list[object]:
+    items = _phase_events([], agent.event_manager) if _phase_events is not None else list(agent.events.query())
     return render_context(
-        _phase_events([], agent.event_manager),
+        items,
         block_formatter=agent.render_config.block_formatter,
         provider_formatter=agent.render_config.provider_formatter,
         event_format_resolver=agent.runtime._event_format_for_event,
