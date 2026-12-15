@@ -205,6 +205,27 @@ async def test_import_paths_are_copied_into_the_sandbox_without_the_repositorys_
     assert refused.value.status_code == 422 and "nowhere" in refused.value.detail
 
 
+async def test_an_import_folder_that_links_outside_the_repository_is_refused(tmp_path):
+    """A repository cannot make this server copy its own files into the task sandbox."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("not for the sandbox")
+    repository = tmp_path / "linking"
+    repository.mkdir()
+    _git(repository, "init", "-q")
+    (repository / "src").symlink_to(outside, target_is_directory=True)
+    _git(repository, "add", "src")
+    _git(repository, "commit", "-q", "-m", "a folder that is a link")
+    source = AgentSource(repository=str(repository), commit=_git(repository, "rev-parse", "HEAD"), import_paths=("src",))
+    directory = tmp_path / "session" / "sources"
+
+    with pytest.raises(HTTPException) as refused:
+        await stage_import_paths(_LocalSandbox(), (source,), str(directory))
+
+    assert refused.value.status_code == 422 and "outside the repository" in refused.value.detail
+    assert not directory.exists() or not list(directory.rglob("secret.txt"))
+
+
 def test_the_worker_is_started_as_before_when_no_folder_is_added():
     assert worker_argv("/py", [], "/in.json", "/out.json") == [
         "/py",

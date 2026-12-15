@@ -1293,6 +1293,14 @@ async def stage_import_paths(sandbox: AsyncSandbox, sources: tuple[AgentSource, 
                 raise HTTPException(
                     422, f"agent source {source.repository} at {source.commit[:12]} has no folder {folder!r}"
                 )
+            # A repository can make the folder a link to anywhere this server can read. Only what the
+            # checkout itself holds goes into the task sandbox.
+            if not local.resolve().is_relative_to(root.resolve()):
+                raise HTTPException(
+                    422,
+                    f"agent source {source.repository} at {source.commit[:12]}: folder {folder!r} is a link "
+                    "to a place outside the repository",
+                )
             target = f"{directory}/{number}-{len(staged)}"
             await _copy_folder(sandbox, local, target)
             staged.append(target)
