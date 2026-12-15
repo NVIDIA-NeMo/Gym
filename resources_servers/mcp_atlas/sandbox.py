@@ -270,10 +270,11 @@ async def sandbox_server_answers(box: AtlasSandbox, *, timeout_s: float = 10) ->
     None when the probe itself could not tell (a deadline, or the provider failing the exec)."""
     try:
         await _sandbox_http_json(box, "GET", "/health", timeout_s)
+    except (asyncio.TimeoutError, SandboxError):
+        # First, because a timeout is also an OSError: a probe that got no answer does not show a refused port.
+        return None
     except (ClientError, OSError):
         return False
-    except (asyncio.TimeoutError, SandboxError):
-        return None
     return True
 
 

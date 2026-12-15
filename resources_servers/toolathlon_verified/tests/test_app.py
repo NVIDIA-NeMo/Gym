@@ -377,6 +377,44 @@ async def test_an_evaluation_that_was_rate_limited_masks_the_rollout_instead_of_
 
 
 @pytest.mark.asyncio
+async def test_a_rate_limited_evaluation_runs_again_after_each_backoff_wait(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waits: list[float] = []
+
+    async def record_wait(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr("resources_servers.toolathlon_verified.app._wait_before_rerun", record_wait)
+    limited = {"pass": False, "failure": "HttpError 429: Quota exceeded for quota metric 'Read requests'"}
+    world.server.config.evaluation_rate_limit_backoff_s = [15, 30, 60]
+
+    # The quota window passes: the second rerun grades the rollout, and its result is the score.
+    world.evaluation_queue = [limited, limited]
+    await seed(world)
+    result = await verify(world, [message("Done.")])
+    assert (result.reward, result.mask_sample, result.failure_kind) == (1.0, False, None)
+    assert waits == [15, 30] and world.steps.count("evaluate") == 3
+
+    # A rerun that fails for another reason is a scored failure, and ends the reruns.
+    waits.clear()
+    world.evaluation_queue = [limited, {"pass": False, "failure": "the report has the wrong total"}]
+    await seed(world)
+    result = await verify(world, [message("Done.")])
+    assert (result.reward, result.mask_sample, result.failure_kind) == (0.0, False, None)
+    assert waits == [15]
+
+    # Still rate limited after the last wait: masked, after one evaluation per wait and the first.
+    waits.clear()
+    evaluations = world.steps.count("evaluate")
+    world.evaluation = limited
+    await seed(world)
+    result = await verify(world, [message("Done.")])
+    assert result.mask_sample and result.failure_kind == "toolathlon_verified:evaluation_rate_limited"
+    assert waits == [15, 30, 60] and world.steps.count("evaluate") - evaluations == 4
+
+
+@pytest.mark.asyncio
 async def test_an_evaluation_that_cannot_run_masks_the_rollout(world: World) -> None:
     await seed(world)
     world.failing_steps["evaluate"] = ("evaluation_failed", "no evaluation result")

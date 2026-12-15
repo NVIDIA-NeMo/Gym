@@ -138,10 +138,10 @@ Request `model` must match the configured model. Unsupported non-default control
 HTTP 422, including `top_p` (even `1.0`), `store`, `service_tier`, and request metadata.
 `max_output_tokens` also returns 422: Hermes does not enforce a total response token budget.
 Config `max_tokens` limits each model call, including the truncation retries where Hermes would otherwise
-double it, so a truncated tool call is retried at the same budget before the turn ends as an agent limit. `context_length` sets Hermes' `model.context_length`, the window context compression reads (at `compression_threshold` of it, raised to at least 0.75 below 512,000 tokens; `compression_threshold_tokens` sets an absolute trigger below that). Hermes refuses windows under 64,000 tokens. Unset, Hermes probes the endpoint, which the Gym model server does not answer, and assumes its built-in window for a model name it recognizes, else 256,000 tokens (the previous pin assumed 128,000), so set it for models with a smaller window. `developer` messages
+double it, so a truncated tool call is retried at the same budget before the turn ends at the model's output limit. `context_length` sets Hermes' `model.context_length`, the window context compression reads (at `compression_threshold` of it, raised to at least 0.75 below 512,000 tokens; `compression_threshold_tokens` sets an absolute trigger below that). Hermes refuses windows under 64,000 tokens. Unset, Hermes probes the endpoint, which the Gym model server does not answer, and assumes its built-in window for a model name it recognizes, else 256,000 tokens (the previous pin assumed 128,000), so set it for models with a smaller window. `developer` messages
 are rejected.
 
-Hermes ends a failed turn with a `failure_reason`. Gym reports `truncated` as `agent_limit`, and
+Hermes ends a failed turn with a `failure_reason`. Gym reports `truncated` as `model_output_limit`, and
 `context_overflow` as `model_context_limit` when compression ran out of room or is turned off; both keep their
 partial trajectory for verification. A compression call that timed out and an output cap the endpoint rejected
 carry the same reason but stay infrastructure failures. When Hermes stops
@@ -181,6 +181,20 @@ runtime needs glibc 2.28 or newer, so musl images such as Alpine cannot run it.
 At seed time the Agent Server stages a standalone Python interpreter, the upstream source (including runtime assets), and hash-verified wheels for the sandbox architecture and C library. It caches archives under `sandbox_python` and reuses an installed runtime after an import check. The Agent Server needs `git`, `uv`, and access to GitHub and the package index. The task sandbox needs Linux, `bash`, `tar` with gzip, and access to the configured Model Server. On glibc-based images the release requires glibc 2.28 or newer for its locked wheels. A seed on an older or undetected glibc is refused with a 422 that names the detected version, so the episode is not retried. Musl uses a separate wheel target.
 
 Sessions use MCP tool grants and reject other required grants. Each granted MCP server is added to that session's Hermes configuration, so the sandbox must reach it at the granted URL, usually the Resources Server's `/mcp` endpoint. An activation fails before its first model call when a required server does not connect. Hermes v0.23.2 exposes MCP tools as `mcp__<server>__<tool>`, the form Gym strips before verification. Built-in tool names can change between releases (for example, `todo` became `todo_list`). The session token in each grant is readable inside the sandbox and gives access only to that episode's tools.
+
+Hermes repairs tool names and can execute a duplicate call just once. With model-server capture enabled, Gym records the original sampled reply. For inline training, Gym compares the ordered function names and serialized arguments in that reply with the assistant message Hermes saves. If they differ, the saved message gets no token arrays. NeMo-RL skips such messages when building its loss. If the latest assistant turn lacks a usable token prefix, the next request sends the full history without earlier token arrays so the worker renders the repaired turn and its tool result. Earlier samples keep their arrays in the returned trajectory.
+
+Hermes also renames IDs on parallel tool calls. By default, an ID rename drops the inline token arrays for that turn. Set `retain_inline_tokens_on_tool_id_change: true` on the Hermes agent only after verifying that the chat template omits both tool-call and tool-result IDs. This preserves the turn’s sampled arrays when only the IDs change. The model server can reuse those tokens for the next prompt. Hermes can also reformat arguments when it sends a saved message again. NeMo-RL checks prefix continuity and can reject or truncate a sequence when the rendered tokens differ.
+
+With NeMo-RL token capture enabled, fingerprint matching can mask a rollout if it cannot match the rewritten history. To keep changed contexts in separate training rows, set `token_capture.forest.enabled: true`. RL sets Gym's parent resolution to `source_history` automatically. The default `token_capture.forest.selection_policy: returned_history` can reject rewritten output. Choosing `all_captured` includes eligible original calls, including discarded retries and captured compression calls, and separate rows can repeat the same prompt history.
+
+The worker exports a genuine `terminal_response_id`, used as the agent response's existing `id`, only when it
+witnesses the actual
+retained final assistant object and its served model response. This also covers inline thinking that Hermes
+separates into reasoning and visible answer. Unknown, copied, synthesized or later rewritten rows keep a local
+response ID; selection can then fail closed unless a genuine explicit terminal identity is available. Delegated
+calls never supply their parent's terminal identity. With Forest, later rewritten prompts can start separate roots; they
+do not reuse sampled tokens for different model-visible text.
 
 The Hermes runner and the model's terminal tool execute as the same user in the same sandbox. The host reads the final result, including token IDs, from `/tmp/nemo-gym-hermes-sessions/<session-id>/output.json`; commands issued by the model can also write that file. Sandbox mode is suitable for evaluation, but it must not be used to produce RL training data until results are returned through a channel the model cannot modify.
 
