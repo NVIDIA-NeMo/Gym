@@ -1,0 +1,95 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# MCP-Atlas with OpenCode in place of simple_agent: same resources server, backend, judge and tasks as config.yaml.
+# OpenCode runs in a sandbox of its own and takes the task's tools over MCP from the resources server, which grants
+# each session only the row's enabled_tools. The rows carry only the prompt (prepare_harness_neutral.py).
+# See "Session harnesses" in README.md for the run command and the model server settings.
+config_paths:
+  - benchmarks/mcp_atlas/config.yaml
+  - responses_api_agents/opencode_agent/configs/profiles/benchmark.yaml
+  - environment_servers/single_agent_turn_legacy/configs/single_agent_turn_legacy.yaml
+
+# OpenCode calls the model server and the resources server's /mcp from its sandbox.
+absolute_ip_server_types: [responses_api_models, resources_servers]
+# That moves the judge's model server too, and the sandbox's egress allowlist names hosts, not ports: the judge
+# stays on loopback, where only the resources server calls it.
+mcp_atlas_judge_model:
+  responses_api_models:
+    vllm_model:
+      host: 127.0.0.1
+
+# Drop config.yaml's simple_agent and its environment server, and the server config's instances they inherit;
+# the environment server below runs OpenCode.
+mcp_atlas_benchmark_simple_agent: null
+mcp_atlas_benchmark_environment_server: null
+mcp_atlas_simple_agent: null
+mcp_atlas_environment_server: null
+
+mcp_atlas:
+  resources_servers:
+    mcp_atlas:
+      expose_tools_over_mcp: true
+      # The name harnesses prefix each tool with. Under `mcp_atlas`, two catalog tools exceed Pi's 64-character limit
+      # (`mcp_atlas_clinicaltrialsgov-mcp-server_clinicaltrials_analyze_trends`); every preset sets the same name,
+      # so presets selected together agree on it.
+      mcp_server_name: atlas
+      # The harness's sandbox reaches every route of this server, so it signs its sessions with a secret made for the
+      # run instead of the key its class and name give: code the model runs there cannot forge its rollout's session
+      # cookie to verify or close it. The session token goes to the harness as a standard bearer token.
+      mcp_bearer_token: true
+
+mcp_atlas_opencode_agent:
+  _inherit_from: opencode_agent
+  responses_api_agents:
+    opencode_agent:
+      description: MCP-Atlas tool use with OpenCode in place of simple_agent
+      resources_server:
+        type: resources_servers
+        name: mcp_atlas
+      # Repeated from the profile: the config --agent-type loads after this one resets it for some harnesses.
+      sandbox_provider: sandbox
+      # The sandbox reaches only the model server and the resources server's /mcp, so the image carries OpenCode:
+      # the HLE-Diamond reference image (responses_api_agents/opencode_sandboxed_agent/hle_reference_image) installs
+      # this release at this path and checks the same digest. The task needs no files in the sandbox.
+      network_access: model_and_tools
+      opencode_version: 1.17.11
+      sandbox_executable_path: /usr/local/bin/opencode
+      sandbox_executable_sha256: 0254a429cd0e6cf0ba53fc01672cf98e4a8dc728f7fa94be88f1e4b3645e6ded  # pragma: allowlist secret
+      sandbox_config:
+        image: ${oc.env:OPENCODE_REFERENCE_SANDBOX_IMAGE,gym-opencode-hle-reference:local}
+      # At least the environment server's max_concurrent_episodes: an episode beyond it waits with its deadline running.
+      concurrency: ${mcp_atlas.resources_servers.mcp_atlas.sandbox_max_concurrency}
+      # OpenCode asks for max_output_tokens on every call: the served context length minus that (262,144 - 32,768).
+      context_window: 229376
+      max_output_tokens: 32768
+      # The OpenCode process, inside the environment server's default_episode_timeout_seconds.
+      timeout: 2400
+      # Above the resources server's tool_call_timeout_s (60 s) and the 10 s its provider adds, so the server's
+      # own timeout message reaches the model.
+      mcp_tool_timeout_seconds: 120
+      datasets:
+        - name: mcp_atlas
+          type: benchmark
+          jsonl_fpath: benchmarks/mcp_atlas/data/mcp_atlas_benchmark_harness_neutral.jsonl
+          prepare_script: benchmarks/mcp_atlas/prepare_harness_neutral.py
+          num_repeats: 1
+          license: Creative Commons Attribution 4.0 International
+
+mcp_atlas_opencode_environment_server:
+  _inherit_from: single_agent_turn_legacy
+  environment_servers:
+    single_agent_turn_legacy:
+      resources_server:
+        type: resources_servers
+        name: mcp_atlas
+      agent_server:
+        type: responses_api_agents
+        name: mcp_atlas_opencode_agent
+      resources_tool_transports: [mcp]
+      # Covers the task sandbox's start (sandbox_startup_timeout_s 600), the harness sandbox and runtime, the
+      # harness's 2,400 s and the judge.
+      default_episode_timeout_seconds: 7200
+      # The resources server runs at most sandbox_max_concurrency task sandboxes; later episodes queue before their
+      # deadline starts.
+      max_concurrent_episodes: ${mcp_atlas.resources_servers.mcp_atlas.sandbox_max_concurrency}
+      queue_timeout_seconds: 86400

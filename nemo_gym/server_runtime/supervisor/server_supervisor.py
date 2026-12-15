@@ -35,7 +35,7 @@ import uvicorn
 from devtools import pprint
 from omegaconf import DictConfig, ListConfig, OmegaConf
 
-from nemo_gym import PARENT_DIR, _resolve_under_cwd_or_install, component_search_roots
+from nemo_gym import PARENT_DIR
 from nemo_gym.client.server_client import ServerClient, ServerStatus
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.config.global_config import (
@@ -60,10 +60,12 @@ from nemo_gym.config.global_config import (
     _find_open_port_using_range,
     get_global_config_dict,
 )
+from nemo_gym.config.global_config import resolve_server_dir as _resolve_server_dir
 from nemo_gym.core.failure_kinds import SERVER_SPINUP_TIMEOUT, SERVER_START_FAILED
 from nemo_gym.server_runtime.ray_support import entrypoint_ray_enabled, initialize_ray, ray_is_installed
 from nemo_gym.server_runtime.registry_server import HeadServer, ServerInstanceDisplayConfig
 from nemo_gym.server_runtime.supervisor.h2_ping_sidecar.launcher import H2PingSidecarManager, start_h2_ping_sidecar
+from nemo_gym.server_runtime.supervisor.harness_version import resolve_harness_version
 from nemo_gym.server_runtime.supervisor.server_venv import (
     _is_complete_venv,
     get_venv_path,
@@ -376,38 +378,6 @@ def _server_group_exists(process: Popen) -> bool:
     return True
 
 
-def _resolve_server_dir(rel_path: Path) -> Path:
-    """Resolve a relative server dir (e.g. ``resources_servers/<name>``) to an absolute path.
-
-    Searches NEMO_GYM_EXTRA_ROOTS, the current working directory (a user's local server), then the Gym
-    install root (``PARENT_DIR``) where built-in servers live in both editable and wheel installs. A
-    directory counts as a server only if it ships an install marker for one of our two venv setups. This
-    lets ``gym env test`` find and run built-in (and plugin) servers from any cwd, not just a repo checkout.
-
-    A directory at a higher-priority root that holds a server entrypoint (``app.py``) but no install marker is
-    refused rather than skipped, so a local server is never silently replaced by an installed server of the same
-    name. A directory without an entrypoint, such as a local copy of a server's data with its helper scripts, is
-    still skipped.
-    """
-
-    def has_install_marker(d: Path) -> bool:
-        return any((d / name).is_file() for name in ("pyproject.toml", "requirements.txt"))
-
-    resolved = _resolve_under_cwd_or_install(rel_path, validator=has_install_marker)
-    if not rel_path.is_absolute():
-        for root in component_search_roots():
-            candidate = root / rel_path
-            if candidate == resolved:
-                break
-            if (candidate / "app.py").is_file():
-                raise ConfigError(
-                    f"Server directory {candidate} contains server code but no requirements.txt or pyproject.toml, "
-                    f"so Gym would use {resolved} instead. Add a requirements.txt or pyproject.toml listing the "
-                    f"server's dependencies to {candidate}, or move it aside to use {resolved}."
-                )
-    return resolved
-
-
 class _ConfiguredServer(NamedTuple):
     top_level_path: str
     server_type: str
@@ -686,6 +656,11 @@ def _startup_outcome(error: BaseException) -> str:
     return "failed"
 
 
+def _port_was_taken(error: BaseException) -> bool:
+    """Whether a start failed because a server's port was in use: the one failure a start on a fresh port fixes."""
+    return isinstance(error, ServerStartFailedError) and error.errno == errno.EADDRINUSE
+
+
 class ServerSupervisor:  # pragma: no cover
     _head_server: uvicorn.Server
     _head_server_thread: Thread
@@ -729,8 +704,13 @@ class ServerSupervisor:  # pragma: no cover
                     self._startup.abort(_startup_outcome(error), error)
                 # The sidecar rewrote the model URLs in the config; a second start would point them at a stopped one.
                 sidecar_started = self._h2_ping_sidecar is not None
-                self.shutdown()
-                if attempt == 2 or sidecar_started or not self._move_to_a_fresh_port(error):
+                if attempt == 2 or sidecar_started or not _port_was_taken(error):
+                    self.shutdown()
+                    raise
+                # A process sets up its telemetry only once, so the second start must find it still running.
+                self.shutdown(keep_telemetry=True)
+                if not self._move_to_a_fresh_port(error):
+                    shutdown_telemetry()
                     raise
 
     def _move_to_a_fresh_port(self, error: BaseException) -> bool:
@@ -740,7 +720,7 @@ class ServerSupervisor:  # pragma: no cover
         again. Only a bind that failed with EADDRINUSE qualifies. The head server moves the same way: every server and
         the collection client read its port from that config.
         """
-        if not isinstance(error, ServerStartFailedError) or error.errno != errno.EADDRINUSE:
+        if not _port_was_taken(error):
             return False
         global_config_dict = get_global_config_dict()
         if error.server_name == HEAD_SERVER_KEY_NAME:
@@ -792,6 +772,11 @@ class ServerSupervisor:  # pragma: no cover
         self._startup.mark("init_telemetry")
 
         configured_servers = list(_configured_servers(global_config_dict))
+        harness_sources = {
+            server.top_level_path: resolve_harness_version(server.name, server.config)
+            for server in configured_servers
+            if server.server_type == "responses_api_agents"
+        }
 
         # Start or join Ray only when a configured server may use it. Servers inherit the cluster address through
         # the config dict below, so this has to happen before any of them are spawned.
@@ -837,6 +822,8 @@ class ServerSupervisor:  # pragma: no cover
             command = _server_launch_command(dir_path, global_config_dict, top_level_path, entrypoint_fpath)
 
             extra_env = config_dict_env | {NEMO_GYM_CONFIG_PATH_ENV_VAR_NAME: top_level_path}
+            if hermes_source := harness_sources.get(top_level_path):
+                extra_env["HERMES_SPEC"] = hermes_source
             if top_level_path not in ray_server_names:
                 # A server that uses Ray without declaring it then fails on its first Ray call, rather than
                 # starting a private cluster in each of its processes.
@@ -1198,7 +1185,8 @@ Process `{process_name}` stderr:
             else:
                 sleep(max(0.0, min(sleep_interval, deadline - monotonic())))
 
-    def shutdown(self) -> None:
+    def shutdown(self, *, keep_telemetry: bool = False) -> None:
+        """Stop every server and end this process's telemetry. `keep_telemetry` keeps it for a second start."""
         # First, so that a shutdown cut short while it waits for the servers leaves no file. The config holds API
         # keys, and nothing that reads the file starts from here on.
         if self._config_dict_file is not None:
@@ -1213,7 +1201,8 @@ Process `{process_name}` stderr:
         # Before the servers go, the gauge should read zero once the fleet is torn down.
         # The metric provider also needs an explicit flush or the last interval is lost.
         record_active_servers(0)
-        shutdown_telemetry()
+        if not keep_telemetry:
+            shutdown_telemetry()
 
         deadline = monotonic() + self._server_shutdown_timeout_seconds
         print("Sending interrupt signals to servers...")

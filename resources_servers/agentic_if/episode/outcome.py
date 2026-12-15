@@ -10,9 +10,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
 
-from pydantic import JsonValue, ValidationError
+from pydantic import JsonValue
 
-from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, AgentOutcome
+from nemo_gym.agents import reported_agent_outcome
 from nemo_gym.core import (
     AGENT_RUN_ERROR,
     AGENT_TIMEOUT,
@@ -113,14 +113,9 @@ def _reward(result: Mapping[str, JsonValue] | None) -> float:
 
 
 def _agent_failure_kind(response: NeMoGymResponse) -> str:
-    raw = (response.metadata or {}).get(AGENT_OUTCOME_METADATA_KEY)
-    if raw is not None:
-        try:
-            kind = AgentOutcome.model_validate_json(raw).failure_kind
-        except ValidationError:
-            kind = None
-        if kind in FAILURE_KINDS:
-            return kind
+    outcome = reported_agent_outcome(response)
+    if outcome is not None and outcome.failure_kind in FAILURE_KINDS:
+        return outcome.failure_kind
     return AGENT_RUN_ERROR
 
 

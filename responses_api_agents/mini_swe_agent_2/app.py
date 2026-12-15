@@ -38,8 +38,13 @@ from nemo_gym.agents import (
 )
 from nemo_gym.config import TASK_INDEX_KEY_NAME, ModelServerRef, get_first_server_config_dict
 from nemo_gym.core import (
+    AGENT_RUN_ERROR,
+    FailureBoundary,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
+    observe_scored_despite_failure,
+    restore_saved_failure_report,
+    with_saved_failure_report,
 )
 from nemo_gym.metrics import compute_pass_majority_metrics, highest_k_metrics
 from nemo_gym.sandbox import resolve_provider_config, resolve_provider_metadata
@@ -194,6 +199,20 @@ def _sandbox_provider_for_config_dump(provider: dict[str, Any]) -> dict[str, Any
         for field_name in _E2B_HEADER_ENV_BY_CONNECTION_FIELD:
             e2b_connection.pop(field_name, None)
     return provider_for_disk
+
+
+def _trajectory_without_secrets(data: dict[str, Any]) -> dict[str, Any]:
+    """Drop the model API key and the sandbox provider secrets from a serialized trajectory, in place."""
+    config = (data.get("info") or {}).get("config") or {}
+    model_kwargs = (config.get("model") or {}).get("model_kwargs")
+    if isinstance(model_kwargs, dict):
+        model_kwargs.pop("api_key", None)
+    environment = config.get("environment")
+    if isinstance(environment, dict) and isinstance(environment.get("provider"), dict):
+        # Readers need the provider identity, not its connection, registry, or runtime configuration.
+        # Keep an allowlisted view so additional provider credential fields cannot enter saved trajectories.
+        environment["provider"] = {name: {} for name in environment["provider"]}
+    return data
 
 
 def _sandbox_runtime_env(provider: dict[str, Any] | None) -> dict[str, Any]:
@@ -601,7 +620,13 @@ def _run_mini_swe_v2(**params: Any) -> dict[str, Any]:
         # mini-swe-agent writes model_kwargs into every saved trajectory, so the
         # policy key goes to litellm per call instead of through the model config.
         model.query = partial(model.query, api_key=params["api_key"])
-        agent = DefaultAgent(model, env, **agent_config)
+
+        class TrajectoryAgent(DefaultAgent):
+            # The agent saves the trajectory after every step and once more below, all through serialize().
+            def serialize(self, *extra_dicts: Any) -> dict[str, Any]:
+                return _trajectory_without_secrets(super().serialize(*extra_dicts))
+
+        agent = TrajectoryAgent(model, env, **agent_config)
 
         if params["run_golden"]:
             exit_status = "Gold Patch Applied"
@@ -863,7 +888,9 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
                 if Path(f"{output_file_dir}/{instance_id}/{instance_id}.json").exists():
                     with open(f"{output_file_dir}/{instance_id}/{instance_id}.json", "r") as f:
                         print(f"Skipping {instance_id} because it already exists")
-                        verify_response = MiniSWEAgentVerifyResponse.model_validate_json(f.read())
+                        # The events observed when it ran are restored, so a cached crash is still recorded.
+                        saved = restore_saved_failure_report(json.loads(f.read()))
+                        verify_response = MiniSWEAgentVerifyResponse.model_validate(saved)
                     return verify_response
 
             #### RUN MINI-SWE-AGENT #####
@@ -907,6 +934,13 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
             except Exception as e:
                 error_info = {"error": str(e), "traceback": traceback.format_exc()}
                 print(f"Error running mini-swe-agent: {e}\n{error_info['traceback']}", flush=True)
+                # The reward stays 0; the rollout is recorded as scored despite the failed run.
+                observe_scored_despite_failure(
+                    boundary=FailureBoundary.AGENT,
+                    failure_kind=AGENT_RUN_ERROR,
+                    failure_reason=f"The mini-swe-agent run failed and the rollout was scored 0: {type(e).__name__}: {e}",
+                    stage="agent",
+                )
                 result = {"eval_report": error_info}
                 input_messages = []
                 response_output = []
@@ -935,7 +969,7 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
             output_path.mkdir(parents=True, exist_ok=True)
 
             with open(f"{output_file_dir}/{instance_id}/{instance_id}.json", "w") as f:
-                json.dump(verify_response.model_dump(), f)
+                json.dump(with_saved_failure_report(verify_response.model_dump()), f)
 
             return verify_response
 
