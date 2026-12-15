@@ -423,6 +423,7 @@ class _Sandbox:
     disconnected: bool = False
     stopped: bool = False
     fail_disconnect: bool = False
+    fail_stop: bool = False
     commands: list[str] = field(default_factory=list)
 
     async def exec(self, command, *, cwd=None, timeout_s=None):
@@ -435,6 +436,8 @@ class _Sandbox:
         self.disconnected = True
 
     async def stop(self):
+        if self.fail_stop:
+            raise ConnectionError("provider gone")
         self.stopped = True
 
 
@@ -468,9 +471,13 @@ def seeding(monkeypatch, tmp_path):
         def __init__(self, provider):
             self.provider = provider
 
-        async def start(self, spec):
+        async def start(self, spec, *, take_ownership=None):
             if urls.get("start_fails"):
                 raise RuntimeError("no capacity")
+            # As the real start: the caller owns the container from here, before files are uploaded.
+            take_ownership(sandbox)
+            if urls.get("upload_fails"):
+                raise RuntimeError("upload failed")
             return sandbox
 
         @classmethod
@@ -519,6 +526,26 @@ def test_seed_closes_the_provider_when_an_owned_sandbox_fails_to_start(seeding):
     with pytest.raises(RuntimeError, match="no capacity"):
         asyncio.run(agent._seed_agent_session_state(_seed_request(borrowed=False)))
     assert provider.closed
+
+
+def test_seed_stops_an_owned_sandbox_whose_start_fails_after_it_was_created(seeding):
+    agent, provider, sandbox, urls, _ = seeding
+    urls["upload_fails"] = True
+    with pytest.raises(RuntimeError, match="upload failed"):
+        asyncio.run(agent._seed_agent_session_state(_seed_request(borrowed=False)))
+    assert sandbox.stopped
+
+
+def test_seed_keeps_an_owned_sandbox_it_could_not_stop_for_a_later_close(seeding):
+    """A container that exists and could not be stopped must stay reachable, or nothing can stop it later."""
+    agent, provider, sandbox, urls, _ = seeding
+    urls["upload_fails"] = True
+    sandbox.fail_stop = True
+    with pytest.raises(AgentSessionSetupError) as info:
+        asyncio.run(agent._seed_agent_session_state(_seed_request(borrowed=False)))
+    assert isinstance(info.value.error, RuntimeError) and "upload failed" in str(info.value.error)
+    assert info.value.state.sandbox is sandbox and info.value.state.owns_sandbox
+    assert not provider.closed
 
 
 def test_seed_refuses_a_loopback_model_url_before_touching_the_sandbox(seeding):
@@ -862,6 +889,28 @@ def test_a_failed_trace_copy_is_a_gap_not_a_failed_run(tmp_path):
     assert [(gap.code, gap.detail) for gap in gaps] == [
         ("trace_artifacts_unavailable", "ConnectionError: provider gone")
     ]
+
+
+def test_a_slow_trace_copy_is_given_up_and_recorded_without_losing_the_result(tmp_path):
+    """The copy shares the time the session has to collect the result; it must not use it all."""
+
+    class Sandbox(_Sandbox):
+        async def download(self, remote_path, local_path):
+            await asyncio.sleep(30)
+
+    agent = _artifact_agent(tmp_path)
+    agent.config.close_timeout = 0.4
+    state = NOOASession(request=_seed_request(), sandbox=Sandbox(), workdir="/app")
+
+    async def collect() -> float:
+        started = asyncio.get_running_loop().time()
+        await agent._collect_artifacts(state, "/tmp/session/artifacts")
+        return asyncio.get_running_loop().time() - started
+
+    assert asyncio.run(collect()) < 0.4  # back inside the session's own limit
+    assert state.artifact_failure.startswith("TimeoutError")
+    state.episode = _episode()
+    assert [gap.code for gap in agent._evidence(state).gaps] == ["trace_artifacts_unavailable"]
 
 
 def test_the_response_id_is_the_root_agents_last_model_response():

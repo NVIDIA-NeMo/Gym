@@ -587,23 +587,36 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             except ValueError as error:
                 raise HTTPException(422, str(error)) from error
         provider = create_provider(provider_config)
-        try:
-            if owns:
-                sandbox = AsyncSandbox(provider)
-                await sandbox.start(spec)
-            else:
-                sandbox = await AsyncSandbox.connect(body.sandbox_access.connection.descriptor, provider=provider)
-        except BaseException:
-            await provider.aclose()
-            raise
         state = NOOASession(
             request=body,
-            sandbox=sandbox,
             owns_sandbox=owns,
             workdir=workdir,
             tool_access=direct[0] if direct else None,
             mcp_servers=mcp_servers,
         )
+
+        def created(sandbox: AsyncSandbox) -> None:
+            # From here the container exists: this session owns stopping it, also if start fails later.
+            state.sandbox = sandbox
+
+        try:
+            if owns:
+                await AsyncSandbox(provider).start(spec, take_ownership=created)
+            else:
+                state.sandbox = await AsyncSandbox.connect(
+                    body.sandbox_access.connection.descriptor, provider=provider
+                )
+        except BaseException as error:
+            if state.sandbox is None:
+                await provider.aclose()
+                raise
+            # The container was created and start failed after that (a file upload, say). Stop it; if that
+            # fails too, hand the state to the base server so its close path retries, as below.
+            try:
+                await self._release(state)
+            except BaseException:
+                raise AgentSessionSetupError(state, error=error) from error
+            raise
         try:
             await self._prepare(state)
         except BaseException as error:
@@ -895,18 +908,24 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         assert state.sandbox is not None and self.config.artifacts_dir is not None
         target = self.config.artifacts_dir / state.request.episode_id.capture_key
         archive = f"{directory}.tar.gz"
+        # The copy runs while the session collects the worker's result, which has `close_timeout` in all.
+        # It gets half of that: a copy that is slower is given up and recorded, and the result is kept.
+        bound = self.config.close_timeout / 2
         try:
-            packed = await state.sandbox.exec(
-                f"tar -czf {shlex.quote(archive)} -C {shlex.quote(directory)} .", cwd="/", timeout_s=300
-            )
-            if packed.return_code != 0 or packed.error_type is not None:
-                raise RuntimeError(packed.error_type or packed.stderr or "tar failed")
-            with tempfile.TemporaryDirectory(prefix="nemo-gym-nooa-artifacts-") as scratch:
-                local = Path(scratch) / "artifacts.tar.gz"
-                await state.sandbox.download(archive, local)
-                target.mkdir(parents=True, exist_ok=True)
-                with tarfile.open(local) as bundle:
-                    bundle.extractall(target, filter="data")
+            async with asyncio.timeout(bound):
+                packed = await state.sandbox.exec(
+                    f"tar -czf {shlex.quote(archive)} -C {shlex.quote(directory)} .", cwd="/", timeout_s=bound
+                )
+                if packed.return_code != 0 or packed.error_type is not None:
+                    raise RuntimeError(packed.error_type or packed.stderr or "tar failed")
+                with tempfile.TemporaryDirectory(prefix="nemo-gym-nooa-artifacts-") as scratch:
+                    local = Path(scratch) / "artifacts.tar.gz"
+                    await state.sandbox.download(archive, local)
+                    target.mkdir(parents=True, exist_ok=True)
+                    with tarfile.open(local) as bundle:
+                        bundle.extractall(target, filter="data")
+        except TimeoutError:
+            state.artifact_failure = f"TimeoutError: the copy took longer than {bound:.0f} s"
         except Exception as error:
             state.artifact_failure = f"{type(error).__name__}: {error}"
 
