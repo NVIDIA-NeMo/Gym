@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Reward for one rollout: mean over the matched frames of a pixel-match score, each part normalised against an
 anchor image scored the same way (ANCHOR="gray": a flat 50% gray frame earns 0, "mean": the reference's own flat
-mean colour earns 0). An exact match earns 1."""
+mean colour earns 0). An exact match earns 1, also when the reference itself equals the anchor."""
 
 import numpy as np
 
@@ -14,7 +14,11 @@ ANCHOR = "gray"
 
 
 def _norm(s, s0):
-    return float(np.clip((s - s0) / max(1e-6, 1.0 - s0), 0.0, 1.0))
+    """`s` rescaled so the anchor's score `s0` maps to 0 and an exact match to 1. When the anchor already matches the
+    reference (a flat reference in the anchor's colour), there is no range to rescale and `s` is kept as it is."""
+    if s0 >= 1.0 - 1e-6:
+        return float(np.clip(s, 0.0, 1.0))
+    return float(np.clip((s - s0) / (1.0 - s0), 0.0, 1.0))
 
 
 def anchor_image(ref, anchor):

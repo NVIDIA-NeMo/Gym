@@ -1,13 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Video-to-Blender recreation: the policy writes a Blender Python script for a short film shot, the script runs in a
-fresh sandbox, the verifier renders the matched frames with fixed settings and scores them against the reference
-frames with a programmatic pixel-match reward (no judge model).
-With max_script_runs > 0 the policy may call the run_script tool that many times per episode: it runs a script in the
-same box, renders one small check frame and returns the real execution result (status, the script's exit code, its
-error output tail)."""
+"""Video-to-Blender recreation: the policy writes a Blender Python script for a short film shot, the script builds its
+scene in a fresh sandbox with no network, a second fresh sandbox renders the saved scene with fixed settings, and the
+verifier scores the matched frames against the reference frames with a programmatic pixel-match reward (no judge
+model). The candidate never runs where the frames are rendered, so nothing it does in its own process (an early exit,
+files it writes, processes it leaves behind) reaches the frames or the outcome of the render.
+With max_script_runs > 0 the policy may call the run_script tool that many times per episode: it runs a script the
+same way, renders one small check frame and returns the real execution result (status, the exit code of the step that
+ended it, the script's error output tail)."""
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
@@ -17,32 +20,45 @@ import shutil
 import tempfile
 import time
 from pathlib import Path, PurePosixPath
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar, Literal, NamedTuple
 
 from fastapi import FastAPI, Request
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.config import get_global_config_dict
 from nemo_gym.core import VERIFIER_ERROR, NgFailureEvent
-from nemo_gym.sandbox import AsyncSandbox, SandboxSpec, resolve_provider_config, resolve_provider_metadata
+from nemo_gym.sandbox import (
+    AsyncSandbox,
+    SandboxSpec,
+    create_provider,
+    get_provider_class,
+    provider_capabilities,
+    resolve_provider_config,
+    resolve_provider_metadata,
+)
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseVerifyRequest,
     BaseVerifyResponse,
+    CheckpointMode,
     ReverifyMode,
     SimpleResourcesServer,
     observe_programmatic_grading,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from resources_servers.blender_video.reward import rollout_reward
+from resources_servers.blender_video.task_data import ShotTask
 
 
 logger = logging.getLogger(__name__)
 BOX = Path(__file__).with_name("box")
-# Exit codes of the in-box command that measure the candidate (all score 0): 3 script raised, 4 no camera,
-# 5 render raised, 124 the in-box timeout fired. Anything else, or no exit code, is inconclusive.
-MEASURED_FAILURES = {3: "script_error", 4: "no_camera", 5: "render_error", 124: "timeout"}
+# Every exit code of either box step measures the candidate and scores 0: the build step runs the candidate's own code
+# (exit 3 when the script raises, 124 when the in-box timeout fires, anything else the script chose), and the render
+# step runs on the candidate's scene (4 no camera, 124 timeout, anything else a failed render). Only an exec that
+# reports no exit code, or a sandbox or provider error, is inconclusive.
+TIMEOUT_EXIT = 124
+RENDER_FAILURES = {4: "no_camera", TIMEOUT_EXIT: "timeout"}
 LOG_TAIL_CHARS = 1500  # end of the Blender output kept on a measured failure (the Python traceback)
 FENCE = re.compile(r"```(?:python|py)[^\S\n]*\n([\s\S]*?)\n[^\S\n]*```")
 # run_script check render: frame 1 (the first matched frame of every shot) at a small size with 1 sample.
@@ -73,32 +89,6 @@ def extract_script(text: str) -> str:
     return blocks[-1]
 
 
-class ShotTask(BaseModel):
-    """One film shot. Only the input frames are model-visible. Reference frames stay on the verifier host."""
-
-    model_config = ConfigDict(extra="forbid")
-    task_id: str = Field(min_length=1, max_length=256)
-    source_split: Literal["train", "validation", "example"]
-    frames: list[int] = Field(min_length=1, max_length=16)
-    width: int = Field(ge=16, le=1024)
-    height: int = Field(ge=16, le=1024)
-    reference_frames: list[str]
-    reference_sha256: list[str]
-    license: str
-    attribution: str
-    source_url: str
-
-    @model_validator(mode="after")
-    def check_references(self) -> "ShotTask":
-        if not (len(self.frames) == len(self.reference_frames) == len(self.reference_sha256)):
-            raise ValueError("frames, reference_frames and reference_sha256 must have the same length")
-        for p in self.reference_frames:
-            path = PurePosixPath(p)
-            if path.is_absolute() or ".." in path.parts:
-                raise ValueError("Reference frames must be relative paths below reference_root")
-        return self
-
-
 class BlenderVideoConfig(BaseResourcesServerConfig):
     REVERIFY_MODE: ClassVar[ReverifyMode] = ReverifyMode.STATELESS
     reference_root: Path
@@ -119,6 +109,8 @@ class BlenderVideoConfig(BaseResourcesServerConfig):
     render_samples: int = Field(default=16, ge=1, le=256)
     anchor: Literal["gray", "mean"] = "gray"
     max_source_bytes: int = Field(default=64 * 1024, ge=1)
+    # Largest saved scene the render step accepts (a larger one is the candidate's scene_too_large failure).
+    max_scene_bytes: int = Field(default=32 * 1024 * 1024, ge=1024)
     inconclusive_verification_retries: int = Field(default=1, ge=0, le=2)
     verification_concurrency: int = Field(default=16, ge=1)
     # run_script tool calls allowed per episode (0: single-answer task, the tool only answers no_tries_left).
@@ -130,11 +122,20 @@ class RunScriptRequest(BaseModel):
 
 
 class RunScriptResponse(BaseModel):
-    """Real execution result of a run_script call. returncode is the in-box exit code (124 on timeout)."""
+    """Real execution result of a run_script call. returncode is the exit code of the box step that ended the run (124
+    on timeout). no_scene: the script exited 0 before its scene was saved."""
 
     returncode: int | None = None
     status: Literal[
-        "rendered", "script_error", "no_camera", "render_error", "timeout", "no_tries_left", "sandbox_error"
+        "rendered",
+        "script_error",
+        "no_scene",
+        "scene_too_large",
+        "no_camera",
+        "render_error",
+        "timeout",
+        "no_tries_left",
+        "sandbox_error",
     ]
     output: str = ""
 
@@ -162,12 +163,25 @@ class InconclusiveRender(RuntimeError):
     """The sandbox or provider failed before the candidate's own outcome was measured."""
 
 
+class BoxOutcome(NamedTuple):
+    failure: str | None  # the measured failure kind, None when every frame rendered
+    returncode: int | None  # exit code of the box step that ended the run
+    tail: str  # end of the build step's output when the candidate's script failed, else empty
+    receipt: dict[str, Any] | None  # the render step's receipt, when it wrote one
+
+
 class BlenderVideoServer(SimpleResourcesServer):
     checkpoint_mode = "stateless"
     checkpoint_verify = "replay"
     config: BlenderVideoConfig
     _slots: asyncio.Semaphore = PrivateAttr()
     _runs: dict[str, int] = PrivateAttr(default_factory=dict)
+    # Sandboxes whose stop failed, stopped again at shutdown (their ttl_s reclaims any that still fail).
+    _unstopped: list[AsyncSandbox] = PrivateAttr(default_factory=list)
+
+    def checkpoint_mode_in_effect(self) -> CheckpointMode:
+        # The run_script budget is per-episode state that a checkpoint does not carry, so tool episodes restart.
+        return "restart_only" if self.config.max_script_runs else "stateless"
 
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
@@ -189,20 +203,21 @@ class BlenderVideoServer(SimpleResourcesServer):
         used = self._runs.get(session_id, 0)
         if used >= self.config.max_script_runs:
             return RunScriptResponse(status="no_tries_left")
+        self._runs[session_id] = used + 1  # taken before the first await, so overlapping calls cannot exceed it
         async with self._slots:
             with tempfile.TemporaryDirectory(prefix="blender-run-") as d:
                 try:
-                    failure, _, tail = await self._render(
+                    outcome = await self._render(
                         TOOL_FRAMES, TOOL_WIDTH, TOOL_HEIGHT, TOOL_SAMPLES, body.code, Path(d), {}
                     )
                 except InconclusiveRender as error:
                     logger.warning("Inconclusive run_script: %s", error)
-                    return RunScriptResponse(status="sandbox_error")  # not counted against the tries
-        self._runs[session_id] = used + 1
-        if failure is not None:  # output carries the error output only when the candidate script raised
-            code = {v: k for k, v in MEASURED_FAILURES.items()}[failure]
-            return RunScriptResponse(returncode=code, status=failure, output=tail if failure == "script_error" else "")
-        return RunScriptResponse(returncode=0, status="rendered")
+                    if session_id in self._runs:
+                        self._runs[session_id] -= 1  # a sandbox failure does not use a try
+                    return RunScriptResponse(status="sandbox_error")
+        return RunScriptResponse(
+            returncode=outcome.returncode, status=outcome.failure or "rendered", output=outcome.tail
+        )
 
     def _references(self, task: ShotTask) -> list[Path]:
         paths = []
@@ -215,17 +230,18 @@ class BlenderVideoServer(SimpleResourcesServer):
             paths.append(path)
         return paths
 
-    def _spec(self, script: str) -> tuple[dict, SandboxSpec]:
+    def _sandbox(self, files: dict[str, str | bytes]) -> AsyncSandbox:
+        """A sandbox with no network that holds `files`. Raises ValueError for a provider that cannot start one."""
         global_config = get_global_config_dict()
-        provider = resolve_provider_config(self.config.sandbox_provider, global_config)
-        if "local" in provider:
+        provider_config = resolve_provider_config(self.config.sandbox_provider, global_config)
+        if "local" in provider_config:
             raise ValueError("Candidate scripts run in an isolated sandbox, never on the verifier host")
-        metadata = {
-            **resolve_provider_metadata(self.config.sandbox_provider, global_config),
-            "nemo_gym_server": self.config.name[:63],
-        }
-        files = {f"/workspace/{p.name}": p.read_text() for p in BOX.glob("box_*.py")}
-        files["/workspace/candidate.py"] = script
+        (name,) = provider_config
+        provider_class = get_provider_class(name)
+        rules = provider_capabilities(provider_class, config=provider_config[name] or {}).network_rules
+        if not hasattr(provider_class, "network_options") or "no_network" not in rules:
+            raise ValueError(f"Sandbox provider {name!r} cannot start a sandbox with no network")
+        provider = create_provider(provider_config)
         spec = SandboxSpec(
             image=self.config.sandbox_image,
             ttl_s=self.config.sandbox_ttl_s,
@@ -236,10 +252,68 @@ class BlenderVideoServer(SimpleResourcesServer):
                 "LD_LIBRARY_PATH": str(PurePosixPath(self.config.blender_path).parent / "xlib"),
             },
             resources={"cpu": self.config.sandbox_cpus, "memory_mib": self.config.sandbox_memory_mib},
-            metadata=metadata,
+            metadata={
+                **resolve_provider_metadata(self.config.sandbox_provider, global_config),
+                "nemo_gym_server": self.config.name[:63],
+            },
             files=files,
+            provider_options=provider.network_options("no_network", [], {}),
         )
-        return provider, spec
+        return AsyncSandbox(provider, spec)
+
+    @contextlib.asynccontextmanager
+    async def _box(self, step: str, files: dict[str, str | bytes], timings: dict[str, float]):
+        """A started sandbox with Blender, stopped on exit. Sandbox and provider errors become InconclusiveRender."""
+        sandbox = self._sandbox(files)
+        try:
+            t = time.monotonic()
+            await sandbox.start()
+            timings[f"{step}_start"] = round(time.monotonic() - t, 2)
+            if self.config.blender_archive is not None:
+                t = time.monotonic()
+                await sandbox.upload(self.config.blender_archive, "/workspace/blender.tar.gz")
+                home = shlex.quote(str(PurePosixPath(self.config.blender_path).parent))
+                unpack = await sandbox.exec(
+                    f"mkdir -p {home} && tar -xzf /workspace/blender.tar.gz -C {home} --strip-components=1"
+                    " && rm /workspace/blender.tar.gz",
+                    timeout_s=300,
+                )
+                timings[f"{step}_blender"] = round(time.monotonic() - t, 2)
+                if unpack.error_type is not None or unpack.return_code != 0:
+                    raise InconclusiveRender("Blender archive did not unpack in the sandbox")
+            await sandbox.exec("mkdir -p /workspace/out", timeout_s=30)
+            yield sandbox
+        except InconclusiveRender:
+            raise
+        except (OSError, ValueError, RuntimeError, asyncio.TimeoutError, NgFailureEvent) as error:
+            raise InconclusiveRender("Sandbox failed before a measurement") from error
+        finally:
+            await self._stop(sandbox)
+
+    async def _stop(self, sandbox: AsyncSandbox) -> None:
+        """Stop a sandbox. A failed stop keeps the sandbox for the shutdown sweep and never replaces the outcome."""
+        try:
+            await sandbox.stop()
+        except Exception as error:  # cleanup boundary: logged, retried at shutdown, the measurement stands
+            logger.warning("Sandbox stop failed, retried at shutdown: %r", error)
+            self._unstopped.append(sandbox)
+
+    async def aclose_sandboxes(self) -> None:
+        for sandbox in list(self._unstopped):
+            try:
+                await sandbox.stop()
+                self._unstopped.remove(sandbox)
+            except Exception as error:  # shutdown boundary: the sandbox's ttl_s reclaims it
+                logger.error("Sandbox stop failed again at shutdown: %r", error)
+        await super().aclose_sandboxes()
+
+    async def _exec(self, sandbox: AsyncSandbox, argv: list[str], step: str, timings: dict[str, float]):
+        t = time.monotonic()
+        result = await sandbox.exec(shlex.join(argv), cwd="/workspace", timeout_s=self.config.execution_timeout_s)
+        timings[step] = round(time.monotonic() - t, 2)
+        if result.error_type is not None or result.return_code is None:
+            raise InconclusiveRender(f"The {step} step had no exit code ({result.error_type})")
+        return result
 
     async def _render(
         self,
@@ -250,63 +324,52 @@ class BlenderVideoServer(SimpleResourcesServer):
         script: str,
         out: Path,
         timings: dict[str, float],
-    ) -> tuple[str | None, dict[str, Any] | None, str]:
-        """Render into `out`, filling `timings` (seconds per box step). Returns (measured failure kind or None, receipt,
-        tail of the in-box output).
-        Raises InconclusiveRender."""
-        provider, spec = self._spec(script)
-        sandbox = AsyncSandbox(provider, spec)
-        try:
-            t = time.monotonic()
-            await sandbox.start()
-            timings["start"] = round(time.monotonic() - t, 2)
-            if self.config.blender_archive is not None:
-                t = time.monotonic()
-                await sandbox.upload(self.config.blender_archive, "/workspace/blender.tar.gz")
-                timings["upload"] = round(time.monotonic() - t, 2)
-                t = time.monotonic()
-                home = shlex.quote(str(PurePosixPath(self.config.blender_path).parent))
-                unpack = await sandbox.exec(
-                    f"mkdir -p {home} && tar -xzf /workspace/blender.tar.gz -C {home} --strip-components=1"
-                    " && rm /workspace/blender.tar.gz",
-                    timeout_s=300,
-                )
-                timings["unpack"] = round(time.monotonic() - t, 2)
-                if unpack.error_type is not None or unpack.return_code != 0:
-                    raise InconclusiveRender("Blender archive did not unpack in the sandbox")
-            await sandbox.exec("mkdir -p /workspace/out", timeout_s=30)
+    ) -> BoxOutcome:
+        """Build the candidate's scene in one sandbox, then render the saved scene in a second, fresh sandbox into
+        `out`, filling `timings` (seconds per box step). Raises InconclusiveRender."""
+        blender, limit = self.config.blender_path, str(self.config.script_timeout_s)
+        build_files = {f"/workspace/{n}": (BOX / n).read_text() for n in ("box_pre.py", "box_save.py")}
+        async with self._box("build", build_files | {"/workspace/candidate.py": script}, timings) as box:
             argv = [
-                "timeout", str(self.config.script_timeout_s), self.config.blender_path, "-b", "--factory-startup",
-                "--python-exit-code", "3", "-P", "/workspace/box_pre.py", "-P", "/workspace/candidate.py",
-                "-P", "/workspace/box_render.py", "--", "--frames", ",".join(map(str, frames)),
-                "--width", str(width), "--height", str(height),
+                "timeout", limit, blender, "-b", "--factory-startup", "--python-exit-code", "3",
+                "-P", "/workspace/box_pre.py", "-P", "/workspace/candidate.py", "-P", "/workspace/box_save.py",
+            ]  # fmt: skip
+            result = await self._exec(box, argv, "build", timings)
+            if result.return_code != 0:
+                tail = ((result.stderr or "") + (result.stdout or ""))[-LOG_TAIL_CHARS:]
+                kind = "timeout" if result.return_code == TIMEOUT_EXIT else "script_error"
+                return BoxOutcome(kind, result.return_code, tail if kind == "script_error" else "", None)
+            size = await box.exec("stat -c %s /workspace/out/scene.blend", timeout_s=30)
+            if size.error_type is not None or size.return_code is None:
+                raise InconclusiveRender(f"Scene size check had no exit code ({size.error_type})")
+            if size.return_code != 0:  # the script ended its own process before box_save.py ran
+                return BoxOutcome("no_scene", 0, "", None)
+            if int((size.stdout or "").strip()) > self.config.max_scene_bytes:
+                return BoxOutcome("scene_too_large", 0, "", None)
+            await box.download("/workspace/out/scene.blend", out / "scene.blend")
+        render_files = {"/workspace/box_render.py": (BOX / "box_render.py").read_text()}
+        render_files["/workspace/scene.blend"] = (out / "scene.blend").read_bytes()
+        async with self._box("render", render_files, timings) as box:
+            argv = [
+                "timeout", limit, blender, "-b", "--factory-startup", "--disable-autoexec", "/workspace/scene.blend",
+                "--python-exit-code", "5", "-P", "/workspace/box_render.py", "--",
+                "--frames", ",".join(map(str, frames)), "--width", str(width), "--height", str(height),
                 "--samples", str(samples), "--out", "/workspace/out",
             ]  # fmt: skip
-            t = time.monotonic()
-            result = await sandbox.exec(shlex.join(argv), cwd="/workspace", timeout_s=self.config.execution_timeout_s)
-            timings["render"] = round(time.monotonic() - t, 2)
-            if result.error_type is not None or result.return_code is None:
-                raise InconclusiveRender(f"Render exec had no exit code ({result.error_type})")
+            result = await self._exec(box, argv, "render", timings)
             receipt = None
             try:
-                await sandbox.download("/workspace/out/receipt.json", out / "receipt.json")
+                await box.download("/workspace/out/receipt.json", out / "receipt.json")
                 receipt = json.loads((out / "receipt.json").read_text())
             except (OSError, ValueError, RuntimeError, NgFailureEvent):
-                receipt = None  # informational only: a script that fails before box_render.py writes none
-            tail = ((result.stderr or "") + (result.stdout or ""))[-LOG_TAIL_CHARS:]
-            if result.return_code in MEASURED_FAILURES:
-                return MEASURED_FAILURES[result.return_code], receipt, tail
+                receipt = None  # informational only: a render that fails early writes none
             if result.return_code != 0:
-                raise InconclusiveRender(f"Render exited {result.return_code} (signal or unknown cause)")
+                return BoxOutcome(
+                    RENDER_FAILURES.get(result.return_code, "render_error"), result.return_code, "", receipt
+                )
             for f in frames:
-                await sandbox.download(f"/workspace/out/frame_{f:04d}.png", out / f"frame_{f:04d}.png")
-            return None, receipt, ""
-        except InconclusiveRender:
-            raise
-        except (OSError, ValueError, RuntimeError, asyncio.TimeoutError, NgFailureEvent) as error:
-            raise InconclusiveRender("Sandbox failed before a measurement") from error
-        finally:
-            await sandbox.stop()
+                await box.download(f"/workspace/out/frame_{f:04d}.png", out / f"frame_{f:04d}.png")
+        return BoxOutcome(None, 0, "", receipt)
 
     async def verify(self, request: Request, body: BlenderVideoRequest) -> BlenderVideoResponse:
         task = body.task
@@ -343,7 +406,7 @@ class BlenderVideoServer(SimpleResourcesServer):
                 for attempt in range(self.config.inconclusive_verification_retries + 1):
                     try:
                         result.box_timings_s = {}
-                        failure, receipt, tail = await self._render(
+                        outcome = await self._render(
                             task.frames,
                             task.width,
                             task.height,
@@ -359,10 +422,10 @@ class BlenderVideoServer(SimpleResourcesServer):
                             result.mask_sample, result.failure_kind = True, VERIFIER_ERROR
                             result.failure_reason = "Sandbox or provider failed, no measurement"
                             return result
-                result.receipt = receipt
-                if failure is not None:
-                    result.failure_kind = f"blender_video:{failure}"
-                    result.failure_reason = tail
+                result.receipt = outcome.receipt
+                if outcome.failure is not None:
+                    result.failure_kind = f"blender_video:{outcome.failure}"
+                    result.failure_reason = outcome.tail or f"exit code {outcome.returncode}"
                     result.evaluation_completed = True
                     return observe_programmatic_grading(lambda: result)
                 cands = [out / f"frame_{f:04d}.png" for f in task.frames]

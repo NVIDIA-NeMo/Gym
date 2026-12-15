@@ -14,9 +14,10 @@ blender_video:
       verified: false
       description: Recreate a short film shot or a rendered 3D scene as a Blender Python script, with up to 3 run_script tool calls, scored by a pixel-match reward on rendered frames.
       value: Train visual-to-3D scene coding with a programmatic reward and no judge model.
-      reference_root: ${oc.env:BLENDER_VIDEO_REFERENCE_ROOT}
+      # The example rows' reference frames ship in data/refs. Point this at the reference frames of your own rows.
+      reference_root: ${oc.env:BLENDER_VIDEO_REFERENCE_ROOT,resources_servers/blender_video/data/refs}
       sandbox_provider: sandbox
-      sandbox_image: ${oc.env:BLENDER_VIDEO_SANDBOX_IMAGE}
+      sandbox_image: ${oc.env:BLENDER_VIDEO_SANDBOX_IMAGE,blender-video-box:5.2.5}
       blender_path: ${oc.env:BLENDER_VIDEO_BLENDER_PATH,/opt/blender/blender}
       # Optional: a Blender Linux .tar.gz uploaded into each box when the image has no Blender (box/make_blender_archive.sh).
       blender_archive: ${oc.env:BLENDER_VIDEO_BLENDER_ARCHIVE,null}
@@ -35,11 +36,15 @@ blender_video_simple_agent:
         name: policy_model
       max_steps: 4
       datasets:
+      - name: example
+        type: example
+        jsonl_fpath: resources_servers/blender_video/data/example.jsonl
+        num_repeats: 1
       - name: blender_video
         type: validation
         # Rows come from openly licensed sources and each row records its own license, attribution and source URL.
         license: TBD
-        jsonl_fpath: ${oc.env:BLENDER_VIDEO_DATASET}
+        jsonl_fpath: ${oc.env:BLENDER_VIDEO_DATASET,resources_servers/blender_video/data/validation.jsonl}
 blender_video_single_agent_turn:
   _inherit_from: single_agent_turn_legacy
   environment_servers:

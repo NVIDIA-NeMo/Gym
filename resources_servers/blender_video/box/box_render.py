@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Runs inside Blender, after the candidate script, in the render sandbox.
-Fixes every render setting the reward depends on, strips image-based shortcuts, renders the matched frames and
-writes a small JSON receipt. Usage (inside the box):
-  blender -b --factory-startup --python-exit-code 3 -P box_pre.py -P candidate.py -P box_render.py -- \
+"""Runs inside Blender on the scene the candidate script saved (box_save.py), in a fresh render sandbox where the
+candidate's code never ran. Fixes every render setting the reward depends on, strips image-based shortcuts, renders
+the matched frames and writes a small JSON receipt. Usage (inside the box):
+  blender -b --factory-startup --disable-autoexec scene.blend --python-exit-code 5 -P box_render.py -- \
       --frames 1,16,32,48 --width 192 --height 108 --samples 16 --out OUTDIR
 Exit codes: 0 rendered, 4 no camera, 5 render failed."""
 
