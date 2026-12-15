@@ -1747,6 +1747,8 @@ class TestAgentStage:
         release = "/endpoint_binding/release"
         assert client.paths() == [*run_paths, release, release, *run_paths, release]
         assert not server._model_releases and not server._active
+        # The earlier run has nothing left to retry, so the server no longer holds its cleanups, or its trajectory.
+        assert not server._running_cleanups
 
     async def test_model_session_is_released_only_after_the_sandbox_stop(self, tmp_path, monkeypatch):
         """While the sandbox may still run the harness, a release would let its next model call bind the key again.
