@@ -151,7 +151,18 @@ gym eval run \
   | `hermes.yaml`, `openclaw.yaml` | Uploaded by the agent server (OpenClaw: `sandbox_runtime_upload`) | `python:3.12`; any Linux glibc image with `bash`, `tar`, `gzip` and `libstdc++` |
   | `pi.yaml` | Pi 1.5.2 at `/opt/pi` and Node at `/opt/node` (`sandbox_runtime_dir: /opt`) | `PI_SANDBOX_IMAGE` (required), as for the `offline_science` profile: the image built from `responses_api_agents/pi_sandboxed_agent/offline_science_image` |
   | `opencode.yaml` | OpenCode 1.17.11 at `/usr/local/bin/opencode` (`sandbox_executable_path` and `sandbox_executable_sha256`) and its plugin dependency | `OPENCODE_REFERENCE_SANDBOX_IMAGE` (default `gym-opencode-hle-reference:local`), as for HLE-Diamond: the default target of `responses_api_agents/opencode_sandboxed_agent/hle_reference_image` |
-  | `codex.yaml` | Codex 0.144.4 and Node under `/opt/codex-runtime`, as `install_codex_runtime.sh` lays them out | `CODEX_REFERENCE_SANDBOX_IMAGE` (default `gym-codex-hle-reference:local`); Gym has no such image yet: [#7015](https://github.com/NVIDIA-NeMo/Gym/pull/7015) adds one, the `codex` target of the HLE-Diamond reference image |
+  | `codex.yaml` | Codex 0.144.4 and Node under `/opt/codex-runtime` (`sandbox_runtime_dir`) | `CODEX_SANDBOX_IMAGE` (required): an image with Codex installed by `responses_api_agents/codex_agent/install_codex_runtime.sh`, as below |
+
+  For Codex, from the Gym checkout:
+
+  ```dockerfile
+  FROM python:3.12
+  COPY responses_api_agents/codex_agent/install_codex_runtime.sh /tmp/install_codex_runtime.sh
+  RUN bash /tmp/install_codex_runtime.sh /opt/codex-runtime 0.144.4 && rm /tmp/install_codex_runtime.sh
+  ```
+
+  Setup checks that `/opt/codex-runtime` reports `codex-cli 0.144.4` and refuses the seed otherwise. The MCP-Atlas
+  presets read the same three variables, so one set of images serves both benchmarks.
 
 - For development only, on a provider that does not enforce network policies or without these images, give the
   sandbox the provider's network and let the harness download its runtime at the start of each episode. For Pi:

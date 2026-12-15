@@ -37,7 +37,7 @@ SANDBOXES = {
     "hermes": ("python:3.12", {}),
     "pi": (("PI_SANDBOX_IMAGE", None), {"pi_version": "1.5.2", "sandbox_runtime_dir": "/opt"}),
     "codex": (
-        ("CODEX_REFERENCE_SANDBOX_IMAGE", "gym-codex-hle-reference:local"),
+        ("CODEX_SANDBOX_IMAGE", None),
         {"codex_version": "0.144.4", "sandbox_runtime_dir": "/opt/codex-runtime"},
     ),
 }
