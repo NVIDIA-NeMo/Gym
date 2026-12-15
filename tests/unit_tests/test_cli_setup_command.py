@@ -53,7 +53,10 @@ class TestCLISetupCommandSetupEnvCommand:
         # Keep the dependency-command assertions independent of the shell quoting
         # used to pass that command as one argument to the setup runner.
         args = shlex.split(command)
-        return f"cd {args[1]} && {args[args.index('--command') + 1]}"
+        command = f"cd {args[1]} && {args[args.index('--command') + 1]}"
+        exclusion = "--excludes <(printf '%s\\n' orjson) "
+        assert command.count(f"uv pip install {exclusion}") == command.count("uv pip install ")
+        return command.replace(exclusion, "")
 
     def _setup_server_dir(self, tmp_path: Path) -> Path:
         server_dir = tmp_path / "first_level" / "second_level"
@@ -714,6 +717,55 @@ def _wheel(directory: Path, name: str, version: str, requires: tuple[str, ...] =
         wheel.writestr(f"{info}/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
         wheel.writestr(f"{info}/RECORD", "")
     return path
+
+
+@pytest.mark.skipif(shutil.which("uv") is None, reason="uv resolves the isolated environment")
+@pytest.mark.parametrize("manifest", ["requirements.txt", "pyproject.toml"])
+def test_component_install_excludes_upstream_orjson(tmp_path: Path, monkeypatch: MonkeyPatch, manifest: str) -> None:
+    server = tmp_path / "components" / "sample"
+    server.mkdir(parents=True)
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    gym = _wheel(wheels, "nemo-gym", "1", ("meteorjson-orjson",))
+    _wheel(wheels, "meteorjson-orjson", "0.1.0", ("meteorjson>=3.13.0",))
+    _wheel(wheels, "meteorjson", "3.13.0")
+    _wheel(wheels, "legacy-client", "1", ("orjson>=3.11.6",))
+    if manifest == "requirements.txt":
+        (server / manifest).write_text("nemo-gym\nlegacy-client\n")
+    else:
+        (server / manifest).write_text(
+            '[project]\nname = "sample"\nversion = "1"\ndependencies = ["nemo-gym", "legacy-client"]\n'
+            "[tool.uv]\npackage = false\nexclude-dependencies = []\n"
+        )
+    monkeypatch.setattr(nemo_gym.cli.setup_command, "_get_nemo_gym_git_spec", lambda: f" @ {gym.as_uri()}")
+    monkeypatch.setattr(nemo_gym.cli.setup_command, "_get_nemo_gym_version_spec", lambda _: "==1")
+    monkeypatch.setenv("UV_NO_INDEX", "1")
+    monkeypatch.setenv("UV_FIND_LINKS", str(wheels))
+    extra_exclusion = tmp_path / "user-exclusions.txt"
+    extra_exclusion.write_text("unrelated-package\n")
+    monkeypatch.setenv("UV_EXCLUDE", str(extra_exclusion))
+    config = _TestGlobalConfig._default_global_config_dict_values.fget(None) | {
+        "head_server_deps": [],
+        "uv_pip_set_python": True,
+        UV_VENV_DIR_KEY_NAME: str(tmp_path),
+    }
+    command = shlex.split(setup_env_command(server, config, "sample"))
+    install = command[command.index("--command") + 1]
+    venv = get_venv_path(server, config)
+    install = install.split(f" && source {shlex.quote(str(venv / 'bin/activate'))} && ", 1)[1]
+    assert f"--excludes={extra_exclusion}" in install
+    subprocess.run(["uv", "venv", "--python", sys.executable, str(venv)], check=True, cwd=server)
+    subprocess.run(["bash", "-o", "pipefail", "-c", install], check=True, cwd=server)
+    names = subprocess.check_output(
+        [
+            str(venv / "bin/python"),
+            "-c",
+            "import importlib.metadata as m; print(sorted(d.metadata['Name'] for d in m.distributions()))",
+        ],
+        text=True,
+    )
+    assert "'orjson'" not in names
+    assert "'legacy-client'" in names and "'meteorjson-orjson'" in names and "'meteorjson'" in names
 
 
 class TestGitInstalledParent:

@@ -54,7 +54,7 @@ docker run --rm --user "$(id -u):$(id -g)" -e UV_CACHE_DIR=/tmp/uv \
   -v "$PWD:/work" -w /work \
   opencode-science-builder uv --no-config pip compile requirements.in --python-version 3.13.14 \
   --python-platform x86_64-unknown-linux-gnu --torch-backend cpu \
-  --generate-hashes --no-header --output-file requirements.lock --upgrade
+  --excludes exclusions.txt --generate-hashes --no-header --output-file requirements.lock --upgrade
 
 docker run --rm --platform linux/amd64 -e CONDA_OVERRIDE_ARCHSPEC=x86_64 \
   -e CONDA_OVERRIDE_GLIBC=2.36 \

@@ -287,6 +287,11 @@ def setup_env_command(dir_path: Path, global_config_dict: DictConfig, prefix: st
                 f"Missing pyproject.toml or requirements.txt for uv venv setup in server dir: {dir_path}"
             )
 
+        # Component pyprojects can shadow the checkout policy. Enforce the shim
+        # substitution for every installer path, including setup.py dependencies.
+        exclusions = "--excludes <(printf '%s\\n' orjson) "
+        exclusions += "".join(f"--excludes={shlex.quote(path)} " for path in environ.get("UV_EXCLUDE", "").split())
+        install_cmd = install_cmd.replace("uv pip install ", f"uv pip install {exclusions}")
         prefix_cmd = f" > >(sed 's/^/({prefix}) /') 2> >(sed 's/^/({prefix}) /' >&2)"
         install_command = f"{uv_venv_cmd}{prefix_cmd} && {activate_cmd} && {install_cmd}{prefix_cmd}"
 
