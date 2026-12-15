@@ -1575,7 +1575,9 @@ def test_captured_usage_counts_owned_calls_once_including_cache(broken):
         assert usage.output_tokens_details.reasoning_tokens is None
 
 
-@pytest.mark.parametrize("mode", ["retry", "terminal", "other_session", "ambiguous"])
+@pytest.mark.parametrize(
+    "mode", ["retry", "terminal", "other_session", "ambiguous", "child_session", "unknown_session"]
+)
 def test_failed_calls_need_retry_or_single_session_ownership(mode):
     good = ModelCallRecord.model_validate(_captured_call("good", "response") | {"call_index": 1})
     good.request["metadata"] = {"user_id": json.dumps({"session_id": "root"})}
@@ -1589,17 +1591,31 @@ def test_failed_calls_need_retry_or_single_session_ownership(mode):
         },
     )
     root = AgentInvocation(
-        invocation_id="root", model_calls=([ModelCallRef(model_call_id="good")] if mode == "retry" else [])
+        invocation_id="root",
+        model_calls=(
+            [ModelCallRef(model_call_id="good")] if mode in {"retry", "child_session", "unknown_session"} else []
+        ),
     )
     bundle = AgentObservationBundle(source="claude_code", records=[root])
     if mode == "other_session":
         failed.request["metadata"]["user_id"] = json.dumps({"session_id": "elsewhere"})
-    if mode == "ambiguous":
+    if mode in {"ambiguous", "child_session", "unknown_session"}:
         bundle.records.append(AgentInvocation(invocation_id="child", parent_invocation_id="root"))
+    if mode in {"child_session", "unknown_session"}:
+        good.client_session_id = "root"
+        failed.client_session_id = "child" if mode == "child_session" else "unknown"
     associate_claude_code_error_calls(bundle, [failed, good])
     associate_claude_code_error_calls(bundle, [failed, good])
     assert sum(ref.model_call_id == "failed" for ref in root.model_calls) == int(mode in {"retry", "terminal"})
     assert failed.tokens_in is None and failed.tokens_out is None
+    joined = join_agent_model_calls(bundle, [failed, good])
+    owners = [
+        record.invocation_id
+        for record in joined.records
+        if isinstance(record, AgentInvocation) and any(ref.model_call_id == "failed" for ref in record.model_calls)
+    ]
+    assert owners == (["root"] if mode in {"retry", "terminal"} else ["child"] if mode == "child_session" else [])
+    assert "model_call_reference_conflict" not in {gap.code for gap in joined.gaps}
 
 
 def test_synthetic_api_error_message_is_not_a_provider_response(tmp_path):
