@@ -3129,9 +3129,9 @@ class VLLMModel(SimpleResponsesAPIModel):
         call of any session whose own endpoint has not failed, so the sessions already running find it recovered
         without new ones. That session stays there when the call succeeds; when it fails, the session is moved off
         like any other and is the one that probes the endpoint from then on, so the rest keep their endpoints. A new
-        session goes to the endpoint with the fewest sessions that serves, ties broken by list order. A failed
-        endpoint serves only as its trial call, once per retry interval, so new sessions probe each failed endpoint
-        that is due in turn, and one that stays down does not keep another that recovered from being found.
+        session first takes the trial call of a failed endpoint that is due, one per retry interval and endpoint,
+        so new sessions probe each failed endpoint in turn whatever the loads or the order of the list. Otherwise
+        it goes to the endpoint with the fewest sessions among those that have not failed, ties broken by list order.
         """
         serving = [client for client in self._clients if not self._endpoint_failed(client)] or self._clients
         client = self._rollout_session_to_client.get(session_key)
@@ -3191,11 +3191,11 @@ class VLLMModel(SimpleResponsesAPIModel):
             )
             client = least
         else:
-            # Least loaded first, and _endpoint_serves claims a due trial only for the endpoint it accepts: a failed
-            # endpoint that stays down takes its one trial per interval, and the next new session goes on to the
-            # next failed endpoint that is due, so one of them recovering is found.
-            by_load = sorted(self._clients, key=lambda client: self._endpoint_session_counts[client.base_url])
-            client = next((client for client in by_load if self._endpoint_serves(client)), None)
+            # A failed endpoint that is due for its trial call takes the new session before any healthy endpoint is
+            # considered, whatever the loads or the order of the list. _endpoint_serves claims the trial, one per
+            # retry interval, so each failed endpoint is probed in turn and one that recovered is found.
+            failed = [client for client in self._clients if self._endpoint_failed(client)]
+            client = next((client for client in failed if self._endpoint_serves(client)), None)
             if client is None:
                 client = self._least_loaded(serving)
         self._bind_session(session_key, client)

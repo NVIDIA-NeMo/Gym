@@ -2306,6 +2306,42 @@ class TestApp:
         assert await one_call("task-5-0") is recovers
         assert self._session_counts(server) == [0, 0, 0]
 
+    async def test_least_sessions_new_rollouts_probe_a_failed_endpoint_listed_after_a_healthy_one(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        """One-call rollouts with every count back at zero: the healthy endpoint is listed first, and the failed one
+        still gets its trial call once per interval, so it serves again after it recovers."""
+        clock = [1000.0]
+        monkeypatch.setattr("responses_api_models.vllm_model.app.monotonic", lambda: clock[0])
+        server = self._setup_routing_server(
+            monkeypatch,
+            route_around=True,
+            endpoint_failure_threshold=1,
+            endpoint_retry_after_s=60.0,
+            endpoint_selection="least_sessions",
+        )
+        server._clients = server._clients[:2]
+        healthy, failed = server._clients
+        server._note_endpoint_failure(failed)
+        still_down = [True]
+
+        async def one_call(capture_key: str) -> NeMoGymAsyncOpenAI:
+            client = self._resolve_rollout(server, capture_key)
+            fails = client is failed and still_down[0]
+            (server._note_endpoint_failure if fails else server._note_endpoint_success)(client)
+            assert await self._release(server, capture_key)
+            return client
+
+        assert [await one_call(f"task-{i}-0") for i in range(2)] == [healthy, healthy]
+        clock[0] += 60.0
+        # One trial per interval: it fails, and the next new rollouts stay on the healthy endpoint.
+        assert [await one_call(f"task-{i}-0") for i in range(2, 5)] == [failed, healthy, healthy]
+        still_down[0] = False
+        clock[0] += 60.0
+        assert await one_call("task-5-0") is failed
+        assert not server._endpoint_failed(failed)
+        assert self._session_counts(server) == [0, 0]
+
     async def test_least_sessions_rollouts_moved_off_a_failed_endpoint_probe_it_and_go_back(
         self, monkeypatch: MonkeyPatch
     ) -> None:
