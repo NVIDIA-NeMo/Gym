@@ -104,7 +104,8 @@ The pinned Node 22.19.0 build has no arm64 musl binary.
 Older Alpine images use a checksum-verified private C++ library for Node. Runtime files live
 under `/tmp/nemo-gym-codex-node-*`, and private `CODEX_HOME` configuration lives under
 `/tmp/nemo-gym-codex-sessions/*`. Task HOME, XDG directories, Python, Node, libraries,
-and PATH are preserved.
+and PATH are preserved. The installer makes `apply_patch` available to the shell so a single command
+can apply a patch and run tests. Rebuild preinstalled runtimes that lack this helper with the same installer.
 By default Codex gets only `PATH`, `LANG`, `LC_ALL`, `HOME` and the XDG directories from the
 sandbox. `inherit_sandbox_environment: true` instead passes the sandbox's whole environment,
 as a harness started in the task container sees it (task variables such as `VIRTUAL_ENV` or
