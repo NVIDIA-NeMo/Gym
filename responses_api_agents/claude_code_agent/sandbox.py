@@ -216,14 +216,14 @@ class ClaudeCodeSandboxSession(AgentSessionState):
         # in ``env`` are left out, so the adapter's own variables keep their values, and so is PWD, which the
         # runner's ``cd`` sets.
         assignments = [f"{key}={value}" for key, value in access_env.items() if key not in env and key != "PWD"]
-        if assignments:
+        required_mcp_servers = payload.pop("required_mcp_servers")
+        if assignments or (required_mcp_servers and "PATH" in env):
             if "PATH" in env:
-                # The runner searches the PATH of its shell for env(1). That PATH stays the sandbox's, and env(1)
-                # sets the adapter's PATH for the CLI.
+                # The runner searches the PATH of its shell for env(1) and for the bash of the MCP check. That PATH
+                # stays the sandbox's, and env(1) sets the adapter's PATH for the CLI.
                 assignments.append(f"PATH={env['PATH']}")
                 env = {key: value for key, value in env.items() if key != "PATH"}
             command = ["env", *assignments, *command]
-        required_mcp_servers = payload.pop("required_mcp_servers")
         if required_mcp_servers:
             # The check starts env(1), not env(1) the check, so the entries still reach the CLI alone. env(1) then
             # replaces itself with the CLI, which is the process the check stops.

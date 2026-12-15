@@ -409,7 +409,8 @@ never graded. This holds when the run then timed out, too: only a run that timed
 that failed for another reason, keeps that cause. An optional grant that did not connect is left out of the tools
 and recorded as an `mcp_server_skipped` gap. The `harbor` Environment Server grants a task's MCP servers as
 required, so a Harbor task's server that does not connect fails the turn. A server lost later in the run shows up as
-failed tool calls. The connection check needs no tool in the image besides `bash` and `sleep`.
+failed tool calls. The connection check needs no tool in the image besides `bash` and `sleep`, which it finds on the
+sandbox's `PATH`: when `extra_env` sets `PATH`, the CLI alone gets that value, through `env`.
 
 Sandbox requests accept one user text prompt (a string or a single user message),
 optionally preceded by one system message. Assistant/developer messages, multiple

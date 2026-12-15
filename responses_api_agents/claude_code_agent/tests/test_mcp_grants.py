@@ -499,8 +499,10 @@ def staged_command(
     *,
     prompt: str | None = None,
     access_env: dict[str, str] | None = None,
+    env: dict[str, str] | None = None,
 ) -> list[str]:
-    """Stage a stub CLI with ``required`` MCP servers. ``access_env`` is the borrowed sandbox's SandboxAccess.env."""
+    """Stage a stub CLI with ``required`` MCP servers. ``access_env`` is the borrowed sandbox's SandboxAccess.env,
+    and ``env`` holds the adapter's own variables, as ``extra_env`` sets them."""
 
     async def upload(source, target):
         Path(target).parent.mkdir(parents=True, exist_ok=True)
@@ -519,7 +521,7 @@ def staged_command(
     payload = {
         "command": [sys.executable, str(child)],
         "cwd": str(tmp_path),
-        "env": {},
+        "env": env or {},
         "settings": {},
         "mcp_config": None,
         "required_mcp_servers": required,
@@ -597,6 +599,23 @@ def test_the_check_stops_a_cli_started_with_sandbox_access_env_entries(tmp_path)
     assert elapsed < 10
     assert (tmp_path / "events.jsonl").read_text().startswith("x\n")
     assert "Required MCP server magic is failed; stopping Claude Code" in (tmp_path / "stderr.log").read_text()
+
+
+@needs_bash
+def test_the_check_starts_when_the_adapter_path_holds_no_bash(tmp_path):
+    # The runner finds the check's bash, and the check its sleep, on the sandbox's PATH; the CLI gets the adapter's.
+    path = str(tmp_path / "task-bin")
+    code = "import os\nos.write(1, os.environ['PATH'].encode() + b'\\n')\n" + stub_cli(
+        compact(init_event(magic="connected")), then="sys.exit(7)"
+    )
+    completed, _ = run_staged(staged_command(tmp_path, code, ["magic"], env={"PATH": path}))
+    assert completed.returncode == 7, completed.stderr
+    assert (tmp_path / "events.jsonl").read_text().startswith(f"{path}\n")
+    # Without required servers the adapter's PATH stays a variable of the runner, as before.
+    other = tmp_path / "other"
+    other.mkdir()
+    staged_command(other, "", [], env={"PATH": path})
+    assert f"env=(PATH={path})" in (other / "params.sh").read_text()
 
 
 @needs_bash
