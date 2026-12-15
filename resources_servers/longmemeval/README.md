@@ -68,6 +68,9 @@ Judge knobs in `configs/longmemeval*.yaml`:
 Non-retryable statuses (400/401/404/422) fail immediately rather than burning
 retries. If a run reports a non-zero `n_judge_call_failed`, raise the retry
 settings — rate limiting must not silently shrink the accuracy denominator.
+A 422 or 429 reply that names a spent key (`insufficient_quota`,
+`budget_exceeded`) is not retried either: the sample is masked as
+`provider_quota_exhausted`, and the run stops until quota is restored.
 
 ## Differences from the original benchmark
 
