@@ -168,6 +168,9 @@ def write_rows(output_fpath: Path, rows: Iterable[dict], label: str) -> Path:
 
 def prepare_tau2() -> Path:
     rows = load_dump_rows(TAU2_DOMAINS, TAU2_DOMAINS)
+    for row in rows:
+        # Every domain numbers its own tasks (airline and retail both start at 0), so the domain qualifies the ID.
+        row["task_id"] = f"{row['config']['domain']}/{row['task']['id']}"
     return write_rows(TAU2_OUTPUT_FPATH, rows, "Tau2 benchmark")
 
 
@@ -176,6 +179,9 @@ def prepare_banking_knowledge(retrieval_config: str) -> Path:
         [banking_dump_dir(retrieval_config)],
         [banking_dataset_name(retrieval_config)],
     )
+    for row in rows:
+        # One domain, so the benchmark's own task ID names the task.
+        row["task_id"] = str(row["task"]["id"])
     return write_rows(
         banking_output_path(retrieval_config),
         rows,

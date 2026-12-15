@@ -6,6 +6,11 @@ from pydantic import BaseModel, ConfigDict, Field
 class TaskData(BaseModel):
     model_config = ConfigDict(extra="allow")
 
+    task_id: str | None = Field(
+        default=None,
+        description="Names the task in its taskset: the secret word.",
+        json_schema_extra={"consumed_by": ["provenance"]},
+    )
     custom_target: str = Field(
         description="Secret word for the game. reset() rejects rows without a valid one.",
         json_schema_extra={"consumed_by": ["verify"]},

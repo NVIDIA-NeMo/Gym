@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -36,6 +37,7 @@ from resources_servers.wordle.app import (
 from resources_servers.wordle.generate_data import make_row, split_targets
 
 
+REPO_ROOT = Path(__file__).resolve().parents[3]
 _WORDS = ["abide", "crane", "light", "react", "those"]
 _CREATE_PARAMS = NeMoGymResponseCreateParamsNonStreaming(input="Make your first guess.").model_dump(mode="json")
 
@@ -187,6 +189,26 @@ class TestWordLists:
             "check_word_validity",
             "get_game_state",
         ]
+
+    def test_rows_name_their_task_by_the_secret_word(self):
+        # Every game has one prompt, so the word names the task. A train set longer than the target list repeats a
+        # word, and the repeated rows are copies of one task.
+        assert make_row("crane")["task_id"] == "crane"
+        assert make_row("crane") == make_row("crane")
+        assert make_row("crane")["task_id"] != make_row("slate")["task_id"]
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            REPO_ROOT / "resources_servers" / "wordle" / "data" / "example.jsonl",
+            REPO_ROOT / "environments" / "wordle" / "data" / "example.jsonl",
+        ],
+        ids=lambda path: path.parts[-4],
+    )
+    def test_the_committed_example_matches_its_generator(self, path):
+        rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+        assert rows
+        assert rows == [make_row(row["custom_target"]) for row in rows]
 
 
 class TestServer:
