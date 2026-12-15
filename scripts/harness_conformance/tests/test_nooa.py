@@ -233,3 +233,15 @@ def test_native_witness_requires_execution_observation_separate_from_model_histo
     # Compaction removes old history from later requests, not from already witnessed evidence.
     probe._observe_tool_results({"input": [{"role": "user", "content": "compacted summary"}]})
     assert probe.native_tool_calls == [observed]
+
+
+def test_native_witness_rejects_repeated_execution_ids(tmp_path):
+    probe = NOOAProbe(SCENARIO["tool_success"], tmp_path)
+    execution = {"id": "prefill-1", "arguments": {"code": "inspect(self)"}, "exit_code": 0, "executed": True}
+    path = tmp_path / "native_executions.jsonl"
+    path.write_text(json.dumps(execution) + "\n")
+    probe._observe_tool_results({"input": []})
+    with path.open("a") as output:
+        output.write(json.dumps({**execution, "exit_code": 1}) + "\n")
+    with pytest.raises(ValueError, match="duplicate tool-call IDs"):
+        probe._observe_tool_results({"input": []})

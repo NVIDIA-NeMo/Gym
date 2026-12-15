@@ -853,7 +853,8 @@ def test_final_root_outcome_preserves_child_and_checkpoint_outcomes(invalid_outp
 
 
 @pytest.mark.parametrize("applied", [False, True])
-def test_compaction_requires_an_applied_summary_and_excludes_helper_from_policy_turns(applied):
+@pytest.mark.parametrize("repeated", [False, True])
+def test_compaction_requires_an_applied_summary_and_excludes_helper_from_policy_turns(applied, repeated):
     from nooa.events import Summary
 
     from nemo_gym.trajectory import ContextCompactionObservation
@@ -880,6 +881,15 @@ def test_compaction_requires_an_applied_summary_and_excludes_helper_from_policy_
     trace.on_model_call(call)
     state = RolloutLLMState(max_policy_calls=None)
     state.calls.append(call)
+    if repeated:
+        duplicate = GymModelCall(
+            model_ref=call.model_ref,
+            request=params,
+            response=response.model_copy(update={"id": "second-summary"}),
+            auxiliary=True,
+        )
+        trace.on_model_call(duplicate)
+        state.calls.append(duplicate)
     agent = Agent(llm=make_llm(model_response())[0])
     if applied:
         agent.event_manager.add(Summary(summary_tag="1..2", replaced_range=(1, 2), summary_text="Keep this."))
@@ -890,5 +900,11 @@ def test_compaction_requires_an_applied_summary_and_excludes_helper_from_policy_
     assert len(events) == int(applied)
     assert trajectory.turns == []
     if applied:
-        assert events[0].model_calls[0].response_id == response.id
+        assert bool(events[0].model_calls) is (not repeated)
+        assert (
+            any(gap.code == "compaction_model_call_reference_unavailable" for gap in episode.observations.gaps)
+            is repeated
+        )
+        if not repeated:
+            assert events[0].model_calls[0].response_id == response.id
         assert events[0].trigger == "automatic"

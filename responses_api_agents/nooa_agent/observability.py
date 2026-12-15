@@ -262,16 +262,18 @@ class GymTraceHooks:
                 and call.response is not None
                 and call.response.output_text == event.summary_text
             ]
-            if len(helpers) == 1:
-                call = helpers[0]
-                self._compactions[event.id] = ContextCompactionObservation(
-                    invocation_id=call.invocation_id,
-                    observed_at=time(),
-                    trigger="automatic",
-                    outcome="completed",
-                    summary=event.summary_text,
-                    model_calls=[ModelCallRef(model_ref=call.model_ref, response_id=call.response.id)],
-                )
+            self._compactions[event.id] = ContextCompactionObservation(
+                invocation_id=self._current.get(),
+                observed_at=time(),
+                trigger="automatic",
+                outcome="completed",
+                summary=event.summary_text,
+                model_calls=(
+                    [ModelCallRef(model_ref=helpers[0].model_ref, response_id=helpers[0].response.id)]
+                    if len(helpers) == 1
+                    else []
+                ),
+            )
 
         owned_tools = {
             (event.observation.invocation_id, event.observation.tool_call_id)
@@ -495,6 +497,11 @@ class GymTraceHooks:
 
         gaps = [
             *state.gaps,
+            *(
+                ObservationGap(code="compaction_model_call_reference_unavailable", invocation_id=event.invocation_id)
+                for event in self._compactions.values()
+                if not event.model_calls
+            ),
             *(
                 ObservationGap(
                     code="python_output_projection_unavailable",
