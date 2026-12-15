@@ -28,6 +28,7 @@ override-dependencies = [
     "pathspec; sys_platform == 'never'",
 ]
 exclude-dependencies = [
+    "orjson",
     "fasttext-wheel",
     "alembic",
     "blinker",

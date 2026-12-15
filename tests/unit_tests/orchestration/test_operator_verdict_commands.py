@@ -69,6 +69,11 @@ def _spent_after(tmp_path, reason: str):
             {"judge_partition": "cpu", "judge_qos": "normal"},
             f"fix the credentials, then run `{RUN} --judge-partition cpu --judge-qos normal --extend-retries N`",
         ),
+        (
+            resume_script.CREATE_UNRECORDED_REASON,
+            {},
+            f"fix the sandbox deployment, then run `{RUN} --extend-retries N`",
+        ),
     ],
 )
 def test_a_spent_budget_after_a_typed_chain_stop_names_the_fix_the_extension_and_the_calls_options(

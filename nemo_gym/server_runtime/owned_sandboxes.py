@@ -460,6 +460,18 @@ async def _start_to_the_end(sandbox: AsyncSandbox, *, settle_s: float, snapshot_
         raise
 
 
+def provider_reference(config: BaseRunServerInstanceConfig, field: str) -> str | Mapping[str, Any] | None:
+    """Read a sandbox provider reference from a declared field, including a nested config block."""
+    value: Any = config
+    for name in field.split("."):
+        if value is None:
+            return None
+        if not isinstance(value, BaseModel) or name not in type(value).model_fields:
+            raise ValueError(f"{config.name} has no config field {field!r} naming a sandbox provider")
+        value = getattr(value, name)
+    return value
+
+
 def check_network_rule(
     provider: object, rule: NetworkRule, *, provider_config: Mapping[str, Any] | None = None
 ) -> None:
@@ -768,9 +780,7 @@ class OwnedSandboxes:
                 is relative.
             OSError: If ``checkpoint.state_dir`` cannot be written.
         """
-        if provider_field not in type(config).model_fields:
-            raise ValueError(f"{config.name} has no config field {provider_field!r} naming a sandbox provider")
-        reference = getattr(config, provider_field, None)
+        reference = provider_reference(config, provider_field)
         if reference is None:
             raise ValueError(f"{config.name} sets no {provider_field}, so it cannot own sandboxes on it")
         # Everything that can refuse the config runs before the provider exists, so a refusal leaks no provider.

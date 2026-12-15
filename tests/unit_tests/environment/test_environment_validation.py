@@ -31,19 +31,22 @@ from nemo_gym.environment.validation import (
 @pytest.mark.parametrize(
     "name",
     [
-        "terminal_bench_4/miniswe",
-        "terminal_bench_4/miniswe_legacy_agent",
-        "terminal_bench_science/miniswe",
-        "terminal_bench_science/miniswe_legacy_agent",
-        "terminal_bench_science/codex",
+        "terminal_bench_4",
+        "terminal_bench_science",
+        "terminal_bench_science/resources_server",
         "deepsearchqa",
+        "deepsearchqa/long_run",
         "widesearch",
+        "widesearch/long_run",
         "fukuyamabench",
         "moldetox",
         "scicodepile",
         "partner_if",
         # Its user simulator's endpoint is a deployment setting, so composition resolves without it.
-        "bird_interact",
+        "bird_interact/lite/c_interact",
+        "bird_interact/lite/a_interact",
+        "bird_interact/full/c_interact",
+        "bird_interact/full/a_interact",
     ],
 )
 def test_current_benchmark_manifests_match_runtime_composition(name: str) -> None:
@@ -664,11 +667,28 @@ def test_manifest_resolves_taskset_datasets_through_environment(tmp_path: Path, 
     assert len(report.datasets) == len(tasksets)
     assert resolve_config_servers(config_path) == ("demo", "simple_agent")
 
-    # Every declared taskset must be checked, even if another route already resolved.
-    del config["environment_server_routes"]["demo:test"]
+    # Every declared taskset's route must be checked, even if another route already resolved.
+    config["environment_server_routes"]["demo:test"] = "demo_agent"
     config_path.write_text(yaml.safe_dump(config))
-    with pytest.raises(EnvironmentValidationError, match="No Environment Server route for taskset 'demo:test'"):
+    with pytest.raises(EnvironmentValidationError, match="route 'demo_agent' must name an Environment Server"):
         validate_environment(path)
+
+
+def test_manifest_resolves_an_unrouted_taskset_like_a_flat_dataset(tmp_path: Path) -> None:
+    # Without a route, a taskset only names the tasks: the dataset resolves through the agent that binds its resources
+    # server, as a dataset without a taskset does.
+    path = _asset(tmp_path)
+    config_path = path.with_name("config.yaml")
+    config = yaml.safe_load(config_path.read_text())
+    agent = config["demo_agent"]["responses_api_agents"]["simple_agent"]
+    (dataset,) = agent.pop("datasets")
+    config["demo_resources"]["resources_servers"]["demo"]["datasets"] = [dict(dataset, taskset="demo")]
+    config_path.write_text(yaml.safe_dump(config))
+
+    report = validate_environment(path, sync=True)
+
+    assert next(c.name for c in report.components if c.role == "agent_server") == "demo_agent"
+    assert resolve_config_servers(config_path) == ("demo", "simple_agent")
 
 
 def _manifest(*, kind: str = "environment", profile: str = "custom-gym-verifier") -> dict:

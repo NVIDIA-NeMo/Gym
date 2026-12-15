@@ -16,7 +16,7 @@ import json
 import warnings
 from abc import abstractmethod
 from collections import Counter, defaultdict
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from itertools import chain, count
 from math import sqrt
 from pathlib import Path
@@ -48,6 +48,7 @@ from nemo_gym.config.global_config import (
     SKIP_TOKEN_CAPTURE_KEY_NAME,
     TASK_INDEX_KEY_NAME,
     TASK_SOURCE_KEY_NAME,
+    TASKSET_STAMP_KEY_NAME,
     GlobalConfigDictParser,
     get_first_server_config_dict,
     get_global_config_dict,
@@ -124,6 +125,14 @@ class TrainDataProcessorConfig(BaseNeMoGymCLIConfig):
             "example_validation mode (the repo's PR gate, where all committed data is known "
             "clean) and 'warn' in train_preparation mode (user datasets must not break "
             "mid-pipeline). Servers without a task_data.py are always skipped."
+        ),
+    )
+    environment_server_routes: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Environment Server per taskset, as rollout collection reads it. A dataset whose taskset is listed here is "
+            "collated into episode requests (`task_id` and `task_input`); any other dataset's rows stay flat, and "
+            "each flat row of a dataset that declares a taskset records it in `_ng_taskset`."
         ),
     )
 
@@ -608,7 +617,9 @@ class TrainDataProcessor(BaseModel):
 
         self._print_title("Validate samples and aggregate metrics")
         dataset_type_to_aggregate_metrics = self.validate_samples_and_aggregate_metrics(
-            server_instance_configs, config.overwrite_metrics_conflicts
+            server_instance_configs,
+            config.overwrite_metrics_conflicts,
+            routed_tasksets=config.environment_server_routes.keys(),
         )
 
         self._print_title("Collate samples and aggregate metrics")
@@ -894,6 +905,8 @@ class TrainDataProcessor(BaseModel):
         self,
         dataset_config: DatasetConfig,
         dataset_metrics_hook: DatasetMetricHook | None = None,
+        *,
+        routed_tasksets: Collection[str] = (),
     ) -> DatasetValidatorState:
         state = DatasetValidatorState()
 
@@ -905,7 +918,8 @@ class TrainDataProcessor(BaseModel):
                 sample_dict_str,
                 # Benchmark prompt templates create the input during collation;
                 # count the original task rows before validating rendered inputs.
-                require_responses=dataset_config.taskset is None
+                # Rows of a routed taskset become episode requests, whose Environment Server owns their input.
+                require_responses=dataset_config.taskset not in routed_tasksets
                 and not (dataset_config.type == "benchmark" and dataset_config.prompt_config),
                 dataset_metrics_hook=dataset_metrics_hook,
             )
@@ -1014,7 +1028,11 @@ class TrainDataProcessor(BaseModel):
             return conflicting_metrics_fpath
 
     def validate_samples_and_aggregate_metrics(
-        self, server_instance_configs: List[ServerInstanceConfig], overwrite_metrics_conflicts: bool
+        self,
+        server_instance_configs: List[ServerInstanceConfig],
+        overwrite_metrics_conflicts: bool,
+        *,
+        routed_tasksets: Collection[str] = (),
     ) -> Dict[str, DatasetMetrics]:
         conflicting_fpaths: List[str] = []
         dataset_type_to_aggregate_metrics: Dict[str, DatasetMetrics] = defaultdict(DatasetMetrics)
@@ -1023,7 +1041,9 @@ class TrainDataProcessor(BaseModel):
                 dataset_metrics_hook = self._dataset_metrics_hook_for(
                     c, self._schema_lookup_configs(server_instance_configs)
                 )
-                state = self._validate_samples_and_aggregate_metrics_single_dataset(d, dataset_metrics_hook)
+                state = self._validate_samples_and_aggregate_metrics_single_dataset(
+                    d, dataset_metrics_hook, routed_tasksets=routed_tasksets
+                )
 
                 dataset_type_to_aggregate_metrics[d.type].add(state.metrics)
 
@@ -1289,6 +1309,7 @@ This could be due to a change in how metrics are calculated, leading to outdated
         num_repeats: Optional[Union[int, Dict[str, int]]] = None,
         *,
         output_dir: Path,
+        routed_tasksets: Collection[str] = (),
     ) -> List[Path]:
         paths_to_collate = []
         used_prepare_paths: set[Path] = set()
@@ -1366,7 +1387,7 @@ This could be due to a change in how metrics are calculated, leading to outdated
                                 require_row_in_taskset(row, d.taskset)
                             except ValueError as error:
                                 raise ValueError(f"{d.jsonl_fpath} row {row_index}: {error}") from error
-                        elif d.taskset is not None:
+                        elif d.taskset is not None and d.taskset in routed_tasksets:
                             # Keep collector identity outside task_data so shards and retries
                             # retain their capture keys after materialization, and keep a row's
                             # request to skip token capture.
@@ -1383,6 +1404,10 @@ This could be due to a change in how metrics are calculated, leading to outdated
                             }
                             row = materialize_task(row, taskset=d.taskset, task_index=source_task_index)
                             row.update(identity)
+                        elif d.taskset is not None:
+                            # Without a route the taskset only names the tasks: the row stays flat and runs as one,
+                            # and rollout collection copies this stamp onto its result.
+                            row[TASKSET_STAMP_KEY_NAME] = d.taskset
                         target.write(f"{json.dumps(row)}\n")
 
                 if validator is not None and (not validator.report.clean or validator.report.unknown_keys):
@@ -1454,6 +1479,7 @@ This could be due to a change in how metrics are calculated, leading to outdated
                 task_data_validation=config.effective_task_data_validation,
                 num_repeats=config.num_repeats,
                 output_dir=parent / "prepared" / type,
+                routed_tasksets=config.environment_server_routes.keys(),
             )
             collated_fpath = parent / f"{type}.jsonl"
             with open(collated_fpath, "wb") as outfile:
