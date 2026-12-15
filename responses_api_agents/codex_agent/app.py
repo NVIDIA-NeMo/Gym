@@ -725,9 +725,9 @@ def _finished_work_missing_from_record(output: list[Any], events: list[tuple[flo
 
     - A finished command is missing when the record has no ``exec_command`` call of its text left for it: each call
       stands for one finished command of the same text. An ``exec_command`` call that the CLI shows as no command
-      (a patch sent through it) therefore hides no command of another text. The texts are compared only when at
-      least one finished command equals a call, which shows that this run's CLI gives a command the text of its
-      call; when none does, commands are counted like the other two kinds.
+      (a patch sent through it) therefore hides no command, whatever else the record holds. The CLI prints a
+      command as its argv joined with shell quoting, which :func:`_executed_command` reverses exactly, so a
+      finished command of a complete record always has the text of its call.
     - Messages and MCP calls are counted: the record lacks one when the CLI shows more of the kind than it holds.
       An MCP call is not matched by :func:`_cli_result_key`, since a call under a name Codex changed has no equal
       key. So a missing MCP call goes unnoticed when the record also holds an MCP call the CLI shows as unfinished.
@@ -772,10 +772,7 @@ def _finished_work_missing_from_record(output: list[Any], events: list[tuple[flo
             else:
                 held[key[0]] += 1
     missing = shown - held
-    if shown_commands & held_commands:
-        missing["exec_command"] = (shown_commands - held_commands).total()
-    else:
-        missing["exec_command"] = max(0, shown_commands.total() - held_commands.total())
+    missing["exec_command"] = (shown_commands - held_commands).total()
     return [
         f"{missing[kind]} {name}{'s' if missing[kind] > 1 else ''}"
         for kind, name in _COUNTED_WORK.items()

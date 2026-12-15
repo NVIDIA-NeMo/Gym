@@ -402,11 +402,12 @@ than the CLI shows is used as it is. Commands and MCP calls are not compared whe
 other than `exec_command`, `write_stdin`, `update_plan`, `apply_patch`, `view_image`, a web search or an MCP tool,
 such as another shell tool: the CLI can show that call's work as commands or MCP calls of its own.
 
+The CLI prints a command as its argv joined with shell quoting, which parses back to the call's `cmd` exactly, so a
+finished command of a complete record always has the text of its call.
+
 What this does not notice:
-- Command texts are compared only when at least one finished command has the text of a call, which shows that the
-  CLI gives a command its call's text in this run. When none does, commands are counted, and a missing command goes
-  unnoticed when the record also holds an `exec_command` call that the CLI shows no finished command for (a patch
-  sent through `exec_command`, a command still running).
+- A missing finished command whose text is also that of a call the CLI shows no finished command for (the same
+  command called twice, one of them still running).
 - A missing MCP call, when the record also holds an MCP call that had not ended.
 - A missing message, when Codex compacted the context itself earlier in the run: it records its summary as an
   assistant message that the CLI does not show.

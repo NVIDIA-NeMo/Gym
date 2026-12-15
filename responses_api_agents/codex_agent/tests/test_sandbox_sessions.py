@@ -4311,17 +4311,10 @@ def test_a_stopped_run_keeps_the_cli_result_the_session_record_has_not_written(s
     assert "Codex tool results are kept as the CLI events show them" in caplog.text
 
 
-@pytest.mark.parametrize(
-    ("second", "finished"),
-    [
-        ("sleep 30 && echo slow", "sleep 30 && echo slow"),  # two calls of one command: either could be the one
-        ("echo fast", "echo other"),  # the command that finished is not the call's
-    ],
-    ids=["same-command-twice", "other-command"],
-)
-def test_a_stopped_run_joins_a_cli_result_to_no_call_it_cannot_prove_is_its(setup, second, finished):
+def test_a_stopped_run_joins_a_cli_result_to_neither_of_two_calls_of_one_command(setup):
     agent, sandbox = setup
-    events, record = stopped_batch(second=second, finished=finished)
+    # Two calls of one command: either could be the one that finished.
+    events, record = stopped_batch(second="sleep 30 && echo slow", finished="sleep 30 && echo slow")
     sandbox.result.update(timed_out=True, return_code=128 + signal.SIGTERM)
     publish_session_record(sandbox, record)
     result, closed, _ = run_codex_transcript(agent, sandbox, events)
@@ -4331,6 +4324,26 @@ def test_a_stopped_run_joins_a_cli_result_to_no_call_it_cannot_prove_is_its(setu
         ("function_call", "call_fast"),
     ]
     assert "tool_results_from_cli_events" not in [gap["code"] for gap in closed["agent_observations"]["gaps"]]
+
+
+def test_a_stopped_run_whose_finished_command_is_no_call_of_the_record_keeps_the_cli_events(setup):
+    agent, sandbox = setup
+    # The command that finished is not the text of a call the record holds, so the record lacks its call.
+    events, record = stopped_batch(second="echo fast", finished="echo other")
+    sandbox.result.update(timed_out=True, return_code=128 + signal.SIGTERM)
+    publish_session_record(sandbox, record)
+    result, closed, _ = run_codex_transcript(agent, sandbox, events)
+    assert result.status_code == 200, result.text
+    output = result.json()["output"]
+    assert all(item["call_id"].startswith("item_") for item in output if item["type"] == "function_call")
+    assert "/bin/bash -lc 'echo other'" in [
+        json.loads(item["arguments"])["cmd"] for item in output if item["type"] == "function_call"
+    ]
+    gaps = {gap["code"]: gap.get("detail") for gap in closed["agent_observations"]["gaps"]}
+    assert gaps["tool_calls_in_executed_form"] == (
+        "the session record is behind the CLI events: it lacks 1 finished command"
+    )
+    assert "tool_results_from_cli_events" not in gaps
 
 
 MCP_CALL = {
@@ -4631,9 +4644,13 @@ def test_a_killed_run_whose_session_record_is_behind_the_cli_events_keeps_the_cl
     assert trajectory.steps[-1].message == "Both ran."
 
 
-def test_a_killed_run_keeps_the_cli_events_when_an_earlier_patch_stands_in_the_record_for_a_missing_command(setup):
+@pytest.mark.parametrize("answered", [True, False], ids=["patch-command-test", "patch-test"])
+def test_a_killed_run_keeps_the_cli_events_when_an_earlier_patch_stands_in_the_record_for_a_missing_command(
+    setup, answered
+):
     """A patch sent through ``exec_command`` is a call in the record that the CLI shows as a file change, not as a
-    command. Counted alone, it would stand for the finished test run whose call the record lacks."""
+    command. Counted alone, it would stand for the finished test run whose call the record lacks, with or without
+    another command that both sides hold."""
     agent, sandbox = setup
     patch = "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: fix.py\n+x = 1\n*** End Patch\nEOF"
 
@@ -4662,13 +4679,13 @@ def test_a_killed_run_keeps_the_cli_events_when_an_earlier_patch_stands_in_the_r
                 "status": "completed",
             },
         },
-        command("item_1", "pwd", "/app\n"),
+        *([command("item_1", "pwd", "/app\n")] if answered else []),
         command("item_2", "pytest -x", "FAILED test_security\n", exit_code=1),
     ]
     record = [
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "task"}]},
         *call("call_patch", patch, "Success. Updated the following files:\nA fix.py\n"),
-        *call("call_pwd", "pwd", "Process exited with code 0\n/app\n"),
+        *(call("call_pwd", "pwd", "Process exited with code 0\n/app\n") if answered else []),
     ]
     sandbox.result.update(timed_out=True, return_code=128 + signal.SIGKILL)
     publish_session_record(sandbox, native_transcript(record))
@@ -4680,8 +4697,7 @@ def test_a_killed_run_keeps_the_cli_events_when_an_earlier_patch_stands_in_the_r
     assert [(item["type"], item.get("call_id"), item.get("name")) for item in output] == [
         ("function_call", "item_0", "apply_patch"),
         ("function_call_output", "item_0", None),
-        ("function_call", "item_1", "exec_command"),
-        ("function_call_output", "item_1", None),
+        *([("function_call", "item_1", "exec_command"), ("function_call_output", "item_1", None)] if answered else []),
         ("function_call", "item_2", "exec_command"),
         ("function_call_output", "item_2", None),
     ]
@@ -4689,36 +4705,6 @@ def test_a_killed_run_keeps_the_cli_events_when_an_earlier_patch_stands_in_the_r
     assert [
         gap["detail"] for gap in closed["agent_observations"]["gaps"] if gap["code"] == "tool_calls_in_executed_form"
     ] == ["the session record is behind the CLI events: it lacks 1 finished command"]
-
-
-@pytest.mark.parametrize("written", [7, 4], ids=["as-many-calls", "fewer-calls"])
-def test_commands_are_counted_when_no_finished_command_has_the_text_of_a_call(setup, written):
-    """Where the CLI shows no command under the text of its call, the texts cannot say which command the record
-    lacks, so the commands are counted: as many calls as finished commands is a record that is not behind, and
-    fewer is one that is."""
-    agent, sandbox = setup
-    events, record = run_of_two_commands()
-    # Each command as another text than its call's, as a CLI that shows commands in another form would.
-    for event in events:
-        if event.get("item", {}).get("type") == "command_execution":
-            event["item"]["command"] = event["item"]["command"].replace("echo ", "printf ")
-    record = record[:written]
-    sandbox.result.update(timed_out=True, return_code=128 + signal.SIGTERM)
-    publish_session_record(sandbox, native_transcript(record))
-    result, closed, _ = run_codex_transcript(agent, sandbox, events)
-    assert result.status_code == 200, result.text
-    output = result.json()["output"]
-    details = [
-        gap["detail"] for gap in closed["agent_observations"]["gaps"] if gap["code"] == "tool_calls_in_executed_form"
-    ]
-    if written == 7:
-        assert [(item["type"], item.get("call_id")) for item in output] == [
-            (item["type"], item.get("call_id")) for item in record[1:]
-        ]
-        assert details == []
-    else:
-        assert [item["call_id"] for item in output if item["type"] == "function_call"] == ["item_0", "item_2"]
-        assert details == ["the session record is behind the CLI events: it lacks 1 finished command, 1 agent message"]
 
 
 def test_a_killed_run_whose_session_record_lacks_a_finished_mcp_call_keeps_the_cli_events(setup):
