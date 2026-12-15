@@ -702,6 +702,70 @@ def _with_cli_results(output: list[Any], events: list[tuple[float, dict[str, Any
     return [*output, *results], results
 
 
+# The kinds of work counted in both the CLI events and the session record (a command and an MCP call under the first
+# part of their :func:`_cli_result_key`), and what a gap calls each.
+_COUNTED_WORK = {"exec_command": "finished command", "mcp": "finished MCP call", "message": "agent message"}
+# Codex's own tools whose calls the CLI shows as neither a command nor an MCP call (Codex 0.144.4, 0.154.0 and
+# 0.155.1): a poll is merged into its command's item, a plan is a to-do list, a patch a file change, a web search an
+# item of its own, and an image view is not shown.
+_TOOLS_SHOWN_AS_NO_COMMAND = frozenset({"write_stdin", "update_plan", "apply_patch", "view_image", "web_search_call"})
+
+
+def _finished_work_missing_from_record(output: list[Any], events: list[tuple[float, dict[str, Any]]]) -> list[str]:
+    """What the CLI events show finished that the session record lacks, as counts such as ``1 finished command``;
+    nothing when the record holds as much as the CLI shows.
+
+    Codex hands each record line to a writer task, so a run that is killed can end with lines unwritten for work the
+    CLI has already reported. Output built from such a record ends before the run did.
+
+    The CLI and the record do not match item for item: the CLI merges a command's polls into its item, shows a plan
+    or a patch in its own form, and keeps no call ID. Three kinds do match, so they are counted. For the run's own
+    thread, Codex 0.144.4, 0.154.0 and 0.155.1 report at most one ``agent_message`` for each assistant message, one
+    shell-wrapped ``command_execution`` for each ``exec_command`` call and one ``mcp_tool_call`` for each MCP call,
+    so a complete record holds at least as many of each kind as the CLI shows finished. The kinds are counted, not
+    matched by :func:`_cli_result_key`, which does not pair every call with its CLI item. So a missing command goes
+    unnoticed when the record also holds an ``exec_command`` call that the CLI shows no finished command for (a
+    patch sent through ``exec_command``, a command still running).
+
+    A command or MCP call that had not ended is not counted; :func:`_with_cli_results` gives its call the output so
+    far. Commands and MCP calls are not compared when the record has a call of a tool that is neither of those nor
+    one of ``_TOOLS_SHOWN_AS_NO_COMMAND``, such as another shell tool or a tool that runs tools: the CLI can show
+    that call's work as commands or MCP calls. A record that holds more than the CLI shows (the CLI's events were
+    cut) lacks nothing.
+    """
+    finished: dict[str | int, dict[str, Any]] = {}
+    for index, (_, event) in enumerate(events):
+        item = event.get("item")
+        if event.get("type") == "item.completed" and isinstance(item, dict):
+            item_id = item.get("id")
+            # Each display ID once; a finished item without an ID stands alone.
+            finished.setdefault(item_id if isinstance(item_id, str) and item_id else index, item)
+    shown: Counter[str] = Counter()
+    for item in finished.values():
+        key = _cli_result_key(item)
+        if key is not None:
+            shown[key[0]] += 1
+        elif item.get("type") == "agent_message":
+            shown["message"] += 1
+    held: Counter[str] = Counter()
+    for item in output:
+        if item.type == "message":
+            held["message"] += 1
+        elif item.type in ("function_call", "custom_tool_call"):
+            key = _call_key(item)
+            if key is not None:
+                held[key[0]] += 1
+            elif item.name not in _TOOLS_SHOWN_AS_NO_COMMAND or getattr(item, "namespace", None):
+                # The CLI can show this call's work as commands or MCP calls, so neither kind can be counted.
+                del shown["exec_command"], shown["mcp"]
+    missing = shown - held
+    return [
+        f"{missing[kind]} {name}{'s' if missing[kind] > 1 else ''}"
+        for kind, name in _COUNTED_WORK.items()
+        if missing[kind]
+    ]
+
+
 def _is_error_event(event: dict[str, Any]) -> bool:
     """An explicit Codex error event (not a tool's)."""
     event_type = str(event.get("type") or "").lower()
@@ -1483,11 +1547,17 @@ class CodexAgent(SimpleResponsesAPIAgent):
         )
         # The CLI's events show each tool as the command Codex executed (a shell-wrapped string, without the model's
         # other arguments, merged results, display IDs). The session record holds what the model called, so the
-        # output comes from it, and from the events only when it cannot stand in.
+        # output comes from it, and from the events only when it cannot stand in: it is unusable, or a killed run
+        # left it behind the events, so that output built from it would end before the run did.
         # The exported trajectory carries no mark of any of these gaps, so the server log says each next to its gap.
         output_gaps = []
         try:
             session_output = parse_codex_output(state.native_transcript)
+            missing = _finished_work_missing_from_record(session_output.items, events)
+            if missing:
+                raise CodexOutputUnavailable(
+                    f"the session record is behind the CLI events: it lacks {', '.join(missing)}"
+                )
         except CodexOutputUnavailable as exc:
             if any(getattr(item, "type", None) == "function_call" for item in output):
                 output_gaps.append(ObservationGap(code=_EXECUTED_FORM_GAP, detail=str(exc)))
