@@ -310,7 +310,7 @@ def test_session_records_are_kept_with_the_artifacts_when_asked(tmp_path):
 @pytest.mark.parametrize(
     ("options", "message"),
     [
-        ({"artifact_sessions": True}, "set artifacts_dir"),
+        ({"artifact_sessions": True, "artifacts_dir": None}, "set artifacts_dir"),
         ({"artifact_sessions": True, "artifacts_dir": "/tmp/a", "execution_mode": "embedded"}, "sandboxed mode"),
         (
             {"artifact_sessions": True, "artifacts_dir": "/tmp/a", "agent_kwargs": {"sessions_dir": "/x"}},

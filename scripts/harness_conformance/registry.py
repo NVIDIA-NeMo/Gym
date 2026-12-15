@@ -207,7 +207,10 @@ def _nooa_settings(timeout: float) -> dict:
     # The probes drive NOOA's plain shell agent unless the environment names Atom: the agent server's own
     # default (BenchAgent) is not what these scripted scenarios are written for.
     default_agent = {"harness_overrides": {"agent": "nooa_bench.gym:ShellAgent"}}
-    merged = OmegaConf.merge(default_agent, agent, {"harness_overrides": overrides})
+    # The agent's config refuses settings it does not know; these two belong to other harnesses.
+    merged = OmegaConf.merge(
+        default_agent, agent, {"harness_overrides": overrides, "pop_fields": ["model", "concurrency"]}
+    )
     return OmegaConf.to_container(merged)
 
 

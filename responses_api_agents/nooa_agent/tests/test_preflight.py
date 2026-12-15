@@ -291,6 +291,7 @@ def test_a_tasks_image_reaches_the_model_in_the_first_request(tmp_path):
 
     agent = _agent()
     agent.config.execution_mode = "embedded"
+    agent.config.agent = "nooa_bench.gym:ShellAgent"  # the default agent has a shell of its own
     agent.config.media_inputs = ("image",)
     body = _params(
         input=[{"role": "user", "content": [{"type": "input_text", "text": "What is in the picture?"}, _image_part()]}]

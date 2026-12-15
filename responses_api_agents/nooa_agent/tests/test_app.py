@@ -142,9 +142,60 @@ def test_response_passes_training_fields_and_sums_usage():
     assert response.usage.input_tokens == 20 and response.usage.input_tokens_details.cached_tokens == 8
 
 
-def test_policy_limits_are_incomplete_not_failed():
-    response = _agent()._response(_episode(stop_reason="policy_budget_exceeded"), _body(), "r-0")
+@pytest.mark.parametrize(
+    "stop_reason",
+    [
+        "policy_budget_exceeded",
+        "max_output_tokens_exceeded",
+        "max_iterations_exceeded",
+        "loop_detected",
+        "retry_limit_exceeded",
+        "timeout_exceeded",
+    ],
+)
+def test_policy_limits_are_incomplete_not_failed(stop_reason):
+    """A stop of the policy itself leaves a sandbox Gym can grade; it is not an error of the run."""
+    response = _agent()._response(_episode(stop_reason=stop_reason), _body(), "r-0")
     assert response.status == "incomplete" and response.error is None
+
+
+_SERVER = {
+    "host": "127.0.0.1",
+    "port": 1,
+    "entrypoint": "app.py",
+    "name": "nooa_agent",
+    "model_server": {"type": "responses_api_models", "name": "policy_model"},
+}
+
+
+def test_the_defaults_are_benchagent_in_the_sandbox_with_traces_kept():
+    config = NOOAAgentConfig(**POLICY_MODEL, **_SERVER)
+    assert config.agent == "nooa_bench.gym:BenchAgentHarness"
+    assert config.execution_mode == "sandboxed"
+    assert config.timeout == 21420
+    assert str(config.artifacts_dir) == "nooa-artifacts"
+
+
+@pytest.mark.parametrize(
+    ("setting", "advice"),
+    [
+        ({"nooa": {"agent_class": "nooa_atom.gym:AtomHarness"}}, "set `agent`"),
+        ({"sandbox_runner_timeout_seconds": 600}, "set `timeout`"),
+        ({"runtime_wheelhouse": "/wheels"}, "built on this host"),
+        ({"runtime_wheelhouse_required": True}, "built on this host"),
+        ({"network_access": "model_only"}, "provider's network rule"),
+    ],
+)
+def test_a_setting_this_agent_no_longer_takes_is_refused_with_its_replacement(setting, advice):
+    """Ignoring such a setting would run another agent, or another limit, than the one the config asks for."""
+    with pytest.raises(ValueError, match="no longer takes these settings") as refused:
+        NOOAAgentConfig(**POLICY_MODEL, **_SERVER, **setting)
+    assert advice in str(refused.value) and next(iter(setting)) in str(refused.value)
+
+
+def test_a_setting_the_agent_does_not_know_is_refused():
+    with pytest.raises(ValueError, match="Extra inputs are not permitted"):
+        NOOAAgentConfig(**POLICY_MODEL, **_SERVER, agnt="nooa_atom.gym:AtomHarness")
 
 
 def test_errors_fail_with_zero_usage_when_nothing_finished():
