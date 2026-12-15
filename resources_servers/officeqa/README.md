@@ -25,7 +25,8 @@ sandboxes, and a finite provider TTL bounds leaks.
 
 `network_access=model_only` (default) restricts egress to the model server.
 `network_access=inherit` uses the provider's network policy. The benchmark's
-`officeqa_network_access` setting also controls both harnesses' web tools.
+`officeqa_network_access` setting also controls the web tools of OpenCode and
+Claude Code; Pi has none.
 
 ## Verification
 

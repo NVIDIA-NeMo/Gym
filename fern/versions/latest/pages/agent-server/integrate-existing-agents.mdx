@@ -23,7 +23,7 @@ These adapters run a harness inside a sandbox. The `single_agent_turn` Environme
 | Pi (`pi_agent`) | Chat Completions | MCP only | Off by default (`token_id_capture`) | Declared | Declared | Yes |
 | Codex (`codex_agent`) | Responses (streaming) | MCP only | Off by default (`token_id_capture`) | Declared | Declared | Yes |
 | Kilo (`kilocode_agent`) | Chat Completions | MCP only | Off by default (`token_id_capture`) | Declared | Not declared | With `--agent kilocode_agent/kilocode_sandboxed` and `++use_absolute_ip=true` |
-| OpenCode (`opencode_agent`: OpenCode 1.17.11, or 2.2.7 with `opencode_version: "2.2.7"`) | Chat Completions | MCP only | Off by default; the session path is evaluation only | Not declared | Declared | Yes |
+| OpenCode (`opencode_agent`: OpenCode 1.19.6, or 2.3.2 with `opencode_version: "2.3.2"`) | Chat Completions | MCP only | Off by default (`token_id_capture`) | Not declared | Declared | Yes |
 | OpenClaw (`openclaw_agent`) | Chat Completions | MCP only | Off by default (`token_id_capture`) | Not declared | Declared | Yes |
 | WildClawBench native bridge (`wildclawbench_agent`) | Chat Completions | None; required grants and borrowed sandboxes rejected | Not captured; evaluation only | Not declared | Not declared | No; pinned native WildClawBench pairing only |
 | Cline (`cline_agent`) | Chat Completions | None | Not wired up; evaluation only | Not declared | Not declared | Not validated |
@@ -58,6 +58,25 @@ This legacy `/run` path is deprecated and will be removed after the Environment 
 
 Both paths of `miniswe_sandboxed_agent` are superseded by `mini_swe_agent` agent sessions. For Harbor task folders without `[agent].user`, switch to `--agent mini_swe_agent/mini_swe_agent_sandboxed` with the same model and sandbox options. Existing configurations remain available, and no adapter removal date is set. Tasks with `[agent].user` must keep the older adapter because the replacement refuses a task user. Legacy `/run` benchmark presets must keep their current adapter until their environment-server migration; changing only the agent name is insufficient. Terminal-Bench-Science's `terminal_bench_science/miniswe` preset has migrated to `mini_swe_agent` on the Harbor environment server, and its `/run` preset remains as `terminal_bench_science/miniswe_legacy_agent`. Migration does not establish new benchmark qualification or guarantee identical scores.
 </Warning>
+
+### Gzip model requests
+
+Supported agents can gzip model requests from an agent session to reduce traffic to the NeMo Gym model server.
+Gzip is lossless and off by default. It requires an agent session and is unavailable in OpenCode 2.
+
+Set `gzip_requests_enabled: true` on the agent and point its `model_server` reference to a NeMo Gym model server.
+For example, add this override when the Hermes agent and its model server are already configured.
+
+```yaml
+hermes_agent:
+  responses_api_agents:
+    hermes_agent:
+      gzip_requests_enabled: true
+```
+
+The agent uses gzip level 1 for serialized request bodies of at least 4 KiB. Smaller bodies, already encoded requests, and bodies that do not shrink are sent unchanged.
+Model servers accept both gzip and uncompressed requests. The model server setting `gzip_max_decoded_bytes` defaults to 256 MiB (268,435,456 bytes).
+The model server returns HTTP 413 when a gzip body exceeds the decoded size limit and HTTP 400 when a gzip body is malformed.
 
 ### Kilo MCP and sandbox ownership
 
@@ -392,6 +411,40 @@ continued with `SIGCONT`. The Resources Server snapshots the sandbox. Two agent 
 
 See [Partial-rollout checkpoints](https://github.com/NVIDIA-NeMo/Gym/blob/main/responses_api_agents/opencode_agent/README.md#partial-rollout-checkpoints)
 in the `opencode_agent` README for the relaunch rules, interrupted tool calls and the reply metadata.
+
+## Sessions driven one step at a time
+
+An Environment Server that drives an agent session one step per activation
+(`single_agent_turn` with `max_episode_steps`) sends `x-ng-agent-episode-step-limit`,
+the episode's step limit, with each activation, next to `x-ng-agent-activation`,
+which numbers the steps from 1. Each activation carries the whole conversation so
+far, not only what is new. An agent that supports this takes one step per such
+activation, one model call and the tool calls it makes, whatever its own step limit,
+and reports the step as completed while its index is below the limit, and as
+incomplete at the limit, as its own loop stops at its step limit. It keeps one
+invocation for the episode, which each step extends, instead of one per activation.
+Only the agent types in `STEP_DRIVEN_AGENT_TYPES` (`nemo_gym.config`; today
+`simple_agent`) do this, and the Environment Server refuses at startup to drive any
+other type, since keeping an agent session is not enough.
+A continuation session (seeded with `continuation`) runs a whole turn on new input
+each activation, so `simple_agent` answers the step-limit header on one with 422.
+Without checkpointing, `simple_agent` runs each step once: a step sent again with the
+same activation index, as after a dropped connection, gets the reply that step gave,
+or waits for it while the step still runs, and runs neither its model call nor its
+tool calls again. A step older than the session's latest one is refused with 409.
+
+## Runs stopped when their task ends
+
+`POST /rollouts/{rollout_id}/stop` ends a rollout's harness in its sandbox as at its
+time limit, and the run is graded like a timeout. An Environment Server that ends an
+episode once its task has ended (`single_agent_turn` with `end_on_task_state` and no
+`max_episode_steps`) sends `{"reason": "task_ended", "completed": true}` instead: the
+run then answers as completed, with no incomplete details, and its `ng_rollout_stop`
+metadata says `"completed": true`. The session close then reports the run's top-level
+invocation as completed too, while its sandbox observation keeps the supervisor's
+timeout. An agent supports this by returning its sandbox session from
+`_rollout_sandbox_session` and passing its response through `report_rollout_stop`. The Environment Server refuses at startup an agent type that is
+not listed in `ROLLOUT_STOP_AGENT_TYPES` (`nemo_gym.config`).
 
 ## NOOA worker checkpoints
 
