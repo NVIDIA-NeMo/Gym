@@ -23,7 +23,7 @@ The exception is a [Harbor task](/main/data/task-folders/harbor-tasks) that brin
 
 The server writes `skills_dir` to `task.json` as an absolute path, a relative one resolved in the working directory. A folder missing in the sandbox fails the seed with a message naming it, and so does a `skills_dir` only a shell resolves (one starting with `~` or containing `$`), which the server cannot make absolute. A declared folder is copied even when it is empty, so the baseline arm of a skills comparison that declares an empty `skills_dir` runs the harness the way the arm with skills does. A task that declares no `skills_dir` stays as it was: Claude Code then keeps `--bare` unless you set `bare: false` on the agent, so give both arms of a comparison the same setting.
 
-`supports_task_skills` answers for the skills only. A task that also declares MCP servers is judged per part: the harness reaches the skills by staging them, and each MCP server by `task_mcp_grants: required` or `supports_task_tool_context`, or the task is refused. Those skills are part of the task, not a run-level variant.
+`supports_task_skills` answers for the skills only. A task that also declares MCP servers is judged per part: the harness reaches the skills by staging them, and each MCP server by the required grant the `harbor` environment server gives it or by `supports_task_tool_context`, or the task is refused. Those skills are part of the task, not a run-level variant.
 
 ## Usage
 
