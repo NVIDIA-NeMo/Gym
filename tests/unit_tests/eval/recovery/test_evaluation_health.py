@@ -99,7 +99,7 @@ def test_a_mixed_run_fails_on_its_evaluation_share_and_reports_both_classes():
     )
     assert task["health_verdict"] == (
         "evaluation health: FAIL; response failures: 5.00% (truncated 5 of 100); "
-        "trial failures: 10.00% (request 10 of 100); length cutoffs: 5 policy calls in 5 trials; "
+        "trial failures: 10.00% (request 3, context_limit 7 of 100); length cutoffs: 5 policy calls in 5 trials; "
         "metric over 100 of 100 trials"
     )
 

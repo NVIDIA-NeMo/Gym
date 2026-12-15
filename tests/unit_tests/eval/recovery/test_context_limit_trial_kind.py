@@ -105,7 +105,8 @@ def test_a_tau_style_trial_that_ended_on_the_policys_context_limit_is_an_exact_m
     assert "lower bound" not in reason and "UNVERIFIED" not in reason
     assert report["model"] == {"count": 1, "fraction": 0.05, "kinds": {"model_context_limit": 1}}
     assert report["evaluation"] == {"count": 0, "fraction": 0.0, "kinds": {}, "server": 0, "server_kinds": {}}
-    assert task["failures"]["trial_failures"]["by_cause"]["request"] == {"count": 1, "rate": 0.05}
+    assert task["failures"]["trial_failures"]["by_cause"]["context_limit"] == {"count": 1, "rate": 0.05}
+    assert task["failures"]["trial_failures"]["by_cause"]["request"] == {"count": 0, "rate": 0.0}
 
 
 def test_an_lmarena_style_trial_rejected_upstream_for_its_context_is_an_exact_model_failure():
