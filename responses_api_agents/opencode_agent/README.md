@@ -381,9 +381,10 @@ task that declares no `skills_dir` keeps the profile's rule. With the tool allow
 `customize-opencode` skill and any `.claude/skills` or `.agents/skills` folders between the working directory and the
 repository root. The server makes a relative `skills_dir` absolute; a `skills_dir` only a shell resolves (starting
 with `~` or containing `$`) or one that is not a folder in the sandbox fails the seed with a terminal message. The
-task's MCP servers stay with grants (`task_mcp_grants: required` on the `harbor` Environment Server), judged
-separately from its skills. OpenCode 2 discovers skills elsewhere: with an OpenCode 2 `opencode_version` the seed
-declares no `supports_task_skills`, and the server refuses a task that declares `skills_dir`.
+task's MCP servers stay with grants (the `harbor` Environment Server grants a task's `streamable-http` servers as
+required), judged separately from its skills. OpenCode 2 discovers skills elsewhere: with an OpenCode 2
+`opencode_version` the seed declares no `supports_task_skills`, and the server refuses a task that declares
+`skills_dir`.
 
 ## Task-container settings
 
