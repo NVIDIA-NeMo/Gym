@@ -558,9 +558,10 @@ Harnesses built on litellm keep each answer's token metadata in its chat message
 send it back on every later call. The model server drops that field, and the capture leaves these copies out of the
 request it stores. Other harnesses send it back at the top level: in assistant chat messages, or in the Responses
 output items they return in `input`. The model server reads at most the last of these, as the prefix of the next
-prompt, so the capture keeps that one and leaves the earlier copies out. Token metadata on other items, such as user
-messages, stays. A request that the model server rejected as invalid (HTTP 422) is stored as received, so replaying it
-reproduces the error. Each answer's token metadata stays in its own line's response.
+prompt. So for a call that succeeded without streaming, the capture keeps that one and leaves the earlier copies out.
+Token metadata on other items, such as user messages, stays. A call that failed or streamed keeps every top-level copy
+as received, because validation, token capture and the cleanup of streamed requests can depend on them. Each answer's
+token metadata stays in its own line's response.
 
 <Warning>
 Consumers that previously read token metadata from model-call capture, trajectory, or agent

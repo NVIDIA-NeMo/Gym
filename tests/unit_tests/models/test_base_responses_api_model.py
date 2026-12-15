@@ -844,7 +844,7 @@ def test_capture_keeps_the_token_metadata_the_prefix_comes_from(tmp_path):
     assert _chat_prefix_token_ids(exchange["request"]) == _chat_prefix_token_ids(request) == [1, 2, 3, 4]
 
 
-def test_capture_stores_a_rejected_request_as_received(tmp_path):
+def test_capture_keeps_the_top_level_token_metadata_of_a_rejected_request(tmp_path):
     """Replaying the stored request of a call that validation rejected reproduces the same error."""
     app = FastAPI()
 
@@ -871,6 +871,34 @@ def test_capture_stores_a_rejected_request_as_received(tmp_path):
     assert exchange["request"] == request
     replayed = client.post("/ng-rollout/replayed/v1/chat/completions", json=exchange["request"])
     assert (replayed.status_code, replayed.json()) == (422, rejected.json())
+
+
+def test_capture_keeps_the_top_level_token_metadata_of_a_streamed_request(tmp_path):
+    """The streaming routes clean a request's history up before converting it, so a streamed call keeps its copies."""
+    from fastapi.responses import StreamingResponse
+
+    response = {"id": "resp_1", "object": "response", "status": "completed", "output": []}
+    app = FastAPI()
+
+    @app.post("/v1/responses")
+    async def _stream(body: dict = Body()) -> StreamingResponse:
+        completed = _sse("response.completed", {"type": "response.completed", "response": response})
+        return StreamingResponse(iter([completed]), media_type="text/event-stream")
+
+    _install_capture(app, tmp_path)
+    tokens = {"prompt_token_ids": [1], "generation_token_ids": [2], "generation_log_probs": [-0.5]}
+    # The cleanup drops the call without a name, so the prefix comes from the assistant message before it.
+    history = [
+        {"role": "user", "content": "go"},
+        {"role": "assistant", "content": "one", **tokens},
+        {"type": "function_call", "call_id": "call_1", "arguments": "{}", **tokens},
+    ]
+    request = {"model": "m", "stream": True, "input": history}
+    assert TestClient(app).post("/ng-rollout/streamed/v1/responses", json=request).status_code == 200
+
+    [exchange] = CaptureStore(tmp_path).read("streamed")
+    assert exchange["error_category"] is None
+    assert exchange["request"] == request
 
 
 def test_token_ids_in_all_trajectory_fields_does_not_restore_captured_request_copies(tmp_path):
