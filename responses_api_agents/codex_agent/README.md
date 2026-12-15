@@ -398,7 +398,9 @@ and MCP calls are not compared when the record has a call of a tool other than `
 `update_plan`, `apply_patch`, `view_image`, a web search or an MCP tool, such as another shell tool: the CLI can show
 that call's work as commands or MCP calls of its own. Because the kinds are counted, a missing command goes unnoticed
 when the record also holds an `exec_command` call that the CLI shows no finished command for (a patch sent through
-`exec_command`, a command still running). A missing message is still noticed.
+`exec_command`, a command still running). A missing message is still noticed, unless Codex compacted the context
+itself earlier in the run: it records its summary as an assistant message that the CLI does not show. A missing call
+of a tool that is not counted, such as a final `apply_patch`, `update_plan` or web search, is not noticed.
 
 Codex starts each call while the model's response streams and runs the calls of a batch at once where the tool
 allows it, but writes their results to the record only after the response ends, in call order; the CLI reports each
