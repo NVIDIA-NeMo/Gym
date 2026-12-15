@@ -117,6 +117,30 @@ def test_a_non_strict_rejection_is_raised_as_before_without_a_pass(strict_cli, m
     assert state["reverify_passes"] == 0 and state["failed_marks"] == 1
 
 
+def test_a_strict_run_stopped_by_unrecorded_sandbox_creates_keeps_its_stop(strict_cli, monkeypatch, capsys) -> None:
+    """A deployment that takes no sandbox creates up decides the run: the saved-answer pass cannot complete it, so the
+    typed stop keeps its exit code and its fix instead of being replaced by a retryable rejection."""
+    output, state, configure = strict_cli
+    configure(strict=True, judge_answers=True)
+
+    async def stop(self, config):
+        _, state["failures"] = _run(output.parent, judge_failures=1)
+        state["rejection"] = IncompleteEvaluationError(
+            "EVAL STOPPED: the sandbox deployment recorded no sandbox for its recent create requests "
+            "(provider_create_unrecorded). Fix the deployment, then continue with gym eval resubmit --recover.",
+            retryable=False,
+            failure_kind="provider_create_unrecorded",
+        )
+        raise state["rejection"]
+
+    monkeypatch.setattr(RolloutCollectionHelper, "run_from_config", stop)
+    with pytest.raises(SystemExit) as raised:
+        eval_cli.collect_rollouts()
+
+    assert raised.value.code == 76 and state["reverify_passes"] == 0 and state["failed_marks"] == 1
+    assert "provider_create_unrecorded" in capsys.readouterr().out
+
+
 def test_the_e2e_entry_point_uses_the_same_ordering_and_the_custom_driver_branch_does_not() -> None:
     import inspect
 
