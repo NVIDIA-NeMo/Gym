@@ -55,59 +55,36 @@ Preemption and node failure count against `max_retries`; `max_retries: 0` admits
 
 ## Read continuation evidence on CPUs
 
-For a managed rollout Store with large histories, opt into a CPU-only **continuation admission** job before
-Slurm can allocate the next GPU job. Choose a CPU partition and QoS that your account can use; Gym does not
-infer cluster defaults:
+For large managed rollout histories, set `cpu_admission` to parse saved evidence on CPUs before the next GPU
+allocation. This is optional; leave it unset to keep the existing path without needing a CPU partition.
 
 ```yaml
 driver:
   benchmarks:
     gpqa:
       resumable:
-        max_retries: 3
-        max_walltime: "48:00:00"
         cpu_admission:
           partition: cpu
           qos: cpu-normal
+          memory: 32G  # required; example only, size for your workload
           walltime: "08:00:00"
           cpus: 1
-          memory: 32G  # required; example only, size for the workload and driver runtime
-          # account: optional-account-override
-          # constraint: optional-cpu-node-constraint
 ```
 
-`memory` is required whenever `cpu_admission` is enabled; there is no default memory request. It is the total
-memory requested for the one CPU node (`--mem`), including the driver installation and evidence readers. Size it
-from a representative peak with headroom; the example is not a guarantee for every workload. `cpus` defaults to
-one, and requesting more cores does not by itself parallelize history parsing. Unset `cpu_admission` to retain
-the existing path without requiring a CPU partition or memory configuration.
+Choose a partition/QoS your account can use. `memory` has no default and is total memory for the CPU node;
+size it for installation and scanning with headroom. `cpus` defaults to one; extra cores do not automatically
+parallelize the scanner.
 
-The dependency order is the previous job failing, the CPU admission job succeeding, then the GPU successor
-becoming eligible. CPU admission uses the driver's image, mounts and Gym installation, without starting model,
-agent or resources servers. It parses and selects the authoritative saved evidence under the rollout writer
-lock. Its private evidence file binds the selection to the predecessor, run directory, reader runtime and full
-source hashes. The directory binding uses the canonical path and inode across clients, not client-local device
-numbers; each reader still checks local device/inode stability while it runs. Earlier prepared-evidence formats
-are rejected. The GPU admission still verifies the full source bytes and refreshes accounting before making
-the existing recovery decision; it does not parse the rollout history or read the Store again. Full hash reads
-still incur I/O in the GPU allocation. This option removes parsing and Store selection there, not every startup
-read, and does not change scores or acceptance criteria.
+The GPU successor becomes eligible only after CPU preparation succeeds. Result validation and retry/attempt
+budgets are unchanged; CPU time is bounded by `cpu_admission.walltime` separately from the work chain's
+`max_walltime`. GPU admission still performs full byte-hash verification, so some startup I/O remains.
 
-CPU admission has its own finite walltime and is outside the work allocation chain. It neither spends nor resets
-per-rollout attempts or infrastructure retries, and does not extend `max_walltime`. The GPU job accounts its
-predecessor and applies the remaining work budget as before. The CPU allocation's own time is separately bounded
-by `cpu_admission.walltime`; it is not charged to the work chain's walltime budget.
+Check `logs/admission-<job ID>.err` if preparation fails; the GPU successor will not start. Changed evidence
+also stops continuation. Neither failure falls back to parsing on GPUs; inspect the saved run before recovery.
 
-A failed CPU job leaves the GPU successor ineligible; its sentinel also depends on successful CPU admission.
-Changed, missing or incompatible evidence stops GPU admission without falling back to parsing on GPUs. Inspect
-`logs/admission-<job ID>.err` and the saved evidence before operator recovery. The CPU job ID is recorded in
-`.gym_admission_queued.<previous job ID>`; include it when cancelling an unfinished chain. The driver's existing
-completion cleanup cancels it together with the queued successor and sentinel.
-
-This option requires a managed Store and a driver runtime containing this feature. It applies to generated
-automatic continuation chains, not the caller-side evidence read performed by `gym eval resubmit --recover`.
-Unset it to retain the existing submission behavior. Previously generated `job.sh` files are unchanged until
-explicitly re-rendered; use the existing supported recovery/repin workflow for that migration.
+Requires a managed Store and a driver runtime containing this feature. This applies to automatic continuation,
+not the caller-side scan in `gym eval resubmit --recover`. Existing scripts need explicit re-rendering through
+the supported recovery/repin workflow.
 
 ## What gets resumed
 
