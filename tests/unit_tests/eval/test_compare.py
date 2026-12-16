@@ -1156,6 +1156,7 @@ class TestCliFlagTranslation:
     @pytest.mark.parametrize("count", [0, 7])
     def test_pooled_candidate_counts_as_one_checkpoint(self, count):
         args = ["eval", "compare", "--baseline", "base", "--candidates-without-runs", str(count)]
+        assert self._config([*args, "--candidate-runs", "r1"]) == self._config([*args, "--candidates", "[[r1]]"])
         config = self._config([*args, "--candidate-runs", "r1,r2"])
         assert config == self._config([*args, "--candidates", "[[r1,r2]]"])
         assert config.candidates_without_runs == count
@@ -1254,6 +1255,7 @@ class TestCliFlagTranslation:
             "runs/with space/rollouts.jsonl",
             "runs/v=2/rollouts.jsonl",
             "runs/[v2]/rollouts.jsonl",
+            "runs/équipe/rollouts.jsonl",
         ],
     )
     def test_awkward_paths_survive_verbatim(self, path):
@@ -2327,7 +2329,17 @@ def test_all_candidates_cli_displays_each_delta_under_its_checkpoint(
         assert reason in terminal and reason in markdown
 
 
-@pytest.mark.parametrize("flags", [[], ["--all-candidates"]], ids=["default", "all-candidates"])
+@pytest.mark.parametrize(
+    "flags",
+    [
+        pytest.param([], id="default"),
+        pytest.param(["--all-candidates"], id="all-candidates"),
+        pytest.param(["--candidates-without-runs", "0"], id="explicit-zero"),
+        pytest.param(["--candidates-without-runs", "2"], id="additional-checkpoints"),
+        pytest.param(["--maximize", "mean/reward"], id="maximize"),
+        pytest.param(["--minimize", "mean/reward"], id="minimize"),
+    ],
+)
 def test_single_candidate_cli_preserves_literal_bracketed_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flags: list[str]
 ) -> None:

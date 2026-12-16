@@ -180,30 +180,29 @@ def _comma_list_flag(name: str, hydra_key: str, flag_help: str, *, metavar: str)
 
 
 def _compare_candidates_flag() -> Flag:
-    flat = _comma_list_flag(
-        "candidates",
-        "candidate_rollouts_jsonl_fpaths",
-        "Candidate rollout paths in checkpoint order. Use 'a,b' for two checkpoints or '[a,[b1,b2]]' to pool "
-        "two runs of the second checkpoint. Multiple checkpoints are ranked by highest mean/reward by default.",
-        metavar="PATHS",
-    )
-
     def to_hydra(args: argparse.Namespace) -> list[str]:
-        paths = (args.candidates or "").strip()
-        if paths and (
-            args.maximize is not None
-            or args.minimize is not None
-            or args.candidates_without_runs is not None
-            or "," in paths
-            or (paths.startswith("[") and paths[1:].lstrip().startswith("["))
-        ):
-            if paths.startswith("[") and paths.endswith("]"):
-                return [f"+candidate_rollouts_jsonl_fpaths={_hydra_quote(paths)}"]
-            items = [_hydra_quote(path.strip()) for path in paths.split(",") if path.strip()]
-            return [f"+candidate_rollouts_jsonl_fpaths=[{','.join(items)}]"]
-        return flat.translate_to_hydra(args)
+        if args.candidates is None:
+            return []
 
-    return Flag(register=flat.register, translate_to_hydra=to_hydra)
+        paths = args.candidates.strip()
+        # [a] is a literal path. Leave lists such as [a,b] and [[a]] intact for ComparisonConfig.
+        bracketed = paths.startswith("[") and paths.endswith("]")
+        if bracketed and ("," in paths or paths[1:].lstrip().startswith("[")):
+            value = _hydra_quote(paths)
+        else:
+            items = [_hydra_quote(path.strip()) for path in paths.split(",") if path.strip()]
+            value = f"[{','.join(items)}]"
+        return [f"+candidate_rollouts_jsonl_fpaths={value}"]
+
+    return Flag(
+        register=lambda p: p.add_argument(
+            "--candidates",
+            metavar="PATHS",
+            help="Candidate rollout paths in checkpoint order. Use 'a,b' for two checkpoints or '[a,[b1,b2]]' to pool "
+            "two runs of the second checkpoint. Multiple checkpoints are ranked by highest mean/reward by default.",
+        ),
+        translate_to_hydra=to_hydra,
+    )
 
 
 # Shared flag: load Gym config files. Reused by every command that reads server/benchmark configs.
