@@ -282,7 +282,7 @@ sandbox, so the task reaches the model without any credential in the sandbox. Th
   own the agent sandbox, declare it under `sandbox_config.sidecars` instead, as a sidecar with the same name, image
   and port. DeepSWE and SWE-bench Pro give it only to the agent sandbox, and their verifier sandboxes receive no
   sidecars. Stirrup declares the sidecar itself in a sandbox it starts.
-- The agent (mini-SWE, OpenCode or Stirrup) sets `model_sidecar`, and its `model_server` must be `policy_model`. At
+- The agent (mini-SWE, OpenCode, Stirrup or Terminus 2) sets `model_sidecar`, and its `model_server` must be `policy_model`. At
   seed it stages the resolved `policy_model` settings in the sidecar, with their sampling, conversion and failure
   policy, starts the model server there and waits for it. It then checks from the task container, with `python3` or
   `bash`, that the server answers at the URL the harness will call, so a blocked route fails the seed and names that
@@ -296,6 +296,14 @@ sandbox, so the task reaches the model without any credential in the sandbox. Th
   `model_sidecar.python` names another interpreter. `upstream_base_url` is required. It is the task's own route to the
   model, which the provider's network must allow. The host's API key and default headers never reach the sidecar,
   because task code can read its files and environment.
+- Terminus 2 starts no sandbox for it: it needs a sandbox the owner lends it, which already declares the sidecar, and
+  refuses a seed in a sandbox it would start itself.
+
+By default (`port: 19001`) the sidecar declares that port, its model server binds every interface, and the agent calls
+it at the sidecar's address on that port. With `port: null` the sidecar declares no port. Its model server binds the
+sandbox's loopback on a free port, as does the registry when `registry_port` is `null`, and the agent calls it at
+`http://127.0.0.1:<port>` from inside the sandbox. Use that mode only on a provider whose sidecars share the task
+container's network namespace; no network rule for the model port is needed.
 
 A Harbor benchmark with the mini-SWE agent, such as `benchmarks/terminal_bench_science/miniswe.yaml`, takes this
 overlay. The YAML anchor gives the agent the owner's mapping, so the two always match:
