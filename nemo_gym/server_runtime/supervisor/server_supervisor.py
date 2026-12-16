@@ -706,29 +706,35 @@ def _port_was_taken(error: BaseException) -> bool:
 
 
 class _RunToken(NamedTuple):
-    """The run's token, and the file that holds it for the other processes of this user on this host."""
+    """The run's token, and, when the run requires it, the file that holds it for the other processes of this user on
+    this host."""
 
     token: str
     # Whether this run made the token, rather than finding one set for it.
     minted: bool
+    # Whether the run requires the token (`require_run_token`): only then is its file written.
+    required: bool = False
     # The address clients reach the head server at, which names the token's file; None until `publish` wrote it.
     head_server_address: tuple[str, int] | None = None
 
     @classmethod
-    def start(cls) -> "_RunToken":
+    def start(cls, required: bool = False) -> "_RunToken":
         """Give this process the run's token unless it has one (`mint_run_token`), so every server it starts inherits
         it."""
         minted = mint_run_token()
-        return cls(run_token(), minted)
+        return cls(run_token(), minted, required)
 
     def publish(self, head_server_config: DictConfig | None) -> "_RunToken":
-        """Write the token's file for the address clients reach the head server at, and return the token with it.
+        """When the run requires the token, write its file for the address clients reach the head server at, and
+        return the token with it.
 
-        Only once this run's head server holds that address: a launcher whose head server cannot bind it, because
+        A run that does not require the token writes no file: its servers do not check the token unless their class
+        requires it, and a client in another process of such a server sets `NEMO_GYM_RUN_TOKEN`. The file is written
+        only once this run's head server holds that address: a launcher whose head server cannot bind it, because
         another run holds it, would otherwise replace that run's file, and remove it when its own start fails.
         """
         host, port = (head_server_config or {}).get("host"), (head_server_config or {}).get("port")
-        if host is None or port is None:
+        if not self.required or host is None or port is None:
             return self
         address = (_connectable_client_host(str(host)), int(port))
         try:
@@ -737,8 +743,7 @@ class _RunToken(NamedTuple):
             # The file only spares clients on this host from setting the token; the run's servers do not need it.
             print(
                 f"Could not write the run's token file ({error}). A client that this launcher does not start, "
-                f"such as `gym eval` in another shell, needs {RUN_TOKEN_ENV} set to the run's token if the run "
-                "requires it."
+                f"such as `gym eval` in another shell, needs {RUN_TOKEN_ENV} set to the run's token."
             )
             return self
         return self._replace(head_server_address=address)
@@ -914,10 +919,11 @@ class ServerSupervisor:  # pragma: no cover
             OmegaConf.to_yaml(global_config_dict), configured_servers, global_config_dict
         )
 
-        # Before the head server and the servers start, so that each server inherits the run's token. Its file is
-        # written once the head server holds its address (below).
-        self._run_token = _RunToken.start()
-        if RunTokenConfig.model_validate(global_config_dict).require_run_token:
+        # Before the head server and the servers start, so that each server inherits the run's token. When the run
+        # requires the token, its file is written once the head server holds its address (below).
+        run_token_required = RunTokenConfig.model_validate(global_config_dict).require_run_token
+        self._run_token = _RunToken.start(required=run_token_required)
+        if run_token_required:
             _refuse_servers_that_cannot_send_the_run_token(configured_servers, global_config_dict)
 
         self._check_startup_stop()

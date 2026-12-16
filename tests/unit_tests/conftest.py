@@ -58,8 +58,8 @@ def fresh_global_config():
 
 @pytest.fixture(autouse=True, scope="session")
 def run_token_files_of_the_session(tmp_path_factory: pytest.TempPathFactory):
-    """A supervisor that a test starts writes the run's token file (``nemo_gym.core.run_token``) into a directory of
-    the session's, never into the user's cache."""
+    """A supervisor that a test starts for a run that requires the token writes the run's token file
+    (``nemo_gym.core.run_token``) into a directory of the session's, never into the user's cache."""
     previous = os.environ.get(RUN_TOKEN_DIR_ENV)
     os.environ[RUN_TOKEN_DIR_ENV] = str(tmp_path_factory.mktemp("run-tokens"))
     yield

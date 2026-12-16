@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The launcher gives a run its token, writes the token's file once its head server holds its address, and refuses a
-run that requires the token when a server's Gym cannot send it."""
+"""The launcher gives a run its token, writes the token's file once its head server holds its address when the run
+requires the token, and refuses a run that requires the token when a server's Gym cannot send it."""
 
 import asyncio
 import json
@@ -39,7 +39,7 @@ def _token_files(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 
 
 def test_the_launcher_gives_the_run_a_token_and_takes_it_back_at_shutdown() -> None:
-    run = server_supervisor._RunToken.start()
+    run = server_supervisor._RunToken.start(required=True)
 
     assert run.minted and os.environ[RUN_TOKEN_ENV] == run.token
     # No file until the run's head server holds its address.
@@ -52,11 +52,21 @@ def test_the_launcher_gives_the_run_a_token_and_takes_it_back_at_shutdown() -> N
     assert not run_token_file("127.0.0.1", 11000).exists()
 
 
+def test_a_run_that_does_not_require_the_token_writes_no_file(tmp_path: Path) -> None:
+    """Its servers inherit the token and do not check it, so no client in another process needs the file."""
+    run = server_supervisor._RunToken.start().publish(DictConfig({"host": "0.0.0.0", "port": 11000}))
+
+    assert run.minted and os.environ[RUN_TOKEN_ENV] == run.token and run.head_server_address is None
+    assert not (tmp_path / "run-tokens").exists()
+    run.end()
+    assert RUN_TOKEN_ENV not in os.environ
+
+
 @pytest.mark.parametrize("head_server_config", [None, DictConfig({}), DictConfig({"host": "127.0.0.1"})])
 def test_a_config_without_a_head_server_address_gets_a_token_and_no_file(
     head_server_config: DictConfig | None, tmp_path: Path
 ) -> None:
-    run = server_supervisor._RunToken.start().publish(head_server_config)
+    run = server_supervisor._RunToken.start(required=True).publish(head_server_config)
 
     assert run.minted and os.environ[RUN_TOKEN_ENV] == run.token and run.head_server_address is None
     assert not (tmp_path / "run-tokens").exists()
@@ -67,7 +77,7 @@ def test_a_config_without_a_head_server_address_gets_a_token_and_no_file(
 def test_a_token_set_for_the_run_is_used_and_kept(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(RUN_TOKEN_ENV, "shared")
 
-    run = server_supervisor._RunToken.start().publish(DictConfig({"host": "127.0.0.1", "port": 11000}))
+    run = server_supervisor._RunToken.start(required=True).publish(DictConfig({"host": "127.0.0.1", "port": 11000}))
 
     assert (run.minted, run.token) == (False, "shared")
     assert read_run_token_file("127.0.0.1", 11000) == "shared"
@@ -78,7 +88,7 @@ def test_a_token_set_for_the_run_is_used_and_kept(monkeypatch: pytest.MonkeyPatc
 
 
 def test_a_run_that_ends_after_another_took_its_address_leaves_the_others_file() -> None:
-    run = server_supervisor._RunToken.start().publish(DictConfig({"host": "127.0.0.1", "port": 11000}))
+    run = server_supervisor._RunToken.start(required=True).publish(DictConfig({"host": "127.0.0.1", "port": 11000}))
     write_run_token_file("127.0.0.1", 11000, "the-next-run")
 
     run.end()
@@ -94,7 +104,7 @@ def test_a_token_file_that_cannot_be_written_does_not_stop_the_run(
 
     monkeypatch.setattr(server_supervisor, "write_run_token_file", unwritable)
 
-    run = server_supervisor._RunToken.start().publish(DictConfig({"host": "127.0.0.1", "port": 11000}))
+    run = server_supervisor._RunToken.start(required=True).publish(DictConfig({"host": "127.0.0.1", "port": 11000}))
 
     assert run.minted and os.environ[RUN_TOKEN_ENV] == run.token and run.head_server_address is None
     assert "Could not write the run's token file (read-only home)" in capsys.readouterr().out
@@ -126,36 +136,65 @@ class _RunningHeadServer:
         self.server.server_close()
 
 
-def test_a_launcher_whose_head_server_cannot_bind_a_live_runs_address_leaves_that_runs_token_file(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Run B is started with its head server at the address of run A, which is live. B's head server cannot bind it,
-    so B starts again on a fresh port, and publishes its token there only. Run A's file stays as it was, so a client
-    built for run A afterwards still sends run A's token."""
-    run_a = _RunningHeadServer()
-    write_run_token_file("127.0.0.1", run_a.port, "run-a-token")
+def _free_port() -> int:
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
-        fresh_port = probe.getsockname()[1]
+        return probe.getsockname()[1]
+
+
+def _head_server_only_supervisor(
+    monkeypatch: pytest.MonkeyPatch, head_server_port: int, **run_config: object
+) -> tuple[server_supervisor.ServerSupervisor, DictConfig]:
+    """A launcher for a run with only the head server (no other servers, no telemetry and no sidecar), and the config
+    it starts the run from."""
     config = OmegaConf.create(
         {
             "dry_run": False,
-            HEAD_SERVER_KEY_NAME: {"host": "127.0.0.1", "port": run_a.port},
+            HEAD_SERVER_KEY_NAME: {"host": "127.0.0.1", "port": head_server_port},
             "port_range_low": 20000,
             "port_range_high": 20100,
+            **run_config,
         }
     )
     monkeypatch.setattr(nemo_gym.config.global_config, "_GLOBAL_CONFIG_DICT", config)
     monkeypatch.delenv(NEMO_GYM_CONFIG_DICT_ENV_VAR_NAME, raising=False)
-    # Only the head server: a run with no other servers, no telemetry and no sidecar.
     monkeypatch.setattr(server_supervisor, "GlobalConfigDictParser", MagicMock())
     monkeypatch.setattr(server_supervisor, "configure_telemetry_env", MagicMock())
     monkeypatch.setattr(server_supervisor, "init_telemetry", MagicMock())
     monkeypatch.setattr(server_supervisor, "start_h2_ping_sidecar", MagicMock(return_value=None))
-    monkeypatch.setattr(server_supervisor, "_find_open_port_using_range", MagicMock(return_value=fresh_port))
     monkeypatch.setattr(server_supervisor, "sleep", lambda seconds: time.sleep(0.05))
     supervisor = server_supervisor.ServerSupervisor()
     supervisor.wait_for_server_readiness = MagicMock()
+    return supervisor, config
+
+
+def test_a_launcher_whose_run_does_not_require_the_token_writes_no_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    port = _free_port()
+    supervisor, _ = _head_server_only_supervisor(monkeypatch, port)
+    try:
+        supervisor.start(None)
+
+        assert os.environ[RUN_TOKEN_ENV]
+        assert read_run_token_file("127.0.0.1", port) is None
+        assert not (tmp_path / "run-tokens").exists()
+    finally:
+        supervisor.shutdown()
+    assert RUN_TOKEN_ENV not in os.environ
+
+
+def test_a_launcher_whose_head_server_cannot_bind_a_live_runs_address_leaves_that_runs_token_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Run B, which requires the token, is started with its head server at the address of run A, which is live. B's
+    head server cannot bind it, so B starts again on a fresh port, and publishes its token there only. Run A's file
+    stays as it was, so a client built for run A afterwards still sends run A's token."""
+    run_a = _RunningHeadServer()
+    write_run_token_file("127.0.0.1", run_a.port, "run-a-token")
+    fresh_port = _free_port()
+    supervisor, config = _head_server_only_supervisor(monkeypatch, run_a.port, require_run_token=True)
+    monkeypatch.setattr(server_supervisor, "_find_open_port_using_range", MagicMock(return_value=fresh_port))
     try:
         supervisor.start(None)
         run_b_token = os.environ[RUN_TOKEN_ENV]
