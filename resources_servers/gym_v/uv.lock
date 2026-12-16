@@ -1147,7 +1147,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "gym-v", extras = ["games", "spatial", "reasoning-gym"], git = "https://github.com/aroshanghias-nvd/gym-v.git?rev=a13dc576484173d0d140d920addbf67efb76fa1e" },
+    { name = "gym-v", extras = ["games", "spatial", "reasoning-gym"], git = "https://github.com/aroshanghias-nvd/gym-v.git?rev=f2a76781774a8fb44c7940d76e234277e67867fc" },
     { name = "nemo-gym", extras = ["dev"], editable = "../../" },
     { name = "pillow", specifier = ">=11,<13" },
     { name = "pytest", specifier = ">=8" },
@@ -1156,7 +1156,7 @@ requires-dist = [
 [[package]]
 name = "gym-v"
 version = "0.1.0"
-source = { git = "https://github.com/aroshanghias-nvd/gym-v.git?rev=a13dc576484173d0d140d920addbf67efb76fa1e#a13dc576484173d0d140d920addbf67efb76fa1e" }
+source = { git = "https://github.com/aroshanghias-nvd/gym-v.git?rev=f2a76781774a8fb44c7940d76e234277e67867fc#f2a76781774a8fb44c7940d76e234277e67867fc" }
 dependencies = [
     { name = "click" },
     { name = "gymnasium" },

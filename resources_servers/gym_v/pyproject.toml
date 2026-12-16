@@ -7,7 +7,7 @@ version = "0.0.0"
 requires-python = ">=3.13.14"
 dependencies = [
     "nemo-gym[dev]",
-    "gym-v[games,spatial,reasoning-gym] @ git+https://github.com/aroshanghias-nvd/gym-v.git@a13dc576484173d0d140d920addbf67efb76fa1e",
+    "gym-v[games,spatial,reasoning-gym] @ git+https://github.com/aroshanghias-nvd/gym-v.git@f2a76781774a8fb44c7940d76e234277e67867fc",
     "pillow>=11,<13",
     "pytest>=8",
 ]

@@ -96,7 +96,7 @@ RAY_TMPDIR=/tmp gym env test --resources-server gym_v
 ```
 
 First run installs `gym-v[games,spatial,reasoning-gym]` from the
-aroshanghias-nvd repository pinned at `a13dc576484173d0d140d920addbf67efb76fa1e`.
+aroshanghias-nvd repository pinned at `f2a76781774a8fb44c7940d76e234277e67867fc`.
 
 ## Paired agent
 
@@ -146,7 +146,7 @@ normal invalid-action return convention: their pinned MiniGrid wrappers raise
 before stepping. The adapter checks these seven action maps before dispatch,
 returns corrective feedback without mutating the simulator, and counts the
 attempt toward the task horizon. This is audited against Gym-V revision
-`a13dc576484173d0d140d920addbf67efb76fa1e`,
+`f2a76781774a8fb44c7940d76e234277e67867fc`,
 `gym_v/envs/multi_turn/spatial/2d/{empty,doorkey,dynamicobstacles,fourrooms,lavagap,multiroom,unlock}.py`. Other exceptions remain
 masked; matching an exception's text is never used to classify it.
 
