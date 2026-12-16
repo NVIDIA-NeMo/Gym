@@ -188,10 +188,11 @@ them in `/tmp/.nemo-gym/task.json` in the sandbox. In sandboxed mode this agent 
 `supports_task_tool_context`, reads that file at seed, and hands the task's servers to NOOA's worker with the
 grants, under the same naming rules:
 
-- a `streamable-http` server is connected from inside the sandbox;
-- an `sse` or `stdio` server is refused at seed with HTTP 422 by default: the NOOA this agent pins takes
-  `streamable-http` only. A run on a NOOA that takes the others (`nooa_source`) lists them in
-  `task_mcp_transports`; a `stdio` server is then started by the worker as the task's command, inside the sandbox;
+- a server given by address (`sse` or `streamable-http`) is connected from inside the sandbox;
+- a `stdio` server is started by the worker as the task's command, inside the sandbox;
+- `task_mcp_transports` lists the transports the NOOA worker of the run accepts, by default all three. A task
+  that declares another is refused at seed with HTTP 422. A run that names an earlier NOOA (`nooa_source`),
+  which takes `streamable-http` only, sets it to `[streamable-http]`;
 - every task server is required: one that does not connect or start fails the rollout;
 - a server the environment server also granted keeps its grant;
 - `skills_dir` is named at the end of the task text ("Task skills are in ... Read the relevant SKILL.md files."),
@@ -279,7 +280,7 @@ server starts.
 | `artifact_trace_jsonl`, `artifact_atif`, `artifact_sessions` | `true`, `false`, `false` | which records are kept there |
 | `sandbox_provider`, `sandbox_config` | none | the sandbox the agent creates when the environment server lends none |
 | `network_access` | `inherit` | outbound network of a sandbox the agent creates: `inherit`, `model_only` or `model_and_tools` |
-| `task_mcp_transports` | `[streamable-http]` | transports of a Harbor task's own MCP servers that the NOOA worker of this run accepts |
+| `task_mcp_transports` | `[streamable-http, sse, stdio]` | transports of a Harbor task's own MCP servers that the NOOA worker of this run accepts |
 
 ## Moving from the earlier nooa_agent settings
 

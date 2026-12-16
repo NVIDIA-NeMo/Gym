@@ -221,10 +221,10 @@ class NOOAAgentConfig(BaseResponsesAPIAgentConfig):
     max_policy_calls: int | None = Field(default=None, gt=0)
     shell_timeout_seconds: int = Field(default=180, gt=0)
     # The transports of a task's own MCP servers that the NOOA worker of this run accepts (a Harbor task
-    # declares them in its task.toml). The NOOA this agent pins takes streamable-http only, so a task that
-    # declares an `sse` or `stdio` server is refused at seed with HTTP 422. A run that names a NOOA which
-    # takes the others (`nooa_source`) lists them here.
-    task_mcp_transports: tuple[Literal["streamable-http", "sse", "stdio"], ...] = ("streamable-http",)
+    # declares them in its task.toml). The NOOA this agent pins takes all three. A task that declares a
+    # server with a transport that is not listed is refused at seed with HTTP 422, so a run that names an
+    # earlier NOOA (`nooa_source`), which takes streamable-http only, lists just that one.
+    task_mcp_transports: tuple[Literal["streamable-http", "sse", "stdio"], ...] = ("streamable-http", "sse", "stdio")
     sandbox_provider: str | None = None
     sandbox_config: dict[str, Any] = Field(default_factory=dict)
     # Outbound network of a sandbox this agent creates. `inherit` keeps the sandbox provider's rule;
@@ -493,7 +493,7 @@ def task_tool_context(
     granted: dict[str, dict[str, Any]],
     context: dict[str, Any],
     *,
-    transports: tuple[str, ...] = ("streamable-http",),
+    transports: tuple[str, ...] = _TASK_MCP_TRANSPORTS,
 ) -> tuple[dict[str, dict[str, Any]], str | None]:
     """The MCP servers the worker connects (the episode's grants, then the task's own) and the task's skills folder.
 
