@@ -194,8 +194,7 @@ Written as of Mon Sep 07, 2026 using this [Super 3.5 config](https://github.com/
 ## Development commands
 
 ### vllm-router patch (decode-node cache imbalance)
-`build_eval_container.sh` requires `VLLM_ROUTER_WHEEL` and does **not** fall back to
-installing the released `vllm-router` wheel.
+The serving image needs a patched `vllm-router`, not the released wheel. `gym build-containers` builds it from source in its `vllm_router` stage and stops if the installed router lacks the #216 changes below.
 
 The released router resets every worker's in-flight load counter from the registry
 health checker, every 10 health-check cycles -- 10 minutes at the default 60s
@@ -229,26 +228,13 @@ load check per request, against the worker that request wants:
 
 - prefill fix: https://github.com/vllm-project/router/pull/238
 
-Both are plain commit SHAs fetched from `vllm-project/router`; a PR head is a ref
-there even when the branch lives on a contributor's fork. Repin to a released commit
-once these land upstream.
-
-Build the wheel once with `build_vllm_router_wheel.sh`, then pass it to the container
-build. The wheel is built inside the eval base image, so its extension module matches
-the Python that runs `vllm-router` at eval time:
+`build_container_configs/current_sota.yaml` sets that branch as `vllm_router.repo` and `vllm_router.branch`. The stage builds it inside the image it installs into, so the router's extension module matches the Python that runs `vllm-router` at eval time. Point both settings at upstream once these fixes land there.
 
 ```bash
-SBATCH_ACCOUNT=my-slurm-account \
-SBATCH_PARTITION=batch \
-SBATCH_QOS=interactive \
-SBATCH_GRES=gpu:4 \
-CONTAINER=/path/to/vllm/container \
-sbatch benchmarks/nemotron_3.5_super/build_vllm_router_wheel.sh
-# -> results/vllm_router/wheels/vllm_router-*.whl
+gym build-containers \
+    --config benchmarks/nemotron_3.5_super/build_container_configs/current_sota.yaml \
+    ++slurm.account=my-slurm-account
 ```
-
-The wheel's directory is mounted into the build automatically; it only has to live on
-storage the compute node can read.
 
 #### Measured effect
 
@@ -287,7 +273,6 @@ SBATCH_ACCOUNT=my-slurm-account \
 SBATCH_PARTITION=batch \
 INPUT_CONTAINER=/path/to/vllm/container \
 OUTPUT_CONTAINER=/path/to/vllm/container___with_gym.sqsh \
-VLLM_ROUTER_WHEEL=/path/to/vllm_router/whl \
 MOUNTS=/path/to/env.yaml:/opt/Gym/env.yaml:x-create=file,/path/to/config.yaml:/opt/Gym/config.yaml:x-create=file \
 GYM_CONFIG=benchmarks/nemotron_3.5_super/eval_container_config.yaml \
 sbatch --gres=gpu:4 \
@@ -303,7 +288,6 @@ For one image covering both core and SWE batches, reuse the shared build config 
 mkdir -p results/containers slurm-logs
 INPUT_CONTAINER=/shared/containers/super35-vllm-base.sqsh \
 OUTPUT_CONTAINER="$PWD/results/containers/super35-gym.sqsh" \
-VLLM_ROUTER_WHEEL=/shared/wheels/vllm_router-0.1.15-cp38-abi3-linux_aarch64.whl \
 MOUNTS="$PWD:/build-source:ro" \
 NEMO_GYM_GIT_URL=/build-source \
 NEMO_GYM_GIT_REF="$(git rev-parse HEAD)" \
