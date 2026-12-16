@@ -372,6 +372,13 @@ def merge_chat_extra_body(body_dict: Dict[str, Any], *, extra_body: Dict[str, An
     return extra_body | body_dict
 
 
+def _template_overrides(values: dict[str, Any], row_effort: str | None) -> dict[str, Any]:
+    """A null effort leaves the current task or helper default in place."""
+    if row_effort is not None and "reasoning_effort" in values and values["reasoning_effort"] is None:
+        return {key: value for key, value in values.items() if key != "reasoning_effort"}
+    return values
+
+
 def _stated_prompt_tokens(message: str) -> int | None:
     """The prompt length a length refusal states, or None when it states none."""
     match = _PROMPT_TOKEN_COUNT.search(message)
@@ -1790,7 +1797,7 @@ class VLLMModel(SimpleResponsesAPIModel):
                 **(server_kwargs or {}),
                 **(self.config.chat_template_kwargs or {}),
                 "reasoning_effort": request_extra_body.get("reasoning_effort") or row_effort,
-                **(call_kwargs or {}),
+                **_template_overrides(call_kwargs or {}, row_effort),
             }
         )
 
@@ -1840,7 +1847,7 @@ class VLLMModel(SimpleResponsesAPIModel):
         request_chat_template_kwargs = body_dict.pop("chat_template_kwargs", None)
         if request_chat_template_kwargs:
             if self.config.forward_request_chat_template_kwargs:
-                chat_template_kwargs.update(request_chat_template_kwargs)
+                chat_template_kwargs.update(_template_overrides(request_chat_template_kwargs, row_effort))
             else:
                 self._warn_request_chat_template_kwargs_dropped("forward_request_chat_template_kwargs is false")
 
@@ -1852,7 +1859,7 @@ class VLLMModel(SimpleResponsesAPIModel):
 
         # Merge global config chat_template_kwargs with per-request overrides in metadata (e.g. per-sample reasoning on/off)
         metadata_chat_template_kwargs_str = metadata.get("chat_template_kwargs") or "{}"
-        chat_template_kwargs.update(json.loads(metadata_chat_template_kwargs_str))
+        chat_template_kwargs.update(_template_overrides(json.loads(metadata_chat_template_kwargs_str), row_effort))
 
         if chat_template_kwargs:
             body_dict["chat_template_kwargs"] = chat_template_kwargs
@@ -1941,7 +1948,7 @@ class VLLMModel(SimpleResponsesAPIModel):
             effort = body_dict.get("reasoning_effort")
             if effort is None:
                 effort = template_kwargs.get("reasoning_effort")
-            if effort == "none":
+            if effort == "none" or (row_effort is not None and template_kwargs.get("reasoning_effort") == "none"):
                 body_dict.pop("reasoning_effort", None)
                 template_kwargs.pop("reasoning_effort", None)
                 body_dict["chat_template_kwargs"] = {**template_kwargs, "enable_thinking": False}
@@ -2899,10 +2906,12 @@ class VLLMModel(SimpleResponsesAPIModel):
         else:
             chat_template_kwargs = deepcopy(self.config.chat_template_kwargs or {})
         metadata_kwargs_str = metadata.get("chat_template_kwargs") or "{}"
-        chat_template_kwargs.update(json.loads(metadata_kwargs_str))
+        chat_template_kwargs.update(_template_overrides(json.loads(metadata_kwargs_str), row_effort))
 
-        if row_effort is not None and chat_template_kwargs.get("reasoning_effort") == "none":
-            del chat_template_kwargs["reasoning_effort"]
+        if row_effort is not None and (
+            body_dict.get("reasoning_effort") == "none" or chat_template_kwargs.get("reasoning_effort") == "none"
+        ):
+            chat_template_kwargs.pop("reasoning_effort", None)
             chat_template_kwargs["enable_thinking"] = False
 
         return self._chat_template_tokenizer.apply_chat_template(

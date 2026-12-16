@@ -8131,9 +8131,7 @@ def test_row_preserves_extra_body_template_settings(tmp_path, helper_effort):
     server._clients = [provider]
     client = TestClient(server.setup_webserver())
     segment = encode_model_sampling(ModelCallSampling(reasoning_effort="max"))
-    call_kwargs = {"keep_tool_details": True}
-    if helper_effort:
-        call_kwargs["reasoning_effort"] = helper_effort
+    call_kwargs = {"keep_tool_details": True, "reasoning_effort": helper_effort}
     body = _SAMPLING_BODIES["chat/completions"][0] | {
         "metadata": {"extra_body": json.dumps({"chat_template_kwargs": call_kwargs})}
     }
@@ -8148,6 +8146,31 @@ def test_row_preserves_extra_body_template_settings(tmp_path, helper_effort):
         "truncate_history_thinking": True,
         "reasoning_effort": "high",
     }
+
+
+@mark.parametrize("direct, nested", [("none", "high"), ("high", "none")])
+def test_helper_can_disable_thinking_during_local_rendering(tmp_path, direct, nested):
+    model, tokenizer = _make_chat_template_model()
+    body = {
+        "messages": [{"role": "user", "content": "summarize"}],
+        "reasoning_effort": direct,
+        "metadata": {"chat_template_kwargs": json.dumps({"reasoning_effort": nested})},
+    }
+    with model_sampling_context(encode_model_sampling(ModelCallSampling(reasoning_effort="max"))):
+        model._render_messages_via_chat_template(body)
+    assert tokenizer.last_call["enable_thinking"] is False
+    assert "reasoning_effort" not in tokenizer.last_call
+    server = _sampling_model_server(tmp_path)
+    provider = _sampling_provider()
+    server._clients = [provider]
+    client = TestClient(server.setup_webserver())
+    segment = encode_model_sampling(ModelCallSampling(reasoning_effort="max"))
+    response = client.post(f"/ng-sampling/{segment}/v1/chat/completions", json=body)
+    assert response.status_code == 200
+    sent = provider.create_chat_completion.await_args.kwargs
+    assert "reasoning_effort" not in sent
+    assert "reasoning_effort" not in sent["chat_template_kwargs"]
+    assert sent["chat_template_kwargs"]["enable_thinking"] is False
 
 
 def test_row_preserves_defaults_when_the_tokenizer_renders_locally():
@@ -8168,26 +8191,28 @@ def test_row_preserves_defaults_when_the_tokenizer_renders_locally():
 
 
 @mark.parametrize(
-    ("dialect", "caller", "expected"),
+    ("dialect", "caller", "row_effort", "expected"),
     [
-        ("chat/completions", {}, "max"),
-        ("responses", {}, "max"),
-        ("messages", {}, "max"),
-        ("responses", {"reasoning": {"effort": "medium"}}, "medium"),
-        ("responses", {"reasoning": {"effort": "max"}}, "max"),
-        ("chat/completions", {"reasoning_effort": "max"}, "max"),
-        ("messages", {"output_config": {"effort": "medium"}}, "medium"),
-        ("messages", {"output_config": {"effort": "max"}}, "max"),
-        ("chat/completions", {"metadata": {"chat_template_kwargs": '{"reasoning_effort":"medium"}'}}, "medium"),
+        ("chat/completions", {}, "max", "max"),
+        ("responses", {}, "max", "max"),
+        ("messages", {}, "max", "max"),
+        ("responses", {"reasoning": {"effort": "medium"}}, "max", "medium"),
+        ("responses", {"reasoning": {"effort": "max"}}, "medium", "max"),
+        ("chat/completions", {"reasoning_effort": "max"}, "medium", "max"),
+        ("messages", {"output_config": {"effort": "medium"}}, "max", "medium"),
+        ("messages", {"output_config": {"effort": "max"}}, "medium", "max"),
+        ("chat/completions", {"metadata": {"chat_template_kwargs": '{"reasoning_effort":"medium"}'}}, "max", "medium"),
+        ("chat/completions", {"metadata": {"chat_template_kwargs": '{"reasoning_effort":null}'}}, "max", "max"),
     ],
 )
-def test_trained_calls_render_the_row_effort_and_keep_a_helpers_explicit_effort(tmp_path, dialect, caller, expected):
+def test_trained_calls_render_the_row_effort_and_keep_a_helpers_explicit_effort(
+    tmp_path, dialect, caller, row_effort, expected
+):
     server = _sampling_model_server(tmp_path)
     server.config.chat_template_kwargs = {"reasoning_effort": "high", "keep": True}
     provider = _sampling_provider()
     server._clients = [provider]
     session = TestClient(server.setup_webserver())
-    row_effort = "medium" if caller and expected == "max" else "max"
     segment = encode_model_sampling(ModelCallSampling(reasoning_effort=row_effort, max_output_tokens=73))
     path = f"/ng-rollout/solver/ng-sampling/{segment}/v1/{dialect}"
     body, cap_name = _SAMPLING_BODIES[dialect]
