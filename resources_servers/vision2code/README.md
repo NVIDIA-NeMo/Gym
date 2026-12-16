@@ -75,8 +75,12 @@ deployments). Each attempt then gets its own remote sandbox with a deny-all egre
 and the limits in `sandbox_resources`. It takes `cpu`, `memory_mib`, `disk_gib`, `gpu` and
 `gpu_type`, with `cpu: 1` and `memory_mib: 4096` by default, and it refuses unknown names.
 The program runs as `nobody` in a `/workspace` it owns. A root process then copies the
-output into a private directory, in one read, before it is checked and downloaded. Other
-providers are refused, because they cannot give the program the same isolation.
+output into a private directory, in one read, before it is checked and downloaded. This copy
+holds only while the program cannot get root. On some deployments, the sandbox's command
+service runs a command as root for any process in the sandbox that asks. There, the program
+can replace the copy before the download. The host still checks the downloaded image, so the
+program can only swap in another valid image. Other providers are refused, because they cannot
+give the program the same isolation.
 
 For an inline OpenSandbox configuration, set `operations.background_exec: true` under
 `opensandbox`. Without it, a timeout returns like a failed program, so the score stays zero
@@ -283,7 +287,9 @@ setups, not an isolated test of pass count. [Recorded settings and score provena
 ## Failures and artifacts
 
 Code errors, execution timeouts, and missing/invalid images receive zero reward. Infrastructure,
-reference-image, and judge failures are masked and excluded from scored aggregates.
+reference-image, and judge failures are masked and excluded from scored aggregates. On
+OpenSandbox, a program that runs out of memory is a code error only when the provider confirms
+the kill. Otherwise the render is an infrastructure failure, so it is retried and then masked.
 Each attempt saves the Python code, reference, generated image, execution diagnostics,
 judge output, and result in its own artifact directory.
 
