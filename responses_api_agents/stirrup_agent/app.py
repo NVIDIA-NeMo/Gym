@@ -289,6 +289,12 @@ class StirrupAgentWrapperConfig(BaseResponsesAPIAgentConfig):
         "summary (Stirrup's own default, 0.7). None never summarizes: training on recorded tokens needs one unbroken "
         "history, so an episode at the context limit ends there.",
     )
+    strip_unparsed_tool_blocks: bool = Field(
+        default=True,
+        description="Remove a tool-call block the provider's parser left in an assistant turn's text from the history "
+        "sent back to the model (stirrup_utils.restore_tool_messages_for_model). Off for training: each call must "
+        "continue the previous one as the model wrote it.",
+    )
     finish_tool_names: Optional[List[str]] = Field(
         default=None,
         description="Request tools that end the episode when they succeed. None uses Stirrup's own finish tool.",
@@ -296,6 +302,15 @@ class StirrupAgentWrapperConfig(BaseResponsesAPIAgentConfig):
     code_exec: bool = Field(
         default=True,
         description="Give the model the code_exec shell tool. Off for tasks whose only tools are the request's.",
+    )
+    view_image: bool = Field(
+        default=False,
+        description="Give the model the view_image tool, which shows it an image file by its path in the working "
+        "directory or its absolute path, with or without code_exec. Stirrup sends the image in a user message after "
+        "the tool's answer, as a PNG of at most one megapixel, and the trajectory keeps it as an input_image part. "
+        "For vision models; a text-only model refuses the image. Gym's ATIF converter takes text only, so where the "
+        "transcript goes to ATIF (Harbor task folders, the reward-hacking judge) a run with an image is masked, not "
+        "graded.",
     )
     sandbox_provider: Optional[str] = Field(
         default=None, description="Sandbox provider config to start a sandbox from when the session lends none."
@@ -431,6 +446,7 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
             "tools": params["tools"],
             "finish_tool_names": self.config.finish_tool_names,
             "code_exec": self.config.code_exec,
+            "view_image": self.config.view_image,
             "tool_access": state.tool_access.model_dump(mode="json") if state.tool_access else None,
             "workdir": state.session.workdir,
             "stop_request_path": state.session.stop_request_path,
@@ -454,6 +470,7 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
                 "prompt_estimator_truncate_history_thinking": self.config.prompt_estimator_truncate_history_thinking,
                 "truncation_recovery": self.config.truncation_recovery,
                 "context_overflow_recovery": self.config.context_overflow_recovery,
+                "strip_unparsed_tool_blocks": self.config.strip_unparsed_tool_blocks,
             },
         }
         # A task row's own budget shortens the run; it never extends the configured one.

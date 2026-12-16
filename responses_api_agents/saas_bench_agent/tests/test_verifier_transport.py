@@ -71,7 +71,8 @@ def test_nonjudge_app_timeout_is_unchanged(monkeypatch):
 
 @pytest.mark.parametrize("client", ["requests", "urllib"])
 @pytest.mark.parametrize("base_suffix", ["", "/"])
-def test_caught_judge_fault_is_not_a_task_failure(tmp_path, monkeypatch, client, base_suffix):
+@pytest.mark.parametrize("base_variable", ["LLM_BASE_URL", "JUDGE_BASE_URL"])
+def test_caught_judge_fault_is_not_a_task_failure(tmp_path, monkeypatch, client, base_suffix, base_variable):
     """An actual verifier subprocess may swallow HTTP errors; its grade must not."""
     import importlib.util
     from pathlib import Path
@@ -99,7 +100,9 @@ def test_caught_judge_fault_is_not_a_task_failure(tmp_path, monkeypatch, client,
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    monkeypatch.setenv("LLM_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1{base_suffix}")
+    for name in ["LLM_BASE_URL", "JUDGE_BASE_URL"]:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(base_variable, f"http://127.0.0.1:{server.server_port}/v1{base_suffix}")
     monkeypatch.delenv("MINDRA_BASE_URL", raising=False)
     monkeypatch.setenv("SAAS_BENCH_JUDGE_HTTP_TIMEOUT", "30")
     monkeypatch.setenv("SAAS_VERIFIER_LAUNCHER", verifier_transport.__file__)
@@ -120,7 +123,7 @@ except Exception:
 passed = answer == 'YES'
 print('[PASS] (1pt) criterion' if passed else '[FAIL] (1pt) criterion', file=sys.stderr)
 print(f'SCORE: {float(passed):.3f} PASS: {passed} ({int(passed)}/1)', file=sys.stderr)
-""".replace("CLIENT", client)
+""".replace("CLIENT", client).replace("LLM_BASE_URL", base_variable)
     )
     try:
         for status, payload, kind, calls in [

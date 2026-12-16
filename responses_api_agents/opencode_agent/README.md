@@ -275,6 +275,9 @@ adapter then omits `tools` and passes `permission` exactly as given.
 Setting `compaction.auto: false` keeps OpenCode from
 summarizing the session and continuing from the summary, in model calls that training cannot join
 to the scored call; a run that fills the context then ends with a context-limit error.
+With automatic compaction on, OpenCode 1 still exits 1 after it compacts away a context overflow and finishes;
+such a run, whose only error events name `ContextOverflowError` and whose last reply after the compaction summary
+finished with `stop`, is classified from its messages rather than failed for its exit code.
 `compaction.reserved` (a positive integer) is the token buffer OpenCode 1 keeps below `context_window`:
 automatic compaction starts after a call whose tokens reach `context_window` minus this buffer. Unset,
 the buffer is the smaller of 20000 and `max_output_tokens`. It moves only that trigger;
@@ -372,7 +375,8 @@ benchmark whose Resources server serves its tools over direct HTTP does not pair
 ## Task-container settings
 
 These sandbox-session settings are off by default. They run OpenCode the way a harness started in
-the task container runs it, for benchmarks that grade such a harness. Local calls ignore them. OpenCode 2
+the task container runs it, for benchmarks that grade such a harness. Local calls ignore them except
+`interleaved_reasoning_field` when using a model server. OpenCode 2
 sessions refuse `reasoning_effort`, `interleaved_reasoning_field`, `output_token_policy`,
 `declare_model_limits` and `argv_prompt_quoting`, which set OpenCode 1's provider configuration and launch.
 
@@ -382,7 +386,13 @@ sessions refuse `reasoning_effort`, `interleaved_reasoning_field`, `output_token
   `temperature` and `top_p` override sampling. Any other key there is refused (422), as is a task effort in an
   OpenCode 2 session.
 - `interleaved_reasoning_field`: the assistant-message field that replays each turn's reasoning
-  (default `reasoning_content`; set the field the endpoint reads, e.g. `reasoning`).
+  (default `reasoning_content`; set the field the endpoint reads, e.g. `reasoning`). `null` omits the adapter's
+  default field on supported paths (OpenCode 1 sandbox sessions and local calls through a model server; OpenCode 2
+  sandbox sessions refuse it as noted above). By default (`separate_reasoning_in_chat_replies: false`), Gym's
+  `vllm_model` serves reasoning inline in `content`, so OpenCode replays the field empty; under token capture with
+  `parent_resolution: source_history` that empty field stops each call from chaining to the one before it, so set
+  `null` there. When `separate_reasoning_in_chat_replies: true`, reasoning is served only in `reasoning_content`
+  without inline `<think>`, so setting `null` would drop prior reasoning and break `source_history`.
 - `output_token_policy: remaining_context`: requests carry no `max_tokens`, so the endpoint chooses the
   output budget from the context left (default `fixed`: `max_output_tokens`).
 - `declare_model_limits: false`: the model's size stays unknown to OpenCode, so it compacts only when
@@ -449,7 +459,9 @@ stricter, single-activation contract described above. The intentional difference
 | `env`, `extra_args`, custom `command` | Applied | Rejected at seed, not silently ignored |
 | Request controls | Existing local compatibility behavior | `temperature` and `top_p` applied with OpenCode 1.17.11 and 1.19.6; `max_output_tokens` (a per-call limit) accepted when at least the configured limit; other controls rejected explicitly |
 
-Both paths honor configured `thinking` and declare interleaved `reasoning_content`.
+Both paths honor configured `thinking`, and both OpenCode 1 sandbox sessions and local
+model-server calls honor `interleaved_reasoning_field` (default `reasoning_content`; `null`
+omits the adapter's default field; OpenCode 2 sandbox sessions refuse non-default values).
 Different prompt placement can affect results; this integration does not establish
 local/session score parity or migrate existing benchmark defaults.
 
