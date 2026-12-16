@@ -20,7 +20,7 @@ import copy
 import inspect
 import logging
 import tempfile
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
@@ -34,6 +34,7 @@ from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.server_runtime import DirectHTTPToolAccess
 from nemo_gym.trajectory import AgentEpisode, TrajectoryRecord
 from responses_api_agents.nooa_agent.gym_llm import (
+    GymModelCall,
     GymModelClient,
     GymResponsesLLM,
     RolloutLLMState,
@@ -176,8 +177,10 @@ class InProcessNOOARunner:
         on_progress: Callable[[NOOARunResult], None] | None = None,
         policy: PolicySettings | None = None,
         trace_dir: Path | None = None,
+        before_call: Callable[[Sequence[GymModelCall]], Awaitable[None]] | None = None,
     ) -> None:
         self._invocation = invocation
+        self._before_call = before_call
         self._server_client = server_client
         self._model_server_name = model_server_name
         self._max_policy_calls = max_policy_calls
@@ -255,6 +258,7 @@ class InProcessNOOARunner:
             media_inputs=self._policy.media_inputs if self._policy is not None else (),
             instructions=_task_instructions(request.responses_create_params),
             current_invocation=trace.current_invocation,
+            before_call=self._before_call,
         )
         dispatcher = ResourceToolDispatcher(
             tool_access=request.tool_access,

@@ -25,6 +25,7 @@ from fastapi import Body, HTTPException, Request
 
 from nemo_gym.agents import (
     AgentCloseSessionResponse,
+    AgentContinuationCapabilities,
     AgentOutcome,
     AgentSeedRejectedError,
     AgentSeedSessionRequest,
@@ -88,6 +89,14 @@ class NOOASessionState(AgentSessionState):
     execution: asyncio.Task[NeMoGymResponse] | None = None
     result: NOOARunResult | None = None
     runner: NOOARunner | None = None
+    # A window session's first activation request; later activations repeat it.
+    window_request: NeMoGymResponseCreateParamsNonStreaming | None = None
+    window_route: str | None = None
+
+
+# The reply field of a window session's activation: why it ended (``cut`` at a change of the window file, or
+# ``finished`` with the run) and, for a cut, the response ids of its policy calls.
+NOOA_WINDOW_KEY = "nooa_window"
 
 
 class NOOAAgent(SimpleResponsesAPIAgent):
@@ -120,6 +129,8 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         if len(direct) > 1:
             raise HTTPException(422, "NOOA supports at most one direct HTTP tool grant")
         access = direct[0] if direct else None
+        if body.continuation is not None and self.config.nooa.execution_mode != "sandboxed":
+            raise AgentSeedRejectedError("NOOA window sessions need nooa.execution_mode: sandboxed")
         state = NOOASessionState(
             request=body,
             tool_access=access,
@@ -203,6 +214,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
                 policy=self.config.policy_settings,
                 artifacts_dir=self.config.artifacts_dir,
                 owns_sandbox=owns_sandbox,
+                window_file=self.config.window_file if body.continuation is not None else None,
             )
             state.runner = runner
             try:
@@ -236,6 +248,10 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         if body.tools and state.tool_access is None:
             raise HTTPException(422, "Resource tools require a direct HTTP grant")
         route = self.url_path_for_request("/v1/responses", request)
+        if state.request.continuation is not None:
+            # Every activation of a window session arrives on the episode's one rollout route.
+            state.window_route = state.window_route or route
+            return await self.activate_agent_session(request, body)
         async with state.lock:
             if state.closing:
                 raise AgentSessionConflictError("Agent session is closing")
@@ -290,6 +306,63 @@ class NOOAAgent(SimpleResponsesAPIAgent):
                 "termination_reason": state.result.termination_reason,
                 "model_status_code": state.result.model_status_code,
             },
+        )
+
+    def _agent_continuation_capabilities(self) -> AgentContinuationCapabilities | None:
+        """Window sessions: one NOOA run across activations, each ending where the window file changed."""
+        if self.config.window_file is None:
+            return None
+        return AgentContinuationCapabilities(observations=["trajectory"])
+
+    def _continuation_close_timeout(self) -> float:
+        return self.config.session_close_timeout_seconds
+
+    def _validate_agent_activation(
+        self, state: AgentSessionState, body: NeMoGymResponseCreateParamsNonStreaming
+    ) -> None:
+        assert isinstance(state, NOOASessionState)
+        if state.window_request is not None and body != state.window_request:
+            raise HTTPException(422, "Every activation of a NOOA window session repeats the first one's request")
+
+    async def _activate_agent_session_state(
+        self, state: AgentSessionState, body: NeMoGymResponseCreateParamsNonStreaming, *, activation_id: int
+    ) -> NeMoGymResponse:
+        """Run the episode's NOOA invocation until its worker cuts activation ``activation_id``, or the run ends.
+
+        Activation 1 starts the run and ends before its first policy call. Each later activation releases the policy
+        call the previous cut held. A cut replies with the response ids of the activation's policy calls; the end of
+        the run replies with the run's own response.
+        """
+        assert isinstance(state, NOOASessionState) and isinstance(state.runner, SandboxNOOARunner)
+        async with state.lock:
+            if state.closing:
+                raise AgentSessionConflictError("Agent session is closing")
+            if activation_id == 1:
+                state.window_request = body.model_copy(deep=True)
+                state.execution = asyncio.create_task(self._execute_session(state, body, state.window_route))
+            execution = state.execution
+        assert execution is not None
+        if activation_id > 1:
+            await state.runner.release_window(activation_id)
+        call_ids = await state.runner.next_window(activation_id, execution)
+        if call_ids is not None:
+            return NeMoGymResponse.model_validate(
+                {
+                    "id": call_ids[-1] if call_ids else f"nooa_window_{activation_id}",
+                    "created_at": 0,
+                    "model": "nooa",
+                    "object": "response",
+                    "output": [],
+                    "parallel_tool_calls": False,
+                    "tool_choice": "auto",
+                    "tools": [],
+                    "status": "completed",
+                    NOOA_WINDOW_KEY: {"end": "cut", "call_ids": call_ids},
+                }
+            )
+        response = await asyncio.shield(execution)
+        return NeMoGymResponse.model_validate(
+            response.model_dump(mode="json") | {NOOA_WINDOW_KEY: {"end": "finished"}}
         )
 
     async def _close_agent_session_state(self, state: AgentSessionState) -> AgentCloseSessionResponse:

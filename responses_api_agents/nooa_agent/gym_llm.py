@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
@@ -373,6 +373,7 @@ class GymResponsesLLM(UnifiedLLM):
         media_inputs: tuple[str, ...] = (),
         instructions: str | None = None,
         current_invocation: Callable[[], str | None] | None = None,
+        before_call: Callable[[Sequence[GymModelCall]], Awaitable[None]] | None = None,
     ) -> None:
         super().__init__(model=model, context_window=context_window, media_inputs=media_inputs)
         self._server_client = server_client
@@ -392,6 +393,9 @@ class GymResponsesLLM(UnifiedLLM):
         # The NOOA invocation each policy call belongs to, for an episode policy guard (see bind_episode_policy).
         self._current_invocation = current_invocation
         self._episode_policy_guard: Any = None
+        # Awaited with the rollout's calls before each policy call is charged and sent; a window session's gate
+        # (window_gate.FileWindowGate) ends its activation there and holds the call until the next activation.
+        self._before_call = before_call
 
     def bind_episode_policy(self, guard: Any) -> None:
         """Bind a harness's episode policy guard (Atom's benchmark policy) to every later call of this client.
@@ -518,6 +522,8 @@ class GymResponsesLLM(UnifiedLLM):
         if guard is not None:
             # The exact request about to be sent; a refusal is a policy violation, not a transport failure.
             guard.check_dispatch(self._invocation_id(), body.model_dump(mode="json", exclude_none=True))
+        if self._before_call is not None:
+            await self._before_call(self._state.calls)
         # Preparation failures are recorded but never consume a policy request.
         self._state.charge()
         self._calls += 1
