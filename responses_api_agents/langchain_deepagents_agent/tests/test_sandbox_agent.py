@@ -168,6 +168,9 @@ def test_usage_is_known_only_when_every_model_call_returned_it():
     assert _usage({"model_calls": 2, "usages": [USAGE, USAGE]}).total_tokens == 30
     assert _usage({"model_calls": 2, "usages": [USAGE, None]}) is None
     assert _usage({"model_calls": 2, "usages": [USAGE]}) is None
+    # A call refused for the context limit generated nothing: the other calls' usage is the whole run's.
+    assert _usage({"model_calls": 2, "context_limit_refusals": 1, "usages": [USAGE]}).total_tokens == 15
+    assert _usage({"model_calls": 1, "context_limit_refusals": 1, "usages": []}) is None
 
 
 def test_a_model_failure_reports_its_cause_to_the_environment():

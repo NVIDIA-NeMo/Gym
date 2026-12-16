@@ -274,6 +274,25 @@ async def test_explicit_context_rejection_is_a_gradable_context_stop(workdir):
     assert output["model_error"] is None
 
 
+async def test_a_context_rejection_keeps_the_usage_of_the_calls_before_it(workdir):
+    from responses_api_agents.langchain_deepagents_agent.app import _usage
+
+    model = ModelServer(
+        [
+            [call("execute", {"command": "echo first"}, "c1")],
+            (400, {"error": {"code": "context_length_exceeded", "message": "limit"}}),
+        ]
+    )
+    try:
+        output = await sandbox_runner.run(_payload(model, workdir), workdir.parent / "session")
+    finally:
+        model.close()
+    assert (output["status"], output["stop_reason"]) == ("incomplete", "context_limit")
+    # The refused call generated nothing, so the answered call's usage is the run's total.
+    assert (output["model_calls"], output["context_limit_refusals"], len(output["usages"])) == (2, 1, 1)
+    assert _usage(output).total_tokens == USAGE["total_tokens"]
+
+
 async def test_deleted_scratch_is_recreated_before_the_next_command(workdir):
     scratch = workdir.parent / "command-scratch"
     scratch.mkdir()

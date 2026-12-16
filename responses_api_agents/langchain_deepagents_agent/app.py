@@ -229,11 +229,16 @@ class DeepAgentsAgentConfig(SimpleAgentConfig):
 
 
 def _usage(output: Mapping[str, Any]) -> Optional[NeMoGymResponseUsage]:
-    """The run's total usage, or None unless every model call returned with usage."""
+    """The run's total usage, or None unless every model call that generated returned with usage.
+
+    A call the Model Server refused for the context limit generated nothing, so the total of the other calls is
+    the run's total.
+    """
     if output.get("usage_incomplete"):
         return None
     usages = output.get("usages") or []
-    if len(usages) != output.get("model_calls") or any(usage is None for usage in usages):
+    generating_calls = (output.get("model_calls") or 0) - (output.get("context_limit_refusals") or 0)
+    if len(usages) != generating_calls or any(usage is None for usage in usages):
         return None
     total = None
     for usage in usages:

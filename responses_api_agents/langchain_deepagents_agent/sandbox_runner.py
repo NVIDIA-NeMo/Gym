@@ -103,6 +103,8 @@ class SandboxResponsesChatModel(ResponsesChatModel):
     request_defaults: dict[str, Any] = Field(default_factory=dict)
     # Model calls the graph made, and the usage of each that returned (None where a response had no usage).
     calls: int = 0
+    # Calls the Model Server refused for the context limit: it generated nothing for them, so they owe no usage.
+    context_limit_refusals: int = 0
     usage_incomplete: bool = False
     usages: list[dict[str, Any] | None] = Field(default_factory=list)
     # The ID of each response that returned, which names the model call in the Model Server's capture.
@@ -137,6 +139,8 @@ class SandboxResponsesChatModel(ResponsesChatModel):
             except (aiohttp.ClientError, TimeoutError) as error:
                 failure, retryable, retry_after = ModelTransportError(f"{type(error).__name__}: {error}"), True, None
             if not retryable or attempt == _MODEL_ATTEMPTS:
+                if isinstance(failure, ModelRequestError) and failure.context_limit:
+                    self.context_limit_refusals += 1
                 raise failure
             await asyncio.sleep(_retry_delay(retry_after, attempt))
         raise AssertionError("unreachable")
@@ -285,6 +289,7 @@ async def run(payload: dict[str, Any], scratch: Path) -> dict[str, Any]:
         **report,
         "messages": messages_to_dict(messages[len(input_messages) :]),
         "model_calls": model.calls,
+        "context_limit_refusals": model.context_limit_refusals,
         "usages": model.usages,
         "usage_incomplete": model.usage_incomplete,
         "model_response_ids": model.response_ids,
