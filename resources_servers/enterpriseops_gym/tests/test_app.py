@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The resources server's session lifecycle, tool routes and verification, against in-process fake gym servers."""
 
+import asyncio
 import hashlib
 import sqlite3
 import zipfile
@@ -10,6 +11,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from fastapi import Request
 from fastapi.testclient import TestClient
 
 from nemo_gym.client import ServerClient
@@ -24,6 +26,7 @@ from resources_servers.enterpriseops_gym import app as app_module
 from resources_servers.enterpriseops_gym.app import (
     EnterpriseOpsGymResourcesServer,
     EnterpriseOpsGymResourcesServerConfig,
+    EnterpriseOpsGymVerifyRequest,
     ensure_seed_archive,
 )
 from resources_servers.enterpriseops_gym.gym_client import GymRequestError, GymUnavailableError, ToolCallResult
@@ -309,6 +312,28 @@ def test_verify_scores_every_verifier_and_releases_the_sandboxes(client, sandbox
     # The results stand once the gyms are gone, and the gyms take no more calls.
     assert _verify(client).json()["verifier_results"] == result["verifier_results"]
     assert client.post("/insert_notes", json={"text": "late"}).status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_overlapping_verifications_share_one_verdict(archive, gyms, sandboxes, monkeypatch):
+    server = _server(archive)
+    request = Request({"type": "http", "session": {}})
+    await server.seed_session(request, _seed())
+    body = EnterpriseOpsGymVerifyRequest.model_validate(_verify_body())
+    run_sql = FakeGymClient.run_sql
+    queries = []
+
+    async def query(self, sql, *, headers):
+        queries.append(sql)
+        await asyncio.sleep(0)  # Let the other verify enter while this query is in flight.
+        return await run_sql(self, sql, headers=headers)
+
+    monkeypatch.setattr(FakeGymClient, "run_sql", query)
+    first, second = await asyncio.gather(server.verify(request, body), server.verify(request, body))
+
+    assert first.verifier_results == second.verifier_results
+    assert len(queries) == first.num_verifiers == 2
+    assert sorted(sandboxes["stopped"]) == ["gym-a", "gym-b"]
 
 
 def test_a_task_passes_only_when_all_its_verifiers_pass(client):
