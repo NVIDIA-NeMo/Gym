@@ -303,7 +303,9 @@ class Probe:
                             "content": [
                                 {
                                     "type": "output_text",
-                                    "text": self.summary_template.format(summary=self.compaction_summary),
+                                    "text": reply.get(
+                                        "text", self.summary_template.format(summary=self.compaction_summary)
+                                    ),
                                     "annotations": [],
                                 }
                             ],
@@ -702,6 +704,32 @@ class OpenClawProbe(ContextOverflowProbe):
                 ):
                     result_ids.add(replay_id)
         return result_ids
+
+
+@dataclass
+class OpenClawSafeguardProbe(OpenClawProbe):
+    """Supply the prescribed history and split-turn summaries with quality checks enabled."""
+
+    def _next_reply(self, index: int) -> dict:
+        reply = super()._next_reply(index)
+        if reply["kind"] != "summary":
+            return reply
+        if self.compaction_response_ids:
+            text = (
+                "Turn context: The user requested shell checks and a final CONFORMANCE_DONE report. "
+                "All shell checks executed; the next step is to provide that report."
+            )
+        else:
+            task = self.scenario.task()["responses_create_params"]["input"][0]["content"]
+            identifiers = "\n".join(f"{call['token']} {call['marker']} {call['id']}" for call in self.tool_calls)
+            text = (
+                f"## Decisions\n{self.compaction_summary}\n\n"
+                "## Open TODOs\nReport CONFORMANCE_DONE.\n\n"
+                "## Constraints/Rules\nRun the requested shell checks.\n\n"
+                f'## Pending user asks\nLatest user request context: "{task}"\n{task}\n\n'
+                f"## Exact identifiers\n{identifiers}"
+            )
+        return {**reply, "text": text}
 
 
 @dataclass
