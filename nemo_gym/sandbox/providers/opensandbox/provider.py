@@ -165,6 +165,12 @@ class _SandboxDeathNotice:
 # Pool allocations and aggregate multi-pod failures need a separate identity contract.
 _USER_CONTAINER = "sandbox"
 _LIFECYCLE_SINGLE_POD_SUFFIX = "-0"
+# A cell router in front of several servers adds its cell to each sandbox ID, as in c5-<server ID>. The server behind
+# it names the pod after its own ID, which is a UUID. One token and one dash before a whole UUID keep the split
+# unambiguous, so an ID without a cell is read as before.
+_CELL_ROUTED_SANDBOX_ID = re.compile(
+    r"[A-Za-z0-9]+-(?P<server_id>[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
+)
 
 
 def _lifecycle_oom_evidence(info: Any, *, sandbox_id: str) -> _SandboxDeathNotice | None:
@@ -184,11 +190,15 @@ def _lifecycle_oom_evidence(info: Any, *, sandbox_id: str) -> _SandboxDeathNotic
     report = getattr(status, "message", None)
     if not isinstance(report, str) or len(report) > 65536:
         return None
-    pod = re.escape(f"{sandbox_id}{_LIFECYCLE_SINGLE_POD_SUFFIX}")
+    pod_owners = [sandbox_id]
+    if routed := _CELL_ROUTED_SANDBOX_ID.fullmatch(sandbox_id):
+        # The info.id check above already ties this report to the routed ID.
+        pod_owners.append(routed["server_id"])
+    pod = "|".join(re.escape(f"{owner}{_LIFECYCLE_SINGLE_POD_SUFFIX}") for owner in pod_owners)
     container = re.escape(_USER_CONTAINER)
     match = re.fullmatch(
-        rf"1/1 observed pods failed; primary reason=ContainerFailed; sample pod={pod}; "
-        rf"sample detail=Pod {pod} container {container} exited with code (?P<exit>\d{{1,3}}) \(OOMKilled\)",
+        rf"1/1 observed pods failed; primary reason=ContainerFailed; sample pod=(?P<pod>{pod}); "
+        rf"sample detail=Pod (?P=pod) container {container} exited with code (?P<exit>\d{{1,3}}) \(OOMKilled\)",
         report,
     )
     if match is None or not 1 <= int(match["exit"]) <= 255:
