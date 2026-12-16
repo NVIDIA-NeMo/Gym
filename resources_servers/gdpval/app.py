@@ -1033,8 +1033,10 @@ class GDPValResourcesServer(SimpleResourcesServer):
             return
         missing = await missing_files(session.sandbox, record.get("paths", []), self._sandbox_workdir)
         if missing:
-            # Like a file removed after /finish: collection would fail on it.
-            raise RuntimeError(f"Submitted GDPVal files disappeared before collection: {missing}")
+            # The model's shell can write the record, so paths that were never there are its doing, like any other
+            # malformed record. The route refuses such a call and never records it.
+            LOGGER.warning("Treating the task as not finished: the completion record names missing files: %s", missing)
+            return
         session.finish_call = record
 
     def _effective_panel(self) -> List[JudgePanelMember]:

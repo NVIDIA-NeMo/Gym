@@ -1058,10 +1058,35 @@ def test_an_empty_completion_record_keeps_a_finish_made_through_the_route(server
     assert json.loads((task_dir / "finish_params.json").read_text()) == {"reason": "done", "paths": ["report.txt"]}
 
 
-def test_a_recorded_file_removed_before_collection_fails_verification(server, root, tmp_path, completion_record):
+def test_a_record_naming_files_that_were_never_there_is_scored_as_no_submission(
+    server, root, tmp_path, completion_record, monkeypatch
+):
+    async def judge(**_kwargs):
+        return 1.0, {"score": 1.0}
+
+    monkeypatch.setattr("resources_servers.gdpval.scoring.score_with_rubric_visual", judge)
+    monkeypatch.setattr("resources_servers.gdpval.app.get_server_url", lambda name: "http://localhost:9999")
+    server.config.judge_deliverables = True
+    client = TestClient(server.setup_webserver())
+    assert _post_seed(client, _seed(tmp_path)).status_code == 200
+    (root / "report.txt").write_text("finished report")
+    # The model's shell wrote the record, and the finish route would have refused this call.
+    completion_record.write_text(json.dumps({"tool": "finish", "reason": "done", "paths": ["report.txt", "gone.txt"]}))
+
+    verified = _verify(client, rubric_json=[{"criterion": "clarity", "score": 1}])
+
+    assert (verified["reward"], verified["mask_sample"]) == (0.0, False)
+    task_dir = tmp_path / "persist" / "task_task-1" / "repeat_1"
+    assert json.loads((task_dir / "finish_params.json").read_text()) is None
+    assert not (task_dir / "report.txt").exists()
+
+
+def test_a_file_removed_after_a_finish_through_the_route_fails_verification(server, root, tmp_path, completion_record):
     client = TestClient(server.setup_webserver(), raise_server_exceptions=False)
     assert _post_seed(client, _seed(tmp_path)).status_code == 200
-    completion_record.write_text(json.dumps({"tool": "finish", "reason": "done", "paths": ["gone.txt"]}))
+    (root / "report.txt").write_text("finished report")
+    assert client.post("/finish", json={"reason": "done", "paths": ["report.txt"]}).status_code == 200
+    (root / "report.txt").unlink()
 
     assert client.post("/verify", json=_verify_body().model_dump(mode="json")).status_code == 500
     assert not (tmp_path / "persist" / "task_task-1" / "repeat_1").exists()
