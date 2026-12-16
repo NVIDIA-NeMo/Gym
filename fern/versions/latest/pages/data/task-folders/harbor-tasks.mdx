@@ -105,7 +105,9 @@ timeout_sec = 120.0
 
 `[environment]` sets the image, the working directory and the sandbox's resources, and `[agent]` and `[verifier]` set
 each phase's time limit in seconds. The agent works in `workdir`, and the verifier runs there too. Gym creates it at
-seed. Without `workdir`, the task runs in the image's `WORKDIR`, which is `/` for an image that sets none, such as
+seed, but Harbor's Docker environment does not, so to run the task under Harbor use an image that has it, or replace
+`docker_image` with an `environment/Dockerfile` that sets `WORKDIR /workspace`, as `environments/hello_world` does.
+Without `workdir`, the task runs in the image's `WORKDIR`, which is `/` for an image that sets none, such as
 `python:3.12-slim`. Claude Code and several other harnesses refuse to work in `/`. `timeout_multiplier` and
 `resource_multiplier` under `[gym.defaults]` in `dataset.toml` scale every task's time limits and its cpus, memory
 and storage. Gym takes the task ID from the folder name, not from `[task].name`. Harbor keys a dataset on

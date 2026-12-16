@@ -256,17 +256,20 @@ async def test_unusable_network_access_is_rejected_before_connecting(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_direct_api_without_a_key_is_rejected_before_connecting(monkeypatch):
+@pytest.mark.parametrize("borrowed", [True, False])
+async def test_direct_api_without_a_key_is_rejected_before_connecting(monkeypatch, borrowed):
     # No model_server, no anthropic_base_url and no key: every episode would fail auth and still be scored.
     constructor = MagicMock()
+    constructor.connect = AsyncMock()
     monkeypatch.setattr(app, "AsyncSandbox", constructor)
     create_provider = MagicMock()
     monkeypatch.setattr(app, "create_provider", create_provider)
     instance = agent(sandbox_provider="sandbox", sandbox_config={"workdir": "/app"}, anthropic_api_key="")
     with pytest.raises(AgentSeedRejectedError, match="anthropic_api_key"):
-        await instance._seed_agent_session_state(seed(borrowed=False))
+        await instance._seed_agent_session_state(seed(borrowed=borrowed))
     create_provider.assert_not_called()
     constructor.assert_not_called()
+    constructor.connect.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

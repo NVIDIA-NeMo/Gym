@@ -110,7 +110,7 @@ claude_code_agent:
       system_prompt: null
       allowed_tools: null
       disallowed_tools: null
-      claude_code_version: "2.1.108"
+      claude_code_version: "2.1.312"
       thinking: null
       max_thinking_tokens: null
       fold_thinking: null
@@ -128,7 +128,7 @@ claude_code_agent:
 - `system_prompt`: appended to Claude Code's built-in system prompt via `--append-system-prompt`. The data's system message (if any) is also appended after this.
 - `allowed_tools`: passed to `--allowedTools` (e.g. `"Bash,Read"`)
 - `disallowed_tools`: passed to `--disallowedTools`
-- `claude_code_version`: Claude Code version. Sandbox sessions require it and download this exact native release; the shipped config pins the tested version, 2.1.108. Locally it pins the npm auto-install, which runs only when no `claude` is on PATH (`null` installs the latest)
+- `claude_code_version`: Claude Code version. Sandbox sessions require it and download this exact native release; the shipped config pins the tested version, 2.1.312. Locally it pins the npm auto-install, which runs only when no `claude` is on PATH (`null` installs the latest)
 - `thinking`: passed to `--thinking` (`disabled`, `adaptive`, or `enabled`)
 - `max_thinking_tokens`: passed to `--max-thinking-tokens` to cap thinking token usage
 - `fold_thinking`: whether thinking is folded into the assistant message text as `<think>...</think>`. `null` (default) folds it unless training-token capture is on. `false` returns the capture-style transcript without capture: thinking as separate `reasoning` items, so the final message holds only the answer (useful when a judge grades the final message). `true` is rejected under capture
@@ -270,7 +270,7 @@ new session. Unseeded requests retain the existing local behavior.
 For an agent-owned sandbox, add these fields to the agent config:
 
 ```yaml
-claude_code_version: "2.1.108"
+claude_code_version: "2.1.312"
 sandbox_provider: sandbox  # top-level provider config, shared with other harnesses
 sandbox_config:
   image: ubuntu:24.04
