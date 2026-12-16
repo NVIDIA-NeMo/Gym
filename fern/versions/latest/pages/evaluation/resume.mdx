@@ -81,7 +81,14 @@ retry can return a stale response. With failure routing disabled (the default), 
 a task whose response violates the contract. When an Environment Server's first
 `environment_protocol_violation_stop_after` results (3 by default; all of them when it serves fewer; 0 turns it off)
 are all such replies, collection stops the run with a typed `environment_protocol_violation` stop (exit 76, no chaining):
-the server or the benchmark pairing is wrong, so a retry cannot help; fix it and submit again. Environment replies establish delivery; gateway/throttling errors
+the server or the benchmark pairing is wrong, so a retry cannot help; fix it and submit again. When a sandbox provider
+reports `provider_create_unrecorded` (its deployment recorded no sandbox for its recent create requests, see the
+OpenSandbox `create.fail_fast_after_unrecorded_creates` setting), every later task would fail to start the same way, so
+the first result whose failure it caused stops the run with a typed `provider_create_unrecorded` stop (exit 76, no
+chaining); rollouts that already finished are kept, and those still running are cancelled. Fix the deployment, then
+continue with `gym eval resubmit --recover`, which runs those tasks again. A create that only timed out or waited
+`Pending` stays a task failure: a full cluster can hold sandboxes that long.
+Environment replies establish delivery; gateway/throttling errors
 (429, 502, 503, 504) leave delivery uncertain because they do not prove the Environment Server received the request.
 
 ## Attempts and completion coverage

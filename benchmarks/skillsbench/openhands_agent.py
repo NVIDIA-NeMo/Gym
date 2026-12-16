@@ -492,6 +492,8 @@ class SkillsBenchOpenHands(BaseAgent):
             num_retries=self.llm_num_retries,
             max_input_tokens=self.model_info.get("max_input_tokens", 131072),
             max_output_tokens=self.model_info.get("max_output_tokens", 32768),
+            # The SDK otherwise sends reasoning_effort="high", which overrides the model server's configured effort.
+            reasoning_effort=None,
             retry_listener=control.on_llm_retry,
         )
 

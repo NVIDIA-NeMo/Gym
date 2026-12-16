@@ -142,7 +142,8 @@ Pi provides its own sandbox tools. It can also use the Resources server's tools 
   differ by a `_<suffix>` (such as `web` and `web_v2`), since their tools could not be told apart. An optional
   grant with either problem is left out and recorded as an `mcp_server_skipped` observation gap. A tool name
   that does not fit is found only at setup in the sandbox.
-- Tool discovery waits up to 30 seconds per request. Each tool call waits up to
+- Tool discovery waits up to `sandbox_mcp_discovery_timeout_seconds` per request (default 30, and never more
+  than a tool call). Each tool call waits up to
   `sandbox_mcp_timeout_seconds` (default 300); a call that times out keeps running on the server, so set
   it above the slowest call the server makes. Tool errors from the server reach the model.
 - A required grant that Pi cannot set up stops Pi before the first model call. The error and an
@@ -271,6 +272,11 @@ detail, not a separate endpoint or a setup step users must run.
 - `workspace_root`: where per-request HOMEs are created and deleted
 - `thinking`: passed to `--thinking` (off, minimal, low, medium, high, xhigh)
 - `system_prompt`: appended via `--append-system-prompt`
+- `plain_system_prompt`: leave out of Pi's system prompt the part pointing at Pi's documentation, whose paths name
+  the runtime's folder (a `<docs>` section in Pi 1.5.2), and the date line Pi 0.80 adds before the working
+  directory at the end of its prompt, for tasks whose prompt sets their own time (default off). Pi 1.5.2, the version
+  `configs/pi_agent.yaml` pins, adds no date line, so there the option leaves out the documentation part only. The task's own
+  instructions stay as they are, a date line of theirs included.
 - `timeout`: seconds for the `pi` run
 - `extra_args`: extra Pi flags for local compatibility calls
 - `models_config`: provider configuration for local compatibility calls
@@ -284,6 +290,8 @@ detail, not a separate endpoint or a setup step users must run.
 - `sandbox_bash_timeout_seconds`: maximum runtime of each sandbox bash tool call (default 900);
   shorter tool-requested deadlines are preserved
 - `sandbox_mcp_timeout_seconds`: maximum time of each call to a granted MCP tool (default 300)
+- `sandbox_mcp_discovery_timeout_seconds`: maximum time of each request that sets up the granted MCP tools
+  (default 30, at most `sandbox_mcp_timeout_seconds`); raise it for a server that may be busy for longer
 - `finish_tool_names`: granted MCP tools whose successful call ends a sandbox session's run; only one required
   grant may offer each (default none; uses Pi's `terminate`, available from Pi 0.69.0)
 - `session_close_timeout_seconds`: sandbox process cleanup timeout (default 60)
@@ -332,7 +340,12 @@ the adapter copies back (`events_exclude`). Pi's raw stdout in the session direc
 ## Results and limits
 
 Responses retain thinking text, tool calls/results, and Pi-reported usage, including cached
-input tokens. Model limits and timeouts preserve gradable partial work after successful agent close.
+input tokens and the summary call of each compaction, which Pi reports when the compaction ends. Model limits and
+timeouts preserve gradable partial work after successful agent close. Such a run is returned `incomplete` with the
+limit as its cause in `metadata.ng_agent_outcome`: `agent_timeout` when `timeout` stopped a run that was still
+working, `model_context_limit` when the context window ended it (a model request above the window, or a last reply
+cut below `max_output_tokens`, since Pi asks for fewer output tokens when the window leaves less room), and
+`model_output_limit` when the last reply stopped at `max_output_tokens`.
 Reported provider errors retain partial output and a classified cause for the Environment Server to decide grading and episode retries; independent runtime failures remain execution errors;
 they must not be reported as incorrect solutions. When Pi's overflow recovery, including its recovery of a `length`
 reply cut below the output cap, fails on its compaction call, the run is reported as a provider error with an

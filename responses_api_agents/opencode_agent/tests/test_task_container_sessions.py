@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 from nemo_gym.agents import AgentOutcome, AgentSeedSessionRequest, OutcomeAction, agent_outcome_policy
 from nemo_gym.core import ModelCallSampling, NeMoGymResponse, encode_model_sampling, model_sampling_context
 from nemo_gym.sandbox import SandboxStatus
+from responses_api_agents.opencode_agent.app import _CACHED_DATE_PLUGIN as CACHED_DATE_PLUGIN
 from responses_api_agents.opencode_agent.app import _REMAINING_CONTEXT_PLUGIN as REMAINING_CONTEXT_PLUGIN
 from responses_api_agents.opencode_agent.app import (
     OpenCodeAgent,
@@ -169,6 +170,15 @@ def test_default_request_settings_keep_the_declared_limits(setup):
     assert not any(path.endswith(REMAINING_CONTEXT_PLUGIN) for path in sandbox.files)
 
 
+def test_null_interleaved_reasoning_field_sets_no_replay_field(setup):
+    agent, sandbox = setup
+    configure_task_container(agent, interleaved_reasoning_field=None)
+    response, payload, _ = run_session(agent, sandbox)
+    assert response.status_code == 200, response.text
+    config = json.loads(payload["env"]["OPENCODE_CONFIG_CONTENT"])
+    assert "interleaved" not in config["provider"]["nemo_gym"]["models"]["deepseek-flash"]
+
+
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node is required to execute the OpenCode plugin")
 def test_remaining_context_plugin_drops_max_tokens_for_the_session_provider_only():
     script = """
@@ -189,6 +199,39 @@ for (const [providerID, kept] of [['nemo_gym', false], ['other', true]]) {
         timeout=30,
     )
     assert completed.returncode == 0, completed.stderr
+
+
+def test_cache_prompt_date_stages_and_registers_the_plugin(setup):
+    agent, sandbox = setup
+    agent.config.cache_prompt_date = True
+    response, payload, _ = run_session(agent, sandbox)
+    assert response.status_code == 200, response.text
+    config = json.loads(payload["env"]["OPENCODE_CONFIG_CONTENT"])
+    # Staged once in the session root, which every activation shares, and loaded from there.
+    plugin = f"{sandbox.directory}/{CACHED_DATE_PLUGIN}"
+    assert Path(plugin).as_uri() in config["plugin"]
+    assert sandbox.files[plugin] == (PACKAGE / CACHED_DATE_PLUGIN).read_text()
+
+
+def test_prompt_date_is_not_cached_by_default(setup):
+    agent, sandbox = setup
+    assert agent.config.cache_prompt_date is False
+    response, payload, _ = run_session(agent, sandbox)
+    assert response.status_code == 200, response.text
+    config = json.loads(payload["env"]["OPENCODE_CONFIG_CONTENT"])
+    assert not any(CACHED_DATE_PLUGIN in plugin for plugin in config["plugin"])
+    assert not any(path.endswith(CACHED_DATE_PLUGIN) for path in sandbox.files)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node is required to execute the OpenCode plugin")
+def test_cached_date_plugin_hooks():
+    completed = subprocess.run(
+        [shutil.which("node"), "--test", str(Path(__file__).with_name("test_cached_date.mjs"))],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
 
 
 def test_root_workdir_runs_when_allowed(setup):
