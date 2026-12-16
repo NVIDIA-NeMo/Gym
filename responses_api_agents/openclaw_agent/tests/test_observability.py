@@ -468,3 +468,47 @@ def test_exec_nonzero_exit_is_a_failed_tool(exit_code, expected):
     ]
     bundle = build_openclaw_observations("session", conversation, events, transcript_available=True)
     assert _records(bundle, ToolCallObservation)[0].status == expected
+
+
+@pytest.mark.parametrize("mutation", [None, "duplicate_history", "partial_history", "other_owner"])
+def test_safeguard_retains_history_and_split_turn_helpers(mutation):
+    from nemo_gym.trajectory import ModelCallRecord
+    from responses_api_agents.openclaw_agent.observability import reconcile_openclaw_calls
+
+    history, turn = "Complete history summary", "Complete turn summary"
+    bundle = build_openclaw_observations(
+        "session",
+        [],
+        [{"type": "compaction", "timestamp": 3, "summary": history + "\n\n**Turn Context (split turn):**\n\n" + turn}],
+        transcript_available=True,
+    )
+    calls = [
+        ModelCallRecord(
+            model_call_id=f"helper-{i}",
+            response_id=f"response-{i}",
+            client_session_id="session",
+            call_index=i,
+            model_ref=ModelServerRef(type="responses_api_models", name="model"),
+            request={"messages": []},
+            response={"choices": [{"message": {"content": text}}]},
+            status_code=200,
+            completed_at=1 + i,
+            tokens_in=5,
+            tokens_out=2,
+            tokens_total=7,
+        )
+        for i, text in enumerate((history, turn))
+    ]
+    if mutation == "duplicate_history":
+        calls.append(calls[0].model_copy(update={"model_call_id": "duplicate"}))
+    elif mutation == "partial_history":
+        calls[0].response["choices"][0]["message"]["content"] = "history summary"
+    elif mutation == "other_owner":
+        calls[0].client_session_id = "another-session"
+    result, usage = reconcile_openclaw_calls(bundle, calls)
+    event = _records(result, ContextCompactionObservation)[0]
+    assert {ref.model_call_id for ref in event.model_calls} == (
+        {"helper-0", "helper-1"} if mutation is None else set() if mutation == "duplicate_history" else {"helper-1"}
+    )
+    if mutation is None:
+        assert usage.total_tokens == 14

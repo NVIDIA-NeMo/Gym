@@ -40,7 +40,9 @@ class HarnessDefinition:
     ci_container: dict[str, str] = field(default_factory=dict)
     ci_packages: tuple[str, ...] = ()
 
-    def settings(self, directory: Path, timeout: float, scenario: Scenario | None = None) -> DictConfig:
+    def settings(
+        self, directory: Path, timeout: float, scenario: Scenario | None = None, *, run: str | None = None
+    ) -> DictConfig:
         """Merge shared defaults, this harness's base, then the selected scenario's overrides."""
         from omegaconf import OmegaConf
 
@@ -68,7 +70,10 @@ class HarnessDefinition:
             self.base_settings(directory, timeout),
         )
         overrides = self.scenario_settings.get(getattr(scenario, "name", None))
-        return OmegaConf.merge(settings, overrides(scenario)) if overrides else settings
+        settings = OmegaConf.merge(settings, overrides(scenario)) if overrides else settings
+        if run is not None:
+            settings = OmegaConf.merge(settings, settings["runs"][run])
+        return settings
 
 
 def _hermes_runtime() -> dict[str, str]:
@@ -372,7 +377,6 @@ HARNESSES = {
                 "harness_overrides": {
                     "context_window": 131072,
                     "max_output_tokens": 8192,
-                    "compaction_mode": "default",
                 },
                 "probe_overrides": {
                     "context_window": 131072,
@@ -386,6 +390,25 @@ HARNESSES = {
                         {"kind": "summary", "input_tokens": 500, "output_tokens": 11},
                         {"kind": "final", "input_tokens": 100, "output_tokens": 8},
                     ],
+                },
+                "runs": {
+                    "default": {"harness_overrides": {"compaction_mode": "default"}},
+                    "safeguard": {
+                        "harness_overrides": {"compaction_mode": "safeguard"},
+                        "probe": ".probes:OpenClawSafeguardProbe",
+                        "probe_overrides": {
+                            "responses": [
+                                *[
+                                    {"kind": "tool", "input_tokens": 500, "output_tokens": 8}
+                                    for _ in range(scenario.tool_steps)
+                                ],
+                                {"kind": "context_overflow"},
+                                {"kind": "summary", "input_tokens": 500, "output_tokens": 11},
+                                {"kind": "summary", "input_tokens": 500, "output_tokens": 11},
+                                {"kind": "final", "input_tokens": 100, "output_tokens": 8},
+                            ],
+                        },
+                    },
                 },
             }
         },

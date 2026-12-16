@@ -508,6 +508,8 @@ def reconcile_openclaw_calls(
                 and event.summary
                 and (
                     event.summary == text.strip()
+                    # Safeguard joins a history summary and a separate split-turn summary.
+                    or event.summary.startswith(text.strip() + "\n\n**Turn Context (split turn):**\n\n")
                     or event.summary.endswith("\n\n**Turn Context (split turn):**\n\n" + text.strip())
                 )
                 and event.observed_at is not None
@@ -519,14 +521,15 @@ def reconcile_openclaw_calls(
     counts = Counter(call.model_call_id for matches in candidates for call in matches)
     for event, matches in zip(compactions, candidates):
         event.model_calls = []
-        if len(matches) == 1 and counts[matches[0].model_call_id] == 1:
-            call = matches[0]
+        texts = [(call.response["choices"][0]["message"]["content"]).strip() for call in matches]
+        if matches and len(set(texts)) == len(matches) and all(counts[call.model_call_id] == 1 for call in matches):
             event.model_calls = [
                 ModelCallRef(
                     model_call_id=call.model_call_id,
                     model_ref=call.model_ref,
                     response_id=call.response_id,
                 )
+                for call in matches
             ]
         else:
             bundle.gaps.append(
