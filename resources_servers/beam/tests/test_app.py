@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+import hashlib
 import json
 import math
 import time
@@ -48,7 +49,11 @@ from resources_servers.beam.app import (
     response_text,
     strip_think,
 )
-from resources_servers.beam.prompts import EQUIVALENCE_SYSTEM_PROMPT
+from resources_servers.beam.prompts import (
+    BINARY_LLM_JUDGE_BASE_PROMPT,
+    EQUIVALENCE_SYSTEM_PROMPT,
+    UNIFIED_LLM_JUDGE_BASE_PROMPT,
+)
 from resources_servers.beam.task_data import TaskData
 
 
@@ -275,6 +280,43 @@ def test_verify_empty_response_skips_judge(monkeypatch, text: str) -> None:
     resp = asyncio.run(server.verify(_request(text)))
     assert resp.reward == 0.0 and resp.empty_response is True
     server.server_client.post.assert_not_called()
+
+
+def test_unified_judge_prompt_is_byte_identical_to_upstream() -> None:
+    # sha256 of upstream BEAM's ``unified_llm_judge_base_prompt`` (src/prompts.py), trailing spaces included.
+    digest = hashlib.sha256(UNIFIED_LLM_JUDGE_BASE_PROMPT.encode()).hexdigest()
+    assert digest == "593373c642a288a7b590577d8a8fc92c3f9a2b70e2f64ad6e59a040a6c56b7f5"
+    assert "0.5" not in BINARY_LLM_JUDGE_BASE_PROMPT
+
+
+def test_strict_upstream_keeps_think_blocks_and_judges_empty_answers(monkeypatch) -> None:
+    server = _server(strict_upstream=True, judge_scale="partial")
+    calls = _mock_judge(server, _score_reply(0.5), monkeypatch)
+    resp = asyncio.run(server.verify(_request("<think>secret</think>March 29")))
+    assert "secret" in calls[0]["input"][0]["content"]
+    assert resp.reward == approx(0.5)
+
+    calls.clear()
+    resp = asyncio.run(server.verify(_request("")))
+    assert len(calls) == 1 and resp.reward == approx(0.5)
+
+
+def test_strict_upstream_keeps_blank_rubric_items(monkeypatch) -> None:
+    for strict, expected_calls in [(True, 2), (False, 1)]:
+        server = _server(strict_upstream=strict)
+        calls = _mock_judge(server, _score_reply(1.0), monkeypatch)
+        asyncio.run(server.verify(_request("x", rubric=["a", "  "])))
+        assert len(calls) == expected_calls
+
+
+def test_strict_upstream_sends_blank_answer_lines_to_the_equivalence_judge(monkeypatch) -> None:
+    rubric = ["first event", "second event"]
+    for strict, expect_blank_call in [(True, True), (False, False)]:
+        server = _server(strict_upstream=strict)
+        calls = _mock_judge(server, lambda _m: "NO", monkeypatch)
+        asyncio.run(server._align_with_llm(rubric, ["", "an event"]))
+        blank = [c for c in calls if "Second snippet: \n" in c["input"][1]["content"] + "\n"]
+        assert bool(blank) is expect_blank_call
 
 
 @pytest.mark.parametrize(

@@ -64,6 +64,18 @@ Upstream judges with `gpt-4.1-mini`; to reproduce it, add
 `+judge_model_name=us/azure/openai/gpt-4.1-mini`. Scores from the two judges are not directly
 comparable.
 
+### Upstream-identical judge
+
+The judge prompts are byte-identical to upstream (pinned by sha256 in the tests). To score
+exactly as upstream's `compute_metrics.py` does, set `judge_scale: partial`,
+`question_scoring: mean`, `strict_upstream: true` and `+judge_model_name=us/azure/openai/gpt-4.1-mini`
+(temperature 0 is already the default). `strict_upstream` stops stripping `<think>` blocks from
+answers and judge replies, sends empty answers and blank answer lines to the judge, and keeps blank
+rubric items. Remaining differences: an unparseable judge score counts as 0 (upstream falls back to
+`json_repair`, then raises), the judge output is capped at `max_output_tokens: 2048` (upstream sets
+no cap; a `{score, reason}` reply is far shorter), and equivalence checks run in concurrent batches
+of four, which picks the same first match as upstream's sequential scan.
+
 ## License
 
 Dataset: CC BY-SA 4.0 ([`Mohammadta/BEAM`](https://huggingface.co/datasets/Mohammadta/BEAM)).

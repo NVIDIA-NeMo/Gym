@@ -49,7 +49,8 @@ Every row carries both ``score_mean`` and ``score_all_pass``, and
 ``compute_metrics`` reports ``mean/overall`` and ``all_pass/overall`` alongside
 the configured headline ``overall``.
 
-Deliberate, minimal deviations from upstream:
+Deliberate, minimal deviations from upstream (``strict_upstream: true`` removes the first
+three, and also keeps blank rubric items; the judge prompts are byte-identical to upstream either way):
 
 * ``<think>`` blocks are stripped from the answer before judging.
 * An empty answer short-circuits to 0.0 without calling the judge
@@ -275,6 +276,10 @@ class BEAMResourcesServerConfig(BaseResourcesServerConfig):
     # "mean": average over rubric items (event ordering: tau_norm), as upstream.
     # "all_pass": 1.0 only if every rubric item scores 1.0 (event ordering: and in reference order).
     question_scoring: Literal["mean", "all_pass"] = "mean"
+    # Run the judging path exactly as upstream does: answers and judge replies are not
+    # stripped of ``<think>`` blocks, an empty answer and blank answer lines still go to the
+    # judge, and blank rubric items are kept. Off by default; see the module docstring.
+    strict_upstream: bool = False
 
 
 class BEAMRunRequest(BaseRunRequest):
@@ -314,6 +319,10 @@ class BEAMResourcesServer(SimpleResourcesServer):
         mc = self.config.judge_endpoint_max_concurrency
         self._semaphore = asyncio.Semaphore(mc) if mc is not None else nullcontext()
 
+    def _clean(self, text: str) -> str:
+        """Answer / judge-reply normalisation; a no-op apart from ``strip()`` under ``strict_upstream``."""
+        return text.strip() if self.config.strict_upstream else strip_think(text).strip()
+
     async def _call_judge(self, messages: List[Dict[str, str]]) -> str:
         """One judge call; failures (after the judge model server's own retries) raise ``JudgeError``."""
         params = self.config.judge_responses_create_params.model_dump()
@@ -326,7 +335,7 @@ class BEAMResourcesServer(SimpleResourcesServer):
                 json=params,
                 response_model=NeMoGymResponse,
             )
-        return strip_think(response_text(response)).strip()
+        return self._clean(response_text(response))
 
     async def _judge_rubric(self, rubric: List[str], llm_response: str) -> Tuple[List[Optional[float]], List[str]]:
         """Score every rubric item; an invalid reply yields None for that item."""
@@ -366,7 +375,8 @@ class BEAMResourcesServer(SimpleResourcesServer):
         system_out: List[str] = []
         for line in system:
             candidates = [i for i in range(len(reference)) if i not in used]
-            matched = await self._first_equivalent(reference, candidates, line) if line.strip() else None
+            skip_blank = not line.strip() and not self.config.strict_upstream
+            matched = None if skip_blank else await self._first_equivalent(reference, candidates, line)
             if matched is None:
                 system_out.append(line)
             else:
@@ -376,8 +386,9 @@ class BEAMResourcesServer(SimpleResourcesServer):
 
     async def verify(self, body: BEAMVerifyRequest) -> BEAMVerifyResponse:
         meta = body.verifier_metadata
-        rubric = [r for r in meta.rubric if r.strip()]
-        answer = strip_think(response_text(body.response)).strip()
+        strict = self.config.strict_upstream
+        rubric = list(meta.rubric) if strict else [r for r in meta.rubric if r.strip()]
+        answer = self._clean(response_text(body.response))
 
         result: Dict[str, Any] = dict(
             ability=meta.ability,
@@ -387,7 +398,7 @@ class BEAMResourcesServer(SimpleResourcesServer):
             generation=answer[:2000],
         )
         reward = 0.0
-        if answer and rubric:
+        if rubric and (answer or strict):
             # A failing judge call raises JudgeError out of verify(); judge_failsafe handles the row.
             scores, raws = await self._judge_rubric(rubric, answer)
             result["rubric_scores"] = scores
