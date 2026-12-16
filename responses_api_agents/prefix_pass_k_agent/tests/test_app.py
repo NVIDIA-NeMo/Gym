@@ -214,6 +214,15 @@ def _bare_agent(**config):
         replay_assistant_text=False,
         tool_accesses=[],
         agent_context_root=None,
+        prefix_transcript="live",
+        new_session=False,
+        sandboxed_harness_output=False,
+        keep_candidate_text=False,
+        submit_without_running=False,
+        grade_wait_bg_s=None,
+        grade_wait_io=False,
+        report_agent_sandbox_oom=False,
+        track_git=True,
         debug=False,
         model_server=SimpleNamespace(name="policy_model"),
         outcome_policy=AGENT._default_commit_outcome_policy(),
@@ -2305,3 +2314,266 @@ def test_default_commit_policy_does_not_inherit_verifier_or_oom_retry_rules(monk
     assert (response.status, stats["failure_outcome_action"]) == ("failed", "fail")
     rejection, rejected, _ = _run_commit_attempt(monkeypatch, tmp_path, _result(return_code=128), policy=policy)
     assert (rejected["failure_outcome_action"], rejected["failure_outcome_attribution"]) == ("count_as_zero", "model")
+
+
+# --- Terminal-Bench switches ---------------------------------------------------------
+# The Terminal-Bench reference harness's rules, each behind a switch that is off by default.
+
+
+def _function_calling_turn(agent, replies, sandbox, prefix=()):
+    """One function-calling turn with the model replaced by `replies`; returns (the prompts it saw, stats)."""
+    seen = []
+
+    async def fake_generate_chat(request, messages, body):
+        seen.append(copy.deepcopy(messages))
+        return next(replies)
+
+    object.__setattr__(agent, "_generate_chat", fake_generate_chat)
+    spec = {"target_turn": len(prefix) + 1, "prefix": list(prefix)}
+    request = SimpleNamespace(state=SimpleNamespace(_ng_prefix_pass_k_row={"prefix_pass_k": spec}))
+    body = SimpleNamespace(
+        input=[{"role": "user", "content": "task"}], model=None, tool_choice="auto", tools=[], parallel_tool_calls=True
+    )
+    _, stats = _sandbox_turn(agent, request, body, sandbox)
+    return seen, stats
+
+
+class TestTerminalBenchSwitches:
+    @pytest.mark.skipif(shutil.which("setsid") is None, reason="needs setsid")
+    def test_new_session_lets_a_background_job_outlive_its_process_group(self):
+        agent = _bare_agent(new_session=True, interpreter=["/bin/sh", "-c"], exec_env={"PAGER": "cat"})
+        wrapped = agent._wrap("echo $PAGER; echo err >&2")
+        assert wrapped.startswith("export PAGER=cat; exec setsid -w /bin/sh -c ")
+        result = subprocess.run(["bash", "-c", wrapped], capture_output=True, text=True)
+        assert (result.stdout, result.stderr) == ("cat\nerr\n", "")
+
+    def test_sandboxed_harness_output_shows_the_sandbox_status_text(self):
+        agent = _bare_agent(sandboxed_harness_output=True, step_timeout=0)
+        exited = FakeSandbox(_result(stdout="no match", stderr="exit status 1", return_code=1))
+        assert asyncio.run(agent._run(exited, "grep x .")) == (1, "no match\nexit status 1", None)
+        # A kill at the timeout reads as the kill, as that harness reported it.
+        killed = FakeSandbox(_result(stdout="partial\n", stderr="signal: killed", return_code=-1))
+        assert asyncio.run(agent._run(killed, "sleep 40")) == (-1, "partial\nsignal: killed", None)
+        typed = FakeSandbox(_result(return_code=-1, error_type="timeout"))
+        assert asyncio.run(agent._run(typed, "make"))[2].endswith("Command 'make' timed out after 0 seconds")
+
+    def test_sandboxed_harness_output_still_fails_on_a_sandbox_that_could_not_run_the_command(self):
+        agent = _bare_agent(sandboxed_harness_output=True)
+        with pytest.raises(AGENT.SandboxExecError):
+            asyncio.run(agent._run(FakeSandbox(_result(stderr="execd gone", error_type="sandbox")), "ls"))
+
+    def test_captured_prefix_runs_the_commands_and_shows_the_capture(self):
+        agent = _bare_agent(prefix_transcript="captured")
+        sandbox = FakeSandbox(_result(stdout="live output\n"))
+        call = _call("a", "bash", '{"command": "make &"}')
+        recorded = AGENT.render_tool_observation(0, "recorded output\n")
+        step = {
+            "tool_calls": [call, _call("b", "bash", '{"command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"}')],
+            "captured_messages": [
+                {"role": "assistant", "content": "Building.", "tool_calls": [call]},
+                {"role": "tool", "tool_call_id": "a", "content": recorded},
+            ],
+            # The submission was never run by the capture, so it is not replayed.
+            "commands": [{"call_id": "a", "command": "make &"}],
+        }
+        messages, stats = [], {"prefix_observations_compared": 0, "prefix_observations_identical": 0}
+        assert asyncio.run(agent._replay_step(sandbox, messages, step, stats)) is False
+        assert len(sandbox.commands) == 1 and sandbox.commands[0].endswith("make &")
+        assert messages == step["captured_messages"]
+        assert stats == {"prefix_observations_compared": 1, "prefix_observations_identical": 0}
+
+    def test_keep_candidate_text_shows_the_generation_in_the_next_prompt(self):
+        look = _call("c", "bash", '{"command": "ls"}')
+        replies = iter([({"content": "```bash\nls\n```", "tool_calls": [look]}, "tool_calls")] * 2)
+        sandbox = FakeSandbox(_result(stdout="ok\n"))
+        seen, _ = _function_calling_turn(_bare_agent(keep_candidate_text=True, max_forwards=2), replies, sandbox)
+        assert seen[1][1] == {"role": "assistant", "content": "```bash\nls\n```", "tool_calls": [look]}
+        replies = iter([({"content": "x", "tool_calls": [look]}, "tool_calls")] * 2)
+        seen, _ = _function_calling_turn(_bare_agent(max_forwards=2), replies, sandbox)
+        assert seen[1][1]["content"] is None
+
+    def test_submit_without_running(self):
+        submit = _call("c", "bash", '{"command": "cd /app && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"}')
+        sandbox = FakeSandbox(_result(stdout="not the sentinel\n"))
+        replies = iter([({"content": "", "tool_calls": [submit]}, "tool_calls")])
+        _, stats = _function_calling_turn(_bare_agent(submit_without_running=True), replies, sandbox)
+        assert stats["submitted"] is True and sandbox.commands == []
+        # The submission ends the turn: a call after it in the same reply never runs.
+        later = _call("d", "bash", '{"command": "touch /tmp/after"}')
+        replies = iter([({"content": "", "tool_calls": [submit, later]}, "tool_calls")])
+        _, stats = _function_calling_turn(_bare_agent(submit_without_running=True), replies, sandbox)
+        assert stats["submitted"] is True and sandbox.commands == []
+        # Off, the same command runs and submits only if it prints the sentinel.
+        replies = iter([({"content": "", "tool_calls": [submit]}, "tool_calls")])
+        _, stats = _function_calling_turn(_bare_agent(max_forwards=1), replies, sandbox)
+        assert stats["submitted"] is False and len(sandbox.commands) == 1
+
+    def test_every_rollout_names_its_row(self):
+        agent = _bare_agent(max_forwards=0)
+        spec = {"task_id": "t", "trial": "runs/t/1", "point": "t@t3", "target_turn": 3, "prefix": []}
+        request = SimpleNamespace(state=SimpleNamespace(_ng_prefix_pass_k_row={"prefix_pass_k": spec}))
+        body = SimpleNamespace(input=[], model=None, tool_choice="auto", tools=[], parallel_tool_calls=True)
+        _, stats = _sandbox_turn(agent, request, body, FakeSandbox(_result()))
+        assert stats["prefix_pass_k_id"] == {"task_id": "t", "trial": "runs/t/1", "point": "t@t3"}
+
+    def test_process_cpu_reads_ticks_and_skips_zombies(self):
+        def stat(pid, name, state, utime, stime, start):
+            fields = [state] + ["0"] * 49
+            fields[11], fields[12], fields[19] = str(utime), str(stime), str(start)
+            return f"{pid} ({name}) " + " ".join(fields)
+
+        text = "\n".join(
+            [stat(1, "init", "S", 5, 1, 10), stat(7, "my (odd) name", "R", 30, 12, 99), stat(8, "z", "Z", 1, 1, 5)]
+        )
+        ticks = asyncio.run(_bare_agent()._process_cpu(FakeSandbox(_result(stdout=text))))
+        assert ticks == {(1, "10"): 6, (7, "99"): 42}
+
+    def test_process_io_sums_reads_and_writes(self):
+        text = "\n".join(
+            ["/proc/7/io:rchar: 100", "/proc/7/io:wchar: 20", "/proc/9/io:rchar: 5", "/proc/9/io:wchar: 0", "junk"]
+        )
+        assert asyncio.run(_bare_agent()._process_io(FakeSandbox(_result(stdout=text)))) == {7: 120, 9: 5}
+
+    def test_grade_wait_ends_after_two_quiet_polls(self, monkeypatch):
+        monkeypatch.setattr(AGENT, "GRADE_WAIT_POLL_S", 0)
+        agent = _bare_agent(grade_wait_bg_s=200)
+        polls = iter(
+            [{(1, "1"): 999, (50, "9"): 0}, {(1, "1"): 9999, (50, "9"): 100}, {(50, "9"): 101}, {(50, "9"): 102}]
+        )
+
+        async def process_cpu(sandbox):
+            return next(polls)
+
+        object.__setattr__(agent, "_process_cpu", process_cpu)
+        # Process 1 predates the replay: its CPU never holds the wait.
+        result = asyncio.run(agent._wait_for_background(None, baseline={(1, "1")}))
+        assert (result["status"], result["polls"], result["last_busy_ticks"]) == ("quiet", 4, 1)
+
+    def test_grade_wait_io_holds_while_a_process_moves_bytes(self, monkeypatch):
+        monkeypatch.setattr(AGENT, "GRADE_WAIT_POLL_S", 0)
+        agent = _bare_agent(grade_wait_bg_s=200, grade_wait_io=True)
+        mib = 1 << 20
+        # A download: no CPU to speak of, megabytes per poll, then done.
+        io_polls = iter(
+            [{1: 10 * mib, 50: 0}, {1: 90 * mib, 50: mib}, {50: 2 * mib}, {50: 3 * mib}, {50: 3 * mib}, {50: 3 * mib}]
+        )
+
+        async def process_cpu(sandbox):
+            return {(1, "1"): 0, (50, "9"): 1}
+
+        async def process_io(sandbox):
+            return next(io_polls)
+
+        object.__setattr__(agent, "_process_cpu", process_cpu)
+        object.__setattr__(agent, "_process_io", process_io)
+        # Process 1 predates the replay: its bytes never hold the wait.
+        result = asyncio.run(agent._wait_for_background(None, baseline={(1, "1")}))
+        assert (result["status"], result["polls"], result["last_busy_io_bytes"]) == ("quiet", 6, 0)
+        # The CPU-only wait would have ended at the third poll.
+        agent = _bare_agent(grade_wait_bg_s=200)
+        object.__setattr__(agent, "_process_cpu", process_cpu)
+        assert asyncio.run(agent._wait_for_background(None, baseline={(1, "1")}))["polls"] == 3
+
+    def test_grade_wait_stops_at_the_cap(self, monkeypatch):
+        monkeypatch.setattr(AGENT, "GRADE_WAIT_POLL_S", 0)
+        agent = _bare_agent(grade_wait_bg_s=1e-9)
+        counter = iter(range(10**6))
+
+        async def process_cpu(sandbox):
+            return {(50, "9"): 1000 * next(counter)}
+
+        object.__setattr__(agent, "_process_cpu", process_cpu)
+        assert asyncio.run(agent._wait_for_background(None, baseline=set()))["status"] == "cap"
+
+    @pytest.mark.parametrize(
+        "option, value",
+        [
+            ("prefix_transcript", "captured"),
+            ("new_session", True),
+            ("sandboxed_harness_output", True),
+            ("grade_wait_bg_s", 200),
+            ("report_agent_sandbox_oom", True),
+        ],
+    )
+    def test_the_switches_are_refused_without_a_sandbox(self, option, value):
+        with pytest.raises(ValueError, match=option):
+            _executor_config(tool_executor="resources_server", wire="function_calling", **{option: value})
+
+
+class TestTerminalBenchSession:
+    """The switches that act at seed and before grading, on a lent sandbox."""
+
+    def test_the_seed_records_the_processes_to_ignore_and_skips_git(self, monkeypatch, sandbox_prefix_root):
+        sandbox = LentSandbox(_result("1 (init) S" + " 0" * 49))
+        agent, _ = _sandbox_agent(monkeypatch, sandbox_prefix_root, sandbox, grade_wait_bg_s=200, track_git=False)
+        state = _seed_sandbox_session(agent)
+        assert state.initial_head is None and state.process_baseline == {(1, "0")}
+        assert sandbox.commands == ["cat /proc/[0-9]*/stat 2>/dev/null"]
+
+    def test_the_grading_wait_is_the_last_step_of_the_turn(self, monkeypatch, sandbox_prefix_root):
+        sandbox = LentSandbox(_result(), _result("file\n"), _result("COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\n"))
+        agent, _ = _sandbox_agent(monkeypatch, sandbox_prefix_root, sandbox, grade_wait_bg_s=200, track_git=False)
+        state = _seed_sandbox_session(agent)
+        waited = []
+
+        async def wait(sb, baseline):
+            waited.append(len(sandbox.commands))
+            return {"status": "quiet", "waited_s": 0.0}
+
+        object.__setattr__(agent, "_wait_for_background", wait)
+        stats = _stats(_activate_sandbox(agent, state))
+        # After the replayed prefix and the candidate's submission, with nothing run after it.
+        assert (stats["bg_wait"], waited) == ({"status": "quiet", "waited_s": 0.0}, [len(sandbox.commands)])
+        assert stats["worktree_patch"] is None
+
+    def test_a_baseline_that_could_not_be_read_is_reported_and_skips_the_wait(self, monkeypatch, sandbox_prefix_root):
+        sandbox = LentSandbox(
+            _result(error_type="sandbox"), _result("file\n"), _result("COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\n")
+        )
+        agent, _ = _sandbox_agent(monkeypatch, sandbox_prefix_root, sandbox, grade_wait_bg_s=200, track_git=False)
+        state = _seed_sandbox_session(agent)
+        assert state.process_baseline_error == "baseline_error: RuntimeError"
+        assert _stats(_activate_sandbox(agent, state))["bg_wait"] == {"status": "baseline_error: RuntimeError"}
+
+    @pytest.mark.parametrize("report_agent_sandbox_oom", [True, False])
+    def test_an_oom_kill_is_a_failed_response_for_the_outcome_policy_not_a_retry(
+        self, monkeypatch, sandbox_prefix_root, report_agent_sandbox_oom
+    ):
+        class OutOfMemory(LentSandbox):
+            async def exec(self, command, timeout_s=None):
+                self.commands.append(command)
+                if command == "git rev-parse HEAD":
+                    return _result("abc\n")
+                raise AGENT.NgFailureEvent(
+                    boundary=AGENT.FailureBoundary.SANDBOX,
+                    failure_kind=AGENT.PROVIDER_OOM_KILLED,
+                    failure_reason="Sandbox was OOM-killed",
+                )
+
+        sandbox = OutOfMemory()
+        agent, _ = _sandbox_agent(
+            monkeypatch,
+            sandbox_prefix_root,
+            sandbox,
+            report_agent_sandbox_oom=report_agent_sandbox_oom,
+            record_git_state=True,
+        )
+        state = _seed_sandbox_session(agent)
+
+        async def must_not_touch_git(*args, **kwargs):
+            raise AssertionError("git step ran on the dead sandbox")
+
+        object.__setattr__(agent, "_git_state", must_not_touch_git)
+        object.__setattr__(agent, "_worktree_patch", must_not_touch_git)
+        if not report_agent_sandbox_oom:
+            with pytest.raises(AGENT.SandboxExecError) as error:
+                _activate_sandbox(agent, state, texts=())
+            assert error.value.failure_kind == AGENT.AGENT_RUN_ERROR
+            return
+        response = _activate_sandbox(agent, state, texts=())
+        assert response.status == "failed"
+        assert json.loads(response.metadata[AGENT.AGENT_OUTCOME_METADATA_KEY]) == {
+            "failure_kind": "provider_oom_killed",
+            "status_code": None,
+        }
+        assert _stats(response)["oom"] is True
