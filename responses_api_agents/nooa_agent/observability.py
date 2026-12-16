@@ -253,6 +253,11 @@ class GymTraceHooks:
         for event in agent.events.query(type="Summary"):
             if not isinstance(event, Summary) or not event.summary_text or event.id in self._compactions:
                 continue
+            claimed = [
+                (ref.model_ref, ref.response_id)
+                for compaction in self._compactions.values()
+                for ref in compaction.model_calls
+            ]
             helpers = [
                 call
                 for call in self._events
@@ -261,6 +266,7 @@ class GymTraceHooks:
                 and call.invocation_id == self._current.get()
                 and call.response is not None
                 and call.response.output_text == event.summary_text
+                and (call.model_ref, call.response.id) not in claimed
             ]
             self._compactions[event.id] = ContextCompactionObservation(
                 invocation_id=self._current.get(),

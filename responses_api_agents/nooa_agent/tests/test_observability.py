@@ -854,7 +854,7 @@ def test_final_root_outcome_preserves_child_and_checkpoint_outcomes(invalid_outp
 
 @pytest.mark.parametrize("applied", [False, True])
 @pytest.mark.parametrize("repeated", [False, True])
-def test_compaction_requires_an_applied_summary_and_excludes_helper_from_policy_turns(applied, repeated):
+def test_only_uniquely_attributed_applied_summaries_are_excluded_from_saved_turns(applied, repeated):
     from nooa.events import Summary
 
     from nemo_gym.trajectory import ContextCompactionObservation
@@ -897,10 +897,32 @@ def test_compaction_requires_an_applied_summary_and_excludes_helper_from_policy_
         )
     trace.on_messages_built(agent=agent, messages=[])
     trace.on_messages_built(agent=agent, messages=[])
-    episode, trajectory = trace.project(create_params=params, state=state, task_id="t", rollout_id="r")
+    episode, _ = trace.project(create_params=params, state=state, task_id="t", rollout_id="r")
     events = [r for r in episode.observations.records if isinstance(r, ContextCompactionObservation)]
     assert len(events) == int(applied)
-    assert trajectory.turns == []
+    persisted = _build_trajectory_record(
+        {"task_id": "t", "_ng_task_index": 0, "_ng_rollout_index": 0},
+        {
+            "ng_agent_observations": episode.observations.model_dump(mode="json"),
+            "ng_model_call_capture": {
+                "calls": [
+                    {
+                        "model_ref": helper.model_ref.model_dump(mode="json"),
+                        "response_id": helper.response.id,
+                        "request": helper.request.model_dump(mode="json"),
+                        "response": helper.response.model_dump(mode="json"),
+                        "status_code": 200,
+                    }
+                    for helper in state.calls
+                ]
+            },
+        },
+    )
+    assert len(persisted.model_calls) == len(state.calls)
+    # Unapplied or ambiguous helpers have no compaction reference, so the collector
+    # still treats them as policy turns. The adapter's local trajectory hides this.
+    expected_ids = [] if applied and not repeated else [helper.response.id for helper in state.calls]
+    assert [turn.model_calls[0].response_id for turn in persisted.turns] == expected_ids
     if applied:
         assert bool(events[0].model_calls) is (not repeated)
         assert (
@@ -910,3 +932,55 @@ def test_compaction_requires_an_applied_summary_and_excludes_helper_from_policy_
         if not repeated:
             assert events[0].model_calls[0].response_id == response.id
         assert events[0].trigger == "automatic"
+
+
+@pytest.mark.parametrize("new_helper", [False, True])
+def test_repeated_summary_text_never_reuses_a_claimed_helper(new_helper):
+    from nooa.events import Summary
+
+    from nemo_gym.trajectory import ContextCompactionObservation
+
+    trace = GymTraceHooks()
+    state = RolloutLLMState(max_policy_calls=None)
+    params = NeMoGymResponseCreateParamsNonStreaming(input=[])
+    agent = Agent(llm=make_llm(model_response())[0])
+    for index in range(2):
+        if index == 0 or new_helper:
+            response = NeMoGymResponse.model_validate(
+                model_response(
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "id": "summary",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": "Keep this.", "annotations": []}],
+                    },
+                    response_id=f"summary-{index}",
+                )
+            )
+            call = GymModelCall(
+                model_ref=ModelServerRef(type="responses_api_models", name="policy"),
+                request=params,
+                response=response,
+                auxiliary=True,
+            )
+            trace.on_model_call(call)
+            state.calls.append(call)
+        agent.event_manager.add(
+            Summary(
+                summary_tag=f"{index}..{index + 1}",
+                replaced_range=(index, index + 1),
+                summary_text=state.calls[0].response.output_text,
+                source_call_ids=[],
+            )
+        )
+        trace.on_messages_built(agent=agent, messages=[])
+    episode, _ = trace.project(create_params=params, state=state, task_id="t", rollout_id="r")
+    events = [r for r in episode.observations.records if isinstance(r, ContextCompactionObservation)]
+    assert [[ref.response_id for ref in event.model_calls] for event in events] == [
+        ["summary-0"],
+        ["summary-1"] if new_helper else [],
+    ]
+    assert any(gap.code == "compaction_model_call_reference_unavailable" for gap in episode.observations.gaps) is (
+        not new_helper
+    )
