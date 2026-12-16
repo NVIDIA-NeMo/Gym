@@ -81,6 +81,8 @@ Session install/close timeouts default to 600/60 seconds.
 - `command`: the OpenClaw command, split on spaces so a multi-word launcher works (e.g. `npx openclaw`)
 - `model`: `<provider>/<model-name>` (see Model id)
 - `model_server`: optional Gym model server used to generate the provider entry
+- `compaction_mode`: optional `default` or `safeguard` compaction strategy, supported in both
+  local and sandbox sessions. When unset, OpenClaw chooses its runtime default.
 - `context_window`: context limit for a generated model entry. Set it to the model server's maximum
   context length (`max_model_len` for vLLM). OpenClaw uses it to lower a call's requested output when
   the input is long, to decide when to compact (summarize) the conversation, and to cap long tool
@@ -332,9 +334,9 @@ the task context file a Harbor environment server writes (`/tmp/.nemo-gym/task.j
 task declares becomes an `mcp.servers` entry beside the grants (a URL over streamable HTTP, or over SSE when the task
 says so; a `stdio` server is started by OpenClaw in the sandbox), and is probed like a required grant: a task server
 that does not connect fails the activation before any model call. A server the environment server also grants
-(Harbor's `task_mcp_grants`), under the same name and for the same streamable HTTP endpoint, is configured once: the
-grant's entry, with its headers and timeout, and it must connect whether or not the grant is required. The task's
-skills directory is loaded through
+(Harbor grants a task's streamable HTTP servers), under the same name and for the same streamable HTTP endpoint, is
+configured once: the grant's entry, with its headers and timeout, and it must connect whether or not the grant is
+required. The task's skills directory is loaded through
 `skills.load.extraDirs`, and the session's skill allow list names the skills in it, so none of OpenClaw's bundled
 skills reach the model. A declaration OpenClaw cannot be given (no name, no URL or command, the name of a grant
 for another endpoint, a relative skills path, a skills directory that is missing from the sandbox or cannot be
