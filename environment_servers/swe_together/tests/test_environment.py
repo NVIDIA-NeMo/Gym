@@ -250,13 +250,14 @@ async def test_context_limit_stops_without_snapshot_or_simulator(tmp_path):
     llm.call.assert_not_awaited()
 
 
-def stopped_at_time_limit(turn, **invocation):
-    """The reply of a candidate that stopped an activation at its own time limit."""
+def stopped_at_time_limit(turn, *, states_limit=True, **invocation):
+    """The reply of a candidate whose activation timed out: at its own time limit unless ``states_limit`` is off."""
     record = {"kind": "agent_invocation", "status": "incomplete", "error_type": "timeout"} | invocation
+    outcome = {"ng_agent_outcome": json.dumps({"failure_kind": "agent_timeout"})} if states_limit else {}
     turn.response = turn.response.model_copy(
         update={
             "status": "incomplete",
-            "metadata": {"ng_agent_outcome": json.dumps({"failure_kind": "agent_timeout"})},
+            "metadata": outcome,
             "_ng_agent_observations": {"records": [record]},
         }
     )
@@ -271,6 +272,10 @@ def stopped_at_time_limit(turn, **invocation):
         ({}, 5, True),
         # The same stop, on a run whose invocation also names an error: the agent outcome decides.
         ({"stop_reason": "server_error"}, 5, True),
+        # The time limit ran out before the candidate started, while it waited for a worker: the reply has no output.
+        ({"stop_reason": "timeout"}, 5, True),
+        # A step that timed out before the time limit states no limit: budget is left, so the user is consulted.
+        ({"stop_reason": "timeout", "states_limit": False}, 5, False),
         # It stopped at the activation timeout with budget to spare, so the user is consulted as before.
         ({}, 30, False),
         # A reply that is not a time-limit stop is never a budget stop while budget is left.
