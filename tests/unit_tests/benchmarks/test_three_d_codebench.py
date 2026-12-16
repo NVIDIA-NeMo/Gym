@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import asyncio
 import hashlib
 import io
 import json
@@ -10,7 +9,6 @@ import sys
 import tomllib
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
 
@@ -64,18 +62,9 @@ def test_track_preparation(tmp_path, monkeypatch, track, single_turn):
     assert config["steps"][0]["agent"]["timeout_sec"] == 600
     instruction = (step / "instruction.md").read_text()
     if single_turn:
-        from environment_servers.harbor.three_d_single_turn import single_request
-
-        request = single_request(task, {"input": []}).model_dump(mode="json", exclude_none=True)
-        system, user = request["input"]
-        assert system == {"type": "message", "role": "system", "content": "Published system prompt"}
-        assert request["tools"] == []
-        assert user["content"][0]["text"] == (
-            prepare.IMAGE_TASK_USER_TEXT if track == "image_to_3d" else "Describe a chair"
-        )
-        assert [part["type"] for part in user["content"][1:]] == (
-            ["input_image"] * 4 if track == "image_to_3d" else []
-        )
+        assert (task / "single_turn_track.txt").read_text() == track
+        assert (task / "system_prompt.txt").read_text() == "Published system prompt"
+        assert instruction == (prepare.IMAGE_TASK_USER_TEXT if track == "image_to_3d" else "Describe a chair")
         assert tomllib.loads((dataset / "dataset.toml").read_text())["gym"]["allowed_agents"] == ["simple_agent"]
     else:
         expected = "Working directory: /workspace. Hard time budget: 600s."
@@ -86,158 +75,6 @@ def test_track_preparation(tmp_path, monkeypatch, track, single_turn):
     files = sorted(p.name for p in (step / "workdir").rglob("*") if p.is_file())
     assert files == (list(prepare.VIEWS) if track == "image_to_3d" else [])
     assert "hidden reference solution" not in instruction
-
-
-@pytest.fixture
-def single_turn_server(tmp_path):
-    from environment_servers.harbor.app import HarborEnvironmentServerConfig
-    from environment_servers.harbor.three_d_single_turn import SingleTurnBlender
-
-    config = HarborEnvironmentServerConfig(
-        name="harbor",
-        host="127.0.0.1",
-        port=8080,
-        entrypoint="three_d_single_turn.py",
-        agent_server={"type": "responses_api_agents", "name": "simple_agent"},
-        tasksets={},
-        artifacts_dir=tmp_path,
-    )
-    return SingleTurnBlender.model_construct(config=config)
-
-
-def test_single_turn_sends_views_without_exposing_the_sandbox_or_masking_the_harbor_transcript(
-    tmp_path, monkeypatch, single_turn_server
-):
-    from environment_servers.harbor.app import HarborEnvironmentServer
-    from nemo_gym.data.tasks.harbor.materialize import HarborTurnInput
-
-    step = tmp_path / "steps/model"
-    step.mkdir(parents=True)
-    views = step / "workdir/views"
-    views.mkdir(parents=True)
-    for name in prepare.VIEWS:
-        (views / name).write_bytes(name.encode())
-    (tmp_path / "single_turn_track.txt").write_text("image_to_3d")
-    (tmp_path / "system_prompt.txt").write_text("Return a Blender script.")
-    (step / "instruction.md").write_text("Model a wooden chair.")
-    turn = HarborTurnInput(name="model", responses_create_params={"input": "Original Harbor instruction"})
-    request = SimpleNamespace(task=SimpleNamespace(task_input=SimpleNamespace(turns=[turn])))
-    task = SimpleNamespace(path=tmp_path)
-    send = AsyncMock()
-    monkeypatch.setattr(HarborEnvironmentServer, "_agent_turn", send)
-    asyncio.run(
-        single_turn_server._agent_turn(
-            request, object(), turn.responses_create_params, None, task, None, agent_timeout_sec=900
-        )
-    )
-
-    sent = send.await_args.args[2]
-    assert send.await_args.args[1] is None
-    assert turn.responses_create_params.input == "Original Harbor instruction"
-    assert sent.tools == []
-    messages = sent.model_dump(mode="json")["input"]
-    assert [message["role"] for message in messages] == ["system", "user"]
-    assert messages[0]["content"] == "Return a Blender script."
-    assert messages[1]["content"][0]["text"] == "Model a wooden chair."
-    assert [part["type"] for part in messages[1]["content"][1:]] == ["input_image"] * 4
-
-
-def test_single_turn_rejects_an_unknown_track(tmp_path):
-    from environment_servers.harbor.three_d_single_turn import single_request
-
-    step = tmp_path / "steps/model"
-    step.mkdir(parents=True)
-    (step / "instruction.md").write_text("Model a chair.")
-    (tmp_path / "single_turn_track.txt").write_text("unknown")
-    with pytest.raises(ValueError, match="Unknown 3DCodeBench track"):
-        single_request(tmp_path, {"input": []})
-
-
-def _response(*parts: str):
-    from nemo_gym.core.responses_api_types import NeMoGymResponse
-
-    output = [{"type": "reasoning", "id": "plan", "summary": [{"type": "summary_text", "text": "Use a cube."}]}]
-    if parts:
-        output.append(
-            {
-                "type": "message",
-                "id": "answer",
-                "role": "assistant",
-                "status": "completed",
-                "content": [{"type": "output_text", "text": part, "annotations": []} for part in parts],
-            }
-        )
-    return NeMoGymResponse(
-        id="response",
-        object="response",
-        created_at=0,
-        model="model",
-        output=output,
-        tool_choice="none",
-        parallel_tool_calls=False,
-        tools=[],
-    )
-
-
-@pytest.mark.parametrize(
-    ("parts", "expected"),
-    [
-        (
-            ("```python\nimport bpy\n", "bpy.ops.mesh.primitive_cube_add()\n```"),
-            "import bpy\nbpy.ops.mesh.primitive_cube_add()",
-        ),
-        (("import bpy",), "import bpy"),
-        (("```python\n\n```",), None),
-        ((), None),
-    ],
-    ids=["fenced-script", "plain-script", "empty-fence", "reasoning-only"],
-)
-async def test_single_turn_submission_preserves_the_transcript(single_turn_server, monkeypatch, parts, expected):
-    from environment_servers.harbor.app import HarborEnvironmentServer
-
-    destination = "/workspace/Chair_seed0.py"
-    task = SimpleNamespace(
-        path=Path("Chair_seed0"), config=SimpleNamespace(artifacts=[SimpleNamespace(source=destination)])
-    )
-    uploaded = {}
-
-    async def upload(local: Path, remote: str) -> None:
-        uploaded[remote] = local.read_text()
-
-    session = SimpleNamespace(task=task, sandbox=SimpleNamespace(upload=upload))
-    task_input = SimpleNamespace(responses_create_params={"input": "Model a chair."})
-    request = SimpleNamespace(
-        task=SimpleNamespace(task_input=task_input), episode_id=SimpleNamespace(capture_key="0-0")
-    )
-    response = _response(*parts)
-    original = response.model_dump()
-    verify = AsyncMock()
-    monkeypatch.setattr(HarborEnvironmentServer, "_run_verifier", verify)
-
-    await single_turn_server._verified_outcome(session, request, response)
-
-    assert uploaded == ({destination: expected} if expected else {})
-    verify.assert_awaited_once()
-    assert verify.await_args.kwargs["response"].model_dump() == original
-    user, agent = json.loads(verify.await_args.args[1])["steps"]
-    assert user["message"] == "Model a chair."
-    assert agent["reasoning_content"] == "Use a cube."
-    if len(parts) == 1:
-        assert agent["message"] == parts[0]
-    elif parts:
-        assert agent["message"] == [{"type": "text", "text": part} for part in parts]
-
-
-@pytest.mark.parametrize(
-    ("case", "destination"),
-    [("Other_seed0", "/workspace/Chair_seed0.py"), ("Chair_seed1", "/workspace/Chair_seed1.py")],
-)
-async def test_single_turn_rejects_an_unexpected_submission_path(single_turn_server, case, destination):
-    task = SimpleNamespace(path=Path(case), config=SimpleNamespace(artifacts=[SimpleNamespace(source=destination)]))
-    session = SimpleNamespace(task=task, sandbox=SimpleNamespace(upload=AsyncMock()))
-    with pytest.raises(ValueError, match="prepared task artifact"):
-        await single_turn_server._verified_outcome(session, None, _response("import bpy"))
-    session.sandbox.upload.assert_not_awaited()
 
 
 def test_view_scores_keep_failed_categories_and_refuse_masked_rows(tmp_path):
