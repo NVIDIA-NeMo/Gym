@@ -355,6 +355,7 @@ gap; it must not be treated as a fully attributed training trajectory. This mapp
 with Codex 0.144.4, including child compaction.
 Known model-metadata/compaction warnings remain visible as gaps after clean completion or a gradable model/wall-time limit.
 So does the deprecation notice of the `multi_agent` key of `[features]`, with the gap code `config_key_deprecated` (see `features` under [Configuration](#configuration)).
+Codex's notice that its event stream lagged and dropped events (`in-process app-server event stream lagged; dropped N events`) is a gap too, with the code `agent_events_dropped`: the turn itself goes on, tool calls still come from the session transcripts, and a turn whose `turn.completed` event was lost still fails. Compare the reported usage of such a run with its captured model calls, because the CLI total is built from the same stream.
 
 `sandbox_install_timeout_seconds` defaults to 600 and `session_close_timeout_seconds` to 60;
 both must be finite and positive. Measure setup time, supervisor process/memory cost, and close

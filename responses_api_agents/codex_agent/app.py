@@ -168,6 +168,10 @@ _MULTI_AGENT_DEPRECATION = (
     "disables subagent tools even when the model selects a subagent version, unless `[features].multi_agent_v2` "
     "is enabled."
 )
+# Codex prints this notice when the reader of its event stream fell behind and events were dropped. It is about
+# the stream the CLI prints, not about the turn: the turn goes on, and a turn that lost its terminal event still
+# fails as one without turn.completed.
+_EVENT_STREAM_LAG = re.compile(r"in-process app-server event stream lagged; dropped \d+ events")
 _ENDPOINT_ERROR_STATUSES = (429, 500, 502, 503, 504)
 # Transport and service failures of the model endpoint in Codex's explicit error events, matched
 # lowercased. A failed run whose terminal failure names one of these is retried instead of graded
@@ -1349,6 +1353,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
         deprecation_warnings = []
         startup_warnings = []
         compaction_warnings = []
+        lag_warnings = []
         started = False
         successful_exit = (
             cleanup is not None
@@ -1370,6 +1375,9 @@ class CodexAgent(SimpleResponsesAPIAgent):
             if event.get("type") == "item.completed" and item.get("type") == "error":
                 if message == _COMPACTION_ADVISORY:
                     compaction_warnings.append(message)
+                    continue
+                if _EVENT_STREAM_LAG.fullmatch(message):
+                    lag_warnings.append(message)
                     continue
                 if not started and message == _MULTI_AGENT_DEPRECATION:
                     deprecation_warnings.append(message)
@@ -1421,10 +1429,11 @@ class CodexAgent(SimpleResponsesAPIAgent):
         model_limited = output_limited or context_limited
         reported_model_error = terminal_error is not None and not context_limited
         if not ((successful_exit and not errors) or gradable_limit or terminal_error is not None):
-            errors = [*deprecation_warnings, *startup_warnings, *compaction_warnings, *errors]
+            errors = [*deprecation_warnings, *startup_warnings, *compaction_warnings, *lag_warnings, *errors]
             deprecation_warnings = []
             startup_warnings = []
             compaction_warnings = []
+            lag_warnings = []
         if errors and not model_limited:
             error = error or "; ".join(errors)
         if cleanup and cleanup["return_code"] not in (None, 0) and not cleanup["timed_out"] and not model_limited:
@@ -1500,6 +1509,8 @@ class CodexAgent(SimpleResponsesAPIAgent):
             *(ObservationGap(code="config_key_deprecated", detail=warning) for warning in deprecation_warnings),
             *(ObservationGap(code="model_metadata_fallback", detail=warning) for warning in startup_warnings),
             *(ObservationGap(code="compaction_accuracy_advisory", detail=warning) for warning in compaction_warnings),
+            # The session files stay the source of tool calls; the CLI's usage total can miss the dropped events.
+            *(ObservationGap(code="agent_events_dropped", detail=warning) for warning in lag_warnings),
             *(
                 ObservationGap(
                     code="mcp_server_skipped", detail=f"{name}: its name is not letters, digits, '-' and '_'"

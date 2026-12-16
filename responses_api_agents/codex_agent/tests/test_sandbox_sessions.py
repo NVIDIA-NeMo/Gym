@@ -1420,6 +1420,46 @@ def test_startup_advisory_requires_successful_turn(setup, condition, warning, ga
             assert observations["records"][0]["status"] == "failed"
 
 
+@pytest.mark.parametrize("condition", ["completed", "no-terminal", "other-error", "near-match"])
+def test_a_lagged_event_stream_is_a_gap_of_a_turn_that_completed(setup, condition) -> None:
+    agent, sandbox = setup
+    notices = [f"in-process app-server event stream lagged; dropped {count} events" for count in (2, 17)]
+    if condition == "near-match":
+        notices[1] += "; the turn was aborted"
+    transcript = [{"type": "turn.started"}, *(json.loads(line)[1] for line in events().splitlines())]
+    for index, notice in enumerate(notices):
+        transcript.insert(
+            -2, {"type": "item.completed", "item": {"id": f"lag-{index}", "type": "error", "message": notice}}
+        )
+    if condition == "no-terminal":
+        transcript.pop()
+    elif condition == "other-error":
+        transcript.insert(
+            -1, {"type": "item.completed", "item": {"type": "error", "message": "Unknown model call error"}}
+        )
+    sandbox.events = "\n".join(json.dumps([float(index), event]) for index, event in enumerate(transcript))
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        result = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "task"})
+        assert result.status_code == (200 if condition == "completed" else 502), result.text
+        body = result.json()
+        closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
+        assert closed.status_code == 200, closed.text
+    observations = closed.json()["agent_observations"]
+    dropped = [gap["detail"] for gap in observations["gaps"] if gap["code"] == "agent_events_dropped"]
+    if condition == "completed":
+        assert body["status"] == "completed"
+        assert body["error"] is None
+        assert body["usage"]["total_tokens"] == 22
+        assert dropped == notices
+        assert observations["records"][0]["status"] == "completed"
+    else:
+        # A run that failed for another reason keeps the notices in its error text instead.
+        assert all(notice in body["detail"] for notice in notices)
+        assert not dropped
+        assert observations["records"][0]["status"] == "failed"
+
+
 @pytest.mark.parametrize(
     "condition",
     ["completed", "failed-turn", "failed-exit", "timed-out", "no-terminal", "other-error", "near-match", "no-start"],
