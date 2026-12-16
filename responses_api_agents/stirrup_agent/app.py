@@ -31,16 +31,19 @@ from nemo_gym.agents import (
     AGENT_TIMEOUT_METADATA_KEY,
     AgentCloseSessionResponse,
     AgentOutcome,
+    AgentSeedRejectedError,
     AgentSeedSessionRequest,
     AgentSessionConflictError,
     AgentSessionSetupError,
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     Body,
+    ModelSidecarConfig,
     SandboxSession,
     SimpleResponsesAPIAgent,
     resolve_agent_timeout,
     sandbox_server_url,
+    start_model_sidecar,
 )
 from nemo_gym.config import ModelServerRef, get_global_config_dict
 from nemo_gym.core import (
@@ -289,6 +292,12 @@ class StirrupAgentWrapperConfig(BaseResponsesAPIAgentConfig):
         "summary (Stirrup's own default, 0.7). None never summarizes: training on recorded tokens needs one unbroken "
         "history, so an episode at the context limit ends there.",
     )
+    strip_unparsed_tool_blocks: bool = Field(
+        default=True,
+        description="Remove a tool-call block the provider's parser left in an assistant turn's text from the history "
+        "sent back to the model (stirrup_utils.restore_tool_messages_for_model). Off for training: each call must "
+        "continue the previous one as the model wrote it.",
+    )
     finish_tool_names: Optional[List[str]] = Field(
         default=None,
         description="Request tools that end the episode when they succeed. None uses Stirrup's own finish tool.",
@@ -297,15 +306,40 @@ class StirrupAgentWrapperConfig(BaseResponsesAPIAgentConfig):
         default=True,
         description="Give the model the code_exec shell tool. Off for tasks whose only tools are the request's.",
     )
+    view_image: bool = Field(
+        default=False,
+        description="Give the model the view_image tool, which shows it an image file by its path in the working "
+        "directory or its absolute path, with or without code_exec. Stirrup sends the image in a user message after "
+        "the tool's answer, as a PNG of at most one megapixel, and the trajectory keeps it as an input_image part. "
+        "For vision models; a text-only model refuses the image. Gym's ATIF converter takes text only, so where the "
+        "transcript goes to ATIF (Harbor task folders, the reward-hacking judge) a run with an image is masked, not "
+        "graded.",
+    )
     sandbox_provider: Optional[str] = Field(
         default=None, description="Sandbox provider config to start a sandbox from when the session lends none."
     )
     sandbox_config: Dict[str, Any] = Field(
         default_factory=dict, description="SandboxSpec fields for a sandbox started from sandbox_provider."
     )
+    model_sidecar: Optional[ModelSidecarConfig] = Field(
+        default=None,
+        description="Serve the policy model from a sidecar of the task sandbox, so the runner calls the model inside "
+        "the sandbox. A lent sandbox must declare the sidecar, and a sandbox Stirrup starts declares it itself.",
+    )
     sandbox_install_timeout_seconds: float = Field(default=900, gt=0, allow_inf_nan=False)
     sandbox_runner_timeout_seconds: float = Field(default=12600, gt=0, allow_inf_nan=False)
     session_close_timeout_seconds: float = Field(default=30, gt=0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def _validate_model_sidecar(self) -> "StirrupAgentWrapperConfig":
+        if self.model_sidecar is not None and self.model_server.name != "policy_model":
+            raise ValueError("model_sidecar requires the policy_model vLLM model server")
+        if self.model_sidecar is not None and (
+            self.model_sidecar.max_lifetime_s
+            < self.sandbox_runner_timeout_seconds + self.session_close_timeout_seconds
+        ):
+            raise ValueError("model_sidecar.max_lifetime_s must cover the run and the session close")
+        return self
 
 
 class StirrupAgentWrapper(SimpleResponsesAPIAgent):
@@ -320,6 +354,8 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
 
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> StirrupSessionState:
         owns_sandbox = body.sandbox_access is None
+        if self.config.model_sidecar is not None and self._token_id_capture_configured():
+            raise AgentSeedRejectedError("Stirrup model_sidecar cannot export training-token capture")
         if owns_sandbox:
             if self.config.sandbox_provider is None:
                 raise HTTPException(422, "Stirrup requires sandbox_access or a configured sandbox_provider")
@@ -340,9 +376,10 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
             raise HTTPException(422, "Stirrup supports at most one direct HTTP tool access")
         tool_access = direct_accesses[0] if direct_accesses else None
 
-        provider = create_provider(resolve_provider_config(provider_ref, get_global_config_dict()))
+        global_config = get_global_config_dict()
+        provider = create_provider(resolve_provider_config(provider_ref, global_config))
         try:
-            if provider.name != "local":
+            if provider.name != "local" and self.config.model_sidecar is None:
                 # The runner calls the model server from the sandbox, which cannot reach a loopback address.
                 sandbox_server_url(self.config.model_server.name, require_reachable=True)
             if owns_sandbox:
@@ -353,6 +390,12 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
                     "ttl_s",
                     self.config.sandbox_install_timeout_seconds + self.config.sandbox_runner_timeout_seconds + 600,
                 )
+                if self.config.model_sidecar is not None:
+                    # A lender declares the sidecar in its own spec; a sandbox started here declares it with the rest.
+                    sandbox_config["sidecars"] = [
+                        *sandbox_config.get("sidecars", []),
+                        *self.config.model_sidecar.sidecars(),
+                    ]
                 await sandbox.start(SandboxSpec(**sandbox_config))
             else:
                 sandbox = await AsyncSandbox.connect(connection.descriptor, provider=provider)
@@ -373,6 +416,14 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
         )
         try:
             await state.install_runtime(timeout=self.config.sandbox_install_timeout_seconds)
+            if self.config.model_sidecar is not None:
+                state.session.model_sidecar = await start_model_sidecar(
+                    sandbox,
+                    global_config,
+                    self.config.model_sidecar,
+                    rollout_id=body.episode_id.capture_key,
+                    on_launch=state.session.hold_model_sidecar,
+                )
         except BaseException as error:
             try:
                 await state.close(self.config.session_close_timeout_seconds)
@@ -390,9 +441,12 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
         if not isinstance(state, StirrupSessionState):
             raise TypeError("Expected Stirrup session state")
         await state.close(self.config.session_close_timeout_seconds)
+        observations = _observations(state.session.artifacts, self.config.model_server)
+        if (gap := state.session.model_sidecar_gap()) is not None:
+            observations.gaps.append(gap)
         return AgentCloseSessionResponse(
             agent_session_id=state.request.agent_session_id,
-            agent_observations=_observations(state.session.artifacts, self.config.model_server),
+            agent_observations=observations,
             resources_cookies=state.resources_cookies,
         )
 
@@ -425,12 +479,18 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
         if body.max_output_tokens is not None:
             max_completion_tokens_cap = min(max_completion_tokens_cap, body.max_output_tokens)
         model_name = body.model or "default"
+        model_base_url = self.resolve_model_base_url(
+            self.config.model_server.name, state.request.episode_id.capture_key
+        )
+        if state.session.model_sidecar is not None:
+            model_base_url = state.session.model_sidecar.local_url(model_base_url)
         payload = {
             "input": params["input"],
             "instructions": params["instructions"],
             "tools": params["tools"],
             "finish_tool_names": self.config.finish_tool_names,
             "code_exec": self.config.code_exec,
+            "view_image": self.config.view_image,
             "tool_access": state.tool_access.model_dump(mode="json") if state.tool_access else None,
             "workdir": state.session.workdir,
             "stop_request_path": state.session.stop_request_path,
@@ -439,10 +499,8 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
             "context_summarization_cutoff": self.config.context_summarization_cutoff,
             "client": {
                 "model": model_name,
-                # The sandbox reaches the Model Server directly; the rollout prefix keeps its calls correlated.
-                "base_url": self.resolve_model_base_url(
-                    self.config.model_server.name, state.request.episode_id.capture_key
-                ),
+                # The sandbox reaches the Model Server, or its sidecar; the rollout prefix keeps its calls correlated.
+                "base_url": model_base_url,
                 "max_tokens": self.config.context_window_tokens,
                 "completion_token_buffer": self.config.completion_token_buffer,
                 "image_token_estimate": self.config.image_token_estimate,
@@ -454,6 +512,7 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
                 "prompt_estimator_truncate_history_thinking": self.config.prompt_estimator_truncate_history_thinking,
                 "truncation_recovery": self.config.truncation_recovery,
                 "context_overflow_recovery": self.config.context_overflow_recovery,
+                "strip_unparsed_tool_blocks": self.config.strip_unparsed_tool_blocks,
             },
         }
         # A task row's own budget shortens the run; it never extends the configured one.
