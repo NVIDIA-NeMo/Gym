@@ -48,6 +48,35 @@ def test_abandon_records_reason_without_submitting_files(tmp_path):
     assert json.loads(record.read_text()) == {"tool": "abandon_task_finish", "reason": "missing input"}
 
 
+def _reason_for_record_size(size: int, char: str) -> str:
+    """A reason that makes an abandon_task_finish record exactly ``size`` bytes, mostly made of ``char``."""
+    empty = len(json.dumps({"tool": "abandon_task_finish", "reason": ""}).encode())
+    char_bytes = len(json.dumps(char).encode()) - 2
+    count, rest = divmod(size - empty, char_bytes)
+    return char * count + "x" * rest
+
+
+@pytest.mark.parametrize("char", ["x", "é"], ids=["ascii", "escaped-unicode"])
+def test_a_record_at_the_limit_is_read_back_and_a_larger_call_is_refused(tmp_path, char):
+    record = tmp_path / "completion.json"
+    reason = _reason_for_record_size(MAX_COMPLETION_RECORD_BYTES, char)
+
+    write_completion_record(AbandonTaskFinishRequest(reason=reason), workdir=str(tmp_path), record_path=str(record))
+
+    text = record.read_text()
+    assert len(text.encode()) == MAX_COMPLETION_RECORD_BYTES
+    sandbox = SimpleNamespace(exec=AsyncMock(return_value=_result(stdout=text)))
+    assert asyncio.run(task_sandbox.read_completion_record(sandbox)) == {
+        "tool": "abandon_task_finish",
+        "reason": reason,
+    }
+    with pytest.raises(ValueError, match="too large to record"):
+        write_completion_record(
+            AbandonTaskFinishRequest(reason=reason + "x"), workdir=str(tmp_path), record_path=str(record)
+        )
+    assert record.read_text() == text
+
+
 @pytest.mark.parametrize(
     ("text", "expected"),
     [

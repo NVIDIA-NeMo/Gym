@@ -17,14 +17,16 @@ from resources_servers.gdpval.tool_api import AbandonTaskFinishRequest, FinishRe
 
 
 COMPLETION_RECORD_PATH = "/tmp/nemo-gym-gdpval-completion.json"
-# A record holds a reason and a list of paths; anything larger was not written by the finish tools.
+# A record holds a reason and a list of paths. The finish tools refuse a call whose record is larger, so a larger
+# record was not written by them.
 MAX_COMPLETION_RECORD_BYTES = 256 * 1024
 
 
 def write_completion_record(body: FinishRequest | AbandonTaskFinishRequest, *, workdir: str, record_path: str) -> str:
     """Validate submitted files and atomically replace the completion record.
 
-    Missing files leave the previous record untouched, allowing the model to fix its paths and retry.
+    Missing files, or a call whose record would exceed ``MAX_COMPLETION_RECORD_BYTES``, leave the previous record
+    untouched, allowing the model to fix its call and retry.
     This records the model's submission; it does not judge correctness or certify task success.
     """
     if isinstance(body, FinishRequest):
@@ -34,9 +36,16 @@ def write_completion_record(body: FinishRequest | AbandonTaskFinishRequest, *, w
         tool = "finish"
     else:
         tool = "abandon_task_finish"
+    record = json.dumps({"tool": tool, **body.model_dump()})
+    size = len(record.encode())
+    if size > MAX_COMPLETION_RECORD_BYTES:
+        raise ValueError(
+            f"ERROR: The call is too large to record ({size} bytes, limit {MAX_COMPLETION_RECORD_BYTES}). "
+            "Shorten the reason or the list of paths and call it again."
+        )
     target = Path(record_path)
     temporary = target.with_suffix(".tmp")
-    temporary.write_text(json.dumps({"tool": tool, **body.model_dump()}))
+    temporary.write_text(record)
     temporary.replace(target)
     return body.reason
 
