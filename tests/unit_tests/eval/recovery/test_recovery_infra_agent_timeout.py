@@ -21,10 +21,14 @@ Harbor graded zero in the results, each with its captured model calls under ``ng
 import json
 import subprocess
 import sys
+from dataclasses import replace
 
 import pytest
 
-from nemo_gym.core.failure_kinds import AGENT_TIMEOUT_INFRASTRUCTURE, is_gate_derived
+from nemo_gym.core.failure_kinds import AGENT_TIMEOUT, AGENT_TIMEOUT_INFRASTRUCTURE, is_gate_derived
+from nemo_gym.core.failure_records import EnvironmentFailureDetails
+from nemo_gym.core.failure_transport import FailureReportRow
+from nemo_gym.core.typed_exceptions import NgFailureEvent, failure_report_for
 from nemo_gym.eval.recovery.decision import (
     IdentityState,
     RecoveryAction,
@@ -40,6 +44,7 @@ from nemo_gym.eval.recovery.trials import (
     fault_report,
     trial_faults,
 )
+from nemo_gym.rollouts.rollout_collection import _stamp_collector_fields
 from nemo_gym.rollouts.rollout_recovery import (
     is_answered_agent_deadline,
     is_infrastructure_agent_timeout,
@@ -196,6 +201,51 @@ def test_a_clean_answered_timeout_stays_the_models_final_result(calls) -> None:
     # Unanswered, it keeps its kind (and the default retry), as before.
     d = decide_recovery(materialized=inventory(1), results=[], failures=[timeout_row(0, calls)], budget=OK_BUDGET)
     assert d.evidence[0].failure_kind == "agent_timeout"
+
+
+@pytest.mark.parametrize(
+    ("calls", "infra"),
+    [(CLEAN, False), (LAST_503, True), (LONG_FAULTS, True), (EARLY_RECOVERED, False)],
+    ids=["clean", "provider-503", "material-fault-despite-admission-wait", "brief-recovered-fault"],
+)
+async def test_policy_deadline_zero_is_settled_only_for_clean_expiry(tmp_path, monkeypatch, calls, infra) -> None:
+    # Another policy window's worth of time went to admission before solving began.
+    monkeypatch.setattr(
+        "nemo_gym.rollouts.rollout_collection._stamp_collector_fields",
+        lambda completed, result: _stamp_collector_fields(replace(completed, elapsed_s=2 * WINDOW_S), result),
+    )
+    event = NgFailureEvent(
+        failure_kind=AGENT_TIMEOUT,
+        failure_reason="Policy deadline expired before the agent returned a final answer",
+        boundary="environment",
+        stage="agent",
+        operation="episode",
+        details=EnvironmentFailureDetails(policy_deadline_seconds=WINDOW_S),
+    )
+    row = timeout_row(
+        0,
+        calls,
+        _ng_failure_terminal=True,
+        _ng_failure_counts_as_zero=True,
+        **FailureReportRow.fields(failure_report_for(event)),
+    )
+
+    decision, store, _ = await persist_producer_result(tmp_path, monkeypatch, row)
+
+    [saved] = store.failures()
+    assert saved["_ng_elapsed_s"] == 2 * WINDOW_S
+    assert saved["_ng_failure_terminal"] is not infra
+    assert saved["_ng_failure_record"]["failure"]["terminal"] is not infra
+    assert saved.get("_ng_failure_counts_as_zero", False) is not infra
+    assert bool(store.pending()) is infra
+    assert store.coverage()["final_zeros"] == (0 if infra else 1)
+    assert decision.action == (RecoveryAction.RESUBMIT if infra else RecoveryAction.NOOP)
+    [evidence] = decision.evidence
+    assert evidence.state == (IdentityState.RETRYABLE if infra else IdentityState.MODEL_FINAL)
+    if infra:
+        assert evidence.failure_kind == AGENT_TIMEOUT_INFRASTRUCTURE
+    else:
+        assert decision.complete
 
 
 def test_an_answered_timeout_with_server_faults_is_retryable_not_final() -> None:

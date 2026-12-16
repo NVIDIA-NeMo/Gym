@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+config_paths:
+  - benchmarks/brokenarxiv_1026/config.yaml
+
+brokenarxiv_1026_codex_agent:
+  responses_api_agents:
+    codex_agent:
+      datasets:
+        - name: brokenarxiv_1026
+          type: benchmark
+          jsonl_fpath: benchmarks/brokenarxiv_1026/data/brokenarxiv_1026_benchmark.jsonl
+          prompt_config: benchmarks/brokenarxiv_1026/prompts/with_system.yaml
+          prepare_script: benchmarks/brokenarxiv_1026/prepare.py
+          license: CC BY-SA 4.0

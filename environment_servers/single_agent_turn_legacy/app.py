@@ -125,6 +125,8 @@ class SingleAgentTurnLegacyEnvironmentServer(SingleAgentTurnEnvironmentServer):
                 "_ng_failure_stage": response.failure.stage,
                 "agent_ref": agent_ref,
             }
+            if response.failure.terminal and response.failure.counts_as_zero:
+                failure["_ng_failure_counts_as_zero"] = True
             if response.failure.partial_response is not None:
                 failure["_ng_failure_partial_response"] = response.failure.partial_response.model_dump(mode="json")
             if response.failure.agent_observations is not None:

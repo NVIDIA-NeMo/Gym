@@ -1,0 +1,48 @@
+name: arxivmath_1026/config_with_system
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-agent-loop
+domain: math
+description: ArXivMath October 2026 with offline coding tools, a system prompt, and direct grading by Luna.
+modality:
+- text
+licensing: CC-BY-SA-4.0
+authors:
+- MathArena
+maintainers:
+- afonsom-nv
+capabilities:
+- reasoning
+- reasoning/quantitative_reasoning
+- reasoning/deductive_reasoning
+- tool_and_computer_use
+- tool_and_computer_use/terminal_and_cli_use
+domains:
+- mathematics
+primary_metric: mean/reward
+requirements:
+  gpu: false
+  network: allowlist
+reward:
+  range: [0.0, 1.0]
+  higher_is_better: true
+determinism: stochastic
+config_path: ../config_with_system.yaml
+resources_server: math_correctness_llm_judge
+agent_server: codex_agent
+datasets:
+- name: arxivmath_1026
+  type: benchmark
+  jsonl_fpath: benchmarks/arxivmath_1026/data/arxivmath_1026_benchmark.jsonl
+  prepare_script: benchmarks/arxivmath_1026/prepare.py
+  prompt_config: benchmarks/arxivmath_1026/prompts/with_system.yaml
+  num_repeats: 1
+model_server: policy_model
+canonical_split: train
+standard_prompt_config: benchmarks/arxivmath_1026/prompts/with_system.yaml
+adopted_from:
+  source: https://huggingface.co/datasets/MathArena/arxivmath-1026
+  ref: 6ce1561346eaf0009b8d6f1b24c25fe2e754fded  # pragma: allowlist secret
+  reconciled: '2026-12-09'
+lifecycle: active

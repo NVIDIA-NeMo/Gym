@@ -40,7 +40,11 @@ from omegaconf import OmegaConf
 from omegaconf.errors import InterpolationResolutionError, OmegaConfBaseException
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from nemo_gym.artifacts.rollout_rows import is_no_generation_placeholder
+from nemo_gym.artifacts.rollout_rows import (
+    NG_FAILURE_COUNTS_AS_ZERO_KEY,
+    NG_TERMINAL_KEY,
+    is_no_generation_placeholder,
+)
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.config.secret_utils import is_credential_name, mask_url_passwords
 from nemo_gym.core.failure_kinds import (
@@ -149,15 +153,33 @@ def unsettled_masked_note(coverage: Mapping[str, Any]) -> str:
     )
 
 
-def _row_failure_kind(row: Mapping[str, Any]) -> Any:
-    """The selected failure event's kind when the row selects one (None when that event is missing), else the row's."""
+def _selected_failure_event(row: Mapping[str, Any]) -> Mapping[str, Any] | None:
     events, selected_id = row.get("_ng_failure_events"), row.get("_ng_failure_id")
     selected = events.get(selected_id) if isinstance(events, Mapping) and isinstance(selected_id, str) else None
-    if isinstance(selected, Mapping):
+    return selected if isinstance(selected, Mapping) else None
+
+
+def _row_failure_kind(row: Mapping[str, Any]) -> Any:
+    """The selected failure event's kind when the row selects one (None when that event is missing), else the row's."""
+    if (selected := _selected_failure_event(row)) is not None:
         return selected.get("failure_kind")
     if "_ng_failure_id" in row:
         return None
     return row.get("failure_kind") if row.get("failure_kind") is not None else row.get("_ng_failure_class")
+
+
+def is_policy_deadline_zero(row: Mapping[str, Any]) -> bool:
+    """Whether the environment requested a scored zero for its policy deadline."""
+    if row.get(NG_FAILURE_COUNTS_AS_ZERO_KEY) is not True or row.get(NG_TERMINAL_KEY) is not True:
+        return False
+    selected = _selected_failure_event(row)
+    return (
+        selected is not None
+        and selected.get("failure_kind") == AGENT_TIMEOUT
+        and selected.get("boundary") == "environment"
+        and selected.get("stage") == "agent"
+        and selected.get("operation") == "episode"
+    )
 
 
 def is_answered_agent_deadline(
@@ -347,8 +369,8 @@ def _material_model_call_faults(
     row: Mapping[str, Any], *, classification: FailureClassificationConfig | None = None
 ) -> bool:
     """Whether server-faulted model calls own the window: the agent's last call faulted, or faulted calls took at
-    least ``AGENT_TIMEOUT_FAULT_SHARE`` of it. The window is the attempt's recorded elapsed time, else the span of its
-    captured calls; an early fault that a retry recovered within a long window is the model's time, not ours."""
+    least ``AGENT_TIMEOUT_FAULT_SHARE`` of it. Use the policy deadline when recorded, then the attempt's elapsed time
+    or the span of its captured calls."""
     calls = captured_model_calls(row)
     if not calls:
         return False
@@ -366,7 +388,10 @@ def _material_model_call_faults(
     )
     if not faulted:
         return False
-    elapsed = _number(row.get("_ng_elapsed_s")) or observed_elapsed(dict(row))
+    selected = _selected_failure_event(row)
+    details = selected.get("details") if selected is not None else None
+    policy_seconds = _number(details.get("policy_deadline_seconds")) if isinstance(details, Mapping) else None
+    elapsed = policy_seconds or _number(row.get("_ng_elapsed_s")) or observed_elapsed(dict(row))
     if elapsed:
         window_ms = elapsed * 1000
     else:

@@ -1,0 +1,47 @@
+name: brokenarxiv_1026
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-agent-loop
+domain: math
+description: BrokenArXiv October 2026 with offline coding tools and a 0–3 Luna judge rubric.
+modality:
+- text
+licensing: CC-BY-SA-4.0
+authors:
+- MathArena
+maintainers:
+- afonsom-nv
+capabilities:
+- reasoning
+- reasoning/deductive_reasoning
+- reasoning/quantitative_reasoning
+- tool_and_computer_use
+- tool_and_computer_use/terminal_and_cli_use
+domains:
+- mathematics
+primary_metric: pass@1[avg-of-1]/score
+requirements:
+  gpu: false
+  network: allowlist
+reward:
+  range: [0.0, 1.0]
+  higher_is_better: true
+determinism: stochastic
+resources_server: false_statement_judge
+agent_server: codex_agent
+datasets:
+- name: brokenarxiv_1026
+  type: benchmark
+  jsonl_fpath: benchmarks/brokenarxiv_1026/data/brokenarxiv_1026_benchmark.jsonl
+  prepare_script: benchmarks/brokenarxiv_1026/prepare.py
+  prompt_config: benchmarks/brokenarxiv_1026/prompts/default.yaml
+  num_repeats: 1
+model_server: policy_model
+canonical_split: train
+standard_prompt_config: benchmarks/brokenarxiv_1026/prompts/default.yaml
+adopted_from:
+  source: https://huggingface.co/datasets/MathArena/brokenarxiv-1026
+  ref: d4ebead63bc11a66491edbd27c1b2b8c3b9986c3  # pragma: allowlist secret
+  reconciled: '2026-12-09'
+lifecycle: active
