@@ -1,14 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-name: shellbench/codex
+name: shellbench
 version: 0.1.0
 experimental: true
 kind: benchmark
 integration_profile: custom-gym-agent-loop
 domain: agent
 description: The 20 public ShellBench tasks (everyday agentic workflows such as file management, inbox triage,
-  billing calculations and form-filling) in their Harbor task folders, run by Codex agent sessions through
-  the Harbor environment server and graded by each task's own tests.
+  billing calculations and form-filling) in their Harbor task folders, run through the Harbor
+  environment server and graded by each task's own tests.
 modality:
 - text
 licensing: Apache-2.0
@@ -49,7 +49,7 @@ reward:
   - 1.0
   higher_is_better: true
 determinism: unknown
-config_path: ../codex.yaml
+config_path: codex.yaml
 harbor_target: shellbench
 resources_server: null
 agent_server: codex_agent

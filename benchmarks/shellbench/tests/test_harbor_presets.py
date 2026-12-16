@@ -15,7 +15,7 @@ import nemo_gym.cli.eval as cli_eval
 from nemo_gym.config import GlobalConfigDictParser
 from nemo_gym.data.tasks.harbor import load_task
 from nemo_gym.data.tasks.harbor.prepare import PreparedTaskset, build_run, harbor_benchmark
-from nemo_gym.environment.manifest import load_manifest
+from nemo_gym.environment import load_manifest
 from tests.unit_tests.data.tasks.harbor.harbor_build_helpers import PULL_DOCKERFILE, write_task
 
 
@@ -50,13 +50,12 @@ def test_preset_runs_the_entry_with_its_harness(preset: str, harness: str) -> No
     assert (benchmark.agent.instance_name, benchmark.agent.impl_name) == (harness, harness)
 
 
-@pytest.mark.parametrize(("preset", "harness"), PRESETS)
-def test_manifest_names_its_preset(preset: str, harness: str) -> None:
-    manifest = load_manifest(BENCHMARK_DIR / preset / "manifest.yaml")
-    assert manifest.name == f"shellbench/{preset}"
-    assert (BENCHMARK_DIR / preset / manifest.config_path).resolve() == BENCHMARK_DIR / f"{preset}.yaml"
+def test_entry_manifest_runs_the_codex_preset() -> None:
+    manifest = load_manifest(BENCHMARK_DIR / "manifest.yaml")
+    assert manifest.name == "shellbench"
+    assert (BENCHMARK_DIR / manifest.config_path).resolve() == BENCHMARK_DIR / "codex.yaml"
     assert manifest.harbor_target == "shellbench"
-    assert manifest.agent_server == harness
+    assert manifest.agent_server == "codex_agent"
 
 
 @pytest.mark.parametrize(("preset", "_harness"), PRESETS)
