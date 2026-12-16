@@ -89,7 +89,7 @@ from nemo_gym.trajectory import (
     ToolCallObservation,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from responses_api_agents.langchain_deepagents_agent.responses_chat_model import is_context_limit
+from responses_api_agents.langchain_deepagents_agent.responses_chat_model import is_context_limit, to_gym_input
 from responses_api_agents.langchain_deepagents_agent.responses_langchain_bridge import (
     GymResponsesChatModel,
     to_langchain,
@@ -120,6 +120,7 @@ _SANDBOX_OUTCOMES = {
     "completed": "completed",
     "max_iterations": "completed",
     "context_limit": "completed",
+    "output_limit": "completed",
     "failed": "failed",
     "wall_time": "timeout",
     "cancelled": "cancelled",
@@ -308,24 +309,32 @@ def _unreported_outcome(session: SandboxSession) -> str:
     return "oom" if session.execution_oom is not None else "unknown"
 
 
-def _tool_calls(messages: list[dict[str, Any]], invocation_id: str) -> list[ToolCallObservation]:
-    """The tool calls in the messages a run added, each with the status of its result, or unknown without one."""
+def _tool_calls(
+    messages: list[dict[str, Any]], invocation_id: str
+) -> tuple[list[ToolCallObservation], list[dict[str, Any]]]:
+    """The tool calls in the messages a run added, and those messages as the invocation's conversation.
+
+    A call has the status of its result, or is incomplete without one. The conversation carries each call's
+    request and result, which is where a tool call's arguments and output are read from.
+    """
     statuses: dict[str, str] = {}
     calls: list[tuple[str, str]] = []
-    for message in messages_from_dict(messages):
+    added = messages_from_dict(messages)
+    for message in added:
         if isinstance(message, AIMessage):
             calls.extend((call["id"], call["name"]) for call in message.tool_calls if call.get("id"))
         elif isinstance(message, ToolMessage):
             statuses[message.tool_call_id] = "failed" if message.status == "error" else "completed"
-    return [
+    tools = [
         ToolCallObservation(
             invocation_id=invocation_id,
             tool_call_id=call_id,
             tool_name=name,
-            status=statuses.get(call_id, "unknown"),
+            status=statuses.get(call_id, "incomplete"),
         )
         for call_id, name in calls
     ]
+    return tools, to_gym_input(added)
 
 
 def _model_error_type(output: Mapping[str, Any]) -> Optional[str]:
@@ -536,6 +545,7 @@ class DeepAgentsAgent(SimpleAgent):
         as ``x-session-id`` with every model call. Its model calls are the responses that returned, a subagent's
         among them: the graph does not say which of its agents made a call. Its tool calls are the main agent's,
         read from the messages of the run, without timing; a subagent's own tool calls are not in those messages.
+        Those messages are also the invocation's conversation, so each tool call keeps its request and its output.
         """
         output = state.session.artifacts or {}
         ending = output.get("stop_reason") or output.get("status")
@@ -559,24 +569,30 @@ class DeepAgentsAgent(SimpleAgent):
         if isinstance(response_ids, list):
             status = output.get("status")
             invocation_id = state.request.episode_id.capture_key
+            invocation = AgentInvocation(
+                invocation_id=invocation_id,
+                status=status if status in ("completed", "failed", "incomplete") else "unknown",
+                stop_reason=output.get("stop_reason"),
+                # Every call goes to the configured Model Server, so a response ID identifies the call.
+                model_calls=[
+                    ModelCallRef(model_ref=self.config.model_server, response_id=response_id)
+                    for response_id in response_ids
+                    if isinstance(response_id, str) and response_id
+                ],
+            )
             try:
-                records.extend(_tool_calls(output.get("messages") or [], invocation_id))
+                tools, conversation = _tool_calls(output.get("messages") or [], invocation_id)
+                # Validated here, so messages the record cannot hold cost the conversation and not the invocation.
+                with_conversation = AgentInvocation.model_validate(
+                    invocation.model_dump() | {"conversation": conversation}
+                )
             except Exception as error:
                 LOG.exception("failed to read the tool calls of a DeepAgents run")
                 gaps.append(ObservationGap(code="agent_transcript_unavailable", detail=type(error).__name__))
-            records.append(
-                AgentInvocation(
-                    invocation_id=invocation_id,
-                    status=status if status in ("completed", "failed", "incomplete") else "unknown",
-                    stop_reason=output.get("stop_reason"),
-                    # Every call goes to the configured Model Server, so a response ID identifies the call.
-                    model_calls=[
-                        ModelCallRef(model_ref=self.config.model_server, response_id=response_id)
-                        for response_id in response_ids
-                        if isinstance(response_id, str) and response_id
-                    ],
-                )
-            )
+            else:
+                records.extend(tools)
+                invocation = with_conversation
+            records.append(invocation)
         else:
             # No report, or one without the calls of the run: the captured calls have no owner.
             gaps.append(ObservationGap(code="model_call_ownership_unavailable"))

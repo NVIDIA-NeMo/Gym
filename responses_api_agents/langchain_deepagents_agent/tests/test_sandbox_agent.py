@@ -713,14 +713,59 @@ def test_a_report_names_the_invocation_with_its_model_calls_and_tool_calls():
         ("policy_model", "resp_1"),
         ("policy_model", "resp_3"),
     ]
-    # The call the deadline cut has no result, so its status is unknown.
+    # The call the deadline cut has no result, so it is incomplete.
     assert [(tool.tool_call_id, tool.tool_name, tool.status) for tool in by_kind["tool_call"]] == [
         ("c1", "execute", "completed"),
         ("c2", "task", "failed"),
-        ("c3", "execute", "unknown"),
+        ("c3", "execute", "incomplete"),
     ]
     assert {tool.invocation_id for tool in by_kind["tool_call"]} == {_EPISODE.capture_key}
+    # The conversation keeps each call's request, with its arguments, and each result that came back.
+    assert [
+        (item.call_id, item.name, json.loads(item.arguments))
+        for item in invocation.conversation
+        if item.type == "function_call"
+    ] == [
+        ("c1", "execute", {"command": "ls"}),
+        ("c2", "task", {"description": "look"}),
+        ("c3", "execute", {"command": "make"}),
+    ]
+    assert [
+        (item.call_id, item.output) for item in invocation.conversation if item.type == "function_call_output"
+    ] == [
+        ("c1", "a.txt"),
+        ("c2", "no such agent"),
+    ]
     assert [gap.code for gap in bundle.gaps] == ["tool_timing_unavailable", "subagent_hierarchy_unavailable"]
+
+
+def test_a_report_whose_messages_cannot_be_read_keeps_the_invocation_and_names_the_gap():
+    report = {
+        "status": "completed",
+        "messages": [{"type": "no-such-message", "data": {}}],
+        "model_response_ids": ["r"],
+    }
+    session = SimpleNamespace(artifacts=report, launch_started=True, execution_oom=None)
+    state = SimpleNamespace(session=session, sandbox_provider="local", sandbox_id="sb", request=_seed())
+
+    bundle = _agent()._observations(state)
+
+    [invocation] = [record for record in bundle.records if record.kind == "agent_invocation"]
+    assert (invocation.status, invocation.conversation) == ("completed", [])
+    assert [ref.response_id for ref in invocation.model_calls] == ["r"]
+    assert not [record for record in bundle.records if record.kind == "tool_call"]
+    assert "agent_transcript_unavailable" in [gap.code for gap in bundle.gaps]
+
+
+@pytest.mark.parametrize("stop_reason", ["max_iterations", "context_limit", "output_limit"])
+def test_a_run_that_ended_on_a_limit_of_the_model_left_its_sandbox_completed(stop_reason):
+    report = {"status": "incomplete", "stop_reason": stop_reason, "messages": [], "model_response_ids": []}
+    session = SimpleNamespace(artifacts=report, launch_started=True, execution_oom=None)
+    state = SimpleNamespace(session=session, sandbox_provider="local", sandbox_id="sb", request=_seed())
+
+    [sandbox] = [record for record in _agent()._observations(state).records if record.kind == "sandbox"]
+
+    assert sandbox.outcome == "completed"
 
 
 def test_a_runner_stopped_by_something_other_than_its_supervisor_is_a_run_error():

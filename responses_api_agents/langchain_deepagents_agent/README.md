@@ -206,7 +206,10 @@ not list this agent yet, so start its servers with `--allow-unsupported-pairing`
 - **Close** stops the graph through the supervisor, then disconnects from a borrowed sandbox without stopping it:
   the resources server that lent it stops it after `/verify`. The observation bundle has a `sandbox` record whose
   outcome says how the run ended (`completed`, `failed`, `timeout` or `cancelled`; `oom` or `unknown` for a run that
-  left no report after it launched), and the same two gaps as the in-process agent.
+  left no report after it launched), and the same two gaps as the in-process agent. A run that ended on a limit of
+  the model (iterations, context, output) left its sandbox `completed`. The invocation record carries the messages
+  the run added as its conversation, so each of the main agent's tool calls keeps its request, with the arguments,
+  and its output; a call whose result never came is `incomplete`.
 - **Usage** is the sum over the run's model calls when every call returned usage; otherwise it is unknown.
 
 ## Tool ownership: agent vs. resources server
