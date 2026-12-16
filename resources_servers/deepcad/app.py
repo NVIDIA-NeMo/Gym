@@ -45,6 +45,29 @@ HERE = Path(__file__).resolve().parent
 # Generated code never needs the network. Without a policy of its own, an OpenSandbox sandbox gets the provider's
 # default rule, which can still reach the run's model servers (``model_only``) or send no policy (``inherit``).
 NO_EGRESS = {"defaultAction": "deny", "egress": []}
+# OpenSandbox's command service (execd) listens on this port inside every sandbox. The OpenSandbox client uses the
+# same fixed port (``opensandbox.constants.DEFAULT_EXECD_PORT``).
+EXEC_SERVICE_PORT = 44772
+# Runs as the grading user before the program. The service runs commands as the image's default user, which is root
+# when sandbox_user is needed. A deployment that requires its per-sandbox token answers 401 or 403. No answer means
+# no such service. Proxies are skipped, so the request stays on loopback.
+EXEC_SERVICE_PROBE = """
+import json, sys, urllib.error, urllib.request
+
+request = urllib.request.Request(
+    f"http://127.0.0.1:{int(sys.argv[1])}/command",
+    data=json.dumps({"command": "true", "background": True}).encode(),
+    headers={"Content-Type": "application/json"},
+)
+try:
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=5) as reply:
+        status = reply.status
+except urllib.error.HTTPError as error:
+    status = error.code
+except OSError:
+    status = 0
+print(json.dumps({"status": status}))
+"""
 
 
 class RewardWeights(BaseModel):
@@ -157,6 +180,10 @@ def assistant_text(body: BaseVerifyRequest) -> str:
     if not messages:
         return ""
     return "\n".join(part.text for part in messages[-1].content if part.type == "output_text")
+
+
+class _ConfigurationError(RuntimeError):
+    """A setup error that is the same on every attempt, so the sample is masked at once, with no retry."""
 
 
 def _error_detail(result: SandboxExecResult) -> str:
@@ -306,22 +333,29 @@ class DeepCADResourcesServer(SimpleResourcesServer):
         except Exception:
             reason = None
         if reason:
-            LOGGER.warning("DeepCAD configuration error: %s", reason)
-            return {
-                "reward": 0.0,
-                "mask_sample": True,
-                "evaluation_completed": False,
-                "failure_kind": PROVIDER_UNAVAILABLE,
-                "failure_reason": reason,
-            }
+            return self._configuration_mask(reason)
         # Regrade the same submission; never request another policy sample on an infrastructure failure.
         for attempt in range(self.config.inconclusive_verification_retries + 1):
-            result = await self._evaluate_once(code, reference_step, view_mode=view_mode)
+            try:
+                result = await self._evaluate_once(code, reference_step, view_mode=view_mode)
+            except _ConfigurationError as exc:
+                return self._configuration_mask(str(exc))
             if result.get("evaluation_completed", True):
                 return result
             if attempt < self.config.inconclusive_verification_retries:
                 await asyncio.sleep(min(2**attempt, 4))
         return result
+
+    @staticmethod
+    def _configuration_mask(reason: str) -> dict[str, Any]:
+        LOGGER.warning("DeepCAD configuration error: %s", reason)
+        return {
+            "reward": 0.0,
+            "mask_sample": True,
+            "evaluation_completed": False,
+            "failure_kind": PROVIDER_UNAVAILABLE,
+            "failure_reason": reason,
+        }
 
     async def _evaluate_once(self, code: str, reference_step: str, *, view_mode: str = "axis") -> dict[str, Any]:
         root = Path(self.config.reference_root).expanduser().resolve()
@@ -396,6 +430,28 @@ class DeepCADResourcesServer(SimpleResourcesServer):
                             f"Sandbox image cannot import CadQuery or already has /sandbox/prediction.step{detail}"
                         )
                     if as_user:
+                        # If the command service runs a command for the grading user, the program can get root and
+                        # replace the sealed STEP before the download. No grade from such a deployment holds.
+                        service = await sandbox.exec(
+                            f"{python} -I -c {shlex.quote(EXEC_SERVICE_PROBE)} {EXEC_SERVICE_PORT}",
+                            timeout_s=30,
+                            **as_user,
+                        )
+                        if service.return_code or service.error_type:
+                            raise RuntimeError(f"Sandbox command service check failed{_error_detail(service)}")
+                        answer = (service.stdout or "").strip().splitlines()
+                        try:
+                            status = int(json.loads(answer[-1] if answer else "")["status"])
+                        except (ValueError, KeyError, TypeError) as exc:
+                            raise RuntimeError(f"Sandbox command service check gave no status: {exc}") from exc
+                        if 200 <= status < 300:
+                            raise _ConfigurationError(
+                                f"The sandbox command service on port {EXEC_SERVICE_PORT} runs commands for "
+                                f"sandbox_user {self.config.sandbox_user}, so the program can get root and replace the "
+                                "sealed STEP. The deployment must require its per-sandbox token"
+                            )
+                        if status not in (0, 401, 403):
+                            raise RuntimeError(f"Sandbox command service answered sandbox_user with HTTP {status}")
                         # The seal step switches to root. If only that switch fails, a failure found there masks
                         # only the answers that reach it, so the mean is biased. Checking it here masks every row.
                         switch = await sandbox.exec("true", user="root", env={"HOME": "/root"}, timeout_s=30)
@@ -476,6 +532,8 @@ class DeepCADResourcesServer(SimpleResourcesServer):
                 failure_kind = VERIFIER_ERROR
                 scored = await self._score(prediction, reference, view_mode=view_mode, artifact_dir=None)
                 return scored
+        except _ConfigurationError:
+            raise
         except Exception as exc:
             LOGGER.exception("DeepCAD infrastructure failure")
             return {

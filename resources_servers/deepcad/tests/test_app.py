@@ -2,14 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import http.server
 import json
 import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -21,6 +24,8 @@ from nemo_gym.core import PROVIDER_UNAVAILABLE, VERIFIER_ERROR
 from nemo_gym.sandbox.providers.base import SandboxExecResult
 from nemo_gym.server_runtime.base_server import ServerClient
 from resources_servers.deepcad.app import (
+    EXEC_SERVICE_PORT,
+    EXEC_SERVICE_PROBE,
     DeepCADResourcesServer,
     DeepCADResourcesServerConfig,
     DeepCADVerifyRequest,
@@ -252,6 +257,7 @@ async def test_opensandbox_grading_runs_code_unprivileged_without_egress(server:
     sandbox.download.side_effect = write_sealed_step
     sandbox.exec.side_effect = [
         SandboxExecResult("", "", 0),
+        SandboxExecResult('{"status": 0}', "", 0),
         SandboxExecResult("", "", 0),
         SandboxExecResult("", "", 0),
         SandboxExecResult("100", "", 0),
@@ -265,9 +271,10 @@ async def test_opensandbox_grading_runs_code_unprivileged_without_egress(server:
             result = await server._evaluate("result=1", "box.step")
     assert result["reward"] == 0.82
     assert factory.call_args.args[1].provider_options == {"network_policy": {"defaultAction": "deny", "egress": []}}
-    probe, switch, execution, check, seal = sandbox.exec.call_args_list
+    probe, service, switch, execution, check, seal = sandbox.exec.call_args_list
     assert switch.args[0] == "true" and switch.kwargs["user"] == "root"
-    assert probe.kwargs["user"] == execution.kwargs["user"] == check.kwargs["user"] == "cad"
+    assert probe.kwargs["user"] == service.kwargs["user"] == execution.kwargs["user"] == check.kwargs["user"] == "cad"
+    assert service.args[0].endswith(f" {EXEC_SERVICE_PORT}") and " -I -c " in service.args[0]
     assert seal.kwargs["user"] == "root"
 
 
@@ -320,6 +327,7 @@ async def test_opensandbox_grading_by_name_runs_code_as_the_configured_user(serv
     sandbox.download.side_effect = write_sealed_step
     sandbox.exec.side_effect = [
         SandboxExecResult("", "", 0),
+        SandboxExecResult('{"status": 0}', "", 0),
         SandboxExecResult("", "", 0),
         SandboxExecResult("", "", 0),
         SandboxExecResult("100", "", 0),
@@ -333,9 +341,10 @@ async def test_opensandbox_grading_by_name_runs_code_as_the_configured_user(serv
             result = await server._evaluate("result=1", "box.step")
     assert result["reward"] == 0.82
     assert factory.call_args.args[1].provider_options == {"network_policy": {"defaultAction": "deny", "egress": []}}
-    probe, switch, execution, check, seal = sandbox.exec.call_args_list
+    probe, service, switch, execution, check, seal = sandbox.exec.call_args_list
     assert switch.args[0] == "true" and switch.kwargs["user"] == "root"
-    assert probe.kwargs["user"] == execution.kwargs["user"] == check.kwargs["user"] == "builder"
+    assert probe.kwargs["user"] == service.kwargs["user"] == execution.kwargs["user"] == "builder"
+    assert check.kwargs["user"] == "builder"
     assert seal.kwargs["user"] == "root"
     assert 'test "$(id -u)" -ne 0' in probe.args[0] and ": > /sandbox/run.log" in probe.args[0]
     assert "test ! -e /sandbox/prediction.step && test ! -L /sandbox/prediction.step" in probe.args[0]
@@ -423,9 +432,11 @@ async def test_sandbox_user_setup_errors_are_masked_not_scored(
     server.config.sandbox_provider = {"opensandbox": {}}
     server.config.sandbox_user = "cad"
     server.config.sandbox_python = str(python)
-    # The probe and the program run for real. The artifact check and the seal are canned.
+    # The probe and the program run for real. The command service check, the switch to root, the artifact check and
+    # the seal are canned.
     canned = [
         None,
+        SandboxExecResult('{"status": 0}', "", 0),
         SandboxExecResult("", "", 0),
         None,
         SandboxExecResult("100", "", 0),
@@ -458,7 +469,7 @@ async def test_sandbox_user_setup_errors_are_masked_not_scored(
         assert sandbox.exec.await_count == 1
     else:
         assert result["reward"] == 0.82 and not result.get("mask_sample", False)
-        assert sandbox.exec.await_count == 5
+        assert sandbox.exec.await_count == 6
 
 
 @pytest.mark.asyncio
@@ -920,15 +931,15 @@ async def test_a_failed_switch_to_root_masks_the_sample_before_the_program_runs(
     server.config.inconclusive_verification_retries = 0
     server.config.sandbox_provider = {"opensandbox": {}}
     server.config.sandbox_user = "cad"
-    sandbox, context = _sealed_sandbox(SandboxExecResult("", "", 0), switch)
+    sandbox, context = _sealed_sandbox(SandboxExecResult("", "", 0), SandboxExecResult('{"status": 0}', "", 0), switch)
     with patch("resources_servers.deepcad.app.AsyncSandbox", return_value=context):
         result = await server._evaluate("result=1", "box.step")
     assert result["mask_sample"] and result["failure_kind"] == PROVIDER_UNAVAILABLE
     assert "switch to root" in result["failure_reason"]
     if switch.stderr:
         assert result["failure_reason"].endswith(switch.stderr)
-    probe, root = sandbox.exec.call_args_list
-    assert probe.kwargs["user"] == "cad"
+    probe, service, root = sandbox.exec.call_args_list
+    assert probe.kwargs["user"] == service.kwargs["user"] == "cad"
     assert root.args[0] == "true" and root.kwargs["user"] == "root"
 
 
@@ -966,3 +977,133 @@ async def test_the_seal_reply_is_read_from_the_last_line(server):
         result = await server._evaluate("result=1", "box.step")
     assert result["reward"] == 0.82
     assert sandbox.download.await_args.args[0] == "/tmp/deepcad-sealed-test/prediction.step"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [200, 202])
+async def test_an_open_command_service_masks_the_sample_before_the_program_runs(server, status):
+    # The command service runs commands as root. If it runs one for the grading user, the program can get root and
+    # replace the sealed STEP, so the sample is masked. The answer is the same on every attempt, so there is no retry.
+    assert server.config.inconclusive_verification_retries > 0
+    server.config.sandbox_provider = {"opensandbox": {}}
+    server.config.sandbox_user = "cad"
+    sandbox, context = _sealed_sandbox(
+        SandboxExecResult("", "", 0), SandboxExecResult(f'Loading\n{{"status": {status}}}\n', "", 0)
+    )
+    with (
+        patch("resources_servers.deepcad.app.AsyncSandbox", return_value=context) as factory,
+        patch("resources_servers.deepcad.app.asyncio.sleep", new_callable=AsyncMock) as sleep,
+    ):
+        result = await server._evaluate("result=1", "box.step")
+    assert result["mask_sample"] and result["failure_kind"] == PROVIDER_UNAVAILABLE
+    assert result["evaluation_completed"] is False
+    assert "command service" in result["failure_reason"] and "per-sandbox token" in result["failure_reason"]
+    factory.assert_called_once()
+    sleep.assert_not_awaited()
+    # The program never ran.
+    probe, service = sandbox.exec.call_args_list
+    assert service.kwargs["user"] == "cad"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [0, 401, 403], ids=["no-service", "unauthorized", "forbidden"])
+async def test_a_command_service_that_refuses_or_is_absent_lets_grading_go_on(server, status):
+    server.config.inconclusive_verification_retries = 0
+    server.config.sandbox_provider = {"opensandbox": {}}
+    server.config.sandbox_user = "cad"
+    sandbox, context = _sealed_sandbox(
+        SandboxExecResult("", "", 0),
+        SandboxExecResult(json.dumps({"status": status}), "", 0),
+        SandboxExecResult("", "", 0),
+        SandboxExecResult("", "", 0),
+        SandboxExecResult("10", "", 0),
+        SandboxExecResult('{"path":"/tmp/deepcad-sealed-test/prediction.step"}', "", 0),
+    )
+    sandbox.download.side_effect = write_sealed_step
+    with (
+        patch("resources_servers.deepcad.app.AsyncSandbox", return_value=context),
+        patch.object(DeepCADResourcesServer, "_score", AsyncMock(return_value={"reward": 0.82})),
+    ):
+        result = await server._evaluate("result=1", "box.step")
+    assert result["reward"] == 0.82 and not result.get("mask_sample", False)
+    assert sandbox.exec.await_count == 6
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "service, reason",
+    [
+        (SandboxExecResult('{"status": 404}', "", 0), "HTTP 404"),
+        (SandboxExecResult('{"status": 500}', "", 0), "HTTP 500"),
+        (
+            SandboxExecResult("", "Traceback (most recent call last):\nBadStatusLine: x", 1),
+            "check failed: Traceback (most recent call last): BadStatusLine: x",
+        ),
+        (SandboxExecResult("", "", 0), "gave no status: Expecting value"),
+        (SandboxExecResult('{"state": "ok"}', "", 0), "gave no status: 'status'"),
+        (SandboxExecResult("", "", 0, "runtime"), "command service check failed"),
+    ],
+    ids=["not-found", "server-error", "check-crashed", "no-reply", "no-status", "runtime"],
+)
+async def test_an_unexpected_command_service_answer_is_retried_then_masked(server, service, reason):
+    # Only a refusal or no service lets grading go on. Any other answer is an infrastructure failure.
+    server.config.inconclusive_verification_retries = 1
+    server.config.sandbox_provider = {"opensandbox": {}}
+    server.config.sandbox_user = "cad"
+    sandboxes = [_sealed_sandbox(SandboxExecResult("", "", 0), service) for _ in range(2)]
+    with (
+        patch("resources_servers.deepcad.app.AsyncSandbox", side_effect=[context for _, context in sandboxes]),
+        patch("resources_servers.deepcad.app.asyncio.sleep", new_callable=AsyncMock) as sleep,
+    ):
+        result = await server._evaluate("result=1", "box.step")
+    assert result["mask_sample"] and result["failure_kind"] == PROVIDER_UNAVAILABLE
+    assert result["evaluation_completed"] is False
+    assert "command service" in result["failure_reason"] and reason in result["failure_reason"]
+    sleep.assert_awaited_once()
+    assert [sandbox.exec.await_count for sandbox, _ in sandboxes] == [2, 2]
+
+
+class _CommandService(http.server.BaseHTTPRequestHandler):
+    status = 200
+    requests: list[tuple[str, dict]] = []
+
+    def do_POST(self) -> None:
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        type(self).requests.append((self.path, body))
+        self.send_response(type(self).status)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *args) -> None:
+        pass
+
+
+@pytest.mark.parametrize("status", [200, 401, 403, None], ids=["open", "unauthorized", "forbidden", "no-service"])
+def test_the_command_service_check_reports_what_the_service_answers(status):
+    # The check runs for real against a local service on a free port.
+    if status is None:
+        with socket.socket() as free:
+            free.bind(("127.0.0.1", 0))
+            port = free.getsockname()[1]
+        service = None
+    else:
+        handler = type("Handler", (_CommandService,), {"status": status, "requests": []})
+        service = http.server.HTTPServer(("127.0.0.1", 0), handler)
+        port = service.server_address[1]
+        threading.Thread(target=service.serve_forever, daemon=True).start()
+    try:
+        done = subprocess.run(
+            [sys.executable, "-I", "-c", EXEC_SERVICE_PROBE, str(port)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env={**os.environ, "http_proxy": "http://127.0.0.1:9", "HTTP_PROXY": "http://127.0.0.1:9"},
+        )
+    finally:
+        if service is not None:
+            service.shutdown()
+            service.server_close()
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout.strip().splitlines()[-1]) == {"status": status or 0}
+    if service is not None:
+        assert handler.requests == [("/command", {"command": "true", "background": True})]
