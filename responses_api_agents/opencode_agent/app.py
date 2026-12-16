@@ -132,6 +132,7 @@ from responses_api_agents.opencode_agent.artifacts import (
     parse_opencode_session,
 )
 from responses_api_agents.opencode_agent.continuation import (
+    CONTEXT_OVERFLOW_ERROR,
     OpenCodeRunOutcome,
     classify_opencode_run,
     opencode_error_event_error,
@@ -205,7 +206,6 @@ _RESTORED_CHECK_ATTEMPTS = 3
 _RESTORED_CHECK_RETRY_DELAY_S = 2.0
 # A relaunch needs at least this much of the activation's budget; with less, the stopped launch is the last.
 _MIN_RELAUNCH_BUDGET_S = 1.0
-_CONTEXT_OVERFLOW_ERROR = "ContextOverflowError"
 _ABORTED_MESSAGE_ERROR = "MessageAbortedError"
 # Sandbox-session plugin that drops max_tokens from the session provider's requests.
 _REMAINING_CONTEXT_PLUGIN = "remaining_context.mjs"
@@ -1009,8 +1009,10 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     # Sandbox sessions: sent as chat `reasoning_effort` on every request (the model's reasoningEffort
     # option), e.g. "max". None sends none.
     reasoning_effort: Optional[str] = None
-    # Sandbox sessions: the assistant-message field that replays each turn's reasoning to the model.
-    interleaved_reasoning_field: str = "reasoning_content"
+    # The assistant-message field in which OpenCode replays each turn's reasoning. None sets no field: by default
+    # (`separate_reasoning_in_chat_replies: false`), Gym's vllm_model serves reasoning inline in content, so OpenCode
+    # would replay that field empty.
+    interleaved_reasoning_field: str | None = "reasoning_content"
     # Sandbox sessions: "remaining_context" sends no max_tokens, so the endpoint chooses the output
     # budget from the context left; "fixed" caps every call at max_output_tokens.
     output_token_policy: Literal["fixed", "remaining_context"] = "fixed"
@@ -1093,7 +1095,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         accepts exit 0 too. A launch that ``reprompted`` a saved conversation ran ``reprompt_opencode.sh``, which
         exits 0 once the server answered.
         """
-        finishes = {_API_ERROR: None, _CONTEXT_OVERFLOW_ERROR: "error"}
+        finishes = {_API_ERROR: None, CONTEXT_OVERFLOW_ERROR: "error"}
         error = native_result.get("error") or {}
         name = error.get("name")
         if _model_request_status(error) is not None:
@@ -1104,7 +1106,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             and (
                 cleanup["return_code"] == 0
                 if reprompted
-                else cleanup["return_code"] == 1 or (cleanup["return_code"] == 0 and name == _CONTEXT_OVERFLOW_ERROR)
+                else cleanup["return_code"] == 1 or (cleanup["return_code"] == 0 and name == CONTEXT_OVERFLOW_ERROR)
             )
             and not cleanup["timed_out"]
             and not cleanup["error"]
@@ -1128,7 +1130,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         if native_result.get("incomplete_reason") == "max_output_tokens":
             return AgentOutcome(failure_kind=MODEL_OUTPUT_LIMIT)
         error = native_result.get("error") or {}
-        if error.get("name") == _CONTEXT_OVERFLOW_ERROR:
+        if error.get("name") == CONTEXT_OVERFLOW_ERROR:
             return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
         status = _model_request_status(error)
         if status is not None:
@@ -1235,7 +1237,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 {"baseURL": self._resolve_model_base_url(rollout_id), "apiKey": "EMPTY"}  # pragma: allowlist secret
             )
             model = nemo.setdefault("models", {}).get(self.config.model, {})
-            model.setdefault("interleaved", {"field": "reasoning_content"})
+            if self.config.interleaved_reasoning_field is not None:
+                model.setdefault("interleaved", {"field": self.config.interleaved_reasoning_field})
             self._deep_merge(
                 model,
                 {
@@ -1436,7 +1439,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         native_result = last_assistant_message(db_path)
         cleanup = {"return_code": return_code, "timed_out": False, "error": None}
         if self._reported_model_error(native_result, cleanup):
-            if native_result["error"]["name"] == _CONTEXT_OVERFLOW_ERROR:
+            if native_result["error"]["name"] == CONTEXT_OVERFLOW_ERROR:
                 return _LocalRunFailure("incomplete", "context_limit", None, native_result)
             return _LocalRunFailure(
                 "failed", "provider_error", _provider_error_message(native_result["error"]), native_result
@@ -3521,7 +3524,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         base_url = self.resolve_model_base_url(self.config.model_server.name, state.request.episode_id.capture_key)
         # The Gym model server substitutes its own model; the ID OpenCode sends selects its model-family prompts.
         model_id = self.config.sandbox_model_id
-        model: dict[str, Any] = {"interleaved": {"field": self.config.interleaved_reasoning_field}}
+        model: dict[str, Any] = {}
+        if self.config.interleaved_reasoning_field is not None:
+            model["interleaved"] = {"field": self.config.interleaved_reasoning_field}
         if model_id != "dummy_model":
             model["reasoning"] = self.config.thinking
         if self.config.declare_model_limits:
@@ -3830,7 +3835,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             and failure is None
             and self._reported_model_error(native_result, result, reprompted=state.reprompted_conversation)
         )
-        context_limit = reported_error and (native_result.get("error") or {}).get("name") == _CONTEXT_OVERFLOW_ERROR
+        context_limit = reported_error and (native_result.get("error") or {}).get("name") == CONTEXT_OVERFLOW_ERROR
         runtime = state.runtime_info
         if runtime is None and not stopped_empty:
             observations.gaps.append(ObservationGap(code="runtime_info_unavailable"))
