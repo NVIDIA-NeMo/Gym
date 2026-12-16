@@ -869,26 +869,35 @@ def test_vllm_dependency_verification_checks_loaded_nccl(vllm_builder, monkeypat
         assert get_version.restype == ctypes.c_int
 
 
-def test_nemo_rl_build_pins_refit_dependencies(monkeypatch, tmp_path):
+@pytest.mark.parametrize("recipe,nccl_version", [("nemo_rl", "2.32.3"), ("nemo_rl_aga", "2.32.6")])
+def test_nemo_rl_build_pins_refit_dependencies(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, recipe: str, nccl_version: str
+) -> None:
+    monkeypatch.chdir(ROOT)
     monkeypatch.setenv("PWD", str(ROOT))
     monkeypatch.setattr(
         sys,
         "argv",
         [
             "test",
-            f"+config_paths=[{ROOT / BENCHMARK / 'build_container_configs/nemo_rl.yaml'}]",
+            f"+config_paths=[{ROOT / BENCHMARK / 'build_container_configs' / f'{recipe}.yaml'}]",
             f"++input_container_fpath={tmp_path / 'base.sqsh'}",
             f"++output_container_fpath={tmp_path / 'built.sqsh'}",
         ],
     )
     config = GlobalConfigDictParser().parse(GlobalConfigDictParserConfig(skip_load_from_dotenv=True))
     resolved = BuildContainerConfig.model_validate(config)
-    assert resolved.vllm.dependency_overrides == ["nvidia-nccl-cu13==2.32.3", "nccl4py==0.5.0"]
+    assert resolved.vllm.dependency_overrides == [f"nvidia-nccl-cu13=={nccl_version}", "nccl4py==0.5.0"]
+    assert resolved.vllm.dependency_excludes == ["flashinfer-python", "flashinfer-cubin", "flashinfer-jit-cache"]
     assert resolved.python_executable.endswith("VllmAsyncGenerationWorker/bin/python")
     assert resolved.vllm.repo == "https://github.com/bxyu-nvidia/vllm.git"
     assert resolved.flashinfer is not None
+    assert resolved.vllm.branch == "bxyu/v0.32.0-nt4-optim"
+    assert resolved.flashinfer.branch == "bxyu/v0.7.0.post1-nt4-optim"
+    assert resolved.vllm.commit is None and resolved.flashinfer.commit is None
     assert resolved.mooncake is not None
     assert resolved.vllm_router is not None
+    assert resolved.gym is None
     assert resolved.warmup is None
     assert resolved.run is None
 
@@ -1584,16 +1593,19 @@ def test_warmup_rejects_invalid_or_managed_env(key):
         WarmupConfig(env={key: "value"})
 
 
-def test_sota_example_builds_dwdp_and_reuses_pool_layout(monkeypatch):
+def test_sota_example_builds_dwdp_and_reuses_pool_layout(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(ROOT)
     monkeypatch.setenv("PWD", str(ROOT))
     monkeypatch.setattr(
         sys, "argv", ["test", f"+config_paths=[{ROOT / BENCHMARK / 'build_container_configs/current_sota.yaml'}]"]
     )
     config = GlobalConfigDictParser().parse(GlobalConfigDictParserConfig(skip_load_from_dotenv=True))
     resolved = BuildContainerConfig.model_validate(config)
-    assert resolved.vllm.branch == "bxyu/v0.32.0-dwdpnvfp4"
-    assert resolved.flashinfer.branch == "bxyu/v0.7.0.post1-dwdpnvfp4-optim"
-    assert resolved.flashinfer.invalidate_modules == ["trtllm_gen_routing"]
+    assert resolved.vllm.branch == "bxyu/v0.32.0-nt4-optim"
+    assert resolved.flashinfer.branch == "bxyu/v0.7.0.post1-nt4-optim"
+    assert resolved.vllm.commit is None and resolved.flashinfer.commit is None
+    assert resolved.flashinfer.invalidate_modules == ["trtllm_gen_routing", "fused_moe_trtllm_sm100*"]
+    assert resolved.vllm.dependency_excludes == ["flashinfer-python", "flashinfer-cubin", "flashinfer-jit-cache"]
     assert str(resolved.output_container_fpath).endswith("___current_sota.sqsh")
     for stage in (resolved.warmup, resolved.run):
         assert stage.env["VLLM_CONFIG"] == str(BENCHMARK / "vllm_configs/nemotron_3.5_super.sh")
@@ -1604,7 +1616,8 @@ def test_sota_example_builds_dwdp_and_reuses_pool_layout(monkeypatch):
     assert resolved.warmup.env["SBATCH_TIMELIMIT"] == "01:30:00"
 
 
-def test_sota_warmup_uses_shared_slurm_config(monkeypatch):
+def test_sota_warmup_uses_shared_slurm_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(ROOT)
     monkeypatch.setenv("PWD", str(ROOT))
     monkeypatch.setattr(
         sys, "argv", ["test", f"+config_paths=[{ROOT / BENCHMARK / 'build_container_configs/current_sota.yaml'}]"]
@@ -1613,7 +1626,8 @@ def test_sota_warmup_uses_shared_slurm_config(monkeypatch):
     resolved = BuildContainerConfig.model_validate(config)
     assert resolved.vllm is not None
     assert resolved.flashinfer is not None
-    assert resolved.warmup.env["NUM_PREFILL_NODES"] == 2
+    assert resolved.warmup.env["NUM_PREFILL_NODES"] == resolved.warmup.env["NUM_DECODE_NODES"] == 1
+    assert resolved.run.env["NUM_PREFILL_NODES"] == resolved.run.env["NUM_DECODE_NODES"] == 2
     assert resolved.slurm["account"] == "nemotron_rl_algo"
     assert resolved.slurm["partition"] == "batch"
     assert resolved.slurm["qos"] == "short"
@@ -1627,6 +1641,8 @@ def test_sota_warmup_uses_shared_slurm_config(monkeypatch):
     shared_env = dict(config.shared_run_warmup_env_vars)
     assert resolved.warmup.env == {
         **shared_env,
+        "NUM_PREFILL_NODES": 1,
+        "NUM_DECODE_NODES": 1,
         "ROUTER_WORKER_STARTUP_TIMEOUT_SECONDS": 3600,
         "SBATCH_TIMELIMIT": "01:30:00",
         "MAX_JOBS": 64,
@@ -1634,6 +1650,8 @@ def test_sota_warmup_uses_shared_slurm_config(monkeypatch):
     }
     assert resolved.run.env == {
         **shared_env,
+        "NUM_PREFILL_NODES": 2,
+        "NUM_DECODE_NODES": 2,
         "EXPERIMENT_NAME": "opencode_swe_verified/super_3.5_GA-BF16-p2d2",
         "SBATCH_TIMELIMIT": "01:15:00",
     }
@@ -1642,7 +1660,7 @@ def test_sota_warmup_uses_shared_slurm_config(monkeypatch):
         "responses_api_models/vllm_model/configs/vllm_model.yaml",
         "--config",
         "benchmarks/swebench/verified/opencode.yaml",
-        "++swebench_verified_opencode_sandboxed_agent.responses_api_agents.opencode_sandboxed_agent.sandbox_timeout=2700",
+        "++swebench_verified_opencode_agent.responses_api_agents.opencode_agent.timeout=2700",
         "++num_samples_in_parallel=null",
     ]
 

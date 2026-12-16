@@ -6,12 +6,13 @@ checkpoint. Override `shared_run_warmup_env_vars.MODEL` to move both together;
 the explicit `run.env.MODEL` interpolation prevents AGA's Super 3.5 model override
 from taking precedence.
 
-The recipe uses the vLLM and FlashInfer `-nt4-optim` branches and pins the v0.32
-wheel identity. `nt4_runtime.yaml` supplies the explicitly tested dependencies
-because FlashInfer is installed with `--no-deps`. The step-1 build probe also uses
-that dependency fragment, while retaining its original source pins and disabled
-warmup/run stages. The original `build_contract.json` remains a record of the
-starting sources, not a claim that those starting sources can serve NT4.
+The recipe inherits the vLLM and FlashInfer `-nt4-optim` branches, Gym, router,
+Mooncake, and the v0.32 wheel identity from `current_sota.yaml` through
+`current_sota_aga.yaml`. Builds resolve the latest pushed source branches while
+retaining the pinned CUDA/C++ wheel. `nemotron_4_super.yaml` supplies the explicitly
+tested dependencies because FlashInfer is installed with `--no-deps`. The original
+`build_contract.json` remains a record of the starting sources and tested runtime
+requirements; its source commits do not pin the serving recipe.
 
 The self-contained `nemotron_4_super.sh` consolidates the exp8 serving settings.
 `enable_multithread_load=false` selects the sequential, shard-aware safetensors
@@ -22,10 +23,11 @@ The four-node P2D2 recipe runs four independent TP1/DP1 DWDP4/Prims prefill
 engines per prefill node and one TP1×DP8/EP8 TRTLLM decode group across two nodes.
 It uses the Rust frontend, seven-token MTP, FP8 attention KV, FP32 recurrent
 state, shared-prefix caching, 128-token prefix matching, retention interval 0,
-NIXL, asynchronous Mooncake caching, and disk offload. ReplaySSM is disabled.
+NIXL, asynchronous Mooncake caching, and disk offload. Hidden-state-only ReplaySSM
+uses a 16-token buffer on both pools.
 Prefill disables drafting for batches of 1–1024 requests and disables graphs;
 decode uses FULL_DECODE_ONLY graphs through 2048 tokens. Both roles allow 256
-sequences, with GPU memory utilization 0.95. NT4 takes GDP geometry, the SDSA top-k of 2048, logit-space
+sequences, with GPU memory utilization 0.92. NT4 takes GDP geometry, the SDSA top-k of 2048, logit-space
 routing, and sequential MTP attention/MoE behavior from its checkpoint config.
 No dense-attention debug fallback or model math override is used. The supplied
 chat template and built-in `nemotron4_tool`/`nemotron4` parsers are retained,

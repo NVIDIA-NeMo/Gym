@@ -19,23 +19,34 @@ ROOT = Path(__file__).resolve().parents[3]
 BENCHMARK = ROOT / "benchmarks/nemotron_3.5_super"
 
 
-def test_nt4_build_overlay_matches_frozen_sources_and_cannot_start_a_model(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_nt4_build_recipe_inherits_sources_and_preserves_runtime_pins(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(ROOT)
     monkeypatch.setenv("PWD", str(ROOT))
     monkeypatch.setattr(
-        sys, "argv", ["test", f"+config_paths=[{BENCHMARK / 'build_container_configs/nt4_build_contract.yaml'}]"]
+        sys, "argv", ["test", f"+config_paths=[{BENCHMARK / 'build_container_configs/nemotron_4_super.yaml'}]"]
     )
     config = GlobalConfigDictParser().parse(GlobalConfigDictParserConfig(skip_load_from_dotenv=True))
     resolved = BuildContainerConfig.model_validate(config)
     contract = json.loads((BENCHMARK / "nt4_port/build_contract.json").read_text())
-    for name, source in contract["sources"].items():
+    sources = {
+        "gym": ("https://github.com/NVIDIA-NeMo/Gym", "bxyu/harness-benchmark-agnostic"),
+        "vllm": ("https://github.com/bxyu-nvidia/vllm.git", "bxyu/v0.32.0-nt4-optim"),
+        "flashinfer": ("https://github.com/bxyu-nvidia/flashinfer", "bxyu/v0.7.0.post1-nt4-optim"),
+        "vllm_router": ("https://github.com/bxyu-nvidia/router", "bxyu/nemo-rl-pd"),
+        "mooncake": ("https://github.com/bxyu-nvidia/Mooncake.git", "bxyu/v0.3.13.post1-rl"),
+    }
+    for name, (repo, branch) in sources.items():
         stage = getattr(resolved, name)
-        assert stage.repo == source["repo"]
-        assert stage.branch == source["branch"]
-        assert stage.commit == source["commit"]
+        assert stage is not None
+        assert stage.repo == repo
+        assert stage.branch == branch
+        assert stage.commit is None
+    assert resolved.vllm.precompiled_wheel_commit == contract["native_wheel"]["ref"]
     assert resolved.vllm.precompiled_wheel_sha == contract["native_wheel"]["commit"]
     assert resolved.vllm.dependency_overrides == contract["runtime_requirements"]
-    assert resolved.warmup is None and resolved.run is None
+    assert resolved.vllm.dependency_excludes == ["flashinfer-python", "flashinfer-cubin", "flashinfer-jit-cache"]
+    assert resolved.flashinfer.invalidate_modules == ["trtllm_gen_routing", "fused_moe_trtllm_sm100*"]
+    assert resolved.warmup is not None and resolved.run is not None
     assert resolved.slurm["account"] == "nemotron_n4_post"
 
 
@@ -69,13 +80,6 @@ def test_nt4_serving_recipe_uses_aga_and_one_checkpoint(
     )
     assert resolved.warmup.env["MODEL"] == resolved.run.env["MODEL"] == expected
     assert resolved.slurm["account"] == resolved.slurm_run["account"] == "nemotron_n4_post"
-    assert resolved.vllm.branch == "bxyu/v0.32.0-nt4-optim"
-    assert resolved.flashinfer.branch == "bxyu/v0.7.0.post1-nt4-optim"
-    assert resolved.vllm.commit is None and resolved.flashinfer.commit is None
-    assert resolved.gym is None and resolved.vllm_router is None and resolved.mooncake is None
-    contract = json.loads((BENCHMARK / "nt4_port/build_contract.json").read_text())
-    assert resolved.vllm.dependency_overrides == contract["runtime_requirements"]
-    assert resolved.vllm.precompiled_wheel_sha == contract["native_wheel"]["commit"]
     for stage in (resolved.warmup, resolved.run):
         assert stage.env["VLLM_CONFIG"].endswith("/nemotron_4_super.sh")
         assert stage.env["VLLM_PREFILL_ENGINES_PER_NODE"] == 4
