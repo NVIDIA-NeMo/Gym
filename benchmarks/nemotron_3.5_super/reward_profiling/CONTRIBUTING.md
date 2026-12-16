@@ -6,11 +6,9 @@
 2. [Creating a single manifest file.](#02---creating-a-single-manifest-file)
     - a. [Non-judge environments.](#02a---non-judge-environments)
     - b. [Judge environments.](#02b---judge-environments)
-    - c. [Sandbox environments.](#02c---sandbox-environments)
 3. [Running a single manifest job.](#03---running-a-single-manifest-job)
     - a. [Non-judge environments.](#03a---non-judge-environments)
     - b. [Judge environments.](#03b---judge-environments)
-    - c. [Sandbox environments.](#03c---sandbox-environments)
 4. [Adding a manifest entry into manifests/nemotron_3_5_super.yaml](#04---adding-a-manifest-entry-into-manifestsnemotron_3_5_superyaml)
 
 Contribute your environment as a one-entry manifest first, prove it runs, then add it to the shared
@@ -41,7 +39,7 @@ upstream configs under `resources_servers/*/configs/` to bind a judge — that g
   "responses_create_params": { "input": [ ... ] } }
 ```
 
-`agent_ref.name` is what rollout collection dispatches on — it is why 36 environments can share one
+`agent_ref.name` is what rollout collection dispatches on — it is why 32 environments can share one
 deployment. It must match the `agent` your manifest entry declares, and that agent must be declared
 by one of the entry's `configs`. `validate` checks all three agree.
 
@@ -65,7 +63,7 @@ print('\n'.join(sorted(mine - have)) or 'nothing new; reuse the existing contain
 "
 ```
 
-A plain `diff` is not the check — the committed config covers 36 entries and yours covers one, so
+A plain `diff` is not the check — the committed config covers 32 entries and yours covers one, so
 they always differ. What matters is whether your `config_paths` are a subset of it. Anything
 printed is a server the container does not have: regenerate `configs/container_config.yaml` over
 all manifests and rebuild, per [README.md § 01](./README.md#01---optional-create-a-container).
@@ -102,16 +100,6 @@ manifest are. The transport retries 429s with a flat sleep and extends its retry
 limits, so a saturated gateway degrades into a retry storm rather than backpressure. A judge served
 locally has no such limit and does not need it.
 
-### 02c - Sandbox environments.
-
-Two extra things, in [`manifests/example_sandbox_judge.yaml`](./manifests/example_sandbox_judge.yaml):
-
-- Register every `verifier_type` your rows use under `ns_tools.verifiers`. Rows carry it per-row,
-  and an unregistered name is a hard `ValueError` that reaches the driver as a bare 500 — the lane
-  produces zero rollouts rather than bad ones.
-- If the verifier is judge-backed, enable the judge explicitly. `math_with_judge` verifies
-  symbolically via math-verify by default and only consults the judge as a fallback.
-
 ## 03 - Running a single manifest job.
 
 ```bash
@@ -133,9 +121,8 @@ SWEEP_DIR=<sweep> POLICY_BASE_URL=http://host:8000/v1 POLICY_MODEL_NAME=<model> 
   POLICY_API_KEY=<key> bash $R/scripts/03_run_endpoint.sh
 ```
 
-The judges are already a hosted endpoint either way, so only the policy costs GPUs. A sandbox entry
-still needs `NEMO_SKILLS_SANDBOX_HOST/PORT` pointed somewhere reachable, since this path starts no
-sandbox of its own. Every other variable is in [README § Common knobs](./README.md#common-knobs).
+The judges are already a hosted endpoint either way, so only the policy costs GPUs. Every other
+variable is in [README § Common knobs](./README.md#common-knobs).
 
 If you want a *committed* subset — your dataset has 200k rows and only 10k belong in the sweep —
 that is `limit` on your entry, or `materialize.limit_per_entry` for a manifest-wide default. Set
@@ -168,21 +155,6 @@ is a shell variable, not an environment one, so sbatch never sees it — and `ex
 only reaches a login shell. `03_run_single.sh` and `05_profile.sh` both check this up front and name what
 is missing.
 
-### 03c - Sandbox environments.
-
-The shared manifest's `srun.sandbox_container` already names one; a standalone manifest needs its
-own, or `SANDBOX_CONTAINER=<nemo-skills sqsh>`. Without it `ns_tools` falls back to `127.0.0.1:6000`,
-where nothing listens, and every rollout fails with a bare 500. `03_run_single.sh` starts one and waits
-for `/health` before collecting, so watch that gate rather than the rollout count.
-
-Sandbox capacity is `sandbox_nodes x sandbox_workers` concurrent executions. The image forces one
-uWSGI process per worker, so the worker count *is* the concurrency — a session pins to a worker by
-`X-Session-ID` consistent hashing and holds it. `sandbox_nodes` defaults to every node in the job;
-the sandboxes ride along on the vLLM nodes and are fronted by an nginx balancer hashing the same
-header, so they cost no extra nodes. If your environment executes code, size this rather than
-assuming GPUs are the limit. Only one arm64 build exists:
-`/lustre/fsw/portfolios/llmservice/users/igitman/images/nemo-skills-sandbox-0.7.1-arm64.sqsh`
-
 ## 04 - Adding a manifest entry into manifests/nemotron_3_5_super.yaml
 
 Once your entry runs clean alone, move it into
@@ -194,8 +166,8 @@ Once your entry runs clean alone, move it into
 - **Merge your `gym_env_start` keys into the shared block**, reusing the judge anchors already
   defined there rather than declaring a second endpoint for the same model.
 - **Regenerate the container config** if you added a server, and rebuild.
-- **Re-validate, then re-run with `LIMIT_PER_ENTRY=2` over the whole manifest** (2 rows per entry, so 576 rollouts across all 36). Your entry can
-  resolve alone and still collide once composed with 35 others — a port, a judge binding, or a
+- **Re-validate, then re-run with `LIMIT_PER_ENTRY=2` over the whole manifest** (2 rows per entry, so 512 rollouts across all 32). Your entry can
+  resolve alone and still collide once composed with 31 others — a port, a judge binding, or a
   server that was never baked into the container.
 
 Open the PR against this branch with the `LIMIT_PER_ENTRY` profile output for your label.

@@ -51,3 +51,71 @@ def test_counter_session_recipe_uses_shared_environment() -> None:
     assert agent.resources_server.name == environment.resources_server.name
     resources = config[environment.resources_server.name].resources_servers.example_session_state_mgmt
     assert resources.datasets[0].type == "example"
+
+
+def test_stateful_smoke_forwards_all_model_declarations(tmp_path, monkeypatch):
+    import json
+    import os
+    import subprocess
+    import sys
+
+    from omegaconf import OmegaConf
+
+    from nemo_gym.config import GlobalConfigDictParser
+    from responses_api_agents.nooa_agent.config import NOOAAgentConfig
+
+    values = {
+        "context_window": "32768",
+        "max_output_tokens": "4096",
+        "temperature": "0.7",
+        "top_p": "0.9",
+        "reasoning_effort": "none",
+        "media_inputs": "[image]",
+    }
+    launcher = ROOT / "responses_api_agents/nooa_agent/smoke/run_stateful_e2e.sh"
+    script = launcher.read_text()
+    command = script[script.index('"$PYTHON_BIN" -c') : script.index('  > "$RESULTS_DIR/gym.log"')]
+    command = command.rstrip().removesuffix("\\")
+    capture = tmp_path / "capture.py"
+    capture.write_text(f"#!{sys.executable}\nimport json,sys\nprint(json.dumps(sys.argv[3:]))\n")
+    capture.chmod(0o700)
+    env = {
+        **os.environ,
+        **{f"POLICY_{key.upper()}": value for key, value in values.items()},
+        "PYTHON_BIN": str(capture),
+        "GYM_BIN": "gym",
+        "ROOT_DIR": str(ROOT),
+        "POLICY_MODEL_TYPE": "vllm_model",
+        "POLICY_BASE_URL": "http://model.invalid/v1",
+        "POLICY_API_KEY": "fixture",
+        "POLICY_MODEL_NAME": "fixture",
+        "HEAD_PORT": "11000",
+        "VENV_ROOT": str(tmp_path / "venvs"),
+        "RESULTS_DIR": str(tmp_path),
+    }
+    args = json.loads(subprocess.check_output(["bash", "-c", command], env=env, text=True))
+    overrides = [arg.removeprefix("++") for arg in args if arg.startswith("++example_session_state_mgmt_nooa_agent.")]
+    assert len(overrides) == 6
+    parser = GlobalConfigDictParser()
+    _, configs = parser.load_extra_config_paths(
+        [str(ROOT / "resources_servers/example_session_state_mgmt/configs/example_session_state_mgmt_nooa.yaml")]
+    )
+    config = OmegaConf.merge(*configs)
+    parser._recursively_swap_keys(config)
+    config = OmegaConf.merge(config, OmegaConf.from_dotlist(overrides))
+    node = config.example_session_state_mgmt_nooa_agent.responses_api_agents.nooa_agent
+    resolved = OmegaConf.to_container(node, resolve=True, throw_on_missing=True)
+    agent = NOOAAgentConfig(name="counter", host="localhost", port=8000, **resolved)
+    assert agent.context_window == 32768
+    assert agent.max_output_tokens == 4096
+    assert agent.temperature == 0.7
+    assert agent.top_p == 0.9
+    assert agent.reasoning_effort == "none"
+    assert agent.media_inputs == ("image",)
+    # Missing any declaration fails before setup, without guessing model capabilities.
+    for key in values:
+        missing = dict(env)
+        del missing[f"POLICY_{key.upper()}"]
+        check = subprocess.run(["bash", str(launcher)], env=missing, capture_output=True, text=True)
+        assert check.returncode != 0
+        assert f"POLICY_{key.upper()}" in check.stderr

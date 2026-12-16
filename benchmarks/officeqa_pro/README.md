@@ -70,7 +70,7 @@ Size the value to the model server's KV cache and the sandbox capacity:
 ```
 
 The sampling values above are examples. Use the selected model's recommended
-settings and report the effective values with scores. Both harnesses reject
+settings and report the effective values with scores. Every harness rejects
 request-level `--temperature` and `--top-p`; set sampling through the model
 server's `sampling_overrides` instead.
 
@@ -84,6 +84,10 @@ select `--config benchmarks/officeqa_pro/configs/claude.yaml` instead of
 The model endpoint must support native Responses requests with image-bearing
 tool results.
 
+For Pi, build `Containerfile.pi` with the same document base and select
+`--config benchmarks/officeqa_pro/configs/pi.yaml` instead of
+`--benchmark officeqa_pro`.
+
 The [paper](https://arxiv.org/abs/2603.08655) describes the benchmark and agent
 prompt. This integration adapts that prompt to the local PDF directory. Its
 [document tools](../../resources_servers/officeqa/toolset/README.md) use a smaller
@@ -92,7 +96,8 @@ package set than the paper's baseline environment, so results can differ.
 The paper's agents have web access; by default this configuration permits only
 model-API egress and disables web search and fetch tools. To enable these tools
 and use the provider's network policy, add `+officeqa_network_access=inherit`
-to either harness's evaluation command. The provider must permit outbound access.
+to the evaluation command. Pi has no web tools, so for Pi the setting changes
+only the sandbox's egress. The provider must permit outbound access.
 The default, `model_only`, enforces the model-API allowlist.
 
 Inspection of the pinned
@@ -117,8 +122,8 @@ any overrides alongside reported results.
 | Dataset | [OfficeQA Pro revision 763a8366](https://huggingface.co/datasets/databricks/officeqa/commit/763a8366abf2a3605c381d53586d844dc60fa756) |
 | Scorer | [OfficeQA reward.py revision 7b9a3c15](https://github.com/databricks/officeqa/blob/7b9a3c154ef9fb40215bb67934afc43e6799de16/reward.py), numeric tolerance 0 |
 | Prompt | Paper's agent prompt, adapted to the PDF directory with web search omitted; content hash stored in each task |
-| Harness | OpenCode 1.19.4; optional Claude Code 2.1.285 |
-| Generation limits | OpenCode: 262,144-token context, 16,384-token output; Claude Code: 256 turns |
+| Harness | OpenCode 1.19.4; optional Claude Code 2.1.285 or Pi 1.5.2 |
+| Generation limits | OpenCode and Pi: 262,144-token context, 16,384-token output; Claude Code: 256 turns |
 | Time budgets | 7,200 seconds per agent session; 9,900 seconds per episode |
 | Sandbox | 2 CPUs, 8 GiB memory, 10 GiB disk, no GPU |
 | Network | Model API allowlist (`model_only`); web search and fetch tools disabled |

@@ -26,7 +26,7 @@ import json, pathlib, sys
 sys.path.insert(0, sys.argv[1])
 from run_agent import AIAgent
 from tools.delegate_tool import _build_child_agent
-from model_kwargs import configure_model_calls
+from model_kwargs import configure_model_calls, retained_terminal_response_id
 from sandbox_observer import SandboxHermesObserver
 parent = AIAgent(base_url=sys.argv[2], api_key='gym', model='policy_model', provider='custom',
     api_mode='chat_completions', quiet_mode=True, enabled_toolsets=[], skip_memory=True,
@@ -45,7 +45,8 @@ messages = [
 agent._cached_system_prompt = 'Inspect the work.'
 summary = agent._handle_max_iterations(messages, 1)
 rows = observer.finish({'messages': [], 'completed': True}, None)['invocations']
-pathlib.Path(sys.argv[4]).write_text(json.dumps([summary, rows, messages[0]]))
+pathlib.Path(sys.argv[4]).write_text(json.dumps([summary, rows, messages[0],
+    retained_terminal_response_id(agent, {'messages': messages})]))
 """
     output = tmp_path / "result.json"
     with _ModelServer(responses) as model:
@@ -67,7 +68,8 @@ pathlib.Path(sys.argv[4]).write_text(json.dumps([summary, rows, messages[0]]))
             timeout=60,
         )
     assert completed.returncode == 0, completed.stderr
-    summary, rows, original = json.loads(output.read_text())
+    summary, rows, original, terminal_id = json.loads(output.read_text())
+    assert terminal_id == responses[-1]["id"]
     assert summary == "Partial findings."
     assert original["tool_calls"][0]["response_item_id"] == "fc_1"
     assert len(model.requests) == len(responses)
@@ -122,17 +124,29 @@ pathlib.Path(sys.argv[3]).write_text(json.dumps(agent._build_assistant_message(n
     assert message["generation_log_probs"] == [-0.1]
 
 
-def test_summary_retry_attaches_only_the_final_attempt_tokens(tmp_path):
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {},
+        {"tool_calls": [{"type": "function", "id": "tool", "function": {"name": "terminal", "arguments": "{}"}}]},
+        {"reasoning_content": "working"},
+        {"reasoning_details": [{"type": "reasoning.text", "text": "working"}]},
+        {"refusal": "declined"},
+    ],
+)
+def test_summary_retry_attaches_only_the_final_attempt_tokens(tmp_path, extra):
     """An empty first summary attempt is retried; the appended summary turn owns only the retry's token IDs."""
     responses = [
         _completion({"content": "", "prompt_token_ids": [1], "generation_token_ids": [2]}),
-        _completion({"content": "Partial findings.", "prompt_token_ids": [7, 8], "generation_token_ids": [9]}),
+        _completion(
+            {"content": "Partial findings.", "prompt_token_ids": [7, 8], "generation_token_ids": [9], **extra}
+        ),
     ]
     probe = """
 import json, pathlib, sys
 sys.path.insert(0, sys.argv[1])
 from run_agent import AIAgent
-from model_kwargs import configure_model_calls
+from model_kwargs import configure_model_calls, retained_terminal_response_id
 agent = AIAgent(base_url=sys.argv[2], api_key='gym', model='policy_model', provider='custom',
     api_mode='chat_completions', quiet_mode=True, enabled_toolsets=[], skip_memory=True,
     skip_context_files=True, skip_background_review=True, max_iterations=1)
@@ -140,7 +154,7 @@ configure_model_calls(agent, preserve_reasoning_history=False)
 agent._cached_system_prompt = 'Inspect the work.'
 messages = [{'role': 'user', 'content': 'Inspect the work.'}]
 summary = agent._handle_max_iterations(messages, 1)
-pathlib.Path(sys.argv[3]).write_text(json.dumps([summary, messages[-1]]))
+pathlib.Path(sys.argv[3]).write_text(json.dumps([summary, messages[-1], retained_terminal_response_id(agent, {"messages": messages})]))
 """
     output = tmp_path / "result.json"
     with _ModelServer(responses) as model:
@@ -153,9 +167,14 @@ pathlib.Path(sys.argv[3]).write_text(json.dumps([summary, messages[-1]]))
             timeout=60,
         )
     assert completed.returncode == 0, completed.stderr
-    summary, last = json.loads(output.read_text())
+    summary, last, response_id = json.loads(output.read_text())
     assert summary == "Partial findings."
     assert len(model.requests) == 2
     assert last["role"] == "assistant"
-    assert last["prompt_token_ids"] == [7, 8]
-    assert last["generation_token_ids"] == [9]
+    if extra:
+        assert "generation_token_ids" not in last and "prompt_token_ids" not in last
+        assert response_id is None
+    else:
+        assert last["prompt_token_ids"] == [7, 8]
+        assert last["generation_token_ids"] == [9]
+        assert response_id == responses[-1]["id"]

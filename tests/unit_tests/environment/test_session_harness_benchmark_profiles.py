@@ -64,7 +64,7 @@ def test_profile_composes_onto_hle_with_its_limits_and_a_loopback_head_server(
     # default.
     assert settings.sandbox_config.get("ttl_s") == (None if agent in {"hermes_agent", "terminus_2_agent"} else 14400)
     if agent == "claude_code_agent":
-        assert settings.claude_code_version == "2.1.108"
+        assert settings.claude_code_version == "2.1.312"
         assert settings.model_server.name == "policy_model"
     environment = get_first_server_config_dict(config, HLE_ENVIRONMENT)
     assert environment.agent_server.name == composed

@@ -55,3 +55,30 @@ The policy must accept images. Each task runs OpenCode in its own sandbox, and G
 calls, so the same config serves RL training. To build the sandbox image, see the resources server's README, section
 ["Sandbox image"](../../resources_servers/visual_coding_opencode/README.md#sandbox-image); its section "Run" lists
 what else the sandbox needs.
+
+## Run another harness
+
+`benchmarks/babyvision_opencode/pi.yaml` runs [Pi](../../responses_api_agents/pi_agent/README.md) in place of
+OpenCode, with the rows, resources server, judge and Environment Server of `config.yaml`:
+
+```bash
+gym eval run \
+    --model-type vllm_model \
+    --benchmark babyvision_opencode/pi \
+    ++output_jsonl_fpath=results/benchmarks/babyvision_opencode_pi.jsonl \
+    ++split=benchmark \
+    ++reuse_existing_data_preparation=true \
+    ++visual_coding_pi_agent.responses_api_agents.pi_agent.sandbox_runtime_dir=<> \
+    ++policy_base_url=<> \
+    ++policy_api_key=<> \
+    ++policy_model_name=<>
+```
+
+- The rows are the file that `gym eval prepare --benchmark babyvision_opencode` writes, instruction included, so
+  prepare with that command. The instruction names OpenCode's tools; Pi works with its own.
+- The lent sandbox reaches only the policy model, so it cannot download Pi. Use a sandbox image that also holds the
+  Pi runtime, laid out with `responses_api_agents/pi_agent/install_pi_runtime.sh`, and set `sandbox_runtime_dir` to
+  it. The config leaves the value unset (`???`), so a launch without it stops at start-up.
+- Pi runs under OpenCode's limits: 1800 s per task, a 131072-token context, 32768 output tokens per model call and no
+  compaction. The Pi agent writes the row's image into the sandbox and attaches it, as the OpenCode agent does.
+- OpenCode and Pi are two harnesses on one benchmark; report their scores as separate measurements.

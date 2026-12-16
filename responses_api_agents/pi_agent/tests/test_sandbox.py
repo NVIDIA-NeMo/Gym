@@ -31,29 +31,44 @@ from omegaconf import OmegaConf
 from pydantic import ValidationError
 
 from nemo_gym.agents import (
+    AGENT_OUTCOME_METADATA_KEY,
     AGENT_TIMEOUT_METADATA_KEY,
     HARNESS_RUNNER_FAILED,
     HARNESS_RUNNER_FILE,
     HARNESS_RUNNER_SCRIPT,
     ROLLOUT_STOP_METADATA_KEY,
     AgentCloseSessionRequest,
+    AgentOutcome,
     AgentSeedRejectedError,
     AgentSeedSessionRequest,
+    OutcomeAction,
     RolloutStopRequest,
+    agent_outcome_policy,
     is_harness_termination_failure,
     parse_cleanup_receipt,
     raises_agent_failure,
 )
 from nemo_gym.client import ServerClient
 from nemo_gym.core import (
+    PROVIDER_OOM_KILLED,
     EpisodeId,
+    FailureHeader,
+    FailureReport,
+    NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NgFailureEvent,
     TaskId,
     split_text_and_media,
 )
 from nemo_gym.data.tasks.harbor import load_task, materialize_task
-from nemo_gym.sandbox import MEDIA_DIRECTORY, SandboxStatus, SandboxTransferError, SandboxUnavailableError
+from nemo_gym.sandbox import (
+    MEDIA_DIRECTORY,
+    SandboxStatus,
+    SandboxTransferError,
+    SandboxUnavailableError,
+    sandbox_failure,
+)
+from nemo_gym.trajectory import NG_AGENT_SANDBOX_OBSERVATION_KEY, SandboxObservation
 from responses_api_agents.pi_agent.app import (
     MCP_SETUP_ERROR_EXIT_CODE,
     PiAgent,
@@ -780,6 +795,9 @@ def test_failed_or_partial_pi_output_is_preserved(setup, reason, expected):
         assert result.status_code == 200
         assert result.json()["status"] == expected
         assert result.json()["output"][-1]["content"][0]["text"] == "Fixed"
+        # A reply the model stopped below the output cap ran out of context window; an abort is no limit.
+        outcome = result.json()["metadata"].get(AGENT_OUTCOME_METADATA_KEY)
+        assert outcome == ('{"failure_kind":"model_context_limit"}' if reason == "length" else None)
         assert client.post("/v1/agent_sessions/close", json=close_body(session_id)).status_code == 200
 
 
@@ -877,11 +895,28 @@ async def test_sandbox_runtime_guards_reach_the_pi_invocation(setup):
     sandbox.stop.assert_not_awaited()
 
 
+@pytest.mark.parametrize("plain", [False, True])
+async def test_sandbox_plain_system_prompt_loads_its_extension_only_when_on(setup, plain: bool):
+    agent, sandbox = setup
+    agent.config.plain_system_prompt = plain
+    request, session_id, task = await activate(agent, sandbox)
+    assert (await task).status == "completed"
+    command = staged(sandbox)["command"]
+    extensions = [command[i + 1].rsplit("/", 1)[1] for i, arg in enumerate(command) if arg == "--extension"]
+    # It loads before the runtime guards, which add to the system prompt: Pi 0.80's date line is the one at the end
+    # of the prompt Pi built.
+    edits = ["plain-prompt.mjs", "runtime-guards.mjs"] if plain else ["runtime-guards.mjs"]
+    assert [name for name in extensions if name in ("plain-prompt.mjs", "runtime-guards.mjs")] == edits
+    assert (f"{sandbox.directory}/plain-prompt.mjs" in sandbox.files) is plain
+    await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
+
+
 @pytest.mark.parametrize("enable_tools", [True, False])
 async def test_mcp_grants_reach_pi_through_the_gym_extension(setup, enable_tools):
     agent, sandbox = setup
     agent.config.enable_tools = enable_tools
     agent.config.sandbox_mcp_timeout_seconds = 120
+    agent.config.sandbox_mcp_discovery_timeout_seconds = 90
     agent.config.finish_tool_names = ["finish"]
     body = seed_with_tools(
         mcp_grant("resources"),
@@ -904,6 +939,7 @@ async def test_mcp_grants_reach_pi_through_the_gym_extension(setup, enable_tools
             "url": "http://resources.example:7000/mcp",
             "headers": {"x-tool-session": "token-resources"},
             "timeout": 120000,
+            "discovery_timeout": 90000,
             "required": True,
             "terminal_tools": ["finish"],
         },
@@ -911,6 +947,7 @@ async def test_mcp_grants_reach_pi_through_the_gym_extension(setup, enable_tools
             "url": "http://resources.example:7000/mcp",
             "headers": {"x-tool-session": "token-web-extra"},
             "timeout": 120000,
+            "discovery_timeout": 90000,
             "required": False,
             "terminal_tools": ["finish"],
         },
@@ -1171,6 +1208,11 @@ async def test_timeout_reports_wall_time_for_a_run_that_was_still_working(setup,
     request, session_id, task = await activate(agent, sandbox, seed_with_tools(mcp_grant("resources")))
     response = await task
     assert (response.status, response.metadata.get("stop_reason")) == ("incomplete", stop_reason)
+    # The deadline is the limit that ended a run that was still working. A run that had already ended names the limit
+    # its last reply stopped at, if any: here a reply cut below the output cap, which ran out of context window.
+    limit = "agent_timeout" if stop_reason else "model_context_limit" if case == "ended-at-output-limit" else None
+    outcome = response.metadata.get(AGENT_OUTCOME_METADATA_KEY)
+    assert outcome == (json.dumps({"failure_kind": limit}, separators=(",", ":")) if limit else None)
     await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
 
 
@@ -1250,10 +1292,16 @@ async def test_interrupted_run_keeps_the_skipped_mcp_server_gaps(setup):
     assert ("mcp_server_skipped", f"extra.mcp: {_UNUSABLE_NAME}") in gaps
 
 
+@pytest.mark.parametrize("field", ["sandbox_mcp_timeout_seconds", "sandbox_mcp_discovery_timeout_seconds"])
 @pytest.mark.parametrize("value", [0, 0.0004, 2_147_484])
-def test_mcp_timeout_stays_within_node_timer_range(value):
+def test_mcp_timeout_stays_within_node_timer_range(field, value):
     with pytest.raises(ValidationError):
-        PiAgentConfig(name="pi", host="localhost", port=1, entrypoint="app.py", sandbox_mcp_timeout_seconds=value)
+        PiAgentConfig(name="pi", host="localhost", port=1, entrypoint="app.py", **{field: value})
+
+
+def test_mcp_discovery_keeps_its_30_second_deadline_by_default():
+    config = PiAgentConfig(name="pi", host="localhost", port=1, entrypoint="app.py")
+    assert config.sandbox_mcp_discovery_timeout_seconds == 30
 
 
 async def test_close_cancels_active_pi_before_detaching(setup):
@@ -1532,6 +1580,64 @@ async def test_unknown_launch_outcome_fails_closed(setup):
     assert agent._session_records[session_id].state is not None
     sandbox.disconnect.assert_not_awaited()
     sandbox.stop.assert_not_awaited()
+
+
+@pytest.mark.parametrize("report", [True, False])
+def test_a_sandbox_killed_at_its_memory_limit_is_a_failed_turn_only_with_the_setting(setup, report):
+    """With report_agent_sandbox_oom, the turn of a sandbox that the provider reports killed at its memory limit is
+    `failed` with the failure kind provider_oom_killed, which the default `agent_outcome_policy` verifies. The reply
+    and the close hold the kill as the sandbox's observation, and the close's record of the run is `failed`. By
+    default the provider's failure ends the activation, and the close's record of the run stays `incomplete`."""
+    agent, sandbox = setup
+    agent.config.report_agent_sandbox_oom = report
+    error = sandbox_failure(
+        operation="exec", failure_kind=PROVIDER_OOM_KILLED, provider="opensandbox", sandbox_id="resources-owned"
+    )
+    sandbox.launch.side_effect = error
+    webapp = agent.setup_webserver()
+    agent.setup_exception_middleware(webapp)
+    with TestClient(webapp) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        assert created.status_code == 200, created.text
+        reply = client.post("/ng-rollout/pi-smoke-a2/v1/responses", json={"input": "Fix the code"})
+        closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
+        assert closed.status_code == 200, closed.text
+
+    records = closed.json()["agent_observations"]["records"]
+    [invocation] = [record for record in records if record["kind"] == "agent_invocation"]
+    sandbox.disconnect.assert_awaited_once()
+    if not report:
+        assert reply.status_code == 500 and reply.json() == repr(error)
+        # The route's own failure is the reply's failure, and the provider's failure is its cause.
+        failure = FailureHeader.decode(reply.headers)
+        assert failure.events[failure.failure_id].cause_id == error.event_id
+        assert records == [invocation] and invocation["status"] == "incomplete"
+        return
+    assert reply.status_code == 200, reply.text
+    response = NeMoGymResponse.model_validate(reply.json())
+    assert (response.status, response.output, response.usage) == ("failed", [], None)
+    outcome = AgentOutcome.model_validate_json(response.metadata[AGENT_OUTCOME_METADATA_KEY])
+    assert outcome == AgentOutcome(failure_kind=PROVIDER_OOM_KILLED)
+    assert agent_outcome_policy(response) == OutcomeAction.VERIFY
+    observation = SandboxObservation.model_validate_json(response.metadata[NG_AGENT_SANDBOX_OBSERVATION_KEY])
+    assert observation == SandboxObservation(
+        role="agent",
+        provider="opensandbox",
+        sandbox_id="resources-owned",
+        outcome="oom",
+        stage="agent",
+        failure_id=error.event_id,
+    )
+    # The reply carries the kill as an observed failure that it does not select, in the body and in the header.
+    for failure in (FailureReport.model_validate(reply.json()["failure_report"]), FailureHeader.decode(reply.headers)):
+        assert failure.failure_id is None
+        assert failure.events[error.event_id].failure_kind == PROVIDER_OOM_KILLED
+    assert records == [invocation, observation.model_dump(mode="json")]
+    assert (invocation["invocation_id"], invocation["status"], invocation["error_type"]) == (
+        "pi-smoke-a2",
+        "failed",
+        "server_error",
+    )
 
 
 async def test_install_failure_disconnects_without_stopping_owner(setup):
