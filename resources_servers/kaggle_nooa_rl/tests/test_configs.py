@@ -15,4 +15,7 @@ def test_config_runs_episodes_through_single_agent_turn() -> None:
     assert list(environment) == ["single_agent_turn"]
     assert environment.single_agent_turn.resources_server.name == "kaggle_nooa_rl"
     assert environment.single_agent_turn.agent_server.name == "kaggle_nooa_rl_agent"
+    # single_agent_turn takes episode requests: the dataset's flat rows become task rows routed to it.
+    assert config.environment_server_routes.kaggle_nooa_rl == "kaggle_nooa_rl_environment_server"
+    assert config.kaggle_nooa_rl_agent.responses_api_agents.nooa_agent.datasets[0].taskset == "kaggle_nooa_rl"
     assert config.kaggle_nooa_rl_agent.responses_api_agents.nooa_agent.nooa.execution_mode == "sandboxed"

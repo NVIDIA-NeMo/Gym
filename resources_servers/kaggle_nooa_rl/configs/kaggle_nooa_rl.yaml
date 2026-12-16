@@ -10,6 +10,10 @@ config_paths:
 # This config binds the agent through its own Environment Server below.
 nooa_environment_server: null
 
+# The Environment Server takes episode requests: collation turns this taskset's flat rows into task rows routed here.
+environment_server_routes:
+  kaggle_nooa_rl: kaggle_nooa_rl_environment_server
+
 kaggle_nooa_rl:
   resources_servers:
     kaggle_nooa_rl:
@@ -49,6 +53,7 @@ kaggle_nooa_rl_agent:
         - name: example
           type: example
           jsonl_fpath: resources_servers/kaggle_nooa_rl/data/example.jsonl
+          taskset: kaggle_nooa_rl
 
 kaggle_nooa_rl_environment_server:
   environment_servers:
