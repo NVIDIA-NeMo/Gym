@@ -187,7 +187,9 @@ The training preset requests temperature 1, high reasoning effort and up to 32,7
 output tokens on both routes. A judge can return correct, incorrect or unresolved.
 An unresolved or incomplete judgment has reward 0 and sets `mask_sample` for the
 trainer. A completed incorrect judgment has reward 0 and remains eligible for training.
-Use the dataset's `task_source` or the explicit agent name to select the route.
+For flat rows, use the dataset's `task_source` or the explicit agent name. For materialized
+tasks, map each `task_id.taskset` in `environment_server_routes` to
+`math_with_judge_environment_server` (math) or `stem_judge_environment_server` (semantic).
 
 ## Question-bank grading options
 

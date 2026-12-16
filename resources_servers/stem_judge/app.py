@@ -527,9 +527,13 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
             suffix = BOXED_ANSWER_SUFFIX.search(text, start)
             if suffix:
                 original = body.question
-                legacy = (body.model_extra or {}).get("verifier_metadata")
-                if "question" not in body.model_fields_set and isinstance(legacy, dict):
-                    original = legacy.get("question")
+                if "question" not in body.model_fields_set:
+                    # A flat saved row can carry task fields in either supported container.
+                    for key in ("verifier_metadata", "task_data"):
+                        fields = (body.model_extra or {}).get(key)
+                        if isinstance(fields, dict) and "question" in fields:
+                            original = fields["question"]
+                            break
                 raw = original.strip().replace("\r\n", "\n") if isinstance(original, str) else ""
                 instruction = suffix.group().strip()
                 before = text[: suffix.start()].rstrip().replace("\r\n", "\n")
