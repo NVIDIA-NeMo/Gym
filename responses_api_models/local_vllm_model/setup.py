@@ -50,6 +50,9 @@ else:
     # Updated Mon Dec 14, 2026 with flashinfer-python==0.7.2.post1
     # License: Apache 2.0 https://github.com/flashinfer-ai/flashinfer/blob/57ba7eeb7ea3003a2d6ad5d9a057c4f952709bac/LICENSE
     dependencies.append("flashinfer-python==0.7.2.post1")
+    # Match torch's CUDA 13.2 headers when FlashInfer JIT-compiles kernels.
+    # nvcc leaves its CRT dependency unbounded, so pin both build components.
+    dependencies.extend(["nvidia-cuda-nvcc==13.2.78", "nvidia-cuda-crt==13.2.78"])
 
 
 setuptools.setup(install_requires=dependencies)

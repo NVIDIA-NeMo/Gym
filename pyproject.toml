@@ -289,6 +289,10 @@ vllm = [
     # CUDA kernels are used (avoids JIT compilation on first generation == slow step time).
     # flashinfer>=0.2 bundles compiled kernels in the python package directly.
     "flashinfer-python==0.7.2.post1",
+    # Keep FlashInfer JIT build tools aligned with torch's CUDA 13.2 headers.
+    # Keep these pins in sync with local_vllm_model / genrm_model setup.py.
+    "nvidia-cuda-nvcc==13.2.78; sys_platform == 'linux'",
+    "nvidia-cuda-crt==13.2.78; sys_platform == 'linux'",
 ]
 
 sandbox = [
