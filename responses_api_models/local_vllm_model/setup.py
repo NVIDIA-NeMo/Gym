@@ -50,11 +50,12 @@ else:
     # Updated Mon Dec 14, 2026 with flashinfer-python==0.7.2.post1
     # License: Apache 2.0 https://github.com/flashinfer-ai/flashinfer/blob/57ba7eeb7ea3003a2d6ad5d9a057c4f952709bac/LICENSE
     dependencies.append("flashinfer-python==0.7.2.post1")
-    # flashinfer compiles kernels at runtime with the first nvcc it finds, and a venv nvcc must match the CUDA headers
-    # torch installs. Unpinned nvcc requirements from vLLM's dependencies otherwise pull the newest wheel: 13.5.79
-    # puts nvcc on the venv's PATH, against torch cu132's 13.2 headers. cuda-toolkit's nvcc extra keeps nvcc on the
-    # toolkit release that torch's CUDA build pins.
-    # torch already requires cuda-toolkit and its nvcc wheels are already installed, so this adds no new package.
+    # flashinfer compiles kernels at runtime with the first nvcc it finds.
+    # An nvcc installed in the venv must match the CUDA headers that torch installs.
+    # vLLM's dependencies accept any nvcc version, so the resolver picks the newest one.
+    # nvcc 13.5.79 installs .venv/bin/nvcc, and flashinfer's build then fails on torch cu132's 13.2 headers.
+    # cuda-toolkit's nvcc extra pins nvcc to the toolkit release that torch pins.
+    # torch already requires cuda-toolkit, so this adds no new package.
     # License: NVIDIA proprietary (CUDA Toolkit EULA) https://docs.nvidia.com/cuda/eula/index.html
     dependencies.append("cuda-toolkit[nvcc]")
 
