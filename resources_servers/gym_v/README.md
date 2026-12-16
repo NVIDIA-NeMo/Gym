@@ -7,7 +7,7 @@
 
 
 Env-id-parametric NeMo-Gym resources server wrapping any
-[`gym_v.Env`](https://github.com/rohitrango/gym-v) behind `/seed_session`,
+[`gym_v.Env`](https://github.com/aroshanghias-nvd/gym-v) behind `/seed_session`,
 `/step`, `/close`, and `/verify`. Env selection is driven entirely by JSONL
 task rows (`env_id`, `seed`, `env_kwargs`, ...). Adding an environment does not
 require another server implementation, but training also requires an audited
@@ -96,7 +96,7 @@ RAY_TMPDIR=/tmp gym env test --resources-server gym_v
 ```
 
 First run installs `gym-v[games,spatial,reasoning-gym]` from the
-rohitrango fork pinned at `7ccf14ecb5241f37372dd530accf77f7e7ef5fc6`.
+aroshanghias-nvd repository pinned at `a13dc576484173d0d140d920addbf67efb76fa1e`.
 
 ## Paired agent
 
@@ -146,7 +146,7 @@ normal invalid-action return convention: their pinned MiniGrid wrappers raise
 before stepping. The adapter checks these seven action maps before dispatch,
 returns corrective feedback without mutating the simulator, and counts the
 attempt toward the task horizon. This is audited against Gym-V revision
-`7ccf14ecb5241f37372dd530accf77f7e7ef5fc6`,
+`a13dc576484173d0d140d920addbf67efb76fa1e`,
 `gym_v/envs/multi_turn/spatial/2d/{empty,doorkey,dynamicobstacles,fourrooms,lavagap,multiroom,unlock}.py`. Other exceptions remain
 masked; matching an exception's text is never used to classify it.
 

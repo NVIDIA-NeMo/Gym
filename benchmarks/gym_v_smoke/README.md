@@ -5,7 +5,7 @@ leaderboard or a held-out generalization claim. It is experimental and unbaselin
 
 ## Measurement contract
 
-- Provider: [gym_v pinned source](https://github.com/rohitrango/gym-v/tree/7ccf14ecb5241f37372dd530accf77f7e7ef5fc6). The adapter uses the native environment's
+- Provider: [gym_v pinned source](https://github.com/aroshanghias-nvd/gym-v/tree/a13dc576484173d0d140d920addbf67efb76fa1e). The adapter uses the native environment's
   reset, observation and action interfaces.
 - Scope: FrozenLake, GameOfLife, DoorKey, GridComponent, TreeEvenPartitioning; 25 tasks, five seeds per fixture environment, one repeat.
 - Seeds: 900000 + 100 × fixture index + offset (offset 0–4). These are disjoint
