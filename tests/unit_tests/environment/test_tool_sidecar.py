@@ -608,6 +608,9 @@ def test_weather_tool_app_loads_with_only_the_declared_runtime_dependencies(tmp_
     # Import the checkout's sources without putting the developer environment's packages on sys.path.
     probe = (
         "import json, sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
+        "import importlib.metadata, meteorjson, orjson; "
+        "assert orjson is meteorjson; "
+        "assert 'orjson' not in {d.metadata['Name'].lower() for d in importlib.metadata.distributions()}; "
         "from nemo_gym.environment.tool_sidecar_host import build_app; "
         "app = build_app(json.loads(sys.argv[2]), Path.cwd()); "
         "assert '/get_weather' in {route.path for route in app.routes}"

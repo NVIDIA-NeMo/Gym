@@ -1,0 +1,74 @@
+# Pi preset with upstream's two web tools on upstream's sandbox: the Pi counterpart of opencode_hle_tools.yaml.
+# Same tool server (resources_servers/hle_web_tools as web_tools: exactly web_search and web_fetch behind the
+# upstream docs/blocklist.json), same egress policy (network_access model_and_tools, enforced only by the
+# OpenSandbox provider), same judge settings and the same environment note. Pi shows granted MCP tools to the
+# model as <grant>_<tool>, as OpenCode does, so the note names the tools identically. What differs is the
+# harness and the image target that carries it: the Pi target of the HLE-Diamond reference image
+# (responses_api_agents/opencode_sandboxed_agent/hle_reference_image, `docker build --target pi`), which holds
+# upstream's Python 3.11.16 environment plus Pi and a private Node under /opt, off PATH.
+#
+# Builds on pi_search.yaml for the Pi session wiring (pi.yaml, the offline_science profile, the routable
+# Resources servers). The agent is renamed (hle_diamond_pi_reference_agent) for the reason opencode_reference.yaml
+# gives: sandbox_docker_local.yaml's block for hle_diamond_pi_agent turns the egress policy off without asking,
+# and its block for this agent refuses to compose unless HLE_DIAMOND_ACK_UNRESTRICTED_EGRESS is set. Gym's
+# _inherit_from is a single-step rename, so the agent inherits pi_agent directly (which carries the
+# offline_science profile, as in pi.yaml) and restates the hle_diamond keys of pi.yaml and pi_search.yaml.
+# It redeclares the dataset, so `gym list benchmarks` discovers this file as hle_diamond/pi_hle_tools.
+config_paths:
+- benchmarks/hle_diamond/pi_search.yaml
+hle_diamond_pi_agent: null
+# The Tavily tool server of pi_search.yaml is not started: web_tools is the only tool server.
+tavily: null
+web_tools:
+  resources_servers:
+    hle_web_tools:
+      entrypoint: app.py
+      domain: agent
+      description: Upstream HLE web_search and web_fetch tools behind docs/blocklist.json (Tavily backend)
+      expose_tools_over_mcp: true
+      tavily_api_key: ${oc.env:TAVILY_API_KEY}
+      verified: false
+hle_diamond_pi_reference_agent:
+  _inherit_from: pi_agent
+  responses_api_agents:
+    pi_agent:
+      resources_server:
+        type: resources_servers
+        name: hle_diamond_equivalence_llm_judge_resources_server
+      datasets:
+      - name: hle_diamond_text
+        type: benchmark
+        jsonl_fpath: benchmarks/hle_diamond/data/hle_diamond_benchmark_text.jsonl
+        prompt_config: benchmarks/hle_diamond/prompts/opencode.yaml
+        prepare_script: benchmarks/hle_diamond/prepare_text.py
+        num_repeats: 1
+      network_access: model_and_tools
+      tool_servers:
+      - type: resources_servers
+        name: web_tools
+      # opencode_hle_tools.yaml's note, word for word: only what the reference protocol allows, and the two
+      # tools by the names Pi shows the model (<grant>_<tool>).
+      system_prompt: |
+        Direct internet access is disabled on this machine: no downloads and no package installation. External information is available only through the web_search and web_fetch tools of the web_tools server (web_tools_web_search and web_tools_web_fetch).
+        Python 3.11 is installed with a shell and these packages: numpy, scipy, sympy, mpmath, networkx, pandas, matplotlib, pillow, scikit-learn, statsmodels, requests, pyyaml. Nothing else is installed.
+      sandbox_config:
+        # The Pi target of the reference image, never PI_SANDBOX_IMAGE (the science image of the other presets).
+        # It holds the profile's Pi release at the profile's sandbox_runtime_dir (/opt).
+        image: ${oc.env:PI_REFERENCE_SANDBOX_IMAGE,gym-pi-hle-reference:local}
+# The judge as on opencode_hle_tools.yaml (see the comment there): the bare dataset question, and a judge call
+# capped at 4096 output tokens.
+hle_diamond_equivalence_llm_judge_resources_server:
+  resources_servers:
+    equivalence_llm_judge:
+      question_extract_regex: '^(.*?)\n\nYour response should be in the following format:'
+      judge_responses_create_params:
+        input: []
+        max_output_tokens: 4096
+# The Environment Server stays on loopback, as on opencode_hle_tools.yaml: the sandbox must reach only the model
+# server and web_tools.
+hle_diamond_equivalence_llm_judge_environment_server:
+  environment_servers:
+    single_agent_turn_legacy:
+      host: 127.0.0.1
+      agent_server:
+        name: hle_diamond_pi_reference_agent
