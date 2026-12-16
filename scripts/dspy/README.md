@@ -1,8 +1,7 @@
 # DSPy recipe
 
-In this example we use GEPA or MIPRO from DSPy in `optimize.py` to optimize a NeMo Gym agent system prompt. It uses a running agent's
-`/run` endpoint, so no changes to NeMo Gym are needed. Supports `--optimizer gepa` and `--optimizer mipro`. In the future, this can 
-be expanded to integrate with NeMo Gym rollout collection helpers to automate server launching, port discovery, and CLI integration.
+`optimize.py` uses DSPy's GEPA or MIPRO optimizer to improve a NeMo Gym agent's system prompt. It calls a running
+agent's `/run` endpoint, so no changes to NeMo Gym are needed.
 
 ## 1. Set up Gym
 
