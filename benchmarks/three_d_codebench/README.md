@@ -13,7 +13,7 @@ Gym grades **executability** for each task. An unprivileged Blender 5.0.0 proces
 
 A pass requires a mesh and all four views. Missing scripts, Python exceptions and empty scenes score zero. If the build or render fails, the verifier checks a known cube in separate working directories under separate users. A failed control indicates an unavailable verifier. The result includes `execution.json`, the publisher’s render log when available, and each completed view in the turn’s verifier logs. The mean reward is the executability pass rate. A script can pass and still produce the wrong shape.
 
-The offline scorer compares the four renders with the four published reference views using SigLIP-2 or DINOv3. This applies to both tracks, including text-to-3D. It reports both the conditional mean over successful renders and the penalized mean across the prepared selection. Executability and these similarity metrics require no LLM judge. The upstream suite also defines Chamfer distance, Uni3D, and LLM judging. Those are outside the metrics implemented here.
+The offline scorer compares the four renders with the four published reference views using SigLIP-2 or DINOv3. This applies to both tracks, including text-to-3D. It reports both the conditional mean over objects with all four paired views and the penalized mean across the prepared selection. Executability and these similarity metrics require no LLM judge. The upstream suite also defines Chamfer distance, Uni3D, and LLM judging. Those are outside the metrics implemented here.
 
 ## Build the runtime
 
@@ -52,7 +52,11 @@ The two tracks use the same 212 released reference programs and verifier files. 
 
 ## Score visual similarity
 
-Use the matching prepared track and one completed repeat. The scorer checks per-object coverage and rejects masked grades. Categories with missing renders remain in the penalized mean. For SigLIP-2, every failed Blender check contributes zero, including a failure that saved partial renders. For DINOv3, the scorer uses the available paired views. Text-track references are downloaded only when scoring. Install PyTorch, a matching torchvision build, Transformers, SciPy, NumPy and Pillow in the scoring environment. The pinned publisher scorer loads its encoder from Hugging Face or from a local weights directory supplied with `--encoder-id`. DINOv3 requires access to the publisher’s gated weights.
+Use the matching prepared track and one completed repeat. The scorer checks per-object coverage and rejects masked grades. Text-track references are downloaded only when scoring.
+
+Both SigLIP-2 and DINOv3 use the available views for each object. For example, if Blender times out after rendering two views, the object earns zero for executability. The publisher’s penalized mean includes its similarity score from those two views. An object with no paired views contributes zero. The conditional mean includes only objects with all four paired views.
+
+Install PyTorch, a matching torchvision build, Transformers, SciPy, NumPy and Pillow in the scoring environment. The pinned publisher scorer loads its encoder from Hugging Face or from a local weights directory supplied with `--encoder-id`. DINOv3 requires access to the publisher’s gated weights.
 
 ```bash
 git clone https://github.com/gaoypeng/3dcodebench.git /tmp/3dcodebench

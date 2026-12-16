@@ -77,42 +77,77 @@ def test_track_preparation(tmp_path, monkeypatch, track, single_turn):
     assert "hidden reference solution" not in instruction
 
 
-def test_view_scores_keep_failed_categories_and_refuse_masked_rows(tmp_path):
-    cases = ("Chair_seed0", "Table_seed0")
+@pytest.fixture
+def view_rollouts(tmp_path: Path) -> tuple[Path, Path]:
     dataset = tmp_path / "tasks"
-    for case in cases:
+    rows = []
+    for case, status, rendered in (
+        ("Chair_seed0", "OK", prepare.VIEWS),
+        ("Table_seed0", "ERR_TIMEOUT", prepare.VIEWS[:2]),
+        ("Bowl_seed0", "MISSING", ()),
+    ):
         views = dataset / case / "steps/model/workdir/views"
         views.mkdir(parents=True)
         (dataset / case / "task.toml").touch()
         for name in prepare.VIEWS:
             (views / name).write_bytes(b"reference")
-    logs = tmp_path / "logs"
-    (logs / "renders").mkdir(parents=True)
-    for name in prepare.VIEWS:
-        (logs / "renders" / name).write_bytes(b"model render")
-    (logs / "execution.json").write_text(json.dumps({"case": cases[0], "status": "OK"}))
-    partial = tmp_path / "partial"
-    (partial / "renders").mkdir(parents=True)
-    (partial / "renders" / prepare.VIEWS[0]).write_bytes(b"one completed view")
-    (partial / "execution.json").write_text(json.dumps({"case": cases[1], "status": "ERR_TIMEOUT"}))
-    rows = [
-        {"_ng_task_id": {"task_id": cases[0]}, "turns": [{"verifier_logs_dir": "logs"}], "reward": 1},
-        {"_ng_task_id": {"task_id": cases[1]}, "turns": [{"verifier_logs_dir": "partial"}], "reward": 0},
-    ]
+        logs = tmp_path / "logs" / case
+        logs.mkdir(parents=True)
+        (logs / "execution.json").write_text(json.dumps({"case": case, "status": status}))
+        if rendered:
+            (logs / "renders").mkdir()
+            for name in rendered:
+                (logs / "renders" / name).write_bytes(name.encode())
+        rows.append(
+            {
+                "_ng_task_id": {"task_id": case},
+                "turns": [{"verifier_logs_dir": f"logs/{case}"}],
+                "reward": int(status == "OK"),
+            }
+        )
     path = tmp_path / "rollouts.jsonl"
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
-    output = tmp_path / "result"
-    references = tmp_path / "references"
-    score_views.collect_views(dataset, path, results=output, references=references)
-    assert (output / cases[0] / "renders" / prepare.VIEWS[0]).read_bytes() == b"model render"
-    assert [v.name for v in (output / cases[1] / "renders").iterdir()] == [prepare.VIEWS[0]]
-    assert len(list(references.glob("*/images/*.png"))) == 8
-    siglip = tmp_path / "siglip"
-    score_views.collect_views(
-        dataset, path, results=siglip, references=tmp_path / "siglip_references", include_failed_views=False
-    )
-    assert {p.name for p in (siglip / cases[0] / "renders").iterdir()} == set(prepare.VIEWS)
-    assert list((siglip / cases[1] / "renders").iterdir()) == []
+    return dataset, path
+
+
+@pytest.mark.parametrize("encoder", ["siglip2", "dinov3"])
+def test_view_scorer_receives_all_available_views(tmp_path, monkeypatch, view_rollouts, encoder):
+    dataset, path = view_rollouts
+    scorer = tmp_path / "metrics/image_similarity.py"
+    scorer.parent.mkdir()
+    scorer.touch()
+    monkeypatch.setattr(score_views, "SCORER_SHA256", hashlib.sha256(scorer.read_bytes()).hexdigest())
+    output = tmp_path / "report.json"
+    argv = [
+        "score_views",
+        f"--dataset={dataset}",
+        f"--rollouts={path}",
+        f"--checkout={tmp_path}",
+        f"--output={output}",
+        f"--encoder={encoder}",
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+
+    def run(cmd, *, check):
+        assert check and cmd[cmd.index("--encoder") + 1] == encoder
+        results = Path(cmd[cmd.index("--results-root") + 1]) / "opencode"
+        references = Path(cmd[cmd.index("--data-root") + 1])
+        assert len(list(references.glob("*/images/*.png"))) == 12
+        assert {p.name for p in (results / "Chair_seed0/renders").iterdir()} == set(prepare.VIEWS)
+        partial = results / "Table_seed0/renders"
+        assert {p.name: p.read_text() for p in partial.iterdir()} == {name: name for name in prepare.VIEWS[:2]}
+        assert list((results / "Bowl_seed0/renders").iterdir()) == []
+        (results / "_metrics").mkdir()
+        (results / "_metrics" / f"image_similarity_{encoder}.json").write_text("{}")
+
+    monkeypatch.setattr(score_views.subprocess, "run", run)
+    score_views.main()
+    assert output.is_file()
+
+
+def test_view_scores_refuse_masked_rows(tmp_path, view_rollouts):
+    dataset, path = view_rollouts
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
     rows[0]["mask_sample"] = True
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
     with pytest.raises(ValueError, match="Missing executability"):

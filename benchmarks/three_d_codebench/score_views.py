@@ -18,10 +18,8 @@ from benchmarks.three_d_codebench.prepare import CODE_REV, DATA_REV, DATASET, VI
 SCORER_SHA256 = "e531e0aec54f390b7e47b38724bfe88f0d2c8797e712660e96c6816adebe37b4"
 
 
-def collect_views(
-    dataset: Path, rollouts: Path, *, results: Path, references: Path, include_failed_views: bool = True
-) -> None:
-    """Lay out one settled result per prepared category, including empty folders for measured failures."""
+def collect_views(dataset: Path, rollouts: Path, *, results: Path, references: Path) -> None:
+    """Stage every available view and keep empty folders for graded cases with no renders."""
     expected = {p.parent.name for p in dataset.glob("*/task.toml")}
     latest = {}
     with rollouts.open() as stream:
@@ -50,7 +48,7 @@ def collect_views(
             raise ValueError(f"Verifier evidence does not match {case}")
         for name in VIEWS:
             view = logs / "renders" / name
-            if row["reward"] or (include_failed_views and view.is_file()):
+            if row["reward"] or view.is_file():
                 shutil.copyfile(view, dest / name)
         ref_dir = references / case / "images"
         ref_dir.mkdir(parents=True)
@@ -89,13 +87,7 @@ def main() -> None:
         root = Path(temporary)
         results = root / "results" / args.model
         references = root / "references"
-        collect_views(
-            args.dataset,
-            args.rollouts,
-            results=results,
-            references=references,
-            include_failed_views=args.encoder != "siglip2",
-        )
+        collect_views(args.dataset, args.rollouts, results=results, references=references)
         cmd = [
             sys.executable,
             str(scorer.resolve()),
