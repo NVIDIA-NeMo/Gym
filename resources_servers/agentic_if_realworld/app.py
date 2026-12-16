@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import ClassVar, Literal
 
 from fastapi import FastAPI, HTTPException
+from pydantic import PositiveInt
 
 from nemo_gym.config import AggregateMetrics, AggregateMetricsRequest
 from nemo_gym.server_runtime import BaseResourcesServerConfig, ReverifyMode, SimpleResourcesServer
@@ -53,11 +54,13 @@ class ResourcesConfig(BaseResourcesServerConfig):
     judge_model: str = DEFAULT_JUDGE_MODEL
     judge_api_key_env: str = "AGENTIC_IF_JUDGE_API_KEY"
     judge_reasoning: str = "medium"
-    judge_evidence_transport: Literal["quotes", "evidence_ids_v1"] = "quotes"
+    judge_evidence_transport: Literal["quotes", "evidence_ids_v1", "evidence_ids_or_quotes_v1"] = "quotes"
     synthetic: bool = False
     split_registry_path: str = ""
     ground_truth_path: str = ""
     response_source: Literal["raw_receipt", "gym_response"] = "raw_receipt"
+    output_permissions: Literal["private", "umask"] = "private"
+    policy_output_token_limit: PositiveInt | None = None
 
 
 class ResourcesServer(SimpleResourcesServer):

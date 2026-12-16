@@ -6,7 +6,9 @@ name = "gym-resources-servers-video-mcqa"
 version = "0.0.0"
 requires-python = ">=3.13.14"
 dependencies = [
-    "nemo-gym[dev]",
+    "nemo-gym[dev,sandbox]",
+    "numpy",
+    "pillow==12.3.0",
 ]
 
 [tool.uv]
@@ -31,6 +33,7 @@ override-dependencies = [
     "pathspec; sys_platform == 'never'",
 ]
 exclude-dependencies = [
+    "orjson",
     "fasttext-wheel",
     "alembic",
     "blinker",

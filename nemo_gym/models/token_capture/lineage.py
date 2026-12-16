@@ -79,6 +79,7 @@ from nemo_gym.models.token_capture.protocols import (
     RolloutRemovalPayload,
     RolloutRetiredError,
 )
+from nemo_gym.models.token_capture.reasoning import capture_chat_tool_turns, hermes_alias_lookup
 from nemo_gym.models.token_capture.records import CallIdentity, ParentResolutionStatus, TokenEntry, cumulative_tokens
 
 
@@ -310,11 +311,32 @@ class LineageNode:
     staging_key: str = ""
     staging_chain: list[str] = field(default_factory=list)
     chain_hash: str = ""
+    alias_lookup_fingerprint: str = ""
+    alias_lookup_context_digest: str = ""
 
 
-def stamp_continuation(entry: TokenEntry, request_items: list[dict]) -> TokenEntry:
+def stamp_continuation(
+    entry: TokenEntry,
+    request_items: list[dict],
+    *,
+    match_chat_tool_reasoning: bool = False,
+    match_hermes_parallel_tool_ids: bool = False,
+) -> TokenEntry:
     """Add compact lookup metadata before the token entry is committed."""
-    entry.continuation_fingerprint = assistant_fingerprint(list(request_items) + list(entry.output_items))
+    output_items = list(entry.output_items)
+    entry.continuation_fingerprint = assistant_fingerprint(list(request_items) + output_items)
+    entry.parent_lookup_fingerprint = ""
+    entry.alias_lookup_fingerprint = ""
+    entry.alias_lookup_context_digest = ""
+    if match_chat_tool_reasoning:
+        raw_request, raw_output = request_items, output_items
+        request_items = capture_chat_tool_turns(request_items)
+        output_items = capture_chat_tool_turns(output_items)
+        entry.parent_lookup_fingerprint = assistant_fingerprint(list(request_items) + output_items)
+        if match_hermes_parallel_tool_ids:
+            entry.alias_lookup_fingerprint, entry.alias_lookup_context_digest = hermes_alias_lookup(
+                raw_request, raw_output, entry.parent_lookup_fingerprint
+            )
     entry.continuation_context_len = len(request_items)
     entry.continuation_context_digest = conversation_digest(request_items)
     entry.fingerprint_version = FINGERPRINT_VERSION
@@ -347,7 +369,7 @@ class RolloutLineage:
         candidates = [
             node
             for call_id in call_ids
-            if (node := self.by_call_id.get(call_id)) is not None and self._continues(node, messages)
+            if (node := self.by_call_id.get(call_id)) is not None and self._continues(node, messages, fingerprint)
         ]
         reason = ""
         if not candidates:
@@ -413,26 +435,35 @@ class RolloutLineage:
         )
 
     @staticmethod
-    def _continues(node: LineageNode, messages: list[dict]) -> bool:
+    def _continues(node: LineageNode, messages: list[dict], lookup_fingerprint: str = "") -> bool:
         """Return whether this request extends the node's recorded context.
 
         The leading ``context_len`` items must match the recorded request.
         A rewritten or summarized context fails verification.
         Verification excludes the model response because dialects can echo it as different item counts.
         """
-        if not node.context_digest:
+        context_digest = node.context_digest
+        if lookup_fingerprint and lookup_fingerprint == node.alias_lookup_fingerprint:
+            context_digest = node.alias_lookup_context_digest
+        if not context_digest:
             # Fail closed when no context digest is available.
             return False
         if len(messages) < node.context_len:
             return False
-        return conversation_digest(messages[: node.context_len]) == node.context_digest
+        return conversation_digest(messages[: node.context_len]) == context_digest
+
+    def _index_fingerprints(self, node: LineageNode, fingerprint: str) -> None:
+        for key in (fingerprint, node.alias_lookup_fingerprint):
+            if key:
+                self.by_fingerprint.setdefault(key, []).append(node.call_id)
 
     def add_entry(self, entry: TokenEntry, *, store_tokens: bool = True, entry_offset: int = -1) -> None:
         """Index lookup metadata carried by one committed token entry.
 
         ``store_tokens=False`` keeps token arrays in the durable log.
         """
-        if not entry.continuation_fingerprint:
+        lookup_fingerprint = entry.parent_lookup_fingerprint or entry.continuation_fingerprint
+        if not lookup_fingerprint:
             return
         if entry.fingerprint_version is not None and entry.fingerprint_version != FINGERPRINT_VERSION:
             # A different algorithm produced this fingerprint; matching it would be luck.
@@ -450,6 +481,8 @@ class RolloutLineage:
             context_digest=entry.continuation_context_digest,
             parent_call_id=entry.parent_call_id,
             prompt_is_delta=entry.prompt_is_delta,
+            alias_lookup_fingerprint=entry.alias_lookup_fingerprint,
+            alias_lookup_context_digest=entry.alias_lookup_context_digest,
         )
         previous = self.by_call_id.get(entry.model_call_id)
         if previous is not None:
@@ -458,7 +491,7 @@ class RolloutLineage:
             return
         self.total_tokens += node.cum_len
         self.by_call_id[entry.model_call_id] = node
-        self.by_fingerprint.setdefault(entry.continuation_fingerprint, []).append(entry.model_call_id)
+        self._index_fingerprints(node, lookup_fingerprint)
         self._index_tool_call_turn(entry.model_call_id, list(entry.output_items or []))
 
     def record(
@@ -473,6 +506,8 @@ class RolloutLineage:
         parent_staging_chain: list[str] | None = None,
         cum_len: int | None = None,
         chain_hash: str = "",
+        alias_lookup_fingerprint: str = "",
+        alias_lookup_context_digest: str = "",
     ) -> None:
         """Index a completed call by its continuation fingerprint.
 
@@ -495,6 +530,8 @@ class RolloutLineage:
             staging_key=staging_key,
             staging_chain=list(parent_staging_chain) if parent_staging_chain else [],
             chain_hash=chain_hash,
+            alias_lookup_fingerprint=alias_lookup_fingerprint,
+            alias_lookup_context_digest=alias_lookup_context_digest,
         )
         previous = self.by_call_id.get(call_id)
         if previous is not None:
@@ -503,9 +540,7 @@ class RolloutLineage:
             return
         self.total_tokens += node.cum_len
         self.by_call_id[call_id] = node
-        fingerprint = assistant_fingerprint(messages)
-        if fingerprint:
-            self.by_fingerprint.setdefault(fingerprint, []).append(call_id)
+        self._index_fingerprints(node, assistant_fingerprint(messages))
         self._index_tool_call_turn(call_id, list((messages or [])[node.context_len :]))
 
 
@@ -669,6 +704,9 @@ class InMemoryLineageStore:
             return
         rows = self._ledgers.setdefault(commit.capture_key, [])
         row = {"model_call_id": record.model_call_id, **_custody_columns(record, commit.staging_chain)}
+        if commit.alias_lookup_fingerprint:
+            row["alias_lookup_fingerprint"] = commit.alias_lookup_fingerprint
+            row["alias_lookup_context_digest"] = commit.alias_lookup_context_digest
         # Write-once per model call (CaptureLedger contract): an identical
         # replay is a no-op, any differing field is a conflict. Checked on the
         # full custody row, not just the columns the lineage index keeps.
@@ -690,6 +728,8 @@ class InMemoryLineageStore:
                 parent_staging_chain=list(commit.staging_chain),
                 cum_len=record.cum_len,
                 chain_hash=record.chain_hash,
+                alias_lookup_fingerprint=commit.alias_lookup_fingerprint or "",
+                alias_lookup_context_digest=commit.alias_lookup_context_digest or "",
             )
         rows.append(row)
 
@@ -1207,15 +1247,18 @@ class FileLineageStore(IncrementalLineageStore):
         lineages: dict[LineageScopeKey, RolloutLineage] = {}
         for call_id, record in records.items():
             lineage = lineages.setdefault(row_lineage_scope(record), RolloutLineage())
-            lineage.by_call_id[call_id] = LineageNode(
+            node = LineageNode(
                 call_id=call_id,
                 cum_tokens=None,
                 cum_len=int(record.get("cum_len") or len(record.get("cumulative_token_ids") or ())),
                 digest=str(record["digest"]),
                 context_len=int(record["context_len"]),
                 context_digest=str(record["context_digest"]),
+                alias_lookup_fingerprint=str(record.get("alias_lookup_fingerprint") or ""),
+                alias_lookup_context_digest=str(record.get("alias_lookup_context_digest") or ""),
             )
-            lineage.by_fingerprint.setdefault(record["fingerprint"], []).append(call_id)
+            lineage.by_call_id[call_id] = node
+            lineage._index_fingerprints(node, record["fingerprint"])
             if key := record.get("tool_call_turn_fingerprint"):
                 lineage.by_tool_call_turn.setdefault(key, []).append(call_id)
         status, node, reason = resolve_within_lineage_scope(lineages, scope, request_items)
@@ -1293,6 +1336,9 @@ class FileLineageStore(IncrementalLineageStore):
             "digest": commit.record.cumulative_hash,
             **_custody_columns(commit.record, commit.staging_chain),
         }
+        if commit.alias_lookup_fingerprint:
+            record["alias_lookup_fingerprint"] = commit.alias_lookup_fingerprint
+            record["alias_lookup_context_digest"] = commit.alias_lookup_context_digest
         with self._locked(commit.capture_key):
             records = self._read(commit.capture_key)
             if not records and self._is_retired(commit.capture_key):
@@ -1469,6 +1515,31 @@ class FileLineageStore(IncrementalLineageStore):
         """Return every ledger row of ``rollout_id`` in commit order, for a checkpoint."""
         with self._locked(rollout_id):
             return list(self._read(rollout_id))
+
+    def delete_calls(self, rollout_id: str, model_call_ids: Sequence[str]) -> int:
+        """Delete every row of these calls from a live ledger and return how many rows were deleted.
+
+        Any row with one of these call IDs goes: intent, failure or committed. A checkpoint uses this for calls
+        that ended while admission was closed, before their response started; they leave an intent row and
+        sometimes a failure row (``UNCOMMITTED_CALL_REASON``). The file is rewritten atomically under the rollout's
+        lock; other rows keep their order.
+        """
+        drop = set(model_call_ids)
+        with self._locked(rollout_id):
+            rows = list(self._read(rollout_id))
+            kept = [row for row in rows if row.get("model_call_id") not in drop]
+            if len(kept) == len(rows):
+                return 0
+            path = self._ledger_path(rollout_id)
+            payload = b"".join(json.dumps(row, sort_keys=True, separators=(",", ":")).encode() + b"\n" for row in kept)
+            temporary = path.with_name(f".{path.name}.delete-calls")
+            with temporary.open("wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, path)
+            self._ledger_cache_pop(rollout_id)
+            return len(rows) - len(kept)
 
     def import_rows(self, rollout_id: str, rows: list[dict]) -> None:
         """Install checkpointed rows as the complete ledger of ``rollout_id``; see ``import_rows_many``."""

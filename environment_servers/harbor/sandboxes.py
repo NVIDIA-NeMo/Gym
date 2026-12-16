@@ -32,7 +32,7 @@ from fastapi import HTTPException
 from environment_servers.harbor.entrypoint import is_keepalive_entrypoint
 from environment_servers.harbor.network_policy import phase_network_policy
 from environment_servers.harbor.overlay import HarborOverlayError
-from environment_servers.harbor.session import _task_sandbox_env, resolve_env_templates
+from environment_servers.harbor.session import HarborSession, _task_sandbox_env, resolve_env_templates
 from environment_servers.harbor.users import _creation_user, _is_root
 from environment_servers.harbor.verifier import _verifier_image, _verifier_key, _verifier_runs_task_image
 from nemo_gym.agents import sandbox_server_url
@@ -81,6 +81,7 @@ from nemo_gym.sandbox import (
     service_gpus,
     service_resources,
 )
+from nemo_gym.utils import public_network_options
 
 
 LOGGER = logging.getLogger(__name__)
@@ -259,6 +260,9 @@ class HarborSandboxMixin:
         provider_options = self._provider_options_within(resources, task, role)
         if network_policy is not None:
             provider_options["network_policy"] = dict(network_policy)
+        elif role == "verifier" or task.config.environment.network_mode == "public":
+            # A phase that declares public internet (a verifier with no policy of its own is public) keeps it.
+            provider_options = self._public_options(self._provider_ref(task), provider_options, global_config_dict)
         return SandboxSpec(
             image=image or task.image,
             ttl_s=ttl,
@@ -270,6 +274,19 @@ class HarborSandboxMixin:
             provider_options=provider_options,
             user=user,
         )
+
+    def _public_options(
+        self, provider_ref: str, provider_options: dict[str, Any], global_config_dict: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """``provider_options`` for a sandbox that declares public internet, on the block ``provider_ref`` names: it
+        keeps that internet where the provider would deny egress by default, and the block's own choice wins."""
+        try:
+            provider_config = resolve_provider_config(provider_ref, global_config_dict)
+        except ValueError:
+            return provider_options  # no provider block yet: starting the sandbox reports that
+        if isinstance(provider_config, Mapping) and len(provider_config) == 1:
+            return public_network_options(provider_config, provider_options)
+        return provider_options
 
     def _verifier_network_policy(self, task: HarborTask) -> dict[str, Any] | None:
         """The separate verifier's egress policy from ``[verifier].network_mode`` and ``allowed_hosts``; ``None`` when public.
@@ -862,6 +879,43 @@ class HarborSandboxMixin:
             )
         )
 
+    async def _start_separate_verifier(
+        self, session: HarborSession, task: HarborTask, settings: Any
+    ) -> tuple[AsyncSandbox, bool]:
+        """The episode's separate verifier sandbox, its create retried once after a ready timeout, and whether it was.
+
+        The rollout is complete by now, so a verifier sandbox the provider never made ready is retried before the
+        episode is masked, once, and only while the episode's task deadline still leaves room for a create and
+        ``test.sh`` (:meth:`_verifier_retry_fits`), checked before the timed-out one is released and again after.
+        The caller bounds the rest of a retried verifier's start. Any other create failure is reported at once.
+        """
+        try:
+            return await self._create_verifier_sandbox(task, episode_key=session.session_id), False
+        except HarborSeedTimeoutError as exc:
+            if not self._verifier_retry_fits(session, settings):
+                raise
+            LOGGER.warning(f"{task.task_id}: retrying the verifier sandbox once: {exc}")
+            try:
+                await self._stop_sandbox(_verifier_key(session.session_id))
+            except Exception:
+                # Still owned: the caller's cleanup retries the stop. A second create would replace it unstopped.
+                LOGGER.exception(f"{task.task_id}: could not release the verifier sandbox that was never ready")
+                exc.__suppress_context__ = True
+                raise exc
+            # The release has no bound of its own and may have used the time the retry needs.
+            if not self._verifier_retry_fits(session, settings):
+                raise
+        return await self._create_verifier_sandbox(task, episode_key=session.session_id), True
+
+    def _verifier_retry_fits(self, session: HarborSession, settings: Any) -> bool:
+        """Whether the task deadline still holds a whole verifier create and ``test.sh`` with its grace, the least a
+        retry needs to be worth starting. Always true when the deadline is not enforced."""
+        if session.deadline is None:
+            return True
+        need = self.config.sandbox_ready_timeout_s + SEED_CREATE_GRACE_S
+        need += settings.timeout_sec + self.config.verifier_grace_s
+        return session.deadline - asyncio.get_running_loop().time() >= need
+
     async def _start_with_pull_retries(
         self,
         task: HarborTask,
@@ -946,7 +1000,8 @@ class HarborSandboxMixin:
         its own image's defaults; its ``deploy.resources`` are applied by the adapter). A GPU sidecar carries
         the task's ``gpu_types[0]`` when ``request_gpu_type`` is on, as the main service does, and the GPU
         block's ``default_metadata``. A sidecar keeps its own image's working directory (the adapter applies the
-        recorded WorkingDir); main's workdir is a path that exists only in main's image."""
+        recorded WorkingDir); main's workdir is a path that exists only in main's image. A sidecar of a public task
+        keeps the internet the task declares, as main does."""
         resources: dict[str, Any] = {}
         metadata = dict(main_spec.metadata)
         if service_gpus(service):
@@ -958,6 +1013,13 @@ class HarborSandboxMixin:
                 | self.config.sandbox_metadata
                 | {key: metadata[key] for key in ("nemo_gym_environment_server", "harbor_task", "harbor_role")}
             )
+        provider_options = dict(self.config.sandbox_provider_options)
+        if task.config.environment.network_mode == "public":
+            # Every service of a public task keeps its internet, not only main: services reach each other. The
+            # sidecar's own block decides, which is the GPU block for a GPU sidecar.
+            provider_options = self._public_options(
+                self._sidecar_provider_ref(task, service), provider_options, get_global_config_dict()
+            )
         return replace(
             main_spec,
             resources=resources,
@@ -965,7 +1027,7 @@ class HarborSandboxMixin:
             user=None,
             workdir=None,
             metadata=metadata,
-            provider_options=dict(self.config.sandbox_provider_options),
+            provider_options=provider_options,
         )
 
     def _compose_platform(self) -> str:
