@@ -927,7 +927,8 @@ async def test_mcp_grants_reach_pi_through_the_gym_extension(setup, enable_tools
         # Pi has no direct HTTP client, and an optional grant may be left unused.
         {"kind": "direct_http", "name": "unused", "base_url": "http://resources", "required": False},
     )
-    request, session_id, task = await activate(agent, sandbox, body)
+    with model_sampling_context(encode_model_sampling(ModelCallSampling(max_output_tokens=128))):
+        request, session_id, task = await activate(agent, sandbox, body)
     response = await task
     assert response.status == "completed"
     payload = staged(sandbox)
@@ -936,6 +937,7 @@ async def test_mcp_grants_reach_pi_through_the_gym_extension(setup, enable_tools
     assert payload["command"][payload["command"].index(extension) - 1] == "--extension"
     assert payload["command"].index(extension) < payload["command"].index("--no-skills")
     assert payload["env"]["NEMO_GYM_PI_MCP_CONFIG"] == f"{sandbox.directory}/mcp-servers.json"
+    assert payload["env"]["NEMO_GYM_PI_ROLLOUT_CAP"] == "128"
     servers = json.loads(sandbox.files[f"{sandbox.directory}/mcp-servers.json"])
     assert servers == {
         "resources": {
@@ -3774,7 +3776,7 @@ async def test_rollout_effort_reaches_pi_cli_and_model(setup, effort):
     if effort == "max":
         agent.config.pi_version = "0.80.6"
     agent.config.thinking = "high"
-    segment = encode_model_sampling(ModelCallSampling(reasoning_effort=effort))
+    segment = encode_model_sampling(ModelCallSampling(reasoning_effort=effort, max_output_tokens=128))
     with model_sampling_context(segment):
         request, session_id, task = await activate(agent, sandbox)
         await task
@@ -3782,6 +3784,7 @@ async def test_rollout_effort_reaches_pi_cli_and_model(setup, effort):
         assert command[command.index("--thinking") + 1] == effort
         provider = json.loads(sandbox.files[f"{sandbox.directory}/home/.pi/agent/models.json"])["providers"]["nemo"]
         assert provider["compat"]["supportsReasoningEffort"] is True
+        assert provider["models"][0]["maxTokens"] == 128
         assert provider["models"][0]["thinkingLevelMap"][effort] == effort
         await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
     assert agent.config.thinking == "high"

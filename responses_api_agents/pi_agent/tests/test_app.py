@@ -77,6 +77,25 @@ def _make_agent(**kwargs) -> PiAgent:
     return PiAgent(config=_config(**kwargs), server_client=MagicMock(spec=ServerClient))
 
 
+@pytest.mark.parametrize(
+    ("policy", "cap", "output", "expected"),
+    [
+        ("remaining_context", 128, 128, "model_output_limit"),
+        ("remaining_context", 128, 96, "model_context_limit"),
+        ("remaining_context", None, 128, "model_context_limit"),
+        ("fixed", 128, 128, "model_output_limit"),
+        ("fixed", 512, 256, "model_output_limit"),
+        ("fixed", 512, 128, "model_context_limit"),
+    ],
+)
+def test_length_stop_uses_the_effective_output_cap(policy, cap, output, expected):
+    agent = _make_agent(output_token_policy=policy, max_output_tokens=256)
+    result = {"stopReason": "length", "usage": {"output": output}}
+    with model_sampling_context(encode_model_sampling(ModelCallSampling(max_output_tokens=cap))):
+        assert agent.classify_outcome(result).failure_kind == expected
+        assert agent.classify_outcome({**result, "timed_out": True}).failure_kind == "agent_timeout"
+
+
 def test_prompt_control_defaults_and_validation() -> None:
     config = _config()
     assert config.enable_tools is True and config.system_prompt_mode == "append"

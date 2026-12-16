@@ -76,6 +76,7 @@ from nemo_gym.core import (
     NeMoGymResponseUsage,
     UnsupportedContentError,
     current_model_call_reasoning_effort,
+    current_model_call_sampling,
     split_text_and_media,
 )
 from nemo_gym.models import CaptureStore, ChatCompletionsConverter
@@ -939,6 +940,16 @@ class PiAgentVerifyResponse(BaseVerifyResponse):
     )
 
 
+def _set_mcp_environment(env: dict[str, str], path: str) -> None:
+    env["NEMO_GYM_PI_MCP_CONFIG"] = path
+    # The Model Server can lower the cap after Pi's extensions have seen the request.
+    sampling = current_model_call_sampling()
+    if sampling is not None and sampling.max_output_tokens is not None:
+        env["NEMO_GYM_PI_ROLLOUT_CAP"] = str(sampling.max_output_tokens)
+    else:
+        env.pop("NEMO_GYM_PI_ROLLOUT_CAP", None)
+
+
 class PiAgent(SimpleResponsesAPIAgent):
     """Runs the pi CLI (pi --print --mode json --no-session)"""
 
@@ -947,9 +958,9 @@ class PiAgent(SimpleResponsesAPIAgent):
 
         A run that ended on a limit names the limit: the agent's own deadline (``timed_out``, which the caller adds,
         since a run stopped at its deadline has no terminal assistant message), or a last reply the model stopped
-        at its token limit (``length``). Pi asks for fewer output tokens than ``max_output_tokens`` when the context
-        window leaves less room, and under ``remaining_context`` leaves the cap to the model server, so a reply cut
-        below ``max_output_tokens`` ran out of context window, and one cut at it reached the output cap.
+        at its token limit (``length``). Under ``remaining_context``, Pi leaves the output cap to the Model Server.
+        Under ``fixed``, the smaller of Pi's and the rollout's caps applies. If the reply is shorter than
+        that cap the context window ran out first.
 
         tests/test_outcome.py and the pinned-Pi tests in test_sandbox.py check these against the pinned Pi.
         """
@@ -958,11 +969,11 @@ class PiAgent(SimpleResponsesAPIAgent):
         if native_result.get("stopReason") == "length":
             usage = native_result.get("usage")
             output = usage.get("output") if isinstance(usage, Mapping) else None
-            at_output_cap = (
-                self.config.output_token_policy == "fixed"
-                and type(output) is int
-                and output >= self.config.max_output_tokens
-            )
+            sampling = current_model_call_sampling()
+            cap = sampling.max_output_tokens if sampling is not None else None
+            if self.config.output_token_policy == "fixed":
+                cap = min(cap, self.config.max_output_tokens) if cap is not None else self.config.max_output_tokens
+            at_output_cap = cap is not None and type(output) is int and output >= cap
             return AgentOutcome(failure_kind=MODEL_OUTPUT_LIMIT if at_output_cap else MODEL_CONTEXT_LIMIT)
         if native_result.get("stopReason") != "error":
             return AgentOutcome(failure_kind="unknown")
@@ -1296,7 +1307,7 @@ class PiAgent(SimpleResponsesAPIAgent):
             "NEMO_GYM_PI_BASH_TIMEOUT": str(self.config.sandbox_bash_timeout_seconds),
         }
         if "gym_mcp.mjs" in extensions:
-            env["NEMO_GYM_PI_MCP_CONFIG"] = f"{directory}/mcp-servers.json"
+            _set_mcp_environment(env, f"{directory}/mcp-servers.json")
         if self.config.session_prompt_cache_key:
             # Unique per session (attempt), and the same for every model call of the session.
             env["NEMO_GYM_PI_PROMPT_CACHE_KEY"] = "pi-" + PurePosixPath(directory).name
@@ -1748,7 +1759,10 @@ class PiAgent(SimpleResponsesAPIAgent):
         }
         compat = {**_DEFAULT_PROVIDER_COMPAT, **self.config.provider_compat}
         level_map = dict(self.config.thinking_level_map)
-        row_effort = current_model_call_reasoning_effort()
+        sampling = current_model_call_sampling()
+        if self.config.output_token_policy == "fixed" and sampling and sampling.max_output_tokens is not None:
+            model["maxTokens"] = min(model["maxTokens"], sampling.max_output_tokens)
+        row_effort = sampling.reasoning_effort if sampling else None
         if row_effort:
             # Pi downgrades unsupported levels (including max) before constructing the model call.
             level_map[row_effort] = row_effort
@@ -1837,7 +1851,7 @@ class PiAgent(SimpleResponsesAPIAgent):
             mcp_path = home / "mcp-servers.json"
             with open(mcp_path, "w", opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:
                 json.dump({name: server.model_dump() for name, server in self.config.mcp_servers.items()}, stream)
-            env["NEMO_GYM_PI_MCP_CONFIG"] = str(mcp_path)
+            _set_mcp_environment(env, str(mcp_path))
             cmd += ["--extension", str(Path(__file__).with_name("gym_mcp.mjs"))]
         if provider:
             cmd += ["--provider", provider, "--model", model_id]
