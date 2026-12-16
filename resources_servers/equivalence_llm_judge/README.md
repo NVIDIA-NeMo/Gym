@@ -54,7 +54,9 @@ before using it. A run with pending grades is incomplete.
 
 Set `mask_unresolved_judgments: true` to mask judge replies containing both verdict
 labels, or a reply that reports an unfinished or failed status even though it contains
-a label. The verifier records these as `judge_unparseable` for rejudging. Repeating
+a label. It reads all text blocks of the completed final assistant message.
+A commentary-only reply, an incomplete final message, or an explicit response error
+is also unresolved. The verifier records these as `judge_unparseable` for rejudging. Repeating
 the same label still yields a usable verdict. The option defaults to `false`, which
 keeps the last matching label when the judge gives conflicting verdicts.
 

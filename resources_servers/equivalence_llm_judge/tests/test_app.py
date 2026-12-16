@@ -315,24 +315,34 @@ class TestApp:
         assert len(res.judge_evaluations) == 1
 
     @mark.parametrize(
-        ("strict", "text", "status", "expected_reward"),
+        ("strict", "texts", "message_fields", "response_fields", "expected_reward"),
         [
-            (False, "[[A!=B]] then [[A=B]]", "completed", 1.0),
-            (True, "[[A!=B]] then [[A=B]]", "completed", None),
-            (True, "[[A=B]] then [[A!=B]]", "completed", None),
-            (True, "[[A=B]]", "in_progress", None),
-            (True, "[[A=B]] then [[A=B]]", "completed", 1.0),
-            (True, "[[A!=B]]", "completed", 0.0),
+            (False, ["[[A!=B]] then [[A=B]]"], {}, {}, 1.0),
+            (True, ["[[A!=B]] then [[A=B]]"], {}, {}, None),
+            (True, ["[[A=B]] then [[A!=B]]"], {}, {}, None),
+            (True, ["[[A=B]]"], {}, {"status": "in_progress"}, None),
+            (True, ["[[A=B]] then [[A=B]]"], {}, {}, 1.0),
+            (True, ["[[A!=B]]"], {}, {}, 0.0),
+            (False, ["[[A!=B]]", "[[A=B]]"], {}, {}, 1.0),
+            (True, ["[[A!=B]]", "[[A=B]]"], {}, {}, None),
+            (True, ["[[A=B]]", "[[A!=B]]"], {}, {}, None),
+            (True, ["[[A=", "B]]"], {"phase": "final_answer"}, {}, 1.0),
+            (True, ["[[A=B]]"], {"status": "incomplete"}, {"status": "completed"}, None),
+            (True, ["[[A=B]]"], {"phase": "commentary"}, {}, None),
+            (True, ["[[A=B]]"], {}, {"error": {"code": "server_error", "message": "failed"}}, None),
         ],
     )
-    async def test_mask_unresolved_judgments(self, config, strict, text, status, expected_reward):
-        if strict:
-            config.mask_unresolved_judgments = True
+    async def test_mask_unresolved_judgments(
+        self, config, strict, texts, message_fields, response_fields, expected_reward
+    ):
+        config.mask_unresolved_judgments = strict
         server_mock = MagicMock(spec=ServerClient)
-        data = json.loads(self._create_response("judge", self._msg(text)))
-        server_mock.post = AsyncMock(
-            return_value=MagicMock(read=AsyncMock(return_value=json.dumps(data | {"status": status})))
-        )
+        message = self._msg(texts[0])
+        message.content = [self._msg(text).content[0] for text in texts]
+        data = json.loads(self._create_response("judge", message))
+        data["output"][-1].update(message_fields)
+        data.update(response_fields)
+        server_mock.post = AsyncMock(return_value=MagicMock(read=AsyncMock(return_value=json.dumps(data))))
         server = LLMJudgeResourcesServer(config=config, server_client=server_mock)
         policy = NeMoGymResponse.model_validate_json(self._create_response("policy", self._msg("A short proof.")))
         req = LLMJudgeVerifyRequest(

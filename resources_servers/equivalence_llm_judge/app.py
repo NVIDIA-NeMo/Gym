@@ -38,6 +38,7 @@ from nemo_gym.core import (
     NeMoGymEasyInputMessage,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
+    NeMoGymResponseOutputMessage,
 )
 from nemo_gym.metrics import compute_aggregate_metrics
 from nemo_gym.server_runtime import (
@@ -111,6 +112,26 @@ def _match_verdict_labels(
         matches.append(labels[which])
         i = pos + len(needles[which])
     return matches
+
+
+def _completed_judge_text(response: NeMoGymResponse) -> str | None:
+    """Read the final answer across text blocks, excluding commentary and reasoning."""
+    if response.error or response.status not in (None, "completed") or response.incomplete_details is not None:
+        return None
+    outputs = [item for item in response.output if item.type != "compaction"]
+    if not outputs or not isinstance(outputs[-1], NeMoGymResponseOutputMessage):
+        return None
+    *prefix, final = outputs
+    if final.status != "completed" or final.phase == "commentary":
+        return None
+    for item in prefix:
+        if item.type == "message" and getattr(item, "phase", None) != "commentary":
+            return None
+        if getattr(item, "status", None) not in (None, "completed"):
+            return None
+    if any(part.type != "output_text" for part in final.content):
+        return None
+    return "".join(part.text for part in final.content)
 
 
 def _parse_judge_verdict(
@@ -278,15 +299,6 @@ class JudgeEvaluation(BaseModel):
     verdict_label: Optional[str] = None
     # Per-evaluation parsing issues; empty when none were detected.
     judgement_parsing_issues: list[str] = Field(default_factory=list)
-
-    def has_conclusive_verdict(self) -> bool:
-        return (
-            self.verdict_label is not None
-            and self.response is not None
-            and self.response.status in (None, "completed")
-            and self.response.incomplete_details is None
-            and "conflicting_verdicts" not in self.judgement_parsing_issues
-        )
 
     @model_serializer(mode="wrap")
     def _drop_empty_judgement_parsing_issues(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
@@ -670,7 +682,7 @@ class LLMJudgeResourcesServer(SimpleResourcesServer):
                 f"{(text if isinstance(text, str) else '')[-500:]!r}",
                 failure_kind=JUDGE_UNPARSEABLE,
             )
-        if self.config.mask_unresolved_judgments and not evaluation.has_conclusive_verdict():
+        if self.config.mask_unresolved_judgments and "conflicting_verdicts" in evaluation.judgement_parsing_issues:
             raise JudgeError(
                 f"Unresolved equivalence judge verdict (status={getattr(response, 'status', None)!r}, "
                 f"parsing issues={evaluation.judgement_parsing_issues})",
@@ -716,24 +728,32 @@ class LLMJudgeResourcesServer(SimpleResourcesServer):
             verdict_label=None,
         )
 
-        # Parse the last output; fall back to not-equal if unexpected.
-        try:
-            last_output = judge_response.output[-1]
-            is_message = getattr(last_output, "type", None) == "message"
-            text = getattr(last_output.content[-1], "text", "") if is_message else None
-        except Exception:
-            text = None
+        def parse(text: str | None) -> tuple[str | None, list[str]]:
+            return _parse_judge_verdict(
+                text,
+                equal_label,
+                not_equal_label,
+                truncated=judge_response.status == "incomplete",
+                case_insensitive=cfg.judge_labels_case_insensitive,
+            )
 
-        eval_record.verdict_label, eval_record.judgement_parsing_issues = _parse_judge_verdict(
-            text,
-            equal_label,
-            not_equal_label,
-            truncated=judge_response.status == "incomplete",
-            case_insensitive=cfg.judge_labels_case_insensitive,
-        )
-        if equal_label != not_equal_label and eval_record.has_conclusive_verdict():
-            # Only an unambiguous, complete verdict is a parsed grade; the not-equal fallback stays unknown.
+        complete_text = _completed_judge_text(judge_response)
+        complete_label, complete_issues = parse(complete_text)
+        label, issues = complete_label, complete_issues
+
+        if not cfg.mask_unresolved_judgments:
+            # Existing configurations grade only the closing content block.
+            last = judge_response.output[-1] if judge_response.output else None
+            text = (
+                getattr(last.content[-1], "text", "")
+                if getattr(last, "type", None) == "message" and last.content
+                else None
+            )
+            if text != complete_text:
+                label, issues = parse(text)
+        if label is not None and label == complete_label and "conflicting_verdicts" not in complete_issues:
             record_parsed_judge_verdict()
+        eval_record.verdict_label, eval_record.judgement_parsing_issues = label, issues
         return equal_label != not_equal_label and eval_record.verdict_label == equal_label, eval_record
 
     async def aggregate_metrics(self, body: AggregateMetricsRequest) -> AggregateMetrics:
