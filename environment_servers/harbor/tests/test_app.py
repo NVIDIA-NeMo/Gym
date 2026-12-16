@@ -1417,19 +1417,21 @@ class TestAgentStage:
         assert "streamable-http" in context_write
 
     @pytest.mark.parametrize(
-        ("declaration", "unreached"),
+        ("declaration", "unreached", "declares"),
         [
             # Only streamable-http entries can be granted; an SSE or stdio server still needs task.json.
-            ("mcp_servers", "MCP server 'playwright'"),
-            ("stdio_mcp_server", "MCP server 'hello-tools'"),
+            ("mcp_servers", "MCP server 'playwright'", "supports_task_tool_context"),
+            ("stdio_mcp_server", "MCP server 'hello-tools'", "supports_task_tool_context"),
             # A streamable-http entry the tool-access schema rejects cannot be granted either.
-            ("mcp_server_name_with_a_space", "MCP server 'user server'"),
-            ("mcp_server_url_without_a_scheme", "MCP server 'tools'"),
-            # A skills directory has no grant at all.
-            ("skills_dir", "skills_dir"),
+            ("mcp_server_name_with_a_space", "MCP server 'user server'", "supports_task_tool_context"),
+            ("mcp_server_url_without_a_scheme", "MCP server 'tools'", "supports_task_tool_context"),
+            # A skills directory has no grant at all; a harness that stages task skills takes it as well.
+            ("skills_dir", "skills_dir", "supports_task_skills or supports_task_tool_context"),
         ],
     )
-    async def test_task_tools_no_grant_covers_are_still_refused(self, tmp_path, monkeypatch, declaration, unreached):
+    async def test_task_tools_no_grant_covers_are_still_refused(
+        self, tmp_path, monkeypatch, declaration, unreached, declares
+    ):
         # `skills_dir` belongs to the [environment] table, so it goes before the array-of-tables entry.
         toml = TASK_TOML + TASK_TOOL_CONTEXT_DECLARATIONS[declaration] + GRANTABLE_MCP_SERVER
         server, task, sandbox, _ = make_server(tmp_path, monkeypatch, toml=toml)
@@ -1441,14 +1443,94 @@ class TestAgentStage:
         assert response.result is None and failure.stage == "agent" and failure.terminal
         assert unreached in failure.failure_reason
         # The streamable-http server beside it is granted, so the refusal does not name it, and there is no setting
-        # to advise: the entry that cannot be granted is what the harness must be able to read from task.json.
+        # to advise: the entry that cannot be granted is what the harness must be able to read from task.json, or,
+        # for a skills directory, to stage.
         assert "MCP server 'user-server'" not in failure.failure_reason
         assert "task_mcp_grants" not in failure.failure_reason
-        assert failure.failure_reason.endswith("harness that declares supports_task_tool_context in its seed response")
+        assert failure.failure_reason.endswith(f"harness that declares {declares} in its seed response")
         # The harness was seeded with the grant before the refusal, and nothing was verified.
         (seed,) = server.server_client.seed_bodies()
         assert [(access["name"], access["required"]) for access in seed["tool_accesses"]] == [("user-server", True)]
         assert not any("test.sh" in call["command"] for call in sandbox.execs)
+
+    async def test_a_task_with_only_skills_runs_on_a_harness_that_stages_task_skills(self, tmp_path, monkeypatch):
+        """Claude Code and Codex copy the task's ``skills_dir`` into their CLI's own skills folder at seed, but read
+        no MCP servers: a skills-only task is admitted, with no grants needed."""
+        server, task, sandbox, _ = make_server(tmp_path, monkeypatch, toml=task_tool_context_toml("skills_dir"))
+        server.server_client.supports_task_tool_context = False
+        server.server_client.supports_task_skills = True
+
+        response = await run_episode(server, task)
+
+        assert response.failure is None, response.failure
+        assert response.result.reward == 1.0
+        assert server.server_client.paths() == [
+            "/v1/agent_sessions",
+            "/ng-rollout/r1/v1/responses",
+            "/v1/agent_sessions/close",
+        ]
+        assert any("test.sh" in call["command"] for call in sandbox.execs)
+
+    @pytest.mark.parametrize(
+        ("declaration", "unreached"),
+        [("mcp_servers", "MCP server 'playwright'"), ("stdio_mcp_server", "MCP server 'hello-tools'")],
+    )
+    async def test_a_task_with_skills_and_mcp_servers_is_judged_per_part(
+        self, tmp_path, monkeypatch, declaration, unreached
+    ):
+        """A harness that stages skills reaches the skills, and the grant reaches the streamable-http server, but an
+        SSE or stdio server reaches only a harness that reads task.json: the refusal names that server alone."""
+        toml = (
+            TASK_TOML
+            + TASK_TOOL_CONTEXT_DECLARATIONS["skills_dir"]
+            + TASK_TOOL_CONTEXT_DECLARATIONS[declaration]
+            + GRANTABLE_MCP_SERVER
+        )
+        server, task, sandbox, _ = make_server(tmp_path, monkeypatch, toml=toml)
+        server.server_client.supports_task_tool_context = False
+        server.server_client.supports_task_skills = True
+
+        response = await run_episode(server, task)
+
+        failure = response.failure
+        assert response.result is None and failure.stage == "agent" and failure.terminal
+        # The whole list of what the harness does not reach: neither the staged skills nor the granted server.
+        assert f"({unreached})" in failure.failure_reason
+        assert "skills_dir" not in failure.failure_reason
+        assert "MCP server 'user-server'" not in failure.failure_reason
+        # Staging skills does not reach that server, so the advice is the one declaration that would.
+        assert failure.failure_reason.endswith("harness that declares supports_task_tool_context in its seed response")
+        assert not any("test.sh" in call["command"] for call in sandbox.execs)
+
+    async def test_a_task_with_skills_and_granted_mcp_servers_runs_on_a_harness_that_stages_task_skills(
+        self, tmp_path, monkeypatch
+    ):
+        """Each part is reached its own way: the skills by the harness's staging, the streamable-http server by the
+        required grant every such server gets. Codex reads no MCP servers from task.json and takes this task."""
+        toml = TASK_TOML + TASK_TOOL_CONTEXT_DECLARATIONS["skills_dir"] + GRANTABLE_MCP_SERVER
+        server, task, sandbox, _ = make_server(tmp_path, monkeypatch, toml=toml)
+        server.server_client.supports_task_tool_context = False
+        server.server_client.supports_task_skills = True
+
+        response = await run_episode(server, task)
+
+        assert response.failure is None, response.failure
+        assert response.result.reward == 1.0
+        assert any("test.sh" in call["command"] for call in sandbox.execs)
+        (seed,) = server.server_client.seed_bodies()
+        assert [(access["name"], access["required"]) for access in seed["tool_accesses"]] == [("user-server", True)]
+
+    async def test_the_refusal_of_a_skills_only_task_names_the_declaration_that_would_admit_it(
+        self, tmp_path, monkeypatch
+    ):
+        server, task, _, _ = make_server(tmp_path, monkeypatch, toml=task_tool_context_toml("skills_dir"))
+        server.server_client.supports_task_tool_context = False
+
+        response = await run_episode(server, task)
+
+        reason = response.failure.failure_reason
+        assert response.result is None and "(skills_dir)" in reason
+        assert "supports_task_skills or supports_task_tool_context" in reason
 
     async def test_a_task_without_tool_declarations_runs_on_any_harness(self, tmp_path, monkeypatch):
         server, task, _, _ = make_server(tmp_path, monkeypatch)
