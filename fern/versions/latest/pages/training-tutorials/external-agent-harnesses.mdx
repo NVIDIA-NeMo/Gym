@@ -468,6 +468,8 @@ With a vLLM model server using a chat template, the values can also include `rea
 
 On a `single_agent_turn` environment server, including its flat-row `single_agent_turn_legacy` entrypoint, set `use_task_model_call_sampling: true` to take the effort from the task's `responses_create_params.metadata.chat_template_kwargs` (for example, the JSON string `{"reasoning_effort":"medium"}`) and use its `max_output_tokens` as a per-call cap. This applies when the episode carries framework sampling values. Each model call uses the smallest of the task cap, the framework cap and its own output limit. The verifier still receives the original task.
 
+An agent that delegates a subtask can call `task_model_call_sampling(params, sampling)` from `nemo_gym.core` to get the activation parameters and the sampling values for the delegated calls. Keep the same sampling values when retrying an activation. Start a separate session to run it with different settings, since a retry can return a saved response.
+
 Also add this block to the Gym config, naming the model servers of the agents you train:
 
 ```yaml

@@ -13,10 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import base64
+import json
 
 import pytest
 from pydantic import ConfigDict, ValidationError
 
+from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming, task_model_call_sampling
 from nemo_gym.core.model_call_sampling import (
     MODEL_SAMPLING_NULL,
     ModelCallSampling,
@@ -33,6 +35,36 @@ from nemo_gym.server_runtime.base_resources_server import BaseRunRequest
 
 def _encoded(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def test_task_sampling_is_reusable_across_activations() -> None:
+    params = NeMoGymResponseCreateParamsNonStreaming(
+        input=[],
+        max_output_tokens=128,
+        metadata={"chat_template_kwargs": '{"reasoning_effort":"high","enable_thinking":true}', "tag": "keep"},
+    )
+    original = params.model_dump()
+    for cap in (64, 256):
+        sampling = ModelCallSampling(temperature=0.75, max_output_tokens=cap)
+        activation, effective = task_model_call_sampling(params, sampling)
+        assert effective == ModelCallSampling(
+            temperature=0.75, reasoning_effort="high", max_output_tokens=min(128, cap)
+        )
+        assert activation.max_output_tokens is None
+        assert activation.metadata["tag"] == "keep"
+        assert json.loads(activation.metadata["chat_template_kwargs"]) == {"enable_thinking": True}
+        assert params.model_dump() == original
+        assert sampling.max_output_tokens == cap and sampling.reasoning_effort is None
+
+
+def test_null_task_effort_preserves_the_framework_default() -> None:
+    params = NeMoGymResponseCreateParamsNonStreaming(
+        input=[], metadata={"chat_template_kwargs": '{"reasoning_effort":null}'}
+    )
+    sampling = ModelCallSampling(reasoning_effort="high")
+    activation, effective = task_model_call_sampling(params, sampling)
+    assert effective == sampling
+    assert activation.metadata is None
 
 
 def test_reasoning_effort_scopes_to_the_trained_agents_calls() -> None:

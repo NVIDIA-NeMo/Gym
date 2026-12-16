@@ -32,13 +32,17 @@ import re
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, Literal, Optional
+from typing import TYPE_CHECKING, Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from nemo_gym._moved_paths import moved_names_getattr
 from nemo_gym.config.config_types import MODEL_SAMPLING_PATH_SEGMENT
 from nemo_gym.core.correlation import CorrelationContext, CorrelationPathError, encode, parse_path
+
+
+if TYPE_CHECKING:
+    from nemo_gym.core.responses_api_types import NeMoGymResponseCreateParamsNonStreaming
 
 
 class ModelCallSampling(BaseModel):
@@ -68,6 +72,37 @@ MODEL_SAMPLING_HEADER = "x-ng-sampling"
 # Room for every field, and well within the URL lengths that servers and proxies accept.
 _MAX_ENCODED_LENGTH = 1024
 _ENCODED = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def task_model_call_sampling(
+    params: "NeMoGymResponseCreateParamsNonStreaming", sampling: ModelCallSampling
+) -> tuple["NeMoGymResponseCreateParamsNonStreaming", ModelCallSampling]:
+    """Return a harness activation and the sampling values for its model calls.
+
+    The task can lower the framework's per-call cap and supply the solver's effort.
+    Keep the original task intact for verification or a later activation.
+    """
+    values = sampling.model_dump(exclude_none=True)
+    activation = {}
+    if params.max_output_tokens is not None:
+        cap = params.max_output_tokens
+        values["max_output_tokens"] = min(cap, values.get("max_output_tokens", cap))
+        activation["max_output_tokens"] = None
+    metadata = dict(params.metadata or {})
+    if "chat_template_kwargs" in metadata:
+        kwargs = json.loads(metadata["chat_template_kwargs"])
+        if not isinstance(kwargs, dict):
+            raise ValueError("metadata.chat_template_kwargs must encode a JSON object")
+        if "reasoning_effort" in kwargs:
+            effort = kwargs.pop("reasoning_effort")
+            if effort is not None:
+                values["reasoning_effort"] = effort
+            if kwargs:
+                metadata["chat_template_kwargs"] = json.dumps(kwargs)
+            else:
+                del metadata["chat_template_kwargs"]
+            activation["metadata"] = metadata or None
+    return params.model_copy(update=activation), ModelCallSampling.model_validate(values)
 
 
 def encode_model_sampling(sampling: Optional[ModelCallSampling]) -> str:
@@ -129,10 +164,15 @@ def current_model_sampling_segment() -> Optional[str]:
     return _MODEL_SAMPLING_SEGMENT.get()
 
 
+def current_model_call_sampling() -> ModelCallSampling | None:
+    """Return the active rollout's sampling values, or None for calls outside its policy."""
+    segment = current_model_sampling_segment()
+    return decode_model_sampling(segment) if segment is not None else None
+
+
 def current_model_call_reasoning_effort() -> str | None:
     """The trained agent's per-call template effort; untrained calls and ordinary runs have none."""
-    segment = current_model_sampling_segment()
-    sampling = decode_model_sampling(segment) if segment is not None else None
+    sampling = current_model_call_sampling()
     return sampling.reasoning_effort if sampling is not None else None
 
 
