@@ -52,10 +52,10 @@ cannot connect fails its seed or first turn, and one that cannot take a required
 terminal `stage: agent` failure. A task with an MCP server that cannot be granted (`stdio`, `sse`, or a
 `streamable-http` entry whose name or URL the grant rejects) also needs a harness that reports
 `supports_task_tool_context`, and a task with a `skills_dir` needs one that reports it or `supports_task_skills`
-(Claude Code and Codex copy the folder into their CLI's skills folder at seed), or it fails terminally at
-`stage: agent`; the two parts of a task are judged separately. `turn_sessions: continue` needs a harness that
-declares multi-turn continuation. `harbor_agent` and `harbor_agent_general` are separate Agent Servers that run
-Harbor's own runtime; they are not this path.
+(Claude Code, Codex, OpenCode 1, Hermes and Pi copy the folder into their runtime's skills folder at seed), or it
+fails terminally at `stage: agent`; the two parts of a task are judged separately. `turn_sessions: continue` needs a
+harness that declares multi-turn continuation. `harbor_agent` and `harbor_agent_general` are separate Agent Servers
+that run Harbor's own runtime; they are not this path.
 
 ## Run it
 
