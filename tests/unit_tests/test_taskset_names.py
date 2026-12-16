@@ -49,6 +49,7 @@ UNNAMED_MANIFESTS = {
     "litmus-bench": _SUITE,
     "mm_coding_single": _INCLUDED,
     "rna_design": _INCLUDED,
+    "shellbench": _TASK_FOLDERS,
     "terminal_bench_2_1": _TASK_FOLDERS,
     "terminal_bench_4": _TASK_FOLDERS,
     "terminal_bench_science": _TASK_FOLDERS,

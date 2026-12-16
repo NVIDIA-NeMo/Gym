@@ -62,9 +62,8 @@ deprecated Pi adapter accepts `input_text` parts only, so no Pi preset covers th
 is selectable with `--benchmark hle_diamond/<preset>`. The sandboxed presets carry their own taskset (Catalog
 entries and tasksets below), so `gym list benchmarks` lists them too: `opencode`, `opencode_search`,
 `opencode_hle_tools` and `opencode_hle_tools_full` under the catalog entry whose config each is, the others
-under `hle_diamond/<preset>`.
-`pi_hle_tools`, `hermes_hle_tools`, `codex_hle_tools` and `openclaw_hle_tools` are listed as well, because their
-agents declare the dataset; `opencode2_hle_tools` extends `opencode_hle_tools` without redeclaring it and is not.
+under `hle_diamond/<preset>`. The exception is `opencode2_hle_tools`, which extends `opencode_hle_tools` without
+redeclaring the dataset: it runs that dataset, taskset included, and is not listed.
 
 **Catalog entries and tasksets.** Rollout collection stamps a preset's taskset on every result, and results
 under one taskset are compared as one measurement: the same rows, the same tools for the model, the same limits and
@@ -73,8 +72,9 @@ system prompt, built-in tools and budget) and the judge model are run settings: 
 provenance file record them, and a comparison must also match the judge model (see Taskset in
 [Key Terminology](../../fern/versions/latest/pages/about/concepts/key-terminology.mdx)). HLE-Diamond gives the model
 no tools, so a preset whose harness lets the model run code in its sandbox (OpenCode or Pi) measures something else,
-and so does one that adds search; each runs its own catalog entry, nested under the one it extends. OpenCode and Pi
-share an entry although their built-in tools differ. A budget HLE-Diamond does not set, such as the sandboxed
+and so does one that adds search; each runs its own catalog entry, nested under the one it extends. Harnesses share
+an entry although their built-in tools differ: OpenCode and Pi in each entry they run, and OpenCode 2, Hermes, Codex
+and OpenClaw in `hle_diamond/text/with_tools`. A budget HLE-Diamond does not set, such as the sandboxed
 presets' 14,400 s, goes with the harness and never splits a taskset on its own:
 
 | Catalog entry (taskset) | Rows | Tools the model gets | Presets |
@@ -83,7 +83,7 @@ presets' 14,400 s, goes with the harness and never splits a taskset on its own:
 | `hle_diamond/text` | 728 | none | `text.yaml` |
 | `hle_diamond/text/code_execution` | 728 | the harness's offline sandbox, where it can run code | `opencode` (the entry's config), `pi` |
 | `hle_diamond/text/tavily_search` | 728 | the sandbox and Tavily search and page tools | `opencode_search` (the entry's config), `pi_search`, `opencode_reference` |
-| `hle_diamond/text/with_tools` | 728 | the sandbox and upstream's `web_search` and `web_fetch` (`hle_web_tools`) | `opencode_hle_tools` |
+| `hle_diamond/text/with_tools` | 728 | the sandbox and upstream's `web_search` and `web_fetch` (`hle_web_tools`) | `opencode_hle_tools` (the entry's config), `opencode2_hle_tools`, `pi_hle_tools`, `hermes_hle_tools`, `codex_hle_tools`, `openclaw_hle_tools` |
 | `hle_diamond/code_execution` | 1000 | the harness's offline sandbox, where it can run code | `opencode_full` |
 | `hle_diamond/tavily_search` | 1000 | the sandbox and Tavily search and page tools | `opencode_search_full` |
 | `hle_diamond/with_tools` | 1000 | the sandbox and upstream's `web_search` and `web_fetch` (`hle_web_tools`) | `opencode_hle_tools_full` |
@@ -764,10 +764,11 @@ Commands that were run from the repository root with `hf_token`, `policy_base_ur
 gym eval prepare --benchmark hle_diamond        # Wrote 1000 problems to benchmarks/hle_diamond/data/hle_diamond_benchmark.jsonl (272 with an image)
 gym eval prepare --benchmark hle_diamond/text   # Wrote 728 problems to benchmarks/hle_diamond/data/hle_diamond_benchmark_text.jsonl (skipped 272 image questions)
 gym eval prepare --benchmark hle_diamond/opencode_full  # Wrote 1000 problems to benchmarks/hle_diamond/data/hle_diamond_benchmark_opencode_full.jsonl (272 with an image)
-gym list benchmarks | grep hle_diamond          # the six catalog entries (hle_diamond, hle_diamond/text, hle_diamond/text/code_execution, hle_diamond/text/tavily_search, hle_diamond/text/with_tools, hle_diamond/with_tools), hle_diamond/pi, hle_diamond/pi_search, hle_diamond/opencode_reference, hle_diamond/opencode_full, hle_diamond/pi_hle_tools, hle_diamond/hermes_hle_tools, hle_diamond/codex_hle_tools, hle_diamond/openclaw_hle_tools, and the listed *_legacy_agent presets
+gym list benchmarks | grep hle_diamond          # the eight catalog entries (hle_diamond, hle_diamond/text, hle_diamond/text/code_execution, hle_diamond/text/tavily_search, hle_diamond/text/with_tools, hle_diamond/code_execution, hle_diamond/tavily_search, hle_diamond/with_tools), hle_diamond/pi, hle_diamond/pi_search, hle_diamond/opencode_reference, hle_diamond/pi_hle_tools, hle_diamond/hermes_hle_tools, hle_diamond/codex_hle_tools, hle_diamond/openclaw_hle_tools, and the five *_legacy_agent presets
 ```
 
-`opencode2_hle_tools` is selectable with `--benchmark` and not listed (Scope).
+Those 20 names are the whole list (rerun 2026-12-16). `opencode2_hle_tools` is selectable with `--benchmark` and
+not listed (Scope).
 
 `gym eval prepare --benchmark hle_diamond/opencode_hle_tools_full` prepares the same
 `hle_diamond_benchmark_opencode_full.jsonl` (same `prepare_script`); the 2026-11-18 pilot below ran the
@@ -1876,9 +1877,9 @@ would make OpenClaw send an effort to this provider was not tried.
 `hle_diamond/opencode2_hle_tools` is `opencode_hle_tools` on the OpenCode 2 release that `opencode_agent`
 pins (2.3.2), in the `opencode2` target of the reference image (`docker build --target opencode2`,
 selected with `OPENCODE2_REFERENCE_SANDBOX_IMAGE`). A test holds every other setting equal to
-`opencode_hle_tools`: the preset changes the release, the binary's path and digest, and the image. Like
-`opencode_hle_tools` it declares no dataset, so it is selectable with `--benchmark` and not listed, and it
-runs on the same agent, so `sandbox_docker_local.yaml` refuses it without the acknowledgement.
+`opencode_hle_tools`: the preset changes the release, the binary's path and digest, and the image. It
+declares no dataset and runs `opencode_hle_tools`'s, taskset included (`hle_diamond/text/with_tools`), so it is
+selectable with `--benchmark` and not listed, and it runs on the same agent, so `sandbox_docker_local.yaml` refuses it without the acknowledgement.
 
 What differs for the model: OpenCode 2 names its shell tool `shell` and offers `question` and `skill`
 tools that OpenCode 1 does not. The granted tools keep the names `web_tools_web_search` and

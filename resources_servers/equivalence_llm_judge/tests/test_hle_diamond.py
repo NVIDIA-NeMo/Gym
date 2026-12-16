@@ -413,7 +413,7 @@ LISTED_BENCHMARKS = {
         "hle_diamond_opencode_reference_agent",
         "benchmarks/hle_diamond/prompts/opencode.yaml",
     ),
-    # The other harnesses' copies of opencode_hle_tools restate the dataset under their renamed agents, so they are listed.
+    # opencode_hle_tools on other harnesses: each restates the dataset under its renamed agent, so it is listed.
     "hle_diamond/pi_hle_tools": (
         "hle_diamond_text",
         "hle_diamond_pi_reference_agent",
@@ -913,7 +913,9 @@ class TestConfigs:
 
     # The taskset of every preset. A deprecated `*_legacy_agent` copy takes the taskset of the session preset it
     # copies. The full set splits by tools as the text subset does: `opencode_full` runs code only,
-    # `opencode_search_full` adds Tavily search and `opencode_hle_tools_full` adds upstream's web tools.
+    # `opencode_search_full` adds Tavily search and `opencode_hle_tools_full` adds upstream's web tools. The
+    # `*_hle_tools` presets on other harnesses run opencode_hle_tools' rows, tools and judge prompt, so they share
+    # its taskset.
     TASKSETS = {
         "config.yaml": "hle_diamond",
         "text.yaml": "hle_diamond/text",
@@ -923,6 +925,11 @@ class TestConfigs:
         "pi_search.yaml": "hle_diamond/text/tavily_search",
         "opencode_reference.yaml": "hle_diamond/text/tavily_search",
         "opencode_hle_tools.yaml": "hle_diamond/text/with_tools",
+        "opencode2_hle_tools.yaml": "hle_diamond/text/with_tools",
+        "pi_hle_tools.yaml": "hle_diamond/text/with_tools",
+        "hermes_hle_tools.yaml": "hle_diamond/text/with_tools",
+        "codex_hle_tools.yaml": "hle_diamond/text/with_tools",
+        "openclaw_hle_tools.yaml": "hle_diamond/text/with_tools",
         "opencode_hle_tools_full.yaml": "hle_diamond/with_tools",
         "opencode_full.yaml": "hle_diamond/code_execution",
         "opencode_search_full.yaml": "hle_diamond/tavily_search",
@@ -971,6 +978,13 @@ class TestConfigs:
             harnesses
         )
         assert harnesses["hle_diamond/with_tools"] == {"opencode_agent"}
+        assert harnesses["hle_diamond/text/with_tools"] == {
+            "opencode_agent",
+            "pi_agent",
+            "hermes_agent",
+            "codex_agent",
+            "openclaw_agent",
+        }
         assert harnesses["hle_diamond/text/code_execution"] == {
             "opencode_agent",
             "pi_agent",
@@ -1577,10 +1591,14 @@ class TestPiHleToolsPreset:
         search = get_first_server_config_dict(_resolve("pi_search.yaml"), "hle_diamond_pi_agent")
 
         # The restated block must not drift from pi_search.yaml: the agents differ only in the tool server, the
-        # note and the image (ports are per-instance placeholders).
+        # note, the image and the taskset of those tools (ports are per-instance placeholders).
         agent_dict, search_dict = OmegaConf.to_container(agent), OmegaConf.to_container(search)
         differing = {k for k in set(agent_dict) | set(search_dict) if agent_dict.get(k) != search_dict.get(k)}
-        assert differing - {"port"} == {"sandbox_config", "system_prompt", "tool_servers"}
+        assert differing - {"port"} == {"sandbox_config", "system_prompt", "tool_servers", "datasets"}
+        assert [dataset["taskset"] for dataset in agent_dict["datasets"]] == ["hle_diamond/text/with_tools"]
+        assert [dataset | {"taskset": None} for dataset in agent_dict["datasets"]] == [
+            dataset | {"taskset": None} for dataset in search_dict["datasets"]
+        ]
         differing_sandbox = {
             k
             for k in set(agent_dict["sandbox_config"]) | set(search_dict["sandbox_config"])
