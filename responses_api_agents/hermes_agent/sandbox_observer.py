@@ -60,6 +60,42 @@ def _install_summary_capture(compressor: Any) -> None:
     setattr(compressor, _SUMMARY_CALL_FUNCTION, observed)
 
 
+def _field(value: Any, name: str) -> Any:
+    return value.get(name) if isinstance(value, dict) else getattr(value, name, None)
+
+
+def _response_turn_content(response: Any) -> dict[str, Any]:
+    """The assistant message of a Chat Completions response, as the turn Hermes took from it.
+
+    Returns nothing for a response in another shape: the turn then has no answer, and the adapter reports no
+    trajectory it cannot stand behind. Token arrays and other server fields stay in the captured model call.
+    """
+    choices = _field(response, "choices")
+    if not isinstance(choices, (list, tuple)) or not choices:
+        return {}
+    message = _field(choices[0], "message")
+    if message is None:
+        return {}
+    answer: dict[str, Any] = {"role": "assistant", "content": _field(message, "content")}
+    tool_calls = [
+        {
+            "id": _field(tool_call, "id"),
+            "type": _field(tool_call, "type") or "function",
+            "function": {
+                "name": _field(_field(tool_call, "function"), "name"),
+                "arguments": _field(_field(tool_call, "function"), "arguments"),
+            },
+        }
+        for tool_call in _field(message, "tool_calls") or []
+    ]
+    if tool_calls:
+        answer["tool_calls"] = tool_calls
+    reasoning = _field(message, "reasoning_content") or _field(message, "reasoning")
+    # Only what the runner can write as JSON leaves the sandbox.
+    json.dumps([answer, reasoning])
+    return {"answer": answer, "reasoning": reasoning}
+
+
 class _ObservedChildren(list):
     _gym_child_hook_supported = True
 
@@ -100,6 +136,9 @@ class SandboxHermesObserver:
             }
         }
         self._compactions: list[dict[str, Any]] = []
+        # One entry per model response Hermes received from its own model call, in the order received. The summary
+        # calls of a compaction take another path and belong to the compaction record.
+        self._turns: list[dict[str, Any]] = []
         # Per invocation: the history compactions removed from model context, then the length and last message of
         # the latest compacted list, which locate where the turns added after it begin.
         self._history: dict[str, tuple[list[dict[str, Any]], int, dict[str, Any] | None]] = {}
@@ -138,6 +177,7 @@ class SandboxHermesObserver:
             return {
                 "invocations": list(self._invocations.values()),
                 "tools": list(self._tools.values()),
+                "turns": list(self._turns),
                 "compactions": list(self._compactions),
                 "gaps": list(self._gaps),
             }
@@ -214,10 +254,13 @@ class SandboxHermesObserver:
                     kwargs = {**kwargs, "api_kwargs": api_kwargs}
             except Exception as error:
                 self._gap("hermes_observer_error", invocation_id, f"model_headers:{type(error).__name__}")
+            started_at = time()
             response = original(*args, **kwargs)
+            turn: dict[str, Any] = {"invocation_id": invocation_id, "timestamp": started_at, "response_id": None}
             try:
                 response_id = response.get("id") if isinstance(response, dict) else getattr(response, "id", None)
                 if isinstance(response_id, str) and response_id:
+                    turn["response_id"] = response_id
                     with self._lock:
                         response_ids = self._invocations[invocation_id]["model_response_ids"]
                         if response_id not in response_ids:
@@ -226,6 +269,12 @@ class SandboxHermesObserver:
                     self._gap("model_response_id_unavailable", invocation_id)
             except Exception as error:
                 self._gap("hermes_observer_error", invocation_id, f"model_response:{type(error).__name__}")
+            try:
+                turn.update(_response_turn_content(response))
+            except Exception as error:
+                self._gap("hermes_observer_error", invocation_id, f"model_turn:{type(error).__name__}")
+            with self._lock:
+                self._turns.append(turn)
             return response
 
         agent._interruptible_api_call = call

@@ -22,6 +22,7 @@ import sys
 import tempfile
 import threading
 from asyncio import Semaphore
+from collections import Counter
 from collections.abc import Mapping
 from pathlib import Path
 from time import monotonic, time
@@ -92,6 +93,8 @@ from nemo_gym.trajectory import (
     ModelCallRef,
     ObservationGap,
     ToolCallObservation,
+    TrajectoryRecord,
+    TrajectoryTurn,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.hermes_agent.observability import normalize_hermes_messages
@@ -446,6 +449,12 @@ class HermesAgentConfig(BaseResponsesAPIAgentConfig):
     api_key: Optional[str] = None
     delegation_max_iterations: int = 50
     checkpoints_enabled: bool = False
+    # Sandbox sessions only. Return Hermes' own turns as the trajectory of the session close: one turn per model
+    # response Hermes received, each naming the captured model call it came from. An environment can then add its
+    # own evidence to that record. A continued session returns it whatever this says. Off, or when one activation's
+    # turns are missing or not exact, the close returns none and rollout collection builds the turns from the
+    # captured model calls.
+    return_session_trajectory: bool = True
 
 
 class HermesAgentRunRequest(BaseRunRequest):
@@ -539,10 +548,19 @@ class HermesAgent(SimpleResponsesAPIAgent):
         observations = state.observations or AgentObservationBundle(
             source="hermes", gaps=[ObservationGap(code="observation_capture_failed")]
         )
+        continuation = state.request.continuation is not None
+        trajectory = None
+        if state.turns is not None and (continuation or self.config.return_session_trajectory):
+            trajectory = TrajectoryRecord(
+                task_id=state.request.task_id.task_id,
+                rollout_id=state.request.episode_id.capture_key,
+                turns=state.turns,
+            )
         return AgentCloseSessionResponse(
             agent_session_id=state.request.agent_session_id,
             agent_observations=observations,
-            cleanup_confirmed=state.session.cleanup_confirmed if state.request.continuation is not None else None,
+            trajectory=trajectory,
+            cleanup_confirmed=state.session.cleanup_confirmed if continuation else None,
         )
 
     def _record_unreported_activation(self, state: HermesSandboxSession) -> None:
@@ -552,6 +570,13 @@ class HermesAgent(SimpleResponsesAPIAgent):
             return
         output = state.session.artifacts
         root_invocation_id = _activation_invocation_id(state.activation_id or 1)
+        if output is not None or state.session.launch_started:
+            # Hermes ran: without its account of the calls it made, the session has no exact trajectory.
+            self._record_activation_turns(
+                state,
+                output.get("observations") if output is not None else None,
+                activation_id=state.activation_id if continuation else None,
+            )
         if output is not None:
             result = output.get("result")
             observations = self._sandbox_observations(
@@ -585,6 +610,79 @@ class HermesAgent(SimpleResponsesAPIAgent):
             )
         state.observations = _merge_observations(state.observations, observations)
         state.activation_recorded = True
+
+    def _record_activation_turns(
+        self, state: HermesSandboxSession, raw_observations: object, *, activation_id: int | None
+    ) -> None:
+        """Add one activation's turns to the session's, or end the session's trajectory when they are not exact.
+
+        A turn is one model response Hermes received from its own model call. The runner records it where the
+        response arrives, with the response ID, so a turn names its captured call by that ID: nothing is matched
+        by position, time or content. The activation's account is exact when every turn has an answer and a
+        response ID no other turn of the session has, and when each invocation's turns are the model responses
+        the runner listed for it, less the summary calls its compactions own.
+        """
+        if state.turns is None:
+            return
+        state.turns = self._activation_turns(state, raw_observations, activation_id)
+
+    def _activation_turns(
+        self, state: HermesSandboxSession, raw_observations: object, activation_id: int | None
+    ) -> list[TrajectoryTurn] | None:
+        raw_turns = raw_observations.get("turns") if isinstance(raw_observations, dict) else None
+        if not isinstance(raw_turns, list):
+            return None
+        seen = {ref.response_id for turn in state.turns or [] for ref in turn.model_calls}
+        turns = list(state.turns or [])
+        turn_counts: Counter[str] = Counter()
+        step_counts: Counter[str] = Counter()
+        received: dict[str, list[str]] = {}
+        for raw in raw_turns:
+            if not isinstance(raw, dict):
+                return None
+            invocation_id, response_id = raw.get("invocation_id"), raw.get("response_id")
+            answer, timestamp = raw.get("answer"), raw.get("timestamp")
+            if (
+                not (isinstance(invocation_id, str) and invocation_id)
+                or not (isinstance(response_id, str) and response_id)
+                or response_id in seen
+                or not isinstance(answer, dict)
+                or type(timestamp) not in (int, float)
+            ):
+                return None
+            seen.add(response_id)
+            received.setdefault(invocation_id, []).append(response_id)
+            turn_counts[invocation_id] += 1
+            turns.append(
+                TrajectoryTurn(
+                    invocation_id=invocation_id,
+                    activation_id=activation_id,
+                    task_id=state.request.task_id.task_id,
+                    rollout_id=state.request.episode_id.capture_key,
+                    turn_no=turn_counts[invocation_id],
+                    timestamp=float(timestamp),
+                    answer=answer,
+                    reasoning_content=raw.get("reasoning"),
+                    # As rollout collection counts it: the tool calls the invocation's earlier turns asked for.
+                    step_count=step_counts[invocation_id],
+                    model_calls=[ModelCallRef(model_ref=self.config.model_server, response_id=response_id)],
+                )
+            )
+            step_counts[invocation_id] += len(answer.get("tool_calls") or [])
+        summaries = {
+            ref.get("response_id")
+            for compaction in raw_observations.get("compactions") or []
+            if isinstance(compaction, dict)
+            for ref in compaction.get("model_calls") or []
+            if isinstance(ref, dict)
+        }
+        for invocation in raw_observations.get("invocations") or []:
+            if not isinstance(invocation, dict):
+                return None
+            listed = [value for value in invocation.get("model_response_ids") or [] if value not in summaries]
+            if received.pop(invocation.get("invocation_id"), []) != listed:
+                return None
+        return None if received else turns
 
     def _agent_continuation_capabilities(self) -> AgentContinuationCapabilities:
         return AgentContinuationCapabilities(observations=["trajectory", "timing", "harness_tool_calls", "compaction"])
@@ -1166,19 +1264,19 @@ class HermesAgent(SimpleResponsesAPIAgent):
                 harness_pid=str(runtime.pid),
                 harness_python=runtime.python or "",
             )
-        return AgentEpisode(
-            response=response,
-            observations=self._sandbox_observations(
-                result,
-                output.get("observations"),
-                runtime_info=runtime,
-                root_invocation_id=root_invocation_id,
-                activation_id=activation_id,
-                duration_ms=(monotonic() - started) * 1000 if activation_id is not None else None,
-                resumed_messages=resumed_messages,
-                harness_session_id=state.harness_session_id if activation_id is not None else None,
-            ),
+        observations = self._sandbox_observations(
+            result,
+            output.get("observations"),
+            runtime_info=runtime,
+            root_invocation_id=root_invocation_id,
+            activation_id=activation_id,
+            duration_ms=(monotonic() - started) * 1000 if activation_id is not None else None,
+            resumed_messages=resumed_messages,
+            harness_session_id=state.harness_session_id if activation_id is not None else None,
         )
+        # Last, so an activation that fails above is recorded once, by the close.
+        self._record_activation_turns(state, output.get("observations"), activation_id=activation_id)
+        return AgentEpisode(response=response, observations=observations)
 
     def _validate_request(
         self,

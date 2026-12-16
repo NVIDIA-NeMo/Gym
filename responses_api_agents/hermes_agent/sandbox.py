@@ -9,7 +9,7 @@ import os
 import subprocess
 import tarfile
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from shlex import quote
 
@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 from nemo_gym.agents import AgentSessionState, SandboxCommand, SandboxPlatform, SandboxPythonRuntime, SandboxSession
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.sandbox import read_text, upload_text
-from nemo_gym.trajectory import AgentObservationBundle
+from nemo_gym.trajectory import AgentObservationBundle, TrajectoryTurn
 from responses_api_agents.hermes_agent.runtime import (
     HERMES_MIN_GLIBC_MINOR,
     HERMES_PYTHON_VERSION,
@@ -152,6 +152,10 @@ class HermesSandboxSession(AgentSessionState):
     activation_observations: AgentObservationBundle | None = None
     # Whether the current activation's observations are already in ``observations``.
     activation_recorded: bool = False
+    # The turns of every activation so far, one per model response Hermes received, each naming its captured call.
+    # ``None`` once one activation's account is missing or not exact: the close then reports no trajectory, and
+    # rollout collection builds the turns from the captured calls.
+    turns: list[TrajectoryTurn] | None = field(default_factory=list)
 
     async def prepare_activation(self, activation_id: int, *, timeout: float) -> None:
         """Rearm the supervised launch for a later activation in a fresh directory of the same sandbox.
