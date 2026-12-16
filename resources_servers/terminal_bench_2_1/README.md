@@ -37,6 +37,25 @@ Expected golden patch resolve rates:
 
 ```
 
+# Prefix pass@K
+
+`benchmarks/prefix_pass_k/terminal_bench_2_1.yaml` runs this server for prefix pass@K, where a row is one step of a
+captured trajectory rather than the whole task. It turns on five settings, all off by default:
+
+- `per_test_reward`: the reward is whether every test the row names in `target_tests` and `no_break_tests` passes in
+  the run's CTRF report (`/logs/verifier/ctrf.json`); `/tests` and `/logs/verifier` are emptied first. The response
+  carries each test's status (`tests`) and the task-level `reward.txt` value (`task_reward`). A run that writes no
+  report is a masked verifier failure.
+- `missing_report_is_failure`: with `per_test_reward`, a run that writes no report scores 0 instead
+  (`terminal_bench_2_1:tests_timed_out` or `terminal_bench_2_1:no_test_report`), unless the sandbox failed or the test
+  output shows the environment stopped it (the test script's downloads failing, dpkg held).
+- `prepare_package_sources: false`: no package-source snapshot and no `apt-get update` before the agent; the captured
+  trajectories started from the bare image.
+- `apply_test_sh_patches: false`: the tests run as the reference ran them.
+- Rows may carry `sandbox_resources` (the task's `task.toml` limits; the config's scheduling requests are clamped to
+  them) and `verifier_timeout_s`.
+
+See `benchmarks/prefix_pass_k/terminal-bench.md`.
 
 # Licensing information
 Code: ?

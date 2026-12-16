@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import json
 import logging
 import re
 from collections import OrderedDict
@@ -66,6 +67,18 @@ from nemo_gym.verification import unreachable_host_before_tests
 LOG = logging.getLogger(__name__)
 
 
+# `missing_report_is_failure`: a test run that writes no report scores 0 as the
+# rollout's doing unless its output shows the environment stopped it -- the
+# test script's own downloads failing, or dpkg held by a package manager the
+# replayed prefix left running.
+INFRASTRUCTURE_TEST_OUTPUT = re.compile(
+    r"Could not get lock /var/lib/dpkg|Unable to acquire the dpkg frontend lock|Could not resolve host"
+    r"|Temporary failure in name resolution|Failed to connect to|Network is unreachable|Connection timed out"
+)
+TESTS_TIMED_OUT = "terminal_bench_2_1:tests_timed_out"
+NO_TEST_REPORT = "terminal_bench_2_1:no_test_report"
+
+
 # Bullseye security packages were removed from the live mirror after LTS ended.
 # Keep the signed final-LTS repository and package versions available to task setup.
 _BULLSEYE_SECURITY_SNAPSHOT_SETUP = r"""set -eu
@@ -108,6 +121,31 @@ class TerminalBench21ResourcesServerConfig(BaseResourcesServerConfig):
         description="Retain completed close fences for this many seconds; cover the caller's retry horizon.",
     )
 
+    # Before the agent starts: point Debian bullseye at the security snapshot and
+    # run `apt-get update`. Off for prefix pass@K (benchmarks/prefix_pass_k/
+    # terminal_bench_2_1.yaml): the captured trajectories started from the bare
+    # image, and fresh package lists change what their `apt-get install`s do.
+    prepare_package_sources: bool = True
+    # Apply TEST_SH_PATCHES to the tests before running them. Off for prefix
+    # pass@K, whose reference verdicts came from the unpatched tests.
+    apply_test_sh_patches: bool = True
+    # Grade by tests instead of by reward.txt (prefix pass@K): a row passes when
+    # every test it names in `target_tests` and `no_break_tests` passes in the
+    # task's CTRF report (/logs/verifier/ctrf.json). A rollout can complete the
+    # step the row is about without finishing the task, so the task-level
+    # reward is the wrong bar. /tests and /logs/verifier are emptied first, so
+    # nothing the rollout left there stands in for the run's own report, and a
+    # run that writes no report is a verifier failure (masked by default).
+    per_test_reward: bool = False
+    # Under `per_test_reward`: a test run that writes no report scores 0
+    # instead of being masked, unless the environment rather than the rollout
+    # stopped it -- the sandbox failing, or test output matching
+    # INFRASTRUCTURE_TEST_OUTPUT. On a screened point the gold step always
+    # writes a report, so a missing one is otherwise the rollout's doing: tests
+    # it left too slow to finish, an interpreter it overwrote, a crash in code
+    # it built.
+    missing_report_is_failure: bool = False
+
     # Sandbox config
     sandbox_provider: str
     sandbox_config: Dict[str, Any]
@@ -136,6 +174,18 @@ class TerminalBench21SeedSessionRequest(BaseModel):
     task_name: str
     docker_image: str
     task_folder: str
+
+    # Optional per-row settings; a row without them gets the server's config.
+    # The sandbox's resource limits, e.g. task.toml's [environment] cpus /
+    # memory_mb / storage_mb as {"cpu", "memory_mib", "disk_gib"}.
+    sandbox_resources: Optional[Dict[str, Any]] = None
+    # Seconds the tests may run, e.g. task.toml's [verifier] timeout_sec.
+    verifier_timeout_s: Optional[float] = Field(default=None, gt=0)
+    # Tests that decide the reward under `per_test_reward`, by CTRF name
+    # ("test_outputs.py::test_x"): the ones the row's step must make pass, and
+    # the ones that passed before it and must not break.
+    target_tests: Optional[List[str]] = None
+    no_break_tests: Optional[List[str]] = None
 
 
 class TerminalBench21VerifyRequest(TerminalBench21SeedSessionRequest, BaseVerifyRequest):
@@ -190,6 +240,9 @@ class TerminalBench21VerifyResponse(BaseVerifyResponse):
     # True when the reward came from pytest's summary because test.sh exited without a readable reward.txt.
     reward_from_pytest_summary: bool = False
     golden_patch_output: Optional[str]
+    # `per_test_reward`: each test's CTRF status, and the task-level reward.txt value the reward replaces.
+    tests: Optional[Dict[str, str]] = None
+    task_reward: Optional[float] = None
 
 
 @dataclass
@@ -416,6 +469,8 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
         resolved_sandbox_provider = resolve_provider_config(self.config.sandbox_provider, global_config_dict)
         provider_default_metadata = resolve_provider_metadata(self.config.sandbox_provider, global_config_dict)
         resources = dict(self.config.sandbox_config.get("resources", {}))
+        if verify_request.sandbox_resources:
+            resources.update(verify_request.sandbox_resources)
 
         # Derive from the final resources map (after the multilingual bump);
         # explicit sandbox_config.env keys win over the derived caps.
@@ -425,6 +480,12 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
             env = cpu_cap_env(sandbox_resources.cpu) | env
 
         provider_options = deepcopy(self.config.sandbox_config.get("provider_options") or {})
+        if verify_request.sandbox_resources and provider_options.get("resource_requests"):
+            # A scheduling request may not exceed the row's (smaller) limit.
+            provider_options["resource_requests"] = {
+                key: min(value, resources[key]) if key in resources else value
+                for key, value in provider_options["resource_requests"].items()
+            }
         self._patch_sandbox_provider_options_for_instances(
             verify_request.task_name, sandbox_resources, provider_options
         )
@@ -449,6 +510,8 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
         eval_sandbox = AsyncSandbox(resolved_sandbox_provider)
 
         async def _run_setup(sandbox: AsyncSandbox) -> None:
+            if not self.config.prepare_package_sources:
+                return
             result = await sandbox.exec(
                 join(
                     ["bash", "-c", _BULLSEYE_SECURITY_SNAPSHOT_SETUP, "--", "/etc/os-release", "/etc/apt/sources.list"]
@@ -699,11 +762,20 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
         if self.config.debug:
             print(f"Running tests for {body.task_name}", file=stderr)
         start_time = time()
+        timeout_s = body.verifier_timeout_s or self.config.evaluation_timeout
         # An infrastructure failure leaves no verdict on the model: mask the sample instead of scoring it 0.
         # Only the model's own failures (verifier dir broken, test.sh timeout, no or invalid reward.txt) score 0.
         failure_cause: BaseException | None = None
         try:
-            await self._upload_folder(eval_sandbox, task_folder / "tests", "/tests", TEST_SH_PATCHES, body.task_name)
+            if self.config.per_test_reward:
+                # Nothing the rollout left in these paths may stand in for the run's own report.
+                clear_result = await eval_sandbox.exec("rm -rf /tests /logs/verifier", timeout_s=60)
+                if getattr(clear_result, "error_type", None) is not None:
+                    raise _VerifierInfraError(f"clearing /tests failed: sandbox error {clear_result.error_type}")
+                if clear_result.return_code != 0:
+                    raise _VerifierDirError(f"Failed to clear /tests and /logs/verifier: {clear_result}")
+            patches = TEST_SH_PATCHES if self.config.apply_test_sh_patches else {}
+            await self._upload_folder(eval_sandbox, task_folder / "tests", "/tests", patches, body.task_name)
             # Test scripts write rewards here even if their test runner fails to start.
             setup_result = await eval_sandbox.exec("mkdir -p /logs/verifier", timeout_s=self.config.evaluation_timeout)
             if getattr(setup_result, "error_type", None) is not None:
@@ -712,10 +784,7 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
                 raise _VerifierDirError(f"Failed to prepare TerminalBench verifier output directory: {setup_result}")
             # A raised TimeoutError is ambiguous (a status poll can time out too): only a result reporting
             # error_type="timeout" is the test script outrunning its deadline.
-            eval_result = await eval_sandbox.exec(
-                "bash /tests/test.sh",
-                timeout_s=self.config.evaluation_timeout,
-            )
+            eval_result = await eval_sandbox.exec("bash /tests/test.sh", timeout_s=timeout_s)
             error_type = getattr(eval_result, "error_type", None)
             if error_type not in (None, "timeout"):
                 raise _VerifierInfraError(f"test.sh could not run: sandbox error {error_type}")
@@ -769,10 +838,42 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
                     evaluation_completed = True
                     reward_from_pytest_summary = True
 
+        task_reward = reward if evaluation_completed and not reward_from_pytest_summary else None
+        tests: Dict[str, str] | None = None
+        # A scored zero for a missing test report (`missing_report_is_failure`): the rollout's doing, named.
+        report_failure: tuple[str, str] | None = None
+        if self.config.per_test_reward and eval_result is not None and failure_cause is None:
+            tests = await self._ctrf_tests(eval_sandbox, body.task_name)
+            reward_from_pytest_summary = False
+            if tests is not None:
+                required = list(body.target_tests or []) + list(body.no_break_tests or [])
+                passed = bool(required) and all(tests.get(name) == "passed" for name in required)
+                reward, evaluation_completed = (1.0 if passed else 0.0), True
+            else:
+                reward, evaluation_completed = 0.0, False
+                infrastructure = INFRASTRUCTURE_TEST_OUTPUT.search(test_output)
+                # Not every provider types a timeout; a run that lasted the whole limit timed out.
+                timed_out = getattr(eval_result, "error_type", None) == "timeout" or bool(
+                    timeout_s and verification_time_taken >= timeout_s
+                )
+                if not self.config.missing_report_is_failure or infrastructure is not None:
+                    detail = f": {infrastructure.group(0)}" if infrastructure is not None else ""
+                    failure_cause = _VerifierInfraError(f"test.sh wrote no CTRF report{detail}")
+                elif timed_out:
+                    report_failure, evaluation_completed = (TESTS_TIMED_OUT, "tests timed out"), True
+                else:
+                    report_failure, evaluation_completed = (NO_TEST_REPORT, "test.sh wrote no CTRF report"), True
+
         # No test ran because test.sh could not download what it runs the tests with. test.sh runs in the agent's
         # own sandbox, whose network the agent could have broken, so the 0 stands and the failure is only named.
+        # `per_test_reward` decided a missing report above.
         network_failure = False
-        if failure_cause is None and reward == 0.0 and not reward_from_pytest_summary:
+        if (
+            failure_cause is None
+            and reward == 0.0
+            and not reward_from_pytest_summary
+            and not self.config.per_test_reward
+        ):
             unreachable_host = unreachable_host_before_tests(test_output)
             if unreachable_host is not None:
                 failure_cause = _VerifierInfraError(f"test.sh could not reach {unreachable_host} and ran no tests")
@@ -811,6 +912,7 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
                 outcome_action = OutcomeAction.COUNT_AS_ZERO
             counts_as_zero = outcome_action == OutcomeAction.COUNT_AS_ZERO
 
+        report_kind, report_reason = report_failure or (None, None)
         return TerminalBench21VerifyResponse(
             **body.model_dump(),
             evaluation_completed=evaluation_completed,
@@ -819,12 +921,27 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
             test_output=test_output,
             reward_from_pytest_summary=reward_from_pytest_summary,
             golden_patch_output=golden_patch_output,
+            tests=tests,
+            task_reward=task_reward,
             mask_sample=failure_reason is not None and not counts_as_zero,
-            failure_kind=failure_kind if failure_reason is not None else None,
-            failure_reason=failure_reason,
+            failure_kind=failure_kind if failure_reason is not None else report_kind,
+            failure_reason=failure_reason if failure_reason is not None else report_reason,
             failure_outcome_action=outcome_action,
             failure_outcome_attribution=outcome_attribution,
         )
+
+    async def _ctrf_tests(self, eval_sandbox: AsyncSandbox, task_name: str) -> Dict[str, str] | None:
+        """`per_test_reward`: each test's status in the run's CTRF report, or None if there is no readable report."""
+        try:
+            with NamedTemporaryFile(mode="w+", suffix=".json") as temp_file:
+                await eval_sandbox.download("/logs/verifier/ctrf.json", temp_file.name)
+                # Providers such as Docker can replace the destination file during download.
+                report = json.loads(Path(temp_file.name).read_text())
+            return {test["name"]: test["status"] for test in report["results"]["tests"]}
+        except Exception:
+            if self.config.debug:
+                print(f"No CTRF report for {task_name}: {format_exc()}", file=stderr)
+            return None
 
     async def _reward_file_exists(self, eval_sandbox: AsyncSandbox) -> bool:
         """After a failed reward download: True unless `test -f` answers (exit 1) that the file is absent."""
