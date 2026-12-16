@@ -106,8 +106,15 @@ def _require_apptainer(bin_path: str | None = None) -> str:
     )
 
 
-def _apptainer_subprocess_env(bin_path: str | None) -> dict[str, str]:
-    env = os.environ.copy()
+_CONTAINER_ENV_PREFIXES = ("APPTAINERENV_", "SINGULARITYENV_")
+
+
+def _apptainer_subprocess_env(bin_path: str | None, allowlist: list[str] | None = None) -> dict[str, str]:
+    """Build the host environment for the Apptainer CLI."""
+    if allowlist is None:
+        env = os.environ.copy()
+    else:
+        env = {name: os.environ[name] for name in allowlist if name in os.environ}
     if bin_path:
         env["PATH"] = f"{bin_path}:{env.get('PATH', '')}"
     return env
@@ -337,12 +344,19 @@ class ApptainerProvider:
         create: ApptainerCreateConfig | Mapping[str, Any] | None = None,
         probe: ApptainerProbeConfig | Mapping[str, Any] | None = None,
         bin_path: str | None = None,
+        subprocess_env_allowlist: list[str] | None = None,
     ) -> None:
         self._exec_config = _coerce_config(exec, ApptainerExecConfig)
         self._create_config = _coerce_config(create, ApptainerCreateConfig)
         self._probe = _coerce_config(probe, ApptainerProbeConfig)
         self._binary = _require_apptainer(bin_path)
-        self._subprocess_env = _apptainer_subprocess_env(bin_path)
+        if subprocess_env_allowlist is not None:
+            injected = [name for name in subprocess_env_allowlist if name.startswith(_CONTAINER_ENV_PREFIXES)]
+            if injected:
+                raise ValueError(
+                    f"subprocess_env_allowlist must not name container environment injections: {injected}"
+                )
+        self._subprocess_env = _apptainer_subprocess_env(bin_path, subprocess_env_allowlist)
         self._semaphore = asyncio.Semaphore(self._exec_config.concurrency)
 
     async def _run(
