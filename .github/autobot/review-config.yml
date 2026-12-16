@@ -4,9 +4,12 @@ auto-review:
   mode: comment
   on: [opened, status_change]
   when: ready_for_review
+  same-diff:
+    enabled: true
 
 approval:
   enabled: true
   eligible_teams:
     - automation
     - gym_maintainers
+  sources: [same-diff, command]

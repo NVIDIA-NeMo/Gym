@@ -39,7 +39,7 @@ from openai import (
     DefaultAsyncHttpxClient,
     Timeout,
 )
-from pydantic import ConfigDict, Field, field_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
 from verifiers.clients import NeMoRLChatCompletionsClient
 
 from nemo_gym.agents import BaseResponsesAPIAgentConfig, SimpleResponsesAPIAgent
@@ -69,6 +69,7 @@ from nemo_gym.core import (
     OutcomeAction,
     StageOutcomePolicyConfig,
     accumulate_response_usage,
+    applied_outcome_fields,
     choose_stage_outcome,
     current_model_sampling_segment,
     failure_report_for,
@@ -76,6 +77,7 @@ from nemo_gym.core import (
     rebuild_failure,
     sdk_error_details,
 )
+from nemo_gym.core.outcome_policy import declare_action_kind
 from nemo_gym.server_runtime import (
     BaseRunRequest,
     BaseVerifyResponse,
@@ -581,6 +583,15 @@ class VerifiersAgentConfig(BaseResponsesAPIAgentConfig):
     outcome_policy: StageOutcomePolicyConfig = Field(default_factory=_default_outcome_policy)
     model_name: str = Field(default="", description="Model name")
 
+    @model_validator(mode="before")
+    @classmethod
+    def declare_masked_metric_kinds(cls, data: object) -> object:
+        """Let outcome_policy action rules name a masked metric's kind, such as verifiers_agent:requester_failed."""
+        if isinstance(data, Mapping):
+            for metric in data.get("mask_sample_metrics") or ():
+                declare_action_kind(f"verifiers_agent:{metric}")
+        return data
+
     @field_validator("outcome_policy", mode="before")
     @classmethod
     def keep_untouched_default_rules(cls, value: object) -> object:
@@ -593,6 +604,11 @@ class VerifiersAgentConfig(BaseResponsesAPIAgentConfig):
         default_factory=list,
         description="Extra verifiers State keys (JSON-serializable) copied into response.exported_state, e.g. "
         "['assertion_results'] for AutomationBench per-assertion verdicts. Empty leaves rollouts unchanged.",
+    )
+    mask_sample_metrics: list[str] = Field(
+        default_factory=list,
+        description="Rubric metrics that flag an environment or infrastructure failure, e.g. ['requester_failed']: "
+        "a rollout with any of them above 0 returns mask_sample=True, so its reward is not counted as a measurement.",
     )
 
     max_tokens: int = Field(default=8192, description="Max tokens for generation")
@@ -1046,6 +1062,12 @@ class VerifiersAgent(SimpleResponsesAPIAgent):
         finally:
             _RUBRIC_FAILURES.reset(token)
             _MODEL_CALL_OUTCOME.reset(outcome_token)
+        metrics = resp.metrics or {}
+        if missing := [m for m in self.config.mask_sample_metrics if m not in metrics]:
+            logger.warning(f"Task {body.task_idx}: mask_sample_metrics {missing} not among the rollout's metrics")
+        failed = [m for m in self.config.mask_sample_metrics if metrics.get(m, 0) > 0]
+        if failed:
+            logger.warning(f"Task {body.task_idx}: masked, the environment reported {failed}")
 
         async def scored() -> VerifiersAgentVerifyResponse:
             row: dict[str, Any] = {}
@@ -1075,6 +1097,18 @@ class VerifiersAgent(SimpleResponsesAPIAgent):
                     "failure_outcome_attribution": decision.attribution,
                     **FailureReportRow.fields(failure_report_for(call_failure)),
                 }
+            elif failed:
+                # namespaced kind ('<server>:<kind>'): the metric name says which environment failure it was
+                kind = f"verifiers_agent:{failed[0]}"
+                row = {
+                    "mask_sample": True,
+                    "failure_kind": kind,
+                    "failure_reason": f"environment reported {', '.join(failed)}",
+                }
+                # Only a kind the policy names gets an action, so rollout recovery reruns it (e.g. requester_failed).
+                agent_rules = self.config.outcome_policy.by_stage.get("agent")
+                if agent_rules is not None and kind in agent_rules.by_failure_kind:
+                    row |= applied_outcome_fields(failure_kind=kind, stage="agent", config=self.config.outcome_policy)
             return VerifiersAgentVerifyResponse(
                 ng_trajectory=resp.ng_trajectory,
                 ng_agent_observations=resp.ng_agent_observations,

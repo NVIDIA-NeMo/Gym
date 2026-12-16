@@ -8,13 +8,14 @@ from typing import Any, Optional
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from nemo_gym.agents.agent_activation_types import AgentContinuationCapabilities
 from nemo_gym.agents.base_responses_api_agent import (
+    AGENT_OWNED_SANDBOX_ID_HEADER,
     ROLLOUT_STOP_METADATA_KEY,
     ROLLOUT_STOP_TIMEOUT_SECONDS,
     AgentCloseSessionRequest,
@@ -30,9 +31,13 @@ from nemo_gym.agents.base_responses_api_agent import (
     SimpleResponsesAPIAgent,
 )
 from nemo_gym.agents.testing.agent_session_conformance import check_agent_seed_rejected
-from nemo_gym.agents.utils.sandbox_session import ExpiryUnsupportedError
+from nemo_gym.agents.utils.sandbox_session import ExpiryUnsupportedError, SandboxSession
 from nemo_gym.core.episode_types import EpisodeId, TaskId
 from nemo_gym.core.responses_api_types import NeMoGymResponse
+from nemo_gym.sandbox.api import AsyncSandbox
+from nemo_gym.sandbox.providers.base import SandboxHandle, SandboxSpec
+from nemo_gym.sandbox.providers.docker.provider import DockerProvider
+from nemo_gym.sandbox.providers.registry import get_provider_class
 from nemo_gym.server_runtime.agent_context import AgentContext, AgentContextArtifact
 from nemo_gym.server_runtime.tool_access import DirectHTTPToolAccess, MCPStreamableHTTPConnection, MCPToolAccess
 from nemo_gym.trajectory.trajectory_record import (
@@ -283,6 +288,65 @@ def test_seed_response_carries_the_harness_task_tool_context_declaration() -> No
         )
     # The field has a default so an older harness's reply still validates, as not supporting it.
     assert AgentSeedSessionResponse.model_validate({"agent_session_id": "x"}).supports_task_tool_context is False
+
+
+@pytest.mark.parametrize(
+    "provider_name, owned, started, controller_on_state, reports_id",
+    [
+        ("docker", True, True, False, True),
+        ("docker", True, True, True, True),
+        ("local", True, True, True, False),
+        ("custom", True, True, True, False),
+        ("docker", False, True, False, False),
+        ("docker", True, False, False, False),
+    ],
+    ids=["rollout controller", "seeded controller", "local", "custom Docker wrapper", "borrowed", "unstarted"],
+)
+async def test_agent_seed_identifies_its_own_isolated_harness_sandbox(
+    monkeypatch: pytest.MonkeyPatch,
+    provider_name: str,
+    owned: bool,
+    started: bool,
+    controller_on_state: bool,
+    reports_id: bool,
+) -> None:
+    monkeypatch.setattr("nemo_gym.sandbox.providers.docker.provider._require_docker", lambda: "docker")
+
+    class WrappedDocker(DockerProvider):
+        pass
+
+    provider = WrappedDocker() if provider_name == "custom" else get_provider_class(provider_name)()
+    sandbox = AsyncSandbox(provider)
+    if started:
+        # Return a concrete provider handle without invoking Docker or launching a process.
+        handle = SandboxHandle(provider_name=provider_name, sandbox_id="id/1", raw=None)
+        monkeypatch.setattr(provider, "create", AsyncMock(return_value=handle))
+        await sandbox.start(SandboxSpec())
+    session = SandboxSession(
+        sandbox=sandbox, owns_sandbox=owned, workdir="/app", session_dir="/session", harness="test"
+    )
+
+    class Agent(_GrantCheckingAgent):
+        def _rollout_sandbox_session(self, state: AgentSessionState) -> SandboxSession:
+            return session
+
+    @dataclass
+    class SandboxState(AgentSessionState):
+        session: SandboxSession
+
+    class AgentWithoutRolloutStop(_GrantCheckingAgent):
+        calls_model_from_sandbox = True
+
+        async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> AgentSessionState:
+            return SandboxState(request=body, session=session)
+
+    agent_class = AgentWithoutRolloutStop if controller_on_state else Agent
+    agent = agent_class.model_construct(config=MagicMock(num_workers=1), server_client=MagicMock())
+    request = MagicMock(session={})
+    for _ in range(2):
+        response = Response()
+        await agent.seed_agent_session(request, _seed_request(), response)
+        assert response.headers.get(AGENT_OWNED_SANDBOX_ID_HEADER) == ("id%2F1" if reports_id else None)
 
 
 def test_agent_session_seed_carries_the_tasks_agent_timeout() -> None:
