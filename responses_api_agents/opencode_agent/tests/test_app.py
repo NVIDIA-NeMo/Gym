@@ -1522,8 +1522,8 @@ def test_child_invocation_fallback_preserves_tool_outcome(
     ]
 
 
-@pytest.mark.parametrize("override,expected", [({}, None), ({"interleaved": True}, True)])
-def test_gym_provider_without_interleaved_field_keeps_only_an_override(override: dict, expected: bool | None) -> None:
+@pytest.mark.parametrize("override", [{}, {"interleaved": True}])
+def test_gym_provider_without_interleaved_field_keeps_only_an_override(override: dict) -> None:
     agent = _make_agent(
         model="policy",
         model_server=ModelServerRef(type="responses_api_models", name="policy"),
@@ -1532,7 +1532,11 @@ def test_gym_provider_without_interleaved_field_keeps_only_an_override(override:
     )
     with patch.object(agent, "_resolve_model_base_url", return_value="http://model/v1"):
         config = agent._build_opencode_config("1-2")
-    assert config["provider"]["nemo"]["models"]["policy"].get("interleaved") == expected
+    model = config["provider"]["nemo"]["models"]["policy"]
+    if override:
+        assert model["interleaved"] is True
+    else:
+        assert "interleaved" not in model
 
 
 @pytest.mark.parametrize("override,expected", [({}, {"field": "reasoning_content"}), ({"interleaved": True}, True)])
@@ -1541,6 +1545,21 @@ def test_gym_provider_preserves_interleaved_override(override: dict, expected: d
         model="policy",
         model_server=ModelServerRef(type="responses_api_models", name="policy"),
         opencode_config={"provider": {"nemo": {"models": {"policy": override}}}},
+    )
+    with patch.object(agent, "_resolve_model_base_url", return_value="http://model/v1"):
+        config = agent._build_opencode_config("1-2")
+    assert config["provider"]["nemo"]["models"]["policy"]["interleaved"] == expected
+
+
+@pytest.mark.parametrize("override,expected", [({}, {"field": "reasoning"}), ({"interleaved": True}, True)])
+def test_gym_provider_uses_custom_interleaved_field_and_preserves_override(
+    override: dict, expected: dict | bool
+) -> None:
+    agent = _make_agent(
+        model="policy",
+        model_server=ModelServerRef(type="responses_api_models", name="policy"),
+        opencode_config={"provider": {"nemo": {"models": {"policy": override}}}},
+        interleaved_reasoning_field="reasoning",
     )
     with patch.object(agent, "_resolve_model_base_url", return_value="http://model/v1"):
         config = agent._build_opencode_config("1-2")

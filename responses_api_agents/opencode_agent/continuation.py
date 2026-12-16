@@ -3,6 +3,7 @@
 """Classify stopped OpenCode runs from their saved checkpoints and events."""
 
 import json
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -139,7 +140,7 @@ def _recovered_context_overflow(assistants: list[dict[str, Any]], cleanup: Clean
     )
 
 
-def _opencode_error_events(stdout: str):
+def _opencode_error_events(stdout: str) -> Iterator[Any]:
     """The error object of each explicit OpenCode error event (the event itself if it has none)."""
     for line in stdout.splitlines():
         try:

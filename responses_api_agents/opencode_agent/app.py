@@ -1009,9 +1009,10 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     # Sandbox sessions: sent as chat `reasoning_effort` on every request (the model's reasoningEffort
     # option), e.g. "max". None sends none.
     reasoning_effort: Optional[str] = None
-    # The assistant-message field in which OpenCode replays each turn's reasoning. None sets no field: Gym's
-    # vllm_model serves reasoning inline in content, so OpenCode would replay that field empty.
-    interleaved_reasoning_field: Optional[str] = "reasoning_content"
+    # The assistant-message field in which OpenCode replays each turn's reasoning. None sets no field: by default
+    # (`separate_reasoning_in_chat_replies: false`), Gym's vllm_model serves reasoning inline in content, so OpenCode
+    # would replay that field empty.
+    interleaved_reasoning_field: str | None = "reasoning_content"
     # Sandbox sessions: "remaining_context" sends no max_tokens, so the endpoint chooses the output
     # budget from the context left; "fixed" caps every call at max_output_tokens.
     output_token_policy: Literal["fixed", "remaining_context"] = "fixed"
@@ -1237,7 +1238,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             )
             model = nemo.setdefault("models", {}).get(self.config.model, {})
             if self.config.interleaved_reasoning_field is not None:
-                model.setdefault("interleaved", {"field": "reasoning_content"})
+                model.setdefault("interleaved", {"field": self.config.interleaved_reasoning_field})
             self._deep_merge(
                 model,
                 {
@@ -2085,10 +2086,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 name
                 for name, value in (
                     ("reasoning_effort", self.config.reasoning_effort is not None),
-                    (
-                        "interleaved_reasoning_field",
-                        self.config.interleaved_reasoning_field not in ("reasoning_content", None),
-                    ),
+                    ("interleaved_reasoning_field", self.config.interleaved_reasoning_field != "reasoning_content"),
                     ("output_token_policy", self.config.output_token_policy != "fixed"),
                     ("cache_prompt_date", self.config.cache_prompt_date),
                     ("declare_model_limits", not self.config.declare_model_limits),
@@ -4027,11 +4025,11 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         """Describe a failed OpenCode run that Resources can still grade, or return None.
 
         The supervisor's confirmed cleanup means OpenCode ended. A setup failure (the runner did not start
-        OpenCode, required Gym MCP tools did not connect or were never confirmed, or OpenCode ended before any
-        model step ran, ``answered``, short of its time limit), a transient model-endpoint failure in any of
-        ``model_errors`` (the last assistant message's error and the first error event on stdout), or a sandbox
-        that no longer runs or answers keeps the run an execution error, so the episode is retried rather than
-        graded.
+        OpenCode, required Gym MCP tools did not connect or were never confirmed, or OpenCode ended before
+        any model step ran, ``answered``, short of its time limit), a transient model-endpoint failure in any
+        of ``model_errors`` (the last assistant message's error and the first error event on stdout), or a
+        sandbox that no longer runs or answers keeps the run an execution error, so the episode is retried
+        rather than graded.
         """
         if result is None or result["error"]:
             return None
