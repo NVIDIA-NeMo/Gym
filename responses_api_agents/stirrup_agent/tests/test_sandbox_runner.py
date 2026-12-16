@@ -158,6 +158,29 @@ def test_the_summarization_cutoff_reaches_stirrup(tmp_path, resources, monkeypat
     assert seen["context_summarization_cutoff"] == (math.inf if cutoff is None else cutoff)
 
 
+@pytest.mark.parametrize("strip", [True, False])
+def test_an_assistant_turn_goes_back_to_the_model_as_written_unless_stripping_is_on(tmp_path, resources, strip):
+    """Training on recorded tokens needs each call to continue the previous one as the model wrote it; by default an
+    unparsed tool-call block is removed from the history sent back."""
+    workdir = tmp_path / "root"
+    workdir.mkdir()
+    reply = 'Checking first.\n<tool_call>{"name": "code_exec", "arguments": {"cmd": "true"}}</tool_call>'
+    model = _ModelServer(
+        [{"role": "assistant", "content": reply}, _call("finish", json.dumps({"reason": "done", "paths": []}))]
+    )
+    payload = _payload(model.base_url, resources.base_url, workdir)
+    payload["client"]["strip_unparsed_tool_blocks"] = strip
+    try:
+        asyncio.run(run(payload, tmp_path, Observer()))
+    finally:
+        model.close()
+    assert len(model.requests) == 2
+    (assistant,) = [m for m in model.requests[1]["messages"] if m["role"] == "assistant"]
+    content = assistant["content"]
+    text = content if isinstance(content, str) else "".join(part["text"] for part in content)
+    assert ("<tool_call>" in text) is (not strip)
+
+
 async def _cancelled_after_the_model_hangs(payload: dict, tmp_path: Path, model: _ModelServer) -> dict:
     task = asyncio.ensure_future(run(payload, tmp_path, Observer()))
     assert await asyncio.to_thread(model.blocked.wait, 30), "the model was never called"
