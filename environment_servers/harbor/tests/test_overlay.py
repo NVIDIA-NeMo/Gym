@@ -7,14 +7,20 @@ verifier.
 """
 
 import asyncio
+import io
 import json
 import shlex
 import shutil
 import subprocess
+import tarfile
 
 import pytest
 
-from environment_servers.harbor.overlay import overlay_shell_command, overlay_workdir_command
+from environment_servers.harbor.overlay import (
+    overlay_copy_target_command,
+    overlay_shell_command,
+    overlay_workdir_command,
+)
 from environment_servers.harbor.tests.conftest import (
     COMPOSE_YAML,
     HEALTHCHECK_TOML,
@@ -23,6 +29,7 @@ from environment_servers.harbor.tests.conftest import (
     OVERLAY_DOCKERFILE,
     SEPARATE_IN_TASK_IMAGE_TOML,
     TASK_TOML,
+    CopySandbox,
     FakeCompose,
     FakeSandbox,
     OverlaySandbox,
@@ -31,7 +38,7 @@ from environment_servers.harbor.tests.conftest import (
     write_image_config,
 )
 from environment_servers.harbor.verifier import _verifier_image
-from nemo_gym.data.tasks.harbor import HarborTaskError, OverlayRun, load_task
+from nemo_gym.data.tasks.harbor import HarborTaskError, OverlayCopy, OverlayRun, load_task
 from nemo_gym.sandbox import SandboxExecResult, SandboxSpec, cpu_cap_env
 
 
@@ -89,6 +96,31 @@ class TestOverlay:
             "cd '/app src' || exit 1; exec /bin/sh -c 'make all'"
         )
         assert overlay_shell_command(OverlayRun(command="true")) == "cd / || exit 1; exec /bin/sh -c true"
+
+    @pytest.mark.parametrize(
+        ("step", "files", "landed"),
+        [
+            # A directory exists already: the file goes inside it, whatever the line's spelling.
+            (OverlayCopy(("a.txt",), "/d"), ["d/"], "d/a.txt"),
+            # Nothing there: the file becomes the destination, and the folder above it is made.
+            (OverlayCopy(("a.txt",), "/d/b.txt"), [], "d/b.txt"),
+            # A trailing slash or several sources copy into the destination, made on the way.
+            (OverlayCopy(("a.txt",), "/d", into_directory=True), [], "d/a.txt"),
+            # A path with a blank in it stays one word.
+            (OverlayCopy(("a.txt",), "/my dir/x.txt"), [], "my dir/x.txt"),
+        ],
+    )
+    def test_copy_target_command_places_a_file_as_docker_does(self, tmp_path, step, files, landed):
+        root = tmp_path / "root"
+        root.mkdir()
+        for name in files:
+            (root / name).mkdir(parents=True)
+        command = overlay_copy_target_command(step, "src/a.txt").replace(
+            step.destination, str(root) + step.destination
+        )
+        out = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=True).stdout.strip()
+        assert out == str(root / landed)
+        assert (root / landed).parent.is_dir()
 
     def test_workdir_command_creates_as_root_and_hands_the_directory_to_the_user(self):
         assert overlay_workdir_command("/app", None) == "mkdir -p /app"
@@ -161,6 +193,60 @@ class TestOverlay:
         assert commands.index("test -f /app/ready.txt") > commands.index(third["command"])
         # The harness got its session only after all of it.
         assert server.server_client.seed_bodies()
+
+    async def test_copy_lines_upload_their_sources_among_the_run_lines_in_dockerfile_order(
+        self, tmp_path, monkeypatch
+    ):
+        folder = tmp_path / "datasets" / "ds"
+        environment = folder / "hello" / "environment"
+        (environment / "documents" / "__pycache__").mkdir(parents=True)
+        (environment / "documents" / "hello.txt").write_text("hello\n")
+        (environment / "documents" / "__pycache__" / "x.pyc").write_bytes(b"\x00")
+        (environment / "note.txt").write_text("note\n")
+        (folder / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
+        dockerfile = (
+            "FROM debian:bookworm-slim\nWORKDIR /workspace\nCOPY documents /workspace/documents\n"
+            "RUN test -f /workspace/documents/hello.txt\nCOPY note.txt /workspace/notes/\nENTRYPOINT []\n"
+        )
+        server, task, sandbox, _ = self.overlay_server(
+            tmp_path, monkeypatch, dockerfile=dockerfile, sandbox=CopySandbox()
+        )
+        assert [type(step) for step in task.overlay] == [OverlayCopy, OverlayRun, OverlayCopy]
+
+        response = await run_episode(server, task)
+
+        assert response.failure is None, response.failure
+        directory, single = sandbox.uploaded_archives[0], sandbox.uploads[1]
+        # The directory travels as an archive of its contents, without what the task digest skips.
+        with tarfile.open(fileobj=io.BytesIO(directory)) as tar:
+            assert sorted(m.name.removeprefix("./") for m in tar.getmembers() if m.isfile()) == ["hello.txt"]
+        # The file goes where the line says (it names a directory), and only after the RUN line before it.
+        assert (single[0].name, single[1]) == ("note.txt", "/workspace/notes/note.txt")
+        commands = [c["command"] for c in sandbox.execs]
+        run = next(i for i, c in enumerate(commands) if "test -f /workspace/documents/hello.txt" in c)
+        extract = next(i for i, c in enumerate(commands) if "tar" in c and "/workspace/documents" in c)
+        target = commands.index("mkdir -p /workspace/notes && echo /workspace/notes/note.txt")
+        assert extract < run < target
+        assert sandbox.execs[target]["ran_as"] == "root"
+
+    async def test_a_failing_copy_upload_is_retriable_and_names_the_line(self, tmp_path, monkeypatch):
+        folder = tmp_path / "datasets" / "ds"
+        (folder / "hello" / "environment").mkdir(parents=True)
+        (folder / "hello" / "environment" / "note.txt").write_text("note\n")
+        (folder / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
+        server, task, sandbox, _ = self.overlay_server(
+            tmp_path,
+            monkeypatch,
+            dockerfile="FROM debian:bookworm-slim\nCOPY note.txt /notes/n.txt\nENTRYPOINT []\n",
+            sandbox=CopySandbox(fail_upload=True),
+        )
+
+        response = await run_episode(server, task)
+
+        failure = response.failure
+        assert failure.stage == "seed" and not failure.terminal
+        assert "COPY line 1/1 'COPY note.txt /notes/n.txt': tar: cannot write" in failure.failure_reason
+        assert sandbox.stopped and server.server_client.calls == []
 
     async def test_root_image_without_user_keeps_the_plain_exec_path(self, tmp_path, monkeypatch):
         server, task, sandbox, _ = self.overlay_server(

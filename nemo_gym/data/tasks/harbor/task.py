@@ -19,11 +19,12 @@ from nemo_gym.data.tasks.harbor.dataset_config import (
     apply_dataset_config,
     read_dataset_config,
 )
-from nemo_gym.data.tasks.harbor.digest import content_hash, context_digest
+from nemo_gym.data.tasks.harbor.digest import content_hash, context_digest, is_ignored
 from nemo_gym.data.tasks.harbor.dockerfile import (
     BaseImageConfig,
     DockerfileNeedsBuild,
     ImageConfigRequired,
+    OverlayCopy,
     OverlayRun,
     OverlayWorkdir,
     parse_dockerfile,
@@ -163,7 +164,9 @@ class HarborTask:
 
     ``overlay`` is Gym-derived data, not a Harbor field: the Dockerfile's ``RUN`` lines
     (with the ``WORKDIR``, ``ENV`` and ``USER`` in effect for each) that the server runs
-    in the pulled base image at seed. Empty for a prebuilt image or a pull-mode Dockerfile.
+    in the pulled base image at seed, and its ``COPY`` lines (:class:`OverlayCopy`), whose sources the server
+    uploads from ``environment/`` at their place among the ``RUN`` lines. Empty for a prebuilt image or a
+    pull-mode Dockerfile.
 
     ``overlay_workdirs`` are the Dockerfile's ``WORKDIR`` instructions for an overlay-mode task,
     in order with the user in effect at each, so the server creates every one of them as a build
@@ -249,7 +252,7 @@ class HarborTask:
     workdir: str | None
     env: dict[str, str]
     user: str | None
-    overlay: tuple[OverlayRun, ...] = ()
+    overlay: tuple[OverlayRun | OverlayCopy, ...] = ()
     sandbox_user: str | None = None
     built_image: str | None = None
     context_id: str | None = None
@@ -354,7 +357,46 @@ def _build_required(dockerfile: Path, reason: Exception, root: Path) -> HarborTa
     )
 
 
-def dockerfile_base_image(task_folder: Path, declared_image: str | None) -> str | None:
+def _dockerignore_excess(context: Path, copies: list[OverlayCopy]) -> str | None:
+    """The first ``.dockerignore`` line that leaves out more than the overlay's upload does, or ``None``.
+
+    The upload skips the names the task digest skips (:func:`nemo_gym.data.tasks.harbor.digest.is_ignored`) and
+    applies no ``.dockerignore``. So the file is accepted when every line names only those, or the build files
+    ``Dockerfile`` and ``.dockerignore`` while no ``COPY`` source is the context itself or that file. A negation
+    or any other pattern means the build would have copied less than the upload does.
+    """
+    sources = {source for step in copies for source in step.sources}
+    for line in (context / ".dockerignore").read_text().splitlines():
+        line = line.strip().rstrip("/")
+        if not line or line.startswith("#") or is_ignored(line):
+            continue
+        if line in ("Dockerfile", ".dockerignore") and not sources & {".", line}:
+            continue
+        return line
+    return None
+
+
+def _check_copy_sources(dockerfile: Path, overlay: tuple[OverlayRun | OverlayCopy, ...]) -> None:
+    """Refuse an overlay ``COPY`` the server could not reproduce: a missing source, a link, or one that a
+    ``.dockerignore`` would filter (see :func:`_dockerignore_excess`)."""
+    copies = [step for step in overlay if isinstance(step, OverlayCopy)]
+    if not copies:
+        return
+    context = dockerfile.parent
+    for step in copies:
+        for source in step.sources:
+            path = context / source
+            if path.is_symlink() or not path.exists():
+                raise HarborTaskError(f"{dockerfile}: {step.command}: {source!r} is missing from {context} or a link")
+    excess = _dockerignore_excess(context, copies) if (context / ".dockerignore").is_file() else None
+    if excess is not None:
+        raise HarborTaskError(
+            f"{dockerfile}: the .dockerignore line {excess!r} excludes more than the overlay's upload skips, so the "
+            "COPY lines would copy different files; the Dockerfile needs a build"
+        )
+
+
+def dockerfile_base_image(task_folder: Path, declared_image: str | None, *, allow_copy: bool = False) -> str | None:
     """The image whose recorded configuration the task's Dockerfile resolves against, if it has one.
 
     A prebuilt ``docker_image`` already holds whatever its Dockerfile's ``RUN`` lines did, so only a
@@ -365,7 +407,7 @@ def dockerfile_base_image(task_folder: Path, declared_image: str | None) -> str 
     if not dockerfile.is_file():
         return None
     try:
-        parsed = parse_dockerfile(dockerfile.read_text())
+        parsed = parse_dockerfile(dockerfile.read_text(), allow_copy=allow_copy)
     except (DockerfileNeedsBuild, UnicodeDecodeError):
         return None
     if declared_image is not None and parsed.has_runs:
@@ -545,7 +587,7 @@ def load_task(path: Path, *, root: Path | None = None, image_configs: Mapping[st
     workdir = environment.workdir
     env = dict(environment.env)
     user: str | None = None
-    overlay: tuple[OverlayRun, ...] = ()
+    overlay: tuple[OverlayRun | OverlayCopy, ...] = ()
     overlay_workdirs: tuple[OverlayWorkdir, ...] = ()
     resolved = None
     base_known = False
@@ -580,7 +622,7 @@ def load_task(path: Path, *, root: Path | None = None, image_configs: Mapping[st
         except (OSError, UnicodeDecodeError) as exc:
             raise HarborTaskError(f"{dockerfile}: {exc}") from exc
         try:
-            parsed = parse_dockerfile(dockerfile_text)
+            parsed = parse_dockerfile(dockerfile_text, allow_copy=dataset.overlay_copy)
         except DockerfileNeedsBuild as exc:
             # Build mode: prepare built the context once and recorded the image next to the tasks. A task that
             # declares docker_image runs it, unless prepare built its own Dockerfile for it under `builds.force`
@@ -669,6 +711,7 @@ def load_task(path: Path, *, root: Path | None = None, image_configs: Mapping[st
                 env = resolved.env | env
                 user = resolved.user
                 overlay = resolved.runs
+                _check_copy_sources(dockerfile, overlay)
                 # Pull mode creates nothing: only an overlay makes the Dockerfile's directories at seed.
                 overlay_workdirs = resolved.workdirs if resolved.runs else ()
                 if base is not None:

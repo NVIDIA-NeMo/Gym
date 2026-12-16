@@ -3,15 +3,16 @@
 
 """Apply a Dockerfile overlay at seed, the way docker build would have applied it.
 
-Overlay mode is a pullable FROM plus RUN, WORKDIR, ENV and USER lines that the loader recorded
+Overlay mode is a pullable FROM plus RUN, COPY, WORKDIR, ENV and USER lines that the loader recorded
 without a build. At seed the server replays them in the pulled base image: each RUN through the
-image's shell as the user docker build would use, each WORKDIR created with the right owner,
-and every failure classified as terminal or retryable from the exec result. The module holds
-the shell command builders, the output tail and result check, the two overlay errors and the
-mixin method that drives the replay.
+image's shell as the user docker build would use, each COPY as an upload of its build-context
+sources, each WORKDIR created with the right owner, and every failure classified as terminal or
+retryable from the exec result. The module holds the shell command builders, the output tail and
+result check, the two overlay errors and the mixin method that drives the replay.
 """
 
 import asyncio
+import posixpath
 import shlex
 from collections.abc import Mapping
 
@@ -23,8 +24,9 @@ from environment_servers.harbor.users import (
     _is_root,
     _user_group,
 )
-from nemo_gym.data.tasks.harbor import HarborTask, OverlayRun
-from nemo_gym.sandbox import AsyncSandbox, SandboxExecResult
+from nemo_gym.data.tasks.harbor import HarborTask, OverlayCopy, OverlayRun
+from nemo_gym.data.tasks.harbor.digest import is_ignored
+from nemo_gym.sandbox import AsyncSandbox, SandboxExecResult, SandboxTransferError, upload_dir
 
 
 # How much of a failed overlay RUN line's output the seed error carries.
@@ -78,6 +80,22 @@ def overlay_workdir_command(workdir: str, user: str | int | None) -> str:
     if _is_plain_root(user):
         return f"mkdir -p {quoted}"
     return f"test -d {quoted} || (mkdir -p {quoted} && chown {shlex.quote(str(user))} {quoted})"
+
+
+def overlay_copy_target_command(step: OverlayCopy, source: str) -> str:
+    """Shell that prints where one file source of a ``COPY`` lands, after making the folder above it.
+
+    Docker puts a file inside the destination when the line copies into a directory (several sources or a
+    trailing ``/``) or the destination is a directory already, and else makes it the destination. The sandbox
+    knows which, so the command asks it.
+    """
+    destination = shlex.quote(step.destination)
+    name = shlex.quote(posixpath.basename(source))
+    inside = f"mkdir -p {destination} && echo {destination}/{name}"
+    alone = f'mkdir -p "$(dirname {destination})" && echo {destination}'
+    if step.into_directory:
+        return inside
+    return f"if [ -d {destination} ]; then {inside}; else {alone}; fi"
 
 
 def _output_tail(result: SandboxExecResult, limit: int = OVERLAY_OUTPUT_TAIL) -> str:
@@ -169,13 +187,35 @@ class HarborOverlayMixin:
             await as_root(overlay_workdir_command(path, await effective_user(user, label)), label, f"WORKDIR {path}")
             prepared_workdirs.add(path)
 
+        async def copy(step: OverlayCopy, label: str) -> None:
+            """Upload each source of the line from the build context, as root: a directory's contents into the
+            destination, a file where Docker would put it. The upload skips what the task digest skips."""
+            context = task.path / "environment"
+            for source in step.sources:
+                local = context / source
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise HarborOverlayError(f"{label} not run: [environment].build_timeout_sec={budget} is used up")
+                try:
+                    if local.is_dir():
+                        await upload_dir(sandbox, local, step.destination, timeout_s=remaining, ignore=is_ignored)
+                    else:
+                        target = await as_root(overlay_copy_target_command(step, source), label, "destination")
+                        await sandbox.upload(local, (target.stdout or "").strip().splitlines()[-1])
+                except SandboxTransferError as exc:
+                    raise HarborOverlayUnavailable(f"{label}: {exc}") from exc
+
         workdirs = list(task.overlay_workdirs)
         for index, step in enumerate(task.overlay, 1):
-            label = f"RUN line {index}/{total} {step.command!r}"
+            kind = "COPY" if isinstance(step, OverlayCopy) else "RUN"
+            label = f"{kind} line {index}/{total} {step.command!r}"
             # The WORKDIR instructions before this line, in their order, each owned by the user of its point.
             while workdirs and workdirs[0].before < index:
                 instruction = workdirs.pop(0)
                 await make_workdir(instruction.path, instruction.user, label)
+            if isinstance(step, OverlayCopy):
+                await copy(step, label)
+                continue
             user = await effective_user(step.user, label)
             await make_workdir(step.workdir, user, label)
             remaining = deadline - loop.time()

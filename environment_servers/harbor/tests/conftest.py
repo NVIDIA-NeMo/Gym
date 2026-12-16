@@ -46,7 +46,7 @@ from nemo_gym.data.tasks.harbor import (
     context_digest,
     load_task,
 )
-from nemo_gym.sandbox import SandboxExecResult, SandboxSpec
+from nemo_gym.sandbox import SandboxExecResult, SandboxSpec, SandboxTransferError
 
 
 TASK_TOML = """
@@ -559,6 +559,24 @@ class OverlaySandbox(FakeSandbox):
         if self.failing and seen and self.failing in seen["command"]:
             return self.failure
         return result
+
+
+@dataclass
+class CopySandbox(OverlaySandbox):
+    """Answers the overlay's ``COPY`` destination command the way a shell would; ``fail_upload`` makes every upload fail."""
+
+    fail_upload: bool = False
+
+    async def exec(self, command, *, cwd=None, env=None, timeout_s=None, user=None):
+        result = await super().exec(command, cwd=cwd, env=env, timeout_s=timeout_s, user=user)
+        if " && echo /" in command:
+            return SandboxExecResult(stdout=command.rsplit(" && echo ", 1)[1] + "\n", stderr="", return_code=0)
+        return result
+
+    async def upload(self, local_path, remote_path):
+        if self.fail_upload:
+            raise SandboxTransferError("tar: cannot write")
+        await super().upload(local_path, remote_path)
 
 
 SEPARATE_IN_TASK_IMAGE_TOML = TASK_TOML.replace("[verifier]\n", '[verifier]\nenvironment_mode = "separate"\n')

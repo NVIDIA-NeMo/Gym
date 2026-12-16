@@ -575,6 +575,54 @@ class TestLoadTask:
         with pytest.raises(HarborTaskError, match=r"needs a build \(RUN with a heredoc"):
             load_task(write_task(tmp_path / "t", dockerfile="FROM ubuntu\nRUN <<EOF\ntrue\nEOF"))
 
+    def write_copy_task(
+        self, tmp_path, dockerfile="FROM ubuntu:24.04\nWORKDIR /w\nCOPY docs /w/docs\n", dockerignore=None
+    ):
+        folder = write_task(tmp_path / "t", dockerfile=dockerfile)
+        (folder / "environment" / "docs").mkdir()
+        (folder / "environment" / "docs" / "a.txt").write_text("a\n")
+        if dockerignore is not None:
+            (folder / "environment" / ".dockerignore").write_text(dockerignore)
+        write_image_config(tmp_path, "ubuntu:24.04", Env=[f"PATH={IMAGE_PATH}"])
+        return folder
+
+    def test_a_copy_is_an_overlay_step_only_when_the_dataset_opts_in(self, tmp_path):
+        folder = self.write_copy_task(tmp_path)
+        with pytest.raises(HarborTaskError, match=r"needs a build \(COPY\)"):
+            load_task(folder)
+        (tmp_path / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
+        task = load_task(folder)
+        assert task.image == "ubuntu:24.04" and [step.command for step in task.overlay] == ["COPY docs /w/docs"]
+        assert task.needs_sandbox
+
+    def test_overlay_copy_refuses_a_missing_source_and_a_link(self, tmp_path):
+        folder = self.write_copy_task(tmp_path, "FROM ubuntu:24.04\nWORKDIR /w\nCOPY nope /w/nope\n")
+        (tmp_path / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
+        with pytest.raises(HarborTaskError, match="'nope' is missing from .*environment or a link"):
+            load_task(folder)
+        (folder / "environment" / "real.txt").write_text("x")
+        (folder / "environment" / "nope").symlink_to("real.txt")
+        with pytest.raises(HarborTaskError, match="'nope' is missing from .*environment or a link"):
+            load_task(folder)
+
+    def test_overlay_copy_takes_a_dockerignore_that_names_only_what_the_upload_skips(self, tmp_path):
+        (tmp_path / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
+        folder = self.write_copy_task(tmp_path, dockerignore="Dockerfile\n.dockerignore\n__pycache__/\n*.pyc\n# c\n\n")
+        assert load_task(folder).overlay
+        # The context itself as the source would upload the build files the ignore file leaves out.
+        (folder / "environment" / "Dockerfile").write_text("FROM ubuntu:24.04\nWORKDIR /w\nCOPY . /w\n")
+        with pytest.raises(
+            HarborTaskError, match="the .dockerignore line 'Dockerfile' excludes more than the overlay's"
+        ):
+            load_task(folder)
+
+    @pytest.mark.parametrize("pattern", ["docs/secret.txt", "!docs/a.txt", "*", "docs/**/x.txt"])
+    def test_overlay_copy_refuses_a_dockerignore_that_would_copy_less_than_the_upload(self, tmp_path, pattern):
+        (tmp_path / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
+        folder = self.write_copy_task(tmp_path, dockerignore=f"*.pyc\n{pattern}\n")
+        with pytest.raises(HarborTaskError, match=f"the .dockerignore line {re.escape(repr(pattern))} excludes more"):
+            load_task(folder)
+
     def test_overlay_dockerfile_records_the_run_lines(self, tmp_path):
         toml = HELLO_TOML + '\n[environment.env]\nDEBIAN_FRONTEND = "teletype"\n'
         folder = write_task(tmp_path / "t", dockerfile=TB21_DEBIAN_DOCKERFILE, toml=toml)
@@ -4687,6 +4735,15 @@ class TestTrainingMetadata:
         assert dataset_entry("ds", rows, None)["verified"] is False
         assert "allowed_agents" not in dataset_entry("ds", rows, None)
 
+    def test_overlay_copy_is_a_real_boolean(self, tmp_path):
+        from nemo_gym.data.tasks.harbor.dataset_config import read_dataset_config
+
+        (tmp_path / "dataset.toml").write_text('[gym]\noverlay_copy = "yes"\n')
+        with pytest.raises(ValueError, match="overlay_copy"):
+            read_dataset_config(tmp_path)
+        (tmp_path / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
+        assert read_dataset_config(tmp_path).overlay_copy is True and not read_dataset_config(tmp_path).is_empty
+
     @pytest.mark.parametrize(
         "table",
         [
@@ -4694,6 +4751,7 @@ class TestTrainingMetadata:
             {"domain": "coding"},
             {"name": "ds_v2"},
             {"verified": True},
+            {"overlay_copy": True},
             {"allowed_agents": ["hermes_agent"]},
             {"license": "MIT"},
             {"type": "benchmark"},

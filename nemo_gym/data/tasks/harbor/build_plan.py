@@ -93,7 +93,9 @@ def detect_tool(repository: str | None = None) -> str | None:
     return None
 
 
-def needs_build(dockerfile_text: str, image_configs: dict[str, Any] | None = None) -> bool:
+def needs_build(
+    dockerfile_text: str, image_configs: dict[str, Any] | None = None, *, allow_copy: bool = False
+) -> bool:
     """Whether a Dockerfile is outside what pull and overlay mode can run.
 
     A file whose instructions can only be resolved against its base image's configuration is
@@ -102,7 +104,7 @@ def needs_build(dockerfile_text: str, image_configs: dict[str, Any] | None = Non
     never left unbuilt because the base image was unknown.
     """
     try:
-        parsed = parse_dockerfile(dockerfile_text)
+        parsed = parse_dockerfile(dockerfile_text, allow_copy=allow_copy)
     except DockerfileNeedsBuild:
         return True
     try:
@@ -307,7 +309,10 @@ def plan_builds(
             # Harbor's --force-build builds a declared image's Dockerfile whatever it holds; the loader runs a pull
             # or overlay mode file over the declared image only while nothing was built for the task.
             (force and config.environment.docker_image)
-            or (not config.environment.docker_image and needs_build(text, image_configs))
+            or (
+                not config.environment.docker_image
+                and needs_build(text, image_configs, allow_copy=dataset.overlay_copy)
+            )
         ):
             planned.append(MAIN_SERVICE)
         planned += sidecar_build_services(context)
