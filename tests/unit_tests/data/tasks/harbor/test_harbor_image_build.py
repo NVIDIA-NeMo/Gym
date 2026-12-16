@@ -107,6 +107,21 @@ class TestPrepareBuilds:
         monkeypatch.setattr(prepare_builds, "ImageBuilder", factory)
         return made
 
+    def test_prepare_gives_the_builder_the_configured_storage_root(self, tmp_path, fake_builder):
+        from nemo_gym.data.tasks.harbor.build_options import BuildOptions
+        from nemo_gym.data.tasks.harbor.prepare import prepare_target
+
+        folder = tmp_path / "ds"
+        write_task(folder / "a")
+        write_base_record(folder)
+        storage = tmp_path / "buildah-store"
+        prepare_target(
+            str(folder),
+            output_root=tmp_path / "out",
+            build=BuildOptions(tool="buildah", repository="reg.example/r", storage_root=storage),
+        )
+        assert [made["storage_root"] for made in fake_builder] == [storage]
+
     def test_prepare_builds_once_and_the_tasks_load_in_pull_mode(self, tmp_path, fake_builder, capsys):
         from nemo_gym.data.tasks.harbor.build_options import BuildOptions
         from nemo_gym.data.tasks.harbor.prepare import prepare_target
@@ -119,7 +134,9 @@ class TestPrepareBuilds:
         prepared = prepare_target(
             str(folder), output_root=tmp_path / "out", build=BuildOptions(tool="podman", repository="reg.example/r")
         )
-        assert fake_builder == [{"tool": "podman", "repository": "reg.example/r", "platform": None}]
+        assert fake_builder == [
+            {"tool": "podman", "repository": "reg.example/r", "platform": None, "storage_root": None}
+        ]
         assert [t.task_id for t in prepared.tasks] == ["a", "b", "c"]
         built = next(t for t in prepared.tasks if t.task_id == "a")
         # One build for the two identical contexts, under Harbor's name for it, pinned by its pushed digest.
@@ -513,7 +530,9 @@ class TestPrepareBuilds:
         write_base_record(folder)
         tool = FakeTool("buildah")
         monkeypatch.setattr(
-            prepare_builds, "ImageBuilder", lambda **kw: ImageBuilder(run=tool, storage_root=tmp_path / "s", **kw)
+            prepare_builds,
+            "ImageBuilder",
+            lambda storage_root, **kw: ImageBuilder(run=tool, storage_root=tmp_path / "s", **kw),
         )
         with pytest.raises(
             ValueError,
@@ -592,6 +611,20 @@ class TestBuildOptions:
         assert BuildOptions.from_config(block) == BuildOptions(
             enabled=False, tool="buildah", repository="flag.example/r", platform="linux/amd64"
         )
+
+    def test_from_config_reads_storage_root(self):
+        """builds.storage_root is where buildah keeps its layers; it must be an absolute path so it does not depend on the
+        working directory of the run."""
+        from nemo_gym.data.tasks.harbor.build_options import BuildOptions
+
+        assert BuildOptions.from_config({}).storage_root is None
+        assert BuildOptions.from_config({"builds": {"storage_root": ""}}).storage_root is None
+        options = BuildOptions.from_config({"builds": {"storage_root": "/tmp/me/buildah"}})
+        assert options.storage_root == Path("/tmp/me/buildah")
+        with pytest.raises(ValueError, match="`builds.storage_root` must be an absolute path; got 'relative/dir'"):
+            BuildOptions.from_config({"builds": {"storage_root": "relative/dir"}})
+        with pytest.raises(ValueError, match="`builds.storage_root` must be a string; got 3"):
+            BuildOptions.from_config({"builds": {"storage_root": 3}})
 
     def test_from_config_refuses_unknown_settings_and_wrong_types(self):
         from nemo_gym.data.tasks.harbor.build_options import BuildOptions
