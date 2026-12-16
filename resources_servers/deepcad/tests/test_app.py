@@ -57,6 +57,11 @@ def request(text: str) -> DeepCADVerifyRequest:
     )
 
 
+async def write_sealed_step(source: str, destination: Path) -> None:
+    # A stand-in for the download of the sealed copy. The host checks the size of the file before it scores it.
+    Path(destination).write_bytes(b"ISO-10303-21;\n")
+
+
 @pytest.fixture
 def server(tmp_path: Path) -> DeepCADResourcesServer:
     cq.exporters.export(cq.Workplane("XY").box(1, 2, 3), str(tmp_path / "box.step"))
@@ -198,6 +203,7 @@ async def test_sandbox_outcomes(
     server.config.operation_bonus.enabled = bonus_enabled
     monkeypatch.setenv("BASH_FUNC_exit-dramatically%%", "() { exit 1; }")
     sandbox = AsyncMock()
+    sandbox.download.side_effect = write_sealed_step
     sandbox.exec.side_effect = [
         probe,
         execution,
@@ -243,7 +249,9 @@ async def test_opensandbox_grading_runs_code_unprivileged_without_egress(server:
     server.config.sandbox_provider = {"opensandbox": {}}
     server.config.sandbox_user = "cad"
     sandbox = AsyncMock()
+    sandbox.download.side_effect = write_sealed_step
     sandbox.exec.side_effect = [
+        SandboxExecResult("", "", 0),
         SandboxExecResult("", "", 0),
         SandboxExecResult("", "", 0),
         SandboxExecResult("100", "", 0),
@@ -257,7 +265,8 @@ async def test_opensandbox_grading_runs_code_unprivileged_without_egress(server:
             result = await server._evaluate("result=1", "box.step")
     assert result["reward"] == 0.82
     assert factory.call_args.args[1].provider_options == {"network_policy": {"defaultAction": "deny", "egress": []}}
-    probe, execution, check, seal = sandbox.exec.call_args_list
+    probe, switch, execution, check, seal = sandbox.exec.call_args_list
+    assert switch.args[0] == "true" and switch.kwargs["user"] == "root"
     assert probe.kwargs["user"] == execution.kwargs["user"] == check.kwargs["user"] == "cad"
     assert seal.kwargs["user"] == "root"
 
@@ -308,7 +317,9 @@ async def test_opensandbox_grading_by_name_runs_code_as_the_configured_user(serv
     server.config.sandbox_provider = "sandbox"
     server.config.sandbox_user = "builder"
     sandbox = AsyncMock()
+    sandbox.download.side_effect = write_sealed_step
     sandbox.exec.side_effect = [
+        SandboxExecResult("", "", 0),
         SandboxExecResult("", "", 0),
         SandboxExecResult("", "", 0),
         SandboxExecResult("100", "", 0),
@@ -322,7 +333,8 @@ async def test_opensandbox_grading_by_name_runs_code_as_the_configured_user(serv
             result = await server._evaluate("result=1", "box.step")
     assert result["reward"] == 0.82
     assert factory.call_args.args[1].provider_options == {"network_policy": {"defaultAction": "deny", "egress": []}}
-    probe, execution, check, seal = sandbox.exec.call_args_list
+    probe, switch, execution, check, seal = sandbox.exec.call_args_list
+    assert switch.args[0] == "true" and switch.kwargs["user"] == "root"
     assert probe.kwargs["user"] == execution.kwargs["user"] == check.kwargs["user"] == "builder"
     assert seal.kwargs["user"] == "root"
     assert 'test "$(id -u)" -ne 0' in probe.args[0] and ": > /sandbox/run.log" in probe.args[0]
@@ -414,6 +426,7 @@ async def test_sandbox_user_setup_errors_are_masked_not_scored(
     # The probe and the program run for real. The artifact check and the seal are canned.
     canned = [
         None,
+        SandboxExecResult("", "", 0),
         None,
         SandboxExecResult("100", "", 0),
         SandboxExecResult('{"path":"/tmp/deepcad-sealed-test/prediction.step"}', "", 0),
@@ -426,6 +439,7 @@ async def test_sandbox_user_setup_errors_are_masked_not_scored(
 
     sandbox = AsyncMock()
     sandbox.exec.side_effect = run
+    sandbox.download.side_effect = write_sealed_step
     context = MagicMock()
     context.__aenter__ = AsyncMock(return_value=sandbox)
     context.__aexit__ = AsyncMock(return_value=False)
@@ -444,7 +458,7 @@ async def test_sandbox_user_setup_errors_are_masked_not_scored(
         assert sandbox.exec.await_count == 1
     else:
         assert result["reward"] == 0.82 and not result.get("mask_sample", False)
-        assert sandbox.exec.await_count == 4
+        assert sandbox.exec.await_count == 5
 
 
 @pytest.mark.asyncio
@@ -733,6 +747,7 @@ async def test_verifier_retries_same_source_in_fresh_sandbox(server, recover):
     server.config.inconclusive_verification_retries = 1
     sandboxes = [AsyncMock(), AsyncMock()]
     sandboxes[0].exec.return_value = SandboxExecResult("", "", 0, "runtime")
+    sandboxes[1].download.side_effect = write_sealed_step
     sandboxes[1].exec.side_effect = (
         [
             SandboxExecResult("", "", 0),
@@ -770,6 +785,7 @@ async def test_verifier_retries_same_source_in_fresh_sandbox(server, recover):
 async def test_scoring_exception_exhausts_retry_with_verifier_kind(server):
     server.config.inconclusive_verification_retries = 0
     sandbox = AsyncMock()
+    sandbox.download.side_effect = write_sealed_step
     sandbox.exec.side_effect = [
         SandboxExecResult("", "", 0),
         SandboxExecResult("", "", 0),
@@ -848,3 +864,105 @@ async def test_fusion_cannot_extend_the_model_execution_budget(server):
     assert result.failure_kind == "deepcad:execution"
     assert sandbox.exec.await_count == 3
     sandbox.download.assert_not_awaited()
+
+
+def _sealed_sandbox(*results: SandboxExecResult) -> tuple[AsyncMock, MagicMock]:
+    sandbox = AsyncMock()
+    sandbox.exec.side_effect = list(results)
+    context = MagicMock(__aenter__=AsyncMock(return_value=sandbox), __aexit__=AsyncMock(return_value=False))
+    return sandbox, context
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "size, scored", [(0, False), (64, True), (65, False)], ids=["empty", "at-limit", "over-limit"]
+)
+async def test_the_host_checks_the_size_of_the_downloaded_step(server, size, scored):
+    # On a deployment where the program can get root in the sandbox, it can replace the sealed copy after the seal
+    # step. The host then checks the size again before it parses the file.
+    server.config.inconclusive_verification_retries = 0
+    server.config.max_step_bytes = 64
+    sandbox, context = _sealed_sandbox(
+        SandboxExecResult("", "", 0),
+        SandboxExecResult("", "", 0),
+        SandboxExecResult("10", "", 0),
+        SandboxExecResult('{"path":"/tmp/deepcad-sealed-test/prediction.step"}', "", 0),
+    )
+    sandbox.download.side_effect = lambda source, destination: Path(destination).write_bytes(b"x" * size)
+    scorer = AsyncMock(return_value={"reward": 0.82})
+    with (
+        patch("resources_servers.deepcad.app.AsyncSandbox", return_value=context),
+        patch.object(DeepCADResourcesServer, "_score", scorer),
+    ):
+        result = await server._evaluate("result=1", "box.step")
+    if scored:
+        assert result["reward"] == 0.82
+        scorer.assert_awaited_once()
+    else:
+        assert result["reward"] == 0 and not result.get("mask_sample", False)
+        assert result["failure_kind"] == "deepcad:artifact"
+        scorer.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "switch",
+    [
+        SandboxExecResult("", "su: Authentication failure", 1),
+        SandboxExecResult(None, None, -1, "user_switch_unavailable"),
+        SandboxExecResult("", "", 0, "runtime"),
+    ],
+    ids=["refused", "switch-unavailable", "runtime"],
+)
+async def test_a_failed_switch_to_root_masks_the_sample_before_the_program_runs(server, switch):
+    # If only the switch to root fails, the seal step finds it only for answers that reach it. The check before the
+    # program masks every row the same way.
+    server.config.inconclusive_verification_retries = 0
+    server.config.sandbox_provider = {"opensandbox": {}}
+    server.config.sandbox_user = "cad"
+    sandbox, context = _sealed_sandbox(SandboxExecResult("", "", 0), switch)
+    with patch("resources_servers.deepcad.app.AsyncSandbox", return_value=context):
+        result = await server._evaluate("result=1", "box.step")
+    assert result["mask_sample"] and result["failure_kind"] == PROVIDER_UNAVAILABLE
+    assert "switch to root" in result["failure_reason"]
+    if switch.stderr:
+        assert result["failure_reason"].endswith(switch.stderr)
+    probe, root = sandbox.exec.call_args_list
+    assert probe.kwargs["user"] == "cad"
+    assert root.args[0] == "true" and root.kwargs["user"] == "root"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("user", [None, "cad"])
+async def test_a_failed_probe_reports_its_error_output(server, user):
+    server.config.inconclusive_verification_retries = 0
+    if user:
+        server.config.sandbox_provider = {"opensandbox": {}}
+        server.config.sandbox_user = user
+    error = "Traceback (most recent call last):\n  ...\nModuleNotFoundError: No module named 'cadquery'\n"
+    sandbox, context = _sealed_sandbox(SandboxExecResult("", error, 1))
+    with patch("resources_servers.deepcad.app.AsyncSandbox", return_value=context):
+        result = await server._evaluate("result=1", "box.step")
+    assert result["mask_sample"] and result["failure_kind"] == PROVIDER_UNAVAILABLE
+    assert result["failure_reason"].endswith("ModuleNotFoundError: No module named 'cadquery'")
+    assert sandbox.exec.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_the_seal_reply_is_read_from_the_last_line(server):
+    # An image can print other lines on standard output, for example when CadQuery loads.
+    server.config.inconclusive_verification_retries = 0
+    sandbox, context = _sealed_sandbox(
+        SandboxExecResult("", "", 0),
+        SandboxExecResult("", "", 0),
+        SandboxExecResult("10", "", 0),
+        SandboxExecResult('Exporter loaded\n{"path":"/tmp/deepcad-sealed-test/prediction.step"}\n', "", 0),
+    )
+    sandbox.download.side_effect = write_sealed_step
+    with (
+        patch("resources_servers.deepcad.app.AsyncSandbox", return_value=context),
+        patch.object(DeepCADResourcesServer, "_score", AsyncMock(return_value={"reward": 0.82})),
+    ):
+        result = await server._evaluate("result=1", "box.step")
+    assert result["reward"] == 0.82
+    assert sandbox.download.await_args.args[0] == "/tmp/deepcad-sealed-test/prediction.step"

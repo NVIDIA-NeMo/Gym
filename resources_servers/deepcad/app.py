@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator,
 from nemo_gym.core import PROVIDER_UNAVAILABLE, VERIFIER_ERROR
 from nemo_gym.sandbox import (
     AsyncSandbox,
+    SandboxExecResult,
     SandboxResources,
     SandboxSpec,
     get_provider_class,
@@ -156,6 +157,12 @@ def assistant_text(body: BaseVerifyRequest) -> str:
     if not messages:
         return ""
     return "\n".join(part.text for part in messages[-1].content if part.type == "output_text")
+
+
+def _error_detail(result: SandboxExecResult) -> str:
+    """Return the end of a failed check's error output, so the reason of a masked row tells the causes apart."""
+    detail = " ".join((result.stderr or "").split())[-300:]
+    return f": {detail}" if detail else ""
 
 
 class DeepCADResourcesServer(SimpleResourcesServer):
@@ -378,14 +385,24 @@ class DeepCADResourcesServer(SimpleResourcesServer):
                         )
                     probe = await sandbox.exec(probe_command, timeout_s=30, **as_user)
                     if probe.return_code or probe.error_type:
+                        detail = _error_detail(probe)
                         if as_user:
                             raise RuntimeError(
                                 f"Sandbox user {self.config.sandbox_user} is root, cannot read the program, write "
                                 "/sandbox/run.log or import CadQuery, or the image already has /sandbox/prediction.step"
+                                f"{detail}"
                             )
                         raise RuntimeError(
-                            "Sandbox image cannot import CadQuery or already has /sandbox/prediction.step"
+                            f"Sandbox image cannot import CadQuery or already has /sandbox/prediction.step{detail}"
                         )
+                    if as_user:
+                        # The seal step switches to root. If only that switch fails, a failure found there masks
+                        # only the answers that reach it, so the mean is biased. Checking it here masks every row.
+                        switch = await sandbox.exec("true", user="root", env={"HOME": "/root"}, timeout_s=30)
+                        if switch.return_code or switch.error_type:
+                            raise RuntimeError(
+                                f"Sandbox cannot switch to root for the seal step{_error_detail(switch)}"
+                            )
                     preload_flag = " --preload-cq" if self.config.preload_cq else ""
                     execution_deadline = time.monotonic() + self.config.execution_timeout_s
                     execution = await sandbox.exec(
@@ -442,10 +459,20 @@ class DeepCADResourcesServer(SimpleResourcesServer):
                             "failure_kind": "deepcad:geometry",
                             "failure_reason": "Artifact fusion failed or exceeded execution budget",
                         }
-                    sealed_path = json.loads(sealing.stdout or "")["path"]
+                    # The reply is the last line. An image can print other lines, for example when CadQuery loads.
+                    reply = (sealing.stdout or "").strip().splitlines()
+                    sealed_path = json.loads(reply[-1] if reply else "")["path"]
                     if not re.fullmatch(r"/tmp/deepcad-sealed-[A-Za-z0-9_-]+/prediction\.step", sealed_path):
                         raise RuntimeError("Invalid sealed artifact path")
                     await sandbox.download(sealed_path, prediction)
+                # The seal step bounds the size. Check it again on the host before the host parses the file: on a
+                # deployment where the program can get root in the sandbox, the program can replace the sealed copy.
+                if not 0 < prediction.stat().st_size <= self.config.max_step_bytes:
+                    return {
+                        "reward": 0.0,
+                        "failure_kind": "deepcad:artifact",
+                        "failure_reason": "Downloaded STEP artifact is empty or larger than max_step_bytes",
+                    }
                 failure_kind = VERIFIER_ERROR
                 scored = await self._score(prediction, reference, view_mode=view_mode, artifact_dir=None)
                 return scored

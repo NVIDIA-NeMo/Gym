@@ -48,14 +48,22 @@ the seal step as root. OpenSandbox switches to a named user with `su`. If the
 service runs commands as the image's non-root user, `su` can ask for a password,
 even to switch to that same user. Then the switch fails at the probe, and
 DeepCAD masks the sample before the program runs. Some deployments refuse only
-the switch to root. There, DeepCAD masks each answer that reaches the seal step,
-and a program that fails before that step still counts as a zero. In either
-case, use a copy of the image whose default user is root and that keeps the
-`cad` user, and keep `sandbox_user: cad`.
+the switch to root. DeepCAD checks that switch before the program runs too, and
+masks the sample if it fails. In either case, use a copy of the image whose
+default user is root and that keeps the `cad` user, and keep `sandbox_user: cad`.
+Only use this setup on deployments that prevent the grading user from running
+privileged commands through the sandbox's command service. Otherwise the program
+can replace the sealed STEP before download, even with outbound network access
+disabled. The user drop is only as strong as that service. On some deployments,
+the service runs a command as root for any process in the sandbox that asks.
 
 Before the program runs, DeepCAD checks as `sandbox_user` that the user ID is
 not 0, that the user can read the program and the runner, and that it can write
-`/sandbox` and the log. If a check fails, DeepCAD masks the sample.
+`/sandbox` and the log. It also checks that a command can switch to root, as the
+seal step needs. If a check fails, DeepCAD masks the sample, and the reason
+includes the error output of the check. After the download, the host checks the
+size of the sealed STEP again, before it reads the file. An empty file, or one
+larger than `max_step_bytes`, counts as a zero.
 
 Each grading sandbox asks for a deny-all egress policy. Only the deployment can
 enforce it, at the packet level. The provider setting
