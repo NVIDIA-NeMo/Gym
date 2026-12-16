@@ -38,6 +38,7 @@ from typing import Any, Mapping, Optional
 from harbor.environments.base import BaseEnvironment, ExecResult
 from harbor.models.environment_type import EnvironmentType
 from harbor.models.trial.paths import EnvironmentPaths
+from pydantic import SecretStr
 
 from nemo_gym.config import get_global_config_dict
 from nemo_gym.sandbox import (
@@ -52,6 +53,19 @@ from nemo_gym.utils import public_network_options
 
 # The sandbox-side scratch directory used for tar-based directory transfer.
 _TRANSFER_DIR = "/tmp"
+
+
+def _reveal_credentials(value: Any) -> Any:
+    """``value`` with every ``SecretStr`` replaced by the string it holds.
+
+    The harbor agent passes the credentials in ``harbor_environment_kwargs`` as ``SecretStr`` so that Harbor writes
+    them masked to its job and trial files; the sandbox provider needs the strings themselves.
+    """
+    if isinstance(value, SecretStr):
+        return value.get_secret_value()
+    if isinstance(value, Mapping):
+        return {key: _reveal_credentials(item) for key, item in value.items()}
+    return value
 
 
 def _cpu_pin_prefix(width: int) -> str:
@@ -135,10 +149,10 @@ class NemoGymSandboxEnvironment(BaseEnvironment):
     ):
         # Set before super().__init__: the base constructor runs the
         # _validate_* hooks, which read these.
-        self._sandbox_provider = sandbox_provider
-        self._sandbox_metadata = dict(sandbox_metadata or {})
-        self._sandbox_provider_options = dict(sandbox_provider_options or {})
-        self._sandbox_env = {str(k): str(v) for k, v in dict(sandbox_env or {}).items()}
+        self._sandbox_provider = _reveal_credentials(sandbox_provider)
+        self._sandbox_metadata = _reveal_credentials(dict(sandbox_metadata or {}))
+        self._sandbox_provider_options = _reveal_credentials(dict(sandbox_provider_options or {}))
+        self._sandbox_env = {str(k): str(v) for k, v in _reveal_credentials(dict(sandbox_env or {})).items()}
         self._sandbox_ttl_s = sandbox_ttl_s
         self._sandbox_ready_timeout_s = sandbox_ready_timeout_s
         self._default_exec_timeout_s = default_exec_timeout_s
