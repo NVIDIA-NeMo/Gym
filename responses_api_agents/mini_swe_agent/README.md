@@ -103,6 +103,14 @@ command. The seed is also refused when an entry's name begins with `NEMO_GYM_` o
 when its value holds a NUL character: see
 [Check the environment variables of a borrowed sandbox](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#check-the-environment-variables-of-a-borrowed-sandbox).
 
+### Model server sidecar
+
+For an agent session that borrows a Harbor task sandbox, `model_sidecar` serves the policy model from a sidecar of
+that sandbox. Set it on the Harbor server and on the agent to the same mapping. Mini-SWE calls the model at the
+provider's task-local address and waits for the model listener before activation.
+[Sandboxes](../../fern/versions/latest/pages/infrastructure/sandbox/index.mdx#model-server-sidecar) has the
+requirements and an owner and agent example.
+
 ### Installation
 
 The runtime is installed at seed, before the activation, with
