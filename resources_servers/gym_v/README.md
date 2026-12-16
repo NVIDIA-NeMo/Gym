@@ -35,8 +35,25 @@ identical retry gets the same grade; a changed request is masked as
 `verification_mismatch`. Expired/missing state is masked as `session_lost`.
 Abort close (`discard_reward=true`) discards reward and invalidates retry evidence.
 
-Provider-reported invalid actions retain their normal observation/reward/done
-semantics, including the configured horizon. Unexpected step, rendering, or
+If the action horizon ends a live game, the resources server records its
+completion fraction once for these pinned games. If recovery calls exhaust the
+model-call budget first, the agent reports `horizon_terminated=true` on
+`/close` for the same scoring. Ordinary early close grants no extra reward.
+Partial credit does not count as a terminal win for binary task success.
+
+| Game | Fraction used at cutoff |
+| --- | --- |
+| Minesweeper | Safe cells revealed after the initial free reveal |
+| PegJump | Pegs removed out of 13 |
+| RushHour | Red car column divided by the exit column |
+| TowerOfHanoiMultiTurn | Disks in the correct stack from the bottom of tower C |
+| WordSearch | Target words found |
+
+Episodes with no valid moves in these games score zero, including RushHour
+boards whose red car starts partway across the board. Other provider-reported
+invalid actions retain the simulator's feedback and scoring.
+
+Unexpected step, rendering, or
 success-contract errors, and nonfinite rewards, end the episode and return a
 masked `simulator_failed` grade. They are not counted as incorrect model
 answers. Failed native calls are never repeated within that session; framework

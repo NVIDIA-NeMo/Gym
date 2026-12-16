@@ -494,6 +494,7 @@ class TestDoneIfNoBoxedAnswer:
             "/v1/responses",
             "/close",
         ]
+        assert agent.server_client.post.await_args_list[-1].kwargs["json"]["horizon_terminated"] is True
         assert [item.role for item in result.output] == [
             "assistant",
             "user",
