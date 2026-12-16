@@ -2279,6 +2279,48 @@ def _ended(record: dict, ending: dict) -> dict:
     return record
 
 
+@pytest.mark.parametrize("kind", ["agent_timeout", "agent_limit", "model_output_limit", "model_context_limit"])
+def test_a_limit_ended_rollout_without_a_usage_total_is_not_left_unobserved(tmp_path, kind):
+    """A limit can end a run inside a step whose usage was never stored, so the agent states no usage total: the token
+    count check has nothing to compare, and the rollout is healthy on its other checks."""
+    record = _ended(_record(0, 0), {"status": "incomplete", "metadata": _agent_outcome(kind)})
+
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, [_call()])]), workers=1).rollouts
+
+    assert "rollout_token_count_mismatch" not in digest.unobserved
+    assert digest.verdict == "healthy"
+
+
+@pytest.mark.parametrize(
+    "ending",
+    [
+        {"status": "completed"},
+        {"status": "incomplete"},
+        {"status": "failed", "metadata": _agent_outcome("model_request_error", status_code=500)},
+        {"status": "incomplete", "metadata": {"ng_agent_outcome": "{not json"}},
+    ],
+    ids=["completed", "incomplete_without_an_outcome", "failed_on_a_model_error", "unreadable_outcome"],
+)
+def test_a_missing_usage_total_stays_unobserved_when_no_limit_ended_the_rollout(tmp_path, ending):
+    record = _ended(_record(0, 0), ending)
+
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, [_call()])]), workers=1).rollouts
+
+    assert "rollout_token_count_mismatch" in digest.unobserved
+    assert digest.verdict == "unobserved"
+
+
+def test_a_limit_ended_rollout_that_states_a_usage_total_is_still_compared(tmp_path):
+    record = _ended(
+        _record(0, 0, usage={"input_tokens": 30, "output_tokens": 2}),
+        {"status": "incomplete", "metadata": _agent_outcome("agent_timeout")},
+    )
+
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, [_call()])]), workers=1).rollouts
+
+    assert "rollout_token_count_mismatch" in {finding.check for finding in digest.findings}
+
+
 @pytest.mark.parametrize("ending", AGENT_LIMIT_ENDINGS.values(), ids=AGENT_LIMIT_ENDINGS.keys())
 def test_a_last_call_cut_by_the_agents_own_limit_is_not_a_failed_ending(tmp_path, ending):
     """The agent stopped at its limit with a model call in flight: the cancelled call is how the run ended, and the

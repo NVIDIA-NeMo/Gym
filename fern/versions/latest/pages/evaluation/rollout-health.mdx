@@ -184,6 +184,11 @@ including compaction summaries that have no policy turn. A call referenced by bo
 excluded. Missing or ambiguous references, or missing usage, make the comparison unobserved rather than treating unknown tokens
 as zero. Response usage must cover the same invocation tree, including child sessions.
 
+One case is not left unobserved. A limit can end a run inside a step whose usage was never stored, and the agent
+then states no usage total. When the response has no usage total and its agent outcome names one of the limits
+counted under `ended_on_limit` (`agent_timeout`, `agent_limit`, `model_output_limit`, `model_context_limit`), the
+check does not apply to the rollout. A limit-ended rollout that does state a usage total is compared as any other.
+
 Response usage counts the tokens reported by model responses that finished. A failed call that returned no finished
 response contributes nothing to either side of the comparison, so a rollout whose every call was rejected reports usage of
 zero, not missing usage. Missing usage means a finished response's usage was lost, and only that makes the comparison
