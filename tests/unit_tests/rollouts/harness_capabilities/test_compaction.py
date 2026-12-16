@@ -200,3 +200,50 @@ def test_successful_compaction_call_cannot_omit_usage(compaction_evidence):
     witness["attempts"][1]["response"].pop("usage")
     record["ng_agent_observations"]["gaps"] = [{"code": "model_call_usage_unavailable"}]
     assert checks(record, witness)["compaction.usage_retained"]["status"] == "fail"
+
+
+@pytest.mark.parametrize(
+    "mutation", [None, "missing_reference", "duplicate_reference", "no_resumption", "duplicate_event"]
+)
+def test_one_compaction_can_reference_two_helpers(compaction_evidence, mutation):
+    record, witness = compaction_evidence
+    trajectory = record["ng_trajectory"]
+    event = record["ng_agent_observations"]["records"][-1]
+    reference = {**event["model_calls"][0], "model_call_id": "turn-summary", "response_id": "turn-response"}
+    trajectory["model_calls"].insert(
+        2,
+        {
+            "model_call_id": "turn-summary",
+            "response_metadata": {"response_id": "turn-response", "model_ref": reference["model_ref"]},
+        },
+    )
+    trajectory["invocations"][0]["model_calls"].append(deepcopy(reference))
+    event["model_calls"].append(reference)
+    witness["compaction"]["response_ids"].append("turn-response")
+    witness["attempts"].insert(
+        2,
+        {
+            "request": {},
+            "response": {"id": "turn-response", "usage": {"input_tokens": 7, "output_tokens": 2, "total_tokens": 9}},
+            "status_code": 200,
+        },
+    )
+    record["response"]["usage"].update(input_tokens=34, output_tokens=14, total_tokens=48)
+    if mutation == "missing_reference":
+        event["model_calls"].pop()
+    elif mutation == "duplicate_reference":
+        event["model_calls"].append(reference)
+    elif mutation == "no_resumption":
+        # A summary in the second helper's input is not evidence that policy resumed with it.
+        trajectory["model_calls"][2]["request"] = deepcopy(trajectory["model_calls"][3]["request"])
+        trajectory["model_calls"][3]["request"]["input"].pop()
+    elif mutation == "duplicate_event":
+        record["ng_agent_observations"]["records"].append(deepcopy(event))
+    result = checks(record, witness)
+    assert all(c["status"] == "pass" for c in result.values()) is (mutation is None)
+    if mutation in ("missing_reference", "duplicate_reference"):
+        assert result["compaction.helper_references"]["status"] == "fail"
+    elif mutation == "no_resumption":
+        assert result["compaction.summary_reuse"]["status"] == "fail"
+    elif mutation == "duplicate_event":
+        assert result["compaction.event"]["status"] == "fail"
