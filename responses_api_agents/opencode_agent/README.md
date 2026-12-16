@@ -130,6 +130,21 @@ create an agent-owned sandbox; it is destroyed on close. Verifiers that inspect
 task files must use a Resources-owned sandbox. Missing access and provider is an
 error, never a fallback to local execution.
 
+An EnvironmentServer can stop a run in flight with `POST /rollouts/{rollout_id}/stop`,
+as `single_agent_turn` does with `end_on_task_state` once the episode's task has ended.
+The supervisor ends OpenCode as at its time limit, and the reply is built from what
+OpenCode saved, as for a timeout, with `metadata.ng_rollout_stop` recording the stop;
+a stop that says the task has ended (`"completed": true`) answers `status: completed`.
+As at the time limit, a step the stop cut short (at a task's end, the step whose tool
+call ended it) has no stored usage, so the reply has none (see `model_call_usage_unavailable`
+below). A stop before OpenCode saved anything, or before its launch, answers with no output;
+a saved conversation that cannot be copied out of the sandbox fails the capture instead.
+With [partial-rollout checkpoints](#partial-rollout-checkpoints), a launch that a
+checkpoint stopped is not relaunched after a rollout stop: its output is the reply. That
+holds for a stop that arrives once the launch has ended, while the checkpoint holds the
+activation or while the relaunch is prepared or stages its files; such a stop answers
+`"stopped": true`.
+
 `network_access: model_only` limits an agent-owned sandbox's egress to the model
 server's host; `model_and_tools` also allows the host of each MCP grant. Each
 allowed host is open on every port. The OpenSandbox policy is set when the sandbox
@@ -154,11 +169,16 @@ apt-get or apk when running as root; otherwise preinstall it.
 Online installation needs GitHub access, curl, tar, gzip and a Debian or RHEL CA
 bundle, and `sha256sum` for a release whose digests are pinned (`OPENCODE_RELEASE_SHA256` in `runtime.py`: 1.17.11,
 1.19.6, 2.2.7 and 2.3.2), which setup does not install. Missing required packages are installed with apt-get or apk as root;
-non-root images must preinstall them. OpenCode's grep and glob tools need `rg`:
-setup tries apt-get or apk as root and fails if `rg` is still missing, since those
-tools would otherwise fail inside the trajectory with no failure recorded. Preinstall
-it, pin one (see [Owner extensions](#owner-extensions)), or set
-`sandbox_ripgrep_download: true` to let OpenCode download ripgrep on demand, which
+non-root images must preinstall them. OpenCode's grep and glob tools need `rg`, and
+would otherwise fail inside the trajectory with no failure recorded. Setup runs
+`rg --version` on the task `PATH` and keeps a working `rg`. Without one, the agent
+server downloads ripgrep 15.1.0 on its own host (`x86_64` and `aarch64`), checks the
+release archive against its pinned SHA-256, caches it under
+`~/.cache/nemo_gym/opencode/ripgrep`, and uploads the executable, which is then staged
+like a pinned rg (see [Owner extensions](#owner-extensions)); a sandbox without network
+still gets one (`sandbox_ripgrep_upload`, on by default). With the upload off, setup tries
+apt-get or apk as root and fails if `rg` is still missing, unless
+`sandbox_ripgrep_download: true` lets OpenCode download ripgrep on demand, which
 needs GitHub access from the sandbox. Cached matching OpenCode runtimes need no
 runtime download. A pinned binary is never downloaded. Task dependencies are preserved.
 
@@ -255,6 +275,9 @@ adapter then omits `tools` and passes `permission` exactly as given.
 Setting `compaction.auto: false` keeps OpenCode from
 summarizing the session and continuing from the summary, in model calls that training cannot join
 to the scored call; a run that fills the context then ends with a context-limit error.
+With automatic compaction on, OpenCode 1 still exits 1 after it compacts away a context overflow and finishes;
+such a run, whose only error events name `ContextOverflowError` and whose last reply after the compaction summary
+finished with `stop`, is classified from its messages rather than failed for its exit code.
 `compaction.reserved` (a positive integer) is the token buffer OpenCode 1 keeps below `context_window`:
 automatic compaction starts after a call whose tokens reach `context_window` minus this buffer. Unset,
 the buffer is the smaller of 20000 and `max_output_tokens`. It moves only that trigger;
@@ -352,7 +375,8 @@ benchmark whose Resources server serves its tools over direct HTTP does not pair
 ## Task-container settings
 
 These sandbox-session settings are off by default. They run OpenCode the way a harness started in
-the task container runs it, for benchmarks that grade such a harness. Local calls ignore them. OpenCode 2
+the task container runs it, for benchmarks that grade such a harness. Local calls ignore them except
+`interleaved_reasoning_field` when using a model server. OpenCode 2
 sessions refuse `reasoning_effort`, `interleaved_reasoning_field`, `output_token_policy`,
 `declare_model_limits` and `argv_prompt_quoting`, which set OpenCode 1's provider configuration and launch.
 
@@ -362,7 +386,13 @@ sessions refuse `reasoning_effort`, `interleaved_reasoning_field`, `output_token
   `temperature` and `top_p` override sampling. Any other key there is refused (422), as is a task effort in an
   OpenCode 2 session.
 - `interleaved_reasoning_field`: the assistant-message field that replays each turn's reasoning
-  (default `reasoning_content`; set the field the endpoint reads, e.g. `reasoning`).
+  (default `reasoning_content`; set the field the endpoint reads, e.g. `reasoning`). `null` omits the adapter's
+  default field on supported paths (OpenCode 1 sandbox sessions and local calls through a model server; OpenCode 2
+  sandbox sessions refuse it as noted above). By default (`separate_reasoning_in_chat_replies: false`), Gym's
+  `vllm_model` serves reasoning inline in `content`, so OpenCode replays the field empty; under token capture with
+  `parent_resolution: source_history` that empty field stops each call from chaining to the one before it, so set
+  `null` there. When `separate_reasoning_in_chat_replies: true`, reasoning is served only in `reasoning_content`
+  without inline `<think>`, so setting `null` would drop prior reasoning and break `source_history`.
 - `output_token_policy: remaining_context`: requests carry no `max_tokens`, so the endpoint chooses the
   output budget from the context left (default `fixed`: `max_output_tokens`).
 - `declare_model_limits: false`: the model's size stays unknown to OpenCode, so it compacts only when
@@ -429,7 +459,9 @@ stricter, single-activation contract described above. The intentional difference
 | `env`, `extra_args`, custom `command` | Applied | Rejected at seed, not silently ignored |
 | Request controls | Existing local compatibility behavior | `temperature` and `top_p` applied with OpenCode 1.17.11 and 1.19.6; `max_output_tokens` (a per-call limit) accepted when at least the configured limit; other controls rejected explicitly |
 
-Both paths honor configured `thinking` and declare interleaved `reasoning_content`.
+Both paths honor configured `thinking`, and both OpenCode 1 sandbox sessions and local
+model-server calls honor `interleaved_reasoning_field` (default `reasoning_content`; `null`
+omits the adapter's default field; OpenCode 2 sandbox sessions refuse non-default values).
 Different prompt placement can affect results; this integration does not establish
 local/session score parity or migrate existing benchmark defaults.
 
@@ -559,7 +591,7 @@ killer's), is a retryable setup error.
 
 | Item | Fields | Where it goes | How to build it |
 | --- | --- | --- | --- |
-| ripgrep | `sandbox_ripgrep_path`, `sandbox_ripgrep_sha256` | `XDG_CACHE_HOME/opencode/bin/rg` in the session's private directories, where OpenCode 1.17.11 and 1.19.6 look after `PATH`; it stays off task shells' `PATH`. Must answer `--version`. Replaces the installer's package install | ripgrep 15.1.0, which OpenCode 1.17.11 and 1.19.6 would download (`ripgrep-15.1.0-<arch>-unknown-linux-musl`) |
+| ripgrep | `sandbox_ripgrep_path`, `sandbox_ripgrep_sha256` | `XDG_CACHE_HOME/opencode/bin/rg` in the session's private directories, where OpenCode 1.17.11 and 1.19.6 look after `PATH`; it stays off task shells' `PATH`. Must answer `--version`. Replaces the installer's package install and the agent server's upload (`sandbox_ripgrep_upload`) | ripgrep 15.1.0, which OpenCode 1.17.11 and 1.19.6 would download (`ripgrep-15.1.0-<arch>-unknown-linux-musl`) |
 | Plugin dependencies | `sandbox_plugin_dependencies_path`, `sandbox_plugin_dependencies_sha256` | Unpacked into `XDG_CONFIG_HOME/opencode` before launch by the sandbox's `tar`, once the agent server has checked a download of the verified copy: members must be files, folders or links that stay inside it, no member path or link target may pass through a link, and none may carry setuid, setgid or sticky bits; npm's `node_modules/.bin` links pass | See below |
 | Plugin dependency packages | `sandbox_plugin_dependency_packages_dir` | Instead of that archive, the npm tarballs that `plugin_dependencies/<version>/packages.sha256` lists for the configured release, each in that folder as `<SHA-256>.tgz`. Each is checked like the archive, may hold only files and folders under one top folder, and unpacks without it at its `node_modules` path, and the release's `package.json` and `package-lock.json` follow. Suits a store that mirrors npm tarballs | See below |
 
