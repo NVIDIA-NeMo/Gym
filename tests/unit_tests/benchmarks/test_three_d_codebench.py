@@ -5,6 +5,8 @@ import asyncio
 import hashlib
 import io
 import json
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 from types import SimpleNamespace
@@ -54,6 +56,8 @@ def test_track_preparation(tmp_path, monkeypatch, track, single_turn):
     step = task / "steps/model"
     assert (task / "solution/reference.py").read_bytes() == b"hidden reference solution"
     assert (task / "tests/render.py").read_bytes() == renderer
+    for name in ("build_scene.py", "load_scene.py", "verify.py"):
+        assert (task / "tests" / name).read_bytes() == (prepare.TEMPLATES / name).read_bytes()
     config = tomllib.loads((task / "task.toml").read_text())
     assert config["artifacts"] == ["/workspace/Chair_seed0.py"]
     assert config["verifier"]["network_mode"] == "no-network"
@@ -84,9 +88,27 @@ def test_track_preparation(tmp_path, monkeypatch, track, single_turn):
     assert "hidden reference solution" not in instruction
 
 
-def test_single_turn_sends_views_without_exposing_the_sandbox_or_masking_the_harbor_transcript(tmp_path, monkeypatch):
-    from environment_servers.harbor.app import HarborEnvironmentServer, HarborEnvironmentServerConfig
+@pytest.fixture
+def single_turn_server(tmp_path):
+    from environment_servers.harbor.app import HarborEnvironmentServerConfig
     from environment_servers.harbor.three_d_single_turn import SingleTurnBlender
+
+    config = HarborEnvironmentServerConfig(
+        name="harbor",
+        host="127.0.0.1",
+        port=8080,
+        entrypoint="three_d_single_turn.py",
+        agent_server={"type": "responses_api_agents", "name": "simple_agent"},
+        tasksets={},
+        artifacts_dir=tmp_path,
+    )
+    return SingleTurnBlender.model_construct(config=config)
+
+
+def test_single_turn_sends_views_without_exposing_the_sandbox_or_masking_the_harbor_transcript(
+    tmp_path, monkeypatch, single_turn_server
+):
+    from environment_servers.harbor.app import HarborEnvironmentServer
     from nemo_gym.data.tasks.harbor.materialize import HarborTurnInput
 
     step = tmp_path / "steps/model"
@@ -103,18 +125,10 @@ def test_single_turn_sends_views_without_exposing_the_sandbox_or_masking_the_har
     task = SimpleNamespace(path=tmp_path)
     send = AsyncMock()
     monkeypatch.setattr(HarborEnvironmentServer, "_agent_turn", send)
-    config = HarborEnvironmentServerConfig(
-        name="harbor",
-        host="127.0.0.1",
-        port=8080,
-        entrypoint="three_d_single_turn.py",
-        agent_server={"type": "responses_api_agents", "name": "simple_agent"},
-        tasksets={},
-        artifacts_dir=tmp_path,
-    )
-    server = SingleTurnBlender.model_construct(config=config)
     asyncio.run(
-        server._agent_turn(request, object(), turn.responses_create_params, None, task, None, agent_timeout_sec=900)
+        single_turn_server._agent_turn(
+            request, object(), turn.responses_create_params, None, task, None, agent_timeout_sec=900
+        )
     )
 
     sent = send.await_args.args[2]
@@ -126,6 +140,104 @@ def test_single_turn_sends_views_without_exposing_the_sandbox_or_masking_the_har
     assert messages[0]["content"] == "Return a Blender script."
     assert messages[1]["content"][0]["text"] == "Model a wooden chair."
     assert [part["type"] for part in messages[1]["content"][1:]] == ["input_image"] * 4
+
+
+def test_single_turn_rejects_an_unknown_track(tmp_path):
+    from environment_servers.harbor.three_d_single_turn import single_request
+
+    step = tmp_path / "steps/model"
+    step.mkdir(parents=True)
+    (step / "instruction.md").write_text("Model a chair.")
+    (tmp_path / "single_turn_track.txt").write_text("unknown")
+    with pytest.raises(ValueError, match="Unknown 3DCodeBench track"):
+        single_request(tmp_path, {"input": []})
+
+
+def _response(*parts: str):
+    from nemo_gym.core.responses_api_types import NeMoGymResponse
+
+    output = [{"type": "reasoning", "id": "plan", "summary": [{"type": "summary_text", "text": "Use a cube."}]}]
+    if parts:
+        output.append(
+            {
+                "type": "message",
+                "id": "answer",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": part, "annotations": []} for part in parts],
+            }
+        )
+    return NeMoGymResponse(
+        id="response",
+        object="response",
+        created_at=0,
+        model="model",
+        output=output,
+        tool_choice="none",
+        parallel_tool_calls=False,
+        tools=[],
+    )
+
+
+@pytest.mark.parametrize(
+    ("parts", "expected"),
+    [
+        (
+            ("```python\nimport bpy\n", "bpy.ops.mesh.primitive_cube_add()\n```"),
+            "import bpy\nbpy.ops.mesh.primitive_cube_add()",
+        ),
+        (("import bpy",), "import bpy"),
+        (("```python\n\n```",), None),
+        ((), None),
+    ],
+    ids=["fenced-script", "plain-script", "empty-fence", "reasoning-only"],
+)
+async def test_single_turn_submission_preserves_the_transcript(single_turn_server, monkeypatch, parts, expected):
+    from environment_servers.harbor.app import HarborEnvironmentServer
+
+    destination = "/workspace/Chair_seed0.py"
+    task = SimpleNamespace(
+        path=Path("Chair_seed0"), config=SimpleNamespace(artifacts=[SimpleNamespace(source=destination)])
+    )
+    uploaded = {}
+
+    async def upload(local: Path, remote: str) -> None:
+        uploaded[remote] = local.read_text()
+
+    session = SimpleNamespace(task=task, sandbox=SimpleNamespace(upload=upload))
+    task_input = SimpleNamespace(responses_create_params={"input": "Model a chair."})
+    request = SimpleNamespace(
+        task=SimpleNamespace(task_input=task_input), episode_id=SimpleNamespace(capture_key="0-0")
+    )
+    response = _response(*parts)
+    original = response.model_dump()
+    verify = AsyncMock()
+    monkeypatch.setattr(HarborEnvironmentServer, "_run_verifier", verify)
+
+    await single_turn_server._verified_outcome(session, request, response)
+
+    assert uploaded == ({destination: expected} if expected else {})
+    verify.assert_awaited_once()
+    assert verify.await_args.kwargs["response"].model_dump() == original
+    user, agent = json.loads(verify.await_args.args[1])["steps"]
+    assert user["message"] == "Model a chair."
+    assert agent["reasoning_content"] == "Use a cube."
+    if len(parts) == 1:
+        assert agent["message"] == parts[0]
+    elif parts:
+        assert agent["message"] == [{"type": "text", "text": part} for part in parts]
+
+
+@pytest.mark.parametrize(
+    ("case", "destination"),
+    [("Other_seed0", "/workspace/Chair_seed0.py"), ("Chair_seed1", "/workspace/Chair_seed1.py")],
+)
+async def test_single_turn_rejects_an_unexpected_submission_path(single_turn_server, case, destination):
+    task = SimpleNamespace(path=Path(case), config=SimpleNamespace(artifacts=[SimpleNamespace(source=destination)]))
+    session = SimpleNamespace(task=task, sandbox=SimpleNamespace(upload=AsyncMock()))
+    with pytest.raises(ValueError, match="prepared task artifact"):
+        await single_turn_server._verified_outcome(session, None, _response("import bpy"))
+    session.sandbox.upload.assert_not_awaited()
 
 
 def test_view_scores_keep_failed_categories_and_refuse_masked_rows(tmp_path):
@@ -189,3 +301,105 @@ def test_unavailable_renderer_does_not_write_a_zero(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="Expected Blender 5.0.0"):
         verify.grade("Chair_seed0", workspace=tmp_path, logs=logs, renderer=tmp_path / "renderer")
     assert not (logs / "reward.json").exists()
+
+
+@pytest.mark.parametrize("handoff", ["missing", "symlink", "empty", "failed", "timeout", "no_mesh", "valid"])
+def test_only_renderer_evidence_counts(tmp_path, monkeypatch, handoff):
+    from benchmarks.three_d_codebench.harbor import verify
+
+    (tmp_path / "Chair_seed0.py").write_text("pass")
+    for name in ("render.py", "build_scene.py", "load_scene.py"):
+        (tmp_path / name).touch()
+    logs = tmp_path / "logs"
+    calls = []
+    cleanups = []
+
+    def run(command, *, cwd, user, **kwargs):
+        assert len(cleanups) == len(calls)
+        assert "--disable-autoexec" in command
+        assert cwd.stat().st_mode & 0o777 == 0o700
+        control = cwd.parent.name == "control"
+        calls.append((control, cwd.name, user))
+        source = Path(command[command.index("--python") + 1])
+        if cwd.name == "build":
+            assert source.name == "build_scene.py"
+            assert Path(command[-1]).name == ("cube.py" if control else "Chair_seed0.py")
+            write_views(cwd, "build")
+            path = cwd / "scene.blend"
+            if control or handoff in {"valid", "no_mesh", "failed"}:
+                path.write_bytes(b"scene")
+            elif handoff == "symlink":
+                path.symlink_to(source)
+            elif handoff == "empty":
+                path.touch()
+            elif handoff == "timeout":
+                raise subprocess.TimeoutExpired(command, 240)
+            if handoff == "failed" and not control:
+                return SimpleNamespace(returncode=1)
+        else:
+            assert source.name == "render.py"
+            assert Path(command[command.index("--script") + 1]).name == "load_scene.py"
+            assert (cwd.parent / "scene.blend").read_bytes() == b"scene"
+            assert list(cwd.iterdir()) == []
+            if handoff == "no_mesh" and not control:
+                (cwd / "render_log.json").write_text('{"status":"ERR_NO_MESH"}')
+            else:
+                write_views(cwd, "control" if control else "render")
+        return SimpleNamespace(returncode=0)
+
+    def write_views(directory, label):
+        record = {"status": "OK", "n_views_rendered": 4, "n_meshes": 1}
+        (directory / "render_log.json").write_text(json.dumps(record))
+        for name in verify.VIEWS:
+            (directory / name).write_text(label)
+
+    monkeypatch.setattr(verify.subprocess, "check_output", lambda *args, **kwargs: "Blender 5.0.0\n")
+    monkeypatch.setattr(verify.subprocess, "run", run)
+    monkeypatch.setattr(verify.os, "chown", lambda *args: None)
+    monkeypatch.setattr(verify, "_reap_descendants", lambda: cleanups.append(calls[-1]))
+    monkeypatch.setattr(verify, "_valid_view", lambda path, size: path.is_file())
+    verify.grade("Chair_seed0", workspace=tmp_path, logs=logs, renderer=tmp_path / "render.py")
+    expected = {"valid": "OK", "no_mesh": "ERR_NO_MESH", "timeout": "ERR_TIMEOUT"}.get(handoff, "ERR_EXEC")
+    assert json.loads((logs / "execution.json").read_text())["status"] == expected
+    assert json.loads((logs / "reward.json").read_text())["reward"] == int(handoff == "valid")
+    assert cleanups == calls
+    assert len({uid for _, _, uid in calls}) == len(calls)
+    assert [step for control, step, _ in calls if control] == (
+        [] if handoff in {"valid", "no_mesh"} else ["build", "renders"]
+    )
+    images = sorted((logs / "renders").glob("*.png"))
+    assert [p.read_text() for p in images] == (["render"] * 4 if handoff == "valid" else [])
+    if handoff not in {"valid", "no_mesh"}:
+        assert not (logs / "renders/render_log.json").exists()
+
+
+def test_failed_control_leaves_the_submission_ungraded(tmp_path, monkeypatch):
+    from benchmarks.three_d_codebench.harbor import verify
+
+    (tmp_path / "Chair_seed0.py").touch()
+    logs = tmp_path / "logs"
+    monkeypatch.setattr(verify.subprocess, "check_output", lambda *args, **kwargs: "Blender 5.0.0\n")
+    monkeypatch.setattr(verify, "render", lambda *args, **kwargs: "ERR_TIMEOUT")
+    with pytest.raises(RuntimeError, match="control mesh"):
+        verify.grade("Chair_seed0", workspace=tmp_path, logs=logs, renderer=tmp_path / "render.py")
+    assert not (logs / "reward.json").exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="The verifier runs in a Linux container")
+def test_supervisor_reaps_detached_descendants():
+    # Use a private subprocess so the test cannot adopt or signal any of pytest's other children.
+    from benchmarks.three_d_codebench.harbor import verify
+
+    program = """
+import runpy, subprocess, sys
+from pathlib import Path
+verifier = runpy.run_path(sys.argv[1])
+verifier["_configure_supervisor"]()
+child = "import subprocess; print(subprocess.Popen(['sleep', '30'], start_new_session=True, stdout=subprocess.DEVNULL).pid)"
+pid = int(subprocess.check_output([sys.executable, "-c", child], text=True))
+path = Path(f"/proc/{pid}")
+assert path.exists()
+verifier["_reap_descendants"]()
+assert not path.exists()
+"""
+    subprocess.run([sys.executable, "-I", "-c", program, verify.__file__], timeout=10, check=True)

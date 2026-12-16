@@ -9,7 +9,9 @@
 
 Preparation reads the exact prompts archived for the publisher’s GPT-5.5 coding-agent runs. It maps the publisher’s workspace and Blender executable paths to the sandbox. For the image track it adds the four local image paths. The reference factory is available to the Harbor oracle. OpenCode receives the instruction and the track’s inputs. The separate verifier receives only the submitted Python file from the agent workspace.
 
-Gym grades **executability** for each task. Blender 5.0.0 re-executes the submitted script under an unprivileged user, using the pinned upstream renderer. A pass requires a mesh and all four 512 × 512 PNG renders. A missing script, a Python exception or an empty scene receives zero. On an ambiguous renderer failure the verifier renders a control mesh to distinguish a broken runtime from a failed submission. The result includes `execution.json`, the upstream render log when available, and each completed view in the turn’s verifier logs. The mean reward is the executability pass rate. A script can pass and still produce the wrong shape.
+Gym grades **executability** for each task. An unprivileged Blender 5.0.0 process runs the submitted Python in an empty scene and saves the active scene as a `.blend` file. The verifier stops any remaining child processes, then runs the pinned publisher renderer under a different user in a private directory. The renderer loads the objects and collections into a clean scene with automatic Python execution disabled. It counts meshes and produces the four 512 × 512 PNGs. Only the renderer’s log and views are used for grading and offline scoring.
+
+A pass requires a mesh and all four views. Missing scripts, Python exceptions and empty scenes score zero. If the build or render fails, the verifier checks a known cube in separate working directories under separate users. A failed control indicates an unavailable verifier. The result includes `execution.json`, the publisher’s render log when available, and each completed view in the turn’s verifier logs. The mean reward is the executability pass rate. A script can pass and still produce the wrong shape.
 
 The offline scorer compares the four renders with the four published reference views using SigLIP-2 or DINOv3. This applies to both tracks, including text-to-3D. It reports both the conditional mean over successful renders and the penalized mean across the prepared selection. Executability and these similarity metrics require no LLM judge. The upstream suite also defines Chamfer distance, Uni3D, and LLM judging. Those are outside the metrics implemented here.
 
@@ -26,7 +28,7 @@ docker push "$IMAGE"
 
 ## Prepare and run
 
-Use Python 3.13 from the repository root. The preparation step downloads from the pinned dataset and code releases. It creates one task folder per category and publishes the directory when the selected track is complete. Add `--case ArmChair_seed0` to prepare one object. Use an empty destination for each preparation.
+Use Python 3.13 from the repository root. The preparation step downloads from the pinned dataset and code releases. It creates one task folder per category and publishes the directory when the selected track is complete. Add `--case ArmChair_seed0` to prepare one object. Use an empty destination for each preparation. Regenerate existing task folders to include the isolated scene builder and loader.
 
 ```bash
 TRACK=image_to_3d
@@ -44,7 +46,7 @@ Use a CPU OpenSandbox pool that enforces network policy and declare that capabil
 
 ## Reference-solution validation
 
-The two tracks use the same 212 released reference programs and verifier files. In Blender 5.0.0, 211 reference programs produced all four renders. The validation command above skips the following published reference failures. Both model evaluation tracks include every prepared object. For a smaller dataset, supply only exclusions present in that selection.
+The two tracks use the same 212 released reference programs and verifier files. With separate Blender 5.0.0 processes for building and rendering, 211 of the 212 reference programs produced all four views. The validation command above skips the following published reference failures. Both model evaluation tracks include every prepared object. For a smaller dataset, supply only exclusions present in that selection.
 
 - `FanCoral_seed0`. The released script calculates an endpoint count of one and supplies five fixed endpoint IDs when constructing a sparse graph. SciPy rejects the different index and weight array lengths. Running the script directly in Blender 5.0.0 reproduces the error. https://huggingface.co/datasets/YipengGao/3DCode/blob/b9ebb354234efcec00573e31917a07fe11603742/3DCodeBench/FanCoral_seed0/FanCoral_seed0.py
 

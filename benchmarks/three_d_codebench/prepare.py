@@ -115,7 +115,8 @@ def prepare(
             tests.mkdir()
             (tests / "render.py").write_bytes(renderer)
             (tests / "render.LICENSE").write_bytes(license_text)
-            shutil.copyfile(TEMPLATES / "verify.py", tests / "verify.py")
+            for name in ("verify.py", "build_scene.py", "load_scene.py"):
+                shutil.copyfile(TEMPLATES / name, tests / name)
             (tests / "test.sh").write_text(f"#!/bin/sh\nexec python3 -I /tests/verify.py {case}\n")
             solution = task / "solution"
             solution.mkdir()
