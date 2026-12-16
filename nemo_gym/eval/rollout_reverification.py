@@ -428,12 +428,11 @@ def _build_agent_to_resources_server_mapping(
     global_config_dict: Union[Dict[str, Any], "DictConfig"],
 ) -> Dict[str, str]:
     mapping = _agent_to_rs_mapping_from_agent_blocks(global_config_dict)
+    if len(_resources_server_names(global_config_dict)) > 1:
+        # Environment pairs fill missing agent routes. Rows can also route by their saved stamps.
+        return _agent_to_rs_mapping_from_environment_server_blocks(global_config_dict) | mapping
     if mapping:
         return mapping
-    if len(_resources_server_names(global_config_dict)) > 1:
-        # The environment servers' pairs route their agents, and every row can still route by its task_source or
-        # environment server stamp, so an empty mapping is not an error.
-        return _agent_to_rs_mapping_from_environment_server_blocks(global_config_dict)
     return _agent_to_rs_mapping_from_resources_only_config(global_config_dict)
 
 
@@ -1111,7 +1110,7 @@ def _selected_verify_payloads(config: RolloutReverificationConfig) -> Iterator[D
         limit=config.limit,
         **({"selected_rollouts": _selected_rescoring_rows(store)} if store is not None else {}),
     ):
-        yield _build_verify_payload(pair, forward_agent_evidence=config.forward_agent_evidence)
+        yield _build_verify_payload(pair)
 
 
 async def _guard_reverify_mode(
@@ -1130,12 +1129,8 @@ async def _guard_reverify_mode(
         return None
     server_client = setup_server_client()
     agent_to_rs = _build_agent_to_resources_server_mapping(server_client.global_config_dict)
-    if (
-        selected_rows is not None
-        and not _agent_to_rs_mapping_from_agent_blocks(server_client.global_config_dict)
-        and len(_resources_server_names(server_client.global_config_dict)) > 1
-    ):
-        # Without agent routes a row routes only by its own stamps: route every selected row before outputs change.
+    if selected_rows is not None and len(_resources_server_names(server_client.global_config_dict)) > 1:
+        # An agent route can be missing even when other agents have direct routes.
         for row in selected_rows():
             _rs_for_row(row, agent_to_rs, server_client.global_config_dict)
     # A row's task_source or environment server stamp can route it to any declared resources server, whatever the

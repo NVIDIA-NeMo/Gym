@@ -352,6 +352,23 @@ class TestBuildAgentToResourcesServerMapping:
         unstamped = {AGENT_REF_KEY_NAME: {"name": "opencode_agent"}}
         assert _rs_for_row(unstamped, mapping, config) == "graded_rs"
 
+    def test_environment_pairs_fill_missing_routes_without_overriding_direct_routes(self) -> None:
+        config = self._environment_server_config()
+        config["direct_agent"] = {"responses_api_agents": {"impl": {"resources_server": {"name": "rs_unused_one"}}}}
+        config["direct_agent_episode"] = {
+            "environment_servers": {
+                "single_agent_turn": {
+                    "agent_server": {"name": "direct_agent"},
+                    "resources_server": {"name": "rs_unused_two"},
+                }
+            }
+        }
+
+        assert _build_agent_to_resources_server_mapping(config) == {
+            "opencode_agent": "graded_rs",
+            "direct_agent": "rs_unused_one",
+        }
+
     def test_single_resources_server_still_routes_any_agent_name(self) -> None:
         """With one resources server the catch-all stays: an agent name no environment server lists still routes."""
         config = self._environment_server_config()
@@ -3361,6 +3378,7 @@ class TestRunFromConfigVerifierSafety:
         monkeypatch.setattr("nemo_gym.eval.rollout_reverification._run_verification_payloads", fake_verify)
         monkeypatch.setattr("nemo_gym.eval.rollout_reverification.get_exporters", list)
         monkeypatch.setattr("nemo_gym.eval.rollout_reverification._resolve_under_cwd_or_install", lambda p: Path(p))
+        self._patch_selected_rows(monkeypatch, [{**row, "response": {}}])
         return verified
 
     async def test_unsupported_verifier_reached_by_a_stamp_is_refused_before_outputs_change(
@@ -3438,19 +3456,24 @@ class TestRunFromConfigVerifierSafety:
             "nemo_gym.eval.rollout_reverification._yield_inputs_and_rollouts_paired", lambda *_a, **_kw: iter(pairs)
         )
 
+    @pytest.mark.parametrize("with_direct_route", [False, True])
     async def test_unroutable_row_is_refused_before_outputs_change(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, with_direct_route: bool
     ) -> None:
+        config = self._shared_agent_config()
+        if with_direct_route:
+            config["direct_agent"] = {"responses_api_agents": {"impl": {"resources_server": {"name": "first"}}}}
         modes = {"first": ReverifyMode.STATELESS, "second": ReverifyMode.STATELESS}
-        verified = self._patch(monkeypatch, self._shared_agent_config(), modes)
+        verified = self._patch(monkeypatch, config, modes)
         unstamped = {AGENT_REF_KEY_NAME: {"name": "shared_agent"}, TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0}
-        self._patch_selected_rows(monkeypatch, [{**unstamped, "response": {}}])
+        self._patch_selected_rows(monkeypatch, [InputRolloutPair(input=unstamped, rollout={"response": {}})])
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification._prepare_payloads", lambda *_a, **_kw: [unstamped])
         output = tmp_path / "output.jsonl"
         failures = failures_path_for(output)
         output.write_text('{"kept": "output"}\n')
         failures.write_text('{"kept": "failure"}\n')
 
-        with pytest.raises(ConfigError, match="cannot find a resources server for row"):
+        with pytest.raises(ConfigError, match="cannot find a resources server for row.*shared_agent"):
             await RolloutReverificationHelper().run_from_config(self._make_config(tmp_path))
 
         assert verified == []
