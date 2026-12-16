@@ -164,21 +164,45 @@ def is_telemetry_env_enabled() -> bool:
     return False
 
 
-TELEMETRY_ENV_PREFIXES = ("NEMO_GYM_OTEL_", "NEMO_LENS_", "OTEL_")
+#: Standard OTel SDK settings that carry no credential: the service identity, where and how to export, and sampling.
+_OTEL_SDK_SETTINGS = (
+    _SERVICE_NAME_ENV,
+    "OTEL_RESOURCE_ATTRIBUTES",
+    "OTEL_PROPAGATORS",
+    "OTEL_TRACES_SAMPLER",
+    "OTEL_TRACES_SAMPLER_ARG",
+    *(
+        f"OTEL_EXPORTER_OTLP{signal}_{setting}"
+        for signal in ("", "_TRACES", "_METRICS", "_LOGS")
+        for setting in ("ENDPOINT", "PROTOCOL")
+    ),
+)
+
+#: The settings :func:`telemetry_env` hands to a server in another container: Gym's own, each with its
+#: ``NEMO_LENS_*`` fallback, and the SDK settings above. Tokens, keys, exporter headers and certificates are not
+#: among them, because task code can read that container's environment.
+_FORWARDED_TELEMETRY_ENV = frozenset(
+    {
+        *(
+            name
+            for field_map in (_ENV_FIELD_MAP, _EVENT_LOOP_ENV_FIELD_MAP, _MEMORY_PROFILING_ENV_FIELD_MAP)
+            for gym_name in field_map.values()
+            for name in (gym_name, _lens_fallback_name(gym_name))
+        ),
+        *_OTEL_SDK_SETTINGS,
+    }
+)
 
 
 def telemetry_env() -> dict[str, str]:
     """This process's telemetry settings, for a server started in another container; empty when telemetry is off.
 
-    Exporter headers stay on the host: they can carry credentials, and task code can read the sidecar.
+    Only the settings in ``_FORWARDED_TELEMETRY_ENV`` go, so a credential in this environment, such as the
+    collector's ``OTEL_TOKEN`` or exporter headers, stays on the host.
     """
     if not is_telemetry_env_enabled():
         return {}
-    return {
-        key: value
-        for key, value in os.environ.items()
-        if key.startswith(TELEMETRY_ENV_PREFIXES) and not key.endswith("_HEADERS")
-    }
+    return {name: os.environ[name] for name in sorted(_FORWARDED_TELEMETRY_ENV) if name in os.environ}
 
 
 def is_telemetry_metrics_enabled() -> bool:
