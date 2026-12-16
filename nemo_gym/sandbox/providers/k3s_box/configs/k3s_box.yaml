@@ -14,6 +14,9 @@ sandbox:
     image_bundle_dir: ${oc.env:K3S_BOX_IMAGE_BUNDLES}
     min_disk_gib: 75
     cluster_up_timeout_s: 900
+    # host:port of a model server for the agent in the main pod, which reaches it at
+    # http://model.k3s-box.svc.cluster.local:18003 (null: the pod has no route out).
+    model_route: ${oc.env:K3S_BOX_MODEL_ROUTE,null}
     # The box's own provider. Its egress policy is always deny-all.
     inner:
       opensandbox:

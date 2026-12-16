@@ -10,11 +10,18 @@ egress. ``helm install`` starts the chart, then every exec and file transfer goe
 ``kubectl exec`` and ``kubectl cp``. Closing the handle closes the box, and the cluster with it.
 
 The environment server passes a Helm task's settings as ``provider_options["helm"]``. Any other spec is refused.
+
+``model_route`` (``host:port``, as this process reaches it) gives the main pod one route out, to a model server at
+``MODEL_URL``: the host relays the box's connections to it over a WebSocket into the box (``tunnel.py``), the kit's
+relay carries them from the cluster to the box, and a NetworkPolicy lets the main pod reach that port. The box keeps
+deny-all egress. Charts are expected to restrict their pods' egress already, since the policy only adds an allowance.
 """
 
 import asyncio
+import json
 import logging
 import re
+import secrets
 import shlex
 import tarfile
 import tempfile
@@ -33,20 +40,35 @@ from nemo_gym.sandbox.providers.base import (
     SandboxSpec,
     SandboxStatus,
     SupportsSandboxBackgroundServices,
+    SupportsSandboxEndpoint,
 )
+from nemo_gym.sandbox.providers.k3s_box.tunnel import BOX_PORT, run_tunnel, ws_url
 from nemo_gym.sandbox.providers.registry import create_provider
 
 
 LOGGER = logging.getLogger(__name__)
 
 KIT_DIR = Path(__file__).parent / "kit"
-KIT_SCRIPTS = ("up.sh", "inner.sh", "enter.sh", "netsetup.py", "bindmounts.py", "registry.py", "relay.py")
+KIT_SCRIPTS = (
+    "up.sh",
+    "inner.sh",
+    "enter.sh",
+    "netsetup.py",
+    "bindmounts.py",
+    "registry.py",
+    "relay.py",
+    "tunnel_server.py",
+)
 # The binaries up.sh installs, by the names `kit_files_dir` holds them under, in up.sh's argument order.
 KIT_FILES = ("k3s.bin", "k3s-airgap-images-amd64.tar.zst", "pyroute2_lib.tgz", "helm.bin")
 CNI_FILE = "cni-plugins.tgz"
 BOX = "/tmp/sre"  # the kit's scripts use this path
 KUBE = f"{BOX}/kit/enter.sh env KUBECONFIG=/etc/rancher/k3s/k3s.yaml"
 DENY_ALL = {"defaultAction": "deny", "egress": []}
+MODEL_PORT = 18003
+MODEL_URL = f"http://model.k3s-box.svc.cluster.local:{MODEL_PORT}"
+NODE_IP = "10.99.0.2"  # the k3s node's address (kit/netsetup.py)
+_MODEL_SOCK = f"{BOX}/model.sock"
 # kubectl prints this line and exits with the code when the command in the pod exits non-zero. A non-zero exit without
 # it is kubectl's own failure (connection, pod gone), so the command may not have run.
 _REMOTE_EXIT = re.compile(r"\n?command terminated with exit code (\d+)\s*$")
@@ -85,6 +107,7 @@ class K3sBoxProvider:
         image_bundle_dir: str,
         min_disk_gib: int = 75,
         cluster_up_timeout_s: float = 900,
+        model_route: str | None = None,
     ) -> None:
         named = maybe_get_global_config_dict() if isinstance(inner, str) else None
         self._inner = create_provider(resolve_provider_config(inner, named))
@@ -97,6 +120,15 @@ class K3sBoxProvider:
         self._image_bundle_dir = Path(image_bundle_dir)
         self._min_disk_gib = min_disk_gib
         self._cluster_up_timeout_s = cluster_up_timeout_s
+        self._model_target = None
+        if model_route:
+            if not isinstance(self._inner, SupportsSandboxEndpoint):
+                raise ValueError(
+                    f"k3s_box model_route needs an inner provider with endpoints, not {self._inner.name!r}"
+                )
+            host, _, port = model_route.rpartition(":")
+            self._model_target = (host, int(port))
+        self._tunnels: dict[str, asyncio.Task] = {}
 
     # ── Lifecycle ────────────────────────────────────────────────────────
     async def create(self, spec: SandboxSpec) -> SandboxHandle:
@@ -118,15 +150,21 @@ class K3sBoxProvider:
             # Rootless k3s has no overlayfs, so every image layer is copied in full.
             resources=replace(spec.resources, disk_gib=max(self._min_disk_gib, spec.resources.disk_gib or 0)),
             provider_options={"network_policy": DENY_ALL},
+            ports=(BOX_PORT,) if self._model_target else (),
         )
         box = await self._inner.create(box_spec)
         try:
             await self._cluster_up(box, bundle, Path(helm["environment_dir"]))
+            if self._model_target:
+                await self._model_route_up(box)
             pod = await self._start_chart(box, helm)
+            if self._model_target:
+                await self._allow_model(box, helm)
         except BaseException as exc:
             if not isinstance(exc, asyncio.CancelledError):
                 diagnostics = await self._box(box, f"{BOX}/kit/enter.sh sh -c {shlex.quote(_DIAGNOSTICS)}", 120)
                 LOGGER.warning("k3s_box: %s did not start: %r\n%s", helm["task_dir"], exc, diagnostics.stdout)
+            self._stop_tunnel(box.sandbox_id)
             await self._inner.close(box)
             if isinstance(exc, Exception) and not isinstance(exc, SandboxCreateError):
                 raise SandboxCreateError(f"k3s_box: {exc}") from exc
@@ -159,6 +197,91 @@ class K3sBoxProvider:
             raise SandboxCreateError(
                 f"rootless k3s did not start (rc={result.return_code}, {result.error_type}): {(result.stdout or '')[-3000:]}"
             )
+
+    async def _model_route_up(self, box: SandboxHandle) -> None:
+        """Box side of the tunnel on a unix socket, the relay from the cluster to it, the host side, then the Service."""
+        token = secrets.token_urlsafe(32)  # in env, never on a command line a process list shows
+        for command, env in (
+            (
+                f"python3 -I {BOX}/kit/tunnel_server.py {_MODEL_SOCK} > {BOX}/tunnel.log",
+                {"K3S_BOX_TUNNEL_TOKEN": token},
+            ),
+            (
+                f"{BOX}/kit/enter.sh python3 -I {BOX}/kit/relay.py tcp2unix 0.0.0.0 {MODEL_PORT} {_MODEL_SOCK} > {BOX}/relay.log",
+                None,
+            ),
+        ):
+            result = await self._inner.exec_with_background_services(
+                box, f"(setsid {command} 2>&1 < /dev/null &); sleep 1", env=env, timeout_s=60, user="root"
+            )
+            if result.error_type is not None or result.return_code != 0:
+                raise SandboxCreateError(f"model route: {command!r} failed: {result.stderr or result.stdout}")
+        await self._box_ok(
+            box,
+            f"for i in $(seq 40); do grep -q TUNNEL_UP {BOX}/tunnel.log && grep -q RELAY_UP {BOX}/relay.log && exit 0; "
+            f"sleep 0.5; done; tail {BOX}/tunnel.log {BOX}/relay.log; exit 1",
+            60,
+        )
+        endpoint = await self._inner.endpoint(box, BOX_PORT)
+        connected = asyncio.Event()
+        task = asyncio.create_task(
+            run_tunnel(ws_url(endpoint.endpoint), dict(endpoint.headers), self._model_target, token, connected)
+        )
+        self._tunnels[box.sandbox_id] = task
+        waiter = asyncio.ensure_future(connected.wait())
+        await asyncio.wait({task, waiter}, timeout=120, return_when=asyncio.FIRST_COMPLETED)
+        waiter.cancel()
+        if not connected.is_set():
+            raise SandboxCreateError("model route: the tunnel into the box did not connect in 120 s")
+        port = {"name": "http", "port": MODEL_PORT, "protocol": "TCP"}
+        await self._kubectl_apply(
+            box,
+            {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "k3s-box"}},
+            {
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {"name": "model", "namespace": "k3s-box"},
+                "spec": {"ports": [{**port, "targetPort": MODEL_PORT}]},
+            },
+            {
+                "apiVersion": "v1",
+                "kind": "Endpoints",
+                "metadata": {"name": "model", "namespace": "k3s-box"},
+                "subsets": [{"addresses": [{"ip": NODE_IP}], "ports": [port]}],
+            },
+        )
+
+    async def _allow_model(self, box: SandboxHandle, helm: Mapping[str, Any]) -> None:
+        """Let the main pod reach the model port on the node. Policies add up, so the chart's own stay as they are."""
+        selector = helm["main_selector"] or f"app.kubernetes.io/instance={_release_name(helm['task_name'])}"
+        labels = dict(part.split("=", 1) for part in selector.split(","))
+        await self._kubectl_apply(
+            box,
+            {
+                "apiVersion": "networking.k8s.io/v1",
+                "kind": "NetworkPolicy",
+                "metadata": {"name": "k3s-box-model", "namespace": helm["namespace"]},
+                "spec": {
+                    "podSelector": {"matchLabels": labels},
+                    "policyTypes": ["Egress"],
+                    "egress": [
+                        {
+                            "to": [{"ipBlock": {"cidr": f"{NODE_IP}/32"}}],
+                            "ports": [{"protocol": "TCP", "port": MODEL_PORT}],
+                        }
+                    ],
+                },
+            },
+        )
+
+    async def _kubectl_apply(self, box: SandboxHandle, *manifests: Mapping[str, Any]) -> None:
+        items = shlex.quote(json.dumps({"apiVersion": "v1", "kind": "List", "items": list(manifests)}))
+        await self._box_ok(box, f"printf %s {items} | {KUBE} kubectl apply -f -", 120)
+
+    def _stop_tunnel(self, sandbox_id: str) -> None:
+        task = self._tunnels.pop(sandbox_id, None)
+        if task is not None:
+            task.cancel()
 
     async def _start_chart(self, box: SandboxHandle, helm: Mapping[str, Any]) -> str:
         namespace = shlex.quote(helm["namespace"])
@@ -202,6 +325,7 @@ class K3sBoxProvider:
         return await self._inner.status(handle.raw.box)
 
     async def close(self, handle: SandboxHandle) -> None:
+        self._stop_tunnel(handle.sandbox_id)
         await self._inner.close(handle.raw.box)
 
     async def aclose(self) -> None:

@@ -1,12 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
+import json
 import shlex
 from pathlib import Path
 
 import pytest
 
-from nemo_gym.sandbox.providers.base import SandboxCreateError, SandboxExecResult, SandboxHandle, SandboxSpec
+from nemo_gym.sandbox.providers import k3s_box
+from nemo_gym.sandbox.providers.base import (
+    SandboxCreateError,
+    SandboxEndpoint,
+    SandboxExecResult,
+    SandboxHandle,
+    SandboxSpec,
+)
 from nemo_gym.sandbox.providers.k3s_box.provider import CNI_FILE, KIT_FILES, K3sBoxProvider, _duration_s, _release_name
 from nemo_gym.sandbox.providers.registry import register_provider
 from nemo_gym.sandbox.testing import FakeSandboxProvider
@@ -24,6 +33,7 @@ class RecordingBox(FakeSandboxProvider):
         self.uploads: list[str] = []
         self.specs: list[SandboxSpec] = []
         self.replies: dict[str, SandboxExecResult] = {}
+        self.background: list[tuple[str, dict | None]] = []
         RecordingBox.last = self
 
     async def create(self, spec: SandboxSpec) -> SandboxHandle:
@@ -37,7 +47,12 @@ class RecordingBox(FakeSandboxProvider):
                 return result
         return SandboxExecResult(stdout="pod/web-0\n" if " get pod " in command else "", stderr="", return_code=0)
 
-    exec_with_background_services = exec
+    async def exec_with_background_services(self, handle, command, **kwargs) -> SandboxExecResult:
+        self.background.append((command, kwargs.get("env")))
+        return await self.exec(handle, command, **kwargs)
+
+    async def endpoint(self, handle, port) -> SandboxEndpoint:
+        return SandboxEndpoint(endpoint=f"https://osb.example/proxy/{port}", headers={"OPEN-SANDBOX-API-KEY": "k"})
 
     async def upload_file(self, handle, source_path, target_path) -> None:
         self.uploads.append(target_path)
@@ -46,20 +61,25 @@ class RecordingBox(FakeSandboxProvider):
 register_provider(RecordingBox.name, RecordingBox, override=True)
 
 
-@pytest.fixture
-def provider(tmp_path):
+def make_provider(tmp_path, **kwargs) -> K3sBoxProvider:
     kit = tmp_path / "kit"
-    kit.mkdir()
+    kit.mkdir(exist_ok=True)
     for name in (*KIT_FILES, CNI_FILE):
         (kit / name).write_text("x")
-    (tmp_path / "bundles").mkdir()
+    (tmp_path / "bundles").mkdir(exist_ok=True)
     (tmp_path / "bundles" / "000--t").with_suffix(".tar").write_text("x")
     return K3sBoxProvider(
         inner={RecordingBox.name: {}},
         box_image="box:1",
         kit_files_dir=str(kit),
         image_bundle_dir=str(tmp_path / "bundles"),
+        **kwargs,
     )
+
+
+@pytest.fixture
+def provider(tmp_path):
+    return make_provider(tmp_path)
 
 
 def helm_spec(tmp_path: Path, **helm) -> SandboxSpec:
@@ -144,3 +164,36 @@ def test_release_name_and_helm_durations():
     assert (_duration_s("1800s"), _duration_s("1h30m")) == (1800, 5400)
     with pytest.raises(ValueError):
         _duration_s("30")
+
+
+async def test_model_route_opens_the_tunnel_service_and_one_egress_allowance(tmp_path, monkeypatch):
+    tunnels = []
+
+    async def run_tunnel(url, headers, target, token, connected):
+        tunnels.append((url, headers, target, token))
+        connected.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(k3s_box.provider, "run_tunnel", run_tunnel)
+    route = make_provider(tmp_path, model_route="127.0.0.1:18090")
+    handle = await route.create(helm_spec(tmp_path))
+    box = RecordingBox.last
+    assert box.specs[0].ports == (9000,) and box.specs[0].provider_options["network_policy"]["egress"] == []
+    [(url, headers, target, token)] = tunnels
+    assert (url, headers, target) == (
+        "wss://osb.example/proxy/9000",
+        {"OPEN-SANDBOX-API-KEY": "k"},
+        ("127.0.0.1", 18090),
+    )
+    server = next((c, env) for c, env in box.background if "tunnel_server.py" in c)
+    assert server[1] == {"K3S_BOX_TUNNEL_TOKEN": token} and token not in server[0]
+    applied = [json.loads(shlex.split(c)[2])["items"] for c in box.commands if "kubectl apply" in c]
+    assert [i["kind"] for i in applied[0]] == ["Namespace", "Service", "Endpoints"]
+    [policy] = applied[1]
+    assert policy["spec"]["podSelector"] == {"matchLabels": {"app": "web"}}
+    assert policy["spec"]["egress"][0]["to"] == [{"ipBlock": {"cidr": "10.99.0.2/32"}}]
+    assert box.commands.index(next(c for c in box.commands if " install " in c)) < box.commands.index(
+        next(c for c in box.commands if "NetworkPolicy" in c)
+    )
+    await route.close(handle)
+    assert route._tunnels == {}
