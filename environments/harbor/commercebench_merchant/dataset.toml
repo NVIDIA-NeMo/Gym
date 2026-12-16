@@ -1,0 +1,9 @@
+# CommerceBench Merchant on the Harbor task shape: the committed entry for the package-store dataset.
+# `gym dataset pull commercebench_merchant` fetches the source below into this folder (the task folders and
+# manifest.toml it writes are gitignored); `gym dataset validate commercebench_merchant` and
+# `gym eval run commercebench_merchant ...` then resolve the entry name to this folder.
+[gym]
+type = "benchmark"
+domain = "agent"
+# PLACEHOLDER until the Harbor Hub publish: pin the published digest (`@sha256:...`).
+source = "harbor:mercor/commercebench-merchant"
