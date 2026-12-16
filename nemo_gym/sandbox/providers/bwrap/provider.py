@@ -831,7 +831,10 @@ class BwrapProvider:
         """
         command = require_shell_text(command, provider=self.name)
         if user is not None:
-            raise ValueError("The bwrap sandbox provider runs commands as the Gym process's user only")
+            # No process is started: every command runs as the Gym process's user. Callers that accept the
+            # default user (exec_as_root) take this result as their fallback.
+            message = "The bwrap sandbox provider runs commands as the Gym process's user only"
+            return SandboxExecResult(None, message, 125, error_type="user_switch_unavailable")
         inst: _BwrapSandbox = handle.raw
         if cwd is not None:
             cwd = _validate_sandbox_dir(cwd, label="cwd") if cwd != "/" else "/"
