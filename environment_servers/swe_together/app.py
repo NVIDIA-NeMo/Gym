@@ -58,6 +58,7 @@ from nemo_gym.config import (
     get_first_server_config_dict,
 )
 from nemo_gym.core import (
+    AGENT_RUN_ERROR,
     JUDGE_FAILED,
     PROVIDER_OOM_KILLED,
     EvaluationExclusion,
@@ -242,6 +243,7 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
         stage = "seed"
         activation_attempted = False
         candidate_oom = False
+        candidate_broke = False
 
         async def release_runtime() -> None:
             if state.runtime:
@@ -392,6 +394,9 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
                     candidate_oom = True
                     break
                 if activation.response.status == "failed" or activation.response.error:
+                    outcome = reported_agent_outcome(activation.response)
+                    # A harness that broke left no result of the model: the episode keeps that label and may run again.
+                    candidate_broke = outcome is not None and outcome.failure_kind == AGENT_RUN_ERROR
                     raise RuntimeError("Candidate execution failed: " + activation.response.model_dump_json())
                 stage = "agent"
                 step = await self._next_user_turn(state, activation)
@@ -448,7 +453,9 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
                 stage=stage,
                 operation="episode",
                 failure_reason=(f"{type(error).__name__}: {error}")[:2000],
-                terminal=activation_attempted or isinstance(error, (ValueError, FileNotFoundError)),
+                failure_kind=AGENT_RUN_ERROR if candidate_broke else None,
+                terminal=(activation_attempted and not candidate_broke)
+                or isinstance(error, (ValueError, FileNotFoundError)),
                 evidence={
                     "partial_response": activations[-1].response if activations else None,
                     "activations": activations,
