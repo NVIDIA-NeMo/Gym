@@ -8,7 +8,7 @@
 
 ## When to use it
 
-- Use it on a run collected with `--num-repeats` greater than 1, so each task has more than one rollout.
+- Use it on a run collected by `gym eval run` with `--num-repeats` greater than 1, so each task has more than one rollout.
 - Use it to find tasks that pass on some rollouts and fail on others.
   - These tasks are the most useful to diagnose. Comparing a rollout that passed with one that failed points at the cause.
   - To find why tasks failed and what to fix, see [Diagnose Results](https://docs.nvidia.com/nemo/gym/main/evaluation/diagnose-results).
@@ -17,7 +17,7 @@
 
 ## How it works
 
-- `gym eval profile` reads two files from the run: the materialized inputs (`--inputs`), which are the input rows the run used, and the rollouts (`--rollouts`). It makes no model calls.
+- `gym eval profile` reads two files from the run: its materialized inputs and its rollouts. It makes no model calls.
 - It writes one row per task, with the `mean`, `max`, `min`, `median`, and `std` of every numeric field, such as the reward and the token counts.
 - When rewards are 0 or 1:
   - Reward 1 on every rollout: the task always passes.
@@ -28,9 +28,9 @@
 
 - `data/rollouts.jsonl`: the shipped run, as `gym eval run` wrote it.
   - `gpt-5.4-nano` answered multiple-choice questions:
-    - 20 questions (tasks)
-    - 8 answers per question (`--num-repeats 8`). Each answer is a rollout.
-    - 160 rollouts in total (20 × 8)
+    - 20 tasks: one task is one question.
+    - 8 repeats (`--num-repeats 8`): in each repeat, the model answers all 20 tasks once.
+    - 160 rollouts in total (20 × 8): one rollout is one answer to one task in one repeat.
   - The `mcqa` resources server, which verifies the answers, scored each rollout:
     - Reward 1: the answer matched the expected answer.
     - Reward 0: it didn't.
@@ -40,7 +40,8 @@
 
 ## Run
 
-- Run these commands from the root of the Gym repository. `gym eval profile` writes its output files next to the rollouts file, so first copy the recipe's two data files into `results/profile_tasks/` to keep the recipe folder unchanged:
+- Run these commands from the root of the Gym repository.
+- `gym eval profile` writes its output files in the same folder as the rollouts file. To keep the recipe folder unchanged, first copy the recipe's two data files into `results/profile_tasks/`:
 
 ```bash
 mkdir -p results/profile_tasks
@@ -57,6 +58,9 @@ gym eval profile \
   --rollouts results/profile_tasks/rollouts.jsonl
 ```
 
+- `--inputs` takes the run's materialized inputs: the input rows the run used, one per rollout.
+- `--rollouts` takes the run's rollouts, as `gym eval run` wrote them.
+
 ## Check the result
 
 - `gym eval profile` prints:
@@ -71,7 +75,6 @@ Agent-level metrics: results/profile_tasks/rollouts_agent_metrics.json
 Repeat-level metrics: results/profile_tasks/rollouts_repeat_level_metrics.json
 ```
 
-- Warnings print before this output. They don't affect the results.
 - What the output tells you:
   - `Reward profile completion`: how many of the planned rollouts were saved. `160/160` means every task got all 8 rollouts. The count is checked against the materialized inputs, so it shows the run's real coverage.
   - `Input rows`: how many tasks have all, some, or none of their rollouts saved. Here all 20 are complete.
@@ -128,7 +131,7 @@ Repeat-level metrics: results/profile_tasks/rollouts_repeat_level_metrics.json
 
 ## Adapt it
 
-- To profile your own run, pass its two files to `--inputs` and `--rollouts`. `gym eval run --output <dir>/rollouts.jsonl` writes the rollouts there and the materialized inputs next to them, as `<dir>/rollouts_materialized_inputs.jsonl`.
+- To profile your own run, pass its two files to `--inputs` and `--rollouts`. `gym eval run --output <dir>/rollouts.jsonl` writes the rollouts there and the materialized inputs in the same folder, as `<dir>/rollouts_materialized_inputs.jsonl`.
 - Check the printed lines first: `Reward profile completion` should show every planned rollout, and `Input rows` should show every task as complete.
 - The steps are the same for any model's run, such as Nemotron, Qwen, Claude or GPT.
 - If some rollouts failed or are missing, `gym eval profile` stops with `Missing rollout results`. Add `++allow_partial_rollouts=True` to the command to profile the rollouts that were saved.
