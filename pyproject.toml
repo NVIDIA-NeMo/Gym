@@ -330,6 +330,10 @@ vllm = [
     # CUDA kernels are used (avoids JIT compilation on first generation == slow step time).
     # flashinfer>=0.2 bundles compiled kernels in the python package directly.
     "flashinfer-python==0.7.2.post1",
+    # Keep nvcc on torch's CUDA release so flashinfer's runtime kernel builds match torch's CUDA headers.
+    # Updated: Wed Dec 16, 2026 with cuda-toolkit[nvcc] (version follows torch's cuda-toolkit pin)
+    # License: NVIDIA proprietary (CUDA Toolkit EULA) https://docs.nvidia.com/cuda/eula/index.html
+    "cuda-toolkit[nvcc]; sys_platform != 'darwin'",
 ]
 
 sandbox = [
