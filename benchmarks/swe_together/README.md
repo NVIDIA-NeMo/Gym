@@ -184,5 +184,8 @@ task IDs and captured decisions, including when the episode fails.
 Candidate swaps must support `resume_harness_session` and the requested observation
 capabilities. Judge swaps need a borrowed single-turn session and confirmed close.
 Change the inherited instances in a configuration overlay and remove unused base
-instances. Mid-episode crash recovery requires coordinated restoration of native
+instances. A candidate swap is a recipe of its own: it composes `common.yaml` (the
+environment, judge, model routes and budgets) with the candidate's agent config and
+defines `swe_together_candidate`, as `opencode.yaml` and `hermes.yaml` do
+(`hermes_smoke.yaml` is the smoke variant of `hermes.yaml`). Mid-episode crash recovery requires coordinated restoration of native
 history, filesystem, simulator state and time; this environment currently restarts.
