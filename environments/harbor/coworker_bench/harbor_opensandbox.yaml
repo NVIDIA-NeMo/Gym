@@ -20,3 +20,7 @@ harbor_environment_server:
       # The world service's setup can take 1500 s, and its healthcheck allows 1800 s (the tasks' build_timeout_sec),
       # longer than the 900 s default.
       sandbox_ready_timeout_s: 1800
+      # The tasks allow 7500 s for the agent, 1125 s for the snapshot and 16200 s for the verifier. With the
+      # server's harness setup and grace, three tries of the sandbox start and the separate verifier's start, an
+      # episode may take about 32,600 s, so the 21,600 s default would end a long one before its grade.
+      default_episode_timeout_seconds: 33000

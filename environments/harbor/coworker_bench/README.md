@@ -34,6 +34,7 @@ commands resolve the entry name to this folder.
 
 Upstream reports pass@1 over three runs of every task, so `[gym.defaults]` sets `num_repeats = 3`. The task budgets
 come from `task.toml`: 7500 s for the agent, 1125 s for the snapshot and 16200 s for the verifier.
+[`harbor_opensandbox.yaml`](harbor_opensandbox.yaml) raises the episode deadline to 33,000 s to cover them.
 
 ## Models for the coworkers and the judge
 

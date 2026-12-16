@@ -5,6 +5,7 @@
 from pathlib import Path
 
 import pytest
+from omegaconf import OmegaConf
 
 import benchmarks.coworker_bench.prepare_harbor_env as prepare_module
 from benchmarks.coworker_bench.prepare_harbor_env import ENTRY_DIR, REPO_ID, REVISION, prepare, write_entry
@@ -67,3 +68,13 @@ def test_committed_entry_resolves_by_name() -> None:
     assert config.type == "benchmark"
     assert config.license == "Apache 2.0"
     assert config.defaults.num_repeats == 3
+
+
+def test_overlay_deadline_covers_the_longest_episode() -> None:
+    harbor = OmegaConf.load(ENTRY_DIR / "harbor_opensandbox.yaml").harbor_environment_server.environment_servers.harbor
+    start = harbor.sandbox_ready_timeout_s
+    # Before the task's own deadline opens, three tries of the sandbox start (two image pull retries, 75 s create
+    # grace each). Then the server's 300 s harness setup, the pinned tasks' budgets (agent 7500 s, snapshot hook
+    # 1125 s, verifier 16200 s) with 30 s grace after the hook and the verifier, and the separate verifier's start.
+    episode = 3 * (start + 75) + 300 + 7500 + (1125 + 30) + (16200 + 30) + start
+    assert harbor.default_episode_timeout_seconds >= episode
