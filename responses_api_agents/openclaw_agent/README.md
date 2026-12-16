@@ -83,6 +83,12 @@ Session install/close timeouts default to 600/60 seconds.
 - `model_server`: optional Gym model server used to generate the provider entry
 - `compaction_mode`: optional `default` or `safeguard` compaction strategy, supported in both
   local and sandbox sessions. When unset, OpenClaw chooses its runtime default.
+- `compaction_enabled` (OpenClaw 2026.8.1 or later): set to `false` to disable proactive
+  compaction. OpenClaw can still compact during preflight, on overflow, or on a manual `/compact`.
+- `compaction_thinking_level` (OpenClaw 2026.8.1 or later): request a thinking level for
+  compaction summaries independently of the main agent's `thinking`. Use `inherit` for the
+  session level, or choose `"off"`, `minimal`, `low`, `medium`, `high`, `xhigh`, `adaptive`, `max`,
+  or `ultra`. OpenClaw limits the level to what the summary model supports.
 - `context_window`: context limit for a generated model entry. Set it to the model server's maximum
   context length (`max_model_len` for vLLM). OpenClaw uses it to lower a call's requested output when
   the input is long, to decide when to compact (summarize) the conversation, and to cap long tool
@@ -112,7 +118,9 @@ Session install/close timeouts default to 600/60 seconds.
   (`--session-id`, `--session-key` or `--to`), the adapter passes its own `--session-id`, which it uses to find
   a stopped run's history.
 - `env`: extra env vars for the subprocess (e.g. provider API keys)
-- `openclaw_config`: deep-merged into the generated `openclaw.json`
+- `openclaw_config`: deep-merged into the generated `openclaw.json` for local calls only.
+  The three compaction settings work in both local and sandbox sessions. Each overrides
+  only its corresponding key under `agents.defaults.compaction` when explicitly set.
 - `openclaw_version`: exact OpenClaw release or `"latest"`, resolved once at Gym startup.
   Wrapped agents accept the setting under `agent_kwargs`. The concrete version reaches the task installer.
   The host installer honors `OPENCLAW_VERSION` and falls back to `setup_openclaw.DEFAULT_OPENCLAW_VERSION`.

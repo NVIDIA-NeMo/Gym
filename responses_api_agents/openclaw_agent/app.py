@@ -34,7 +34,7 @@ from uuid import uuid4
 
 import psutil
 from fastapi import HTTPException, Request
-from pydantic import ConfigDict, Field, PrivateAttr, ValidationError, model_validator
+from pydantic import ConfigDict, Field, PrivateAttr, StrictBool, ValidationError, model_validator
 
 from nemo_gym.agents import (
     AGENT_OUTCOME_METADATA_KEY,
@@ -139,6 +139,7 @@ from responses_api_agents.openclaw_agent.setup_openclaw import (
     DEFAULT_NODE_VERSION,
     ensure_openclaw,
     node_satisfies_range,
+    resolve_openclaw_version,
 )
 from responses_api_agents.openclaw_agent.task_context import (
     read_task_context,
@@ -837,6 +838,10 @@ class OpenClawAgentConfig(BaseResponsesAPIAgentConfig):
     extra_args: list[str] = []
     openclaw_config: dict[str, Any] = Field(default_factory=dict)
     compaction_mode: Literal["default", "safeguard"] | None = None
+    compaction_enabled: StrictBool | None = None
+    compaction_thinking_level: (
+        Literal["off", "minimal", "low", "medium", "high", "xhigh", "adaptive", "max", "ultra", "inherit"] | None
+    ) = None
     context_window: Optional[int] = None
     max_output_tokens: Optional[int] = None
     model_compat: dict[str, Any] = Field(
@@ -962,6 +967,21 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
 
     _local_setup_task: asyncio.Task[None] | None = PrivateAttr(default=None)
 
+    def _check_compaction_version(self, *, local: bool) -> None:
+        if self.config.compaction_enabled is None and self.config.compaction_thinking_level is None:
+            return
+        version = self.config.openclaw_version
+        if local:
+            try:
+                version = resolve_openclaw_version(version)
+            except ValueError as error:
+                raise HTTPException(422, "Compaction settings require an exact OpenClaw version") from error
+        # OpenClaw's strict compaction schema accepts mode on earlier releases, but rejects both of these keys.
+        if tuple(map(int, version.split("-")[0].split("."))) < (2026, 8, 1):
+            raise HTTPException(
+                422, "compaction_enabled and compaction_thinking_level require OpenClaw 2026.8.1 or later"
+            )
+
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> OpenClawSandboxSession:
         """Install a pinned runtime in the borrowed or agent-owned session sandbox."""
         owns_sandbox = body.sandbox_access is None
@@ -1001,6 +1021,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             raise HTTPException(
                 422, "OpenClaw sandbox execution requires an exact openclaw_version, for example 2026.11.5"
             )
+        self._check_compaction_version(local=False)
         if self.config.openclaw_config or self.config.node_bin_dir:
             raise HTTPException(
                 422, "OpenClaw sandbox execution does not support openclaw_config or node_bin_dir overrides"
@@ -1912,10 +1933,13 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         # tool_search/tool_describe/dispatch_action. Keep the tool list 2026.6.11 exposed; 2026.6.11 accepts the key.
         cfg.setdefault("tools", {})["toolSearch"] = False
         self._deep_merge(cfg, copy.deepcopy(self.config.openclaw_config))
-        if self.config.compaction_mode is not None:
-            cfg.setdefault("agents", {}).setdefault("defaults", {}).setdefault("compaction", {})["mode"] = (
-                self.config.compaction_mode
-            )
+        for key, value in (
+            ("mode", self.config.compaction_mode),
+            ("enabled", self.config.compaction_enabled),
+            ("thinkingLevel", self.config.compaction_thinking_level),
+        ):
+            if value is not None:
+                cfg.setdefault("agents", {}).setdefault("defaults", {}).setdefault("compaction", {})[key] = value
         if self.config.model_server:
             providers = cfg.setdefault("models", {}).setdefault("providers", {})
             nemo = providers.setdefault("nemo", {})
@@ -2118,6 +2142,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         # Local callers still get automatic installation. Sandbox sessions never
         # enter this path, so their host does not need OpenClaw, Node, or npm.
         if self._local_setup_task is None:
+            self._check_compaction_version(local=True)
             self._local_setup_task = asyncio.create_task(
                 asyncio.to_thread(ensure_openclaw, self.config.openclaw_version, node_bin_dir=self.config.node_bin_dir)
             )
@@ -2486,6 +2511,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             raise HTTPException(
                 422, "Direct OpenClaw /run requires resources_server; use EnvironmentServer /run for sandbox sessions"
             )
+        self._check_compaction_version(local=True)
         async with self.sem:
             cookies = request.cookies
 
