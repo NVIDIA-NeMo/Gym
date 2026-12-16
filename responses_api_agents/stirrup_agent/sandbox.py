@@ -31,6 +31,10 @@ SANDBOX_PYTHON = RUNTIME.python
 _PACKAGE_DIR = f"{RUNTIME_DIR}/harness/responses_api_agents/stirrup_agent"
 # The runner and the modules it imports; the rest of this package needs Gym, which the sandbox lacks.
 HARNESS_FILES = ("nemo_agent.py", "nemo_client.py", "stirrup_utils.py", "web_tools.py", "sandbox_runner.py")
+# GDPVal's completion-record writer and the schemas it imports, for gdpval_completion_record.
+GDPVAL_COMPLETION_FILES = ("tool_api.py", "completion_record.py")
+# The request tools the runner answers by writing the completion record.
+COMPLETION_TOOL_NAMES = ("finish", "abandon_task_finish")
 
 
 def _stopped_without_output(resources_cookies: dict[str, str]) -> dict[str, Any]:
@@ -67,6 +71,8 @@ class StirrupSessionState(AgentSessionState):
     session: SandboxSession[dict[str, Any]]
     tool_access: DirectHTTPToolAccess | None
     resources_cookies: dict[str, str]
+    # Where finish and abandon_task_finish record the completion in the sandbox; None calls them over HTTP.
+    completion_record_path: str | None = None
     activation_request: NeMoGymResponseCreateParamsNonStreaming | None = None
     task: asyncio.Task[NeMoGymResponse] | None = field(default=None)
 
@@ -84,6 +90,17 @@ class StirrupSessionState(AgentSessionState):
             await sandbox.upload(Path(__file__).with_name(name), f"{_PACKAGE_DIR}/{name}")
         for package in (_PACKAGE_DIR, str(Path(_PACKAGE_DIR).parent)):
             await upload_text(sandbox, path=f"{package}/__init__.py", text="")
+        if self.completion_record_path is not None:
+            import resources_servers.gdpval.tool_api as gdpval_api
+
+            package = str(Path(_PACKAGE_DIR).parents[1] / "resources_servers/gdpval")
+            prepared = await sandbox.exec(f"mkdir -p {quote(package)}", cwd="/", timeout_s=30)
+            if prepared.error_type is not None or prepared.return_code != 0:
+                raise RuntimeError(prepared.stderr or "Failed to stage GDPVal completion tools")
+            for name in GDPVAL_COMPLETION_FILES:
+                await sandbox.upload(Path(gdpval_api.__file__).with_name(name), f"{package}/{name}")
+            for directory in (package, str(Path(package).parent)):
+                await upload_text(sandbox, path=f"{directory}/__init__.py", text="")
 
     async def execute(self, payload: dict[str, Any], *, timeout: float, close_timeout: float) -> dict[str, Any]:
         """Run the harness once and return its output, raising the runner's error."""

@@ -589,6 +589,53 @@ def test_without_a_lent_sandbox_or_tools_the_agent_starts_its_own_sandbox(agent,
     assert invocation["status"] == "completed"
 
 
+def test_gdpval_finish_tools_are_recorded_in_the_lent_sandbox_without_tool_access(
+    agent, client, root, tmp_path, monkeypatch
+):
+    agent.config.gdpval_completion_record = True
+    record = tmp_path / "completion.json"
+    monkeypatch.setattr(app, "COMPLETION_RECORD_PATH", str(record))
+    finish_tools = [tool for tool in _TOOLS if tool["name"] in {"finish", "abandon_task_finish"}]
+    model = _ModelServer(
+        [
+            _call("code_exec", json.dumps({"cmd": "echo done > report.txt"})),
+            _call("finish", json.dumps({"reason": "done", "paths": ["report.txt"]})),
+        ]
+    )
+    monkeypatch.setattr(StirrupAgentWrapper, "resolve_model_base_url", lambda *_: model.base_url)
+    try:
+        seeded = _seed(client, sandbox_access=_sandbox_access(str(root)))
+        response = client.post(
+            f"/ng-rollout/{_EPISODE.capture_key}/v1/responses",
+            json={"input": "Write the report.", "model": "policy", "tools": finish_tools},
+        )
+        _close(client)
+    finally:
+        model.close()
+
+    assert seeded.status_code == 200
+    assert response.status_code == 200, response.text
+    # The runner wrote the record with GDPVal's own code, which the agent server staged beside the harness.
+    staged = tmp_path / "harness/resources_servers/gdpval"
+    assert sorted(path.name for path in staged.iterdir() if path.suffix == ".py") == [
+        "__init__.py",
+        "completion_record.py",
+        "tool_api.py",
+    ]
+    assert json.loads(record.read_text()) == {"tool": "finish", "reason": "done", "paths": ["report.txt"]}
+
+
+def test_gdpval_completion_record_needs_a_sandbox_lent_by_gdpval(agent, root):
+    agent.config.gdpval_completion_record = True
+    agent.config.sandbox_provider = "sandbox"
+    agent.config.sandbox_config = {"workdir": str(root)}
+
+    response = _seed(TestClient(agent.setup_webserver()))
+
+    assert response.status_code == 422
+    assert "requires a sandbox lent by the GDPVal resources server" in response.json()["detail"]
+
+
 def test_request_tools_without_a_tool_access_are_rejected(client, root):
     _seed(client, sandbox_access=_sandbox_access(str(root)))
 
@@ -660,7 +707,9 @@ async def test_a_missing_runtime_is_installed_with_the_seed_timeout(monkeypatch)
     monkeypatch.setattr(SandboxPythonRuntime, "is_installed", AsyncMock(return_value=False))
     monkeypatch.setattr(SandboxPythonRuntime, "install", install)
     fake_sandbox = MagicMock(exec=AsyncMock(return_value=_ok()), upload=AsyncMock())
-    state = SimpleNamespace(session=SimpleNamespace(sandbox=fake_sandbox, session_dir="/tmp/session"))
+    state = SimpleNamespace(
+        session=SimpleNamespace(sandbox=fake_sandbox, session_dir="/tmp/session"), completion_record_path=None
+    )
 
     await sandbox.StirrupSessionState.install_runtime(state, timeout=60)
 
