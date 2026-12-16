@@ -1,0 +1,85 @@
+---
+title: "Window-Level RL with NOOA"
+description: "Train a NOOA agent on long Kaggle-style episodes one window at a time, with rewards from a trusted grader."
+position: 7
+---
+
+Window-level RL cuts one long agent episode into **windows**: the policy calls between two changes of the task's submission file. Each window is returned as its own `/run` result, with the change in the file's value as its reward. A trainer can learn from a multi-hour episode before it ends.
+
+Four servers take part:
+
+| Server | Role |
+| --- | --- |
+| `kaggle_nooa_rl` (environment server) | Owns each episode. Activates the agent once per window, grades each cut and returns one result per window. |
+| `kaggle_nooa_rl` (resources server) | The trusted side. Lends each episode a task sandbox with the public data and grades `submission.csv`. Only it reads the hidden answers. |
+| `nooa_agent` (agent server) | Runs NOOA in the lent sandbox. With `window_file` set, an activation ends when that file changes. |
+| A policy model server | Serves the policy, for example `vllm_model`. |
+
+## Requirements
+
+- A task bank and task image, set up as the [resources server README](https://github.com/NVIDIA-NeMo/Gym/blob/main/resources_servers/kaggle_nooa_rl/README.md) describes.
+- A sandbox provider (for example OpenSandbox) and an offline NOOA runtime bundle (`runtime_wheelhouse`): the lent sandbox reaches only the model server.
+- A training framework with [training-token capture](/main/tutorials/training-tutorials/external-agent-harnesses) and `parent_resolution: source_history`.
+
+## 1. Build the dataset
+
+```bash
+python resources_servers/kaggle_nooa_rl/make_dataset.py tasks.txt data/kaggle_nooa_rl.jsonl
+```
+
+Each row names one task.
+
+## 2. Start the servers
+
+```bash
+export KAGGLE_NOOA_RL_PUBLIC_ROOT=<task_bank_root>/public
+export KAGGLE_NOOA_RL_DESCRIPTIONS_ROOT=<task_bank_root>/descriptions
+export KAGGLE_NOOA_RL_PRIVATE_ROOT=<task_bank_root>/private
+export KAGGLE_NOOA_RL_IMAGE=<task_image>
+export KAGGLE_NOOA_RL_RUNTIME_WHEELHOUSE=<runtime_bundle>
+
+gym env start \
+    --environment kaggle_nooa_rl \
+    --config environment_servers/kaggle_nooa_rl/configs/kaggle_nooa_rl.yaml
+```
+
+[`kaggle_nooa_rl.yaml`](https://github.com/NVIDIA-NeMo/Gym/blob/main/environment_servers/kaggle_nooa_rl/configs/kaggle_nooa_rl.yaml) adds the window environment server, sets the agent's `window_file: submission/submission.csv`, and turns on token capture:
+
+```yaml
+token_id_capture:
+  enabled: true
+  parent_resolution: source_history
+  external_staging: true
+  external_staging_backend: vllm_worker  # dynamo_worker for a policy behind Dynamo
+  rebuild_response: false
+```
+
+Set the NOOA policy model settings for the model under test (see the [NOOA agent README](https://github.com/NVIDIA-NeMo/Gym/blob/main/responses_api_agents/nooa_agent/README.md#policy-model-settings)).
+
+## 3. Ask for windows
+
+Send each dataset row to the environment server's `/run` with a `window` field: a stable `episode` key and `after`, the number of windows already taken. The first request starts the episode. Each request returns window `after + 1`, waiting until it is ready.
+
+```json
+{"task_id": "my-task", "responses_create_params": {"input": "..."}, "window": {"episode": "my-task-0", "after": 0}}
+```
+
+- The same `{episode, after}` always returns the same window, so a lost or timed-out request is sent again.
+- `"end": true` stops the episode; the reply holds its last window.
+- Stop at the window with `ng_window.final: true`. A request past it, for an unknown episode or for another task under the same key, gets a terminal failure.
+
+## 4. Train each window
+
+Each result's `ng_window` names the window's policy calls:
+
+- `capture_key`: the episode's capture key. Every model call of the episode is captured under it.
+- `call_ids`: the response ids of this window's calls. Train the window only on these calls, with the result's `reward`.
+- `masked: true` (also `mask_sample: true`): no reward. Skip the window. This happens after a grading outage or an agent failure, and for the final tail when an earlier window changed the file.
+
+NOOA's context grows by appending, so `source_history` chains every call of the episode on its predecessor's prefix.
+
+## Limits
+
+- The environment server runs with one worker. Episodes live in its process, so a restart forgets them and their requests get terminal failures.
+- An episode no request asks for in `idle_timeout_seconds` (default one hour) is ended. Shutdown ends every episode and closes its sessions.
+- A window ends only between policy calls. Its reward comes from the resources server's grade of the file, never from the agent.
