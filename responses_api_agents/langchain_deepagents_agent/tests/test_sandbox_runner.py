@@ -555,3 +555,20 @@ async def test_a_picture_a_file_tool_returns_reaches_the_model_as_an_image_only_
     else:
         # A line of text that names what was left out, not an empty result.
         assert result["output"] == "[image/png content omitted from tool output]"
+
+
+@pytest.mark.parametrize("image_input", [True, False])
+async def test_a_file_named_as_a_picture_that_is_not_one_does_not_reach_the_model_as_an_image(workdir, image_input):
+    # A saved error reply under a picture's name: read_file goes by the name and returns it as an image.
+    (workdir / "page.png").write_text('{"detail":"Page image not found"}')
+    model = ModelServer([[call("read_file", {"file_path": str(workdir / "page.png")}, "c1")], [text("done")]])
+    try:
+        output = await sandbox_runner.run(
+            _payload(model, workdir, image_input=image_input), workdir.parent / "session"
+        )
+    finally:
+        model.close()
+
+    assert (output["status"], output["stop_reason"]) == ("completed", None)
+    [result] = [item for item in model.requests[1]["input"] if item["type"] == "function_call_output"]
+    assert result["output"] == "[image/png content omitted from tool output: not a picture]"
