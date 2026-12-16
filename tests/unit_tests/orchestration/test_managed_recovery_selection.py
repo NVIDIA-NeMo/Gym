@@ -148,6 +148,40 @@ def test_manifest_changed_during_store_read_stops(tmp_path, monkeypatch):
     assert after.managed_selection is None and decide(after).action.value == "stop"
 
 
+@pytest.mark.parametrize("name", ["rollouts.jsonl", "rollouts_failures.jsonl"])
+def test_an_outcome_appended_after_the_store_read_stops(tmp_path, monkeypatch, name):
+    # The Store's digests cover the bytes it parsed; only the closing stat check sees a row saved after the parse.
+    save_store_run(tmp_path, "infra")
+    raw = collect_isolated(tmp_path)
+    original = RolloutStore.read
+
+    def appending(*args, **kwargs):
+        store = original(*args, **kwargs)
+        with (tmp_path / "artifacts" / name).open("ab") as handle:
+            handle.write(b"{}\n")
+        return store
+
+    monkeypatch.setattr(RolloutStore, "read", appending)
+    after = select_managed_evidence(raw, tmp_path)
+    assert after.managed_selection is None
+    assert "during authoritative selection" in after.managed_reader_error
+    assert decide(after).action.value == "stop"
+
+
+def test_outcome_files_linked_under_another_stem_are_selected(tmp_path):
+    save_store_run(tmp_path, "healthy")
+    artifacts = tmp_path / "artifacts"
+    real = tmp_path / "real"
+    real.mkdir()
+    for path in list(artifacts.iterdir()):
+        if path.name.startswith("rollouts"):
+            target = real / path.name.replace("rollouts", "data", 1)
+            path.rename(target)
+            path.symlink_to(target)
+    selected = select_managed_evidence(collect_isolated(tmp_path), tmp_path)
+    assert selected.managed_selection is not None, selected.managed_reader_error
+
+
 def test_missing_saved_attempt_cap_is_not_replaced_by_process_defaults(tmp_path):
     save_store_run(tmp_path, "infra")
     path = tmp_path / "artifacts/rollouts_manifest.json"

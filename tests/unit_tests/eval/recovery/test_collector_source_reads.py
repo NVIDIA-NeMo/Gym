@@ -38,10 +38,36 @@ from tests.helpers.recovery_store_runs import save_store_run
 
 # Counts binary reads of artifacts/rollouts.jsonl. MUTATE=append adds a row just before the parse opens the file.
 # MUTATE=aba rewrites the rows after the first in place (same size) once the parse has read the first one, and
-# restores the bytes and modification time when the parse is done, so the file ends as it started.
+# restores the bytes and modification time when the parse is done, so the file ends as it started. MUTATE=frozen
+# rewrites the rewards after the first row in place (same size, not undone) once the parse has read that row, and
+# from then on reports the file's stat as before the rewrite, as a filesystem with coarse timestamps would.
 _INSTRUMENT = r"""
 import builtins, os, sys
 _open, _opens, _mode = builtins.open, [], os.environ.get("MUTATE")
+_real_stat, _real_fstat, _frozen = os.stat, os.fstat, []
+def _is_rollouts(path):
+    return str(path).endswith(os.path.join("artifacts", "rollouts.jsonl"))
+os.stat = lambda p, *a, **k: _frozen[0] if _frozen and _is_rollouts(p) else _real_stat(p, *a, **k)
+os.fstat = lambda fd: _frozen[0] if _frozen and _is_rollouts(os.readlink(f"/proc/self/fd/{fd}")) else _real_fstat(fd)
+class _FrozenRewriteReader:
+    def __init__(self, path, handle):
+        self._path, self._handle, self._lines = path, handle, 0
+    def __enter__(self):
+        return self
+    def __exit__(self, *exc):
+        self._handle.close()
+    def fileno(self):
+        return self._handle.fileno()
+    def readline(self, limit=-1):
+        line = self._handle.readline(limit)
+        if self._lines == 0 and line:
+            _frozen.append(_real_stat(self._path))
+            with _open(self._path, "r+b") as handle:
+                rest = handle.read()[len(line):]
+                handle.seek(len(line))
+                handle.write(rest.replace(b'"reward":1.0', b'"reward":0.0'))
+        self._lines += 1
+        return line
 class _ABAReader:
     def __init__(self, path, handle):
         self._path, self._handle, self._lines, self._original, self._stat = path, handle, 0, None, None
@@ -75,6 +101,8 @@ def _counting_open(path, mode="r", *args, **kwargs):
                 handle.write(b'{"_ng_task_index": 99, "_ng_rollout_index": 0, "reward": 0.0}\n')
         if _mode == "aba" and _opens[-1] == "rows":
             return _ABAReader(path, _open(path, mode, *args, **kwargs))
+        if _mode == "frozen" and _opens[-1] == "rows":
+            return _FrozenRewriteReader(path, _open(path, mode, *args, **kwargs))
     return _open(path, mode, *args, **kwargs)
 builtins.open = _counting_open
 import atexit
@@ -163,14 +191,17 @@ def test_a_same_size_rewrite_during_the_parse_is_caught_even_when_undone_before_
     assert collected.source_digests is None
 
 
-def test_a_rewrite_during_a_store_runs_parse_is_refused_once_its_store_reader_runs(tmp_path) -> None:
+def test_a_rewrite_during_a_store_runs_parse_is_refused_by_its_store_reader(tmp_path) -> None:
     save_store_run(tmp_path, "healthy", n=64)
-    saved = tmp_path / "artifacts" / "rollouts.jsonl"
-    original = saved.read_bytes()
 
-    collected, opens = run_collector(tmp_path, mutate="aba")
-    selected = select_managed_evidence(collected, tmp_path)
-
-    assert saved.read_bytes() == original
+    # The collector cannot see the rewrite: its stat checks are frozen and it skips the closing hash on a Store run.
+    collected, opens = run_collector(tmp_path, mutate="frozen")
     assert opens == ["rows"]
+    assert collected.source_digests is not None
+    saved = (tmp_path / "artifacts" / "rollouts.jsonl").read_bytes()
+    assert collected.source_digests["rollouts.jsonl"] != hashlib.sha256(saved).hexdigest()
+
+    # The Store parses the rewritten rewards, so its digest differs from the collector's parse digest.
+    selected = select_managed_evidence(collected, tmp_path)
     assert selected.managed_selection is None
+    assert "between the collector and the Store reader" in selected.managed_reader_error

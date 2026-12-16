@@ -937,8 +937,9 @@ def followup_claims():
     return job_ids(".gym_followup_queued.")
 def sha256(path):
     # One bounded pass with stable stat identity. A same-size in-place rewrite within one timestamp tick keeps the
-    # identity: the opening and closing snapshots compare bytes, and rows() checks the bytes it parses against the
-    # opening snapshot, so such a rewrite of a parsed source is caught even when it is undone before closing.
+    # identity: the opening and closing snapshots compare bytes. A parsed source's opening digest is the digest of
+    # the bytes its parse read, so a rewrite of it is caught even when undone: by the closing hash, or for a Store
+    # run by its Store reader.
     identity = lambda stat: (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
     try:
         source = open(path, "rb")
@@ -1630,9 +1631,12 @@ def select_managed_evidence(collected: CollectedEvidence, job_dir: Path) -> Coll
         )
         if store is None or collected.materialized is None:
             raise ValueError("managed source has no readable manifest or inventory")
-        if not unchanged({path.name: digest for path, digest in store.source_digests.items()}) or {
-            path.name for path in store.source_digests
-        } != set(outcome_names):
+        # Compare by resolved path: the Store reads through links that the collector opened by name.
+        outcome_sources = {(artifacts / name).resolve(): name for name in outcome_names}
+        store_digests = {path.resolve(): digest for path, digest in store.source_digests.items()}
+        if set(store_digests) != set(outcome_sources) or not unchanged(
+            {outcome_sources[path]: digest for path, digest in store_digests.items()}
+        ):
             raise ValueError("managed source changed between the collector and the Store reader")
         if store.manifest.max_rollout_attempts is None:
             raise ValueError("managed manifest does not preserve its rollout attempt cap")
