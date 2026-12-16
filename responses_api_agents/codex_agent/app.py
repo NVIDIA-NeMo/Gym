@@ -1391,6 +1391,12 @@ class CodexAgent(SimpleResponsesAPIAgent):
         )
         error = cleanup["error"] if cleanup else "Codex runner result unavailable"
         errors = usage.get("errors") or []
+        # Codex records no usage for a reply the model stopped at its output-token limit, whatever the run does next:
+        # it can report that reply as its final error, or as a retry notice before a later request fails.
+        reply_output_limited = any(
+            _OUTPUT_LIMIT_ERRORS[-1] in str(message)
+            for message in (*errors, *(event.get("message") for _, event in events if event.get("type") == "error"))
+        )
         output_limited = (
             bool(errors)
             and all(message in _OUTPUT_LIMIT_ERRORS for message in errors)
@@ -1467,10 +1473,15 @@ class CodexAgent(SimpleResponsesAPIAgent):
         # A failed run that may be scored can have done model work after the CLI's last usage total.
         if (terminal_error is not None or gradable) and not completed:
             native_usage = parse_codex_usage(state.native_transcript)
-            if native_usage is not None:
+            if native_usage is not None and not reply_output_limited:
                 response_usage = native_usage
-            elif output or not state.model_attempts or any(a["status"] == 200 for a in state.model_attempts):
-                # Prior work without a usage artifact is unknown, not a zero-token run.
+            elif (
+                reply_output_limited
+                or output
+                or not state.model_attempts
+                or any(a["status"] == 200 for a in state.model_attempts)
+            ):
+                # Prior work without a usage artifact, or with a reply missing from it, is unknown, not a smaller run.
                 response_usage = None
         # Native transcript items below remain authoritative. Keep supplied images in the fallback evidence too.
         user_content = (

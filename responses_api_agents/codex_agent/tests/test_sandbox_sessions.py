@@ -4442,10 +4442,13 @@ REFUSED_OUTPUT_BUDGET_BODY = (
 )
 
 
-def run_turn_that_ends_on_a_refused_request(agent, sandbox, message: str, statuses: list[int]) -> tuple[dict, dict]:
+def run_turn_that_ends_on_a_refused_request(
+    agent, sandbox, message: str, statuses: list[int], *, earlier: tuple[dict, ...] = ()
+) -> tuple[dict, dict]:
     """Run one activation in which a tool call succeeds and Codex then reports ``message`` as its final error.
 
-    ``statuses`` are the HTTP statuses that the forwarder recorded for the turn's model requests. The native
+    ``statuses`` are the HTTP statuses that the forwarder recorded for the turn's model requests, and ``earlier``
+    the events Codex wrote between the tool call and that error. The native
     transcript holds the tool call and the usage of the answered request. When Codex reports its own message for a
     context overflow, it then records the size of the context window as its last token total, as captured from the
     session file. Return the response and the invocation that the closed session observed.
@@ -4459,6 +4462,7 @@ def run_turn_that_ends_on_a_refused_request(agent, sandbox, message: str, status
             "type": "item.completed",
             "item": tool | {"status": "completed", "exit_code": 0, "aggregated_output": "retained"},
         },
+        *earlier,
         *codex_error(message),
     ]
     sandbox.events = "\n".join(json.dumps([float(i), event]) for i, event in enumerate(records))
@@ -4527,11 +4531,23 @@ def test_context_overflow_is_incomplete_with_its_cause(setup, message, statuses)
     }
     assert (invocation["status"], invocation["error_type"]) == ("incomplete", "context_limit")
     assert invocation["conversation"][2]["output"] == "retained"
+
     # An incomplete response is verified, also under a policy that fails a request refused with the status 400.
     response = NeMoGymResponse.model_validate(body)
     status_400_fails = AgentOutcomePolicyConfig(by_status_code={400: "fail"})
     assert agent_outcome_policy(response) == OutcomeAction.VERIFY
     assert agent_outcome_policy(response, config=status_400_fails) == OutcomeAction.VERIFY
+
+
+def test_context_overflow_after_an_output_capped_reply_has_unknown_usage(setup):
+    agent, sandbox = setup
+    body, invocation = run_turn_that_ends_on_a_refused_request(
+        agent, sandbox, CODEX_CONTEXT_OVERFLOW, [200, 200, 400], earlier=(retry_notice(CODEX_OUTPUT_CAP),)
+    )
+    assert json.loads(body["metadata"]["ng_agent_outcome"]) == {"failure_kind": "model_context_limit"}
+    assert (body["status"], invocation["error_type"]) == ("incomplete", "context_limit")
+    # Codex records no usage for the capped reply, so its token totals are short of the run's.
+    assert body["usage"] is None
 
 
 @pytest.mark.parametrize(
