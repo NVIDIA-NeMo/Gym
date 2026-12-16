@@ -11,6 +11,15 @@ All third-party software is used without modification unless otherwise noted
 
 ---
 
+## Quantum-Harbor task instructions
+
+`resources_servers/quantum_hamlearn/data/example.jsonl` contains the five unmodified
+user instructions from `harbor_tasks/<task>/instruction.md` in
+[GaugeForge/Quantum-Harbor](https://github.com/GaugeForge/Quantum-Harbor/tree/1f03d78e959cf02469568250f61f9af88a53146f/harbor_tasks),
+revision `1f03d78e959cf02469568250f61f9af88a53146f`. The [MIT license and copyright
+notice](resources_servers/quantum_hamlearn/data/LICENSE) accompany the dataset.
+The simulator and graders run from a separate checkout.
+
 ## WildClawBench instruction prefix
 
 `responses_api_agents/wildclawbench_agent/worker.py` retains the actor instruction

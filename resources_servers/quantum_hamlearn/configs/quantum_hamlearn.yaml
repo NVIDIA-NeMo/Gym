@@ -1,0 +1,46 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+quantum_hamlearn_resources_server:
+  resources_servers:
+    quantum_hamlearn:
+      entrypoint: app.py
+      domain: math
+      verified: false
+      allowed_agents: [simple_agent]
+      description: Run all five public Quantum-Harbor tasks and generate ten-qubit Hamiltonian training devices.
+      value: Evaluate quantum experiments with the original graders and train inference under shot noise.
+quantum_hamlearn_simple_agent:
+  responses_api_agents:
+    simple_agent:
+      entrypoint: app.py
+      max_steps: 14
+      resources_server:
+        type: resources_servers
+        name: quantum_hamlearn_resources_server
+      model_server:
+        type: responses_api_models
+        name: policy_model
+      datasets:
+      - name: train
+        type: train
+        jsonl_fpath: resources_servers/quantum_hamlearn/data/train.jsonl
+        license: Apache 2.0
+      - name: eval
+        type: validation
+        jsonl_fpath: resources_servers/quantum_hamlearn/data/eval.jsonl
+        license: Apache 2.0
+      - name: example
+        type: example
+        jsonl_fpath: resources_servers/quantum_hamlearn/data/example.jsonl
+        license: MIT
+quantum_hamlearn_environment_server:
+  environment_servers:
+    single_agent_turn_legacy:
+      entrypoint: app.py
+      resources_server:
+        type: resources_servers
+        name: quantum_hamlearn_resources_server
+      agent_server:
+        type: responses_api_agents
+        name: quantum_hamlearn_simple_agent
+      resources_tool_transports: [direct_http]

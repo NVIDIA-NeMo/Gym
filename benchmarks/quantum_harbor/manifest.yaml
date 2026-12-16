@@ -1,0 +1,50 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: quantum_harbor
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-verifier
+domain: math
+description: Five fixed public Quantum-Harbor quantum experiment tasks through Gym's Qsim tool adapter and the released verifiers.
+modality:
+- text
+licensing: MIT AND Apache-2.0
+authors:
+- Quantum-Harbor authors
+maintainers:
+- cmunley1
+capabilities:
+- tool_and_computer_use
+- tool_and_computer_use/multi_step_tool_use
+- tool_and_computer_use/env_feedback_interpretation
+- reasoning
+- reasoning/quantitative_reasoning
+- reasoning/probabilistic_reasoning
+domains:
+- physics
+primary_metric: mean/reward
+requirements:
+  gpu: false
+  network: no-network
+reward:
+  range: [0.0, 1.0]
+  higher_is_better: true
+determinism: stochastic
+dataset_owner: quantum_harbor_agent
+resources_server: quantum_hamlearn
+agent_server: simple_agent
+model_server: policy_model
+datasets:
+- name: quantum_harbor
+  type: benchmark
+  jsonl_fpath: resources_servers/quantum_hamlearn/data/example.jsonl
+  prepare_script: benchmarks/quantum_harbor/prepare.py
+  num_repeats: 1
+canonical_split: public-release
+prompt_source: prepared
+adopted_from:
+  source: https://github.com/GaugeForge/Quantum-Harbor
+  ref: 1f03d78e959cf02469568250f61f9af88a53146f  # pragma: allowlist secret
+  reconciled: '2026-12-15'
+lifecycle: active
