@@ -4,7 +4,7 @@
 
 A row holds harness A's history (calls of A's tools and their outputs) under harness B's system message and B's
 ``tools``; ``responses_create_params.metadata.toolswap`` (JSON) names ``profile_a`` and ``profile_b``. The agent is
-``simple_agent`` on its ``/run`` path, which posts each tool call to ``/<tool name>`` of this server.
+``simple_agent`` (under ``single_agent_turn_legacy``), which posts each tool call to ``/<tool name>`` of this server.
 
 ``SweToolswapMixin`` goes before an SWE resources server class (one entry file per dataset, such as ``r2e_gym.py``):
 
@@ -223,12 +223,10 @@ def _profile(value: Any) -> str | None:
 
 def toolswap_row_params(body: BaseModel) -> Mapping[str, Any]:
     """The row's ``responses_create_params`` from a seed request; ``ResourcesSeedRejectedError`` (HTTP 422) when the
-    seed did not come from a /run."""
+    seed carries none."""
     params = getattr(body, "responses_create_params", None)
     if not isinstance(params, Mapping):
-        raise ResourcesSeedRejectedError(
-            "swe_toolswap seeds through an agent's /run only, with the row's responses_create_params"
-        )
+        raise ResourcesSeedRejectedError("swe_toolswap needs the row's responses_create_params in the seed")
     return params
 
 
@@ -240,6 +238,13 @@ class SweToolswapCore:
     """
 
     config: SweToolswapConfigFields
+
+    def _seed_row_params(self, session_id: str, body: BaseModel) -> Mapping[str, Any]:
+        """The row's ``responses_create_params`` for a seed. An Environment Server's seed request carries them, and
+        the SWE server keeps that request on the session's record while ``body`` holds only the validated
+        ``task_data``; an agent's ``/run`` seeds with the row itself as ``body``."""
+        record = self._task_sessions.get(session_id)
+        return toolswap_row_params(record.seed if record is not None and record.seed is not None else body)
 
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
@@ -344,13 +349,12 @@ class SweToolswapMixin(SweToolswapCore):
     """Mix in before an SWE resources server class that seeds its task sandbox in ``_start_task_sandbox``, forgets
     it in ``_forget_task_sandbox_state`` and grades in ``_verify(request, body)``.
 
-    Seeds only through an agent's ``/run`` (``legacy_agent`` + ``simple_agent``), whose seed request carries the row's
-    ``responses_create_params``. An entry file also overrides ``verify`` to add ``ToolCallCountFields`` to the SWE
-    server's verify response.
+    The seed reads the row's ``responses_create_params`` (see ``_seed_row_params``). An entry file also overrides
+    ``verify`` to add ``ToolCallCountFields`` to the SWE server's verify response.
     """
 
     async def _start_task_sandbox(self, session_id: str, body: BaseModel) -> str:
-        params = toolswap_row_params(body)
+        params = self._seed_row_params(session_id, body)
         workdir = await super()._start_task_sandbox(session_id, body)
         await self._start_toolswap_session(session_id, params, workdir)
         return workdir

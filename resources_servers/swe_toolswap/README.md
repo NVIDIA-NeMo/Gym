@@ -18,8 +18,8 @@ server's own. One entry file per dataset:
 
 ## How an episode runs
 
-The unchanged `simple_agent` runs the episode on its `/run` route (relayed by `legacy_agent`) and posts every tool call
-to this server.
+The unchanged `simple_agent` runs the episode under `single_agent_turn_legacy` and posts every tool call to this
+server.
 
 1. Seed: the SWE server starts the task sandbox. When the row sets `replay` (A's history ends after edits), A's calls
    that change files run again with A's executors (`replay.py`), so the sandbox matches the history. A commit A made is
@@ -83,7 +83,7 @@ gym eval run --no-serve "+config_paths=[$CONFIGS]" \
 
 ## Limits
 
-- Only the agent `/run` path is supported: the seed reads the row's `responses_create_params`.
+- The seed needs the row's `responses_create_params`, which the Environment Server sends with the task.
 - Replay decides from the command which shell calls change files and skips tests; what it cannot reproduce (a command
   that timed out, ran in the background or was fed input, a tool A's profile cannot run) masks the rollout.
 - After a replayed commit, B sees A's changes staged, not committed.

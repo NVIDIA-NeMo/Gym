@@ -5,6 +5,7 @@ import json
 import re
 import shutil
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -56,6 +57,7 @@ class FakeSweServer:
         self.config = SweToolswapConfigFields()
         self.reward, self.mask = reward, mask
         self._session_id_to_sandbox: dict[str, FakeSandbox] = {}
+        self._task_sessions: dict[str, SimpleNamespace] = {}  # an Environment Server's seed record per session
         self.model_post_init(None)
 
     def model_post_init(self, context) -> None:
@@ -172,8 +174,18 @@ def test_seed_masks_a_row_whose_toolswap_fields_cannot_be_used(metadata, reason)
     )  # fmt: skip
 
 
+def test_environment_server_seed_reads_the_row_from_the_session_record():
+    """The SWE server validates only an Environment Server seed's task_data into the task and keeps the seed request,
+    with the row's responses_create_params, on the session's record."""
+    server = Server()
+    server._task_sessions["s1"] = SimpleNamespace(seed=SimpleNamespace(responses_create_params=ROW))
+    asyncio.run(server._start_task_sandbox("s1", SimpleNamespace()))
+    got, want = server._toolswap_sessions["s1"], seeded(Server())._toolswap_sessions["s1"]
+    assert replace(got, workspace=None) == replace(want, workspace=None)  # a Workspace is per session
+
+
 def test_seed_without_the_row_refuses_before_starting_a_sandbox():
-    """An episode seed brings only the task, not the row: it is refused as a client error (HTTP 422), not a 500."""
+    """A seed with no row (no seed record, no responses_create_params) is refused as a client error (HTTP 422)."""
     server = Server()
     with pytest.raises(ResourcesSeedRejectedError, match="responses_create_params") as refused:
         asyncio.run(server._start_task_sandbox("s1", SimpleNamespace()))

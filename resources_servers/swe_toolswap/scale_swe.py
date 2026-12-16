@@ -22,7 +22,6 @@ from resources_servers.swe_toolswap.app import (
     SweToolswapCore,
     ToolCallCountFields,
     tool_call_count_fields,
-    toolswap_row_params,
 )
 
 
@@ -38,7 +37,7 @@ class SweToolswapScaleSWEResourcesServer(SweToolswapCore, ScaleSWEResourcesServe
     config: SweToolswapScaleSWEConfig
 
     async def _seed_session(self, session_id: str, body: Any, *args: Any, **kwargs: Any) -> Any:
-        params = toolswap_row_params(body)
+        params = self._seed_row_params(session_id, body)
         response = await super()._seed_session(session_id, body, *args, **kwargs)
         await self._start_toolswap_session(session_id, params, body.workdir)
         return response
