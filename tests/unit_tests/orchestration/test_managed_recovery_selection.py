@@ -228,6 +228,92 @@ def test_managed_selection_never_materializes_a_whole_rollout_file(tmp_path, mon
     assert decide(selected).action.value == "noop"
 
 
+class _CountingFile:
+    """A binary file that adds the bytes each read returns to ``counts[name]``."""
+
+    def __init__(self, file, counts, name):
+        self._file, self._counts, self._name = file, counts, name
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return self._file.__exit__(*args)
+
+    def __getattr__(self, attribute):
+        return getattr(self._file, attribute)
+
+    def read(self, *args):
+        data = self._file.read(*args)
+        self._counts[self._name] += len(data)
+        return data
+
+    def readline(self, *args):
+        data = self._file.readline(*args)
+        self._counts[self._name] += len(data)
+        return data
+
+
+def test_managed_selection_reads_each_outcome_file_once(tmp_path, monkeypatch):
+    # The Store hashes the outcome bytes it parses. Hashing the files again before and after the selection would
+    # read multi-hundred-GB histories several more times before a continuation can start.
+    save_store_run(tmp_path, "infra", n=64)
+    raw = collect_isolated(tmp_path)
+    artifacts = tmp_path / "artifacts"
+    sizes = {name: (artifacts / name).stat().st_size for name in ("rollouts.jsonl", "rollouts_failures.jsonl")}
+    counts = Counter()
+    path_open = type(tmp_path).open
+
+    def counting(path, mode="r", *args, **kwargs):
+        file = path_open(path, mode, *args, **kwargs)
+        return _CountingFile(file, counts, path.name) if path.name in sizes and "b" in mode else file
+
+    monkeypatch.setattr(type(tmp_path), "open", counting)
+    selected = select_managed_evidence(raw, tmp_path)
+    assert selected.managed_reader_error is None
+    assert decide(selected).action.value == "resubmit"
+    assert {name: counts[name] for name in sizes} == sizes
+
+
+def test_a_rewrite_during_the_store_read_is_refused_even_when_undone_after_it(tmp_path, monkeypatch):
+    # A same-size rewrite that the Store parses and that is undone before the selection ends leaves the bytes on
+    # disk as the collector read them. Only the digest of what the Store parsed shows the Store read other bytes.
+    save_store_run(tmp_path, "healthy", n=64)
+    raw = collect_isolated(tmp_path)
+    saved = tmp_path / "artifacts" / "rollouts.jsonl"
+    original = saved.read_bytes()
+    stat = saved.stat()
+    rewritten = original[:-12] + original[-12:].replace(b"1.0", b"0.0")
+    assert len(rewritten) == len(original) and rewritten != original
+    read = RolloutStore.read.__func__
+
+    def rewriting_read(cls, *args, **kwargs):
+        path_open = type(saved).open
+
+        def opening(path, mode="r", *a, **k):
+            file = path_open(path, mode, *a, **k)
+            if path == saved and mode == "rb":
+                # The rewrite lands after the reader has buffered the first rows, so it parses a mix.
+                file.readline()
+                file.seek(0)
+                saved.write_bytes(rewritten)
+            return file
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(type(saved), "open", opening)
+            store = read(cls, *args, **kwargs)
+        saved.write_bytes(original)
+        os.utime(saved, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        return store
+
+    monkeypatch.setattr(RolloutStore, "read", classmethod(rewriting_read))
+    selected = select_managed_evidence(raw, tmp_path)
+    assert saved.read_bytes() == original
+    assert selected.managed_selection is None
+    assert "between the collector and the Store reader" in selected.managed_reader_error
+    assert decide(selected).action.value == "stop"
+
+
 def _select_counting_resolves(job):
     raw = collect_isolated(job)
     calls = Counter()

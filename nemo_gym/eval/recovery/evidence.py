@@ -1448,6 +1448,8 @@ class CollectedEvidence(BaseModel):
     # True when the run's Store reader applies the approvals of ``RERUN_MASKED_JOURNAL_NAME``; None from a reader
     # that predates them, which would not run an approved result again.
     rerun_masked_applied: bool | None = None
+    # The Store's coverage as its reader selected it, None before a Store reader ran.
+    store_coverage: dict[str, Any] | None = None
     # The run's configured infra-retry cap (its saved resume_config), set by the executor that read it.
     infra_retries_configured: int | None = None
     # The marker line of a continuation that ended before it queued its follow-up, None when there is none.
@@ -1567,9 +1569,9 @@ def select_managed_evidence(collected: CollectedEvidence, job_dir: Path) -> Coll
         from nemo_gym.rollouts import RolloutStore, logical_rollout_id
 
         artifacts = job_dir / "artifacts"
+        # The Store hashes the outcome files while it parses them, so they are not hashed again here.
+        outcome_names = ("rollouts.jsonl", "rollouts_failures.jsonl")
         names = (
-            "rollouts.jsonl",
-            "rollouts_failures.jsonl",
             "rollouts_materialized_inputs.jsonl",
             "rollouts_resolved_config.yaml",
             "rollouts_aggregate_metrics.json",
@@ -1586,12 +1588,34 @@ def select_managed_evidence(collected: CollectedEvidence, job_dir: Path) -> Coll
         def snapshot():
             return {name: _managed_source_digest(artifacts / name) for name in names}
 
-        if collected.source_digests is None or collected.source_digests != snapshot():
+        def outcome_stats():
+            stats = {}
+            for name in outcome_names:
+                try:
+                    stat = (artifacts / name).stat()
+                except FileNotFoundError:
+                    stats[name] = None
+                    continue
+                stats[name] = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+            return stats
+
+        def unchanged(current):
+            return all(collected.source_digests.get(name) == digest for name, digest in current.items())
+
+        if collected.source_digests is None or not unchanged(snapshot()):
             raise ValueError("managed source changed or has no stable collection snapshot")
-        # No selection rule reads a trajectory or model-call capture: large rows are read without them.
-        store = RolloutStore.read(artifacts / "rollouts.jsonl", import_legacy=False, skip_keys=STORE_SKIP_KEYS)
+        outcomes_before = outcome_stats()
+        # No selection rule reads a trajectory or model-call capture: large rows are read without them. The Store
+        # parses exactly the bytes the collector parsed, or the digests differ.
+        store = RolloutStore.read(
+            artifacts / "rollouts.jsonl", import_legacy=False, skip_keys=STORE_SKIP_KEYS, digest_sources=True
+        )
         if store is None or collected.materialized is None:
             raise ValueError("managed source has no readable manifest or inventory")
+        if not unchanged({path.name: digest for path, digest in store.source_digests.items()}) or {
+            path.name for path in store.source_digests
+        } != set(outcome_names):
+            raise ValueError("managed source changed between the collector and the Store reader")
         if store.manifest.max_rollout_attempts is None:
             raise ValueError("managed manifest does not preserve its rollout attempt cap")
         unresolved_rejudgments = store.unresolved_rejudgments()
@@ -1647,7 +1671,7 @@ def select_managed_evidence(collected: CollectedEvidence, job_dir: Path) -> Coll
         results, checkpoint_enabled = _managed_trial_metadata(
             artifacts, collected.source_digests, collected.quality, results, store
         )
-        if collected.source_digests != snapshot():
+        if not unchanged(snapshot()) or outcome_stats() != outcomes_before:
             raise ValueError("managed source changed during authoritative selection")
         return collected.model_copy(
             update={
@@ -1658,6 +1682,7 @@ def select_managed_evidence(collected: CollectedEvidence, job_dir: Path) -> Coll
                 "unresolved_rejudgments": unresolved_rejudgments,
                 "attempt_extension_applied": store.attempt_extension,
                 "rerun_masked_applied": True,
+                "store_coverage": coverage,
             }
         )
     except ImportError as error:
