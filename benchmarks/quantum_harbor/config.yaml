@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+config_paths:
+- resources_servers/quantum_hamlearn/configs/quantum_hamlearn.yaml
+
+quantum_harbor_agent:
+  _inherit_from: quantum_hamlearn_simple_agent
+  responses_api_agents:
+    simple_agent:
+      max_steps: 128
+      datasets:
+      - name: quantum_harbor
+        type: benchmark
+        jsonl_fpath: resources_servers/quantum_hamlearn/data/example.jsonl
+        prepare_script: benchmarks/quantum_harbor/prepare.py
+        license: MIT
+        num_repeats: 1
+
+quantum_harbor_environment_server:
+  _inherit_from: quantum_hamlearn_environment_server
+  environment_servers:
+    single_agent_turn_legacy:
+      agent_server:
+        name: quantum_harbor_agent

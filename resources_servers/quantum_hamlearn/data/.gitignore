@@ -1,0 +1,4 @@
+# Only the public release and offline controls belong in version control.
+*.jsonl
+!example.jsonl
+!example_verifier_cases.jsonl

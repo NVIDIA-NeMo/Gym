@@ -1,0 +1,4 @@
+{"name":"known-answer-after-real-probe","kind":"full_reward","request":{"outcome":"perfect_submission"},"expected_reward":1.0}
+{"name":"no-committed-submission","kind":"zero_reward","request":{"outcome":"no_submission"},"expected_reward":0.0}
+{"name":"invalid-control-selection","kind":"malformed","request":{"outcome":"invented-score"},"expected_error":"Input should be"}
+{"name":"known-answer-fresh-session-replay","kind":"determinism","request":{"outcome":"perfect_submission"},"expected_reward":1.0}
