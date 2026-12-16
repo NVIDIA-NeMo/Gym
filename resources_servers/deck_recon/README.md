@@ -1,35 +1,20 @@
 # Deck Recon
 
 The policy sees images of a slide deck and writes a `python-pptx` script that saves `output.pptx`. The script runs in
-one sandbox, a second sandbox converts the deck with LibreOffice and poppler the same way the reference images were
-made, and a pixel-match reward scores each slide. There is no judge model.
+a sandbox with no network, and a second sandbox renders the deck with LibreOffice and poppler the same way the
+reference slides were made. There is no judge model.
 
-## Episode
+Each slide scores `0.5 * colour + 0.5 * structure` (CIELAB difference and three-scale luma SSIM), where the slide's flat
+mean colour scores 0 and an exact match scores 1, and missing or extra slides score 0. A failed script or conversion
+scores 0. A sandbox or provider failure is masked (`mask_sample: true`), not scored 0.
 
-1. The input holds the slide images and a fields line with the slide count and the slide size in inches.
-2. The policy replies with the script in a fenced `python` block.
-3. Build sandbox: the script runs as user `nobody` with `python-pptx` and `numpy` installed offline from
-   `deck_archive`. Root copies `output.pptx` out if it is a regular file within `max_deck_bytes`.
-4. Convert sandbox: LibreOffice converts the deck to PDF and poppler renders each page at 960x540.
-5. Reward: each slide scores `0.5 * colour + 0.5 * structure` (CIELAB difference and three-scale luma SSIM), normalised
-   so the slide's flat mean colour scores 0 and an exact match scores 1. The deck score is the mean over the larger of
-   the reference and rendered slide counts, so missing or extra slides score 0.
-
-Every failure of the candidate scores 0 with a `failure_kind` (`no_script`, `script_error`, `no_output`,
-`deck_too_large`, `convert_error`, `timeout`). Only a sandbox or provider failure is retried and then masked
-(`mask_sample: true`). Both sandboxes have no network.
-
-## run_script tool
-
-With `max_script_runs > 0` (3 in the default config) the policy may call `run_script(code)`. It runs the same two steps
-and returns `returncode`, `status`, `slides_rendered` and the end of the script's output on a failure, with no image
-and no score. If the final reply has no `python` block, the last `run_script` code is graded. Set `max_script_runs: 0`
-and the agent's `max_steps: 1` for the single-answer task.
+With `max_script_runs > 0` (3 in the default config) the policy can call `run_script(code)` to test a script and read
+its error output. Set `max_script_runs: 0` and the agent's `max_steps: 1` for single-answer grading.
 
 ## Data
 
-`data/example.jsonl` holds five rows of generated decks (one to three slides), with reference slides in `data/refs`.
-Reference images are checked against the SHA256 in each row's `task`. Render new references with the same archive.
+`data/example.jsonl` holds five generated decks (one to three slides), with reference slides in `data/refs`. Render new
+references with the same archive.
 
 ## Run
 

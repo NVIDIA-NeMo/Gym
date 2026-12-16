@@ -1,35 +1,20 @@
 # Blender Video
 
 The policy sees still frames of a short shot and writes a Blender Python (`bpy`) script that rebuilds it. The script
-builds its scene in one sandbox, a second sandbox renders the saved scene with fixed settings, and a pixel-match reward
-scores the frames against the reference frames. There is no judge model.
+runs in a sandbox with no network, a second sandbox renders the saved scene with fixed settings, and the frames are
+compared with the reference frames. There is no judge model.
 
-## Episode
+Reward is the mean over frames of `0.5 * colour + 0.5 * structure` (CIELAB difference and three-scale luma SSIM), where
+a flat gray frame scores 0 and an exact match scores 1. A failed script, scene or render scores 0. A sandbox or
+provider failure is masked (`mask_sample: true`), not scored 0.
 
-1. The input holds the frames as images and a fields line such as `frames: 1,16,32,48 | fps: 24 | render: 192x108`.
-2. The policy replies with the script in a fenced `python` block.
-3. Build sandbox: Blender runs `box/box_pre.py`, the script as user `nobody`, then `box/box_save.py`. Root copies the
-   saved scene out if it is a regular file within `max_scene_bytes`.
-4. Render sandbox: Blender opens the scene with Python auto-execution off and `box/box_render.py` fixes the render
-   settings, removes image and movie clip datablocks and renders the task's frames.
-5. Reward: mean over frames of `0.5 * colour + 0.5 * structure` (CIELAB difference and three-scale luma SSIM), each
-   normalised so a flat gray frame scores 0 and an exact match scores 1.
-
-Every failure of the candidate scores 0 with a `failure_kind` (`no_script`, `script_error`, `no_scene`,
-`scene_too_large`, `no_camera`, `render_error`, `timeout`). Only a sandbox or provider failure is retried and then
-masked (`mask_sample: true`). Both sandboxes have no network.
-
-## run_script tool
-
-With `max_script_runs > 0` (3 in the default config) the policy may call `run_script(code)`. It runs the same two steps,
-renders frame 1 at 128x72 and returns `returncode`, `status` and the end of Blender's output on a script failure, with
-no image and no score. If the final reply has no `python` block, the last `run_script` code is graded. Set
-`max_script_runs: 0` and the agent's `max_steps: 1` for the single-answer task.
+With `max_script_runs > 0` (3 in the default config) the policy can call `run_script(code)` to test a script and read
+Blender's error output. Set `max_script_runs: 0` and the agent's `max_steps: 1` for single-answer grading.
 
 ## Data
 
-`data/example.jsonl` holds five rows of procedurally generated scenes, with reference frames in `data/refs` and
-instructions written by Kimi K3.1. Reference frames are checked against the SHA256 in each row's `task`.
+`data/example.jsonl` holds five procedurally generated scenes, with reference frames in `data/refs` and instructions
+written by Kimi K3.1.
 
 ## Run
 
