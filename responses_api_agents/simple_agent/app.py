@@ -799,6 +799,35 @@ class SimpleAgent(SimpleResponsesAPIAgent):
             }
         )
 
+    # Key under which tool-hook records are attached to the response metrics.
+    TOOL_HOOK_METRICS_KEY: ClassVar[str] = "tool_hooks"
+
+    async def _before_tool_call(
+        self,
+        function_call: NeMoGymResponseFunctionToolCall,
+        arguments: Any,
+        conversation: list[Any],
+        records: list[dict[str, Any]],
+    ) -> str | None:
+        """Hook before a model-requested tool call executes.
+
+        Return None to execute the call, or a string to skip it and use that string as the model-visible tool output.
+        `conversation` is the request input followed by this episode's outputs so far. Append JSON-serializable
+        entries to `records` to attach them to the response metrics.
+        """
+        return None
+
+    async def _after_tool_call(
+        self,
+        function_call: NeMoGymResponseFunctionToolCall,
+        arguments: Any,
+        tool_output: str,
+        conversation: list[Any],
+        records: list[dict[str, Any]],
+    ) -> str:
+        """Hook after a tool call executed; returns the model-visible tool output (unchanged by default)."""
+        return tool_output
+
     async def _create_episode(
         self,
         body: NeMoGymResponseCreateParamsNonStreaming,
@@ -836,6 +865,8 @@ class SimpleAgent(SimpleResponsesAPIAgent):
         trace_headers = {"traceparent": traceparent} if traceparent else {}
         model_headers = {"x-session-id": invocation_id} if collect_trajectory else {}
         model_headers.update(trace_headers)
+        # Records of the tool-call hooks for this episode, attached to the response metrics when non-empty.
+        tool_hook_records: list[dict[str, Any]] = []
         body = body.model_copy(deep=True)
         body = self._strip_resource_only_metadata(body)
 
@@ -1092,8 +1123,18 @@ class SimpleAgent(SimpleResponsesAPIAgent):
                         error_type = type(e).__name__
                         tool_status = "failed"
                 else:
+                    conversation = [*body.input, *new_outputs]
+                    blocked_output = await self._before_tool_call(
+                        output_function_call, parsed_arguments, conversation, tool_hook_records
+                    )
                     name = output_function_call.name
-                    if python_tools is not None and name in offered and name in python_tools:
+                    if blocked_output is not None:
+                        # A hook refused the call: it is not executed and the refusal is the model-visible output.
+                        tool_output = blocked_output
+                        if collect_trajectory:
+                            tool_status = "cancelled"
+                            error_type = "blocked_by_tool_hook"
+                    elif python_tools is not None and name in offered and name in python_tools:
                         tool_output, error_type = await python_tools.call(name, parsed_arguments)
                         tool_status = "failed" if error_type else "completed"
                     elif (python_tools is not None or name in self.config.tools) and (
@@ -1150,6 +1191,9 @@ class SimpleAgent(SimpleResponsesAPIAgent):
                                 if error_result
                                 else None
                             )
+                        tool_output = await self._after_tool_call(
+                            output_function_call, parsed_arguments, tool_output, conversation, tool_hook_records
+                        )
 
                 if collect_trajectory:
                     tool_records.append(
@@ -1203,6 +1247,8 @@ class SimpleAgent(SimpleResponsesAPIAgent):
 
         model_response.output = new_outputs
         model_response.usage = usage
+        if tool_hook_records:
+            model_response.metrics = {**(model_response.metrics or {}), self.TOOL_HOOK_METRICS_KEY: tool_hook_records}
         trajectory = None
         if collect_trajectory:
             invocation = AgentInvocation(
