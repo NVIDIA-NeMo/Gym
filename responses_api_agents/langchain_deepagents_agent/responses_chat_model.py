@@ -11,6 +11,8 @@ The sandbox runner imports this module inside the task sandbox, whose runtime ha
 no Gym, so it imports nothing from Gym.
 """
 
+import base64
+import binascii
 import json
 from collections.abc import Mapping
 from typing import Any
@@ -56,12 +58,32 @@ def message_text(content: Any) -> str:
     return str(content)
 
 
+# The first bytes of PNG, JPEG and GIF files: three of the picture formats deepagents' `read_file` returns as an image.
+_PICTURE_SIGNATURES = (b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a")
+
+
+def _is_picture(data: str) -> bool:
+    """Whether base64 `data` starts like a PNG, JPEG, GIF, WebP or HEIF file, the pictures `read_file` returns.
+
+    `read_file` goes by the file's name, so a file named `.png` that holds something else (a saved error page) comes
+    back as an image; a model server refuses the whole request over a picture it cannot decode.
+    """
+    try:
+        head = base64.b64decode(data[:24])
+    except (binascii.Error, ValueError):
+        return False
+    webp = head[:4] == b"RIFF" and head[8:12] == b"WEBP"
+    heif = head[4:8] == b"ftyp"
+    return head.startswith(_PICTURE_SIGNATURES) or webp or heif
+
+
 def tool_output(content: Any, *, image_input: bool) -> str | list[dict]:
     """A tool result's content as the output of a Responses API `function_call_output` item.
 
     Text stays one string. A picture a tool returned (deepagents' `read_file` on an image) becomes an `input_image`
     part when `image_input` is on; otherwise it, and any other part that is not text, becomes a line of text that
-    names what was left out, so the model does not read an empty result.
+    names what was left out, so the model does not read an empty result. Inline data that is not a picture becomes a
+    line of text that says so.
     """
     if not isinstance(content, list):
         return message_text(content)
@@ -73,6 +95,9 @@ def tool_output(content: Any, *, image_input: bool) -> str | list[dict]:
             parts.append({"type": "input_text", "text": str(block)})
         elif block.get("type") == "text":
             parts.append({"type": "input_text", "text": block.get("text", "")})
+        elif block.get("type") == "image" and block.get("base64") and not _is_picture(block["base64"]):
+            kind = block.get("mime_type") or "image"
+            parts.append({"type": "input_text", "text": f"[{kind} content omitted from tool output: not a picture]"})
         elif image_input and block.get("type") == "image" and (block.get("base64") or block.get("url")):
             mime_type = block.get("mime_type") or "image/png"
             url = block.get("url") or f"data:{mime_type};base64,{block['base64']}"
