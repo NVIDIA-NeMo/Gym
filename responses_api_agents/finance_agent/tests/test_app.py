@@ -503,7 +503,8 @@ class TestContextOverflowDetection:
     def test_detects_overflow_in_http_error_body(self, body: dict) -> None:
         error = _http_error(400)
         error.response_content = json.dumps(body).encode()
-        assert FinanceAgent._is_context_overflow_error(error)
+        assert FinanceAgent._is_context_overflow_error(error, read_body=True)
+        assert not FinanceAgent._is_context_overflow_error(error)
 
     @pytest.mark.parametrize(
         "body",
@@ -517,7 +518,7 @@ class TestContextOverflowDetection:
     def test_ignores_other_http_error_body(self, body: dict) -> None:
         error = _http_error(400)
         error.response_content = json.dumps(body).encode()
-        assert not FinanceAgent._is_context_overflow_error(error)
+        assert not FinanceAgent._is_context_overflow_error(error, read_body=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1630,6 +1631,7 @@ class TestResponses:
         fn_names = [o.get("name") for o in output if o["type"] == "function_call"]
         assert "submit_final_result" in fn_names
         assert model_calls["n"] == 4
+        assert "truncated_exchanges" not in res.json()["metadata"]
 
     def test_context_overflow_without_truncation_breaks(self) -> None:
         """Context overflow with truncate_on_overflow=False → loop breaks."""
@@ -1647,7 +1649,9 @@ class TestResponses:
 
     def test_propagated_overflow_http_error_truncates_and_retries(self) -> None:
         """The model server's HTTP 400 names the overflow only in its body; the retry drops the oldest exchange."""
-        agent, client = _make_agent_and_client(_make_config(truncate_on_overflow=True, max_steps=10))
+        agent, client = _make_agent_and_client(
+            _make_config(truncate_on_overflow=True, truncate_on_window_cut=True, max_steps=10)
+        )
         tc1 = _tool_call_response("sec_filing_search", json.dumps({"ticker": "AAPL"}), call_id="c1")
         tc2 = _tool_call_response("sec_filing_search", json.dumps({"ticker": "MSFT"}), call_id="c2")
         submit = _tool_call_response("submit_final_result", json.dumps({"final_result": "Got it."}), call_id="c3")
@@ -1788,7 +1792,7 @@ class TestResponses:
         assert [item.get("call_id") for item in res.json()["output"]] == ["c2", "c2"]
 
     def test_propagated_overflow_http_error_without_truncation_records_overflow(self) -> None:
-        agent, client = _make_agent_and_client(_make_config(truncate_on_overflow=False))
+        agent, client = _make_agent_and_client(_make_config(truncate_on_overflow=False, truncate_on_window_cut=True))
         agent.server_client.post = AsyncMock(return_value=_model_http_error(400, _PROPAGATED_OVERFLOW))
 
         res = client.post("/v1/responses", json=_INPUT)
@@ -1796,6 +1800,19 @@ class TestResponses:
         assert res.status_code == 200
         assert res.json()["id"] == "error"
         assert res.json()["metadata"]["error_cause"] == "context_overflow"
+
+    @pytest.mark.parametrize(
+        "config", [{"truncate_on_overflow": True}, {}], ids=["truncate-on-overflow-only", "defaults"]
+    )
+    def test_without_truncate_on_window_cut_the_error_body_is_not_read(self, config: dict) -> None:
+        agent, client = _make_agent_and_client(_make_config(max_steps=10, **config))
+        agent.server_client.post = AsyncMock(return_value=_model_http_error(400, _PROPAGATED_OVERFLOW))
+
+        res = client.post("/v1/responses", json=_INPUT)
+
+        assert res.status_code == 200
+        assert res.json()["metadata"]["error_cause"] == "model_call_failed"
+        assert agent.server_client.post.call_count == 1
 
     def test_failed_model_call_records_its_cause(self) -> None:
         agent, client = _make_agent_and_client(_make_config())

@@ -233,7 +233,9 @@ class FinanceAgentConfig(BaseResponsesAPIAgentConfig):
     )
     truncate_on_window_cut: bool = Field(
         default=False,
-        description="With truncate_on_overflow, also treat two replies as a context overflow. One is the empty "
+        description="With truncate_on_overflow, also recognize an overflow error from its HTTP body, where a model "
+        "server's refusal keeps OpenAI's context_length_exceeded code or the engine's sentence, and treat two "
+        "replies as a context overflow. One is the empty "
         "reply Gym's vLLM model server returns, marked nemo_gym_context_window_exceeded, when the prompt fills the "
         "window and the server does not propagate the refusal. The other stopped for length before using the "
         "request's max_output_tokens: the window had less room left than the budget, and the server shortened the "
@@ -267,14 +269,17 @@ class FinanceAgent(SimpleResponsesAPIAgent):
     config: FinanceAgentConfig
 
     @staticmethod
-    def _is_context_overflow_error(exc: Exception) -> bool:
+    def _is_context_overflow_error(exc: Exception, *, read_body: bool = False) -> bool:
         """True when *exc* indicates the input exceeded the model's context window.
 
-        A model server's HTTP error keeps its body on ``response_content`` (set by ``raise_for_status``),
-        not in its message. A refusal the model server propagates carries OpenAI's error envelope with the
-        ``context_length_exceeded`` code; another engine's refusal is recognised by its sentence. Only the
-        first ``_ERROR_BODY_SCAN_CHARS`` of the message and the body are read.
+        The engine's sentence is looked for in the exception's message. With *read_body*, the model server's
+        HTTP error body is read too: ``raise_for_status`` keeps it on ``response_content``, not in the message.
+        A refusal the model server propagates carries OpenAI's error envelope with the ``context_length_exceeded``
+        code; another engine's refusal is recognised by its sentence. Only the first ``_ERROR_BODY_SCAN_CHARS`` of
+        the message and the body are read then.
         """
+        if not read_body:
+            return _CONTEXT_OVERFLOW_RE.search(str(exc)) is not None
         body = getattr(exc, "response_content", None) or b""
         if isinstance(body, (bytes, bytearray)):
             body = body[:_ERROR_BODY_SCAN_CHARS].decode(errors="replace")
@@ -552,7 +557,7 @@ class FinanceAgent(SimpleResponsesAPIAgent):
                 error_cause = ErrorCause.MODEL_CALL_FAILED
                 break
             except Exception as e:
-                overflow = self._is_context_overflow_error(e)
+                overflow = self._is_context_overflow_error(e, read_body=self.config.truncate_on_window_cut)
                 if self.config.truncate_on_overflow and overflow:
                     truncated = self._truncate_oldest_exchange(new_outputs)
                     if len(truncated) < len(new_outputs):
@@ -758,7 +763,7 @@ class FinanceAgent(SimpleResponsesAPIAgent):
         }
         if error_cause is not None:
             last_model_response.metadata["error_cause"] = error_cause.value
-        if truncated_exchanges:
+        if truncated_exchanges and self.config.truncate_on_window_cut:
             last_model_response.metadata["truncated_exchanges"] = str(truncated_exchanges)
         if tool_call_error_status:
             # Keep explicit provenance for stateless reverification without

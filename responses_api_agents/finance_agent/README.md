@@ -59,15 +59,17 @@ a submitted answer. A `stop_reason` of `error` also records `error_cause`: `mode
 `context_overflow` or `tool_aborted`. Prose completion also records `final_model_turn_start` so an empty
 final turn cannot reuse earlier analysis as its answer. Context overflow optionally drops the oldest exchange and retries
 (`truncate_on_overflow`), which is for eval only — during training the full trajectory has to be
-preserved for reward assignment. The agent recognizes an overflow from the model server's error reply: OpenAI's
-`context_length_exceeded` code, or an engine's own sentence in the first 8 KB of the body. A `vllm_model` policy server
+preserved for reward assignment. The agent recognizes an overflow from the engine's sentence in the model call's error
+message. `truncate_on_window_cut`, which only FrontierFinance's agent config sets, adds the other ways a full window
+shows up: it reads the model server's HTTP error body, where a refusal keeps OpenAI's `context_length_exceeded` code or
+the engine's sentence (the first 8 KB is read), and it treats two replies as an overflow. A `vllm_model` policy server
 replies with an error only under `propagate_context_overflow_errors: true`. By default it answers a refused call with an
-empty `length` reply marked `nemo_gym_context_window_exceeded`, which ends the episode. vLLM 0.33 and later refuse only a
-prompt that alone fills the window: one that leaves less room than `max_output_tokens` gets a reply cut to that room.
-`truncate_on_window_cut` treats both replies as an overflow too. The marked reply always counts. A reply stopped for
+empty `length` reply marked `nemo_gym_context_window_exceeded`, which otherwise ends the episode. vLLM 0.33 and later
+refuse only a prompt that alone fills the window: one that leaves less room than `max_output_tokens` gets a reply cut to
+that room. The marked reply always counts. A reply stopped for
 length before using its budget counts when it is the first in a row, or longer than the one before it: a cap below the
 budget set elsewhere drops one exchange each time it cuts a reply after a kept one, and a second cut of the same length
-in a row ends the episode. A reply that used its whole budget still ends the episode.
+in a row ends the episode. A reply that used its whole budget still ends the episode. Under the setting,
 `truncated_exchanges` in the metadata counts the exchanges dropped.
 
 Two opt-in fields cover a resources server that briefly cannot answer `seed_session` or `verify`,
