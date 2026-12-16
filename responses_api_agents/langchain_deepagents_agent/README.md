@@ -159,7 +159,9 @@ not list this agent yet, so start its servers with `--allow-unsupported-pairing`
   connection failure, is retried twice after the server's `Retry-After` or an exponential backoff, at most 30 s; any
   other 4xx is not retried. A call that still fails ends the run: the response is `failed` and reports the cause in `ng_agent_outcome`
   (`model_request_error` with the HTTP status, or `model_transport_error`), so the Environment Server's outcome
-  policy decides whether to verify or retry the episode.
+  policy decides whether to verify or retry the episode. A reply the model stopped at its output-token limit
+  (`incomplete`, `max_output_tokens`) ends the run as `incomplete` with the cause `model_output_limit`: such a reply
+  may end in the middle of a tool call, and deepagents would take one without a tool call for the final answer.
 - **Request fields.** `input`, `instructions` (as a system message), and `temperature`, `top_p` and `reasoning`
   apply to every model call. Request `max_output_tokens` is refused with HTTP 422 because no response-wide
   budget is enforced; configure a per-call limit on the Model Server instead. A request that declares `tools`
@@ -172,6 +174,22 @@ not list this agent yet, so start its servers with `--allow-unsupported-pairing`
   command times out, which kills its process group. deepagents' own files (offloaded conversation history, evicted
   large tool results) stay in graph state under `/.deepagents/`; the runtime and session files live under `/tmp`,
   outside `workdir`.
+- **A task's own tools.** In a lent sandbox, seed reads the MCP servers and skills directory the task declares
+  (`/tmp/.nemo-gym/task.json`, which a Harbor environment server writes). The runner connects to each MCP server
+  with the MCP SDK (a `stdio` server it starts in the task's environment, a URL over streamable HTTP when the task
+  says so and over SSE otherwise) and offers its tools to the graph as `<server>_<tool>`; one MCP session per
+  server lasts the whole run. `mcp_timeout_seconds` (300 s) bounds connecting to a server and each tool call; a
+  call past it, or one the server answers with an error, returns an error the model reads. A server that does not
+  start, or a tool whose name another tool already has, fails the run rather than letting it be graded without the
+  task's tools. Tool content that is not text is named in the result, not sent to the model. The skills directory
+  is a deepagents skills source, read where the task keeps it. Seed refuses with HTTP 422 a declaration the runner
+  cannot be given: a server name that is not 1 to 62 letters, digits, `-` and `_`, a repeated name, a `stdio`
+  server without a command, a URL server without a URL, and a skills directory the sandbox user cannot list.
+- **Pictures.** deepagents' `read_file` returns a picture (`.png`, `.jpg`, ...) as an image. With
+  `image_input: true` the model gets it as an image in the tool result; the model must read images and the Model
+  Server must take an image in a tool result (`vllm_model`: `inline_tool_output_images: true`, otherwise it refuses
+  the request). With the default (`false`) the model gets the line `[image/png content omitted from tool output]`.
+  Other files that are not text (a PDF, audio) always reach the model as such a line.
 - **Time limit and stop.** The run's limit is `sandbox_runner_timeout_seconds`, or a task's shorter
   `metadata.agent_timeout_sec`. At the limit Gym's process supervisor stops the runner, which reports the messages
   finished so far: the response is `incomplete` with `metadata.stop_reason: wall_time`, and it is still verified. If
@@ -188,7 +206,10 @@ not list this agent yet, so start its servers with `--allow-unsupported-pairing`
 - **Close** stops the graph through the supervisor, then disconnects from a borrowed sandbox without stopping it:
   the resources server that lent it stops it after `/verify`. The observation bundle has a `sandbox` record whose
   outcome says how the run ended (`completed`, `failed`, `timeout` or `cancelled`; `oom` or `unknown` for a run that
-  left no report after it launched), and the same two gaps as the in-process agent.
+  left no report after it launched), and the same two gaps as the in-process agent. A run that ended on a limit of
+  the model (iterations, context, output) left its sandbox `completed`. The invocation record carries the messages
+  the run added as its conversation, so each of the main agent's tool calls keeps its request, with the arguments,
+  and its output; a call whose result never came is `incomplete`.
 - **Usage** is the sum over the run's model calls when every call returned usage; otherwise it is unknown.
 
 ## Tool ownership: agent vs. resources server
@@ -265,14 +286,15 @@ This occurs because there is not a perfect 1:1 mapping between Langchain message
 | seam | preserved | lost |
 | --- | --- | --- |
 | `to_langchain()` | `message`, `function_call`, `function_call_output`, `call_id` | unrecognized item types (silently); per-item `id`; `developer` vs `system` distinction |
-| `to_gym_input()` | text content, tool calls, reasoning items (round-tripped) | `AIMessage.id`, `response_metadata`, non-text content parts |
-| `to_langchain_ai_message()` | text, tool calls, reasoning items (full item dict), response `id` | `usage_metadata` |
+| `to_gym_input()` | text content, tool calls, reasoning items (round-tripped), a picture in a tool result when `image_input` is on | `AIMessage.id`, `response_metadata`; other non-text parts of a tool result, each replaced by a line of text that names it; non-text parts of other messages |
+| `to_langchain_ai_message()` | text, tool calls, reasoning items (full item dict), response `id`, `usage_metadata` (token counts) | |
 | `to_responses()` | full `function_call`/`function_call_output` trace, reasoning | per-turn response ids; response-level fields are synthesized |
 
 ### Known lossy points - will need to fixed/hardened in follow-up PRs
 1. to_langchain() drops unknown item types silently, while to_langchain_ai_message() raises on them. Asymmetric and the input side should fail loudly too.
-2. usage_metadata is not populated, so LangChain-side token accounting sees nothing. Forces deepagents onto its approximate counter, which is not the best solution. Note that rollouts do get total token usage, but
-`usage_metadata` not being populated/lost can be a bug for deepagents and/or Langsmith. 
+2. A tool result part that is neither text nor a picture (a PDF, audio) does not reach the model: it becomes a
+line of text such as `[application/pdf content omitted from tool output]`. A picture does the same unless
+`image_input` is on.
 3. developer and system both map to SystemMessage and both come back as system. Responses API differentiates between `developer` from `system` but LangChain doesn't have this differentiation, so it 
 gets lost. 
 4. Response-level fields on the final NeMoGymResponse (id, tools, tool_choice) are synthesized, not
@@ -291,10 +313,14 @@ conversation is considered a fresh thread each time. Worth noting the agent can 
 Max input tokens is set by using the DeepAgents model profile and is left to be implemented by 
 the DeepAgent you subclass. 
 
-### Token accounting is approximate
-The missing `usage_metadata` bug makes it so LangChain deepagents summarizationmiddleware uses 
-`count_tokens_approximately()` which only looks at `messages`. This can drastically undercount token
-usage, making summarization trigger far too late according to what `max_input_tokens` is set to. 
+### When summarization starts
+deepagents summarizes when the conversation reaches 85% of `max_input_tokens`. It measures the conversation in
+two ways and summarizes when either is over the threshold: the token count the last model reply reported, and its
+own estimate from the messages' characters (`count_tokens_approximately()`). Each reply carries the Model Server's
+token counts as `usage_metadata` and names its provider as the chat model does, which is what makes deepagents
+use the reported count. The estimate alone can be far below the real count (a run measured 47,000 tokens in a
+request while the estimate was under 28,000), so without the reported count summarization starts late or the
+request is refused for its length first.
 
 ### Logical vs. effective history
 The final `NeMoGymResponse` shows the full conversation becasue it has the message hsitory in the
@@ -319,7 +345,7 @@ request - it gets the compacted version.
   provider's real limit — `max_input_tokens` wasn't defined for this agent at all when this gap was first
   reported, so that alone accounts for most of the risk. That's considered safe enough to ship as-is; the
   exception-type mismatch itself is still unfixed, so if compaction ever lags (e.g. `max_input_tokens` set
-  too high relative to the real limit, compounded by the approximate token counting above), the failure
+  too high relative to the real limit), the failure
   mode is still an aiohttp `ClientResponseError` rather than a graceful retry. A session's run then ends
   `incomplete` with no output (see the search profile's **Model errors** above); the builtin profile keeps the
   messages finished before the error.

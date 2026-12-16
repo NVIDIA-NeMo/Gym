@@ -33,6 +33,20 @@ def is_context_limit(error_body: str) -> bool:
     return isinstance(error, dict) and error.get("code") == "context_length_exceeded"
 
 
+# deepagents starts summarizing on the token count a reply reports only when the reply names the provider its model
+# traces under; otherwise it estimates the count from characters, which can be far below the real one.
+MODEL_PROVIDER = "gym-responses-api"
+
+
+def reported_usage(response: Mapping[str, Any]) -> dict[str, int] | None:
+    """The token counts of one Responses API response body, as LangChain's usage metadata; None when it has none."""
+    usage = response.get("usage") or {}
+    input_tokens, output_tokens = usage.get("input_tokens"), usage.get("output_tokens")
+    if not isinstance(input_tokens, int) or not isinstance(output_tokens, int):
+        return None
+    return {"input_tokens": input_tokens, "output_tokens": output_tokens, "total_tokens": input_tokens + output_tokens}
+
+
 def message_text(content: Any) -> str:
     """The text of a LangChain message's or a Responses input item's content, which may be a list of parts."""
     if isinstance(content, str):
@@ -42,7 +56,36 @@ def message_text(content: Any) -> str:
     return str(content)
 
 
-def to_gym_input(messages: list) -> list[dict]:
+def tool_output(content: Any, *, image_input: bool) -> str | list[dict]:
+    """A tool result's content as the output of a Responses API `function_call_output` item.
+
+    Text stays one string. A picture a tool returned (deepagents' `read_file` on an image) becomes an `input_image`
+    part when `image_input` is on; otherwise it, and any other part that is not text, becomes a line of text that
+    names what was left out, so the model does not read an empty result.
+    """
+    if not isinstance(content, list):
+        return message_text(content)
+    parts: list[dict] = []
+    for block in content:
+        if isinstance(block, str):
+            parts.append({"type": "input_text", "text": block})
+        elif not isinstance(block, dict):
+            parts.append({"type": "input_text", "text": str(block)})
+        elif block.get("type") == "text":
+            parts.append({"type": "input_text", "text": block.get("text", "")})
+        elif image_input and block.get("type") == "image" and (block.get("base64") or block.get("url")):
+            mime_type = block.get("mime_type") or "image/png"
+            url = block.get("url") or f"data:{mime_type};base64,{block['base64']}"
+            parts.append({"type": "input_image", "image_url": url, "detail": "auto"})
+        else:
+            kind = block.get("mime_type") or block.get("type") or "unknown"
+            parts.append({"type": "input_text", "text": f"[{kind} content omitted from tool output]"})
+    if all(part["type"] == "input_text" for part in parts):
+        return "".join(part["text"] for part in parts)
+    return parts
+
+
+def to_gym_input(messages: list, *, image_input: bool = False) -> list[dict]:
     """LangChain messages -> Gym Responses API input items, for one internal deepagents model call."""
     items: list[dict] = []
     for message in messages:
@@ -51,7 +94,7 @@ def to_gym_input(messages: list) -> list[dict]:
                 {
                     "type": "function_call_output",
                     "call_id": message.tool_call_id,
-                    "output": message_text(message.content),
+                    "output": tool_output(message.content, image_input=image_input),
                 }
             )
         elif isinstance(message, AIMessage):
@@ -123,7 +166,8 @@ def ai_message_from_response(response: Mapping[str, Any]) -> AIMessage:
         content="".join(text_parts),
         tool_calls=tool_calls,
         id=response.get("id"),
-        response_metadata={"id": response.get("id")},
+        response_metadata={"id": response.get("id"), "model_provider": MODEL_PROVIDER},
+        usage_metadata=reported_usage(response),
         additional_kwargs={"reasoning_items": reasoning_items} if reasoning_items else {},
     )
 
@@ -131,9 +175,15 @@ def ai_message_from_response(response: Mapping[str, Any]) -> AIMessage:
 class ResponsesChatModel(BaseChatModel):
     """A LangChain chat model whose every call is one Gym Responses API request; a subclass sends it."""
 
+    # Whether a picture a tool returned goes to the model as an image; the Model Server must be set to take it.
+    image_input: bool = False
+
     @property
     def _llm_type(self) -> str:
         return "gym-responses-api"
+
+    def _get_ls_params(self, stop=None, **kwargs):
+        return {**super()._get_ls_params(stop=stop, **kwargs), "ls_provider": MODEL_PROVIDER}
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
         raise NotImplementedError(f"{type(self).__name__} is async-only; use ainvoke/astream_events.")
@@ -150,7 +200,7 @@ class ResponsesChatModel(BaseChatModel):
         return self.bind(**bind_kwargs, **kwargs)
 
     async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
-        request_body: dict[str, Any] = {"input": to_gym_input(messages)}
+        request_body: dict[str, Any] = {"input": to_gym_input(messages, image_input=self.image_input)}
         if "tools" in kwargs:
             request_body["tools"] = kwargs["tools"]
         if "tool_choice" in kwargs:

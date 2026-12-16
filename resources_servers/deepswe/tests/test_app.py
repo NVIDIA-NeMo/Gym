@@ -2195,6 +2195,29 @@ async def test_the_unpacked_runtime_keeps_its_tree_and_the_archive_is_removed(
     assert sorted(path.name for path in runtime_dir.iterdir()) == ["runtime"]
 
 
+async def test_a_runtime_packed_ahead_is_unpacked_as_the_directory_it_holds(
+    task_assets: Path, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    packed = tmp_path / "codex-runtime.tar.gz"
+    app_module._pack_runtime_directory(_node_runtime(tmp_path / "runtime"), packed)
+    runtime_dir = tmp_path / "sandbox-runtimes"
+    monkeypatch.setattr(app_module, "AGENT_RUNTIME_DIR", str(runtime_dir))
+    server = DeepSWEResourcesServer(
+        config=_config(task_assets, golden=False, agent_runtime_path=packed),
+        server_client=MagicMock(spec=ServerClient),
+    )
+    # The archive itself is uploaded: the server reads one file and packs nothing at startup.
+    assert server._agent_runtime == (packed, True)
+    assert server._agent_runtime_archive_dir is None
+
+    await server._stage_agent_file(_LocalShellSandbox(), packed, name="runtime", label="agent runtime", unpack=True)
+
+    staged = runtime_dir / "runtime"
+    assert (staged / "node" / "bin" / "node").read_bytes() == b"#!/bin/sh\necho node\n"
+    assert (staged / "openclaw" / "node").is_symlink()
+    assert sorted(path.name for path in runtime_dir.iterdir()) == ["runtime"]
+
+
 async def test_a_runtime_that_does_not_unpack_fails_setup_and_leaves_nothing(
     task_assets: Path, tmp_path: Path, monkeypatch: MonkeyPatch
 ) -> None:

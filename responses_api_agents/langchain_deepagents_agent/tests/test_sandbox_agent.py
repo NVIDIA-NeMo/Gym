@@ -168,6 +168,9 @@ def test_usage_is_known_only_when_every_model_call_returned_it():
     assert _usage({"model_calls": 2, "usages": [USAGE, USAGE]}).total_tokens == 30
     assert _usage({"model_calls": 2, "usages": [USAGE, None]}) is None
     assert _usage({"model_calls": 2, "usages": [USAGE]}) is None
+    # A call refused for the context limit generated nothing: the other calls' usage is the whole run's.
+    assert _usage({"model_calls": 2, "context_limit_refusals": 1, "usages": [USAGE]}).total_tokens == 15
+    assert _usage({"model_calls": 1, "context_limit_refusals": 1, "usages": []}) is None
 
 
 def test_a_model_failure_reports_its_cause_to_the_environment():
@@ -302,9 +305,19 @@ async def test_an_episode_runs_the_graph_in_the_lent_sandbox_and_close_leaves_it
     record = _sandbox_record(close)
     assert (record.role, record.sandbox_id, record.outcome) == ("agent", owner.sandbox_id, "completed")
     assert [gap.code for gap in close.agent_observations.gaps] == [
-        "agent_transcript_unavailable",
-        "model_call_ownership_unavailable",
+        "tool_timing_unavailable",
+        "subagent_hierarchy_unavailable",
     ]
+    [tool] = [record for record in close.agent_observations.records if record.kind == "tool_call"]
+    assert (tool.tool_call_id, tool.tool_name, tool.status) == ("c1", "execute", "completed")
+    # The run's invocation is named by the rollout's ID, which every model call carried as its owner, and names
+    # each response that returned.
+    [invocation] = [record for record in close.agent_observations.records if record.kind == "agent_invocation"]
+    assert (invocation.invocation_id, invocation.status) == (_EPISODE.capture_key, "completed")
+    assert [ref.response_id for ref in invocation.model_calls] == model.response_ids
+    assert len(model.response_ids) == 2
+    assert {ref.model_ref.name for ref in invocation.model_calls} == {"policy_model"}
+    assert model.session_headers == [_EPISODE.capture_key] * 2
     # Close disconnected without stopping: the owner still runs commands in it and stops it itself.
     assert owner.sandbox_id not in _LendableLocalProvider.closed
     assert (await owner.exec("cat copied.txt")).stdout == "from the task image\n"
@@ -326,6 +339,7 @@ async def test_a_run_past_the_task_timeout_answers_with_its_partial_run_as_incom
         model.close()
 
     assert (response.status, response.metadata["stop_reason"]) == ("incomplete", "wall_time")
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": "agent_timeout"}
     assert response.output[1].output.startswith("first")
     # The second model call never returned, so the run's usage is unknown.
     assert response.usage is None
@@ -627,15 +641,131 @@ async def test_owned_start_failure_retains_cleanup_handle_and_metadata(monkeypat
 
 
 @pytest.mark.parametrize(
+    ("report", "kind"),
+    [
+        ({"stop_reason": "max_iterations"}, "agent_limit"),
+        ({"stop_reason": "wall_time"}, "agent_timeout"),
+        ({"stop_reason": "output_limit"}, "model_output_limit"),
+        # A rollout stop ends the run as `wall_time` too, and is no limit of the agent's.
+        ({"stop_reason": "wall_time", "rollout_stopped": True}, "unknown"),
+        ({"stop_reason": "cancelled"}, "unknown"),
+        # What failed the run comes before how it stopped.
+        ({"stop_reason": "max_iterations", "model_transport_error": True}, "model_transport_error"),
+    ],
+)
+def test_a_run_that_ended_on_a_limit_names_the_limit(report, kind):
+    assert _agent().classify_outcome(report).failure_kind == kind
+
+
+@pytest.mark.parametrize(
     ("launched", "oom", "outcome"), [(False, None, "cancelled"), (True, None, "unknown"), (True, "oom", "oom")]
 )
 def test_a_run_that_left_no_report_is_cancelled_only_before_it_launched(launched, oom, outcome):
     session = SimpleNamespace(artifacts=None, launch_started=launched, execution_oom=oom)
     state = SimpleNamespace(session=session, sandbox_provider="local", sandbox_id="sb")
 
-    [record] = DeepAgentsAgent._observations(state).records
+    bundle = _agent()._observations(state)
+    [record] = bundle.records
+    # Without a report the captured calls have no owner.
+    assert "model_call_ownership_unavailable" in [gap.code for gap in bundle.gaps]
 
     assert record.outcome == outcome
+
+
+def test_a_report_names_the_invocation_with_its_model_calls_and_tool_calls():
+    from langchain_core.messages import AIMessage, ToolMessage, messages_to_dict
+
+    messages = [
+        AIMessage(
+            content="",
+            tool_calls=[
+                {"name": "execute", "args": {"command": "ls"}, "id": "c1"},
+                {"name": "task", "args": {"description": "look"}, "id": "c2"},
+                {"name": "execute", "args": {"command": "make"}, "id": "c3"},
+            ],
+        ),
+        ToolMessage(content="a.txt", tool_call_id="c1"),
+        ToolMessage(content="no such agent", tool_call_id="c2", status="error"),
+    ]
+    report = {
+        "status": "incomplete",
+        "stop_reason": "wall_time",
+        "messages": messages_to_dict(messages),
+        # A response without an ID names no call.
+        "model_response_ids": ["resp_1", "", "resp_3"],
+    }
+    session = SimpleNamespace(artifacts=report, launch_started=True, execution_oom=None)
+    state = SimpleNamespace(session=session, sandbox_provider="local", sandbox_id="sb", request=_seed())
+
+    bundle = _agent()._observations(state)
+
+    by_kind = {
+        kind: [record for record in bundle.records if record.kind == kind]
+        for kind in ("agent_invocation", "tool_call")
+    }
+    [invocation] = by_kind["agent_invocation"]
+    assert (invocation.invocation_id, invocation.status, invocation.stop_reason) == (
+        _EPISODE.capture_key,
+        "incomplete",
+        "wall_time",
+    )
+    assert [(ref.model_ref.name, ref.response_id) for ref in invocation.model_calls] == [
+        ("policy_model", "resp_1"),
+        ("policy_model", "resp_3"),
+    ]
+    # The call the deadline cut has no result, so it is incomplete.
+    assert [(tool.tool_call_id, tool.tool_name, tool.status) for tool in by_kind["tool_call"]] == [
+        ("c1", "execute", "completed"),
+        ("c2", "task", "failed"),
+        ("c3", "execute", "incomplete"),
+    ]
+    assert {tool.invocation_id for tool in by_kind["tool_call"]} == {_EPISODE.capture_key}
+    # The conversation keeps each call's request, with its arguments, and each result that came back.
+    assert [
+        (item.call_id, item.name, json.loads(item.arguments))
+        for item in invocation.conversation
+        if item.type == "function_call"
+    ] == [
+        ("c1", "execute", {"command": "ls"}),
+        ("c2", "task", {"description": "look"}),
+        ("c3", "execute", {"command": "make"}),
+    ]
+    assert [
+        (item.call_id, item.output) for item in invocation.conversation if item.type == "function_call_output"
+    ] == [
+        ("c1", "a.txt"),
+        ("c2", "no such agent"),
+    ]
+    assert [gap.code for gap in bundle.gaps] == ["tool_timing_unavailable", "subagent_hierarchy_unavailable"]
+
+
+def test_a_report_whose_messages_cannot_be_read_keeps_the_invocation_and_names_the_gap():
+    report = {
+        "status": "completed",
+        "messages": [{"type": "no-such-message", "data": {}}],
+        "model_response_ids": ["r"],
+    }
+    session = SimpleNamespace(artifacts=report, launch_started=True, execution_oom=None)
+    state = SimpleNamespace(session=session, sandbox_provider="local", sandbox_id="sb", request=_seed())
+
+    bundle = _agent()._observations(state)
+
+    [invocation] = [record for record in bundle.records if record.kind == "agent_invocation"]
+    assert (invocation.status, invocation.conversation) == ("completed", [])
+    assert [ref.response_id for ref in invocation.model_calls] == ["r"]
+    assert not [record for record in bundle.records if record.kind == "tool_call"]
+    assert "agent_transcript_unavailable" in [gap.code for gap in bundle.gaps]
+
+
+@pytest.mark.parametrize("stop_reason", ["max_iterations", "context_limit", "output_limit"])
+def test_a_run_that_ended_on_a_limit_of_the_model_left_its_sandbox_completed(stop_reason):
+    report = {"status": "incomplete", "stop_reason": stop_reason, "messages": [], "model_response_ids": []}
+    session = SimpleNamespace(artifacts=report, launch_started=True, execution_oom=None)
+    state = SimpleNamespace(session=session, sandbox_provider="local", sandbox_id="sb", request=_seed())
+
+    [sandbox] = [record for record in _agent()._observations(state).records if record.kind == "sandbox"]
+
+    assert sandbox.outcome == "completed"
 
 
 def test_a_runner_stopped_by_something_other_than_its_supervisor_is_a_run_error():

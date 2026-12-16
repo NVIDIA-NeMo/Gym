@@ -45,6 +45,9 @@ class ModelServer:
         self.answers = answers
         self.requests: list[dict[str, Any]] = []
         self.paths: list[str] = []
+        # Each request's `x-session-id` header, and the ID of each response the server returned.
+        self.session_headers: list[str | None] = []
+        self.response_ids: list[str] = []
         self.blocked = threading.Event()
         self.release = threading.Event()
         server = self
@@ -53,6 +56,7 @@ class ModelServer:
             def do_POST(self) -> None:
                 server.requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
                 server.paths.append(self.path)
+                server.session_headers.append(self.headers.get("x-session-id"))
                 answer = server.answers[len(server.requests) - 1]
                 if answer is None:
                     server.blocked.set()
@@ -64,6 +68,7 @@ class ModelServer:
                     status, body = answer, {"error": {"message": "rejected", "type": "stub_error"}}
                 else:
                     status = 200
+                    server.response_ids.append(f"resp_{len(server.requests)}")
                     body = {
                         "id": f"resp_{len(server.requests)}",
                         "created_at": 0,

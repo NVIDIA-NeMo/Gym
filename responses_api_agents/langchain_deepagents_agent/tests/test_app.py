@@ -40,6 +40,7 @@ from responses_api_agents.langchain_deepagents_agent.reasoning_search_agent impo
     ReasoningSearchDeepAgent,
     ReasoningSearchDeepAgentConfig,
 )
+from responses_api_agents.langchain_deepagents_agent.responses_chat_model import ai_message_from_response
 from responses_api_agents.langchain_deepagents_agent.responses_langchain_bridge import (
     GymResponsesChatModel,
     to_responses,
@@ -309,6 +310,40 @@ async def test_max_input_tokens_controls_deepagents_summarization():
         "a small max_input_tokens must make deepagents summarize, which costs an extra model call; "
         "if this fails, the profile is no longer reaching SummarizationMiddleware"
     )
+
+
+async def _calls_after_a_reply_reporting(input_tokens: int) -> int:
+    """Model calls of a graph whose first reply (a tool call) reports `input_tokens`; the history is small."""
+    agent = _make_agent(max_input_tokens=20_000)
+    tool_turn = AIMessage(content="", tool_calls=[{"name": "ls", "args": {"path": "/"}, "id": "call_1"}])
+    replies = [_model_response(tool_turn, input_tokens=input_tokens, output_tokens=10)]
+    replies += [_model_response("ok", input_tokens=100, output_tokens=10) for _ in range(30)]
+    post = AsyncMock(side_effect=replies)
+    agent.server_client.post = post
+
+    await agent.agent.ainvoke({"messages": _long_history()}, config=_run_config({"usage": None}))
+    return post.call_count
+
+
+@pytest.mark.asyncio
+async def test_summarization_starts_on_the_token_count_a_reply_reports():
+    """deepagents estimates a conversation's size from its characters, which can be far below what the model
+    counts. A reply that reports more tokens than the summarization threshold makes the next step summarize, although
+    the same conversation is under the threshold by characters."""
+    assert await _calls_after_a_reply_reporting(1_000) == 2, "the tool call and the final answer, no summary"
+    assert await _calls_after_a_reply_reporting(19_000) > 2, "the reported count is over 85% of 20,000"
+
+
+def test_a_reply_names_the_provider_its_model_traces_under():
+    """deepagents trusts a reply's reported token count only when the two names are the same."""
+    message = ai_message_from_response({"id": "r1", "output": [], "usage": {"input_tokens": 7, "output_tokens": 5}})
+
+    assert message.usage_metadata == {"input_tokens": 7, "output_tokens": 5, "total_tokens": 12}
+    assert (
+        message.response_metadata["model_provider"]
+        == GymResponsesChatModel(agent=_make_agent())._get_ls_params()["ls_provider"]
+    )
+    assert ai_message_from_response({"id": "r2", "output": []}).usage_metadata is None
 
 
 @pytest.mark.asyncio

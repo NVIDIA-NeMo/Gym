@@ -8,7 +8,7 @@ import logging
 import shlex
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
 
@@ -118,6 +118,8 @@ class CodexSandboxSession(AgentSessionState):
     session: SandboxSession[str]
     runtime: str
     logs_dir: str | None = None
+    # config.toml entries for the MCP servers the task itself declares, by name.
+    task_mcp_servers: dict[str, dict[str, JsonValue]] = field(default_factory=dict)
     task: asyncio.Task[NeMoGymResponse] | None = None
     runtime_info: HarnessProcessInfo | None = None
     observations: AgentObservationBundle | None = None

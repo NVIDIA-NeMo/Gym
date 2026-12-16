@@ -1,0 +1,30 @@
+# Terminal-Bench 4.1 with Deep Agents, run through the Harbor environment server on the pinned task folders of
+# environments/harbor/terminal_bench_4, as terminal_bench_4/miniswe. The server owns
+# each task sandbox, its Compose group and the separate verifier, and lends the sandbox to
+# langchain_deepagents_agent's agent session, whose graph runs inside it with Deep Agents' own tools. See
+# README.md, "Run".
+harbor_target: terminal_bench_4
+config_paths:
+- responses_api_agents/langchain_deepagents_agent/configs/langchain_deepagents_sandbox_agent.yaml
+
+langchain_deepagents_sandbox_agent:
+  responses_api_agents:
+    langchain_deepagents_agent:
+      # The longest agent run, as terminal_bench_4/miniswe: a smaller value caps smoke runs.
+      sandbox_runner_timeout_seconds: ${oc.select:tb4_agent_max_timeout_sec,28800}
+      # The served context length. Deep Agents summarizes the conversation at 85% of it.
+      max_input_tokens: 262144
+      # One worker runs every session; an admitted episode already holds its task sandbox, so let it run at once
+      # instead of waiting for one of the default 32 slots.
+      concurrency: 1024
+
+harbor_environment_server:
+  environment_servers:
+    harbor:
+      # As terminal_bench_4/miniswe: an episode runs under its task's budget (harness setup, the 8-hour agent budget,
+      # the verifier's timeout and grace), capped here; the server's default cap (21600 s) would cut a long run short.
+      default_episode_timeout_seconds: ${oc.select:tb4_episode_timeout_sec,54000}
+      # The agent uploads Deep Agents' Python runtime into the task sandbox, up to its
+      # sandbox_install_timeout_seconds; the server's default allowance (300 s) would end a slow upload as a task
+      # deadline.
+      harness_setup_allowance_s: 900

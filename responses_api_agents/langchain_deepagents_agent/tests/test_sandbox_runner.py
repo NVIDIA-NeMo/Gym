@@ -3,6 +3,7 @@
 """The in-sandbox runner against a stub Model Server, in a temporary working directory."""
 
 import asyncio
+import base64
 import json
 import os
 import signal
@@ -17,7 +18,7 @@ from langchain_core.messages import HumanMessage, ToolMessage, messages_from_dic
 
 from responses_api_agents.langchain_deepagents_agent import sandbox_runner
 from responses_api_agents.langchain_deepagents_agent.sandbox_runner import TaskShellBackend
-from responses_api_agents.langchain_deepagents_agent.tests.fakes import ModelServer, call, text
+from responses_api_agents.langchain_deepagents_agent.tests.fakes import USAGE, ModelServer, call, text
 
 
 @pytest.fixture
@@ -273,6 +274,25 @@ async def test_explicit_context_rejection_is_a_gradable_context_stop(workdir):
     assert output["model_error"] is None
 
 
+async def test_a_context_rejection_keeps_the_usage_of_the_calls_before_it(workdir):
+    from responses_api_agents.langchain_deepagents_agent.app import _usage
+
+    model = ModelServer(
+        [
+            [call("execute", {"command": "echo first"}, "c1")],
+            (400, {"error": {"code": "context_length_exceeded", "message": "limit"}}),
+        ]
+    )
+    try:
+        output = await sandbox_runner.run(_payload(model, workdir), workdir.parent / "session")
+    finally:
+        model.close()
+    assert (output["status"], output["stop_reason"]) == ("incomplete", "context_limit")
+    # The refused call generated nothing, so the answered call's usage is the run's total.
+    assert (output["model_calls"], output["context_limit_refusals"], len(output["usages"])) == (2, 1, 1)
+    assert _usage(output).total_tokens == USAGE["total_tokens"]
+
+
 async def test_deleted_scratch_is_recreated_before_the_next_command(workdir):
     scratch = workdir.parent / "command-scratch"
     scratch.mkdir()
@@ -380,3 +400,158 @@ def test_the_report_is_written_without_waiting_for_file_tool_threads(workdir, mo
 
     assert time.monotonic() - started < 3
     assert json.loads(output_path.read_text())["status"] == "completed"
+
+
+# A stdio MCP server with one tool, answering JSON-RPC lines without the MCP SDK.
+_MCP_SERVER = """
+import json, sys
+TOOL = {"name": "get_release_code", "description": "Return the release code of a project.",
+        "inputSchema": {"type": "object", "properties": {"project": {"type": "string"}}, "required": ["project"]}}
+for line in sys.stdin:
+    message = json.loads(line)
+    method, params = message.get("method"), message.get("params") or {}
+    if "id" not in message:
+        continue
+    if method == "initialize":
+        result = {"protocolVersion": params["protocolVersion"], "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "vault", "version": "1"}}
+    elif method == "tools/list":
+        result = {"tools": [TOOL]}
+    elif method == "tools/call":
+        known = params["arguments"].get("project") == "gym"
+        result = {"content": [{"type": "text", "text": "K7Q2-ZETA" if known else "unknown project"}],
+                  "isError": not known}
+    else:
+        result = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}) + "\\n")
+    sys.stdout.flush()
+"""
+
+
+def _task_tools(tmp_path: Path) -> dict:
+    """The payload fields of a task that declares one stdio MCP server and a skills directory with one skill."""
+    server = tmp_path / "mcp_server.py"
+    server.write_text(_MCP_SERVER)
+    skill = tmp_path / "task-skills" / "release-note-format"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text(
+        "---\nname: release-note-format\ndescription: How this project writes a release note\n---\n\nUse one line.\n"
+    )
+    return {
+        "task_mcp_servers": [
+            {"name": "vault", "transport": "stdio", "command": sys.executable, "args": [str(server)]}
+        ],
+        "task_skills_dir": str(skill.parent),
+        "mcp_timeout_seconds": 30,
+    }
+
+
+async def test_the_graph_gets_the_tasks_own_mcp_tools_and_skills(workdir, tmp_path):
+    model = ModelServer(
+        [
+            [
+                call("vault_get_release_code", {"project": "gym"}, "c1"),
+                call("vault_get_release_code", {"project": "other"}, "c2"),
+            ],
+            [text("done")],
+        ]
+    )
+    try:
+        output = await sandbox_runner.run(
+            _payload(model, workdir, **_task_tools(tmp_path)), workdir.parent / "session"
+        )
+    finally:
+        model.close()
+
+    assert (output["status"], output["stop_reason"]) == ("completed", None)
+    # The MCP server's answer is the tool's output, and the error it reports reads as one.
+    assert _tool_outputs(output) == {"c1": "K7Q2-ZETA", "c2": "Error: unknown project"}
+    offered = {tool["name"]: tool for tool in model.requests[0]["tools"]}
+    assert offered["vault_get_release_code"]["description"] == "Return the release code of a project."
+    assert offered["vault_get_release_code"]["parameters"]["required"] == ["project"]
+    assert "execute" in offered
+    # deepagents lists the task's skill, by name and description, in the system prompt of every model call.
+    prompt = json.dumps(model.requests[0])
+    assert "release-note-format" in prompt and "How this project writes a release note" in prompt
+    # The task's own directories stay as the task left them.
+    assert sorted(path.name for path in workdir.iterdir()) == ["input.txt"]
+
+
+async def test_a_task_mcp_server_that_does_not_start_fails_the_run_before_any_model_call(workdir, tmp_path):
+    from responses_api_agents.langchain_deepagents_agent.task_tools import TaskToolsError
+
+    model = ModelServer([[text("done")]])
+    servers = [{"name": "vault", "transport": "stdio", "command": str(tmp_path / "missing"), "args": []}]
+    try:
+        with pytest.raises(TaskToolsError, match="'vault' did not start"):
+            await sandbox_runner.run(
+                _payload(model, workdir, task_mcp_servers=servers, mcp_timeout_seconds=30),
+                workdir.parent / "session",
+            )
+    finally:
+        model.close()
+    assert model.requests == []
+
+
+async def test_a_task_mcp_tool_cannot_take_the_name_of_one_of_deepagents_own_tools(workdir, tmp_path):
+    from responses_api_agents.langchain_deepagents_agent.task_tools import TaskToolsError, task_mcp_tools
+
+    server = {**_task_tools(tmp_path)["task_mcp_servers"][0], "name": "write"}
+    (tmp_path / "mcp_server.py").write_text(_MCP_SERVER.replace('"get_release_code"', '"todos"'))
+    with pytest.raises(TaskToolsError, match="'write_todos'"):
+        async with task_mcp_tools(
+            [server], env={}, timeout_seconds=30, reserved_names=sandbox_runner.DEEPAGENTS_TOOLS
+        ):
+            pass
+
+
+async def test_a_reply_cut_at_the_output_limit_ends_the_run_as_an_output_limit_stop(workdir):
+    cut = {
+        "id": "resp_cut",
+        "object": "response",
+        "status": "incomplete",
+        "incomplete_details": {"reason": "max_output_tokens"},
+        "output": [text("I will now")],
+        "usage": USAGE,
+    }
+    model = ModelServer([[call("execute", {"command": "echo one"}, "c1")], (200, cut), [text("never asked")]])
+    try:
+        output = await sandbox_runner.run(_payload(model, workdir), workdir.parent / "session")
+    finally:
+        model.close()
+
+    # deepagents would take the cut reply, which calls no tool, for the final answer.
+    assert (output["status"], output["stop_reason"]) == ("incomplete", "output_limit")
+    assert len(model.requests) == 2
+    # The cut call is counted with its usage and named by its response ID; the reply itself is not kept.
+    assert (output["model_calls"], len(output["usages"]), output["model_response_ids"][-1]) == (2, 2, "resp_cut")
+    assert list(_tool_outputs(output)) == ["c1"]
+
+
+# The smallest PNG: one transparent pixel.
+PNG = bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+    "0000000d49444154789c6300010000000500010d0a2db40000000049454e44ae426082"
+)
+
+
+@pytest.mark.parametrize("image_input", [True, False])
+async def test_a_picture_a_file_tool_returns_reaches_the_model_as_an_image_only_when_asked(workdir, image_input):
+    (workdir / "chart.png").write_bytes(PNG)
+    model = ModelServer([[call("read_file", {"file_path": str(workdir / "chart.png")}, "c1")], [text("done")]])
+    try:
+        output = await sandbox_runner.run(
+            _payload(model, workdir, image_input=image_input), workdir.parent / "session"
+        )
+    finally:
+        model.close()
+
+    assert (output["status"], output["stop_reason"]) == ("completed", None)
+    [result] = [item for item in model.requests[1]["input"] if item["type"] == "function_call_output"]
+    if image_input:
+        [part] = result["output"]
+        assert (part["type"], part["image_url"][:22]) == ("input_image", "data:image/png;base64,")
+        assert base64.b64decode(part["image_url"][22:]) == PNG
+    else:
+        # A line of text that names what was left out, not an empty result.
+        assert result["output"] == "[image/png content omitted from tool output]"

@@ -18,6 +18,8 @@ import signal
 import sys
 import tempfile
 import traceback
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +57,8 @@ from responses_api_agents.langchain_deepagents_agent.responses_chat_model import
 # deepagents' own files (offloaded conversation history, evicted large tool results) stay in graph state under this
 # path, so the harness writes nothing of its own into the task sandbox.
 HARNESS_FILES_ROOT = "/.deepagents/"
+# The tools deepagents itself offers the model; a task's MCP tool cannot take one of these names.
+DEEPAGENTS_TOOLS = ("write_todos", "ls", "read_file", "write_file", "edit_file", "glob", "grep", "execute", "task")
 # Statuses after which the same model request can still succeed, so it is sent again a few times: these and every 5xx.
 # Any other 4xx fails the same way each time. Three attempts wait at most 2 x 30 s in all.
 _RETRY_STATUSES = frozenset({408, 425, 429})
@@ -71,6 +75,10 @@ class ModelRequestError(RuntimeError):
         super().__init__(f"Model Server HTTP {status}: {body[:2000]}")
         self.status = status
         self.context_limit = is_context_limit(body)
+
+
+class ModelOutputLimitError(RuntimeError):
+    """The model stopped a reply at its output-token limit, so the reply may end in the middle of a tool call."""
 
 
 class ModelTransportError(RuntimeError):
@@ -95,8 +103,12 @@ class SandboxResponsesChatModel(ResponsesChatModel):
     request_defaults: dict[str, Any] = Field(default_factory=dict)
     # Model calls the graph made, and the usage of each that returned (None where a response had no usage).
     calls: int = 0
+    # Calls the Model Server refused for the context limit: it generated nothing for them, so they owe no usage.
+    context_limit_refusals: int = 0
     usage_incomplete: bool = False
     usages: list[dict[str, Any] | None] = Field(default_factory=list)
+    # The ID of each response that returned, which names the model call in the Model Server's capture.
+    response_ids: list[str] = Field(default_factory=list)
 
     async def create_response(self, request_body: dict[str, Any]) -> dict[str, Any]:
         self.calls += 1
@@ -112,6 +124,14 @@ class SandboxResponsesChatModel(ResponsesChatModel):
                             self.usage_incomplete = True
                             raise
                         self.usages.append(body.get("usage"))
+                        if isinstance(body.get("id"), str) and body["id"]:
+                            self.response_ids.append(body["id"])
+                        if (
+                            body.get("status") == "incomplete"
+                            and (body.get("incomplete_details") or {}).get("reason") == "max_output_tokens"
+                        ):
+                            # The graph would take a cut reply without a tool call for the final answer.
+                            raise ModelOutputLimitError("The model stopped a reply at its output-token limit")
                         return body
                     failure: Exception = ModelRequestError(response.status, await response.text())
                     retryable = response.status in _RETRY_STATUSES or 500 <= response.status < 600
@@ -119,6 +139,8 @@ class SandboxResponsesChatModel(ResponsesChatModel):
             except (aiohttp.ClientError, TimeoutError) as error:
                 failure, retryable, retry_after = ModelTransportError(f"{type(error).__name__}: {error}"), True, None
             if not retryable or attempt == _MODEL_ATTEMPTS:
+                if isinstance(failure, ModelRequestError) and failure.context_limit:
+                    self.context_limit_refusals += 1
                 raise failure
             await asyncio.sleep(_retry_delay(retry_after, attempt))
         raise AssertionError("unreachable")
@@ -210,9 +232,16 @@ async def run(payload: dict[str, Any], scratch: Path) -> dict[str, Any]:
     messages = input_messages
     report: dict[str, Any] = {"status": "completed", "stop_reason": None, "model_error": None}
     timeout = aiohttp.ClientTimeout(total=None)
-    async with aiohttp.ClientSession(timeout=timeout, cookie_jar=aiohttp.CookieJar(unsafe=True)) as http:
+    # The header names the invocation that owns each model call, also one that fails and so has no response ID.
+    owner = {"x-session-id": payload["rollout_id"]}
+    async with aiohttp.ClientSession(
+        timeout=timeout, cookie_jar=aiohttp.CookieJar(unsafe=True), headers=owner
+    ) as http:
         model = SandboxResponsesChatModel(
-            http=http, url=payload["model_url"], request_defaults=payload["request_defaults"]
+            http=http,
+            url=payload["model_url"],
+            request_defaults=payload["request_defaults"],
+            image_input=bool(payload.get("image_input")),
         )
         # deepagents reads the summarization threshold from the model's profile.
         model.profile = {"max_input_tokens": payload["max_input_tokens"]}
@@ -227,35 +256,62 @@ async def run(payload: dict[str, Any], scratch: Path) -> dict[str, Any]:
         backend = CompositeBackend(
             default=shell, routes={HARNESS_FILES_ROOT: StateBackend()}, artifacts_root=HARNESS_FILES_ROOT
         )
-        graph = create_deep_agent(model=model, backend=backend, system_prompt=payload["system_prompt"])
-        # The rollout's ID names the file that summarization offloads history to, as in the in-process graph.
-        config = {"configurable": {"thread_id": payload["rollout_id"]}}
-        try:
-            async for state in graph.astream({"messages": input_messages}, config=config, stream_mode="values"):
-                messages = state["messages"]
-        except asyncio.CancelledError:
-            # SIGTERM, from the supervisor at the deadline or on close: report the messages finished so far.
-            asyncio.current_task().uncancel()
-            report.update(status="incomplete", stop_reason=_stop_reason(payload))
-        except GraphRecursionError:
-            report.update(status="incomplete", stop_reason="max_iterations")
-        except ModelRequestError as error:
-            report.update(
-                status="incomplete" if error.context_limit else "failed",
-                stop_reason="context_limit" if error.context_limit else None,
-                model_error=None if error.context_limit else str(error),
-                model_error_status=error.status,
-                model_context_limit=error.context_limit,
+        # The task's own skills directory, read through the shell backend, and its own MCP servers, as tools.
+        skills = [payload["task_skills_dir"]] if payload.get("task_skills_dir") else None
+        async with _task_tools(payload) as tools:
+            graph = create_deep_agent(
+                model=model, tools=tools, backend=backend, system_prompt=payload["system_prompt"], skills=skills
             )
-        except ModelTransportError as error:
-            report.update(status="failed", model_error=str(error), model_transport_error=True)
+            # The rollout's ID names the file that summarization offloads history to, as in the in-process graph.
+            config = {"configurable": {"thread_id": payload["rollout_id"]}}
+            try:
+                async for state in graph.astream({"messages": input_messages}, config=config, stream_mode="values"):
+                    messages = state["messages"]
+            except asyncio.CancelledError:
+                # SIGTERM, from the supervisor at the deadline or on close: report the messages finished so far.
+                asyncio.current_task().uncancel()
+                report.update(status="incomplete", stop_reason=_stop_reason(payload))
+            except GraphRecursionError:
+                report.update(status="incomplete", stop_reason="max_iterations")
+            except ModelOutputLimitError:
+                report.update(status="incomplete", stop_reason="output_limit")
+            except ModelRequestError as error:
+                report.update(
+                    status="incomplete" if error.context_limit else "failed",
+                    stop_reason="context_limit" if error.context_limit else None,
+                    model_error=None if error.context_limit else str(error),
+                    model_error_status=error.status,
+                    model_context_limit=error.context_limit,
+                )
+            except ModelTransportError as error:
+                report.update(status="failed", model_error=str(error), model_transport_error=True)
     return {
         **report,
         "messages": messages_to_dict(messages[len(input_messages) :]),
         "model_calls": model.calls,
+        "context_limit_refusals": model.context_limit_refusals,
         "usages": model.usages,
         "usage_incomplete": model.usage_incomplete,
+        "model_response_ids": model.response_ids,
     }
+
+
+@asynccontextmanager
+async def _task_tools(payload: dict[str, Any]) -> AsyncIterator[list[Any]]:
+    """The tools of the MCP servers the task declares; none, and no MCP import, for a task that declares none."""
+    servers = payload.get("task_mcp_servers") or []
+    if not servers:
+        yield []
+        return
+    from responses_api_agents.langchain_deepagents_agent.task_tools import task_mcp_tools
+
+    async with task_mcp_tools(
+        servers,
+        env=payload["task_env"],
+        timeout_seconds=payload["mcp_timeout_seconds"],
+        reserved_names=DEEPAGENTS_TOOLS,
+    ) as tools:
+        yield tools
 
 
 def _stop_reason(payload: dict[str, Any]) -> str:

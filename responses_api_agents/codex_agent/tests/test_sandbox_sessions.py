@@ -1420,6 +1420,46 @@ def test_startup_advisory_requires_successful_turn(setup, condition, warning, ga
             assert observations["records"][0]["status"] == "failed"
 
 
+@pytest.mark.parametrize("condition", ["completed", "no-terminal", "other-error", "near-match"])
+def test_a_lagged_event_stream_is_a_gap_of_a_turn_that_completed(setup, condition) -> None:
+    agent, sandbox = setup
+    notices = [f"in-process app-server event stream lagged; dropped {count} events" for count in (2, 17)]
+    if condition == "near-match":
+        notices[1] += "; the turn was aborted"
+    transcript = [{"type": "turn.started"}, *(json.loads(line)[1] for line in events().splitlines())]
+    for index, notice in enumerate(notices):
+        transcript.insert(
+            -2, {"type": "item.completed", "item": {"id": f"lag-{index}", "type": "error", "message": notice}}
+        )
+    if condition == "no-terminal":
+        transcript.pop()
+    elif condition == "other-error":
+        transcript.insert(
+            -1, {"type": "item.completed", "item": {"type": "error", "message": "Unknown model call error"}}
+        )
+    sandbox.events = "\n".join(json.dumps([float(index), event]) for index, event in enumerate(transcript))
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        result = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "task"})
+        assert result.status_code == (200 if condition == "completed" else 502), result.text
+        body = result.json()
+        closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
+        assert closed.status_code == 200, closed.text
+    observations = closed.json()["agent_observations"]
+    dropped = [gap["detail"] for gap in observations["gaps"] if gap["code"] == "agent_events_dropped"]
+    if condition == "completed":
+        assert body["status"] == "completed"
+        assert body["error"] is None
+        assert body["usage"]["total_tokens"] == 22
+        assert dropped == notices
+        assert observations["records"][0]["status"] == "completed"
+    else:
+        # A run that failed for another reason keeps the notices in its error text instead.
+        assert all(notice in body["detail"] for notice in notices)
+        assert not dropped
+        assert observations["records"][0]["status"] == "failed"
+
+
 @pytest.mark.parametrize(
     "condition",
     ["completed", "failed-turn", "failed-exit", "timed-out", "no-terminal", "other-error", "near-match", "no-start"],
@@ -4259,7 +4299,10 @@ def test_budget_stop_after_model_work_reports_unknown_usage(setup, budget, sessi
     assert (body["status"], body["error"]) == ("incomplete", None)
     assert body["incomplete_details"] == ({"reason": "max_output_tokens"} if budget == "output-limit" else None)
     assert "graded_agent_error" not in body["metadata"]
-    assert "ng_agent_outcome" not in body["metadata"]
+    # The limit that ended the run, where a reader of the results finds it for every harness.
+    assert json.loads(body["metadata"]["ng_agent_outcome"]) == {
+        "failure_kind": "model_output_limit" if budget == "output-limit" else "agent_timeout"
+    }
     if budget == "wall-time-during-429-retry":
         assert body["output"] == []
     else:
@@ -4439,10 +4482,13 @@ REFUSED_OUTPUT_BUDGET_BODY = (
 )
 
 
-def run_turn_that_ends_on_a_refused_request(agent, sandbox, message: str, statuses: list[int]) -> tuple[dict, dict]:
+def run_turn_that_ends_on_a_refused_request(
+    agent, sandbox, message: str, statuses: list[int], *, earlier: tuple[dict, ...] = ()
+) -> tuple[dict, dict]:
     """Run one activation in which a tool call succeeds and Codex then reports ``message`` as its final error.
 
-    ``statuses`` are the HTTP statuses that the forwarder recorded for the turn's model requests. The native
+    ``statuses`` are the HTTP statuses that the forwarder recorded for the turn's model requests, and ``earlier``
+    the events Codex wrote between the tool call and that error. The native
     transcript holds the tool call and the usage of the answered request. When Codex reports its own message for a
     context overflow, it then records the size of the context window as its last token total, as captured from the
     session file. Return the response and the invocation that the closed session observed.
@@ -4456,6 +4502,7 @@ def run_turn_that_ends_on_a_refused_request(agent, sandbox, message: str, status
             "type": "item.completed",
             "item": tool | {"status": "completed", "exit_code": 0, "aggregated_output": "retained"},
         },
+        *earlier,
         *codex_error(message),
     ]
     sandbox.events = "\n".join(json.dumps([float(i), event]) for i, event in enumerate(records))
@@ -4524,11 +4571,23 @@ def test_context_overflow_is_incomplete_with_its_cause(setup, message, statuses)
     }
     assert (invocation["status"], invocation["error_type"]) == ("incomplete", "context_limit")
     assert invocation["conversation"][2]["output"] == "retained"
+
     # An incomplete response is verified, also under a policy that fails a request refused with the status 400.
     response = NeMoGymResponse.model_validate(body)
     status_400_fails = AgentOutcomePolicyConfig(by_status_code={400: "fail"})
     assert agent_outcome_policy(response) == OutcomeAction.VERIFY
     assert agent_outcome_policy(response, config=status_400_fails) == OutcomeAction.VERIFY
+
+
+def test_context_overflow_after_an_output_capped_reply_has_unknown_usage(setup):
+    agent, sandbox = setup
+    body, invocation = run_turn_that_ends_on_a_refused_request(
+        agent, sandbox, CODEX_CONTEXT_OVERFLOW, [200, 200, 400], earlier=(retry_notice(CODEX_OUTPUT_CAP),)
+    )
+    assert json.loads(body["metadata"]["ng_agent_outcome"]) == {"failure_kind": "model_context_limit"}
+    assert (body["status"], invocation["error_type"]) == ("incomplete", "context_limit")
+    # Codex records no usage for the capped reply, so its token totals are short of the run's.
+    assert body["usage"] is None
 
 
 @pytest.mark.parametrize(

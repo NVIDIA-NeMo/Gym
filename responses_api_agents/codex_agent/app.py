@@ -65,7 +65,9 @@ from nemo_gym.config import (
     get_global_config_dict,
 )
 from nemo_gym.core import (
+    AGENT_TIMEOUT,
     MODEL_CONTEXT_LIMIT,
+    MODEL_OUTPUT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
     MediaFile,
@@ -105,6 +107,14 @@ from responses_api_agents.codex_agent.observability import (
 )
 from responses_api_agents.codex_agent.sandbox import LAUNCHER_FILE, CodexSandboxSession, harness_kill_evidence
 from responses_api_agents.codex_agent.setup_codex import ensure_codex
+from responses_api_agents.codex_agent.task_context import (
+    SSE_BRIDGE_FILE,
+    copy_task_skills,
+    needs_sse_bridge,
+    read_task_context,
+    task_mcp_servers,
+    task_skills_dir,
+)
 from responses_api_agents.codex_agent.tool_host import (
     codex_config_overrides,
     environments_toml,
@@ -158,6 +168,10 @@ _MULTI_AGENT_DEPRECATION = (
     "disables subagent tools even when the model selects a subagent version, unless `[features].multi_agent_v2` "
     "is enabled."
 )
+# Codex prints this notice when the reader of its event stream fell behind and events were dropped. It is about
+# the stream the CLI prints, not about the turn: the turn goes on, and a turn that lost its terminal event still
+# fails as one without turn.completed.
+_EVENT_STREAM_LAG = re.compile(r"in-process app-server event stream lagged; dropped \d+ events")
 _ENDPOINT_ERROR_STATUSES = (429, 500, 502, 503, 504)
 # Transport and service failures of the model endpoint in Codex's explicit error events, matched
 # lowercased. A failed run whose terminal failure names one of these is retried instead of graded
@@ -827,6 +841,10 @@ class CodexAgentVerifyResponse(BaseVerifyResponse):
 
 
 class CodexAgent(SimpleResponsesAPIAgent):
+    def supports_task_tool_context(self) -> bool:
+        """Codex gets the task's own MCP servers in its config.toml and its skills as a copy in ``CODEX_HOME``."""
+        return True
+
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
         """Read Codex 0.144.4's turn.failed error; tested on that pinned version.
 
@@ -834,9 +852,18 @@ class CodexAgent(SimpleResponsesAPIAgent):
         their own message (``_CONTEXT_LIMIT_ERROR``). For a refusal with the HTTP status 400, Codex 0.144.4 reports
         the refusal's body instead, whose error code names it. This check runs before the forwarder's record is read.
 
+        A run that ended on a limit names the limit. The caller adds both marks, since neither is in Codex's
+        events as a failure of the run: ``output_limited`` for a reply the model stopped at its output-token limit
+        (every error of the run is one of ``_OUTPUT_LIMIT_ERRORS``), and ``timed_out`` for a run the agent's own
+        deadline stopped. A rollout stop is no limit of the agent's and carries neither.
+
         For every other error, prefer the sandbox forwarder's retained status and body-read failures.
         Without them, errors remain unknown; a provider's arbitrary error.code is not an HTTP status.
         """
+        if native_result.get("output_limited"):
+            return AgentOutcome(failure_kind=MODEL_OUTPUT_LIMIT)
+        if native_result.get("timed_out"):
+            return AgentOutcome(failure_kind=AGENT_TIMEOUT)
         if native_result.get("type") != "turn.failed":
             return AgentOutcome(failure_kind="unknown")
         message = str((native_result.get("error") or {}).get("message") or "")
@@ -1075,6 +1102,22 @@ class CodexAgent(SimpleResponsesAPIAgent):
             await sandbox.upload(Path(__file__).with_name(LAUNCHER_FILE), f"{directory}/{LAUNCHER_FILE}")
             if tool_bwrap is not None:
                 await self._prepare_tool_host(sandbox, directory=directory, runtime=runtime, bwrap=tool_bwrap)
+            if not owns_sandbox:
+                # A borrowed sandbox is a task's: read what the task itself declares for its agent.
+                task_context = await read_task_context(sandbox)
+                sse_bridge = [f"{runtime}/node/bin/node", f"{directory}/{SSE_BRIDGE_FILE}"]
+                state.task_mcp_servers = task_mcp_servers(
+                    task_context,
+                    accepts_name=_codex_mcp_server_name,
+                    sse_bridge_command=sse_bridge,
+                    tool_timeout_seconds=self.config.mcp_tool_timeout_seconds,
+                    grant_names=[access.name for access in tool_accesses if isinstance(access, MCPToolAccess)],
+                )
+                if needs_sse_bridge(state.task_mcp_servers, sse_bridge):
+                    await sandbox.upload(Path(__file__).with_name(SSE_BRIDGE_FILE), sse_bridge[1])
+                skills_dir = task_skills_dir(task_context)
+                if skills_dir is not None:
+                    await copy_task_skills(sandbox, skills_dir, f"{directory}/home/.codex/skills")
         except BaseException as error:
             try:
                 await state.close(self.config.session_close_timeout_seconds)
@@ -1225,6 +1268,8 @@ class CodexAgent(SimpleResponsesAPIAgent):
         media: Sequence[MediaFile] = (),
     ) -> NeMoGymResponse:
         mcp_servers, skipped_grants = self._granted_mcp_servers(state.request)
+        # The task's own servers; the seed refused one with the name of a grant.
+        mcp_servers = {**mcp_servers, **state.task_mcp_servers}
         invocation_id = state.request.episode_id.capture_key
         base_url = self._resolve_call_base_url(invocation_id)
         config = self._build_config(base_url, developer_instructions=system, mcp_servers=mcp_servers or None)
@@ -1308,6 +1353,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
         deprecation_warnings = []
         startup_warnings = []
         compaction_warnings = []
+        lag_warnings = []
         started = False
         successful_exit = (
             cleanup is not None
@@ -1330,6 +1376,9 @@ class CodexAgent(SimpleResponsesAPIAgent):
                 if message == _COMPACTION_ADVISORY:
                     compaction_warnings.append(message)
                     continue
+                if _EVENT_STREAM_LAG.fullmatch(message):
+                    lag_warnings.append(message)
+                    continue
                 if not started and message == _MULTI_AGENT_DEPRECATION:
                     deprecation_warnings.append(message)
                     continue
@@ -1350,6 +1399,12 @@ class CodexAgent(SimpleResponsesAPIAgent):
         )
         error = cleanup["error"] if cleanup else "Codex runner result unavailable"
         errors = usage.get("errors") or []
+        # Codex records no usage for a reply the model stopped at its output-token limit, whatever the run does next:
+        # it can report that reply as its final error, or as a retry notice before a later request fails.
+        reply_output_limited = any(
+            _OUTPUT_LIMIT_ERRORS[-1] in str(message)
+            for message in (*errors, *(event.get("message") for _, event in events if event.get("type") == "error"))
+        )
         output_limited = (
             bool(errors)
             and all(message in _OUTPUT_LIMIT_ERRORS for message in errors)
@@ -1374,10 +1429,11 @@ class CodexAgent(SimpleResponsesAPIAgent):
         model_limited = output_limited or context_limited
         reported_model_error = terminal_error is not None and not context_limited
         if not ((successful_exit and not errors) or gradable_limit or terminal_error is not None):
-            errors = [*deprecation_warnings, *startup_warnings, *compaction_warnings, *errors]
+            errors = [*deprecation_warnings, *startup_warnings, *compaction_warnings, *lag_warnings, *errors]
             deprecation_warnings = []
             startup_warnings = []
             compaction_warnings = []
+            lag_warnings = []
         if errors and not model_limited:
             error = error or "; ".join(errors)
         if cleanup and cleanup["return_code"] not in (None, 0) and not cleanup["timed_out"] and not model_limited:
@@ -1426,10 +1482,15 @@ class CodexAgent(SimpleResponsesAPIAgent):
         # A failed run that may be scored can have done model work after the CLI's last usage total.
         if (terminal_error is not None or gradable) and not completed:
             native_usage = parse_codex_usage(state.native_transcript)
-            if native_usage is not None:
+            if native_usage is not None and not reply_output_limited:
                 response_usage = native_usage
-            elif output or not state.model_attempts or any(a["status"] == 200 for a in state.model_attempts):
-                # Prior work without a usage artifact is unknown, not a zero-token run.
+            elif (
+                reply_output_limited
+                or output
+                or not state.model_attempts
+                or any(a["status"] == 200 for a in state.model_attempts)
+            ):
+                # Prior work without a usage artifact, or with a reply missing from it, is unknown, not a smaller run.
                 response_usage = None
         # Native transcript items below remain authoritative. Keep supplied images in the fallback evidence too.
         user_content = (
@@ -1448,6 +1509,8 @@ class CodexAgent(SimpleResponsesAPIAgent):
             *(ObservationGap(code="config_key_deprecated", detail=warning) for warning in deprecation_warnings),
             *(ObservationGap(code="model_metadata_fallback", detail=warning) for warning in startup_warnings),
             *(ObservationGap(code="compaction_accuracy_advisory", detail=warning) for warning in compaction_warnings),
+            # The session files stay the source of tool calls; the CLI's usage total can miss the dropped events.
+            *(ObservationGap(code="agent_events_dropped", detail=warning) for warning in lag_warnings),
             *(
                 ObservationGap(
                     code="mcp_server_skipped", detail=f"{name}: its name is not letters, digits, '-' and '_'"
@@ -1689,7 +1752,13 @@ class CodexAgent(SimpleResponsesAPIAgent):
             return response
         if context_limited:
             return self.report_context_limit(response)
-        return self.report_outcome(response, terminal)
+        # The limit that ended an incomplete run: the output cap, or the run's own deadline. A rollout stop also
+        # ends the run through the supervisor's deadline, and says so in ng_rollout_stop instead.
+        limit = {
+            "output_limited": output_limited,
+            "timed_out": bool(cleanup and cleanup["timed_out"]) and not state.session.expired,
+        }
+        return self.report_outcome(response, {**terminal, **limit})
 
     async def _startup_stderr_tail(self, state: CodexSandboxSession) -> str:
         """The end of Codex's stderr, with the session's MCP grant headers redacted; empty if unreadable.

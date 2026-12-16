@@ -355,6 +355,7 @@ gap; it must not be treated as a fully attributed training trajectory. This mapp
 with Codex 0.144.4, including child compaction.
 Known model-metadata/compaction warnings remain visible as gaps after clean completion or a gradable model/wall-time limit.
 So does the deprecation notice of the `multi_agent` key of `[features]`, with the gap code `config_key_deprecated` (see `features` under [Configuration](#configuration)).
+Codex's notice that its event stream lagged and dropped events (`in-process app-server event stream lagged; dropped N events`) is a gap too, with the code `agent_events_dropped`: the turn itself goes on, tool calls still come from the session transcripts, and a turn whose `turn.completed` event was lost still fails. Compare the reported usage of such a run with its captured model calls, because the CLI total is built from the same stream.
 
 `sandbox_install_timeout_seconds` defaults to 600 and `session_close_timeout_seconds` to 60;
 both must be finite and positive. Measure setup time, supervisor process/memory cost, and close
@@ -509,6 +510,22 @@ When the resources server exposes Gym-owned MCP tools (an `MCPResourcesServer` r
 Sessions use the same entries for each MCP tool grant. To pass one, set `expose_tools_over_mcp: true` on the Resources Server and `resources_tool_transports: [mcp]` on the Environment Server. A required grant is written with `required = true`: if its server does not connect, Codex stops before the first model call. The activation then fails with the cause in an `agent_startup_failed` observation gap (see above). An optional grant that does not connect is left out of the tool list without a gap; only Codex's stderr shows it. Codex starts only MCP servers whose names use letters, digits, `-` and `_`: a required grant with another name is rejected at seed time, and an optional one is left out and recorded as an `mcp_server_skipped` observation gap. The sandbox must reach the granted URL, usually the Resources Server's `/mcp` endpoint. The session token in each grant is readable inside the sandbox and gives access only to that episode's tools.
 
 Set `mcp_tool_timeout_seconds` above the slowest call the Resources Server can make. Codex runs no other tool, its shell included, while an MCP call is in flight. A call that times out keeps running on the server, and Codex does not send the next call to that server until the earlier one returns, so a later call (such as a benchmark's `finish`) can time out behind it. Codex's 30-second limit for connecting to an MCP server is not configurable here.
+
+## A task's own MCP servers and skills
+
+In a sandbox the Environment Server lends, seed reads the MCP servers and skills directory the task itself declares
+(`/tmp/.nemo-gym/task.json`, which a Harbor environment server writes), so the agent takes a Harbor task with
+`[[environment.mcp_servers]]` or `skills_dir`. Each server becomes a `mcp_servers` entry of the generated
+config.toml beside the session's MCP tool grants: a `stdio` server with its command and arguments, which Codex
+starts in the sandbox, and a streamable HTTP server with its URL. Codex 0.144.4 has no SSE client, so a server with
+a URL and any other transport (SSE is the transport of a Harbor declaration that names none) is started as
+`mcp_sse_bridge.mjs`, a stdio relay to that URL that seed uploads to the session directory and that runs on the
+runtime's own Node.js. Every entry is `required = true` and takes `mcp_tool_timeout_seconds`: when a server does not
+connect, Codex stops before its first model call and the activation fails, so a run without the task's tools is not
+graded. The skills directory is copied to the session's `CODEX_HOME/skills`, where Codex discovers skills; the
+task's own directory stays as the task left it. Seed refuses with HTTP 422 a declaration Codex cannot be given: a
+server name Codex cannot start, a repeated name, the name of one of the session's MCP tool grants, a `stdio` server
+without a command, a URL server without a URL, and a skills directory the sandbox user cannot list.
 
 ## Skills evaluation
 
