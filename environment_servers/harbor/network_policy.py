@@ -12,6 +12,11 @@ imports nothing from the environment server, so every other module may import it
 import ipaddress
 import re
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
+
+
+if TYPE_CHECKING:
+    from nemo_gym.data.tasks.harbor import HarborTask
 
 
 # A host name an egress rule can name: labels of letters, digits and hyphens joined by dots, optionally under a
@@ -85,3 +90,27 @@ def phase_network_policy(
         raise ValueError("allowed_hosts is only valid when network_mode='allowlist'")
     targets = list(dict.fromkeys(_egress_target(host) for host in (allowed_hosts or ())))
     return {"defaultAction": "deny", "egress": [{"action": "allow", "target": target} for target in targets]}
+
+
+def verifier_phase_network(task: "HarborTask") -> tuple[str | None, list[str] | None]:
+    """A separate verifier's ``(network_mode, allowed_hosts)``: ``[verifier]``'s, or, when it has no
+    ``[verifier.environment]`` (Harbor's verifier environment is then a copy of ``[environment]``, whose baseline its
+    sandbox starts under), that restriction when ``[verifier]`` names none. Harbor would start such a verifier under
+    ``[environment]``'s policy and switch to a different ``[verifier]`` one for grading, while a sandbox keeps the policy
+    it was created with, so a ``[verifier]`` policy that differs from a restricted ``[environment]`` is refused, as the
+    loader refuses one that differs from ``[verifier.environment]``'s. Raises ``ValueError``."""
+    verifier, environment = task.config.verifier, task.config.environment
+    if verifier.environment is not None or environment.network_mode == "public":
+        return verifier.network_mode, verifier.allowed_hosts
+    if verifier.network_mode is None and not verifier.allowed_hosts:
+        return environment.network_mode, environment.allowed_hosts
+    explicit = (verifier.network_mode, list(verifier.allowed_hosts or []))
+    baseline = (environment.network_mode, list(environment.allowed_hosts or []))
+    if explicit != baseline:
+        raise ValueError(
+            f"the [verifier] network policy (network_mode={explicit[0]!r}, allowed_hosts={explicit[1]}) differs from "
+            f"the restricted [environment] one (network_mode={baseline[0]!r}, allowed_hosts={baseline[1]}), which a "
+            "verifier without [verifier.environment] starts under: leave [verifier].network_mode unset to inherit it, "
+            "set the same policy, or declare a [verifier.environment]"
+        )
+    return verifier.network_mode, verifier.allowed_hosts

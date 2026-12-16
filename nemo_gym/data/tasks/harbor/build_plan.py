@@ -37,7 +37,14 @@ from nemo_gym.data.tasks.harbor.dockerfile import (
 from nemo_gym.data.tasks.harbor.models import HarborEnvironment
 from nemo_gym.data.tasks.harbor.records import MAIN_SERVICE, VERIFIER_SERVICE, read_image_configs
 from nemo_gym.data.tasks.harbor.registry import PLATFORM
-from nemo_gym.data.tasks.harbor.task import DOCKERFILE, TASK_FILE, HarborTaskConfig, is_task_folder, iter_task_folders
+from nemo_gym.data.tasks.harbor.task import (
+    DOCKERFILE,
+    TASK_FILE,
+    HarborTaskConfig,
+    has_compose_file,
+    is_task_folder,
+    iter_task_folders,
+)
 from nemo_gym.data.tasks.harbor.verifier_env import verifier_build_context, verifier_build_environment
 
 
@@ -176,8 +183,9 @@ class BuildPlanEntry:
     # ``(service, inputs digest)`` of each service this one builds from, see build_records._dependency_digests.
     dependency_digests: tuple[tuple[str, str], ...] = ()
     verifier: bool = False
-    # The tasks of the context that declare ``[environment].docker_image`` and whose ``main`` is planned anyway, under
-    # ``builds.force`` (Harbor's ``--force-build``); recorded so the loader runs the build for them (``forced_tasks``).
+    # The tasks of the context whose ``main`` is planned only under ``builds.force`` (Harbor's ``--force-build``): they
+    # declare ``[environment].docker_image``, or have no Compose file and a pull or overlay mode Dockerfile; recorded so
+    # the loader runs the build for them (``forced_tasks``).
     forced_tasks: tuple[str, ...] = ()
 
     @property
@@ -251,9 +259,10 @@ def plan_builds(
     a task whose build fails, or plans again without the first task when that one is left out itself.
     A task's ``main`` counts when it has ``environment/Dockerfile``,
     declares no ``[environment].docker_image`` after the dataset's overrides, and the Dockerfile
-    is outside pull and overlay mode; a prebuilt ``main`` is never built, unless ``force`` is set: Harbor's
-    ``--force-build`` builds the Dockerfile instead of pulling the declared image, whatever the file holds (one
-    pull or overlay mode could run too), and the loader then runs the recorded build. Every other service of the task's
+    is outside pull and overlay mode; a prebuilt ``main`` and a pull or overlay mode file are never built, unless
+    ``force`` is set: Harbor's ``--force-build`` builds the Dockerfile whatever it holds, instead of pulling the
+    declared image or, for a task without Compose, replaying the file at seed, and the loader then runs the
+    recorded build. Every other service of the task's
     ``environment/docker-compose.yaml`` (the one Compose file Harbor reads) with a ``build`` section counts
     whatever ``main``'s mode, as Harbor's ``docker compose build`` builds it (:func:`sidecar_build_services`).
     Tasks whose ``task.toml`` does not load are left for the loader to report. Entries are grouped by context in
@@ -303,10 +312,11 @@ def plan_builds(
         except (tomllib.TOMLDecodeError, UnicodeDecodeError, ValueError):
             continue
         planned: list[str] = []
+        # Harbor's --force-build builds the Dockerfile whatever it holds: over a declared image, and for a task without
+        # Compose in place of pull and overlay mode too. The loader runs those only while nothing was built for the task.
+        no_compose = not has_compose_file(child)  # every Compose file name the loader accepts
         if text is not None and (
-            # Harbor's --force-build builds a declared image's Dockerfile whatever it holds; the loader runs a pull
-            # or overlay mode file over the declared image only while nothing was built for the task.
-            (force and config.environment.docker_image)
+            (force and (config.environment.docker_image or no_compose))
             or (not config.environment.docker_image and needs_build(text, image_configs))
         ):
             planned.append(MAIN_SERVICE)
@@ -341,7 +351,11 @@ def plan_builds(
             )
             if folder_path == verifier_context:
                 verifier_digests.add(digest)
-            elif force and config.environment.docker_image and MAIN_SERVICE in folder_services:
+            elif (
+                force
+                and MAIN_SERVICE in folder_services
+                and (config.environment.docker_image or (no_compose and not needs_build(text, image_configs)))
+            ):
                 forced.setdefault(digest, []).append(child.name)
     return [
         BuildPlanEntry(

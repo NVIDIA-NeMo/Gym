@@ -39,6 +39,7 @@ from environment_servers.harbor.entrypoint import (
     HarborEntrypointError,
     _cancel_entrypoint,
 )
+from environment_servers.harbor.network_policy import verifier_phase_network
 from environment_servers.harbor.overlay import OVERLAY_FAILED_KIND, HarborOverlayError
 from environment_servers.harbor.session import (
     AGENT_LOGS_DIR,
@@ -1231,11 +1232,16 @@ class HarborVerificationMixin:
         """
         # Absolute, so the row names a folder that exists from wherever the run was launched; the server
         # process runs from its own folder, where a relative artifacts_dir would otherwise resolve.
+        network_mode = settings.network_mode
+        if separate and not isinstance(settings, VerifierSettings):
+            # The task's own [verifier] in a sandbox of its own: the policy that sandbox ran under, which is the
+            # [environment] restriction when the verifier inherits it (`verifier_phase_network`).
+            network_mode = verifier_phase_network(task)[0]
         extras = {
             "verifier_return_code": result.return_code,
             "verifier_logs_dir": str(Path(logs_dir).resolve()),
             "verifier_seconds": round(asyncio.get_running_loop().time() - started, 1),
-            "verifier_network": settings.network_mode or "public",
+            "verifier_network": network_mode or "public",
         }
         LOGGER.debug(
             "%s: test.sh exited %s after %ss%s; rewards %s; logs in %s",

@@ -2722,11 +2722,24 @@ def test_loader_admits_a_verifier_phase_policy_for_separate_verification(tmp_pat
     task = load_task(write_task(tmp_path / "t", toml=toml))
     assert not task.config.is_shared_verifier
     assert (task.config.verifier.network_mode, task.config.verifier.allowed_hosts) == (mode, hosts)
-    # The agent's own sandbox stays public: the other phases are still refused on the same task.
+    # A single-turn task's agent phase policy ([agent]'s, else [environment]'s) is admitted too: the server creates the
+    # agent's sandbox under it.
     for section in ("environment", "agent"):
         restricted = toml.replace(f"[{section}]\n", f'[{section}]\nnetwork_mode = "no-network"\n')
-        with pytest.raises(HarborTaskError, match=f"{section} network restrictions are not supported yet"):
-            load_task(write_task(tmp_path / section, toml=restricted))
+        loaded = load_task(write_task(tmp_path / section, toml=restricted))
+        assert getattr(loaded.config, section).network_mode == "no-network"
+
+
+def test_an_agent_phase_policy_is_refused_where_the_sandbox_would_have_to_switch_it(tmp_path):
+    """A multi-step task runs every step in one agent sandbox, and a shared verifier runs in the agent's sandbox after
+    the agent; OpenSandbox fixes a sandbox's policy at creation, so the agent phase's policy is refused for both."""
+    restricted = SEPARATE_VERIFIER_TOML.replace("[environment]\n", '[environment]\nnetwork_mode = "no-network"\n')
+    steps = _with_steps(write_task(tmp_path / "steps", toml=restricted + '\n[[steps]]\nname = "plan"\n'), ["plan"])
+    with pytest.raises(HarborTaskError, match="environment network restrictions are not supported yet"):
+        load_task(steps)
+    shared = HELLO_TOML.replace("[environment]\n", '[environment]\nnetwork_mode = "no-network"\n')
+    with pytest.raises(HarborTaskError, match="environment network restrictions are not supported yet"):
+        load_task(write_task(tmp_path / "shared", toml=shared))
 
 
 @pytest.mark.parametrize("policy", ['network_mode = "no-network"', 'network_mode = "public"', ""])

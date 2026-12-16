@@ -11,8 +11,10 @@ import pytest
 from fastapi import HTTPException
 
 from environment_servers.harbor.app import HarborEnvironmentServer
+from environment_servers.harbor.tests.conftest import SEPARATE_TOML, write_task
 from nemo_gym.client import ServerClient
 from nemo_gym.core import NeMoGymResponse
+from nemo_gym.data.tasks.harbor import load_task
 from nemo_gym.sandbox.providers.base import SandboxExecResult
 from resources_servers.legal_agent_bench.app import LegalAgentBenchEnvironmentConfig, LegalAgentBenchEnvironmentServer
 
@@ -36,6 +38,11 @@ def server(tmp_path, **overrides):
     return LegalAgentBenchEnvironmentServer(config=config, server_client=MagicMock(spec=ServerClient))
 
 
+def separate_task(tmp_path):
+    """A loaded separate-mode task, as LAB's are: `_score` reads its [verifier] and [environment] network policy."""
+    return load_task(write_task(tmp_path / "tasks" / "one", toml=SEPARATE_TOML))
+
+
 def test_prepared_mapping_and_secrets_are_loaded_without_rewriting_task_files(tmp_path):
     app = server(tmp_path)
     assert app.config.tasksets["legal_agent_bench"].tasks == {"one": "digest"}
@@ -48,10 +55,10 @@ def test_prepared_mapping_and_secrets_are_loaded_without_rewriting_task_files(tm
 
 @pytest.mark.parametrize("reward", [0.0, 0.5, 1.0])
 async def test_successful_rewards_are_preserved(tmp_path, reward):
-    app = server(tmp_path)
+    app, task = server(tmp_path), separate_task(tmp_path)
     result = app._score(
-        SimpleNamespace(task_id="one"),
-        SimpleNamespace(network_mode="public"),
+        task,
+        task.config.verifier,
         SandboxExecResult(return_code=0, stdout="", stderr=""),
         tmp_path,
         asyncio.get_running_loop().time(),
@@ -66,10 +73,10 @@ async def test_successful_rewards_are_preserved(tmp_path, reward):
 
 @pytest.mark.parametrize("failure_field", ["verifier_error", "judge_error_count"])
 async def test_grading_errors_are_masked_in_the_verifier_result(tmp_path, failure_field):
-    app = server(tmp_path)
+    app, task = server(tmp_path), separate_task(tmp_path)
     result = app._score(
-        SimpleNamespace(task_id="one"),
-        SimpleNamespace(network_mode="public"),
+        task,
+        task.config.verifier,
         SandboxExecResult(return_code=1, stdout="", stderr=""),
         tmp_path,
         asyncio.get_running_loop().time(),
@@ -115,10 +122,10 @@ async def test_masked_verification_uses_operational_failure_boundary(tmp_path, m
 async def test_missing_grades_fail_but_measured_timeouts_remain_scoreable(
     tmp_path, rewards, timed_out, masked, reward
 ):
-    app = server(tmp_path)
+    app, task = server(tmp_path), separate_task(tmp_path)
     outcome = app._score(
-        SimpleNamespace(task_id="one"),
-        SimpleNamespace(network_mode="public", timeout_sec=30),
+        task,
+        task.config.verifier,
         SandboxExecResult(return_code=124 if timed_out else 1, stdout="", stderr=""),
         tmp_path,
         asyncio.get_running_loop().time(),
@@ -205,11 +212,11 @@ async def test_verifier_provenance_comes_from_server_settings(tmp_path, monkeypa
 async def test_verifier_unavailable_retains_the_shared_trust_boundary(tmp_path, separate):
     from environment_servers.harbor.verifier import EXIT_RECORD_NAME, VERIFIER_UNAVAILABLE_KIND
 
-    app = server(tmp_path)
+    app, task = server(tmp_path), separate_task(tmp_path)
     (tmp_path / EXIT_RECORD_NAME).write_text("75 100 101")
     outcome = app._score(
-        SimpleNamespace(task_id="one"),
-        SimpleNamespace(network_mode="public", timeout_sec=30),
+        task,
+        task.config.verifier,
         SandboxExecResult(return_code=75, stdout="", stderr=""),
         tmp_path,
         asyncio.get_running_loop().time(),

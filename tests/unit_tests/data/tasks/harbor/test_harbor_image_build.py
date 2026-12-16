@@ -187,6 +187,37 @@ class TestPrepareBuilds:
         # And the loader, on its own, now takes the recorded build for e as Harbor's --force-build does.
         assert load_task(folder / "e").image == built
 
+    def test_force_builds_an_overlay_mode_dockerfile_and_the_task_runs_the_build(self, tmp_path, fake_builder):
+        """Harbor's --force-build builds every Dockerfile. Under `builds.force` an overlay mode file (base image plus
+        RUN lines Gym would otherwise replay at seed, under the agent phase's network policy) is built once, recorded
+        as forced, and the loader runs the built image with no overlay left; without force it stays in overlay mode."""
+        from nemo_gym.data.tasks.harbor.build_options import BuildOptions
+        from nemo_gym.data.tasks.harbor.prepare import prepare_target
+
+        folder = tmp_path / "ds"
+        write_task(folder / "o", dockerfile="FROM ubuntu:24.04\nRUN echo baked > /baked\nWORKDIR /app\n")
+        write_base_record(folder)
+        assert load_task(folder / "o").overlay and plan_builds(folder) == []
+
+        prepared = prepare_target(
+            str(folder), output_root=tmp_path / "out", build=BuildOptions(tool="podman", repository=REPO, force=True)
+        )
+
+        assert prepared.skipped == {} and len(fake_builder) == 1
+        digest = harbor_hash(folder / "o" / "environment")
+        recorded = json.loads((folder / BUILT_IMAGES_FILE).read_text())[digest]
+        assert recorded["forced_tasks"] == ["o"]
+        (task,) = prepared.tasks
+        assert f"/hb__{digest}@" in task.image and task.overlay == ()
+        assert load_task(folder / "o").image == task.image
+        # The record is keyed by the hash of environment/: once the Dockerfile changes the old build is not this
+        # task's, so the loader goes back to overlay mode (its RUN lines replayed at seed) and never runs a stale image.
+        (folder / "o" / "environment" / "Dockerfile").write_text(
+            "FROM ubuntu:24.04\nRUN echo changed > /baked\nWORKDIR /app\n"
+        )
+        changed = load_task(folder / "o")
+        assert changed.image != task.image and changed.overlay
+
     def test_a_sidecar_named_verifier_is_built_like_any_service_and_not_refused_before_the_build(
         self, tmp_path, fake_builder, monkeypatch
     ):
