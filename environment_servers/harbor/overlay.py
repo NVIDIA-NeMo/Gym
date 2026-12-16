@@ -24,8 +24,7 @@ from environment_servers.harbor.users import (
     _is_root,
     _user_group,
 )
-from nemo_gym.data.tasks.harbor import HarborTask, OverlayCopy, OverlayRun
-from nemo_gym.data.tasks.harbor.digest import is_ignored
+from nemo_gym.data.tasks.harbor import HarborTask, OverlayCopy, OverlayRun, is_ignored
 from nemo_gym.sandbox import AsyncSandbox, SandboxExecResult, SandboxTransferError, upload_dir
 
 
