@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import asyncio
+import base64
 from contextlib import contextmanager
 from unittest.mock import AsyncMock, MagicMock
 
@@ -160,18 +161,57 @@ def test_to_responses_preserves_full_tool_call_trace_not_just_final_text():
 
 
 def test_a_tool_result_with_text_and_a_picture_keeps_both_when_images_are_on():
+    jpeg = base64.b64encode(b"\xff\xd8\xff\xe0 the rest of a JPEG file").decode()
     message = ToolMessage(
-        content=[{"type": "text", "text": "page 1"}, {"type": "image", "base64": "QUJD", "mime_type": "image/jpeg"}],
+        content=[{"type": "text", "text": "page 1"}, {"type": "image", "base64": jpeg, "mime_type": "image/jpeg"}],
         tool_call_id="call_1",
     )
 
     [with_image] = to_gym_input([message], image_input=True)
     assert with_image["output"] == [
         {"type": "input_text", "text": "page 1"},
-        {"type": "input_image", "image_url": "data:image/jpeg;base64,QUJD", "detail": "auto"},
+        {"type": "input_image", "image_url": f"data:image/jpeg;base64,{jpeg}", "detail": "auto"},
     ]
     [text_only] = to_gym_input([message])
     assert text_only["output"] == "page 1[image/jpeg content omitted from tool output]"
+
+
+@pytest.mark.parametrize(
+    "file_bytes",
+    [
+        b"\x89PNG\r\n\x1a\n rest",
+        b"\xff\xd8\xff\xe0 rest",
+        b"GIF89a rest",
+        b"RIFF\x10\x00\x00\x00WEBPVP8 rest",
+        b"\x00\x00\x00\x18ftypheic rest",
+    ],
+)
+def test_each_picture_format_read_file_returns_reaches_the_model_as_an_image(file_bytes: bytes):
+    data = base64.b64encode(file_bytes).decode()
+    message = ToolMessage(content=[{"type": "image", "base64": data, "mime_type": "image/png"}], tool_call_id="c")
+
+    [item] = to_gym_input([message], image_input=True)
+
+    assert item["output"] == [{"type": "input_image", "image_url": f"data:image/png;base64,{data}", "detail": "auto"}]
+
+
+@pytest.mark.parametrize("image_input", [True, False])
+@pytest.mark.parametrize("file_bytes", [b'{"detail":"Page image not found"}', b"<html>404</html>", b"", b"\x89PN"])
+def test_a_file_named_as_a_picture_that_is_not_one_reaches_the_model_as_text(file_bytes: bytes, image_input: bool):
+    data = base64.b64encode(file_bytes).decode() or "="
+    message = ToolMessage(content=[{"type": "image", "base64": data, "mime_type": "image/png"}], tool_call_id="c")
+
+    [item] = to_gym_input([message], image_input=image_input)
+
+    assert item["output"] == "[image/png content omitted from tool output: not a picture]"
+
+
+def test_a_picture_given_as_a_link_is_passed_on_unchecked():
+    message = ToolMessage(content=[{"type": "image", "url": "https://example.com/a.png"}], tool_call_id="c")
+
+    [item] = to_gym_input([message], image_input=True)
+
+    assert item["output"] == [{"type": "input_image", "image_url": "https://example.com/a.png", "detail": "auto"}]
 
 
 def test_a_tool_result_that_is_neither_text_nor_a_picture_is_named_in_text():

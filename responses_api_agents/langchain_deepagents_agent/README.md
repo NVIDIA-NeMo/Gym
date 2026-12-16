@@ -189,6 +189,9 @@ not list this agent yet, so start its servers with `--allow-unsupported-pairing`
   `image_input: true` the model gets it as an image in the tool result; the model must read images and the Model
   Server must take an image in a tool result (`vllm_model`: `inline_tool_output_images: true`, otherwise it refuses
   the request). With the default (`false`) the model gets the line `[image/png content omitted from tool output]`.
+  `read_file` goes by the file's name: a file named `.png` that does not start like a PNG, JPEG, GIF, WebP or HEIF file
+  (a saved error page) reaches the model as the line `[image/png content omitted from tool output: not a picture]`
+  with either setting, because a model server refuses a request that holds a picture it cannot decode.
   Other files that are not text (a PDF, audio) always reach the model as such a line.
 - **Time limit and stop.** The run's limit is `sandbox_runner_timeout_seconds`, or a task's shorter
   `metadata.agent_timeout_sec`. At the limit Gym's process supervisor stops the runner, which reports the messages
