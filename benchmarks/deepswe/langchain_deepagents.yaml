@@ -9,7 +9,7 @@ config_paths:
   - resources_servers/deepswe/configs/deepswe.yaml
   - environment_servers/single_agent_turn_legacy/configs/single_agent_turn_legacy.yaml
 
-deepswe_deepagents_resources_server:
+deepswe_langchain_deepagents_resources_server:
   _inherit_from: deepswe_resources_server
   resources_servers:
     deepswe:
@@ -18,13 +18,13 @@ deepswe_deepagents_resources_server:
         type: responses_api_models
         name: policy_model
 
-deepswe_deepagents_agent:
+deepswe_langchain_deepagents_agent:
   _inherit_from: langchain_deepagents_sandbox_agent
   responses_api_agents:
     langchain_deepagents_agent:
       resources_server:
         type: resources_servers
-        name: deepswe_deepagents_resources_server
+        name: deepswe_langchain_deepagents_resources_server
       # The three-hour DeepSWE agent budget.
       sandbox_runner_timeout_seconds: 10800
       # The served context length. Deep Agents summarizes the conversation at 85% of it.
@@ -38,16 +38,16 @@ deepswe_deepagents_agent:
           prepare_script: benchmarks/deepswe/prepare.py
           num_repeats: 10
 
-deepswe_deepagents_environment_server:
+deepswe_langchain_deepagents_environment_server:
   _inherit_from: single_agent_turn_legacy
   environment_servers:
     single_agent_turn_legacy:
       resources_server:
         type: resources_servers
-        name: deepswe_deepagents_resources_server
+        name: deepswe_langchain_deepagents_resources_server
       agent_server:
         type: responses_api_agents
-        name: deepswe_deepagents_agent
+        name: deepswe_langchain_deepagents_agent
       default_episode_timeout_seconds: 18000
       # The task sandboxes a run holds at once; the rest wait here instead of timing out in the queue.
       max_concurrent_episodes: 128
