@@ -131,7 +131,11 @@ async def _run_episode(config, body, report=None, *, execute_error=None, artifac
     state = SimpleNamespace(
         request=SimpleNamespace(episode_id=EpisodeId(rollout_id="rollout", attempt=0)),
         session=SimpleNamespace(
-            workdir="/root", stop_request_path="/tmp/stop-requested", artifacts=artifacts, expired=False
+            workdir="/root",
+            stop_request_path="/tmp/stop-requested",
+            artifacts=artifacts,
+            expired=False,
+            model_sidecar=None,
         ),
         tool_access=DirectHTTPToolAccess(name="tools", required=True, base_url="http://resources:8000"),
         resources_cookies={},
@@ -215,6 +219,18 @@ class TestApp:
         payload = await _runner_payload(_make_config(**fields), body)
 
         assert payload["context_summarization_cutoff"] == (None if training else 0.7)
+
+    @pytest.mark.parametrize("training", [False, True])
+    @pytest.mark.asyncio
+    async def test_stripping_unparsed_tool_blocks_is_forwarded_to_the_rollout(self, training) -> None:
+        # By default a tool-call block the parser left in an assistant turn's text is stripped from the history sent
+        # back; training sends each turn back as the model wrote it.
+        body = NeMoGymResponseCreateParamsNonStreaming(input="ignored", model="policy")
+        fields = {"strip_unparsed_tool_blocks": False} if training else {}
+
+        payload = await _runner_payload(_make_config(**fields), body)
+
+        assert payload["client"]["strip_unparsed_tool_blocks"] is not training
 
     @pytest.mark.parametrize(("value", "valid"), [(1, True), (0.7, True), (70, False), (0, False)])
     def test_the_summarization_cutoff_is_a_fraction_of_the_context_window(self, value, valid) -> None:
@@ -470,6 +486,7 @@ class TestApp:
                 expired=True,
                 expire_reason="task_ended",
                 expire_completed=completed,
+                model_sidecar=None,
             ),
             tool_access=None,
             resources_cookies={},
