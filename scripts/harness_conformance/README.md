@@ -60,6 +60,10 @@ Chat Completions, Responses and Anthropic Messages are supported, including
 streaming. Scenarios supply default replies and reported token counts. Compaction
 has no default: declare its reply schedule or `unsupported_reason` in the harness
 scenario settings. The Claude Code preset supplies a session name to suppress title generation.
+OpenClaw runs `context_compaction` twice, once in `default` mode and once in
+`safeguard` mode with its quality guard enabled. Each run has an isolated episode
+and evidence directory. Both must pass for the scenario to count as passed;
+the table still counts nine scenarios and lists both mode results in the details.
 Probes support advertised shell/finish tools, Mini-SWE's submission sentinel and
 Terminus's terminal JSON protocol; unsupported protocols produce exercise failures.
 
