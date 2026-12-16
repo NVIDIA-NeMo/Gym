@@ -7,7 +7,7 @@ import json
 import httpx
 import pytest
 
-from responses_api_agents.stirrup_agent.web_tools import WebTools, WebToolsSettings
+from responses_api_agents.stirrup_agent.web_tools import WebTools, WebToolsSettings, mismatched_web_tools
 
 
 _BASE = "http://search.test"
@@ -126,3 +126,24 @@ async def test_a_malformed_fetch_reply_is_a_tool_error(reply, error):
 
     page = "https://stats.test/gdp"
     assert await web.fetch(page) == f"<web_fetch><url>{page}</url><error>{error}</error></web_fetch>"
+
+
+def _tool(name: str, *parameters: str) -> dict:
+    return {"name": name, "parameters": {"type": "object", "properties": {p: {"type": "string"} for p in parameters}}}
+
+
+def test_only_web_tools_with_exactly_the_parameters_the_runner_reads_match():
+    settings = WebToolsSettings(base_url=_BASE)
+    tools = [
+        _tool("web_search", "query"),
+        _tool("fetch_web_page", "url"),
+        _tool("finish", "reason", "paths"),
+    ]
+    assert mismatched_web_tools(settings, tools) == []
+
+    tools = [
+        _tool("web_search", "search_query", "start_date", "end_date"),
+        _tool("fetch_web_page", "url", "max_length"),
+        _tool("finish", "reason"),
+    ]
+    assert mismatched_web_tools(settings, tools) == ["web_search", "fetch_web_page"]

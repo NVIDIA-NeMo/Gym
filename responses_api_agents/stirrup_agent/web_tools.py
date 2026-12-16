@@ -62,6 +62,24 @@ class FetchArguments(BaseModel):
     url: str
 
 
+def mismatched_web_tools(settings: WebToolsSettings, tools: Iterable[dict[str, Any]]) -> list[str]:
+    """The request's web tools whose parameters are not the ones the runner answers.
+
+    The runner reads only ``query`` for search and ``url`` for fetch, so a row's tool with other parameters, such as
+    a date range, would lose them.
+    """
+    answered = {
+        settings.search_tool: set(SearchArguments.model_fields),
+        settings.fetch_tool: set(FetchArguments.model_fields),
+    }
+    return [
+        tool["name"]
+        for tool in tools
+        if tool.get("name") in answered
+        and set((tool.get("parameters") or {}).get("properties") or {}) != answered[tool["name"]]
+    ]
+
+
 def truncate(text: str, limit: int) -> str:
     """Keep the start and the end of a reply longer than ``limit``, as the GDPval resources server does."""
     if len(text) <= limit:

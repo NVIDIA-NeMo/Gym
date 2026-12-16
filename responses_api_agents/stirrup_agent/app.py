@@ -77,7 +77,7 @@ from nemo_gym.trajectory import (
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.stirrup_agent.sandbox import StirrupSessionState
 from responses_api_agents.stirrup_agent.stirrup_utils import messages_from_input
-from responses_api_agents.stirrup_agent.web_tools import WebToolsSettings
+from responses_api_agents.stirrup_agent.web_tools import WebToolsSettings, mismatched_web_tools
 
 
 def _usage(usages: list[dict[str, Any]]) -> Optional[NeMoGymResponseUsage]:
@@ -506,6 +506,13 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
         answered_here = {web.search_tool, web.fetch_tool} if web and not web.base_url.startswith("/") else set()
         if {tool.get("name") for tool in params["tools"] or []} - answered_here and state.tool_access is None:
             raise HTTPException(422, "The request has tools, but the session grants no tool access to call them")
+        mismatched = mismatched_web_tools(web, params["tools"] or []) if web else []
+        if mismatched:
+            raise HTTPException(
+                422,
+                f"web_tools cannot answer {mismatched}: the runner reads only query for search and url for fetch, "
+                "and these tools take other parameters",
+            )
         # Checked here, before the runner starts, so a request that can never run is a terminal 422 and not a
         # retryable 500 that re-seeds a sandbox and installs the runtime again.
         try:

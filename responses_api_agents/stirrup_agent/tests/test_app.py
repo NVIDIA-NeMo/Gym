@@ -23,6 +23,7 @@ from omegaconf import OmegaConf
 from pydantic import ValidationError
 from stirrup.core.models import AssistantMessage, Reasoning, TokenUsage, ToolCall, ToolMessage, UserMessage
 
+from benchmarks.finance_sec_search.prepare import WEB_TOOL as FINANCE_WEB_TOOL
 from nemo_gym.agents import (
     AGENT_OUTCOME_METADATA_KEY,
     ROLLOUT_STOP_METADATA_KEY,
@@ -263,6 +264,19 @@ class TestApp:
             _, payload, _ = await _run_episode(config, body, tool_access=None)
             assert payload["tool_access"] is None
             assert [tool["name"] for tool in payload["tools"]] == ["web_search", "fetch_web_page"]
+
+    @pytest.mark.asyncio
+    async def test_a_web_tool_with_parameters_the_runner_does_not_read_is_refused_before_the_runner_starts(
+        self,
+    ) -> None:
+        # Finance's web_search takes search_query and a date range; answering it with query alone would drop them.
+        body = NeMoGymResponseCreateParamsNonStreaming(input="ignored", model="policy", tools=[FINANCE_WEB_TOOL])
+        config = _make_config(web_tools={"base_url": "http://search.test"})
+
+        with pytest.raises(HTTPException, match=r"web_tools cannot answer \['web_search'\]") as refused:
+            await _run_episode(config, body, tool_access=None)
+
+        assert refused.value.status_code == 422
 
     @pytest.mark.parametrize("code_exec", [None, False, True])
     @pytest.mark.asyncio
