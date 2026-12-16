@@ -109,13 +109,26 @@ can apply a patch and run tests. Rebuild preinstalled runtimes that lack this he
 By default Codex gets only `PATH`, `LANG`, `LC_ALL`, `HOME` and the XDG directories from the
 sandbox. `inherit_sandbox_environment: true` instead passes the sandbox's whole environment,
 as a harness started in the task container sees it (task variables such as `VIRTUAL_ENV` or
-`OMP_NUM_THREADS`), keeping only `CODEX_HOME` private. Use it only with remote providers,
-where that environment is the task's own.
+`OMP_NUM_THREADS`), keeping only `CODEX_HOME` and the Gym provider key private. Use it only with
+remote providers, where that environment is the task's own. The local provider, and Apptainer
+without `--cleanenv` or `--containall`, pass the agent host's environment instead, so Codex's shell
+commands would also see the host's own `OPENAI_API_KEY`.
 In both cases `SandboxAccess.env` is forwarded over the sandbox's values. A seed is rejected
 with HTTP 422, before the agent connects to the sandbox, when an entry's name begins with
 `CODEX_`, `OPENAI_` or `NEMO_GYM_` or is not a shell variable name, or when its value holds a
 NUL character: see
 [Check the environment variables of a borrowed sandbox](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#check-the-environment-variables-of-a-borrowed-sandbox).
+Codex's shell commands inherit Codex's environment, and Gym sets no `OPENAI_*` variable in it.
+The Gym model provider takes its address from the generated `config.toml` and its placeholder key
+`gym` from `NEMO_GYM_CODEX_API_KEY`. A task's own `OPENAI_API_KEY` and `OPENAI_BASE_URL` (from the
+sandbox environment with `inherit_sandbox_environment: true`) therefore reach those commands
+unchanged and never change where Codex sends its model calls.
+Codex sends those calls to the loopback forwarder that `sandbox_launcher.mjs` runs on `127.0.0.1`.
+When Codex's environment holds a proxy variable (`HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`, in
+either case), the launcher adds `127.0.0.1` to both `NO_PROXY` and `no_proxy`, so a task's proxy
+carries its commands' traffic and not Codex's model calls. Each of the two keeps its own entries,
+or takes the other one's when it has none, and a `no_proxy` whose whole value is `*` stays
+unchanged.
 Installation errors retain the command, exit status, stdout, and stderr. Runtime compatibility
 must still be checked on actual task images; a mocked installer test is not image validation.
 
