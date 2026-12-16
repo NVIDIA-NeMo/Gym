@@ -1,4 +1,4 @@
-# Prefix pass@K — SWE-bench Verified, DeepSWE, SWE-bench Pro and AutomationBench
+# Prefix pass@K — SWE-bench Verified, DeepSWE, SWE-bench Pro, AutomationBench and Terminal-Bench 2.1
 
 Replay a captured agent trajectory up to its **decisive turn** T, hand control to
 a candidate model from there (up to 3 model turns), extract the patch, repeat K
@@ -35,8 +35,9 @@ The pieces:
 | DeepSWE | function calling: `bash` tool calls | 119 trials / 69 tasks | `deepswe.yaml` |
 | SWE-bench Pro | backticks | 130 instances, passed-only | `pro.yaml` |
 | AutomationBench | function calling: calls to three API tools, served by the resources server | 100 tasks (`pilot100`) | `automationbench.yaml` |
+| Terminal-Bench 2.1 | fence: the function-calling trace shown tool-free, each call a fenced bash block | 83 points / 62 tasks (point set v3) | `terminal_bench_2_1.yaml` |
 
-The two wires differ in everything the model sees -- steer, primer, prefill,
+The wires differ in everything the model sees -- steer, primer, prefill,
 stop list, observation format -- so a trace must be replayed on the wire it was
 captured on.
 
@@ -80,6 +81,7 @@ gym eval run --no-serve --agent prefix_pass_k_agent_deepswe \
 | `prefix_pass_k_agent_verified` | Verified | `policy_model` (`base_model.yaml`) | backticks |
 | `prefix_pass_k_agent_deepswe` | DeepSWE | `policy_model_deepswe` (`deepswe.yaml`) | function calling |
 | `prefix_pass_k_agent_pro` | Pro | `policy_model_pro` (`pro.yaml`) | backticks |
+| `prefix_pass_k_agent_terminal_bench_2_1` | Terminal-Bench 2.1 | `policy_model_terminal_bench_2_1` (`terminal_bench_2_1.yaml`) | fence |
 
 Each arm's agent runs in agent sessions behind its own Environment Server,
 `<agent>_environment_server` (`single_agent_turn_legacy`): the resources server
@@ -130,6 +132,7 @@ gym env start ... +prefix_pass_k_agent_verified.responses_api_agents.prefix_pass
 | Verified | **100/100** | **0/100** |
 | DeepSWE | **119/119** | **0/119** |
 | AutomationBench | **100/100** (replay 1..N) | **0/100** |
+| Terminal-Bench 2.1 (v3) | **83/83** at one repeat; 659/663 over 8 repeats | **0/664** over 8 repeats |
 
 Each rollout also reports, in `response.metadata.prefix_pass_k` (one JSON string):
 
@@ -477,6 +480,39 @@ run; `--resume` continues it and keeps the finished rollouts.
 **K is a reportable parameter.** Rankings between checkpoints reorder between
 K=8 and K=32; do not compare arms run at different K.
 
+## Terminal-Bench 2.1
+
+A row is a **point**: a step of a GLM-5.3 Terminal-Bench 2.1 trajectory at which a set of the task's tests first
+passes and stays passing, so a task can have several. A rollout passes when every test in the row's `target_tests`
+and `no_break_tests` passes, read from the task's CTRF report (`per_test_reward` on the `terminal_bench_2_1`
+resources server, which also gives each task the CPU, memory and verifier timeout its `task.toml` declares). Score
+with `score_terminal_bench.py`, not the run's aggregate metrics: it computes pass@k per point, averages a task's
+points, then averages over tasks.
+
+The base checkpoint reads the function-calling trace tool-free (`base_model` `wire: fence`), and the agent's
+Terminal-Bench switches reproduce the reference harness: the recorded transcript, commands in their own session,
+observations as the capturing harness reported them, and a wait for the prefix's background work before grading.
+[terminal-bench.md](terminal-bench.md) has what each switch does, protocol v3 (the default) against the reference's
+v2, the inputs' layout, and the validation and parity runs.
+
+```bash
+# Rows: the trajectories and task folders live outside the repo (terminal-bench.md, "Inputs"). The rows name the
+# task folders by absolute path, so build them where the resources server runs.
+PREFIX_PASS_K_TB_ROOT=/path/to/prefix-pass-k-tb-inputs python -m benchmarks.prefix_pass_k.prepare_terminal_bench_2_1
+
+# Serve and run. The gold check and contamination screen take the agent overrides in terminal_bench_2_1.yaml.
+gym env start --config benchmarks/prefix_pass_k/terminal_bench_2_1.yaml \
+    --config nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml \
+    ++policy_base_url=<endpoint>/v1 ++policy_model_name=<served id>
+gym eval run --no-serve --agent prefix_pass_k_agent_terminal_bench_2_1 \
+    --input benchmarks/prefix_pass_k/data/prefix_pass_k_terminal_bench_2_1_benchmark.jsonl \
+    --output results/terminal_bench_2_1.jsonl --num-repeats 32 --concurrency 64
+python -m benchmarks.prefix_pass_k.score_terminal_bench results/terminal_bench_2_1.jsonl
+```
+
+For a server that ignores `stop` add `++policy_model_terminal_bench_2_1.responses_api_models.base_model.stream=true`;
+for one that caps `stop` at four strings, `...base_model.server_stop_limit=4`.
+
 ## Data
 
 Rows are not committed (`benchmarks/.gitignore` excludes `*.jsonl`) -- rebuild
@@ -501,6 +537,10 @@ these files are committed.
         prefix_pass_k:
           path: prefix_pass_k_deepswe_benchmark_prefixes/row-0000.json
   ```
+
+- **Terminal-Bench rows** are SWE-style: the block without `prefix` and `target`, under the same
+  `agent_context_root`, plus the task's `task_folder`, `docker_image`, `sandbox_resources`, `verifier_timeout_s`,
+  `target_tests` and `no_break_tests`.
 
 - **AutomationBench rows** carry no `prefix_pass_k` block at all, and name
   `task-<task_idx>.json` under `data/automationbench_prefixes/`, that arm's

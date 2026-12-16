@@ -1,0 +1,234 @@
+# Terminal-Bench prefix pass@K
+
+Prefix pass@K on Terminal-Bench. The harness reproduces a reference
+base-model harness (its protocol v2) and was checked against it; the configs
+default to **protocol v3**, which fixes the measurement errors the port's
+validation found in v2 (see "Protocol v3"). The README's "Terminal-Bench 2.1"
+section has the commands; this page has what the benchmark measures, what each
+switch does, and the checks behind both protocols.
+
+**EVALUATION ONLY.** Terminal-Bench tasks carry canary GUIDs. The trajectories,
+the rows built from them and the candidates' generations must never enter a
+training corpus.
+
+## What a row is
+
+A row is a **point**: one step of a successful GLM-5.3 trajectory (mini-SWE in
+function-calling mode) at which a set of the task's tests first passes and
+stays passing -- a D2 point. A rollout replays the trajectory's steps 1..T-1 in
+a fresh task sandbox, the candidate produces step T onward (up to 3 forwards),
+and the rollout passes when every test in the row's `target_tests` and
+`no_break_tests` passes. A task can have several points, so pass@k is computed
+per point, averaged over the task's points, then over tasks with equal weight
+(`score_terminal_bench.py`).
+
+| benchmark | config | default point set: rows / tasks | other point sets: rows / tasks | grading |
+|---|---|---|---|---|
+| Terminal-Bench 2.1 | `terminal_bench_2_1.yaml` | v3: 83 / 62, one trajectory per task | v2: 87 / 65 | in the task sandbox, per test |
+
+The prepare script builds v3 (the benchmark's section of
+`data/terminal_bench_points_v3.json` applied to the inputs' points);
+`PREFIX_PASS_K_TB_POINTS=v2` builds the inputs' points unchanged.
+
+## Inputs
+
+The trajectories, point lists and task folders are not in the repository. The
+prepare script reads them from `PREFIX_PASS_K_TB_ROOT` (default
+`~/prefix-pass-k/prefix-pass-k-tb-inputs`), laid out per benchmark:
+
+```
+$PREFIX_PASS_K_TB_ROOT/terminal_bench_2_1/
+  points_d2.json        {"points": [{task_id, run, turn, target_tests, no_break_tests, is_D1}, ...]}
+  images.json           {task_id: docker image}
+  runs/<task>/<trial>/agent.traj.json.gz   the captured trajectory (Gym mini_swe_agent_sandboxed_agent, function calling)
+  tasks/<task>/         the Terminal-Bench 2.1 task folder (task.toml, tests/, ...)
+```
+
+The rows name each `task_folder` by its absolute path, so build them on the
+machine the resources server runs on.
+
+## The wire: `fence`
+
+The traces are function-calling (`bash` tool calls), but a base checkpoint
+reads them tool-free: every call is shown as a ```` ```bash ```` fence inside
+its assistant turn, no tool schema is shown, the continuation is prefilled
+with an open fence, and the action is the first fenced block of the reply
+(`base_model` `wire: fence`). The agent stays on the function-calling wire: the
+model server returns the parsed command as a `bash` tool call. An unparseable
+reply costs its forward and is resampled from the same transcript.
+
+## Switches
+
+Everything new is off by default, so the other prefix pass@K configs are
+unchanged. The Terminal-Bench configs turn all of it on; set any switch back
+with `++` on the command line to measure what it is worth. The last three rows
+are v3's; off, with the v2 point set, they give protocol v2.
+
+| switch | where | default | TB configs | does |
+|---|---|---|---|---|
+| `wire: fence` | base_model | `backticks` | `fence` | the reference's tool-free rendering, steer, prefill and five stop strings |
+| `server_stop_limit` | base_model | none | none (4 for a server that caps `stop`) | send at most this many stop strings; the rest are still cut client-side |
+| `stream` | base_model | `false` | `true` for servers that ignore `stop` | close the completion at the first stop string; such a server otherwise decodes all 8192 tokens before the command runs |
+| `prefix_transcript` | agent | `live` | `captured` | the candidate reads GLM's recorded transcript; commands still re-run to rebuild the state |
+| `new_session` | agent | `false` | `true` | `setsid -w` per command, so `server &` survives the command that started it |
+| `sandboxed_harness_output` | agent | `false` | `true` | observations as mini_swe_agent_sandboxed_agent reported them, sandbox status text included |
+| `keep_candidate_text` | agent | `false` | `true` | the candidate's own text stays in its turns |
+| `submit_without_running` | agent | `false` | `true` | a command naming the submit sentinel submits without running |
+| `grade_wait_bg_s` | agent | none | `200` | before grading, wait up to 200 s for background work the prefix started to go quiet |
+| `report_agent_sandbox_oom` | agent (base setting) | `false` | `true` | an out-of-memory kill ends the turn as `provider_oom_killed`; with the resources server's `outcome_policy` it scores 0 instead of being retried |
+| `track_git` | agent | `true` | `false` | no harness git commands in the task's sandbox |
+| `prepare_package_sources` | TB 2.1 server | `true` | `false` | no `apt-get update` before the agent |
+| `apply_test_sh_patches` | TB 2.1 server | `true` | `false` | the tests as the reference ran them |
+| `per_test_reward` | TB 2.1 server | `false` | `true` | reward from the row's tests in the CTRF report |
+| `sandbox_config.provider_options.network_policy` | TB 2.1 server | the provider's deny-all egress | `defaultAction: allow` | open egress, as the trajectories were captured and graded: most tasks' `test.sh` installs curl and uv first, and under deny-all no test run writes a report |
+| row `sandbox_resources`, `verifier_timeout_s` | TB 2.1 server | config | from task.toml | each task's own CPU, memory and verifier timeout (most TB 2.1 tasks: 1 CPU, 2 GB) |
+| `PREFIX_PASS_K_TB_POINTS` | prepare script | `v3` | `v3` | **v3:** the point set with the screen's edits applied |
+| `grade_wait_io` | agent | `false` | `true` | **v3:** the grading wait also waits for processes that still read or write |
+| `missing_report_is_failure` | TB 2.1 server | `false` | `true` | **v3:** a test run with no report scores 0 unless the environment stopped it |
+
+**Why the grading wait.** 15 of the 87 TB 2.1 points have a prefix that leaves
+work running in the background (a build, a download, a server warming up).
+Whether it finishes before the tests run used to depend on how long the model
+took to answer, i.e. on the serving stack rather than the checkpoint: on the
+same checkpoint, streamed calls scored 7.7 points lower than calls that decode
+to the cap (95% CI [-14.1, -1.4]) on those 15 points. The wait removes that
+dependence; it is usually about 11 s.
+
+## Protocol v3
+
+v2 is the reference's protocol; porting it surfaced three ways it mismeasures.
+v3 fixes each, and each fix is one switch above.
+
+**1. The point set.** An 8-repeat screen of every point (gold with and without
+the grading wait, contamination with it) flagged points that are free,
+impossible or a measure of the environment, and the parity runs one more
+(`hf-model-inference@t4`). One is moved to its real decisive step and four are
+dropped, `mcmc-sampling-stan` because its candidate position failed the screen
+of the v3 point set:
+
+| point | in v2 | v3 |
+|---|---|---|
+| `rstan-to-pystan@t46` | under the wait the prefix alone passes (contamination 8/8): t42 fixes the crash at the end of the analysis and reruns it, and t43-t46 only wait for it | **moved to t42**: replay 1..42 passes 8/8, replay 1..41 0/8 |
+| `mcmc-sampling-stan@t37` | under the wait the prefix alone passes (contamination 5/8): the background `rstan` install finishes during it, and t37 only runs the sampling | **dropped**: no clean position -- replay 1..31 (the relaunch after the `libgfortran` fix) passes 8/8, but replay 1..30 passes 1 of 16, an earlier background install sometimes completing once the link is fixed |
+| `feal-linear-cryptanalysis@t54` | an attack the prefix left running overwrites the decisive output during the wait: gold 3/8 with it, 8/8 without | **dropped**: moving it only re-times the race |
+| `largest-eigenval@t8` | the target is a speed test: under load GLM's own step passes it 1 of 16 times | **dropped**: it measures the sandbox's CPU |
+| `hf-model-inference@t4` | step T downloads a model within the 30 s command timeout | **dropped**: it measures download speed; the task keeps t8 |
+
+A moved point keeps its target and no-break tests; only the turn the
+candidate takes over at changes, so its id changes (`rstan-to-pystan@t42`).
+
+**2. The grading wait misses I/O-bound work.** The v2 wait ends when processes
+the replay started stop using CPU. A download or an `apt-get install` spends
+almost none, so the wait could end while one was still running, and the tests
+then found dpkg locked and wrote no report: 7 of 24 gold replays of
+`adaptive-rejection-sampler@t8` were masked that way. `grade_wait_io` also
+counts bytes read and written (`/proc/<pid>/io`, sockets included): 1 of 8
+masked. The remaining case is a download that is stalled rather than slow --
+no CPU, no bytes -- which is indistinguishable from an idle process, and stays
+masked as the environment's doing.
+
+**3. A missing test report was never the rollout's fault.** v2 masks every
+test run that writes no report (other than an OOM kill), so failures the
+candidate caused drop out of n and pass@k rises. Across the v2 parity runs
+and screens, 17 test runs wrote no report: 6 on `query-optimize@t6` ran the
+tests into their 1800 s limit, one candidate built a C extension that crashed
+pytest, one overwrote `/usr/bin/python3`, and 9 were the dpkg lock above, most
+of them in gold replays with no candidate at all. `missing_report_is_failure`
+scores a missing report 0 (`failure_kind` `terminal_bench_2_1:tests_timed_out`
+or `terminal_bench_2_1:no_test_report`) unless the environment stopped the
+run: an exception from the test run or the sandbox, or test output showing the
+test script's own downloads failing or dpkg held. Those stay masked as
+`verifier_error`.
+
+The screen also fixes how pass@k is reported: `score_terminal_bench.py`
+reports a k some point has fewer graded rollouts for as insufficient instead of
+estimating pass@min(k, n) under the label pass@k (`--clip-k` estimates it
+anyway, as the reference's tables did).
+
+## Validation of the port (protocol v2, v2 point set)
+
+These checks compare the port with the reference on the reference's own
+protocol and points; they are what established the weak points v3 fixes.
+
+| check | TB 2.1 |
+|---|---|
+| first prompt byte-identical to the reference candidates' | **87/87** |
+| gold check (replay 1..T, one repeat): every row passes | 85/87, both misses explained below |
+| contamination screen (replay 1..T-1): no row passes | 85/87: two v2-inherent points below |
+| 8-repeat screen: points whose gold passes >= 7/8 with the wait and whose prefix alone never passes | 83/87 |
+
+Every row that misbehaves does so in the reference as well: the port
+reproduces the point set, including its weak points. v3 drops or moves the
+ones it can (above); `score_terminal_bench.py --exclude-point` scores without
+others.
+
+| point | what happens | in the reference |
+|---|---|---|
+| `rstan-to-pystan@t46` | the prefix starts the sampling in the background and step T only waits for it; under the grading wait it finishes either way, so the prefix alone passes (contamination 8/8) | v2 arms pass 27-32 of 32; the same checkpoints without the wait, 13-31 |
+| `mcmc-sampling-stan@t37` | the same with a background package build (contamination 6/6) | v2 arms pass 24-30 of 32 |
+| `feal-linear-cryptanalysis@t54` | a background brute-force left by the prefix overwrites the decisive output when it finishes during the wait; gold passes with the wait off | v2 arms pass 0-7 of 32; without the wait, up to 13 |
+| `adaptive-rejection-sampler@t8` | a background `apt-get` download uses little CPU, so the CPU-based wait ends before it; with 32 rows starting at once the tests found dpkg locked (no report, masked); alone it passes. In the 8-repeat screen 7 of 24 rollouts were masked this way | all 32 samples of one arm graded |
+| `largest-eigenval@t8` | the target is a speed test (`test_speedup`): with ~140 sandboxes replaying at once GLM's own step passed it 1 of 16 times in the 8-repeat screen, though it passed the one-repeat gold check | one arm 9/32 |
+| `hf-model-inference@t4` | step T downloads a model within the 30 s timeout: it measures download speed (Gym 16/16 vs reference 9/32 for Qwen) | the same step, slower downloads |
+
+## Parity with the reference (protocol v2)
+
+Same checkpoints, same points, same success rule, compared against the
+reference's own per-sample results. Where a few masked rollouts leave a point
+short of K, both sides use pass@min(k, n) on it, as the reference's tables do
+(`--clip-k`). Each cell is Gym / reference, the difference, and its 95%
+interval from 1,000 paired task-bootstrap resamples. *r* is the correlation of
+the two runs' per-point success rates.
+
+**All 87 points / 65 tasks**
+
+| checkpoint | protocol | K | pass@1 | pass@8 | pass@16 | pass@32 | r |
+|---|---|---|---|---|---|---|---|
+| Qwen3.5-35B-A3B-Base (vLLM) | no wait | 16 / 32 | 34.38 / 32.47, +1.90 [-0.90, +4.92] | 64.36 / 61.95, +2.40 [-0.90, +5.41] | 72.05 / 70.02, +2.03 [-2.35, +5.86] | | 0.943 |
+| DeepSeek-V4-Flash-Base (vLLM) | no wait | 16 / 32 | 27.19 / 23.53, +3.66 [+0.62, +6.85] | 62.06 / 59.21, +2.85 [-1.81, +7.20] | 70.51 / 67.27, +3.24 [-2.58, +8.52] | | 0.903 |
+
+**Without the 15 background points and `hf-model-inference@t4` (71 points / 54 tasks)**
+
+| checkpoint | pass@1 | pass@8 | pass@16 | pass@32 | r |
+|---|---|---|---|---|---|
+| Qwen3.5-35B-A3B-Base | 31.46 / 31.72, -0.26 [-2.43, +1.98] | 61.18 / 60.57, +0.61 [-2.73, +3.66] | 69.75 / 68.54, +1.21 [-3.72, +5.58] | | 0.972 |
+| DeepSeek-V4-Flash-Base | 23.57 / 22.55, +1.02 [-2.00, +4.08] | 57.72 / 57.84, -0.12 [-6.38, +5.43] | 66.05 / 65.85, +0.20 [-6.88, +7.43] | | 0.921 |
+
+**Both checkpoints match the reference.** Away from the
+environment-sensitive points every difference is within about one point and
+every interval contains 0; no single point differs (two-proportion test,
+Bonferroni). On all 87, the excess comes from three points whose outcome
+depends on how fast the sandbox is rather than on the model.
+
+## v3: validation and baselines
+
+**Screen of the v3 point set**, 8 repeats with the v3 config (grading wait on
+CPU and I/O, missing reports scored):
+
+| | TB 2.1 (83 points) |
+|---|---|
+| gold (replay 1..T): passes | 659 of 663 graded; every point at least 7/8 |
+| contamination (replay 1..T-1): passes | 0 of 664 |
+| masked | 1: `adaptive-rejection-sampler@t8`, dpkg held by the prefix's stalled `apt-get` |
+| scored 0 by `missing_report_is_failure` | 0 |
+
+The grading wait reached its 200 s cap on 12 gold rollouts; all but one still
+passed. The exception is `rstan-to-pystan@t42` (7/8 here, 8/8 when screened
+alone), whose rerun of the analysis needs 90-180 s: it is the point closest to
+the cap.
+
+**Baselines on v3**, 16 samples per point, the config as shipped. Scores in %,
+95% intervals from 1,000 task bootstrap resamples. 83 points / 62 tasks.
+
+| checkpoint | pass@1 | pass@8 | pass@16 | masked | scored 0 for a missing report |
+|---|---|---|---|---|---|
+| Qwen3.5-35B-A3B-Base (vLLM) | 33.63 [25.7, 42.0] | 63.38 [53.1, 73.2] | 70.16 [59.1, 80.1] | 0 | 0 |
+| DeepSeek-V4-Flash-Base (vLLM) | 24.60 [17.9, 31.5] | 58.07 [48.2, 67.5] | 68.55 [58.1, 79.0]¹ | 1 | 4 (`query-optimize@t6` x3, `cobol-modernization@t39`: tests timed out) |
+
+¹ A lost sandbox masked one rollout of `code-from-image@t33`, leaving it 15;
+pass@16 uses pass@15 there (`--clip-k`).
+
+On the 82 points v2 and v3 share, the protocol changes move no score beyond
+noise (every pass@1 difference's interval contains 0); the point-set edits
+lower scores by 0.4-2.0 points at pass@1, since what they removed was mostly
+free.

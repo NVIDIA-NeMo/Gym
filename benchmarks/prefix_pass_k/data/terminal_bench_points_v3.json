@@ -1,0 +1,17 @@
+{
+ "_doc": "Point set v3: edits to the inputs' D2 points (points_d2.json), one section per benchmark, applied by that benchmark's prepare script (prepare_terminal_bench_2_1.py) unless PREFIX_PASS_K_TB_POINTS=v2. Each edit comes from the 8-repeat screens (gold with and without the grading wait, contamination with it) or the parity runs; terminal-bench.md has the numbers. A moved point keeps its target and no-break tests.",
+ "terminal_bench_2_1": {
+  "drop": {
+   "feal-linear-cryptanalysis@t54": "an attack the prefix left running in the background overwrites the decisive output when it finishes during the grading wait: gold 3/8 with the wait, 8/8 without; moving the point only re-times the race",
+   "largest-eigenval@t8": "the target is a speed test: under load GLM's own step passes it 1 of 16 times, so the point measures the sandbox's CPU",
+   "hf-model-inference@t4": "step T downloads a model within the 30 s command timeout, so the point measures download speed; the task keeps its t8 point",
+   "mcmc-sampling-stan@t37": "under the grading wait the prefix alone passes (contamination 5/8): the background rstan install finishes during the wait. Its real decisive step has no clean position: replay 1..31 (the relaunch after the libgfortran fix) passes 8/8 but replay 1..30 passes 1 of 16 -- an earlier background install sometimes completes once the link is fixed -- and replay 1..30 fails as a decisive step"
+  },
+  "move": {
+   "rstan-to-pystan@t46": {
+    "turn": 42,
+    "why": "under the grading wait the prefix alone passes (contamination 8/8): t42 fixes the crash at the end of the analysis and reruns it, t43-t46 only wait -- replay 1..42 passes 8/8, replay 1..41 0/8"
+   }
+  }
+ }
+}
