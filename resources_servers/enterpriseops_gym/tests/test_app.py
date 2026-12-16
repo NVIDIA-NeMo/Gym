@@ -430,6 +430,19 @@ def test_a_refused_database_dump_is_a_terminal_422(client, gyms, sandboxes):
     assert sorted(sandboxes["stopped"]) == sorted(spec.metadata["gym_server"] for spec in sandboxes["started"])
 
 
+def test_close_retries_a_failed_stop_without_losing_the_seed_rejection(client, gyms, sandboxes):
+    seed = _seed()
+    gyms["gym-a"].refuse_seed = True
+    sandboxes["failing_stops"].append("gym-a")
+
+    assert _post_seed(client, seed).status_code == 422
+    assert "gym-a" not in sandboxes["stopped"]
+    sandboxes["failing_stops"].clear()
+    close = ResourcesCloseSessionRequest(resources_session_id="session", episode_id=seed.episode_id)
+    assert client.post("/close_session", json=close.model_dump(mode="json")).status_code == 200
+    assert sorted(sandboxes["stopped"]) == sorted(spec.metadata["gym_server"] for spec in sandboxes["started"])
+
+
 def test_a_sandbox_that_cannot_start_fails_the_seed_and_stops_the_others(archive, gyms, sandboxes):
     images = GYM_IMAGES | {"unstartable": GYM_IMAGES["gym-b"]}
     with TestClient(_server(archive, gym_images=images).setup_webserver(), raise_server_exceptions=False) as client:
