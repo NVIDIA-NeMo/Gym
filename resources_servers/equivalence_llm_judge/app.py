@@ -302,9 +302,9 @@ class JudgeEvaluation(BaseModel):
 
     @model_serializer(mode="wrap")
     def _drop_empty_judgement_parsing_issues(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        """Omit empty parsing issues; older rollouts may also lack this field."""
+        """Keep omitted diagnostics on legacy rows distinct from an explicitly clean parse."""
         data = handler(self)
-        if not data.get("judgement_parsing_issues"):
+        if not data.get("judgement_parsing_issues") and "judgement_parsing_issues" not in self.model_fields_set:
             data.pop("judgement_parsing_issues", None)
         return data
 
@@ -753,7 +753,10 @@ class LLMJudgeResourcesServer(SimpleResourcesServer):
                 label, issues = parse(text)
         if label is not None and label == complete_label and "conflicting_verdicts" not in complete_issues:
             record_parsed_judge_verdict()
-        eval_record.verdict_label, eval_record.judgement_parsing_issues = label, issues
+        eval_record.verdict_label = label
+        if issues or cfg.mask_unresolved_judgments:
+            # A missing field tells aggregation to reconstruct the legacy last-block parse.
+            eval_record.judgement_parsing_issues = issues
         return equal_label != not_equal_label and eval_record.verdict_label == equal_label, eval_record
 
     async def aggregate_metrics(self, body: AggregateMetricsRequest) -> AggregateMetrics:

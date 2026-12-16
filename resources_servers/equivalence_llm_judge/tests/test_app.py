@@ -357,6 +357,9 @@ class TestApp:
             assert row["response"] == policy.model_dump(mode="json")
         else:
             assert (result.reward, result.mask_sample) == (expected_reward, False)
+            if strict:
+                metrics = server.compute_metrics([[result.model_dump(mode="json")]])
+                assert "judgement_parsing_issue_rate/no_verdict" not in metrics
         server_mock.post.assert_awaited_once()
 
     @mark.parametrize("case", ["no label", "cut with a label", "swap pass cut"])
