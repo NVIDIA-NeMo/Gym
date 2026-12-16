@@ -651,24 +651,32 @@ class AnthropicConverter:
                 result[field] = value
         return result
 
-    def _responses_usage_to_anthropic(self, usage: Optional[NeMoGymResponseUsage]) -> Dict[str, int]:
+    def _responses_usage_to_anthropic(self, usage: NeMoGymResponseUsage | None) -> dict[str, Any]:
         """Responses usage as an Anthropic usage object.
 
         Responses counts cache reads and writes inside ``input_tokens``; Anthropic reports them apart from it, in
         ``cache_read_input_tokens`` and ``cache_creation_input_tokens``.
+
+        The reasoning count, ``output_tokens_details.reasoning_tokens``, becomes Anthropic's
+        ``output_tokens_details.thinking_tokens``. Both are a part of ``output_tokens``. A count that was not
+        reported is left out.
         """
         if usage is None:
             return {"input_tokens": 0, "output_tokens": 0}
         details = usage.input_tokens_details
         cached = details.cached_tokens if details is not None else None
         written = details.cache_write_tokens if details is not None else None
-        anthropic_usage = {"input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens}
+        anthropic_usage: dict[str, Any] = {"input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens}
         if written is not None:
             anthropic_usage["input_tokens"] = max(anthropic_usage["input_tokens"] - written, 0)
             anthropic_usage["cache_creation_input_tokens"] = written
         if cached is not None:
             anthropic_usage["input_tokens"] = max(anthropic_usage["input_tokens"] - cached, 0)
             anthropic_usage["cache_read_input_tokens"] = cached
+        output_details = usage.output_tokens_details
+        reasoning = output_details.reasoning_tokens if output_details is not None else None
+        if reasoning is not None:
+            anthropic_usage["output_tokens_details"] = {"thinking_tokens": reasoning}
         return anthropic_usage
 
     def _iter_output_dicts(self, response: NeMoGymResponse) -> List[Dict[str, Any]]:
@@ -721,7 +729,11 @@ class AnthropicConverter:
         message_shell["content"] = []
         message_shell["stop_reason"] = None
         if "usage" in anthropic_response:
-            message_shell["usage"] = {**usage, "output_tokens": 0}
+            # The breakdown of the output arrives with the output it is a part of, in message_delta.
+            message_shell["usage"] = {
+                **{key: value for key, value in usage.items() if key != "output_tokens_details"},
+                "output_tokens": 0,
+            }
         yield self._sse_event("message_start", {"type": "message_start", "message": message_shell})
 
         for index, block in enumerate(content):
@@ -735,6 +747,7 @@ class AnthropicConverter:
                 )
             yield self._sse_event("content_block_stop", {"type": "content_block_stop", "index": index})
 
+        delta_usage = {key: usage[key] for key in ("output_tokens", "output_tokens_details") if key in usage}
         yield self._sse_event(
             "message_delta",
             {
@@ -744,7 +757,7 @@ class AnthropicConverter:
                     "stop_sequence": anthropic_response.get("stop_sequence"),
                 },
                 # Preserve missing usage instead of reporting an invented zero.
-                **({"usage": {"output_tokens": usage["output_tokens"]}} if "output_tokens" in usage else {}),
+                **({"usage": delta_usage} if "output_tokens" in usage else {}),
             },
         )
         yield self._sse_event("message_stop", {"type": "message_stop"})
@@ -1008,17 +1021,22 @@ class AnthropicConverter:
 
     def _usage_to_responses_usage(self, usage: Optional[Dict[str, Any]]) -> Optional[NeMoGymResponseUsage]:
         """An Anthropic usage object as Responses usage, whose ``input_tokens`` includes the cache's writes and reads
-        (Anthropic reports them apart from ``input_tokens``) and whose ``cached_tokens`` are the reads."""
+        (Anthropic reports them apart from ``input_tokens``) and whose ``cached_tokens`` are the reads.
+
+        Anthropic's ``output_tokens_details.thinking_tokens`` becomes the reasoning count, which stays None when the
+        usage reports none."""
         if usage is None:
             return None
         read = usage.get("cache_read_input_tokens")
         written = usage.get("cache_creation_input_tokens")
         input_tokens = (usage.get("input_tokens") or 0) + (written or 0) + (read or 0)
         output_tokens = usage.get("output_tokens", 0)
+        output_details = usage.get("output_tokens_details")
+        reasoning = output_details.get("thinking_tokens") if isinstance(output_details, dict) else None
         return NeMoGymResponseUsage(
             input_tokens=input_tokens,
             input_tokens_details=NeMoGymResponseInputTokensDetails(cached_tokens=read, cache_write_tokens=written),
             output_tokens=output_tokens,
-            output_tokens_details=NeMoGymResponseOutputTokensDetails(reasoning_tokens=None),
+            output_tokens_details=NeMoGymResponseOutputTokensDetails(reasoning_tokens=reasoning),
             total_tokens=input_tokens + output_tokens,
         )

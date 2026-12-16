@@ -24,7 +24,7 @@ import json
 import re
 
 import pytest
-from anthropic.types import Message
+from anthropic.types import Message, MessageDeltaUsage
 
 from nemo_gym.core.responses_api_types import (
     NeMoGymResponse,
@@ -1053,6 +1053,81 @@ class TestCacheUsage:
             served_details.cached_tokens,
             served_details.cache_write_tokens,
         )
+
+
+class TestReasoningUsage:
+    """Responses names the reasoning part of the output ``reasoning_tokens``; Anthropic names it ``thinking_tokens``."""
+
+    def _response(self, reasoning_tokens: int | None) -> NeMoGymResponse:
+        response = _converter().anthropic_to_responses(
+            {
+                "content": [{"type": "text", "text": "x"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+            request_body=NeMoGymResponseCreateParamsNonStreaming(input="hi"),
+            model="m",
+        )
+        response.usage = NeMoGymResponseUsage(
+            input_tokens=100,
+            input_tokens_details=NeMoGymResponseInputTokensDetails(cached_tokens=None),
+            output_tokens=50,
+            output_tokens_details=NeMoGymResponseOutputTokensDetails(reasoning_tokens=reasoning_tokens),
+            total_tokens=150,
+        )
+        return response
+
+    def _stream_usage(self, anthropic_response: dict) -> tuple[dict, dict]:
+        events = [
+            json.loads(line.split("data: ", 1)[1])
+            for line in _converter().anthropic_response_to_sse(anthropic_response)
+            if "data: " in line
+        ]
+        start = next(event for event in events if event["type"] == "message_start")
+        delta = next(event for event in events if event["type"] == "message_delta")
+        return start["message"]["usage"], delta["usage"]
+
+    # A reported zero is a count too, and stays apart from a count that was not reported.
+    @pytest.mark.parametrize("count", [30, 0])
+    def test_responses_reasoning_count_becomes_anthropic_thinking_tokens(self, count: int) -> None:
+        out = _converter().responses_to_anthropic_response(self._response(count), model="m")
+        assert out["usage"] == {
+            "input_tokens": 100,
+            "output_tokens": 50,
+            "output_tokens_details": {"thinking_tokens": count},
+        }
+        assert Message.model_validate(out).usage.output_tokens_details.thinking_tokens == count
+
+    def test_streamed_thinking_tokens_arrive_with_the_output_they_are_a_part_of(self) -> None:
+        out = _converter().responses_to_anthropic_response(self._response(30), model="m")
+        start_usage, delta_usage = self._stream_usage(out)
+        # message_start reports no output yet, so it carries no part of the output either.
+        assert start_usage == {"input_tokens": 100, "output_tokens": 0}
+        assert delta_usage == {"output_tokens": 50, "output_tokens_details": {"thinking_tokens": 30}}
+        assert MessageDeltaUsage.model_validate(delta_usage).output_tokens_details.thinking_tokens == 30
+
+    def test_responses_usage_without_a_reasoning_count_has_no_thinking_tokens(self) -> None:
+        out = _converter().responses_to_anthropic_response(self._response(None), model="m")
+        assert out["usage"] == {"input_tokens": 100, "output_tokens": 50}
+        start_usage, delta_usage = self._stream_usage(out)
+        assert start_usage == {"input_tokens": 100, "output_tokens": 0}
+        assert delta_usage == {"output_tokens": 50}
+
+    @pytest.mark.parametrize(
+        ("details", "reasoning_tokens"),
+        [
+            ({"output_tokens_details": {"thinking_tokens": 30}}, 30),
+            ({"output_tokens_details": None}, None),
+            ({}, None),
+        ],
+    )
+    def test_anthropic_thinking_tokens_become_the_responses_reasoning_count(
+        self, details: dict, reasoning_tokens: int | None
+    ) -> None:
+        usage = _converter()._usage_to_responses_usage({"input_tokens": 100, "output_tokens": 50, **details})
+        assert usage.output_tokens_details.reasoning_tokens == reasoning_tokens
+        # The reasoning is a part of the output, so it changes neither the output nor the total.
+        assert (usage.output_tokens, usage.total_tokens) == (50, 150)
 
 
 @pytest.mark.parametrize("count", [None, 0, 7])
