@@ -146,6 +146,10 @@ class HermesSandboxSession(AgentSessionState):
     conversation: list[dict[str, JsonValue]] | None = None
     system_message: str | None = None
     activation_id: int | None = None
+    # The session ID every activation's Hermes process runs under, fixed at seed for a continued session.
+    harness_session_id: str | None = None
+    # This activation's own observations, which its response carries.
+    activation_observations: AgentObservationBundle | None = None
     # Whether the current activation's observations are already in ``observations``.
     activation_recorded: bool = False
 
@@ -157,6 +161,7 @@ class HermesSandboxSession(AgentSessionState):
         """
         self.activation_id = activation_id
         self.activation_recorded = False
+        self.activation_observations = None
         if activation_id == 1:
             return
         self.runtime_info = None

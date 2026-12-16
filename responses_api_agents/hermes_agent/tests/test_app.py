@@ -472,6 +472,7 @@ class TestSanity:
             state=HermesSandboxSession(
                 request=seed,
                 session=SandboxSession(sandbox=sandbox, workdir=None, session_dir="/session", harness="Hermes"),
+                harness_session_id="hermes-session" if continuation is not None else None,
             ),
             episode_id=seed.episode_id,
         )
@@ -914,6 +915,160 @@ class TestSanity:
             self._activation(request, 2), NeMoGymResponseCreateParamsNonStreaming(input="next")
         )
         assert response.metadata["activation_id"] == "2"
+
+    @staticmethod
+    def _root_records(response: NeMoGymResponse) -> list[dict]:
+        records = response.model_dump()["_ng_agent_observations"]["records"]
+        return [r for r in records if r["kind"] == "agent_invocation" and not r.get("parent_invocation_id")]
+
+    async def test_each_activation_reports_the_session_and_its_own_records(self, monkeypatch) -> None:
+        """What a multi-turn environment reads between turns: one session ID, and each turn's records on its reply."""
+        sandbox = self._ContinuedSandbox()
+        hermes, request, seed = self._sandbox_session(
+            monkeypatch, sandbox, continuation=AgentContinuationRequirements()
+        )
+
+        first = await hermes.responses(
+            self._activation(request, 1), NeMoGymResponseCreateParamsNonStreaming(input="create notes.txt")
+        )
+        second = await hermes.responses(
+            self._activation(request, 2), NeMoGymResponseCreateParamsNonStreaming(input="append a line to it")
+        )
+
+        # Every activation's Hermes process runs under the session ID fixed at seed, and its reply names it.
+        inputs = [json.loads(sandbox.uploaded[f"/session/{part}input.json"]) for part in ("", "activation-2/")]
+        assert [runner_input["harness_session_id"] for runner_input in inputs] == ["hermes-session"] * 2
+        assert [runner_input["hermes_home"] for runner_input in inputs] == ["/session/hermes-home"] * 2
+        assert [r.metadata["harness_session_id"] for r in (first, second)] == ["hermes-session"] * 2
+        # Each reply carries its own activation's records, not the session's so far.
+        for index, response in enumerate((first, second), start=1):
+            roots = self._root_records(response)
+            assert [(r["activation_id"], r["harness_session_id"], r["status"]) for r in roots] == [
+                (index, "hermes-session", "completed")
+            ]
+        replay = await hermes.responses(
+            self._activation(request, 2), NeMoGymResponseCreateParamsNonStreaming(input="append a line to it")
+        )
+        assert self._root_records(replay) == self._root_records(second)
+
+        closed = await hermes.close_agent_session(
+            request, AgentCloseSessionRequest(agent_session_id="session", episode_id=seed.episode_id)
+        )
+        assert closed.cleanup_confirmed is True
+        roots = [r for r in closed.agent_observations.records if r.kind == "agent_invocation"]
+        assert [(r.activation_id, r.harness_session_id) for r in roots] == [
+            (1, "hermes-session"),
+            (2, "hermes-session"),
+        ]
+
+    async def test_a_session_without_continuation_reports_no_session_id(self, monkeypatch) -> None:
+        sandbox = self._ContinuedSandbox()
+        hermes, request, seed = self._sandbox_session(monkeypatch, sandbox)
+        sandbox.uploaded["/session/input.json"] = ""
+
+        async def upload(local_path, remote_path) -> None:
+            payload = json.loads(Path(local_path).read_text()) if remote_path.endswith("input.json") else {}
+            sandbox.uploaded[remote_path] = json.dumps({"invocation_id": "root", **payload})
+
+        sandbox.upload = upload
+        response = await hermes.responses(request, NeMoGymResponseCreateParamsNonStreaming(input="fix bug"))
+
+        assert "harness_session_id" not in json.loads(sandbox.uploaded["/session/input.json"])
+        assert "harness_session_id" not in response.metadata and "activation_id" not in response.metadata
+        closed = await hermes.close_agent_session(
+            request, AgentCloseSessionRequest(agent_session_id="session", episode_id=seed.episode_id)
+        )
+        assert closed.cleanup_confirmed is None
+        assert all(
+            r.harness_session_id is None for r in closed.agent_observations.records if r.kind == "agent_invocation"
+        )
+
+    async def test_an_activation_whose_budget_ends_before_hermes_starts_is_incomplete(self, monkeypatch) -> None:
+        sandbox = self._ContinuedSandbox()
+        hermes, request, seed = self._sandbox_session(
+            monkeypatch, sandbox, continuation=AgentContinuationRequirements()
+        )
+        await hermes.responses(
+            self._activation(request, 1), NeMoGymResponseCreateParamsNonStreaming(input="create notes.txt")
+        )
+
+        # The caller sends what is left of its own budget, which can be less than a launch takes.
+        late = await hermes.responses(
+            self._activation(request, 2),
+            NeMoGymResponseCreateParamsNonStreaming(input="now rename it", metadata={"agent_timeout_sec": "0.001"}),
+        )
+
+        assert (late.status, late.output, late.error) == ("incomplete", [], None)
+        assert late.metadata["activation_id"] == "2" and late.metadata["harness_session_id"] == "hermes-session"
+        assert json.loads(late.metadata["ng_agent_outcome"]) == {"failure_kind": "agent_timeout"}
+        assert [
+            (r["activation_id"], r["harness_session_id"], r["status"], r["error_type"])
+            for r in self._root_records(late)
+        ] == [(2, "hermes-session", "incomplete", "timeout")]
+        assert sandbox.outputs_read == 1
+
+        # The session can still continue, and Hermes then answers the message it never saw.
+        third = await hermes.responses(
+            self._activation(request, 3), NeMoGymResponseCreateParamsNonStreaming(input="and add a line")
+        )
+        assert third.status == "completed"
+        history = json.loads(sandbox.uploaded["/session/activation-3/input.json"])["history"]
+        assert [m["content"] for m in history if m["role"] == "user"] == ["create notes.txt", "now rename it"]
+        closed = await hermes.close_agent_session(
+            request, AgentCloseSessionRequest(agent_session_id="session", episode_id=seed.episode_id)
+        )
+        roots = [r for r in closed.agent_observations.records if r.kind == "agent_invocation"]
+        assert [(r.activation_id, r.status) for r in roots] == [(1, "completed"), (2, "incomplete"), (3, "completed")]
+
+    async def test_close_reports_the_activation_it_stopped(self, monkeypatch) -> None:
+        """A caller that closes at its own deadline needs the stopped activation's record and its session ID."""
+
+        class _Sandbox:
+            def __init__(self) -> None:
+                self.commands: list[str] = []
+                self.runner_started = asyncio.Event()
+
+            async def upload(self, *_args) -> None:
+                pass
+
+            async def disconnect(self, **_) -> None:
+                pass
+
+            async def download(self, remote_path, local_path) -> None:
+                raise FileNotFoundError("worker was interrupted")
+
+            async def exec(
+                self, command, *, cwd=None, env=None, timeout_s=180, user=None, preserve_background_services=False
+            ) -> SandboxExecResult:
+                self.commands.append(command)
+                if "supervisor.pid" in command and "exec " in command:
+                    self.runner_started.set()
+                    await asyncio.Event().wait()
+                return SandboxExecResult(stdout="", stderr="", return_code=0)
+
+        sandbox = _Sandbox()
+        hermes, request, seed = self._sandbox_session(
+            monkeypatch, sandbox, continuation=AgentContinuationRequirements()
+        )
+        activation = asyncio.create_task(
+            hermes.responses(self._activation(request, 1), NeMoGymResponseCreateParamsNonStreaming(input="fix bug"))
+        )
+        await asyncio.wait_for(sandbox.runner_started.wait(), timeout=5)
+
+        closed = await asyncio.wait_for(
+            hermes.close_agent_session(
+                request, AgentCloseSessionRequest(agent_session_id="session", episode_id=seed.episode_id)
+            ),
+            timeout=5,
+        )
+
+        assert closed.cleanup_confirmed is True
+        roots = [r for r in closed.agent_observations.records if r.kind == "agent_invocation"]
+        assert [(r.activation_id, r.harness_session_id, r.status, r.error_type) for r in roots] == [
+            (1, "hermes-session", "incomplete", "cancelled")
+        ]
+        with pytest.raises((asyncio.CancelledError, Exception)):
+            await activation
 
     def test_continuation_capability_covers_what_harbor_requires(self) -> None:
         hermes = HermesAgent(config=_config(), server_client=MagicMock(spec=ServerClient))

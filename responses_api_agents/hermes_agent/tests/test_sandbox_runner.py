@@ -903,8 +903,10 @@ def test_a_later_activation_resumes_the_conversation_the_first_left(tmp_path, re
     first_session, second_session = tmp_path / "activation-1", tmp_path / "activation-2"
     first_session.mkdir()
     second_session.mkdir()
+    # Both activations run under the session's ID and in its one Hermes home, as the Agent Server sets them.
+    session = {"harness_session_id": "hermes-session", "hermes_home": str(tmp_path / "hermes-home")}
     with _ModelServer(answers) as model:
-        first = _run(_payload(model.base_url, max_turns=3, user_message="create notes.txt"), first_session)
+        first = _run(_payload(model.base_url, max_turns=3, user_message="create notes.txt", **session), first_session)
         second = _run(
             _payload(
                 model.base_url,
@@ -912,6 +914,7 @@ def test_a_later_activation_resumes_the_conversation_the_first_left(tmp_path, re
                 user_message="append a line",
                 history=first["conversation"],
                 invocation_id="activation-2",
+                **session,
             ),
             second_session,
         )
@@ -924,6 +927,10 @@ def test_a_later_activation_resumes_the_conversation_the_first_left(tmp_path, re
     # As within one activation, only the latest assistant message echoes its sampled tokens.
     assert {key: resumed[3].get(key) for key in last_bundle} == last_bundle
     assert not any(key in resumed[1] for key in bundle)
+    # The system prompt Hermes builds is the same in both processes, so the resumed prompt keeps its prefix.
+    systems = [[m["content"] for m in request["messages"] if m["role"] == "system"] for request in model.requests]
+    assert systems[2] == systems[0] and systems[0]
+    assert (tmp_path / "hermes-home" / "config.yaml").is_file()
     assert resumed[-1]["content"] == "append a line"
     assert [headers.get("x-session-id") for headers in model.request_headers] == ["root", "root", "activation-2"]
     assert [i["invocation_id"] for i in second["observations"]["invocations"]] == ["activation-2"]

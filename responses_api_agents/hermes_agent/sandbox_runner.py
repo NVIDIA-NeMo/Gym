@@ -60,7 +60,9 @@ def _connect_mcp_servers(required: list[str]) -> None:
 def _run(payload: dict[str, Any], session_dir: Path, *, output_path: Path | None = None) -> dict[str, Any]:
     # Hermes reads .env/config and caches state paths at import time. Configure its session home before any
     # harness imports, including sibling modules that may import Hermes transitively; preserve the task's HOME.
-    hermes_home = session_dir / "hermes-home"
+    # A continued session keeps one Hermes home for all its activations: Hermes names it in its system prompt, so
+    # a home per activation would change the prompt each activation resumes with.
+    hermes_home = Path(payload["hermes_home"]) if payload.get("hermes_home") else session_dir / "hermes-home"
     hermes_home.mkdir(parents=True, exist_ok=True)
     import hermes_yaml as yaml
 
@@ -123,6 +125,8 @@ def _run(payload: dict[str, Any], session_dir: Path, *, output_path: Path | None
             skip_context_files=True,
             skip_memory=True,
             save_trajectories=False,
+            # A continued session runs every activation's process under the session ID fixed at seed.
+            **({"session_id": payload["harness_session_id"]} if payload.get("harness_session_id") else {}),
         )
     configure_model_calls(
         agent,

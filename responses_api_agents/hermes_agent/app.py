@@ -290,6 +290,13 @@ def _resumable_conversation(messages: object) -> list[dict[str, Any]]:
     return [message for message in messages or [] if isinstance(message, dict)]
 
 
+def _with_root_invocation(observations: AgentObservationBundle, root: AgentInvocation) -> AgentObservationBundle:
+    """``observations`` with ``root`` added when they hold no record of that invocation."""
+    if any(isinstance(r, AgentInvocation) and r.invocation_id == root.invocation_id for r in observations.records):
+        return observations
+    return AgentObservationBundle(source="hermes", records=[root, *observations.records], gaps=observations.gaps)
+
+
 def _merge_observations(
     previous: AgentObservationBundle | None, current: AgentObservationBundle
 ) -> AgentObservationBundle:
@@ -533,7 +540,9 @@ class HermesAgent(SimpleResponsesAPIAgent):
             source="hermes", gaps=[ObservationGap(code="observation_capture_failed")]
         )
         return AgentCloseSessionResponse(
-            agent_session_id=state.request.agent_session_id, agent_observations=observations
+            agent_session_id=state.request.agent_session_id,
+            agent_observations=observations,
+            cleanup_confirmed=state.session.cleanup_confirmed if state.request.continuation is not None else None,
         )
 
     def _record_unreported_activation(self, state: HermesSandboxSession) -> None:
@@ -551,6 +560,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
                 runtime_info=state.runtime_info,
                 root_invocation_id=root_invocation_id,
                 activation_id=state.activation_id if continuation else None,
+                harness_session_id=state.harness_session_id,
                 # The conversation is updated only with a response, so it is still the one this activation resumed.
                 resumed_messages=len(state.conversation or []) if (state.activation_id or 1) > 1 else 0,
             )
@@ -561,6 +571,18 @@ class HermesAgent(SimpleResponsesAPIAgent):
             )
         else:
             return
+        if continuation and state.activation_id is not None:
+            # A caller that closes the session at its deadline reads how the activation it cut ended.
+            observations = _with_root_invocation(
+                observations,
+                AgentInvocation(
+                    invocation_id=root_invocation_id,
+                    activation_id=state.activation_id,
+                    harness_session_id=state.harness_session_id,
+                    status="incomplete" if state.session.cleanup_confirmed else "unknown",
+                    error_type="cancelled" if state.session.cleanup_confirmed else None,
+                ),
+            )
         state.observations = _merge_observations(state.observations, observations)
         state.activation_recorded = True
 
@@ -594,7 +616,9 @@ class HermesAgent(SimpleResponsesAPIAgent):
         """Run one activation of a continued session: Hermes resumes the conversation the last activation left.
 
         ``metadata.agent_timeout_sec`` bounds the activation, including its wait for a concurrency slot and the
-        preparation of its directory.
+        preparation of its directory. An activation whose budget ends before Hermes starts answers ``incomplete``
+        with no output, and the session can still be continued. The response carries the activation's own
+        observations and the session's ``harness_session_id``.
         """
         if not isinstance(state, HermesSandboxSession):
             raise TypeError("Expected Hermes agent session state")
@@ -604,14 +628,18 @@ class HermesAgent(SimpleResponsesAPIAgent):
         if state.activation_request is None:
             state.activation_request = body.model_copy(deep=True)
         timeout = self._agent_timeout_sec(body)
-        deadline = monotonic() + timeout
-        async with asyncio.timeout(timeout):
-            await self.sem.acquire()
+        started = monotonic()
+        deadline = started + timeout
+        prepared = False
+        acquired = False
         try:
-            async with asyncio.timeout(max(0.0, deadline - monotonic())):
+            async with asyncio.timeout(timeout):
+                await self.sem.acquire()
+                acquired = True
                 await state.prepare_activation(
                     activation_id, timeout=min(timeout, self.config.session_close_timeout_seconds)
                 )
+                prepared = True
             episode = await self._run_sandbox_episode(
                 body=body,
                 agent_session_id=state.request.agent_session_id,
@@ -619,13 +647,81 @@ class HermesAgent(SimpleResponsesAPIAgent):
                 activation_id=activation_id,
                 timeout=max(0.0, deadline - monotonic()),
             )
+        except TimeoutError:
+            if (prepared and state.session.launch_started) or monotonic() < deadline:
+                raise
+            episode = self._unstarted_activation(state, body, activation_id=activation_id, started=started)
         finally:
-            self.sem.release()
+            if acquired:
+                self.sem.release()
+        state.activation_observations = episode.observations
         state.observations = _merge_observations(state.observations, episode.observations)
         state.activation_recorded = True
         response = episode.response
-        response.metadata = {**(response.metadata or {}), "activation_id": str(activation_id)}
-        return response
+        response.metadata = {
+            **(response.metadata or {}),
+            "activation_id": str(activation_id),
+            "harness_session_id": state.harness_session_id or "",
+        }
+        return response.model_copy(update={_INTERNAL_OBSERVATIONS_KEY: episode.observations.model_dump(mode="json")})
+
+    def _unstarted_activation(
+        self,
+        state: HermesSandboxSession,
+        body: NeMoGymResponseCreateParamsNonStreaming,
+        *,
+        activation_id: int,
+        started: float,
+    ) -> AgentEpisode:
+        """The reply of an activation whose time budget ended before Hermes started.
+
+        The session keeps the conversation it had, with this activation's user message, so the next activation
+        answers it.
+        """
+        timeout = self._agent_timeout_sec(body)
+        state.activation_id = activation_id
+        params = self._conversation_params(body)
+        if activation_id == 1:
+            state.system_message = params["system_message"]
+        state.conversation = _resumable_conversation(
+            [*(state.conversation or []), *params["history"], {"role": "user", "content": params["user_message"]}]
+        )
+        result = {"completed": False, "interrupted": True, "stop_reason": "wall_time", "messages": []}
+        response = NeMoGymResponse(
+            id=f"resp_{uuid4().hex}",
+            created_at=int(time()),
+            model=self._model_name(),
+            object="response",
+            output=[],
+            status="incomplete",
+            metadata={
+                "interrupted": "true",
+                "stop_reason": "wall_time",
+                "hermes_error_type": "TimeoutError",
+                "harness_execution": "sandbox",
+                AGENT_TIMEOUT_METADATA_KEY: str(timeout),
+            },
+            tool_choice=body.tool_choice,
+            tools=body.tools,
+            parallel_tool_calls=body.parallel_tool_calls,
+        )
+        return AgentEpisode(
+            response=self.report_outcome(response, result),
+            observations=AgentObservationBundle(
+                source="hermes",
+                records=[
+                    AgentInvocation(
+                        invocation_id=_activation_invocation_id(activation_id),
+                        activation_id=activation_id,
+                        harness_session_id=state.harness_session_id,
+                        status="incomplete",
+                        stop_reason="wall_time",
+                        error_type="timeout",
+                        duration_ms=(monotonic() - started) * 1000,
+                    )
+                ],
+            ),
+        )
 
     def _ensure_sigterm_handler(self) -> None:
         """Install exactly one SIGTERM handler on the event loop that interrupts *every* in-flight
@@ -777,6 +873,8 @@ class HermesAgent(SimpleResponsesAPIAgent):
                 owns_sandbox=owns_sandbox,
                 harness="Hermes",
             ),
+            # Each activation is a new Hermes process; all of them run under this one Hermes session ID.
+            harness_session_id=uuid4().hex if body.continuation is not None else None,
         )
         try:
             await state.install_runtime(install_timeout=self.config.sandbox_install_timeout_seconds)
@@ -805,6 +903,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
         activation_id: int | None = None,
         duration_ms: float | None = None,
         resumed_messages: int = 0,
+        harness_session_id: str | None = None,
     ) -> AgentObservationBundle:
         """Validate the runner's observations. In a continued session they are one activation's, tagged with it.
 
@@ -824,6 +923,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
                         AgentInvocation(
                             invocation_id=invocation_id,
                             activation_id=activation_id,
+                            harness_session_id=harness_session_id if invocation_id == root_invocation_id else None,
                             duration_ms=duration_ms if invocation_id == root_invocation_id else None,
                             parent_invocation_id=raw_invocation.get("parent_invocation_id"),
                             spawned_by_tool_call_id=raw_invocation.get("spawned_by_tool_call_id"),
@@ -886,6 +986,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
             AgentInvocation(
                 invocation_id=root_invocation_id,
                 activation_id=activation_id,
+                harness_session_id=harness_session_id,
                 duration_ms=duration_ms,
                 status="incomplete" if context_limited else invocation_status,
                 stop_reason="context_limit" if context_limited else result.get("stop_reason"),
@@ -974,6 +1075,8 @@ class HermesAgent(SimpleResponsesAPIAgent):
         if activation_id is not None:
             root_invocation_id = _activation_invocation_id(activation_id)
             payload["invocation_id"] = root_invocation_id
+            payload["harness_session_id"] = state.harness_session_id
+            payload["hermes_home"] = f"{state.session.root_dir}/hermes-home"
             if activation_id == 1:
                 state.system_message = payload["system_message"]
             elif state.conversation is None:
@@ -1025,8 +1128,13 @@ class HermesAgent(SimpleResponsesAPIAgent):
         if timed_out:
             result = {**result, "completed": False, "interrupted": True, "stop_reason": "wall_time"}
         if activation_id is not None:
-            # A timed-out runner saved only its exported messages, which hold the same turns uncompacted.
-            state.conversation = _resumable_conversation(output.get("conversation") or result.get("messages"))
+            # A timed-out runner saved only its exported messages, which hold the same turns uncompacted. A process
+            # that ended without output left neither: the session keeps what it resumed, with this activation's input.
+            state.conversation = _resumable_conversation(
+                output.get("conversation")
+                or result.get("messages")
+                or [*payload["history"], {"role": "user", "content": payload["user_message"]}]
+            )
         runtime = state.runtime_info
         response = self._response_from_result(
             body=body,
@@ -1068,6 +1176,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
                 activation_id=activation_id,
                 duration_ms=(monotonic() - started) * 1000 if activation_id is not None else None,
                 resumed_messages=resumed_messages,
+                harness_session_id=state.harness_session_id if activation_id is not None else None,
             ),
         )
 
