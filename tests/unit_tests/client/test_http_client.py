@@ -32,6 +32,7 @@ import asyncio
 import json
 import logging
 import multiprocessing
+import pickle
 import socket
 import subprocess
 import sys
@@ -55,6 +56,7 @@ from aiohttp import (
     TCPConnector,
     web,
 )
+from aiohttp.test_utils import TestServer
 from multidict import CIMultiDict, CIMultiDictProxy
 from omegaconf import DictConfig
 from pydantic import ValidationError
@@ -663,15 +665,21 @@ class TestHTTPClient:
                     ("x-request-id", "request-123"),
                     ("Retry-After", "10"),
                     ("retry-after", "20"),
-                    ("Set-Cookie", "session=abc"),
-                    ("Set-Cookie", "preferences=dark"),
+                    ("X-Forwarded-For", "10.0.0.1"),
+                    ("X-Forwarded-For", "10.0.0.2"),
                 ]
             )
         )
+        request_headers = CIMultiDict(headers)
+        request_headers.add("X-Api-Key", "fake-first-request-credential")
+        request_headers.add("x-api-key", "fake-second-request-credential")
+        response_headers = CIMultiDict(headers)
+        response_headers.add("Set-Cookie", "session=abc")
+        response_headers.add("Set-Cookie", "preferences=dark")
         request_info = RequestInfo(
             url=URL("http://resources-server.test/verify"),
             method="POST",
-            headers=headers,
+            headers=CIMultiDictProxy(request_headers),
             real_url=URL("http://resources-server.test/verify"),
         )
         original_error = ClientResponseError(
@@ -679,7 +687,7 @@ class TestHTTPClient:
             history=(),
             status=500,
             message="verifier failed",
-            headers=headers,
+            headers=CIMultiDictProxy(response_headers),
         )
         response = MagicMock()
         response.ok = False
@@ -706,9 +714,11 @@ class TestHTTPClient:
         assert isinstance(restored_error.request_info.headers, CIMultiDict)
         assert restored_error.request_info.headers["X-REQUEST-ID"] == "request-123"
         assert restored_error.request_info.headers.getall("RETRY-AFTER") == ["10", "20"]
-        assert restored_error.request_info.headers.getall("set-cookie") == ["session=abc", "preferences=dark"]
+        assert restored_error.request_info.headers.getall("x-forwarded-for") == ["10.0.0.1", "10.0.0.2"]
+        assert restored_error.request_info.headers.getall("x-api-key") == ["****", "****"]
         assert isinstance(restored_error.headers, CIMultiDict)
         assert restored_error.headers.getall("retry-after") == ["10", "20"]
+        assert restored_error.headers.getall("X-FORWARDED-FOR") == ["10.0.0.1", "10.0.0.2"]
         assert restored_error.headers.getall("SET-COOKIE") == ["session=abc", "preferences=dark"]
 
     async def test_raise_for_status_accepts_prefetched_content(self) -> None:
@@ -763,6 +773,44 @@ class TestHTTPClient:
         printed = capsys.readouterr().out
         assert api_key not in printed
         assert "Request info: POST http://model.test/v1/chat/completions\n" in printed
+
+    @mark.parametrize("status", [401, 500])
+    async def test_raise_for_status_error_omits_request_credential_headers(
+        self, status: int, caplog: LogCaptureFixture
+    ) -> None:
+        api_key = "sk-FAKE-CANARY-7731"  # pragma: allowlist secret
+
+        async def handler(_request: web.Request) -> web.Response:
+            return web.Response(status=status, reason="Fake Failure", text="denied")
+
+        app = web.Application()
+        app.router.add_post("/v1/responses", handler)
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "x-api-key": api_key,
+            "x-goog-api-key": api_key,
+            "x-my-service-token": api_key,
+            "Content-Type": "application/json",
+            "X-Request-Id": "request-123",
+        }
+        with caplog.at_level(logging.DEBUG):
+            async with TestServer(app) as server, ClientSession() as session:
+                url = str(server.make_url("/v1/responses"))
+                async with session.post(url, headers=headers) as response:
+                    with raises(ClientResponseError) as exc_info:
+                        await raise_for_status(response)
+
+        error = exc_info.value
+        payload = pickle.dumps(error)
+        assert api_key.encode() not in payload
+        restored = pickle.loads(payload)
+        for rendered in (repr(error), str(error), repr(restored), caplog.text):
+            assert api_key not in rendered
+        assert str(error) == f"{status}, message='Fake Failure', url='{url}'"
+        assert error.request_info.method == "POST"
+        assert error.request_info.headers["x-goog-api-key"] == "****"
+        assert error.request_info.headers["x-request-id"] == "request-123"
+        assert error.request_info.headers["content-type"] == "application/json"
 
     def test_global_aiohttp_client_request_debug_enabled(self, monkeypatch: MonkeyPatch) -> None:
         monkeypatch.setattr("nemo_gym.client.http_client._GLOBAL_AIOHTTP_CLIENT_REQUEST_DEBUG", False)

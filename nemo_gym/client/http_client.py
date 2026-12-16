@@ -46,6 +46,7 @@ from nemo_gym.config.global_config import (
     get_global_config_dict,
     maybe_get_global_config_dict,
 )
+from nemo_gym.config.secret_utils import MASKED_VALUE, looks_like_secret_key
 from nemo_gym.core.episode_context import (
     current_rollout_id,
 )
@@ -936,7 +937,10 @@ Response content: {content}""")
             e.request_info = _PickleSafeRequestInfo(
                 url=str(request_info.url),
                 method=request_info.method,
-                headers=CIMultiDict(request_info.headers),
+                headers=CIMultiDict(
+                    (name, MASKED_VALUE if looks_like_secret_key(name) else value)
+                    for name, value in request_info.headers.items()
+                ),
                 real_url=str(request_info.real_url),
             )
             e.history = ()
