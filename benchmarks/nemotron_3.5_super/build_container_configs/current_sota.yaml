@@ -33,9 +33,14 @@ gym:
 
 vllm:
   repo: https://github.com/bxyu-nvidia/vllm.git
-  branch: bxyu/v0.32.0-dwdpnvfp4-rlrefit
+  branch: bxyu/v0.32.0-nt4-optim
   version: "0.32.0"
   precompiled_wheel_commit: v0.32.0
+  precompiled_wheel_sha: 5df63a7203cdb9328d824a27b682e77c7b9928be
+  dependency_excludes:
+    - flashinfer-python
+    - flashinfer-cubin
+    - flashinfer-jit-cache
 
 vllm_router:
   repo: https://github.com/bxyu-nvidia/router
@@ -43,16 +48,17 @@ vllm_router:
   cpus_per_task: 16
 
 mooncake:
-    repo: https://github.com/bxyu-nvidia/Mooncake.git
-    branch: bxyu/v0.3.13.post1-rl
-    cpus_per_task: 96
-    build_parallel_level: 96
+  repo: https://github.com/bxyu-nvidia/Mooncake.git
+  branch: bxyu/v0.3.13.post1-rl
+  cpus_per_task: 96
+  build_parallel_level: 96
 
 flashinfer:
   repo: https://github.com/bxyu-nvidia/flashinfer
-  branch: bxyu/v0.7.0.post1-dwdpnvfp4-optim
+  branch: bxyu/v0.7.0.post1-nt4-optim
   invalidate_modules:
-  - trtllm_gen_routing
+    - trtllm_gen_routing
+    - "fused_moe_trtllm_sm100*"
   cpus_per_task: 128
 
 shared_run_warmup_env_vars:

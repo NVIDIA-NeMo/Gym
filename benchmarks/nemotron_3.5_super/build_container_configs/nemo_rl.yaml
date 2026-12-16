@@ -17,12 +17,6 @@ python_executable: /opt/ray_venvs/nemo_rl.models.generation.vllm.vllm_worker_asy
 gym: null
 
 vllm:
-  branch: bxyu/v0.32.0-nt4-optim
-  dependency_excludes:
-  - flashinfer-python
-  - flashinfer-cubin
-  - flashinfer-jit-cache
-
   # Match the trainer's NCCL runtime and refit bindings (NeMo RL uv.lock).
   # vLLM's torch dependencies otherwise replace NCCL with 2.29.7.
   dependency_overrides:
