@@ -45,13 +45,15 @@ Partial credit does not count as a terminal win for binary task success.
 | --- | --- |
 | Minesweeper | Safe cells revealed after the initial free reveal |
 | PegJump | Pegs removed out of 13 |
-| RushHour | Red car column divided by the exit column |
+| RushHour | Fraction of the initial distance to the exit covered by the red car |
 | TowerOfHanoiMultiTurn | Disks in the correct stack from the bottom of tower C |
 | WordSearch | Target words found |
 
-Episodes with no valid moves in these games score zero, including RushHour
-boards whose red car starts partway across the board. Other provider-reported
-invalid actions retain the simulator's feedback and scoring.
+RushHour uses the same net progress rule at cutoff and provider termination.
+Starting in column 1 with the exit in column 4, advancing to column 2 earns
+1/3. Staying put, moving another car alone or falling behind the start earns
+zero. Reaching the exit earns 1. Other games keep the simulator's terminal
+grade, including wins in a submission with a trailing invalid move.
 
 Unexpected step, rendering, or
 success-contract errors, and nonfinite rewards, end the episode and return a

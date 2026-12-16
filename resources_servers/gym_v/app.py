@@ -114,7 +114,16 @@ class _SessionOperation:
     discard_reward_requested: bool = False
     horizon_terminated: bool = False
     completion_finalized: bool = False
-    has_valid_move: bool = False
+    rushhour_start: float | None = None
+
+    def progress_reward(self, fraction: float) -> float:
+        """RushHour may start partway to the exit. Only pay for net progress."""
+        start = self.rushhour_start
+        if start is None:
+            return fraction
+        if fraction <= start:
+            return 0.0
+        return (fraction - start) / (1.0 - start)
 
 
 class GymVResourcesServer(SimpleResourcesServer):
@@ -238,6 +247,8 @@ class GymVResourcesServer(SimpleResourcesServer):
             async with operation.lock:
                 env = await _run_in_threadpool_to_completion(construct_env)
                 obs_dict, _info_dict = await _run_in_threadpool_to_completion(env.reset, seed=row.seed)
+                if row.env_id == "Games/RushHour-v0":
+                    operation.rushhour_start = await self._completion_fraction(env)
                 if set(obs_dict.keys()) != {"agent_0"}:
                     raise HTTPException(
                         status_code=400,
@@ -402,17 +413,14 @@ class GymVResourcesServer(SimpleResourcesServer):
         self.env_id_to_turn_count[body.env_id] += 1
         horizon_terminated = self._horizon_reached(body.env_id, row)
         done = env_terminated or env_truncated or horizon_terminated
-        if env_id_str in _COMPLETION_GAMES:
+        if done and env_id_str in _COMPLETION_GAMES:
             operation = self.env_id_to_operation[body.env_id]
-            operation.has_valid_move |= not self._agent_0_info(info_dict).get("invalid_action", False)
-            if done:
-                if not operation.has_valid_move:
-                    # RushHour's red car can start partway across the board.
-                    # Two malformed moves otherwise collect that starting score.
-                    reward = 0.0
-                elif not env_terminated:
-                    reward = await self._completion_fraction(env)
-                operation.completion_finalized = True
+            # One submission can contain both valid and invalid moves. Preserve
+            # the provider's terminal grade even if it flags a trailing error.
+            if not env_terminated:
+                reward = await self._completion_fraction(env)
+            reward = operation.progress_reward(reward)
+            operation.completion_finalized = True
         self._update_task_success(
             body.env_id,
             row,
@@ -497,11 +505,11 @@ class GymVResourcesServer(SimpleResourcesServer):
             and not operation.discard_reward_requested
             and env_id not in self.env_id_to_failure
             and self.env_id_to_task_row[env_id]["env_id"] in _COMPLETION_GAMES
-            and operation.has_valid_move
+            and self.env_id_to_turn_count[env_id] > 0
             and not operation.completion_finalized
         ):
             try:
-                self.env_id_to_total_reward[env_id] = await self._completion_fraction(env)
+                self.env_id_to_total_reward[env_id] = operation.progress_reward(await self._completion_fraction(env))
                 operation.completion_finalized = True
             except Exception as exc:
                 logger.exception("Gym-V horizon scoring failed for %s", env_id)

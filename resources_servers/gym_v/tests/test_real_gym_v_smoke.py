@@ -150,6 +150,7 @@ async def test_minesweeper_horizon_credit(monkeypatch, ending, reward_mode, expe
     ("game", "actions", "expected"),
     [
         ("WordSearch", None, 1 / 5),
+        ("WordSearch", ["mixed"], 1 / 5),
         ("TowerOfHanoiMultiTurn", ["[A C]", "[A B]", "[C B]", "[A C]"], 1 / 3),
         ("RushHour", ["[X+]"], 1 / 4),
         ("PegJump", ["[4 1]"], 1 / 13),
@@ -187,7 +188,15 @@ async def test_partial_credit_at_cutoff(monkeypatch, game, actions, expected, en
         placed = server.env_id_to_env[session].unwrapped._ta_env.placed_words
         word, (r, c, direction) = next(iter(placed.items()))
         dr, dc = (0, len(word) - 1) if direction == "across" else (len(word) - 1, 0)
-        actions = [f"[{r} {c} {r + dr} {c + dc}]"]
+        move = f"[{r} {c} {r + dr} {c + dc}]"
+        if actions:
+            # TextArena deduplicates via set. Pin valid-first iteration for
+            # this mixed submission independently of Python's hash seed.
+            import textarena.envs.WordSearch.env as wordsearch
+
+            monkeypatch.setattr(wordsearch, "set", dict.fromkeys, raising=False)
+            move += "[99 0 0 0]"
+        actions = [move]
     for action in actions:
         result = await server.step(_request(), GymVStepRequest(env_id=session, action_string=action))
     assert result.horizon_terminated is cap and result.done is cap
@@ -201,7 +210,7 @@ async def test_partial_credit_at_cutoff(monkeypatch, game, actions, expected, en
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("actions", [[], ["H-"], ["H-", "B+"]])
+@pytest.mark.parametrize("actions", [[], ["H-"], ["H-", "B+"], ["[X+]"], ["[A+]"], ["[X-]"], ["[A+]", "bad", "bad"]])
 async def test_rushhour_no_free_reward_for_initial_position(monkeypatch, actions):
     from resources_servers.gym_v import app as gymv_app
     from resources_servers.gym_v.schemas import GymVCloseRequest, GymVSeedSessionRequest, GymVStepRequest
@@ -220,3 +229,51 @@ async def test_rushhour_no_free_reward_for_initial_position(monkeypatch, actions
     await server.close(_request(), GymVCloseRequest(env_id=session, horizon_terminated=not actions))
     verified = await server.verify(_request(), _verify_request(session))
     assert verified.reward == 0 and not verified.mask_sample
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["actions", "calls", "provider"])
+@pytest.mark.parametrize(("seed", "action", "expected"), [(300017, "[A+]", 0.0), (300023, "[X+]", 1 / 3)])
+async def test_rushhour_credit_for_remaining_distance(monkeypatch, ending, seed, action, expected):
+    from resources_servers.gym_v import app as gymv_app
+    from resources_servers.gym_v.schemas import GymVCloseRequest, GymVSeedSessionRequest, GymVStepRequest
+    from resources_servers.gym_v.tests.test_server import _request, _row, _server, _verify_request
+
+    provider_make = gym_v.make
+    server = _server(monkeypatch, None)
+    monkeypatch.setattr(gymv_app.gym_v, "make", provider_make)
+    row = _row(env_id="Games/RushHour-v0", seed=seed, horizon_cap=1 if ending == "actions" else 10)
+    seeded = await server.seed_session(_request(), GymVSeedSessionRequest(task_row=row))
+    session = seeded.env_id
+    for move in [action, "bad", "bad"] if ending == "provider" else [action]:
+        result = await server.step(_request(), GymVStepRequest(env_id=session, action_string=move))
+    assert result.done is (ending != "calls")
+    assert result.reward == pytest.approx(0 if ending == "calls" else expected)
+    await server.close(_request(), GymVCloseRequest(env_id=session, horizon_terminated=ending == "calls"))
+    verified = await server.verify(_request(), _verify_request(session))
+    assert verified.reward == pytest.approx(expected) and not verified.mask_sample
+
+
+@pytest.mark.asyncio
+async def test_hanoi_terminal_win_survives_trailing_invalid_move(monkeypatch):
+    from resources_servers.gym_v import app as gymv_app
+    from resources_servers.gym_v.schemas import GymVCloseRequest, GymVSeedSessionRequest, GymVStepRequest
+    from resources_servers.gym_v.tests.test_server import _request, _row, _server, _verify_request
+
+    provider_make = gym_v.make
+    server = _server(monkeypatch, None, reward_mode="task_success")
+    monkeypatch.setattr(gymv_app.gym_v, "make", provider_make)
+    row = _row(
+        env_id="Games/TowerOfHanoiMultiTurn-v0",
+        seed=300008,
+        horizon_cap=10,
+        success_criterion={"type": "terminal_step_reward", "comparison": "equal", "threshold": 1.0},
+    )
+    seeded = await server.seed_session(_request(), GymVSeedSessionRequest(task_row=row))
+    session = seeded.env_id
+    moves = "[A C][A B][C B][A C][B A][B C][A C][B C]"
+    result = await server.step(_request(), GymVStepRequest(env_id=session, action_string=moves))
+    assert result.done and result.reward == 1
+    await server.close(_request(), GymVCloseRequest(env_id=session))
+    verified = await server.verify(_request(), _verify_request(session))
+    assert verified.task_success and verified.reward == 1 and not verified.mask_sample
