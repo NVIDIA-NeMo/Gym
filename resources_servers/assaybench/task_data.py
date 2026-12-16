@@ -14,9 +14,8 @@
 # limitations under the License.
 """Task-data schema for the assaybench server (AssayBench phenotypic CRISPR screen prediction).
 
-Fields are top-level row columns (``prepare.py``), the same flat shape ``benchmarks/minif2f``
-uses; ``app.py`` also accepts them nested under ``verifier_metadata``. Only the two relevance lists
-are required, mirroring ``AssayBenchRunRequest``.
+Fields are top-level row columns (``prepare.py``); ``app.py`` also accepts them nested under
+``verifier_metadata``. Only the two relevance lists are required, mirroring ``AssayBenchRunRequest``.
 
 ``relevance_genes`` and ``relevance_scores`` are the screen's ground truth exactly as the upstream
 Hugging Face dataset stores them (13,826 genes per screen on average). ``question`` is what the

@@ -11,13 +11,20 @@ from nemo_gym.agents.agent_outcome import (
     AGENT_OUTCOME_METADATA_KEY,
     AgentOutcome,
     AgentOutcomePolicyConfig,
+    agent_outcome_credentials_rejected,
     agent_outcome_policy,
     report_rejected_request,
+    reported_agent_outcome,
 )
 from nemo_gym.agents.base_responses_api_agent import BaseResponsesAPIAgentConfig, SimpleResponsesAPIAgent
 from nemo_gym.client.server_client import ServerClient
 from nemo_gym.config.global_config import FORWARD_CONFIGURATION_REFUSALS_KEY_NAME
-from nemo_gym.core.failure_kinds import FAILURE_KINDS, MODEL_REQUEST_ERROR, MODEL_REQUEST_REJECTED
+from nemo_gym.core.failure_kinds import (
+    FAILURE_KINDS,
+    MODEL_CONTEXT_LIMIT,
+    MODEL_REQUEST_ERROR,
+    MODEL_REQUEST_REJECTED,
+)
 from nemo_gym.core.failure_records import FailureBoundary, FailureEvent, FailureReport
 from nemo_gym.core.responses_api_types import NeMoGymResponse
 
@@ -352,3 +359,109 @@ def test_a_rejected_request_follows_its_kind_rule_not_the_status_rules():
     policy = AgentOutcomePolicyConfig()
     policy.by_failure_kind[MODEL_REQUEST_REJECTED] = "verify"
     assert agent_outcome_policy(reported, config=policy) == "verify"
+
+
+def _turn(status: str, metadata: dict[str, str] | None = None, error: dict[str, str] | None = None) -> NeMoGymResponse:
+    """The reply of an agent turn that ended with ``status``."""
+    return NeMoGymResponse(
+        id="response",
+        created_at=0,
+        model="model",
+        object="response",
+        output=[],
+        tool_choice="auto",
+        parallel_tool_calls=True,
+        tools=[],
+        status=status,
+        metadata=metadata,
+        error=error,
+    )
+
+
+@pytest.mark.parametrize("metadata", [None, {"existing": "retained"}])
+def test_report_context_limit_states_the_cause_and_changes_nothing_else(metadata):
+    agent = _StatusAgent(
+        config=BaseResponsesAPIAgentConfig(host="", port=0, entrypoint="", name=""),
+        server_client=MagicMock(spec=ServerClient),
+    )
+    response = _turn("incomplete", metadata)
+    reported = agent.report_context_limit(response)
+    assert reported.metadata == (metadata or {}) | {
+        AGENT_OUTCOME_METADATA_KEY: '{"failure_kind":"model_context_limit"}'
+    }
+    assert reported.model_dump(exclude={"metadata"}) == response.model_dump(exclude={"metadata"})
+    # The reply that was passed in keeps its metadata.
+    assert response.metadata == metadata
+    assert reported_agent_outcome(reported) == AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
+    # An incomplete response is verified, also under a policy that fails the kind.
+    fails_the_kind = AgentOutcomePolicyConfig(by_failure_kind={MODEL_CONTEXT_LIMIT: "fail"})
+    assert agent_outcome_policy(reported) == agent_outcome_policy(reported, config=fails_the_kind) == "verify"
+
+
+def test_report_context_limit_keeps_the_status_and_the_error_of_the_response():
+    """The adapter sets the status and the error, so a ``failed`` response that holds an error keeps both."""
+    agent = _StatusAgent(
+        config=BaseResponsesAPIAgentConfig(host="", port=0, entrypoint="", name=""),
+        server_client=MagicMock(spec=ServerClient),
+    )
+    response = _turn("failed", error={"code": "server_error", "message": "refused"})
+    reported = agent.report_context_limit(response)
+    assert (reported.status, reported.error) == ("failed", response.error)
+    assert reported.model_dump(exclude={"metadata"}) == response.model_dump(exclude={"metadata"})
+
+
+REQUEST_ERROR_429 = '{"failure_kind":"model_request_error","status_code":429}'
+
+
+@pytest.mark.parametrize("status", ["failed", "incomplete", "completed"])
+@pytest.mark.parametrize(
+    ("metadata", "expected"),
+    [
+        pytest.param(None, None, id="no-metadata"),
+        pytest.param({"existing": "retained"}, None, id="no-outcome"),
+        pytest.param({AGENT_OUTCOME_METADATA_KEY: "not JSON"}, None, id="not-json"),
+        pytest.param({AGENT_OUTCOME_METADATA_KEY: '{"failure_kind":"typo"}'}, None, id="unregistered-kind"),
+        pytest.param(
+            {AGENT_OUTCOME_METADATA_KEY: '{"failure_kind":"model_request_error"}'}, None, id="status-missing"
+        ),
+        pytest.param(
+            {AGENT_OUTCOME_METADATA_KEY: '{"failure_kind":"unknown","reason":"extra"}'}, None, id="unknown-field"
+        ),
+        pytest.param(
+            {AGENT_OUTCOME_METADATA_KEY: REQUEST_ERROR_429},
+            AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=429),
+            id="request-error",
+        ),
+        pytest.param(
+            {AGENT_OUTCOME_METADATA_KEY: '{"failure_kind":"model_context_limit"}'},
+            AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT),
+            id="context-limit",
+        ),
+    ],
+)
+def test_reported_agent_outcome_returns_a_valid_outcome_or_none(status, metadata, expected):
+    assert reported_agent_outcome(_turn(status, metadata)) == expected
+
+
+@pytest.mark.parametrize(
+    ("metadata", "action", "credentials_rejected"),
+    [
+        # A failed response that states no outcome is verified, and one that states a malformed outcome is not.
+        pytest.param(None, "verify", False, id="no-outcome"),
+        pytest.param({AGENT_OUTCOME_METADATA_KEY: "not JSON"}, "fail", False, id="malformed"),
+        pytest.param({AGENT_OUTCOME_METADATA_KEY: REQUEST_ERROR_429}, "retry", False, id="429"),
+        pytest.param(
+            {AGENT_OUTCOME_METADATA_KEY: '{"failure_kind":"model_request_error","status_code":401}'},
+            "fail",
+            True,
+            id="401",
+        ),
+    ],
+)
+def test_only_a_failed_response_is_decided_by_the_outcome_it_states(metadata, action, credentials_rejected):
+    failed = _turn("failed", metadata)
+    assert agent_outcome_policy(failed) == action
+    assert agent_outcome_credentials_rejected(failed) is credentials_rejected
+    for status in ("incomplete", "completed"):
+        assert agent_outcome_policy(_turn(status, metadata)) == "verify"
+        assert not agent_outcome_credentials_rejected(_turn(status, metadata))

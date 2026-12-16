@@ -1994,6 +1994,70 @@ def test_canonical_rejudge_links_new_verifier_and_preserves_history(prepared_run
     assert selected["response"] == failure["response"] and selected["reward"] == 0.0
 
 
+def test_a_rejudged_row_with_referenced_media_still_restores(prepared_run):
+    """The settled row drops the earlier judge's calls; its media listing must follow, or the row cannot restore."""
+    from nemo_gym.trajectory.row_media import (
+        NG_ROW_MEDIA_KEY,
+        reference_row_media,
+        restore_row_media,
+        rollouts_media_location,
+    )
+
+    output, prepare = prepared_run
+    image, judge_image = ("data:image/png;base64," + text * 3000 for text in ("QUFB", "QkJC"))
+
+    def call(call_id: str, url: str) -> dict:
+        content = [{"type": "input_image", "image_url": url, "detail": "auto"}]
+        return {"model_call_id": call_id, "request": {"input": [{"role": "user", "content": content}]}}
+
+    with RolloutStore.start_or_resume(output, prepare, resume=False) as store:
+        row = store.pending(3)[0]
+        store.record_dispatch(row)
+        failure = row | {
+            "_ng_failure_class": "judge_failed",
+            "_ng_failure_id": "original",
+            "response": {"object": "response", "id": "saved", "status": "completed", "output": []},
+            "ng_trajectory": {
+                "task_id": "t",
+                "rollout_id": "0-0",
+                # The judge's call comes first, so the policy call's index changes when it is dropped.
+                "model_calls": [call("judge-1", judge_image), call("policy-1", image)],
+                "verifier_invocations": [
+                    {
+                        "invocation_id": "old-verifier",
+                        "status": "failed",
+                        "failure_kind": "judge_failure",
+                        "model_calls": [{"model_call_id": "judge-1"}],
+                    }
+                ],
+            },
+        }
+        assert reference_row_media(failure, rollouts_media_location(output, "0-0")).references == 2
+        store.record_outcome(failure)
+    with RolloutStore.open_for_rejudgment(output) as store:
+        pending = store.admit_rejudgment(failure)
+        result = {
+            k: v
+            for k, v in failure.items()
+            if not k.startswith("_ng_failure") and k not in ("ng_trajectory", NG_ROW_MEDIA_KEY)
+        } | {
+            "reward": 0.0,
+            "_ng_rejudged_failure_id": "original",
+            "_ng_rejudge_operation_id": pending.operation_id,
+            "_ng_rejudge_admitted_at": pending.admitted_at,
+            "ng_verifier_invocations": [{"invocation_id": "new-verifier", "status": "completed"}],
+        }
+        assert store.record_rejudgment(failure, result)
+        assert not store.record_rejudgment(failure, result)  # settling again gives the same row
+
+    (selected,) = RolloutStore.read(output).selected("success")
+    assert list(selected)[-1] == NG_ROW_MEDIA_KEY
+    restored = restore_row_media(selected, rollouts_dir=output.parent)
+    [policy] = restored["ng_trajectory"]["model_calls"]
+    assert policy["model_call_id"] == "policy-1"
+    assert policy["request"]["input"][0]["content"][0]["image_url"] == image
+
+
 def test_coverage_reports_masked_failure_records_apart_from_masked_results(prepared_run):
     """A judge outage leaves a failure record with ``mask_sample``: excluded from the score, not a zero. It is a
     failure, so it never counts under ``masked`` (completed results); ``failed_masked`` says how many failures are

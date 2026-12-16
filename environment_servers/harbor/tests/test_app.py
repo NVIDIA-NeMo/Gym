@@ -21,6 +21,7 @@ from aiohttp import ClientResponseError, RequestInfo
 from fastapi.testclient import TestClient
 from multidict import CIMultiDict, CIMultiDictProxy
 from omegaconf import OmegaConf
+from pydantic import ValidationError
 from yarl import URL
 
 import environment_servers.harbor.overlay as overlay
@@ -86,7 +87,14 @@ from nemo_gym.data.tasks.harbor import (
     HarborTaskError,
     load_task,
 )
-from nemo_gym.sandbox import CPU_CAP_ENV_VARS, SandboxExecResult, SandboxHandle, SandboxSpec, cpu_cap_env
+from nemo_gym.sandbox import (
+    CPU_CAP_ENV_VARS,
+    SandboxExecResult,
+    SandboxHandle,
+    SandboxSpec,
+    cpu_cap_env,
+    sandbox_failure,
+)
 from nemo_gym.server_runtime import BaseEnvironmentServerConfig
 
 
@@ -564,6 +572,22 @@ class TestEpisode:
         assert setup.failure_kind == (
             "provider_credentials_rejected" if status in (401, 403) else "environment_episode_failed"
         )
+
+    async def test_a_sandbox_request_the_provider_refuses_is_a_terminal_seed_failure_of_its_kind(
+        self, tmp_path, monkeypatch
+    ):
+        server, task, _, _ = make_server(tmp_path, monkeypatch)
+
+        async def refused(task, workdir, *, episode_key):
+            raise sandbox_failure(
+                operation="create", failure_kind=failure_kinds.PROVIDER_REQUEST_REJECTED, reason="no egress allow list"
+            )
+
+        monkeypatch.setattr(server, "_create_sandbox", refused)
+        response = await run_episode(server, task)
+        failure = response.failure
+        assert failure.stage == "seed" and failure.terminal
+        assert failure.failure_kind == failure_kinds.PROVIDER_REQUEST_REJECTED
 
     async def test_shutdown_refuses_new_episodes(self, tmp_path, monkeypatch):
         server, task, _, created = make_server(tmp_path, monkeypatch)
@@ -1241,11 +1265,25 @@ class TestSeedWorkdirAndResources:
         assert api.env == {} and api.resources.cpu is None
 
 
+# The declarations no grant covers: an SSE or stdio MCP server, a streamable-http one the tool-access schema rejects
+# (Harbor takes any name and any URL string) and a skills directory reach a harness only through
+# /tmp/.nemo-gym/task.json.
 TASK_TOOL_CONTEXT_DECLARATIONS = {
     "mcp_servers": '[[environment.mcp_servers]]\nname = "playwright"\ntransport = "sse"\nurl = "http://api:3080/sse"\n',
+    "stdio_mcp_server": (
+        '[[environment.mcp_servers]]\nname = "hello-tools"\ntransport = "stdio"\ncommand = "python"\n'
+        'args = ["/opt/hello-tools/server.py"]\n'
+    ),
+    "mcp_server_name_with_a_space": (
+        '[[environment.mcp_servers]]\nname = "user server"\ntransport = "streamable-http"\n'
+        'url = "http://user-server:8000/mcp"\n'
+    ),
+    "mcp_server_url_without_a_scheme": (
+        '[[environment.mcp_servers]]\nname = "tools"\ntransport = "streamable-http"\nurl = "tools:8000/mcp"\n'
+    ),
     "skills_dir": 'skills_dir = "/app/.skills"\n',
 }
-# A Compose sidecar's MCP server, the kind `task_mcp_grants` can grant (SWE-Interact's simulated user).
+# A Compose sidecar's MCP server, the kind the server grants to the agent (SWE-Interact's simulated user).
 GRANTABLE_MCP_SERVER = (
     '[[environment.mcp_servers]]\nname = "user-server"\ntransport = "streamable-http"\n'
     'url = "http://user-server:8000/mcp"\n'
@@ -1324,56 +1362,77 @@ class TestAgentStage:
         assert response.result.reward == 1.0
         assert any("test.sh" in call["command"] for call in sandbox.execs)
 
-    async def test_a_task_whose_mcp_servers_are_all_granted_as_required_runs_on_a_harness_without_task_json(
-        self, tmp_path, monkeypatch
+    @pytest.mark.parametrize("supports_task_tool_context", [True, False])
+    async def test_a_streamable_http_mcp_server_is_granted_to_every_harness_as_required(
+        self, tmp_path, monkeypatch, supports_task_tool_context
     ):
-        """Hermes or Pi read no task.json, but take required MCP grants, or fail their seed when they cannot."""
-        server, task, sandbox, _ = make_server(
-            tmp_path, monkeypatch, toml=TASK_TOML + GRANTABLE_MCP_SERVER, task_mcp_grants="required"
-        )
-        server.server_client.supports_task_tool_context = False
+        """The grant does not depend on the harness reading task.json or on any server setting: a task that declares
+        an MCP server hands it to the agent, and an agent that cannot connect fails instead of running without it.
+        Hermes or Pi read no task.json, so they take such a task through the grant alone."""
+        server, task, sandbox, _ = make_server(tmp_path, monkeypatch, toml=TASK_TOML + GRANTABLE_MCP_SERVER)
+        server.server_client.supports_task_tool_context = supports_task_tool_context
+
+        response = await run_episode(server, task)
+
+        assert response.failure is None, response.failure
+        assert response.result.reward == 1.0
+        assert any("test.sh" in call["command"] for call in sandbox.execs)
+        (seed,) = server.server_client.seed_bodies()
+        assert seed["tool_accesses"] == [
+            {
+                "kind": "mcp",
+                "name": "user-server",
+                "required": True,
+                "connection": {"transport": "streamable_http", "url": "http://user-server:8000/mcp", "headers": {}},
+            }
+        ]
+
+    @pytest.mark.parametrize(
+        ("declaration", "problem"),
+        [
+            ("mcp_server_name_with_a_space", "name: String should match pattern"),
+            ("mcp_server_url_without_a_scheme", "url: URL scheme should be 'http' or 'https'"),
+        ],
+    )
+    async def test_a_streamable_http_entry_the_grant_schema_rejects_is_left_ungranted_with_a_warning(
+        self, tmp_path, monkeypatch, caplog, declaration, problem
+    ):
+        """HarborMCPServer takes any name and any URL string; the grant schema does not. Such an entry is not granted
+        and not an error of its own: it is warned about with the schema's reason and stays in task.json, so a harness
+        that reads it takes the task as it did before grants were always handed out."""
+        caplog.set_level("WARNING", logger="environment_servers.harbor.app")
+        server, task, sandbox, _ = make_server(tmp_path, monkeypatch, toml=task_tool_context_toml(declaration))
+        assert server.server_client.supports_task_tool_context is True
 
         response = await run_episode(server, task)
 
         assert response.failure is None, response.failure
         assert response.result.reward == 1.0
         (seed,) = server.server_client.seed_bodies()
-        assert [(access["name"], access["required"]) for access in seed["tool_accesses"]] == [("user-server", True)]
-        assert any("test.sh" in call["command"] for call in sandbox.execs)
-
-    async def test_a_grant_the_tool_access_schema_rejects_is_a_staged_terminal_failure(self, tmp_path, monkeypatch):
-        """The grant lookup runs inside the seed's try: a declaration the grant schema refuses (a name the session
-        contract does not accept) fails the episode at stage agent, terminal, instead of escaping as a 500."""
-        bad = GRANTABLE_MCP_SERVER.replace('name = "user-server"', 'name = "user server"')
-        server, task, sandbox, _ = make_server(tmp_path, monkeypatch, toml=TASK_TOML + bad, task_mcp_grants="required")
-        server.server_client.supports_task_tool_context = False
-
-        response = await run_episode(server, task)
-
-        failure = response.failure
-        assert response.result is None and failure.stage == "agent" and failure.terminal
-        assert not server.server_client.seed_bodies()
-        assert not any("test.sh" in call["command"] for call in sandbox.execs)
+        assert seed["tool_accesses"] == []
+        (warning,) = [r.getMessage() for r in caplog.records if "cannot be granted" in r.getMessage()]
+        assert "(streamable-http) cannot be granted; the tool grant schema rejects it (" in warning
+        assert problem in warning
+        (context_write,) = [c["command"] for c in sandbox.execs if "/tmp/.nemo-gym/task.json" in c["command"]]
+        assert "streamable-http" in context_write
 
     @pytest.mark.parametrize(
-        ("grants", "declaration", "unreached"),
+        ("declaration", "unreached"),
         [
-            ("off", None, "MCP server 'user-server'"),
-            # An optional grant may be skipped by the harness without failing its seed.
-            ("optional", None, "MCP server 'user-server'"),
-            # Only streamable-http entries can be granted; an SSE server still needs task.json.
-            ("required", "mcp_servers", "MCP server 'playwright'"),
+            # Only streamable-http entries can be granted; an SSE or stdio server still needs task.json.
+            ("mcp_servers", "MCP server 'playwright'"),
+            ("stdio_mcp_server", "MCP server 'hello-tools'"),
+            # A streamable-http entry the tool-access schema rejects cannot be granted either.
+            ("mcp_server_name_with_a_space", "MCP server 'user server'"),
+            ("mcp_server_url_without_a_scheme", "MCP server 'tools'"),
             # A skills directory has no grant at all.
-            ("required", "skills_dir", "skills_dir"),
+            ("skills_dir", "skills_dir"),
         ],
     )
-    async def test_task_tools_no_required_grant_covers_are_still_refused(
-        self, tmp_path, monkeypatch, grants, declaration, unreached
-    ):
-        extra = TASK_TOOL_CONTEXT_DECLARATIONS[declaration] if declaration else ""
+    async def test_task_tools_no_grant_covers_are_still_refused(self, tmp_path, monkeypatch, declaration, unreached):
         # `skills_dir` belongs to the [environment] table, so it goes before the array-of-tables entry.
-        toml = TASK_TOML + extra + GRANTABLE_MCP_SERVER
-        server, task, sandbox, _ = make_server(tmp_path, monkeypatch, toml=toml, task_mcp_grants=grants)
+        toml = TASK_TOML + TASK_TOOL_CONTEXT_DECLARATIONS[declaration] + GRANTABLE_MCP_SERVER
+        server, task, sandbox, _ = make_server(tmp_path, monkeypatch, toml=toml)
         server.server_client.supports_task_tool_context = False
 
         response = await run_episode(server, task)
@@ -1381,10 +1440,14 @@ class TestAgentStage:
         failure = response.failure
         assert response.result is None and failure.stage == "agent" and failure.terminal
         assert unreached in failure.failure_reason
-        assert ("MCP server 'user-server'" in failure.failure_reason) is (grants != "required")
-        # The grant hint is offered only when it would help: an ungranted streamable-http server and grants not
-        # already required. An SSE server or a skills_dir under required grants gets no such advice.
-        assert ("task_mcp_grants: required" in failure.failure_reason) is (grants != "required")
+        # The streamable-http server beside it is granted, so the refusal does not name it, and there is no setting
+        # to advise: the entry that cannot be granted is what the harness must be able to read from task.json.
+        assert "MCP server 'user-server'" not in failure.failure_reason
+        assert "task_mcp_grants" not in failure.failure_reason
+        assert failure.failure_reason.endswith("harness that declares supports_task_tool_context in its seed response")
+        # The harness was seeded with the grant before the refusal, and nothing was verified.
+        (seed,) = server.server_client.seed_bodies()
+        assert [(access["name"], access["required"]) for access in seed["tool_accesses"]] == [("user-server", True)]
         assert not any("test.sh" in call["command"] for call in sandbox.execs)
 
     async def test_a_task_without_tool_declarations_runs_on_any_harness(self, tmp_path, monkeypatch):
@@ -1949,6 +2012,24 @@ class TestVerify:
         assert result.mask_sample is False and result.reward == 0.0 and result.verifier_mode == "shared"
         assert result.failure_kind == "harbor:missing_reward" and result.verifier_return_code == 75
         assert "exited 75 in the agent's sandbox" in result.failure_reason
+
+    async def test_a_test_script_that_cannot_reach_a_host_is_masked_only_on_the_separate_path(
+        self, tmp_path, monkeypatch
+    ):
+        unreachable = {
+            "test-stdout.txt": "curl: (35) OpenSSL SSL_connect: SSL_ERROR_SYSCALL in connection to releases.astral.sh:443\n"
+            "/tests/test.sh: line 19: uvx: command not found\n",
+            "reward.txt": "0",
+        }
+        response = await self.separately_verified(tmp_path, monkeypatch, FakeSandbox(verifier_files=unreachable))
+        result = response.result
+        assert result.reward == 0.0 and result.mask_sample is True and result.failure_kind == "verifier_error"
+        assert "could not reach releases.astral.sh" in result.failure_reason
+        # In the agent's sandbox the agent could have broken the network itself: the 0 stands, the failure is named.
+        _, _, _, response = await self.verified(tmp_path, monkeypatch, FakeSandbox(verifier_files=unreachable))
+        result = response.result
+        assert result.reward == 0.0 and result.mask_sample is False and result.failure_kind == "verifier_error"
+        assert "could not reach releases.astral.sh" in result.failure_reason
 
     async def test_invalid_reward_scores_zero(self, tmp_path, monkeypatch):
         sandbox = FakeSandbox(verifier_files={"reward.txt": "maybe"})
@@ -4321,7 +4402,6 @@ def test_server_config_holds_only_deployment_settings():
         "step_setup_timeout_s",
         "image_pull_retries",
         "separate_verifier_for_artifacts",
-        "task_mcp_grants",
         "turn_sessions",
         "request_sampling_to_model_calls",
         "compose_variables",
@@ -4329,6 +4409,13 @@ def test_server_config_holds_only_deployment_settings():
     }
     source = inspect.getsource(HarborEnvironmentServerConfig).lower()
     assert not any(word in source for word in ("terminal", "tb4", "tb2", "swe", "nextjs", "hello-world"))
+
+
+def test_the_removed_task_mcp_grants_setting_is_refused_instead_of_ignored(tmp_path, monkeypatch):
+    """A task's MCP servers always reach the agent, so a config that still sets `task_mcp_grants` fails to load: the
+    server config forbids unknown keys, and no value of the old setting would mean what it did."""
+    with pytest.raises(ValidationError, match="task_mcp_grants"):
+        make_server(tmp_path, monkeypatch, task_mcp_grants="required")
 
 
 class TestTaskSkills:
@@ -5712,6 +5799,10 @@ class TestGeneralization:
         )
 
 
+# What a phase that declares public internet gets where the provider denies egress by default.
+PUBLIC_NETWORK = {"defaultAction": "allow", "egress": []}
+
+
 class TestVerifierNetwork:
     """``[verifier].network_mode`` is the separate verifier sandbox's egress policy, applied when it is created.
 
@@ -5765,8 +5856,8 @@ class TestVerifierNetwork:
         (spec,) = specs
         assert spec.image == "org/verifier:1"
         assert spec.provider_options == {"network_policy": {"defaultAction": "deny", "egress": []}}
-        # The agent's own sandbox is created as before: public, with the deployment's options only.
-        assert "network_policy" not in server._sandbox_spec(task, "/app").provider_options
+        # The agent's own sandbox is public, so it keeps the internet where the provider would deny it by default.
+        assert server._sandbox_spec(task, "/app").provider_options == {"network_policy": PUBLIC_NETWORK}
         assert verifier.stopped and agent.stopped
 
     async def test_a_verifier_environment_without_internet_gives_only_the_verifier_a_deny_all_policy(
@@ -5785,7 +5876,7 @@ class TestVerifierNetwork:
         (spec,) = specs
         assert spec.image == "org/verifier:1"
         assert spec.provider_options == {"network_policy": {"defaultAction": "deny", "egress": []}}
-        assert "network_policy" not in server._sandbox_spec(task, "/app").provider_options
+        assert server._sandbox_spec(task, "/app").provider_options == {"network_policy": PUBLIC_NETWORK}
         assert verifier.stopped and agent.stopped
 
     async def test_allowlist_hosts_become_allow_rules_in_order_without_repeats(self, tmp_path, monkeypatch):
@@ -5940,11 +6031,74 @@ class TestVerifierNetwork:
         assert response.failure.stage == "seed" and response.failure.terminal and created == []
         assert "network policy cannot be changed after it started" in response.failure.failure_reason
 
-    def test_public_verifier_phase_adds_no_policy(self, tmp_path, monkeypatch):
+    def test_a_public_verifier_phase_keeps_its_internet(self, tmp_path, monkeypatch):
         server, task, _, _, _, _ = self.prepared(tmp_path, monkeypatch, toml=SEPARATE_TOML)
         assert server._verifier_network_policy(task) is None
         spec = server._sandbox_spec(task, None, image="org/verifier:1", role="verifier", network_policy=None)
-        assert "network_policy" not in spec.provider_options
+        # No phase policy of its own: an allow policy where the provider would deny egress by default.
+        assert spec.provider_options == {"network_policy": PUBLIC_NETWORK}
+
+    @pytest.mark.parametrize(
+        "provider",
+        [
+            {"e2b": {"create": {"allow_internet_access": False}}},
+            {"e2b": {"create": {"allow_internet_access": True}}},
+            {"opensandbox": {"create": {"network_rule": "no_network"}}},
+        ],
+    )
+    def test_a_public_phase_does_not_override_the_egress_the_provider_block_chooses(
+        self, tmp_path, monkeypatch, provider
+    ):
+        server, task, _, _, _, _ = self.prepared(tmp_path, monkeypatch, toml=SEPARATE_TOML)
+        monkeypatch.setattr(
+            "environment_servers.harbor.sandboxes.get_global_config_dict", lambda: {"sandbox": provider}
+        )
+        assert "network_policy" not in server._sandbox_spec(task, "/app").provider_options
+        verifier = server._sandbox_spec(task, None, image="org/verifier:1", role="verifier", network_policy=None)
+        assert "network_policy" not in verifier.provider_options
+
+    @pytest.mark.parametrize(
+        ("provider", "policy"),
+        [
+            ({"opensandbox": {}}, PUBLIC_NETWORK),
+            ({"e2b": {}}, PUBLIC_NETWORK),
+            ({"opensandbox": {"create": {"network_rule": "no_network"}}}, None),
+            ({"e2b": {"create": {"allow_internet_access": False}}}, None),
+        ],
+    )
+    def test_a_compose_sidecar_of_a_public_task_keeps_its_internet_unless_the_deployment_restricts_it(
+        self, tmp_path, monkeypatch, provider, policy
+    ):
+        server, task, _, _, _, _ = self.prepared(tmp_path, monkeypatch, toml=SEPARATE_TOML)
+        monkeypatch.setattr(
+            "environment_servers.harbor.sandboxes.get_global_config_dict", lambda: {"sandbox": provider}
+        )
+        main = server._sandbox_spec(task, "/app")
+        sidecar = server._sidecar_spec(task, main, {"image": "org/db:1"})
+        # The sidecar's policy is its own, built for its block: it is not main's options copied over.
+        assert sidecar.provider_options.get("network_policy") == policy == main.provider_options.get("network_policy")
+
+    def test_a_null_configured_policy_is_unset_for_a_public_phase(self, tmp_path, monkeypatch):
+        server, task, _, _, _, _ = self.prepared(tmp_path, monkeypatch, toml=SEPARATE_TOML)
+        server.config.sandbox_provider_options = {"network_policy": None}
+        main = server._sandbox_spec(task, "/app")
+        assert main.provider_options["network_policy"] == PUBLIC_NETWORK
+        assert (
+            server._sidecar_spec(task, main, {"image": "org/db:1"}).provider_options["network_policy"]
+            == PUBLIC_NETWORK
+        )
+
+    def test_a_public_phase_adds_no_policy_where_the_provider_leaves_egress_open(self, tmp_path, monkeypatch):
+        server, task, _, _, _, _ = self.prepared(tmp_path, monkeypatch, toml=SEPARATE_TOML)
+        monkeypatch.setattr(
+            "environment_servers.harbor.sandboxes.get_global_config_dict",
+            lambda: {"sandbox": {"opensandbox": {"create": {"network_rule": "inherit"}}}},
+        )
+        assert "network_policy" not in server._sandbox_spec(task, "/app").provider_options
+        monkeypatch.setattr(
+            "environment_servers.harbor.sandboxes.get_global_config_dict", lambda: {"sandbox": {"docker": {}}}
+        )
+        assert "network_policy" not in server._sandbox_spec(task, "/app").provider_options
 
 
 @pytest.mark.parametrize(

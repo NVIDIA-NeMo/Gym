@@ -75,8 +75,12 @@ single_agent_turn_legacy:
   `inherit`, since setup needs the npm registry and PyPI. The Prime Agent release archives come from
   GitHub through the agent server, not the sandbox. A borrowed sandbox keeps its lender's network.
 - **Isolation.** Models, tools and state live under `PRIME_AGENT_CODING_AGENT_DIR` in a private
-  session directory, so tool shells keep the task's `HOME`. `SandboxAccess.env` is forwarded except
-  `PRIME_AGENT_*`, `PI_*` and `OPENAI_*`. Close removes only the session directory.
+  session directory, so tool shells keep the task's `HOME`. `SandboxAccess.env` is forwarded. A seed
+  is refused with HTTP 422, before the agent connects to the sandbox, when an entry's name begins
+  with `PRIME_AGENT_`, `PI_`, `OPENAI_` or `NEMO_GYM_` or is not a shell variable name, or when its
+  value holds a NUL character: see
+  [Check the environment variables of a borrowed sandbox](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#check-the-environment-variables-of-a-borrowed-sandbox).
+  Close removes only the session directory.
 - **Requests.** The user message is the task and the system or developer message, `instructions`
   and `system_prompt` are appended to the system prompt; both are argv values under 128 KiB. Other
   request fields are refused with HTTP 422. `command`, `extra_args` and `env` overrides, required

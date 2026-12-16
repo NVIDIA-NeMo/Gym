@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # NL2RepoBench x OpenCode through the legacy_agent relay and the deprecated opencode_sandboxed_agent: the preset the
-# published runs used. It is kept only to reproduce them until opencode_agent has an idle nudge and a stuck detector;
-# new runs use opencode.yaml (agent sessions).
+# published runs used. It is kept only to reproduce them until opencode_agent has an idle nudge and a stuck detector
+# (https://github.com/NVIDIA-NeMo/Gym/issues/7075 retires this file). Gym accepts no new legacy_agent configs: do not
+# start new runs or presets from this file; use opencode.yaml (single_agent_turn_legacy on agent sessions).
 
 config_paths:
   - responses_api_agents/opencode_sandboxed_agent/configs/opencode_sandboxed_agent.yaml

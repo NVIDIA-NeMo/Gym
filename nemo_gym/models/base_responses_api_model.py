@@ -632,18 +632,22 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
     async def responses(self, body: NeMoGymResponseCreateParamsNonStreaming = Body()) -> NeMoGymResponse:
         pass
 
+    def _hoists_carrier_custom_tools(self) -> bool:
+        """Whether this backend can carry custom tools declared in additional_tools input items."""
+        return self.config.custom_tool_strategy == "function_bridge"
+
     def _sanitize_streaming_responses_body(self, body: dict) -> tuple[dict, NamespaceMap]:
         """Apply this server's tool policy while mapping a streaming body to the strict shape.
 
         Every ``/v1/responses`` dispatch that accepts the streaming wire dialect sanitizes
-        through here, so the config's ``drop_custom_tools``, ``drop_hosted_tools`` and
-        ``custom_tool_strategy`` settings reach the sanitizer on each of them.
+        through here, keeping the configured tool-drop policy and backend carrier
+        support consistent across dispatch implementations.
         """
         return sanitize_streaming_responses_body(
             body,
             drop_custom_tools=self.config.drop_custom_tools,
             drop_hosted_tools=self.config.drop_hosted_tools,
-            hoist_carrier_custom_tools=self.config.custom_tool_strategy == "function_bridge",
+            hoist_carrier_custom_tools=self._hoists_carrier_custom_tools(),
         )
 
     async def responses_dispatch(self, request: Request, body: dict = Body()):
@@ -767,6 +771,10 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
                 served = await self._serve_responses_sse(request, pending.result(), ns_map, include_created=False)
             except Exception as exc:
                 # The stream is already open, so only a terminal event can report the failure.
+                if isinstance(exc, (ClientResponseError, HTTPException)):
+                    # Capture saves these as before the stream opens, where only they keep their HTTP status
+                    # (``_stream_buffered_responses``).
+                    note_stream_failure(request, exc)
                 code, message = self._streamed_responses_failure(exc)
                 report = _stream_report(failure_log, exc)
                 for event in synthesize_responses_failure_sse(
@@ -895,6 +903,7 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
                 try:
                     completion = await pending
                 except Exception as exc:
+                    note_stream_failure(request, exc)
                     if is_propagated_refusal(exc):
                         # Headers are committed, so the refusal the server chose to propagate is
                         # reported as an SSE error carrying the same OpenAI envelope the HTTP path

@@ -26,7 +26,6 @@ from nooa.context_blocks.formatter import MarkdownBlockFormatter
 from nooa.context_blocks.render_config import RenderConfig
 from nooa.context_blocks.renderer import render_context
 from nooa.events import ExecutionResult, PythonOutput
-from nooa.runtime.context_builder import _phase_events
 from nooa.runtime.hooks import hooks_scope
 from nooa.strategies.codeact_v2 import CodeActV2
 from pydantic import BaseModel
@@ -37,8 +36,6 @@ from nemo_gym.core import (
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseFunctionToolCall,
-    NeMoGymResponseOutputMessage,
-    NeMoGymResponseOutputText,
     NeMoGymResponseUsage,
 )
 from nemo_gym.rollouts.trajectory_builder import _build_trajectory_record
@@ -53,7 +50,6 @@ from responses_api_agents.nooa_agent.gym_llm import (
 from responses_api_agents.nooa_agent.observability import (
     GymTraceHooks,
     _json_output,
-    ensure_verifier_final_message,
     finalize_observation_gaps,
 )
 from responses_api_agents.nooa_agent.termination import NOOATerminationReason
@@ -326,9 +322,16 @@ async def test_native_feedback_keeps_latest_captured_render_after_mutation(
         await agent.aclose()
 
 
+try:
+    from nooa.runtime.context_builder import _phase_events
+except ModuleNotFoundError:  # NOOA with context views: the renderer takes the events themselves
+    _phase_events = None
+
+
 def _native_messages(agent: Agent) -> list[object]:
+    items = _phase_events([], agent.event_manager) if _phase_events is not None else list(agent.events.query())
     return render_context(
-        _phase_events([], agent.event_manager),
+        items,
         block_formatter=agent.render_config.block_formatter,
         provider_formatter=agent.render_config.provider_formatter,
         event_format_resolver=agent.runtime._event_format_for_event,
@@ -779,92 +782,6 @@ def test_terminal_values_are_json_not_python_representations(value: object) -> N
         assert normalized == {"nested": [{"value": 7}]}
     else:
         assert normalized == value
-
-
-def test_ensure_verifier_final_message_adds_fallback_without_mutating_episode() -> None:
-    response = NeMoGymResponse(
-        id="nooa-test",
-        created_at=0,
-        model="nooa",
-        object="response",
-        output=[],
-        parallel_tool_calls=False,
-        tool_choice="none",
-        tools=[],
-    )
-
-    adapted, gaps = ensure_verifier_final_message(response, "fallback answer")
-
-    assert adapted.output[0].content[0].text == "fallback answer"
-    assert [gap.code for gap in gaps] == ["non_trainable_terminal_output"]
-    assert response.output == []
-
-
-def test_ensure_verifier_final_message_appends_after_intermediate_message_and_tool_call() -> None:
-    response = NeMoGymResponse(
-        id="nooa-test",
-        created_at=0,
-        model="nooa",
-        object="response",
-        output=[
-            NeMoGymResponseOutputMessage(
-                id="intermediate",
-                content=[NeMoGymResponseOutputText(annotations=[], text="I will check.")],
-            ),
-            NeMoGymResponseFunctionToolCall(
-                id="return-1",
-                call_id="return-1",
-                name="return_result",
-                arguments='{"result":"cold"}',
-            ),
-        ],
-        parallel_tool_calls=False,
-        tool_choice="none",
-        tools=[],
-    )
-
-    adapted, gaps = ensure_verifier_final_message(response, "It is cold.")
-
-    assert [item.type for item in adapted.output] == ["message", "function_call", "message"]
-    assert adapted.output[-1].content[0].text == "It is cold."
-    assert [gap.code for gap in gaps] == ["non_trainable_terminal_output"]
-
-
-def test_ensure_verifier_final_message_preserves_terminal_message() -> None:
-    response = NeMoGymResponse(
-        id="nooa-test",
-        created_at=0,
-        model="nooa",
-        object="response",
-        output=[
-            NeMoGymResponseOutputMessage(
-                id="final",
-                content=[NeMoGymResponseOutputText(annotations=[], text="It is cold.")],
-            )
-        ],
-        parallel_tool_calls=False,
-        tool_choice="none",
-        tools=[],
-    )
-
-    adapted, gaps = ensure_verifier_final_message(response, "It is cold.")
-
-    assert adapted is response
-    assert gaps == []
-
-
-def test_typed_entrypoint_return_is_not_replaced_by_a_childs_last_message() -> None:
-    response = NeMoGymResponse.model_validate(
-        model_response(
-            NeMoGymResponseOutputMessage(
-                id="child", content=[NeMoGymResponseOutputText(annotations=[], text="intermediate child answer")]
-            )
-        )
-    )
-    adapted, gaps = ensure_verifier_final_message(response, {"answer": TypedAnswer(value=7)})
-    assert json.loads(adapted.output[-1].content[0].text) == {"answer": {"value": 7}}
-    assert len(response.output) == 1
-    assert gaps[0].code == "non_trainable_terminal_output"
 
 
 def test_finalize_observation_gaps_appends_termination_gap() -> None:

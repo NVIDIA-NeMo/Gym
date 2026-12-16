@@ -61,6 +61,7 @@ def test_a_test_recipe_routes_its_own_taskset_to_a_row_evaluating_server(recipe,
     [
         ("multimodal/opencode.yaml", "swebench_multimodal_opencode_single_agent_turn"),
         ("multimodal/hermes.yaml", "swebench_multimodal_hermes"),
+        ("multimodal/pi.yaml", "swebench_multimodal_pi"),
     ],
 )
 def test_the_dev_recipes_keep_the_harness_evaluation(recipe, environment_name) -> None:

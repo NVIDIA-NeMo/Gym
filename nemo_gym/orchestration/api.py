@@ -385,6 +385,22 @@ class BaseComputeConfig(_StrictModel):
     pass
 
 
+# Names env_file may not re-read: Bash and Slurm act on them, and a leading `_` marks the job script's own variables.
+# Bash evaluates some assignments (`RANDOM='x[$(cmd)]'` runs cmd), so a value read into one could run a command.
+_ENV_FILE_RESERVED_PREFIXES = ("_", "BASH", "SLURM_", "SBATCH_", "SRUN_")
+_SHELL_VARIABLES = frozenset(
+    """
+    CDPATH CHILD_MAX COLUMNS COMPREPLY COMP_CWORD COMP_KEY COMP_LINE COMP_POINT COMP_TYPE COMP_WORDBREAKS COMP_WORDS
+    COPROC DIRSTACK EMACS ENV EPOCHREALTIME EPOCHSECONDS EUID EXECIGNORE FCEDIT FIGNORE FUNCNAME FUNCNEST GLOBIGNORE
+    GLOBSORT GROUPS HISTCMD HISTCONTROL HISTFILE HISTFILESIZE HISTIGNORE HISTSIZE HISTTIMEFORMAT HOME HOSTFILE HOSTNAME
+    HOSTTYPE IFS IGNOREEOF INPUTRC INSIDE_EMACS LANG LC_ALL LC_COLLATE LC_CTYPE LC_MESSAGES LC_NUMERIC LC_TIME LINENO
+    LINES MACHTYPE MAIL MAILCHECK MAILPATH MAPFILE OLDPWD OPTARG OPTERR OPTIND OSTYPE PATH PIPESTATUS POSIXLY_CORRECT
+    PPID PROMPT_COMMAND PROMPT_DIRTRIM PS0 PS1 PS2 PS3 PS4 PWD RANDOM READLINE_ARGUMENT READLINE_LINE READLINE_MARK
+    READLINE_POINT REPLY SECONDS SHELL SHELLOPTS SHLVL SRANDOM TIMEFORMAT TMOUT TMPDIR UID histchars
+    """.split()
+)
+
+
 class SlurmComputeConfig(BaseComputeConfig):
     type: Literal["slurm"]
     account: str
@@ -392,6 +408,9 @@ class SlurmComputeConfig(BaseComputeConfig):
     # Submit-side variables explicitly exported before sbatch, without writing values
     # into job.sh or the resolved config. Runtime-only Slurm variables stay untouched.
     forward_env: list[str] = []
+    # A file on the cluster that every job of the run re-reads the forward_env variables from when it starts, so a
+    # value changed there after submit, such as a rotated key, reaches the next job of the chain.
+    env_file: str | None = None
 
     @field_validator("forward_env")
     @classmethod
@@ -401,6 +420,13 @@ class SlurmComputeConfig(BaseComputeConfig):
                 raise ValueError(f"Invalid forward_env variable name: {name!r}")
         return names
 
+    @field_validator("env_file")
+    @classmethod
+    def _validate_env_file(cls, path: str | None) -> str | None:
+        if path is not None and not path.startswith("/"):
+            raise ValueError(f"env_file must be an absolute path on the cluster: {path!r}")
+        return path
+
     walltime: str | None = None
     node_pools: dict[str, NodePool] = {}
     extra_args: dict[str, str] = {}  # Job-level #SBATCH directives (e.g. --comment, --mail-user).
@@ -408,12 +434,31 @@ class SlurmComputeConfig(BaseComputeConfig):
     # `<benchmark dir>/logs/lustre-md-stats-<slurm job id>.tsv`; `gym eval lustre-stats` reads it.
     lustre_md_stats: bool = False
 
+    @model_validator(mode="after")
+    def _env_file_reads_forwarded_names(self) -> "SlurmComputeConfig":
+        if self.env_file is None:
+            return self
+        if not self.forward_env:
+            raise ValueError("env_file is re-read only for the forward_env variables; list them in forward_env.")
+        reserved = sorted(
+            name
+            for name in set(self.forward_env)
+            if name in _SHELL_VARIABLES or name.startswith(_ENV_FILE_RESERVED_PREFIXES)
+        )
+        if reserved:
+            raise ValueError(
+                f"env_file cannot re-read {', '.join(reserved)}: Bash, Slurm or the job script itself uses these names."
+            )
+        return self
+
     @model_serializer(mode="wrap")
-    def _omit_unset_lustre_md_stats(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        # Off, the saved config is the one a launcher without the field writes and can read back.
+    def _omit_unset_options(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        # Unset, the saved config is the one a launcher without these fields writes and can read back.
         data = handler(self)
         if not self.lustre_md_stats:
             data.pop("lustre_md_stats", None)
+        if self.env_file is None:
+            data.pop("env_file", None)
         return data
 
 

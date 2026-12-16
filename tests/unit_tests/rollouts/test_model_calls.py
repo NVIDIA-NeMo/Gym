@@ -917,17 +917,23 @@ def test_clearing_before_dispatch_removes_only_the_cleared_keys_pending_markers(
     assert sorted(path.name for path in tmp_path.iterdir()) == ["0-0-a1.cc.capture.pending", "1-0.dd.capture.pending"]
 
 
-def test_clear_captures_for_rollouts_removes_delta_blobs(tmp_path):
+def test_clear_captures_for_rollouts_keeps_blobs_that_earlier_rows_may_reference(tmp_path):
+    """A rerun into the same capture dir starts the capture again but keeps blobs: rows of the earlier run may name
+    their media there, and the new capture reuses whatever it writes again."""
     from nemo_gym.rollouts.model_calls import clear_model_call_captures_for_rollouts
 
     store = CaptureStore(tmp_path, capture_format="delta")
     image = "data:image/png;base64," + "A" * 2048
-    store.record("6-0", {"model_call_id": "a", "request": {"input": [{"content": image}]}, "response": {}})
-    assert any(store.blob_dir_for("6-0").iterdir())
+    exchange = {"model_call_id": "a", "request": {"input": [{"content": image}]}, "response": {}}
+    store.record("6-0", exchange)
+    blobs = sorted(store.blob_dir_for("6-0").iterdir())
+    assert blobs
 
     clear_model_call_captures_for_rollouts([{"_ng_task_index": 6, "_ng_rollout_index": 0}], [tmp_path])
 
-    assert not store.path_for("6-0").exists() and not store.blob_dir_for("6-0").exists()
+    assert not store.path_for("6-0").exists() and sorted(store.blob_dir_for("6-0").iterdir()) == blobs
+    store.record("6-0", {**exchange, "model_call_id": "b"})
+    assert [exchange["model_call_id"] for exchange in store.read("6-0")] == ["b"]
 
 
 def test_clear_capture_after_snapshot_removes_delta_blobs(tmp_path):

@@ -51,7 +51,12 @@ from nemo_gym.core.typed_exceptions import NgFailureEvent, failure_report_for
 from nemo_gym.sandbox.access import SandboxAccess
 from nemo_gym.sandbox.api import AsyncSandbox
 from nemo_gym.sandbox.config import resolve_provider_config, resolve_provider_metadata
-from nemo_gym.sandbox.providers.base import SandboxProviderOptionTypeError, SandboxSpec, SupportsSandboxSidecars
+from nemo_gym.sandbox.providers.base import (
+    SandboxProviderOptionTypeError,
+    SandboxSpec,
+    SupportsSandboxSidecars,
+    sandbox_request_rejected,
+)
 from nemo_gym.server_runtime._checkpoint.control import CheckpointMode
 from nemo_gym.server_runtime._checkpoint.environment import EnvironmentParticipant
 from nemo_gym.server_runtime._checkpoint.errors import ControlError
@@ -1054,7 +1059,8 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
             raise dependency_failure(
                 error,
                 stage=stage,
-                terminal=isinstance(error, (ConfigError, ValueError, ImportError, SandboxProviderOptionTypeError)),
+                terminal=isinstance(error, (ConfigError, ValueError, ImportError, SandboxProviderOptionTypeError))
+                or sandbox_request_rejected(error) is not None,
                 failure_kind=error.failure_kind if isinstance(error, NgFailureEvent) else PROVIDER_SETUP_FAILED,
                 name_error_type=True,
                 **evidence,

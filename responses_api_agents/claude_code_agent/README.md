@@ -103,14 +103,14 @@ claude_code_agent:
         name: my_verifier
       concurrency: 32
       model: claude-sonnet-4-6
-      anthropic_api_key: ${anthropic_api_key}
+      anthropic_api_key: ${oc.select:anthropic_api_key,""}
       anthropic_base_url: null
       max_turns: 30
       timeout: 300
       system_prompt: null
       allowed_tools: null
       disallowed_tools: null
-      claude_code_version: null
+      claude_code_version: "2.1.312"
       thinking: null
       max_thinking_tokens: null
       fold_thinking: null
@@ -121,14 +121,14 @@ claude_code_agent:
 
 - `concurrency`: max simultaneous `run()` calls
 - `model`: model name. Full names like `Qwen/Qwen3-4B-Instruct-2507` are kept as-is for local endpoints; the provider prefix is stripped only when `anthropic_base_url` is not set
-- `anthropic_api_key`: Anthropic API key, or any non-empty string for local endpoints
+- `anthropic_api_key`: unused with `model_server`. Otherwise the Anthropic API key, or the token your `anthropic_base_url` endpoint requires (leave empty for an endpoint without auth). Read from the top-level `anthropic_api_key` when set, otherwise empty. With neither `model_server` nor `anthropic_base_url` the CLI calls the Anthropic API directly, so an empty key is refused at seed and on `/run`
 - `anthropic_base_url`: if set, used as `ANTHROPIC_BASE_URL`. Leave null for the real Anthropic API
 - `max_turns`: passed to `--max-turns`. Set to `null` to omit the flag entirely (unlimited turns)
 - `timeout`: per-request wall-clock seconds. On timeout the CLI is killed and the transcript streamed so far is returned
 - `system_prompt`: appended to Claude Code's built-in system prompt via `--append-system-prompt`. The data's system message (if any) is also appended after this.
 - `allowed_tools`: passed to `--allowedTools` (e.g. `"Bash,Read"`)
 - `disallowed_tools`: passed to `--disallowedTools`
-- `claude_code_version`: npm version to pin on auto-install (null means latest)
+- `claude_code_version`: Claude Code version. Sandbox sessions require it and download this exact native release; the shipped config pins the tested version, 2.1.312. Locally it pins the npm auto-install, which runs only when no `claude` is on PATH (`null` installs the latest)
 - `thinking`: passed to `--thinking` (`disabled`, `adaptive`, or `enabled`)
 - `max_thinking_tokens`: passed to `--max-thinking-tokens` to cap thinking token usage
 - `fold_thinking`: whether thinking is folded into the assistant message text as `<think>...</think>`. `null` (default) folds it unless training-token capture is on. `false` returns the capture-style transcript without capture: thinking as separate `reasoning` items, so the final message holds only the answer (useful when a judge grades the final message). `true` is rejected under capture
@@ -270,7 +270,7 @@ new session. Unseeded requests retain the existing local behavior.
 For an agent-owned sandbox, add these fields to the agent config:
 
 ```yaml
-claude_code_version: "2.1.108"
+claude_code_version: "2.1.312"
 sandbox_provider: sandbox  # top-level provider config, shared with other harnesses
 sandbox_config:
   image: ubuntu:24.04
@@ -356,13 +356,14 @@ through the same command builder used locally. This fallback is sandbox-only:
 local `/run` uses only its explicit `skills_ref`, and unseeded `/v1/responses` does
 not pick up configured skills. The collector's
 run-level skills option remains unsupported for materialized task rows.
-`SandboxAccess.env` is forwarded to Claude Code, except `ANTHROPIC_*`,
-`CLAUDE_CODE_*` and `NEMO_GYM_*` variables, the variables that the agent sets
-itself, and `PWD`, which stays the task workdir. A forwarded entry replaces a
-variable of the same name of the sandbox. The seed is rejected with HTTP 422,
-before the agent connects to the sandbox, when an entry without one of the three
-prefixes has a name that is not a shell variable name or a value that holds a
-NUL character. Client settings belong in `extra_env`.
+`SandboxAccess.env` is forwarded to Claude Code, except the variables that the
+agent sets itself and `PWD`, which stays the task workdir. A forwarded entry
+replaces a variable of the same name of the sandbox. The seed is rejected with
+HTTP 422, before the agent connects to the sandbox, when an entry's name begins
+with `ANTHROPIC_`, `CLAUDE_CODE_` or `NEMO_GYM_` or is not a shell variable
+name, or when its value holds a NUL character: see
+[Check the environment variables of a borrowed sandbox](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#check-the-environment-variables-of-a-borrowed-sandbox).
+Client settings belong in `extra_env`.
 
 Sandbox requests accept one user text prompt (a string or a single user message),
 optionally preceded by one system message. Assistant/developer messages, multiple
@@ -406,10 +407,18 @@ A turn that Claude Code ended because the model's replies stopped at the per-cal
 request. Its `result` event states `api_error: "max_output_tokens"` and no status, although every request got a
 response. Claude Code 2.1.312 wrote that event after four replies with the stop reason `max_tokens`: the first
 reply and three that answered its request to resume. The activation is returned `incomplete` with
-`incomplete_details.reason` `max_output_tokens`. It states no cause, and the Environment Server verifies it.
+`incomplete_details.reason` `max_output_tokens` and the cause `model_output_limit` in `metadata.ng_agent_outcome`,
+and the Environment Server verifies it.
+
+An activation that ended on a limit of the agent's is returned `incomplete` with that limit as its cause, and the
+Environment Server verifies it: `agent_timeout` when `timeout` stopped Claude Code, and `agent_limit` when Claude
+Code ended the turn at `max_turns`. A run that `POST /rollouts/{rollout_id}/stop` ended states no cause.
 
 A turn that ended on a request above the model's context window is returned `incomplete`, without an error, with the
-cause `model_context_limit` in `metadata.ng_agent_outcome`. The Environment Server verifies an `incomplete` response,
+cause `model_context_limit` in `metadata.ng_agent_outcome`. `SimpleResponsesAPIAgent.report_context_limit` writes that
+cause: see
+[Report a cause; let the environment decide](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#report-a-cause-let-the-environment-decide).
+The Environment Server verifies an `incomplete` response,
 whatever its `agent_outcome_policy` holds. The agent recognizes two `result` events of Claude Code 2.1.312. In one,
 Claude Code names the overflow itself with the terminal reason `prompt_too_long`. In the other, vLLM refused the
 request with the status 400 and a message that names the maximum context length or the maximum model length, such as
@@ -470,9 +479,9 @@ container runs it, for benchmarks that grade such a harness.
   (`CLAUDE_CONFIG_DIR/projects`: one JSONL file for each session and for each subagent, with per-call token
   counts and timestamps, also for a run stopped at its time limit) to `<sandbox_logs_dir>/sessions/projects`
   before the session directory is removed, as Harbor does with `/logs/agent`. The copy runs under `timeout`,
-  which the sandbox image must provide and which ends the copy in the sandbox at its limit. The limit counts
-  from when the sandbox starts the copy, so a copy that starts late and runs to its limit can end after the
-  session closes. Only the agent server logs a copy that fails. Default `null` (not copied).
+  which the sandbox image must provide. For the copy's time limit and for where a failed copy is recorded, see
+  [Keep harness records in a sandbox log directory](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#keep-harness-records-in-a-sandbox-log-directory).
+  Default `null` (not copied).
 - `allow_root_workdir` (sandbox sessions): accept a task working directory of `/` (images without a
   `WORKDIR`); the runtime and session files stay under `/tmp`, as a harness's own files do there.
 - `harbor_system_dependencies` (sandbox sessions): before installing Claude Code, run Harbor 0.24's
