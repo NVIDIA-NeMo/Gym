@@ -459,14 +459,10 @@ def test_unsupported_seed_rejected_before_connection(setup, option):
     sandbox.exec.assert_not_awaited()
 
 
-@pytest.mark.parametrize("setting", [{"compaction_enabled": False}, {"compaction_thinking_level": "medium"}])
-def test_unsupported_compaction_rejected_before_connection(
-    setup: tuple[OpenClawAgent, Sandbox], setting: dict[str, bool | str]
-) -> None:
+def test_unsupported_compaction_rejected_before_connection(setup: tuple[OpenClawAgent, Sandbox]) -> None:
     agent, sandbox = setup
     agent.config.openclaw_version = "2026.7.1"
-    for key, value in setting.items():
-        setattr(agent.config, key, value)
+    agent.config.compaction_enabled = False
     with (
         patch("responses_api_agents.openclaw_agent.app.AsyncSandbox.connect", new_callable=AsyncMock) as connect,
         TestClient(agent.setup_webserver()) as client,
@@ -483,18 +479,13 @@ def test_sandbox_compaction_settings_reach_openclaw(setup: tuple[OpenClawAgent, 
     agent.config.openclaw_version = "2026.8.1"
     agent.config.compaction_mode = "safeguard"
     agent.config.compaction_enabled = False
-    agent.config.compaction_thinking_level = "medium"
     with TestClient(agent.setup_webserver()) as client:
         created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
         created.raise_for_status()
         client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"}).raise_for_status()
         client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"])).raise_for_status()
     config = json.loads(sandbox.files[f"{sandbox.directory}/home/.openclaw/openclaw.json"])
-    assert config["agents"]["defaults"]["compaction"] == {
-        "mode": "safeguard",
-        "enabled": False,
-        "thinkingLevel": "medium",
-    }
+    assert config["agents"]["defaults"]["compaction"] == {"mode": "safeguard", "enabled": False}
 
 
 def test_several_workers_seed_sessions(setup):

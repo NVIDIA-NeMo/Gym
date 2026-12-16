@@ -839,9 +839,6 @@ class OpenClawAgentConfig(BaseResponsesAPIAgentConfig):
     openclaw_config: dict[str, Any] = Field(default_factory=dict)
     compaction_mode: Literal["default", "safeguard"] | None = None
     compaction_enabled: StrictBool | None = None
-    compaction_thinking_level: (
-        Literal["off", "minimal", "low", "medium", "high", "xhigh", "adaptive", "max", "ultra", "inherit"] | None
-    ) = None
     context_window: Optional[int] = None
     max_output_tokens: Optional[int] = None
     model_compat: dict[str, Any] = Field(
@@ -968,19 +965,17 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
     _local_setup_task: asyncio.Task[None] | None = PrivateAttr(default=None)
 
     def _check_compaction_version(self, *, local: bool) -> None:
-        if self.config.compaction_enabled is None and self.config.compaction_thinking_level is None:
+        if self.config.compaction_enabled is None:
             return
         version = self.config.openclaw_version
         if local:
             try:
                 version = resolve_openclaw_version(version)
             except ValueError as error:
-                raise HTTPException(422, "Compaction settings require an exact OpenClaw version") from error
-        # OpenClaw's strict compaction schema accepts mode on earlier releases, but rejects both of these keys.
+                raise HTTPException(422, "compaction_enabled requires an exact OpenClaw version") from error
+        # Older releases support compaction.mode but reject compaction.enabled.
         if tuple(map(int, version.split("-")[0].split("."))) < (2026, 8, 1):
-            raise HTTPException(
-                422, "compaction_enabled and compaction_thinking_level require OpenClaw 2026.8.1 or later"
-            )
+            raise HTTPException(422, "compaction_enabled requires OpenClaw 2026.8.1 or later")
 
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> OpenClawSandboxSession:
         """Install a pinned runtime in the borrowed or agent-owned session sandbox."""
@@ -1933,13 +1928,14 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         # tool_search/tool_describe/dispatch_action. Keep the tool list 2026.6.11 exposed; 2026.6.11 accepts the key.
         cfg.setdefault("tools", {})["toolSearch"] = False
         self._deep_merge(cfg, copy.deepcopy(self.config.openclaw_config))
-        for key, value in (
-            ("mode", self.config.compaction_mode),
-            ("enabled", self.config.compaction_enabled),
-            ("thinkingLevel", self.config.compaction_thinking_level),
-        ):
-            if value is not None:
-                cfg.setdefault("agents", {}).setdefault("defaults", {}).setdefault("compaction", {})[key] = value
+        if self.config.compaction_mode is not None:
+            cfg.setdefault("agents", {}).setdefault("defaults", {}).setdefault("compaction", {})["mode"] = (
+                self.config.compaction_mode
+            )
+        if self.config.compaction_enabled is not None:
+            cfg.setdefault("agents", {}).setdefault("defaults", {}).setdefault("compaction", {})["enabled"] = (
+                self.config.compaction_enabled
+            )
         if self.config.model_server:
             providers = cfg.setdefault("models", {}).setdefault("providers", {})
             nemo = providers.setdefault("nemo", {})

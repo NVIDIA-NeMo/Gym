@@ -133,7 +133,7 @@ def test_local_run_rejects_unsupported_compaction_before_seed(monkeypatch: pytes
 
 @pytest.mark.asyncio
 async def test_local_compaction_checks_installer_version(monkeypatch: pytest.MonkeyPatch) -> None:
-    agent = _make_agent(openclaw_version="2026.11.5", compaction_thinking_level="inherit")
+    agent = _make_agent(openclaw_version="2026.11.5", compaction_enabled=True)
     monkeypatch.setenv("OPENCLAW_VERSION", "2026.6.11")
     with pytest.raises(HTTPException, match="2026.8.1") as error:
         await agent._run_openclaw("task", None)
@@ -396,21 +396,18 @@ class TestParseOpenclawSession:
 
 
 class TestBuildOpenclawConfig:
-    def test_compaction_overrides_only_explicit_settings(self) -> None:
-        local = {"agents": {"defaults": {"compaction": {"enabled": False, "thinkingLevel": "low"}}}}
-        agent = _make_agent(
-            openclaw_version="2026.11.5", openclaw_config=local, compaction_enabled=True, compaction_mode="default"
-        )
+    @pytest.mark.parametrize(("enabled", "expected"), [(None, False), (True, True)])
+    def test_local_compaction_enabled_precedence(self, enabled, expected) -> None:
+        local = {"agents": {"defaults": {"compaction": {"enabled": False, "mode": "default"}}}}
+        agent = _make_agent(openclaw_version="2026.11.5", openclaw_config=local, compaction_enabled=enabled)
         cfg = agent._build_openclaw_config({})
-        assert cfg["agents"]["defaults"]["compaction"] == {"enabled": True, "thinkingLevel": "low", "mode": "default"}
+        assert cfg["agents"]["defaults"]["compaction"] == {"enabled": expected, "mode": "default"}
 
     def test_compaction_mode_still_works_on_2026_6_11(self) -> None:
         cfg = _make_agent(openclaw_version="2026.6.11", compaction_mode="safeguard")._build_openclaw_config({})
         assert cfg["agents"]["defaults"]["compaction"] == {"mode": "safeguard"}
 
-    def test_invalid_compaction_settings_rejected(self) -> None:
-        with pytest.raises(ValidationError, match="compaction_thinking_level"):
-            _config(openclaw_version="2026.11.5", compaction_thinking_level="automatic")
+    def test_invalid_compaction_enabled_rejected(self) -> None:
         with pytest.raises(ValidationError, match="compaction_enabled"):
             _config(openclaw_version="2026.11.5", compaction_enabled="no")
 
