@@ -687,6 +687,10 @@ class _ActivationDeadlineExpired(Exception):
     """The immutable activation window elapsed before process launch."""
 
 
+# An event loop with millisecond timers can raise a deadline's timeout about a millisecond before the deadline.
+_DEADLINE_SEEN_EARLY_SECONDS = 0.01
+
+
 def _dump_with_serialized_member(value: dict[str, Any], member: str, serialized: str) -> str:
     return (
         "{"
@@ -3042,12 +3046,17 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 task_id=state.request.task_id.task_id,
                 rollout_id=state.request.episode_id.capture_key,
             )
-            return self._make_session_response(
+            response = self._make_session_response(
                 state,
                 body,
                 timeout=timeout,
                 outcome=OpenCodeRunOutcome(status="incomplete", error_type="timeout"),
             )
+            # Only the activation's own deadline is the agent's time limit: a step that timed out before it keeps
+            # its cause and states no limit.
+            if monotonic() >= deadline - _DEADLINE_SEEN_EARLY_SECONDS:
+                response = self.report_outcome(response, {"timed_out": True})
+            return response
         except BaseException as error:
             failure = error
             raise

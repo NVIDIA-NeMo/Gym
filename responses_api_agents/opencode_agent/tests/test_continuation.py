@@ -8,6 +8,7 @@ import json
 import shlex
 import sqlite3
 from pathlib import Path
+from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -29,6 +30,7 @@ from nemo_gym.core import (
 )
 from nemo_gym.sandbox import SandboxStatus
 from nemo_gym.trajectory import NG_AGENT_SANDBOX_OBSERVATION_KEY, SandboxObservation
+from responses_api_agents.opencode_agent import app as opencode_app
 from responses_api_agents.opencode_agent.app import _CACHED_DATE_PLUGIN as CACHED_DATE_PLUGIN
 from responses_api_agents.opencode_agent.continuation import classify_opencode_run
 from responses_api_agents.opencode_agent.snapshot import snapshot
@@ -502,6 +504,8 @@ def test_first_expiry_before_launch_can_start_next_activation(setup, tmp_path, s
         result = first.json()
         assert result["status"] == "incomplete" and result["output"] == []
         assert result["usage"] is None and roots(result["_ng_agent_observations"])[0]["error_type"] == "timeout"
+        # The activation ended at its own time limit, though OpenCode never started.
+        assert json.loads(result["metadata"]["ng_agent_outcome"]) == {"failure_kind": "agent_timeout"}
         sandbox.launch.assert_not_awaited()
         assert activate(client, 1, timeout=0.01).json() == result
         sandbox.exec, sandbox.upload = execute, upload
@@ -511,6 +515,56 @@ def test_first_expiry_before_launch_can_start_next_activation(setup, tmp_path, s
         receipt = close(client, request)
         assert [r["status"] for r in roots(receipt["agent_observations"])] == ["incomplete", "completed"]
         assert receipt["cleanup_confirmed"]
+
+
+@pytest.mark.parametrize("stage", ["prepare", "upload"])
+def test_a_step_that_times_out_before_the_time_limit_states_no_limit(setup, tmp_path, stage):
+    agent, sandbox = setup
+    install_artifact_runner(sandbox, tmp_path)
+    execute, upload = sandbox.exec, sandbox.upload
+
+    async def timed_out_exec(command, **kwargs):
+        if stage == "prepare" and command.startswith("mkdir") and "/activation-1" in command:
+            return SimpleNamespace(return_code=None, stdout="", stderr="", error_type="timeout")
+        await execute(command, **kwargs)
+        return execute.return_value
+
+    async def timed_out_upload(source, destination):
+        if stage == "upload" and destination.endswith("process_supervisor.sh"):
+            raise TimeoutError("provider upload timed out")
+        await upload(source, destination)
+
+    with TestClient(agent.setup_webserver()) as client:
+        request = start(client)
+        timed_out_exec.return_value = execute.return_value
+        sandbox.exec = timed_out_exec
+        sandbox.upload = timed_out_upload
+        result = activate(client, 1).json()
+        assert result["status"] == "incomplete" and result["output"] == []
+        assert roots(result["_ng_agent_observations"])[0]["error_type"] == "timeout"
+        # Most of the activation's 30 seconds were left: this is not the agent's time limit.
+        assert "ng_agent_outcome" not in result["metadata"]
+        sandbox.launch.assert_not_awaited()
+        sandbox.exec, sandbox.upload = execute, upload
+        close(client, request)
+
+
+def test_a_time_limit_seen_just_before_its_deadline_is_still_the_time_limit(setup, tmp_path, monkeypatch):
+    agent, sandbox = setup
+    install_artifact_runner(sandbox, tmp_path)
+    # An event loop with millisecond timers raises the timeout up to about a millisecond early.
+    monkeypatch.setattr(
+        opencode_app, "monotonic_timeout", lambda deadline: asyncio.timeout(deadline - monotonic() - 0.003)
+    )
+    with TestClient(agent.setup_webserver()) as client:
+        request = start(client)
+        agent.sem = asyncio.Semaphore(0)
+        result = activate(client, 1, timeout=0.05).json()
+        assert result["status"] == "incomplete"
+        assert json.loads(result["metadata"]["ng_agent_outcome"]) == {"failure_kind": "agent_timeout"}
+        sandbox.launch.assert_not_awaited()
+        agent.sem = asyncio.Semaphore(1)
+        close(client, request)
 
 
 def test_expired_later_activation_keeps_prior_status_and_no_duplicate_turns(setup, tmp_path):
