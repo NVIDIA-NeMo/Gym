@@ -14,13 +14,14 @@
 # limitations under the License.
 """The remote collector reads each large source a bounded number of times, and still sees a change during collection.
 
-Every check that binds a source to a recorded digest (quality binding, export receipt, health sources) uses the
-opening snapshot, and one closing snapshot proves the sources ended as they started. Each snapshot hash is one pass;
-the parse hashes the bytes it reads and must match the opening snapshot, which also catches a rewrite during the
-parse that is undone before the closing snapshot. The real ``COLLECT_SCRIPT`` runs with ``open`` instrumented, as on
-a login node.
+The parse hashes the bytes it reads, and that digest is the source's snapshot: every check that binds a source to a
+recorded digest (quality binding, export receipt, health sources) uses it. A second reader proves the parsed bytes did
+not change while they were read. For a Store run that is the Store reader, which compares the digest of the bytes it
+parses; any other run hashes its parsed sources again in the closing snapshot. The real ``COLLECT_SCRIPT`` runs with
+``open`` instrumented, as on a login node.
 """
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -29,16 +30,15 @@ from pathlib import Path
 from nemo_gym.eval.recovery.evidence import (
     COLLECT_SCRIPT,
     CollectedEvidence,
+    select_managed_evidence,
 )
 from tests.helpers.recovery_evidence import complete_job, ident, produce_quality, write_job_dir
+from tests.helpers.recovery_store_runs import save_store_run
 
 
 # Counts binary reads of artifacts/rollouts.jsonl. MUTATE=append adds a row just before the parse opens the file.
 # MUTATE=aba rewrites the rows after the first in place (same size) once the parse has read the first one, and
-# restores the bytes and modification time when the parse is done, so the closing snapshot matches the opening one.
-# MUTATE=opening rewrites the block the opening snapshot has just hashed (same size, in place),
-# with every stat of the file frozen as on a filesystem with coarse timestamps: stat identity cannot see it, and the
-# opening digest mixes old and new bytes.
+# restores the bytes and modification time when the parse is done, so the file ends as it started.
 _INSTRUMENT = r"""
 import builtins, os, sys
 _open, _opens, _mode = builtins.open, [], os.environ.get("MUTATE")
@@ -67,31 +67,9 @@ class _ABAReader:
             self._first_length = len(line)
         self._lines += 1
         return line
-_frozen, _real_stat, _real_fstat = [], os.stat, os.fstat
-def _is_rollouts(path):
-    return str(path).endswith(os.path.join("artifacts", "rollouts.jsonl"))
-def _frozen_stat(path, *args, **kwargs):
-    return _frozen[0] if _frozen and _is_rollouts(path) else _real_stat(path, *args, **kwargs)
-def _frozen_fstat(fd):
-    return _frozen[0] if _frozen and _is_rollouts(os.readlink(f"/proc/self/fd/{fd}")) else _real_fstat(fd)
-def _rewrite_after_first_block(path, source):
-    _frozen.append(_real_stat(path))
-    os.stat, os.fstat = _frozen_stat, _frozen_fstat
-    read, done = source.read, []
-    def wrapped(size=-1):
-        block = read(size)
-        if block and not done:
-            done.append(True)
-            with _open(path, "r+b") as handle:
-                handle.write(block.replace(b"x", b"y"))
-        return block
-    source.read = wrapped
-    return source
 def _counting_open(path, mode="r", *args, **kwargs):
     if str(path).endswith(os.path.join("artifacts", "rollouts.jsonl")) and mode == "rb":
         _opens.append(sys._getframe(1).f_code.co_name)
-        if _mode == "opening" and _opens == ["sha256"]:
-            return _rewrite_after_first_block(path, _open(path, mode, *args, **kwargs))
         if _mode == "append" and _opens[-1] == "rows":
             with _open(path, "ab") as handle:
                 handle.write(b'{"_ng_task_index": 99, "_ng_rollout_index": 0, "reward": 0.0}\n')
@@ -130,17 +108,28 @@ def finished_job(tmp_path: Path) -> Path:
     return job
 
 
-def test_rollouts_are_read_by_one_opening_hash_one_parse_and_one_closing_hash(tmp_path) -> None:
+def test_a_run_without_a_store_reads_rollouts_by_one_parse_and_one_closing_hash(tmp_path) -> None:
     job = finished_job(tmp_path)
     collected, opens = run_collector(job)
-    # Before: two passes per snapshot hash, the quality binding and the receipt check each hashing again, and the
-    # closing snapshot taken twice, so up to 11 reads of the largest file. Now 3, and the parse runs once.
-    assert opens == ["sha256", "rows", "sha256"]
+    # No Store reader parses these sources again, so the closing snapshot hashes them to prove they did not change.
+    assert opens == ["rows", "sha256"]
     assert collected.source_digests is not None
     assert collected.quality is not None and collected.mlflow["receipt"]["run_id"] == "postrun-run"
 
 
-def test_the_bound_checks_use_the_opening_snapshot_digests(tmp_path) -> None:
+def test_a_store_run_reads_rollouts_by_one_parse(tmp_path) -> None:
+    # Its Store reader parses the outcome files again and refuses bytes other than the collector's digests.
+    save_store_run(tmp_path, "healthy", n=4)
+    collected, opens = run_collector(tmp_path)
+    assert opens == ["rows"]
+    assert collected.managed_store and collected.source_digests is not None
+    assert (
+        collected.source_digests["rollouts.jsonl"]
+        == hashlib.sha256((tmp_path / "artifacts" / "rollouts.jsonl").read_bytes()).hexdigest()
+    )
+
+
+def test_the_bound_checks_use_the_parsed_snapshot_digests(tmp_path) -> None:
     job = finished_job(tmp_path)
     collected, _ = run_collector(job)
     binding = collected.quality["provenance"]["rollout_artifact_digests"][0]
@@ -167,18 +156,21 @@ def test_a_same_size_rewrite_during_the_parse_is_caught_even_when_undone_before_
 
     collected, opens = run_collector(job, mutate="aba")
 
-    # The closing snapshot alone cannot see it: the bytes and modification time are back. Only the parse digest can.
+    # The bytes and modification time are back, but the parse digest covers the rewritten bytes and the closing
+    # hash the restored ones.
     assert (saved.read_bytes(), saved.stat().st_mtime_ns) == (original, mtime)
-    assert opens == ["sha256", "rows", "sha256"]
+    assert opens == ["rows", "sha256"]
     assert collected.source_digests is None
 
 
-def test_a_same_tick_rewrite_during_the_opening_hash_leaves_the_sources_unstable(tmp_path) -> None:
-    # The per-call second pass used to catch this. The opening digest now mixes old and new bytes, so it matches
-    # neither the parse digest nor the closing snapshot.
-    job = padded_job(tmp_path)
+def test_a_rewrite_during_a_store_runs_parse_is_refused_once_its_store_reader_runs(tmp_path) -> None:
+    save_store_run(tmp_path, "healthy", n=64)
+    saved = tmp_path / "artifacts" / "rollouts.jsonl"
+    original = saved.read_bytes()
 
-    collected, _ = run_collector(job, mutate="opening")
+    collected, opens = run_collector(tmp_path, mutate="aba")
+    selected = select_managed_evidence(collected, tmp_path)
 
-    assert b"y" in (job / "artifacts" / "rollouts.jsonl").read_bytes()  # the rewrite happened
-    assert collected.source_digests is None
+    assert saved.read_bytes() == original
+    assert opens == ["rows"]
+    assert selected.managed_selection is None
