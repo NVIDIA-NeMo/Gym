@@ -25,6 +25,10 @@ import pytest
 from nemo_gym.eval.recovery.evidence import CollectedEvidence
 from nemo_gym.eval.recovery.gate import trial_verdict
 from nemo_gym.eval.recovery.trials import _observed_trial_operations, recovered_attempt_joins
+from nemo_gym.rollouts.trajectory_builder import _build_trajectory_record
+from nemo_gym.trajectory.model_call_record import build_model_call_record
+from tests.unit_tests.eval.recovery.test_eval_recovery_gate import scored
+from tests.unit_tests.eval.recovery.test_output_budget_refit_facts import collect
 from tests.unit_tests.eval.recovery.test_recovered_policy_trial_gate import _collected, _decide, _policy_call
 
 
@@ -92,6 +96,39 @@ def test_a_refusal_recovered_by_an_output_budget_refit_is_no_trial_failure(count
     # The refusal stays on the call and the row for diagnostics.
     assert EVENT_ID in _policy_call(collected)["response_metadata"]["failure_report"]["events"]
     assert EVENT_ID in collected.results[0]["_ng_failure_events"]
+
+
+@pytest.mark.parametrize("chat", [False, True])
+@pytest.mark.parametrize("tokenized", [False, True])
+def test_a_captured_refit_reaches_the_trial_verdict(tmp_path, tokenized, chat):
+    # The run saves the call as its capture line, its row's model-call record and its trajectory; the collector
+    # projects that trajectory. The refit must survive each step for the verdict to see it.
+    collected = _refitted(tokenized=tokenized, chat=chat)
+    call = _policy_call(collected)
+    meta = call["response_metadata"]
+    refit = meta["output_budget_refit"]
+    fields = ("status_code", "dialect", "finish_reason", "model_ref", "failure_report", "model_operations")
+    exchange = {key: meta[key] for key in fields if key in meta} | {
+        "model_call_id": call["model_call_id"],
+        "requested_max_tokens": refit["requested_max_tokens"],
+        "applied_max_tokens": refit["applied_max_tokens"],
+        "output_budget_refit": refit,
+        "response": {"id": meta["response_id"]}
+        | ({"choices": [{"finish_reason": "stop"}]} if chat else {"status": meta["response_status"]}),
+    }
+    record = build_model_call_record(exchange, call_index=0).model_dump()
+    trajectory = _build_trajectory_record(
+        {"_ng_task_index": 0, "_ng_rollout_index": 0}, {"ng_model_call_capture": {"calls": [record]}}
+    )
+    saved = trajectory.model_calls[0].model_dump(mode="json")
+    row = scored(0) | {"ng_trajectory": {"task_id": "0", "rollout_id": "r", "model_calls": [saved]}}
+    [projected] = collect(tmp_path, [row]).results[0]["ng_trial_observations"]["model_calls"]
+    assert projected["response_metadata"]["output_budget_refit"] == refit
+
+    call["response_metadata"] = projected["response_metadata"]
+    passed, reason, report = trial_verdict(_decide(collected), collected)
+    assert passed is True, reason
+    assert report["status"] == "PASS" and report["exact"] is True
 
 
 def test_a_refit_does_not_stand_in_for_a_recovered_retry_no_scored_trial_joins():
