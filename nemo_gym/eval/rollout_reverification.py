@@ -822,10 +822,10 @@ def _build_verify_payload(
         task_data = fields.pop("task_data", {})
         if not isinstance(task_data, dict):
             raise ConfigError("reverify: task_input.task_data must be an object")
-        # Group coordinates identify a collected attempt. Only the materialized
-        # row owns them, even when a task payload happens to use the same names.
+        # The materialized row owns the task source and group coordinates. Nested
+        # task fields must not redirect a saved answer to a different verifier.
         task_data = dict(task_data)
-        for key in ("_ng_group_id", "_ng_group_attempt"):
+        for key in (TASK_SOURCE_KEY_NAME, "_ng_group_id", "_ng_group_attempt"):
             task_data.pop(key, None)
             fields.pop(key, None)
         for key in fields.keys() & task_data.keys():

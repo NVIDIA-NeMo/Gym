@@ -947,6 +947,30 @@ class TestBuildVerifyPayload:
         assert _build_verify_payload(pair) == {**coordinates, "answer": 42, "response": {}}
         assert pair.input["task_input"]["task_data"]["_ng_group_id"] == "nested"
 
+    @pytest.mark.parametrize("container", ["task_input", "task_data"])
+    @pytest.mark.parametrize("source_on_input", [True, False], ids=["top-level-source", "collected-environment"])
+    def test_nested_task_source_cannot_reroute_reverification(self, container, source_on_input) -> None:
+        semantic, math = "question_bank_semantic", "question_bank_math"
+        config = {
+            semantic: {"resources_servers": {"stem_judge": {}}},
+            math: {"resources_servers": {"stem_judge": {}}},
+            "semantic_env": {
+                "environment_servers": {"single_agent_turn_legacy": {"resources_server": {"name": semantic}}}
+            },
+        }
+        fields = {"task_source": math, "expected_answer": "2"}
+        row = {"task_input": fields if container == "task_input" else {"task_data": fields}}
+        if source_on_input:
+            row["task_source"] = semantic
+        saved = {"response": {}, "mask_sample": True, "_ng_environment_server": "semantic_env"}
+
+        payload = build_reverification_payload(input_row=row, saved_row=saved)
+
+        assert _rs_for_row(payload, {}, config) == semantic
+        assert payload.get("task_source") == row.get("task_source")
+        assert payload["expected_answer"] == "2"
+        assert fields["task_source"] == math
+
     def test_generic_task_input_preserves_verifier_fields(self) -> None:
         fields = {"responses_create_params": {"input": "q1"}, "instance_id": "a", "verifier_metadata": {"answer": 42}}
         pair = InputRolloutPair(
