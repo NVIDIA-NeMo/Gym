@@ -1,0 +1,30 @@
+# k3s_box sandbox provider config: Helm chart tasks (the Kubernetes tasks of Harbor forks, such as Incident Arena) on
+# single-node rootless k3s inside one OpenSandbox box. See provider.py for what runs where.
+#
+#   gym dataset validate incident_arena --sandbox k3s_box
+#
+# kit_files_dir holds k3s.bin, k3s-airgap-images-amd64.tar.zst, pyroute2_lib.tgz, helm.bin and cni-plugins.tgz.
+# image_bundle_dir holds one <task folder name>.tar of the task's images per task (kit/registry.py serves it).
+sandbox:
+  default_metadata:
+    sandbox-api: opensandbox-sdk
+  k3s_box:
+    box_image: ${oc.env:K3S_BOX_IMAGE}
+    kit_files_dir: ${oc.env:K3S_BOX_KIT_FILES}
+    image_bundle_dir: ${oc.env:K3S_BOX_IMAGE_BUNDLES}
+    min_disk_gib: 75
+    cluster_up_timeout_s: 900
+    # The box's own provider. Its egress policy is always deny-all.
+    inner:
+      opensandbox:
+        connection:
+          domain: ${oc.env:OPENSANDBOX_DOMAIN,opensandbox-server.opensandbox-system.svc.cluster.local}
+          api_key: ${oc.env:OPENSANDBOX_API_KEY}
+          protocol: http
+          request_timeout_s: 300
+          use_server_proxy: true
+          transport_backend: aiohttp
+          tls_verify: false
+        create:
+          request_timeout_s: 1200
+          connect_attempt_timeout_s: 1500

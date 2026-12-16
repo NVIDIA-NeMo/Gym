@@ -104,6 +104,26 @@ def _size_to_mb(raw: str) -> int:
     return int(float(text[:-1]) * units[text[-1]])
 
 
+class HarborHelm(BaseModel):
+    """``[environment.kwargs]`` of a task whose environment is a Helm chart (``environment/<chart_path>/Chart.yaml``).
+
+    Harbor forks with a Kubernetes environment select it by that file and read these keys, with these defaults. A key
+    they read that is not listed here is refused rather than ignored.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    chart_path: str = "chart"
+    namespace: str = "default"
+    values_files: list[str] = Field(default_factory=list)
+    load_images: list[str] = Field(default_factory=list)
+    helm_timeout: str = "300s"
+    cluster_create_timeout_sec: float = Field(default=420, gt=0)
+    ready_timeout_sec: float = Field(default=180, gt=0)
+    main_selector: str | None = None
+    main_container: str | None = None
+
+
 class HarborEnvironment(HarborPhaseSettings):
     """``[environment]``: the sandbox the agent works in.
 
@@ -128,6 +148,8 @@ class HarborEnvironment(HarborPhaseSettings):
     healthcheck: HarborHealthcheck | None = None
     workdir: str | None = None
     network_mode: Literal["public", "no-network", "allowlist"] = "public"
+    # Settings Harbor hands to the environment class; a Helm chart task's are :class:`HarborHelm`.
+    kwargs: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="before")
     @classmethod

@@ -258,6 +258,13 @@ class HarborSandboxMixin:
         in_task_image = runs_task_image and not task.overlay
         user = _creation_user(task, default) if in_task_image else None
         provider_options = self._provider_options_within(resources, task, role)
+        if task.helm is not None:
+            # The k3s_box provider starts the chart from the task's environment/ folder (see that provider).
+            provider_options["helm"] = task.helm.model_dump() | {
+                "task_dir": str(task.path),
+                "environment_dir": str(task.path / "environment"),
+                "task_name": task.config.task.get("name") or task.task_id,
+            }
         if network_policy is not None:
             provider_options["network_policy"] = dict(network_policy)
         elif role == "verifier" or task.config.environment.network_mode == "public":
