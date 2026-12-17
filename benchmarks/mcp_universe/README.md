@@ -25,6 +25,12 @@ desktop app (SerpAPI, Google Maps, GitHub, Notion, Blender).
 
 ## Status
 
-PoC: `prepare.py` and the evaluator port are implemented and unit-tested. The two MCP servers
-(`yfinance`, `calculator`) are not wired into the rollout yet: the prepared rows are not solvable by an agent
-until they are. A representative evaluation is therefore not yet recorded.
+PoC: `prepare.py`, the evaluator port and the `yfinance` / `calculator` tool routes are implemented and
+unit-tested; `gym env validate` and `gym env test` pass. A 2026-12-17 smoke run with `qwen3.7-plus` through
+DashScope's OpenAI-compatible endpoint (`gym eval run --benchmark mcp_universe --split benchmark --limit 2
+--num-repeats 1`) returned reward 1.0 on both tasks: task 0 scored 1.0 twice (10 and 7 tool calls, 96 s and
+166 s) and task 1 scored 1.0 (7 tool calls, 115 s). This is not yet a representative evaluation: 2 of 40 tasks,
+one model, no sampling overrides.
+
+`yfinance`'s `Ticker.isin` lookup queries `markets.businessinsider.com`; on a network that blocks it the
+yfinance tools time out at that check (upstream behaviour). The smoke above stubbed that check locally.
