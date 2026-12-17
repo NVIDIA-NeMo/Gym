@@ -212,17 +212,24 @@ Gym has three CI entry points:
 
 For mirrored PR pushes, main Gym CICD resolves the PR merge commit once and uses that exact revision for change detection, builds, and tests. A stale mirror or unavailable merge commit fails revision selection rather than testing the unmerged PR head. Main pushes, scheduled/manual runs, and merge-queue runs retain their event revision.
 
-**Triggering trusted CI (`/ok to test`):** The mirrored Gym CICD and Fern
-workflows run automatically for verified commits from NVIDIA-NeMo members. If
-your commits are unverified, or you are an external contributor, these trusted
-workflows do not start until a qualified NVIDIA-NeMo vetter comments
-`/ok to test <full commit SHA>` on the PR. Use the full 40-character SHA
-(`git rev-parse HEAD`), not an abbreviation. Approval applies to the current
-head; after an unverified head changes, a qualified vetter must approve the new
-full SHA.
+**Requesting CI (`/ci`):** For a non-docs PR, a person with repository write
+access must comment `/ci <full commit SHA>` in the PR conversation. Use the
+full 40-character head SHA from `git rev-parse HEAD`. Autobot mirrors an
+eligible head to `pull-request/<n>` and releases the protected `public-ci`
+environment for that head. Each new head needs a new `/ci` command, including
+verified commits from NVIDIA-NeMo members. Contributors without write access
+must ask a maintainer to request CI.
+
+Fork heads also require trust vetting. Autobot follows the review command's
+vetting rules; when it cannot vet the head, a qualified NVIDIA-NeMo vetter
+must post `/ok to test <full commit SHA>` before retrying `/ci`.
+`/ok to test` alone does not release `public-ci`. Docs-only changes pass the
+CI command gate without approval. Main, scheduled, manual non-mirror, and
+merge-queue runs also pass that gate without approval.
+
 GitHub-hosted checks such as lint, copyright, secrets, DCO, and the Fern preview
-may still run directly. The trust gate prevents unreviewed contributor code
-from executing on NVIDIA runners.
+may still run directly. If CICD is missing, check the mirror's head and the
+pending `public-ci` deployment before assuming a workflow failure.
 
 When copy-pr-bot pushes the approved `pull-request/<n>` mirror, the
 organization's CI automation requests reviewers from the `# suggest:` lines in
@@ -388,11 +395,22 @@ dispatch, with no change detection:
 
 ## Pull-request reviews
 
-Comment `/review` on a pull request for the formal review service. Use
-`/review mode=strict` for deeper analysis, or add `model=claude` to select a
+New PRs targeting `main` start in draft and receive a comment explaining the
+review and CI commands. Request a formal review with `/review <full commit SHA>`
+in the PR conversation, address the findings, then click **Ready for review**
+for engineering feedback. `/review-approve <full commit SHA>` also counts.
+The draft gate checks only that a `/review` or `/review-*` command was posted
+at least once; bot approval and a review of the latest head are not required.
+A ready transition without a prior command returns the PR to draft with an
+explanation.
+
+Use `/review mode=strict` for deeper analysis, or add `model=claude` to select a
 Claude reviewer instead of the default Codex reviewer. `/review help` lists
-all options. Reviews are explicitly requested, not automatically run on
-pull-request events.
+all options. `/review-approve` requests a formal approval verdict when the
+requester belongs to an eligible team. The repository review rubric returns
+`comment` for RISK findings, `request_changes` for BLOCKER findings, and
+`approve` for only NOTEs or no findings. Requesting approval does not override
+the findings or the rubric.
 
 The retired `/claude review` and `/claude strict-review` commands only reply
 with migration instructions when posted as an exact command by an

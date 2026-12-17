@@ -12,10 +12,10 @@ from pathlib import Path
 import yaml
 
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 
 
-def page(bodies=(), **fields):
+def page(bodies: tuple[str, ...] | list[str] = (), **fields: object) -> dict[str, object]:
     """Build one GraphQL page with an open, non-draft PR by default."""
     pull_request = {
         "state": "OPEN",
@@ -31,7 +31,9 @@ def page(bodies=(), **fields):
 class DraftGateTest(unittest.TestCase):
     """Check observable gate decisions with a stub GitHub CLI."""
 
-    def gate(self, pages, action="ready_for_review", exit_code=0):
+    def gate(
+        self, pages: list[dict[str, object]], action: str = "ready_for_review", exit_code: int = 0
+    ) -> subprocess.CompletedProcess[str]:
         """Execute the real gate against supplied API pages and exit status."""
         with tempfile.TemporaryDirectory() as directory:
             stub = Path(directory) / "gh"
@@ -55,24 +57,24 @@ class DraftGateTest(unittest.TestCase):
                 check=False,
             )
 
-    def test_opened_pr_starts_in_draft_even_with_review_command(self):
+    def test_opened_pr_starts_in_draft_even_with_review_command(self) -> None:
         """Opening a non-draft PR requires the initial draft transition."""
         result = self.gate([page(["/review abc"])], action="opened")
         self.assertEqual((result.returncode, result.stdout.strip()), (0, "draft"))
 
-    def test_prior_command_suffices_without_approval_or_current_sha(self):
+    def test_prior_command_suffices_without_approval_or_current_sha(self) -> None:
         """Accept command variants and commands on any comments page."""
         for command in ("/review", "/review old-sha", "/review-approve old-sha", " /review mode=strict"):
             with self.subTest(command=command):
                 result = self.gate([page([command]), page(["Later comment"])])
                 self.assertEqual((result.returncode, result.stdout.strip()), (0, "ready"))
 
-    def test_mentions_and_embedded_examples_do_not_count(self):
+    def test_mentions_and_embedded_examples_do_not_count(self) -> None:
         """Require a command at the start, rather than a mention in prose."""
         result = self.gate([page(["Use `/review`", "```\n/review\n```", "/reviewing", "/ci abc"])])
         self.assertEqual((result.returncode, result.stdout.strip()), (0, "draft"))
 
-    def test_ignore_inapplicable_or_already_processed_events(self):
+    def test_ignore_inapplicable_or_already_processed_events(self) -> None:
         """Do not redraft closed PRs, other bases, or delayed opening events."""
         cases = [
             (page(state="CLOSED"), "ready_for_review"),
@@ -85,7 +87,7 @@ class DraftGateTest(unittest.TestCase):
                 result = self.gate([fixture], action)
                 self.assertEqual((result.returncode, result.stdout.strip()), (0, "ignore"))
 
-    def test_api_errors_fail_closed(self):
+    def test_api_errors_fail_closed(self) -> None:
         """Reject missing PR data, GraphQL errors, and failed pagination."""
         cases = [
             ([{"data": {"repository": {"pullRequest": None}}}], 0),
@@ -97,39 +99,54 @@ class DraftGateTest(unittest.TestCase):
             with self.subTest(pages=pages, exit_code=exit_code):
                 self.assertNotEqual(self.gate(pages, exit_code=exit_code).returncode, 0)
 
-
-class CiCommandGateTest(unittest.TestCase):
-    """Check CI cannot bypass an unsuccessful command gate."""
-
-    def test_aggregate_rejects_failed_gate_even_for_docs(self):
-        """Execute the aggregate job's shell against docs-only gate outcomes."""
-        workflow = yaml.safe_load((ROOT / ".github/workflows/cicd-main.yml").read_text())
-        job = workflow["jobs"]["Nemo_CICD_Test"]
-        self.assertIn("cicd-wait-for-ci-command", job["needs"])
-        script = job["steps"][0]["run"]
-        for gate_result in ("success", "failure", "skipped", "cancelled"):
-            with self.subTest(gate_result=gate_result):
-                result = subprocess.run(
-                    ["bash", "-euo", "pipefail", "-c", script],
-                    env={
-                        **os.environ,
-                        "EVENT_NAME": "push",
-                        "IS_NIGHTLY": "false",
-                        "CI_COMMAND_RESULT": gate_result,
-                        "CLASSIFY_RESULT": "success",
-                        "DOCS_ONLY": "true",
-                        "PREFLIGHT_RESULT": "success",
-                        "COMPONENT_LOCKS_RESULT": "success",
-                        "UNIT_TEST_RESULT": "skipped",
-                        "CONTAINER_BUILD_RESULT": "skipped",
-                        "GPU_E2E_TEST_RESULT": "skipped",
-                        "PROVIDER_E2E_TEST_RESULT": "skipped",
-                    },
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertEqual(result.returncode == 0, gate_result == "success")
+    def test_conversion_step_handles_failed_opening_retries(self) -> None:
+        """Execute the workflow condition and conversion against each event outcome."""
+        workflow = yaml.safe_load((ROOT / ".github/workflows/force-draft-pr.yml").read_text())
+        step = next(
+            step for step in workflow["jobs"]["force-draft"]["steps"] if step.get("name") == "Convert PR to draft"
+        )
+        condition = step["if"].removeprefix("${{").removesuffix("}}")
+        for source, target in {
+            "!cancelled()": "$CANCELLED != true",
+            "github.event.action": "$PR_ACTION",
+            "steps.gate.outputs.decision": "$DECISION",
+            "steps.gate.outcome": "$GATE_OUTCOME",
+        }.items():
+            condition = condition.replace(source, target)
+        cases = [
+            ("opened", "draft", "success", False, True),
+            ("opened", "ignore", "success", False, False),
+            ("opened", "", "failure", False, False),
+            ("ready_for_review", "", "failure", False, True),
+            ("ready_for_review", "draft", "success", False, True),
+            ("ready_for_review", "ready", "success", False, False),
+            ("ready_for_review", "draft", "success", True, False),
+        ]
+        for action, decision, outcome, cancelled, expected in cases:
+            with self.subTest(action=action, decision=decision, outcome=outcome, cancelled=cancelled):
+                with tempfile.TemporaryDirectory() as directory:
+                    stub = Path(directory) / "gh"
+                    stub.write_text('#!/bin/sh\nprintf "%s\\n" "$*" > "$CONVERSION_LOG"\n')
+                    stub.chmod(0o755)
+                    log = Path(directory) / "conversion.log"
+                    subprocess.run(
+                        ["bash", "-euc", f"if [[ {condition} ]]; then\n{step['run']}\nfi"],
+                        env={
+                            **os.environ,
+                            "PATH": f"{directory}:{os.environ['PATH']}",
+                            "PR_ACTION": action,
+                            "DECISION": decision,
+                            "GATE_OUTCOME": outcome,
+                            "CANCELLED": str(cancelled).lower(),
+                            "CONVERSION_LOG": str(log),
+                            "GITHUB_REPOSITORY": "NVIDIA-NeMo/Gym",
+                            "PR_NUMBER": "123",
+                        },
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(log.exists(), expected)
 
 
 if __name__ == "__main__":

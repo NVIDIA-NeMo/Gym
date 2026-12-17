@@ -36,7 +36,9 @@ jobs:
           printf 'decision=%s\n' "$decision" | tee -a "$GITHUB_OUTPUT"
 
       - name: Convert PR to draft
-        if: ${{ !cancelled() && (steps.gate.outputs.decision == 'draft' || steps.gate.outcome == 'failure') }}
+        if: >-
+          ${{ !cancelled() && (steps.gate.outputs.decision == 'draft' ||
+          (github.event.action == 'ready_for_review' && steps.gate.outcome == 'failure')) }}
         run: gh pr ready --undo "$PR_NUMBER" --repo "$GITHUB_REPOSITORY"
 
       - name: Explain the draft review flow
