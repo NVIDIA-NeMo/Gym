@@ -2220,3 +2220,57 @@ async def test_omitted_failure_report_preserves_v1_export(report):
         await enrich_run_result(row, result, capture_dirs=[], observability_enabled=False)
         assert result["ng_trajectory"]["gaps"] == []
         assert gym_rollout_to_atif(result, session_id="legacy", agent_version="test") == expected
+
+
+def test_transcript_to_atif_describes_tool_media_when_enabled():
+    output_items = [
+        {
+            "type": "function_call",
+            "id": "fc_1",
+            "call_id": "call_1",
+            "name": "claw_ReadMedia",
+            "arguments": '{"path": "fixtures/video.mp4"}',
+        },
+        {
+            "type": "function_call_output",
+            "id": "fco_1",
+            "call_id": "call_1",
+            "output": [
+                {"type": "input_text", "text": "Returned 1 frame."},
+                {"type": "input_image", "image_url": "data:image/jpeg;base64,AAAA", "detail": "auto"},
+            ],
+        },
+        {
+            "type": "message",
+            "id": "msg_1",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "Done.", "annotations": []}],
+        },
+    ]
+    with pytest.raises(AtifExportError, match="only text content parts are supported"):
+        transcript_to_atif(
+            [{"role": "user", "content": "Inspect the video."}],
+            output_items,
+            session_id="sess-1",
+            agent_name="opencode_agent",
+            agent_version="0.1",
+        )
+    trajectory = transcript_to_atif(
+        [{"role": "user", "content": "Inspect the video."}],
+        output_items,
+        session_id="sess-1",
+        agent_name="opencode_agent",
+        agent_version="0.1",
+        describe_tool_media=True,
+    )
+    tool_step = trajectory.steps[1]
+    assert tool_step.observation is not None
+    result = tool_step.observation.results[0]
+    assert result.content == "Returned 1 frame."
+    assert result.extra is not None
+    media = result.extra["nemo_gym"]["media"]
+    assert len(media) == 1
+    assert media[0]["part_index"] == 1
+    assert media[0]["modality"] == "image"
+    assert len(media[0]["source_sha256"]) == 64

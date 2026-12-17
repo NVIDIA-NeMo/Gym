@@ -1473,6 +1473,7 @@ class HarborVerificationMixin:
             agent_version=__version__,
             model_name=agent_response.model,
             usage=usage,
+            describe_tool_media=self.config.describe_tool_media_in_atif,
         )
         if self.config.export_tool_outcomes_for_grading:
             if agent_trajectory is None and tool_evidence is None:

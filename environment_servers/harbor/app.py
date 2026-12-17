@@ -348,6 +348,9 @@ class HarborEnvironmentServerConfig(BaseEnvironmentServerConfig):
 
     # The harness that works in the sandbox; it receives a ``SandboxAccess`` when its session is seeded.
     agent_server: AgentServerRef
+    describe_tool_media_in_atif: bool = Field(
+        default=False, description="Record tool images and videos as ordered source fingerprints in verifier ATIF."
+    )
     export_tool_outcomes_for_grading: bool = Field(
         default=False,
         description="Attach harness tool execution outcomes under extra.nemo_gym.tool_outcomes in verifier ATIF.",

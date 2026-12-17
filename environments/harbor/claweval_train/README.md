@@ -61,14 +61,16 @@ Each prepared task writes a single `solve` step with:
   and verifier exit 75 (`EX_TEMPFAIL`, emitted on `[mask:<code>]` / `GradingUnavailable`, infrastructure disk-full, or
   unexpected verifier errors) masks the rollout cleanly as `harbor:verifier_unavailable`. Note that a verifier timeout
   remains a measured 0.0 under Harbor's scoring contract.
-- **Grading evidence (`export_tool_outcomes_for_grading: true`):** populates `extra.nemo_gym.tool_outcomes` in
-  `/logs/agent/trajectory.json` (recording `tool_outcomes_source: "harness"` in `grade_meta.json`; if disabled,
-  `judge_claweval.py` falls back to treating tool results as settled-OK and records `tool_outcomes_source: "absent"`).
-- **OpenCode 1.19.6 turn, image-cap, and permission config:** `max_policy_turns: 30` (hard refusal via
-  `turn_limit.mjs`), `compaction: { auto: false, prune: false }`, multimodal image attachment caps (`max_width: 1280`,
-  `max_height: 1280`, `max_base64_bytes: 300000`, overridable via `claweval_image_max_width` /
-  `claweval_image_max_height` / `claweval_image_max_base64_bytes`), explicit permission overrides replacing the default
-  bash/skill restriction profile, and shared `claweval_concurrency` scaling both Harbor and OpenCode together.
+- **Grading evidence (`export_tool_outcomes_for_grading: true`, `describe_tool_media_in_atif: true`):** populates
+  `extra.nemo_gym.tool_outcomes` in `/logs/agent/trajectory.json` and ensures ATIF export handles structured
+  multimodal `function_call_output` parts by fingerprinting media sources while preserving text output.
+- **OpenCode 1.19.6 turn, timeout, image-cap, and permission parity:** `max_policy_turns: 30` (hard refusal via
+  `turn_limit.mjs`), `exclude_unfinished_call_on_timeout: true` (drops streaming-interrupted final calls on wall-time
+  timeout so token capture stays aligned), `compaction: { auto: false, prune: false }`, multimodal image attachment
+  caps (`max_width: 1280`, `max_height: 1280`, `max_base64_bytes: 300000`, overridable via
+  `claweval_image_max_width` / `claweval_image_max_height` / `claweval_image_max_base64_bytes`), explicit permission
+  overrides replacing the default bash/skill restriction profile, and shared `claweval_concurrency` scaling both Harbor
+  and OpenCode together.
 
 Materialize the Harbor rows and run config once, restore manifest order (or apply an upsampling order spec such as
 `upsample_spec.json` via `--order-json`) if training with `data.shuffle: false`, and list the configs in NeMo RL:

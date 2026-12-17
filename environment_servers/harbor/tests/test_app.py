@@ -4393,6 +4393,7 @@ def test_server_config_holds_only_deployment_settings():
     own = set(HarborEnvironmentServerConfig.model_fields) - set(BaseEnvironmentServerConfig.model_fields)
     assert own == {
         "agent_server",
+        "describe_tool_media_in_atif",
         "export_tool_outcomes_for_grading",
         "agent_outcome_policy",
         "tasksets",
@@ -6130,14 +6131,20 @@ def test_an_episode_that_skips_token_capture_activates_the_agent_without_the_tra
     assert server._agent_responses_path(request) == agent_path
 
 
-def test_export_trajectory_records_tool_outcomes_when_enabled(tmp_path, monkeypatch):
+def test_export_trajectory_records_tool_outcomes_and_tool_media_when_enabled(tmp_path, monkeypatch):
     from nemo_gym.core import NeMoGymResponse
     from nemo_gym.trajectory import AtifExportError, TrajectoryRecord, TrajectoryToolCall
 
     default_server, task, _, _ = make_server(tmp_path, monkeypatch)
+    assert default_server.config.describe_tool_media_in_atif is False
     assert default_server.config.export_tool_outcomes_for_grading is False
 
-    server, _, _, _ = make_server(tmp_path, monkeypatch, export_tool_outcomes_for_grading=True)
+    server, _, _, _ = make_server(
+        tmp_path,
+        monkeypatch,
+        describe_tool_media_in_atif=True,
+        export_tool_outcomes_for_grading=True,
+    )
     request = episode(task)
     response = NeMoGymResponse(
         id="resp_1",
@@ -6156,7 +6163,10 @@ def test_export_trajectory_records_tool_outcomes_when_enabled(tmp_path, monkeypa
                 "type": "function_call_output",
                 "id": "fco_1",
                 "call_id": "call_1",
-                "output": "Returned 1 frame.",
+                "output": [
+                    {"type": "input_text", "text": "Returned 1 frame."},
+                    {"type": "input_image", "image_url": "data:image/jpeg;base64,AAAA", "detail": "auto"},
+                ],
             },
             {
                 "type": "message",
@@ -6185,14 +6195,16 @@ def test_export_trajectory_records_tool_outcomes_when_enabled(tmp_path, monkeypa
             )
         ],
     )
-    default_exported = json.loads(default_server._export_trajectory(request, response))
-    assert "tool_outcomes" not in default_exported["extra"]["nemo_gym"]
+    with pytest.raises(AtifExportError, match="only text content parts are supported"):
+        default_server._export_trajectory(request, response)
 
     exported = json.loads(server._export_trajectory(request, response, agent_trajectory=agent_trajectory))
     assert exported["extra"]["nemo_gym"]["tool_outcomes"] == [
         {"call_ids": ["call_1"], "status": "completed", "error_type": None, "duration_ms": 42.0}
     ]
-    assert exported["steps"][1]["observation"]["results"][0]["content"] == "Returned 1 frame."
+    obs_result = exported["steps"][1]["observation"]["results"][0]
+    assert obs_result["content"] == "Returned 1 frame."
+    assert obs_result["extra"]["nemo_gym"]["media"][0]["modality"] == "image"
 
     with pytest.raises(AtifExportError, match="requires agent trajectory or observation evidence"):
         server._export_trajectory(request, response)

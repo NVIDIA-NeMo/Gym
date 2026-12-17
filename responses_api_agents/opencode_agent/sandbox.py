@@ -54,6 +54,7 @@ from responses_api_agents.opencode_agent.snapshot import (
     stored_sessions,
 )
 from responses_api_agents.opencode_agent.turn_limit import refused_call_id
+from responses_api_agents.opencode_agent.unfinished_call import unfinished_call_id
 
 
 LOG = logging.getLogger(__name__)
@@ -253,6 +254,9 @@ class OpenCodeSandboxSession(AgentSessionState):
     model_call_labels: bool = False
     # The session's policy turn limit (``max_policy_turns``), which ``turn_limit.mjs`` enforces; ``None`` without one.
     max_policy_turns: int | None = None
+    # Whether a model call whose response OpenCode was still receiving when the time limit stopped it is left out of
+    # the trajectory (``exclude_unfinished_call_on_timeout``).
+    exclude_unfinished_call_on_timeout: bool = False
     _export_gaps: list[ObservationGap] = field(default_factory=list, init=False, repr=False)
     # Gaps of the latest capture's store translation, added to that capture's observations.
     _capture_gaps: list[ObservationGap] = field(default_factory=list, init=False, repr=False)
@@ -925,6 +929,14 @@ class OpenCodeSandboxSession(AgentSessionState):
                     if message_ids is None:
                         message_ids = set(await asyncio.to_thread(stored_message_ids, database))
                     message_ids.discard(refused)
+            if self.exclude_unfinished_call_on_timeout and (self.session.cleanup or {}).get("timed_out"):
+                # A call whose response never reached OpenCode whole before the time limit stopped it is no turn of
+                # the trajectory.
+                unfinished = await asyncio.to_thread(unfinished_call_id, database)
+                if unfinished is not None:
+                    if message_ids is None:
+                        message_ids = set(await asyncio.to_thread(stored_message_ids, database))
+                    message_ids.discard(unfinished)
             observations = await asyncio.to_thread(
                 parse_opencode_observations,
                 database,

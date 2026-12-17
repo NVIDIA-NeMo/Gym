@@ -11,6 +11,7 @@ harbor_environment_server:
     harbor:
       separate_verifier_for_artifacts: true
       export_tool_outcomes_for_grading: true
+      describe_tool_media_in_atif: true
       agent_outcome_policy:
         default_action: retry
       image_pull_retries: 2
@@ -50,6 +51,8 @@ opencode_agent:
       opencode_version: 1.19.6
       # Hard policy turn cap matching ClawEval's 30-turn budget (replaces agent.build.steps).
       max_policy_turns: ${oc.select:claweval_max_turns,30}
+      # Drop a streaming-interrupted final model call on wall-time timeout so token capture stays aligned.
+      exclude_unfinished_call_on_timeout: true
       opencode_config:
         # Cap multimodal image attachments (1280px longest side, 300 KB base64) so oversized screenshots
         # and PDF renders cannot exhaust the policy context window or blow up token capture payloads.

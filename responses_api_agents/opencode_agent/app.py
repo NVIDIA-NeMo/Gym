@@ -196,6 +196,7 @@ from responses_api_agents.opencode_agent.turn_limit import (
     is_turn_limit_refusal,
     turn_limit_settings,
 )
+from responses_api_agents.opencode_agent.unfinished_call import is_unfinished_call
 
 
 LOG = logging.getLogger(__name__)
@@ -773,6 +774,16 @@ def _session_opencode_config_error(opencode_config: Mapping[str, Any]) -> str | 
         )
     if "snapshot" in opencode_config and type(opencode_config["snapshot"]) is not bool:
         return "snapshot must be a boolean"
+    attachment = opencode_config.get("attachment")
+    if attachment is not None:
+        if not isinstance(attachment, Mapping) or attachment.keys() - {"image"}:
+            return "attachment supports only image"
+        image = attachment.get("image")
+        if image is not None:
+            if not isinstance(image, Mapping) or image.keys() - {"max_width", "max_height", "max_base64_bytes"}:
+                return "attachment.image supports only max_width, max_height and max_base64_bytes"
+            if any(type(value) is not int or value <= 0 for value in image.values()):
+                return "attachment.image values must be positive integers"
     compaction = opencode_config.get("compaction", {})
     if not isinstance(compaction, Mapping) or compaction.keys() - {"auto", "reserved", "buffer", "prune"}:
         return (
@@ -1079,6 +1090,13 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     max_policy_turns: int | None = Field(default=None, ge=1)
     # Sandbox sessions: max_policy_turns of each task named here by its seed's task ID, in place of the default above.
     task_max_policy_turns: dict[str, Annotated[int, Field(ge=1)]] = Field(default_factory=dict)
+    # Sandbox sessions on OpenCode 1: when the time limit stopped OpenCode while it was still receiving a policy model
+    # call's response, leave that call out of the reply's output, its usage and the trajectory, so the reply ends with
+    # the last call whose response OpenCode received whole. The model server records a call's tokens only once its
+    # response is complete, so the reply then ends where the captured calls end, and token capture attributes the
+    # scored reply to the last of them. A call that was running its tools keeps its place. Only the main session's
+    # last call is left out; tools it had already started keep their effects in the sandbox.
+    exclude_unfinished_call_on_timeout: bool = False
 
     @model_validator(mode="after")
     def _validate_turn_limit(self) -> Self:
@@ -1088,6 +1106,12 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
             raise ValueError("max_policy_turns applies only to OpenCode 1")
         if _build_step_limit(self.opencode_config) is not None:
             raise ValueError("max_policy_turns replaces agent.build.steps: remove agent.build.steps")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_unfinished_call_exclusion(self) -> Self:
+        if self.exclude_unfinished_call_on_timeout and _is_opencode2(self.opencode_version):
+            raise ValueError("exclude_unfinished_call_on_timeout applies only to OpenCode 1")
         return self
 
     @model_validator(mode="after")
@@ -1789,6 +1813,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 observations=AgentObservationBundle.model_validate(observations) if observations else None,
                 harness_session_id=saved.get("harness_session_id"),
                 max_policy_turns=self._max_policy_turns(request),
+                exclude_unfinished_call_on_timeout=self.config.exclude_unfinished_call_on_timeout,
                 checkpointed=True,
                 launch_count=int(saved["launch_count"]),
                 reprompted_conversation=bool(saved.get("reprompted_conversation", False)),
@@ -2279,6 +2304,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             opencode2=self._opencode2,
             model_call_labels=self._opencode2 and self._model_call_capture_enabled(),
             max_policy_turns=self._max_policy_turns(body),
+            exclude_unfinished_call_on_timeout=self.config.exclude_unfinished_call_on_timeout,
             checkpointed=checkpointed,
             keeps_processes=keeps_processes,
             relay_gen=1 if keeps_processes else 0,
@@ -3942,14 +3968,35 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                         export["activation_message_ids"]
                     ) == len(usage_pairs):
                         export["activation_message_ids"] = [mid for mid, _ in kept_pairs]
+        # The messages the reply's output and usage come from. The run is classified below from all of them.
+        replied = export
+        if (
+            state.exclude_unfinished_call_on_timeout
+            and result is not None
+            and result["timed_out"]
+            and export.get("messages")
+            and is_unfinished_call(export["messages"][-1])
+        ):
+            # The time limit stopped OpenCode while it was still receiving this model call's response, which never
+            # reached it whole: the call is left out of the output and the usage.
+            unfinished = export["messages"][-1]["info"]
+            replied = {**export, "messages": export["messages"][:-1]}
+            if "usage_messages" in export:
+                usage_pairs = self._usage_infos(export)
+                kept_pairs = [(mid, info) for mid, info in usage_pairs if info != unfinished]
+                replied["usage_messages"] = [info for _, info in kept_pairs]
+                if isinstance(export.get("activation_message_ids"), list) and len(
+                    export["activation_message_ids"]
+                ) == len(usage_pairs):
+                    replied["activation_message_ids"] = [mid for mid, _ in kept_pairs]
         output = []
         usage = None
-        if export.get("messages"):
+        if replied.get("messages"):
             try:
-                output = self._session_output(export, observations)
-                usage = self._session_usage(export)
+                output = self._session_output(replied, observations)
+                usage = self._session_usage(replied)
                 # The response usage is unknown because OpenCode never stored the usage of these steps.
-                for message_id, info in self._usage_infos(export):
+                for message_id, info in self._usage_infos(replied):
                     if self._stopped_before_usage(info):
                         detail = "step stopped before OpenCode stored its usage"
                         observations.gaps.append(

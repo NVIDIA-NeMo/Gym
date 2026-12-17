@@ -123,6 +123,7 @@ def test_committed_entry_metadata_and_resolved_overlay_load_without_judge_key(mo
     assert harbor_dict["separate_verifier_for_artifacts"] is True
     assert "task_mcp_grants" not in harbor_dict
     assert harbor_dict["export_tool_outcomes_for_grading"] is True
+    assert harbor_dict["describe_tool_media_in_atif"] is True
     assert harbor_dict["secrets"]["CLAW_EVAL_JUDGE_API_KEY"] == ""
 
     agent_dict = merged["opencode_agent"]["responses_api_agents"]["opencode_agent"]
@@ -130,6 +131,7 @@ def test_committed_entry_metadata_and_resolved_overlay_load_without_judge_key(mo
     assert "tools" not in agent_dict["opencode_config"]
     assert "agent" not in agent_dict["opencode_config"]
     assert agent_dict["max_policy_turns"] == 30
+    assert agent_dict["exclude_unfinished_call_on_timeout"] is True
     assert agent_dict["opencode_config"]["compaction"] == {"auto": False, "prune": False}
     assert agent_dict["opencode_config"]["permission"] == {
         "*": "allow",
@@ -140,6 +142,10 @@ def test_committed_entry_metadata_and_resolved_overlay_load_without_judge_key(mo
         "webfetch": "deny",
         "websearch": "deny",
     }
+    # attachment.image validation rejects non-positive / boolean / unknown keys.
+    assert _session_opencode_config_error({"attachment": {"image": {"max_width": 0}}}) is not None
+    assert _session_opencode_config_error({"attachment": {"image": {"max_width": True}}}) is not None
+    assert _session_opencode_config_error({"attachment": {"image": {"unknown": 100}}}) is not None
     OpenCodeAgentConfig.model_validate(
         {
             "host": "127.0.0.1",
