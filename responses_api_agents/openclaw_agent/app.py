@@ -885,6 +885,9 @@ class OpenClawAgentConfig(BaseResponsesAPIAgentConfig):
     setup_timeout: int = 900
     timeout: int = Field(default=900, gt=0)
     model_timeout_seconds: int = Field(default=600, gt=0)
+    # OpenClaw's `agents.defaults.compaction.timeoutSeconds`: how long one context summarization call may run
+    # before OpenClaw cancels it. Unset, the key is not written and OpenClaw's own default applies.
+    compaction_timeout_seconds: int | None = Field(default=None, gt=0)
     extra_args: list[str] = []
     openclaw_config: dict[str, Any] = Field(default_factory=dict)
     context_window: Optional[int] = None
@@ -1335,6 +1338,8 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             {
                 "agents": {
                     "defaults": {
+                        # What _build_openclaw_config set: the summarization timeout, when one is configured.
+                        **session_config.get("agents", {}).get("defaults", {}),
                         "workspace": state.session.workdir,
                         "skipBootstrap": True,
                         "skills": [],
@@ -2033,6 +2038,12 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         # tool_search/tool_describe/dispatch_action. Keep the tool list 2026.6.11 exposed; 2026.6.11 accepts the key.
         cfg.setdefault("tools", {})["toolSearch"] = False
         self._deep_merge(cfg, copy.deepcopy(self.config.openclaw_config))
+        if self.config.compaction_timeout_seconds is not None:
+            # The provider `timeoutSeconds` below does not cover a summarization call: OpenClaw bounds it with this
+            # setting. Gym hands OpenClaw a reply only once it is complete, so a summarization that takes longer
+            # is cancelled. An explicit setting in `openclaw_config` is kept.
+            defaults = cfg.setdefault("agents", {}).setdefault("defaults", {})
+            defaults.setdefault("compaction", {}).setdefault("timeoutSeconds", self.config.compaction_timeout_seconds)
         if self.config.model_server:
             providers = cfg.setdefault("models", {}).setdefault("providers", {})
             nemo = providers.setdefault("nemo", {})

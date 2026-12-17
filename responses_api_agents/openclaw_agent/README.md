@@ -106,6 +106,10 @@ Session install/close timeouts default to 600/60 seconds.
 - `model_timeout_seconds`: request and stream-idle timeout for the generated Gym model provider
   (default: 600 seconds). OpenClaw still caps this by the overall agent deadline. Explicit provider
   `timeoutSeconds` settings in local-mode `openclaw_config` take precedence.
+- `compaction_timeout_seconds`: OpenClaw's `agents.defaults.compaction.timeoutSeconds`, how long one context
+  summarization call may run before OpenClaw cancels it. Unset by default: the key is then not written and
+  OpenClaw's own default (180 seconds) applies. `model_timeout_seconds` does not cover these calls. An explicit
+  setting in local-mode `openclaw_config` takes precedence.
 - `extra_args`: extra flags appended to `openclaw agent`. Unless they choose the session themselves
   (`--session-id`, `--session-key` or `--to`), the adapter passes its own `--session-id`, which it uses to find
   a stopped run's history.
@@ -221,6 +225,11 @@ by default). This raises the upstream 120-second idle watchdog so buffered reaso
 finish. For example, set `openclaw_agent.responses_api_agents.openclaw_agent.model_timeout_seconds`
 to `1200` for a 20-minute model-call limit. Increase the separate `timeout` and EnvironmentServer episode
 deadline when a task needs more total time; increasing those alone does not raise the model-idle limit.
+
+OpenClaw bounds a context summarization call separately, with `agents.defaults.compaction.timeoutSeconds`
+(180 seconds unless set). Gym hands OpenClaw a model reply only once it is complete, so a summarization
+that takes longer is cancelled, whatever `model_timeout_seconds` is. Set `compaction_timeout_seconds`
+to give these calls more time; the adapter then writes the key into the session's OpenClaw configuration.
 
 The installer supports Linux glibc on x86_64/aarch64 and musl on x86_64. The task image needs no Python:
 the supervisor and harness runner are Bash scripts. Session setup installs a missing Bash with apt-get or apk

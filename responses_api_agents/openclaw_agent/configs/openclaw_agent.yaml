@@ -13,6 +13,9 @@ openclaw_agent:
       openclaw_version: 2026.11.5
       timeout: 900
       model_timeout_seconds: 600
+      # Seconds one context summarization call may run before OpenClaw cancels it. null keeps OpenClaw's own
+      # default (180); model_timeout_seconds does not cover these calls.
+      compaction_timeout_seconds: null
       sandbox_install_timeout_seconds: 600
       session_close_timeout_seconds: 60
       session_close_retry_window_seconds: 300

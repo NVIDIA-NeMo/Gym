@@ -458,6 +458,19 @@ class TestBuildOpenclawConfig:
         assert cfg["gateway"]["auth"]["token"] == "abc"
         assert cfg["agents"]["defaults"]["workspace"] == "/w"
 
+    def test_summarization_timeout_is_written_only_when_configured(self) -> None:
+        assert "compaction" not in json.dumps(_make_agent()._build_openclaw_config({}))
+        cfg = _make_agent(compaction_timeout_seconds=900)._build_openclaw_config({})
+        assert cfg["agents"]["defaults"]["compaction"] == {"timeoutSeconds": 900}
+
+    def test_explicit_summarization_settings_in_openclaw_config_are_kept(self) -> None:
+        explicit = {"agents": {"defaults": {"compaction": {"timeoutSeconds": 300, "mode": "safeguard"}}}}
+        cfg = _make_agent(compaction_timeout_seconds=900, openclaw_config=explicit)._build_openclaw_config({})
+        assert cfg["agents"]["defaults"]["compaction"] == {"timeoutSeconds": 300, "mode": "safeguard"}
+        partial = {"agents": {"defaults": {"compaction": {"mode": "safeguard"}}}}
+        cfg = _make_agent(compaction_timeout_seconds=900, openclaw_config=partial)._build_openclaw_config({})
+        assert cfg["agents"]["defaults"]["compaction"] == {"timeoutSeconds": 900, "mode": "safeguard"}
+
     def test_existing_denies_preserved_and_deduped(self) -> None:
         agent = _make_agent()
         cfg = agent._build_openclaw_config({"tools": {"deny": ["message", "gateway"]}})

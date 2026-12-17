@@ -3637,6 +3637,25 @@ async def test_sandbox_envelope_fallback_never_reports_reasoning_tokens(setup):
     assert "reasoning_token_usage_unavailable" in {gap.code for gap in state.observations.gaps}
 
 
+@pytest.mark.parametrize("compaction_timeout_seconds", [None, 900])
+def test_the_summarization_timeout_reaches_the_session_config_only_when_configured(setup, compaction_timeout_seconds):
+    """Unset, the session config has no compaction settings. Set, the timeout is the one setting added."""
+    agent, sandbox = setup
+    agent.config.compaction_timeout_seconds = compaction_timeout_seconds
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        created.raise_for_status()
+        client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"}).raise_for_status()
+        client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"])).raise_for_status()
+    config = json.loads(sandbox.files[f"{sandbox.directory}/home/.openclaw/openclaw.json"])
+    defaults = config["agents"]["defaults"]
+
+    expected = None if compaction_timeout_seconds is None else {"timeoutSeconds": 900}
+    assert defaults.pop("compaction", None) == expected
+    assert "compaction" not in json.dumps(config)
+    assert set(defaults) == {"workspace", "skipBootstrap", "skills", "model", "sandbox", "memorySearch"}
+
+
 @pytest.mark.parametrize(
     ("version", "relocated"),
     [("2026.6.11", False), ("2026.7.1", False), ("2026.8.1", True), ("2026.11.5", True), ("2026.11.5-1", True)],
