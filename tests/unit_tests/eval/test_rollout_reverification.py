@@ -56,6 +56,7 @@ from nemo_gym.eval.rollout_reverification import (
     _call_aggregate_metrics,
     _check_reverify_mode,
     _drop_cache_from_payloads,
+    _drop_unsupported_saved_results,
     _get_rs_names,
     _guard_atif_preflight,
     _guard_reverify_mode,
@@ -1836,6 +1837,55 @@ class TestRunVerificationPayloads:
         [(_, result)] = await self._collect(_run_verification_payloads([self._make_row("agent_a")], timeout_s=5))
 
         assert result == {"reward": 1.0}
+
+    async def test_settlement_checks_the_verifier_that_receives_the_saved_answer(self, monkeypatch):
+        stem, swe = "semantic", "swe"
+        config = {
+            stem: {"resources_servers": {"stem_judge": {}}},
+            swe: {"resources_servers": {"deepswe": {}}},
+            **{
+                name + "_env": {
+                    "environment_servers": {"single_agent_turn_legacy": {"resources_server": {"name": name}}}
+                }
+                for name in (stem, swe)
+            },
+        }
+        client = MagicMock(global_config_dict=config)
+        client.get = AsyncMock(
+            side_effect=lambda server_name, url_path: {"mode": "stateless" if server_name == stem else "unsupported"}
+        )
+        client.post = AsyncMock(return_value=MagicMock(headers={}))
+        self._patch(monkeypatch, client, {})
+        monkeypatch.setattr(
+            "nemo_gym.eval.rollout_reverification.get_response_json",
+            AsyncMock(side_effect=lambda res: res["mode"] if isinstance(res, dict) else {"reward": 0.0}),
+        )
+        inputs, saved = [], {}
+        for i, (actual, echoed) in enumerate([(stem, swe), (swe, stem)]):
+            key = self._make_row("agent", i)
+            inputs.append(
+                key
+                | {
+                    "task_id": {"taskset": "qb", "task_id": str(i)},
+                    "task_input": {"task_data": {"task_source": echoed}},
+                }
+            )
+            saved[actual] = key | {"task_source": echoed, "_ng_environment_server": actual + "_env", "response": {}}
+        binding = {
+            "materialized": b"".join(orjson.dumps(row) + b"\n" for row in inputs),
+            "failures": saved.copy(),
+            "saved_results": set(saved),
+        }
+        await _drop_unsupported_saved_results(binding)
+        assert binding["unsupported"] == [swe] and binding["saved_results"] == {stem}
+        assert {call.kwargs["server_name"] for call in client.get.await_args_list} == {stem, swe}
+        payloads = [
+            _build_verify_payload(InputRolloutPair(input=inputs[row[TASK_INDEX_KEY_NAME]], rollout=row))
+            for row in binding["failures"].values()
+        ]
+        await self._collect(_run_verification_payloads(payloads))
+        client.post.assert_awaited_once()
+        assert client.post.await_args.kwargs["server_name"] == stem
 
     async def test_shared_calls_on_native_and_atif_replay(self, monkeypatch):
         stem, genrm = "question_bank_semantic", "genrm"

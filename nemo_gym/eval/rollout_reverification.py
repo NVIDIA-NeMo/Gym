@@ -25,6 +25,7 @@ from asyncio import Future, Semaphore
 from collections import Counter, defaultdict
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
+from io import BytesIO
 from math import isfinite
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Literal, Optional, Tuple, Union
@@ -787,6 +788,31 @@ def _forwarded_evidence(row: dict[str, Any], media_dirs: tuple[list[Path], Path]
     )
 
 
+def _native_verify_input(input_row: dict, collected: dict) -> dict:
+    """Combine the materialized verifier inputs with the collector-owned identity stamps."""
+    task_input = input_row.get("task_input")
+    if not isinstance(task_input, dict):
+        fields = input_row
+    else:
+        # Accept generic flat task input and the historical single-agent task_data container.
+        row_keys = {k: v for k, v in input_row.items() if k not in ("task_id", "task_input")}
+        fields = dict(task_input)
+        task_data = fields.pop("task_data", {})
+        if not isinstance(task_data, dict):
+            raise ConfigError("reverify: task_input.task_data must be an object")
+        # The materialized row owns the task source and group coordinates. Nested
+        # task fields must not redirect a saved answer to a different verifier.
+        task_data = dict(task_data)
+        for key in (TASK_SOURCE_KEY_NAME, "_ng_group_id", "_ng_group_attempt"):
+            task_data.pop(key, None)
+            fields.pop(key, None)
+        for key in fields.keys() & task_data.keys():
+            if fields[key] != task_data[key]:
+                raise ConfigError(f"reverify: conflicting task field {key!r} inside and outside task_data")
+        fields = row_keys | task_data | fields
+    return fields | {key: collected[key] for key in _IDENTITY_KEYS if key in collected}
+
+
 def _build_verify_payload(
     pair: InputRolloutPair,
     *,
@@ -813,26 +839,7 @@ def _build_verify_payload(
             )
         replay_patch = True
     response = _rollout_response(pair.rollout)
-    task_input = pair.input.get("task_input")
-    if not isinstance(task_input, dict):
-        payload = pair.input | {"response": response}
-    else:
-        # Accept generic flat task input and the historical single-agent task_data container.
-        row_keys = {k: v for k, v in pair.input.items() if k not in ("task_id", "task_input")}
-        fields = dict(task_input)
-        task_data = fields.pop("task_data", {})
-        if not isinstance(task_data, dict):
-            raise ConfigError("reverify: task_input.task_data must be an object")
-        # The materialized row owns the task source and group coordinates. Nested
-        # task fields must not redirect a saved answer to a different verifier.
-        task_data = dict(task_data)
-        for key in (TASK_SOURCE_KEY_NAME, "_ng_group_id", "_ng_group_attempt"):
-            task_data.pop(key, None)
-            fields.pop(key, None)
-        for key in fields.keys() & task_data.keys():
-            if fields[key] != task_data[key]:
-                raise ConfigError(f"reverify: conflicting task field {key!r} inside and outside task_data")
-        payload = row_keys | task_data | fields | {"response": response}
+    payload = _native_verify_input(pair.input, pair.rollout) | {"response": response}
     # File-backed verifiers need the artifact path produced by the rollout, and
     # adaptive comparison needs the exact reference subset used for that row.
     # Preserve only verifier inputs, not rewards or failure bookkeeping. SciCode's /verify grades the accumulated
@@ -860,7 +867,7 @@ def _build_verify_payload(
         payload["saved_model_patch_sha256"] = pair.rollout["model_patch_sha256"]
     # Outcome identity belongs to the collected attempt, not the materialized input.
     # Keep it for aggregation and resume without sending it to /verify (see _IDENTITY_KEYS).
-    for key in (*_IDENTITY_KEYS, _SOURCE_RUN_ID_KEY, _SOURCE_ANSWER_KEY, "is_looping"):
+    for key in (_SOURCE_RUN_ID_KEY, _SOURCE_ANSWER_KEY, "is_looping"):
         if key in pair.rollout:
             payload[key] = pair.rollout[key]
     # Only the verifier's own evaluation can attest to the physical call. Ignore authored hints
@@ -1591,10 +1598,21 @@ async def _drop_unsupported_saved_results(binding: Dict[str, Any]) -> None:
         return
     server_client = setup_server_client()
     agent_to_rs = _build_agent_to_resources_server_mapping(server_client.global_config_dict)
-    routes = {
-        identity: _rs_for_row(binding["failures"][identity], agent_to_rs, server_client.global_config_dict)
-        for identity in saved
-    }
+    # A saved verifier response may echo a nested task_source. Probe the same resource that the
+    # actual dispatch selects from the bound input and collected stamps. Keep only selected routes.
+    selected_by_key = {}
+    for identity in saved:
+        outcome = binding["failures"][identity]
+        selected_by_key[outcome[TASK_INDEX_KEY_NAME], outcome[ROLLOUT_INDEX_KEY_NAME]] = identity
+    routes = {}
+    for line in BytesIO(binding["materialized"]):
+        row = orjson.loads(line)
+        identity = selected_by_key.get((row[TASK_INDEX_KEY_NAME], row[ROLLOUT_INDEX_KEY_NAME]))
+        if identity is not None:
+            fields = _native_verify_input(row, binding["failures"][identity])
+            routes[identity] = _rs_for_row(fields, agent_to_rs, server_client.global_config_dict)
+    if missing := saved.difference(routes):
+        raise ConfigError(f"No matching materialized input for saved rollout(s): {sorted(missing)}")
     unsupported = set(await _check_reverify_mode(server_client, dict(routes)))
     skipped = sorted(identity for identity, name in routes.items() if name in unsupported)
     if skipped:

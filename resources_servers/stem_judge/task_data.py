@@ -96,7 +96,16 @@ class TaskData(BaseModel):
             return value
         row = dict(value)
         # Older verifier responses wrote resolved defaults beside the original nested task fields.
-        saved_grade = "grading_status" in row and "reward" in row and "judge_evaluations" in row
+        # A transport failure is also a saved verifier result. The failsafe writes the
+        # response and placeholder reward, but has no grade or evaluations to serialize.
+        saved_result = (
+            "response" in row
+            and "reward" in row
+            and (
+                ("grading_status" in row and "judge_evaluations" in row)
+                or row.get("_ng_failure_class") == "judge_failed"
+            )
+        )
         for container in ("task_data", "verifier_metadata"):
             nested = row.get(container)
             if not isinstance(nested, dict):
@@ -110,7 +119,7 @@ class TaskData(BaseModel):
             for key, field in fields.items():
                 if key in row and row[key] != field:
                     if (
-                        saved_grade
+                        saved_result
                         and key == "instance_config"
                         and row.get("mask_sample") is True
                         and isinstance(row[key], dict)
@@ -123,13 +132,13 @@ class TaskData(BaseModel):
                         if all(field[k] == effective[k] for k in (field.keys() & effective.keys()) - {"mask_sample"}):
                             row[key] = field | effective
                             continue
-                    if saved_grade and key == "rubric" and isinstance(field, list):
+                    if saved_result and key == "rubric" and isinstance(field, list):
                         # Older responses echoed raw criteria in the legacy container and their
                         # validated representation at the top level (e.g. "1" points became 1.0).
                         canonical = [RubricCriterion.model_validate(item).model_dump() for item in field]
                         if row[key] == canonical:
                             continue
-                    if saved_grade and (row[key] is None or key in ("answer_format", "expected_answer")):
+                    if saved_result and (row[key] is None or key in ("answer_format", "expected_answer")):
                         row[key] = field
                         continue
                     raise ValueError(f"Conflicting task field {key!r} inside and outside {container}")

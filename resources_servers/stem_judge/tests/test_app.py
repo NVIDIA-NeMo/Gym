@@ -935,6 +935,27 @@ class TestQuestionBankJudging:
                 }
             )
 
+    async def test_old_failsafe_result_with_nested_rubric_can_be_regraded(self, question_bank_config):
+        # The old judge_failsafe serialized the original task containers alongside default
+        # fields, then added its own instance mask without ever producing a grading_status.
+        body = _request(_split(r"\boxed{2}")).model_dump()
+        archived = body | {
+            "_ng_failure_class": "judge_failed",
+            "reward": 0.0,
+            "mask_sample": True,
+            "instance_config": {"mask_sample": True},
+            "task_data": {"instance_config": {"mask_sample": False, "source": "dataset"}},
+            "rubric": None,
+            "verifier_metadata": {"rubric": RUBRIC},
+        }
+        request = StemJudgeVerifyRequest.model_validate_json(json.dumps(archived))
+        server = _server(question_bank_config, '{"r1":true,"r2":true,"r3":false}')
+        graded = await server.verify(request)
+        server.server_client.post.assert_awaited_once()
+        assert graded.grading_status == "judged" and graded.rubric_score == 1
+        assert graded.instance_config == {"source": "dataset", "mask_sample": True}
+        assert graded.judge_evaluations[0].shared_call_id is None
+
     @mark.parametrize(
         "change", ["group", "attempt", "candidate", "reference", "sampling", "ungrouped", "observed", "checkpoint"]
     )
