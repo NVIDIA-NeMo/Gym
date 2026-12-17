@@ -1,0 +1,66 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: Force Draft PR
+
+on:
+  pull_request_target:
+    types: [opened, ready_for_review]
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: draft-gate-${{ github.event.pull_request.number }}
+  queue: max
+
+jobs:
+  force-draft:
+    if: github.repository == 'NVIDIA-NeMo/Gym'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      PR_ACTION: ${{ github.event.action }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Check draft policy
+        id: gate
+        run: |
+          decision=$(bash .github/scripts/pr_draft_gate.sh)
+          printf 'decision=%s\n' "$decision" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Convert PR to draft
+        if: ${{ !cancelled() && (steps.gate.outputs.decision == 'draft' || steps.gate.outcome == 'failure') }}
+        run: gh pr ready --undo "$PR_NUMBER" --repo "$GITHUB_REPOSITORY"
+
+      - name: Explain the draft review flow
+        if: ${{ !cancelled() && github.event.action == 'opened' }}
+        run: |
+          guide_count=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments?per_page=100" |
+            jq -s '[.[][] | select(.user.login == "github-actions[bot]" and
+              (.body | startswith("<!-- gym-draft-review -->")))] | length')
+          if [[ "$guide_count" == 0 ]]; then
+            gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file .github/autobot/draft-review.md
+          fi
+
+      - name: Explain why the PR returned to draft
+        if: >-
+          ${{ !cancelled() && github.event.action == 'ready_for_review' &&
+          (steps.gate.outputs.decision == 'draft' || steps.gate.outcome == 'failure') }}
+        env:
+          GATE_OUTCOME: ${{ steps.gate.outcome }}
+        run: |
+          message_file=$(mktemp)
+          # shellcheck disable=SC2016
+          if [[ "$GATE_OUTCOME" == failure ]]; then
+            printf '%s\n' 'Returned to draft because automation could not check prior review commands. Retry **Ready for review** once the workflow error is resolved.' > "$message_file"
+          else
+            printf '%s\n' 'Returned to draft because no `/review` command was found in this PR conversation. Post `/review <sha>` (or `/review-approve <sha>`), address the findings, then click **Ready for review** again. Any prior `/review` command counts; bot approval and a review of the latest commit are not required.' > "$message_file"
+          fi
+          gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$message_file"
