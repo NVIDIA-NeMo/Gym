@@ -65,7 +65,7 @@ from finance_agent.tools import (
 from pydantic import BaseModel, Field
 from starlette.requests import Request
 
-from nemo_gym.client import SESSION_ID_KEY, get_response_json
+from nemo_gym.client import SESSION_ID_KEY, get_response_json, raise_for_status
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
     VERIFIER_ERROR,
@@ -84,7 +84,7 @@ from nemo_gym.server_runtime import (
     SimpleResourcesServer,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from nemo_gym.verification import JudgeError
+from nemo_gym.verification import JudgeError, judge_provider_stop_for
 from resources_servers.finance_agent_v2.frontier_finance_grading import (
     FrontierFinanceGrader,
     FrontierFinanceGraderConfig,
@@ -1147,8 +1147,12 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
                 ),
                 timeout=timeout,
             )
+            await raise_for_status(response)
             judge_response = NeMoGymResponse.model_validate(await get_response_json(response))
         except Exception as e:  # noqa: BLE001
+            if (stop := judge_provider_stop_for(e)) is not None:
+                # A spent key fails every later call too: judge_failsafe masks the row and the run stops.
+                raise stop
             return _JudgeAttempt(None, f"judge call failed: {type(e).__name__}: {e}", "", False)
 
         reply = self._judge_reply_text(judge_response)

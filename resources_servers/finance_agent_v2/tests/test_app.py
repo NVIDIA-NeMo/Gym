@@ -33,6 +33,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from aiohttp import ClientResponseError
 from pydantic import ValidationError
 
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
@@ -42,6 +43,7 @@ from nemo_gym.core import (
     VERIFIER_ERROR,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
+    NgFailureEvent,
 )
 from nemo_gym.server_runtime import ReverifyMode
 from nemo_gym.verification import JudgeError, judge_failsafe
@@ -1241,6 +1243,25 @@ class TestVerifyRubricJudge:
             await server.verify(_mock_request(), _submitted_request(_rubric(_C1, _C2)))
 
         assert f"1/2 criteria unresolved (e.g. {cause}" in str(raised.value)
+
+    @pytest.mark.asyncio
+    async def test_a_spent_judge_key_is_a_provider_stop_not_an_unresolved_criterion(self, no_sleep) -> None:
+        """A spent judge key reaches judge_failsafe as itself, which stops the run, and is not retried."""
+        server = _make_server()
+        body = b'{"error": {"type": "budget_exceeded", "message": "Budget has been exceeded!"}}'
+        reply = MagicMock(ok=False, status=422)
+        reply.read = AsyncMock(return_value=body)
+        reply.content.read = AsyncMock(return_value=body)
+        reply.raise_for_status = MagicMock(
+            side_effect=ClientResponseError(request_info=MagicMock(), history=(), status=422)
+        )
+        server.server_client.post = AsyncMock(return_value=reply)
+
+        with pytest.raises(NgFailureEvent) as raised:
+            await server.verify(_mock_request(), _submitted_request(_rubric(_C1)))
+
+        assert raised.value.failure_kind == "provider_quota_exhausted"
+        assert server.server_client.post.await_count == 1
 
     @pytest.mark.asyncio
     async def test_judge_reply_truncated_mid_verdict_is_unparseable(self, no_sleep) -> None:

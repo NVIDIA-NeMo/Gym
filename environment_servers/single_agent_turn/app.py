@@ -734,14 +734,22 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 try:
                     await agent_cleanup.close()
                     close = closed_agent[-1]
+                    observations = close.agent_observations
+                    trajectory = close.trajectory
                 except Exception as error:
-                    raise dependency_failure(
+                    if not agent_outcome_quota_exhausted(agent_response):
+                        raise dependency_failure(
+                            error,
+                            stage="cleanup",
+                            partial_response=agent_response,
+                        ) from error
+                    # The verify stage still raises the spent key's quota stop, as after a clean close.
+                    # The final unwind retries the close.
+                    LOGGER.warning(
+                        "Agent session %s close failed; the episode still fails on its spent key: %s",
+                        handles.agent_session_id,
                         error,
-                        stage="cleanup",
-                        partial_response=agent_response,
-                    ) from error
-            observations = close.agent_observations
-            trajectory = close.trajectory
+                    )
             stage = "verify"
 
         def dumped_observations() -> dict | None:

@@ -22,7 +22,12 @@ from fastapi import HTTPException
 
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
 from nemo_gym.config import ModelServerRef
-from nemo_gym.core import NeMoGymEasyInputMessage, NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.core import (
+    NeMoGymEasyInputMessage,
+    NeMoGymResponse,
+    NeMoGymResponseCreateParamsNonStreaming,
+    NgFailureEvent,
+)
 from resources_servers.conversational_tool_use_simulation.app import (
     AgentToolCallRequest,
     ConversationalToolUseSeedSessionRequest,
@@ -1739,6 +1744,48 @@ async def test_nonretryable_judge_provider_errors_fail_without_retry(monkeypatch
     assert exc_info.value.status_code == 400
     assert call_model.await_count == 1
     assert state.verification_reward is None
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (422, b'{"error": {"type": "budget_exceeded", "message": "Budget has been exceeded!"}}'),
+        (429, b'{"error": {"code": "insufficient_quota", "message": "You exceeded your current quota."}}'),
+    ],
+    ids=["422-budget-exceeded", "429-insufficient-quota"],
+)
+async def test_spent_judge_key_is_a_provider_stop_without_retry(monkeypatch, status: int, body: bytes) -> None:
+    """A spent judge key reaches judge_failsafe as a provider stop, which stops the run, not an HTTP failure."""
+    server = make_server(enable_llm_judge=True)
+    server.config.judge_provider_attempts = 5
+    server.config.judge_provider_retry_initial_backoff_seconds = 0
+    request = RequestStub()
+    await server.seed_session(
+        request,
+        ConversationalToolUseSeedSessionRequest(
+            domain_name="subscription support",
+            profile="general",
+            policy="policy",
+            customer_scenario={"reason_for_contact": "I need help."},
+        ),
+    )
+    state = server.session_id_to_state["session_1"]
+    state.messages = [
+        ConversationMessage(type=MessageType.TEXT, source=Source.USER, content="I need help."),
+        ConversationMessage(type=MessageType.TEXT, source=Source.AGENT, content="I can help."),
+        ConversationMessage(type=MessageType.TEXT, source=Source.USER, content="###STOP###"),
+    ]
+    state.terminal_state = "complete"
+    spent = http_error(status)
+    spent.response_content = body
+    call_model = AsyncMock(side_effect=spent)
+    monkeypatch.setattr(server, "_call_model", call_model)
+
+    with pytest.raises(NgFailureEvent) as raised:
+        await server.verify(request, make_verify_request())
+
+    assert raised.value.failure_kind == "provider_quota_exhausted"
+    assert call_model.await_count == 1
 
 
 async def test_judge_exception_is_synchronized_into_internal_sidecar(monkeypatch) -> None:

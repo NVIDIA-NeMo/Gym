@@ -39,7 +39,7 @@ from fastapi import FastAPI
 from pydantic import BaseModel, Field, field_validator
 from starlette.requests import Request
 
-from nemo_gym.client import SESSION_ID_KEY, get_response_json
+from nemo_gym.client import SESSION_ID_KEY, get_response_json, raise_for_status
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
     VERIFIER_ERROR,
@@ -58,7 +58,14 @@ from nemo_gym.server_runtime import (
 )
 from nemo_gym.server_runtime.base_server import refuse_unsupported_num_workers
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from nemo_gym.verification import JUDGE_FAILURES, JudgeError, call_judge, is_judge_failure, reraise_judge_errors
+from nemo_gym.verification import (
+    JUDGE_FAILURES,
+    JudgeError,
+    call_judge,
+    is_judge_failure,
+    judge_provider_stop_for,
+    reraise_judge_errors,
+)
 from resources_servers.sec_local_index.cache import atomic_write, make_shared_dirs
 from resources_servers.sec_local_index.edgar_search_service import EdgarSearchService
 from resources_servers.sec_local_index.html_text import html_to_text
@@ -1912,8 +1919,12 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
                 ),
                 timeout=timeout,
             )
+            await raise_for_status(response)
             judge_response = NeMoGymResponse.model_validate(await get_response_json(response))
         except Exception as e:  # noqa: BLE001
+            if (stop := judge_provider_stop_for(e)) is not None:
+                # A spent key fails every later call too: judge_failsafe masks the row and the run stops.
+                raise stop
             return _JudgeAttempt(None, f"judge call failed: {type(e).__name__}: {e}", "", False)
 
         reply = self._judge_reply_text(judge_response)

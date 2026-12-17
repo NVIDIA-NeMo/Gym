@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from aiohttp import ClientResponseError
 from pytest import approx
 
 from nemo_gym.client import ServerClient
@@ -30,6 +31,7 @@ from nemo_gym.core import (
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseOutputMessage,
     NeMoGymResponseOutputText,
+    NgFailureEvent,
 )
 from resources_servers.longmemeval import app as lme_app
 from resources_servers.longmemeval import prepare_longmemeval as prepare_lme
@@ -355,6 +357,24 @@ def test_verify_non_retryable_status_fails_immediately(server, monkeypatch, stat
     calls, sleeps = _mock_judge_statuses(server, [status], monkeypatch)
     resp = _verify(server, _request("Paris"))
     assert resp.judge_error == "judge_call_failed"
+    assert len(calls) == 1
+    assert sleeps == []
+
+
+@pytest.mark.parametrize("status", [422, 429])
+def test_verify_raises_a_spent_judge_key_as_a_provider_stop_without_retries(server, monkeypatch, status: int) -> None:
+    """A spent judge key reaches judge_failsafe as itself, which stops the run, not as a judge_call_failed row."""
+    calls, sleeps = _mock_judge_statuses(server, [status], monkeypatch)
+    spent = ClientResponseError(request_info=MagicMock(), history=(), status=status)
+    spent.response_content = b'{"error": {"type": "budget_exceeded", "message": "Budget has been exceeded!"}}'
+
+    async def raise_spent(_resp: Any) -> None:
+        raise spent
+
+    monkeypatch.setattr(lme_app, "raise_for_status", raise_spent)
+    with pytest.raises(NgFailureEvent) as raised:
+        _verify(server, _request("Paris"))
+    assert raised.value.failure_kind == "provider_quota_exhausted"
     assert len(calls) == 1
     assert sleeps == []
 
