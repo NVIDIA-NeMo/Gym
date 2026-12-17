@@ -197,6 +197,9 @@ def build_eval_script(inputs: VerificationInputs) -> str:
     result_file_cmd = _result_file_read_command(result_file) if result_file else "true"
 
     return f"""#!/bin/bash
+# Test runners report on stderr as often as on stdout. One ordered stream keeps the graded region between the
+# markers whole on every provider: E2B returns a command's stdout and stderr apart.
+exec 2>&1
 cd {shlex.quote(inputs.workdir)} || exit 97
 set +e
 mkdir -p /workspace/test-results 2>/dev/null
@@ -223,7 +226,7 @@ def _slice(log: str, begin: str, end: str) -> str:
     return log[start:stop] if stop != -1 else log[start:]
 
 
-def mirror_files() -> dict[str, str]:
+def mirror_files(*, maven_settings: bool = True) -> dict[str, str]:
     """Redirect Maven Central to its Google-hosted mirror.
 
     Confirmed for real on this same cluster (see swe_rebench.verification.mirror_files): under
@@ -241,16 +244,16 @@ def mirror_files() -> dict[str, str]:
     files: dict[str, str] = {}
     settings = mirror_dir / "settings.xml"
     init_gradle = mirror_dir / "init.gradle"
-    if settings.exists():
+    if maven_settings and settings.exists():
         files[MAVEN_SETTINGS_PATH] = settings.read_text()
     if init_gradle.exists():
         files[GRADLE_INIT_PATH] = init_gradle.read_text()
     return files
 
 
-def verification_files(inputs: VerificationInputs) -> dict[str, str]:
+def verification_files(inputs: VerificationInputs, *, overwrite_maven_settings: bool = True) -> dict[str, str]:
     files = {"/tmp/nemo_gym_eval.sh": build_eval_script(inputs)}
-    files.update(mirror_files())
+    files.update(mirror_files(maven_settings=overwrite_maven_settings))
     if inputs.patch.strip():
         files["/tmp/nemo_gym_patch.diff"] = inputs.patch
     if inputs.test_patch.strip():
@@ -328,6 +331,17 @@ async def run_verification(
                 pass
 
         await asyncio.to_thread(_persist)
+
+    if result.error_type is not None:
+        return VerificationResult(
+            # Candidate code can hang the test command; that consumes its grading budget.
+            completed=result.error_type == "timeout",
+            resolved=False,
+            patch_applied=False,
+            test_results=None,
+            test_output=output,
+            error=f"Test execution did not complete: {result.error_type}",
+        )
 
     if result.return_code == 97:
         return VerificationResult(

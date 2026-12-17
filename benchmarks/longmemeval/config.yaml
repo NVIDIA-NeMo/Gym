@@ -8,6 +8,7 @@ longmemeval_benchmark_simple_agent:
       datasets:
       - name: longmemeval
         type: benchmark
+        taskset: longmemeval
         jsonl_fpath: benchmarks/longmemeval/data/longmemeval_benchmark.jsonl
         prepare_script: benchmarks/longmemeval/prepare.py
         prompt_config: null
@@ -16,6 +17,9 @@ longmemeval_benchmark_simple_agent:
 longmemeval_benchmark_environment_server:
   _inherit_from: longmemeval_environment_server
   environment_servers:
-    legacy_agent:
+    single_agent_turn_legacy:
+      resources_server:
+        type: resources_servers
+        name: longmemeval
       agent_server:
         name: longmemeval_benchmark_simple_agent

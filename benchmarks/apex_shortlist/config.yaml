@@ -20,6 +20,7 @@ apex_shortlist_math_with_judge_simple_agent:
       datasets:
       - name: apex_shortlist
         type: benchmark
+        taskset: apex_shortlist
         jsonl_fpath: benchmarks/apex_shortlist/data/apex_shortlist_benchmark.jsonl
         prompt_config: benchmarks/prompts/generic/math.yaml
         prepare_script: benchmarks/apex_shortlist/prepare.py
@@ -27,6 +28,9 @@ apex_shortlist_math_with_judge_simple_agent:
 apex_shortlist_math_with_judge_environment_server:
   _inherit_from: math_with_judge_environment_server
   environment_servers:
-    legacy_agent:
+    single_agent_turn_legacy:
+      resources_server:
+        type: resources_servers
+        name: apex_shortlist_math_with_judge_resources_server
       agent_server:
         name: apex_shortlist_math_with_judge_simple_agent

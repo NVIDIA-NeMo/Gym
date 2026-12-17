@@ -89,15 +89,28 @@ async def start_model_relay(port: int) -> web.AppRunner:
 async def main() -> None:
     from fastapi import Request
 
-    from nemo_gym.config_types import ModelServerRef, ResourcesServerRef
-    from nemo_gym.openai_utils import NeMoGymResponseCreateParamsNonStreaming
-    from nemo_gym.server_utils import ServerClient
+    try:
+        from nemo_gym.client import ServerClient
+        from nemo_gym.config import ModelServerRef, ResourcesServerRef
+        from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
+    except ModuleNotFoundError as exc:
+        # This runs against the nemo-gym the sandbox image installed, which can predate the package
+        # reorganization (#5166). A missing dependency other than nemo_gym still fails here.
+        if not (exc.name or "").startswith("nemo_gym."):
+            raise
+        from nemo_gym.config_types import ModelServerRef, ResourcesServerRef  # path before nemo_gym 0.8.0
+        from nemo_gym.openai_utils import NeMoGymResponseCreateParamsNonStreaming  # path before nemo_gym 0.8.0
+        from nemo_gym.server_utils import ServerClient  # path before nemo_gym 0.8.0
 
     logging.basicConfig(level=logging.WARNING)
     settings = json.loads(Path(sys.argv[1]).read_text())
+    if hermes_source := settings.get("hermes_source"):
+        os.environ["HERMES_SPEC"] = hermes_source
     module = importlib.import_module(settings["agent_module"])
     agent_class = getattr(module, settings["agent_class"])
     config_class = getattr(module, settings["agent_config_class"])
+    if hermes_source and "hermes_version" not in config_class.model_fields:
+        raise ValueError("The Gym adapter installed in this sandbox does not support hermes_version")
     model_url = settings["model_url"]
     relay_runner = None
     if settings.get("model_relay_port"):

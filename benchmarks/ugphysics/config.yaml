@@ -9,6 +9,7 @@ ugphysics_ugphysics_judge_simple_agent:
       datasets:
         - name: ugphysics
           type: benchmark
+          taskset: ugphysics
           jsonl_fpath: benchmarks/ugphysics/data/ugphysics_benchmark.jsonl
           prompt_config: benchmarks/ugphysics/prompts/default.yaml
           prepare_script: benchmarks/ugphysics/prepare.py
@@ -17,6 +18,9 @@ ugphysics_ugphysics_judge_simple_agent:
 ugphysics_ugphysics_judge_environment_server:
   _inherit_from: ugphysics_judge_environment_server
   environment_servers:
-    legacy_agent:
+    single_agent_turn_legacy:
+      resources_server:
+        type: resources_servers
+        name: ugphysics_judge
       agent_server:
         name: ugphysics_ugphysics_judge_simple_agent

@@ -84,6 +84,10 @@ class ResolvedJudge:
     # provider wire cap is used; otherwise that judge is excluded pre-dispatch.
     raster_dpi_tiers: tuple[int, ...] = ()
     max_serialized_request_bytes: Optional[int] = None
+    # USD per million tokens, for the estimated judge cost (see judge_usage).
+    input_usd_per_mtok: Optional[float] = None
+    cached_input_usd_per_mtok: Optional[float] = None
+    output_usd_per_mtok: Optional[float] = None
 
 
 class _HasWeight(Protocol):
@@ -112,7 +116,7 @@ _A = TypeVar("_A", bound=_HasAV)
 # here: an extension that routes as video but that the emitter cannot build a
 # block for is silently dropped, and the judge scores a task whose media it never
 # saw. The emitters are ``comparison.FILE_TYPE_MAP`` and
-# ``stirrup_agent.file_reader.MIME_TYPES``; tests/test_judge_panel.py asserts both
+# ``file_reader.MIME_TYPES``; tests/test_judge_panel.py asserts both
 # stay in sync with these sets.
 AUDIO_EXTS = frozenset(
     {

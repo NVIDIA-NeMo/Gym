@@ -29,10 +29,12 @@ import aiohttp
 from pydantic import ConfigDict, Field, ValidationError
 from tenacity import retry, stop_after_attempt, wait_exponential_jitter
 
-from nemo_gym.base_resources_server import BaseRunRequest
-from nemo_gym.base_responses_api_agent import BaseResponsesAPIAgentConfig, SimpleResponsesAPIAgent
-from nemo_gym.config_types import ModelServerRef, ResourcesServerRef
-from nemo_gym.openai_utils import (
+from nemo_gym.agents import BaseResponsesAPIAgentConfig, SimpleResponsesAPIAgent
+from nemo_gym.client import raise_for_status
+from nemo_gym.config import ModelServerRef, ResourcesServerRef
+from nemo_gym.core import (
+    AGENT_RUN_ERROR,
+    FailureBoundary,
     NeMoGymEasyInputMessage,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
@@ -40,7 +42,12 @@ from nemo_gym.openai_utils import (
     NeMoGymResponseInput,
     NeMoGymResponseOutputItem,
     NeMoGymResponseOutputMessage,
+    NeMoGymResponseUsage,
+    accumulate_response_usage,
+    observe_scored_despite_failure,
 )
+from nemo_gym.server_runtime import BaseRunRequest
+from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from resources_servers.toolsandbox.schemas import (
     ToolSandboxNeMoGymResponse,
     ToolSandboxSeedSessionResponse,
@@ -89,7 +96,6 @@ def _assistant_text(messages: List[NeMoGymResponseOutputMessage]) -> str:
 
 
 class ToolSandboxAgent(SimpleResponsesAPIAgent):
-    ray_enabled = False
     config: ToolSandboxAgentConfig
 
     def update_agent_state(
@@ -107,7 +113,7 @@ class ToolSandboxAgent(SimpleResponsesAPIAgent):
             url_path="/seed_session",
             json={"task_idx": task_idx},
         )
-        reset_response.raise_for_status()
+        await raise_for_status(reset_response)
         seed = ToolSandboxSeedSessionResponse.model_validate(await reset_response.json())
         if not seed.obs:
             raise ValueError("No observations in seed session response")
@@ -124,6 +130,7 @@ class ToolSandboxAgent(SimpleResponsesAPIAgent):
         env_id = seed.env_id
 
         model_response: NeMoGymResponse | None = None
+        usage: NeMoGymResponseUsage | None = None
         agent_state_history: list[NeMoGymResponseInput] = []
         all_messages: list[NeMoGymResponseOutputItem] = []
         model_server_cookies = None
@@ -141,18 +148,32 @@ class ToolSandboxAgent(SimpleResponsesAPIAgent):
                         json=agent_state,
                         cookies=model_server_cookies,
                     )
-                    raw.raise_for_status()
+                    await raise_for_status(raw)
                     model_server_cookies = raw.cookies
                     model_response_json = await raw.json()
                 except (json.JSONDecodeError, aiohttp.ClientResponseError) as e:
                     logger.warning(f"Error calling /v1/responses: {e!r}.")
+                    # The run ends here and is verified as it stands; it is recorded as scored despite this failure.
+                    observe_scored_despite_failure(
+                        boundary=FailureBoundary.AGENT,
+                        failure_kind=AGENT_RUN_ERROR,
+                        failure_reason=f"The run ended early on a failed model call and was verified as it stood: {e!r}",
+                        stage="agent",
+                    )
                     break
 
                 try:
                     model_response = NeMoGymResponse.model_validate(model_response_json)
                 except ValidationError as e:
                     logger.warning(f"Error validating model response: {e!r}.")
+                    observe_scored_despite_failure(
+                        boundary=FailureBoundary.AGENT,
+                        failure_kind=AGENT_RUN_ERROR,
+                        failure_reason=f"The run ended early on an invalid model response and was verified as it stood: {e!r}",
+                        stage="agent",
+                    )
                     break
+                usage = accumulate_response_usage(usage, model_response.usage)
 
                 model_output = model_response.output
                 fn_calls: List[NeMoGymResponseFunctionToolCall] = [
@@ -179,7 +200,7 @@ class ToolSandboxAgent(SimpleResponsesAPIAgent):
                     url_path="/step",
                     json=step_payload,
                 )
-                raw_step.raise_for_status()
+                await raise_for_status(raw_step)
                 step_response = ToolSandboxStepResponse.model_validate(await raw_step.json())
                 obs = step_response.obs
                 done = step_response.done
@@ -207,6 +228,8 @@ class ToolSandboxAgent(SimpleResponsesAPIAgent):
             "group_id": str(req.task_idx),
             "contains_transitions": self.config.return_transitions,
             "output": agent_state_history if self.config.return_transitions else all_messages,
+            # The base response is the last model call; usage covers every call in the episode.
+            "usage": usage,
         }
         return ToolSandboxNeMoGymResponse.model_validate(model_response.model_dump() | output_overrides)
 
@@ -227,3 +250,6 @@ class ToolSandboxAgent(SimpleResponsesAPIAgent):
 
 if __name__ == "__main__":
     ToolSandboxAgent.run_webserver()
+elif is_nemo_gym_fastapi_entrypoint(__file__):
+    # With num_workers > 1, uvicorn imports this module in each worker and serves its module-level `app`.
+    app = ToolSandboxAgent.run_webserver()  # noqa: F401

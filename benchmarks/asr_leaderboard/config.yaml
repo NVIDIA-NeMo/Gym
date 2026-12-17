@@ -16,6 +16,7 @@ asr_leaderboard_asr_with_pc_simple_agent:
       datasets:
       - name: asr_leaderboard
         type: benchmark
+        taskset: asr_leaderboard
         jsonl_fpath: benchmarks/asr_leaderboard/data/asr_leaderboard_benchmark.jsonl
         prompt_config: benchmarks/asr_leaderboard/prompts/default.yaml
         prepare_script: benchmarks/asr_leaderboard/prepare.py
@@ -24,6 +25,9 @@ asr_leaderboard_asr_with_pc_simple_agent:
 asr_leaderboard_asr_with_pc_environment_server:
   _inherit_from: asr_with_pc_environment_server
   environment_servers:
-    legacy_agent:
+    single_agent_turn_legacy:
+      resources_server:
+        type: resources_servers
+        name: asr_leaderboard_asr_with_pc_resources_server
       agent_server:
         name: asr_leaderboard_asr_with_pc_simple_agent

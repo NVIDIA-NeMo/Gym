@@ -30,8 +30,9 @@ from mcp.types import CallToolResult, TextContent
 from mcp.types import Tool as MCPToolSchema
 from pytest import MonkeyPatch
 
-from nemo_gym.config_types import AggregateMetricsRequest
-from nemo_gym.openai_utils import (
+from nemo_gym.client import ServerClient
+from nemo_gym.config import AggregateMetricsRequest
+from nemo_gym.core import (
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
     NeMoGymResponse,
@@ -40,7 +41,6 @@ from nemo_gym.openai_utils import (
     NeMoGymResponseReasoningItem,
     NeMoGymSummary,
 )
-from nemo_gym.server_utils import ServerClient
 from responses_api_agents.haystack_agent import chat_generator as chat_generator_module
 from responses_api_agents.haystack_agent.app import (
     HaystackAgent,
@@ -651,6 +651,7 @@ class TestHTTPTool:
             url_path="/lookup",
             json={"query": "Ada"},
             cookies={"seed": "seeded", "sid": "current"},
+            send_run_token=False,
         )
         assert seeded_cookies == {"seed": "seeded", "sid": "current"}
         for cookies in (state.resources_server_cookies, server_client.post.call_args.kwargs["cookies"]):
@@ -873,7 +874,7 @@ class TestApp:
 
         assert [item.type for item in model_response.output] == ["function_call", "function_call_output", "message"]
         server.server_client.post.assert_awaited_once_with(
-            server_name="res", url_path="/environment_tool", json={"value": 3}, cookies={}
+            server_name="res", url_path="/environment_tool", json={"value": 3}, cookies={}, send_run_token=False
         )
         assert [tool["name"] for tool in model_client.post.call_args_list[0].kwargs["json"].tools] == [
             "get_weather",
@@ -939,6 +940,7 @@ class TestApp:
                 url_path="/environment_tool",
                 json={"city": "San Francisco"},
                 cookies={"sid": "token"},
+                send_run_token=False,
             )
 
     @pytest.mark.parametrize("collision", [False, True])

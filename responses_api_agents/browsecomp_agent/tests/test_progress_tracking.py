@@ -29,8 +29,9 @@ Ported from an internal reference harness. Key behaviours:
 import json as jsonlib
 from unittest.mock import AsyncMock, MagicMock
 
-from nemo_gym.config_types import ModelServerRef, ResourcesServerRef
-from nemo_gym.openai_utils import (
+from nemo_gym.client import ServerClient
+from nemo_gym.config import ModelServerRef, ResourcesServerRef
+from nemo_gym.core import (
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseFunctionToolCall,
@@ -40,7 +41,6 @@ from nemo_gym.openai_utils import (
     NeMoGymResponseOutputTokensDetails,
     NeMoGymResponseUsage,
 )
-from nemo_gym.server_utils import ServerClient
 from responses_api_agents.browsecomp_agent.app import (
     PROGRESS_TOOL,
     BrowsecompAgent,
@@ -54,6 +54,7 @@ USER = {"role": "user", "content": "Q?"}
 
 def _make_config(**kwargs) -> BrowsecompAgentConfig:
     defaults = dict(
+        allow_host_execution=True,
         host="0.0.0.0",
         port=8080,
         entrypoint="",
@@ -120,7 +121,7 @@ class _FakeServerClient:
         self.model_bodies = []
         self.tool_paths = []
 
-    async def post(self, server_name=None, url_path=None, json=None, cookies=None):
+    async def post(self, server_name=None, url_path=None, json=None, cookies=None, send_run_token=True):
         http = MagicMock()
         http.ok = True
         http.status = 200

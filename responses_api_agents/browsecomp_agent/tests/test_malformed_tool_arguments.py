@@ -34,8 +34,11 @@ BOTH branches: the resources-server tool path and the `update_progress` board pa
 import json as jsonlib
 from unittest.mock import AsyncMock, MagicMock
 
-from nemo_gym.config_types import ModelServerRef, ResourcesServerRef
-from nemo_gym.openai_utils import (
+import pytest
+
+from nemo_gym.client import ServerClient
+from nemo_gym.config import ModelServerRef, ResourcesServerRef
+from nemo_gym.core import (
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseFunctionToolCall,
@@ -45,7 +48,6 @@ from nemo_gym.openai_utils import (
     NeMoGymResponseOutputTokensDetails,
     NeMoGymResponseUsage,
 )
-from nemo_gym.server_utils import ServerClient
 from responses_api_agents.browsecomp_agent.app import BrowsecompAgent, BrowsecompAgentConfig
 
 
@@ -59,6 +61,7 @@ MALFORMED_ARGS = '{"queries":["who won the 1998 prize","runner up 1998 prize""go
 
 def _make_config(**kwargs) -> BrowsecompAgentConfig:
     defaults = dict(
+        allow_host_execution=True,
         host="0.0.0.0",
         port=8080,
         entrypoint="",
@@ -116,8 +119,10 @@ class _FakeServerClient:
         self._model_responses = list(model_responses)
         self.model_bodies = []
         self.tool_paths = []
+        # Whether each tool call was sent with the run's token (ServerClient's send_run_token).
+        self.tool_run_tokens = []
 
-    async def post(self, server_name=None, url_path=None, json=None, cookies=None):
+    async def post(self, server_name=None, url_path=None, json=None, cookies=None, send_run_token=True):
         http = MagicMock()
         http.ok = True
         http.status = 200
@@ -128,6 +133,7 @@ class _FakeServerClient:
             http.read = AsyncMock(return_value=jsonlib.dumps(payload).encode())
         else:
             self.tool_paths.append(url_path)
+            self.tool_run_tokens.append(send_run_token)
             http.content.read = AsyncMock(return_value=b'{"results_string": "tool result"}')
         return http
 
@@ -227,6 +233,22 @@ class TestMalformedArgumentsAreRecoverable:
         assert len(outputs) == 1
         assert "JSON" in outputs[0]
 
+    @pytest.mark.parametrize("arguments", ["[]", "null", '"board"'])
+    async def test_non_object_update_progress_args_are_reported_back_to_the_model(self, arguments: str) -> None:
+        """Valid JSON that is not an object is the model's mistake too, so the rollout keeps its score."""
+        agent, fake = _make_agent(
+            [
+                _model_response([_raw_fn_call("update_progress", arguments)]),
+                _model_response([_make_msg("Exact Answer: X")], response_id="resp_002"),
+            ],
+            progress=True,
+        )
+        result = await _run(agent, [SYSTEM, USER])
+        assert _fn_call_outputs(result) == [
+            "Arguments of 'update_progress' must be a JSON object with a 'board' string; re-issue the call."
+        ]
+        assert fake.tool_paths == [] and len(fake.model_bodies) == 2
+
 
 class TestWellFormedArgumentsUnaffected:
     """Regression guard: the happy paths must behave exactly as before."""
@@ -240,6 +262,8 @@ class TestWellFormedArgumentsUnaffected:
         )
         result = await _run(agent, [SYSTEM, USER])
         assert fake.tool_paths == ["/search"]
+        # The model named the path, so the call goes without the run's token.
+        assert fake.tool_run_tokens == [False]
         # The results_string envelope is still unwrapped for the model.
         assert _fn_call_outputs(result) == ["tool result"]
 

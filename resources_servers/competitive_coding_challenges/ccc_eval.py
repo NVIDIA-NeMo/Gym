@@ -3,6 +3,7 @@
 import asyncio
 import glob
 import json
+import logging
 import os
 import re
 import shlex
@@ -10,11 +11,14 @@ import shutil
 import threading
 import time
 from collections import defaultdict
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, is_dataclass
+from typing import Protocol
 from uuid import uuid4
 
-import httpx
+
+LOG = logging.getLogger(__name__)
 
 
 def nested_dataclass(*args, **kwargs):
@@ -91,58 +95,16 @@ def jdump(obj, f, mode="w", indent=None, default=str):
             handle.write("\n")
 
 
-class LocalSandbox:
-    def __init__(
-        self,
-        host: str = os.getenv("NEMO_SKILLS_SANDBOX_HOST", "127.0.0.1"),
-        port: str = os.getenv("NEMO_SKILLS_SANDBOX_PORT", "6000"),
-    ):
-        self.host = host
-        self.port = port
-        self.http_session = httpx.AsyncClient(
-            limits=httpx.Limits(max_keepalive_connections=2048, max_connections=2048),
-        )
-
-    async def close(self):
-        await self.http_session.aclose()
+class CommandSandbox(Protocol):
+    """Runs one shell command for the evaluator; ``sandbox/sandbox_runner.py`` supplies the one used in the sandbox."""
 
     async def execute_code(
-        self,
-        generated_code: str,
-        std_input: str = "",
-        language: str = "ipython",
-        timeout: float = 10.0,
-        max_output_characters: int = 1000,
-        session_id=None,
-        traceback_verbosity="plain",
-    ):
-        if session_id is not None:
-            raise RuntimeError("Stateful execution is not supported by this sandbox client.")
+        self, generated_code: str, *, language: str = "shell", timeout: float = 10.0
+    ) -> tuple[dict[str, str], None]: ...
 
-        request = {
-            "generated_code": generated_code,
-            "std_input": std_input,
-            "timeout": timeout,
-            "language": language,
-            "max_output_characters": max_output_characters,
-            "traceback_verbosity": traceback_verbosity.capitalize(),
-        }
-        try:
-            response = await self.http_session.post(
-                url=f"http://{self.host}:{self.port}/execute",
-                content=json.dumps(request),
-                timeout=timeout + 5.0,
-                headers={"Content-Type": "application/json"},
-            )
-            if response.status_code == 502:
-                raise httpx.TimeoutException("502 error")
-            try:
-                output = response.json()
-            except json.JSONDecodeError:
-                output = {"process_status": "error", "stdout": "", "stderr": "Unknown error"}
-        except (httpx.TimeoutException, httpx.TransportError):
-            output = {"process_status": "timeout", "stdout": "", "stderr": "Client timed out\n"}
-        return output, None
+
+# Called once per worker thread; each thread keeps its own sandbox.
+SandboxFactory = Callable[[], CommandSandbox]
 
 
 @nested_dataclass(kw_only=True)
@@ -153,8 +115,12 @@ class CCCEvaluatorConfig(BaseEvaluatorConfig):
     time_scale: float = 2.0
     overwrite: bool = False
     shared_dir: str = "/tmp"
-    local_compile_dir: str | None = "/tmp/nemo-gym-compile"
     run_all_tests: bool = False
+    # Grade every subtask of the row's problem, not only the row's own subtask, as NeMo Skills does.
+    grade_all_subtasks: bool = False
+    # Score a `min` subtask as its lowest test score times its points, as IOI does, instead of
+    # all-or-nothing. Grading of the subtask stops at the first test that settles its score either way.
+    partial_credit: bool = False
 
 
 _precompile_loop_tls = threading.local()
@@ -162,7 +128,9 @@ _test_loop_tls = threading.local()
 _test_sandbox_tls = threading.local()
 
 
-def _exec_sync(tls: threading.local, sandbox: LocalSandbox, cmd: str, *, language: str = "shell", timeout: int = 120):
+def _exec_sync(
+    tls: threading.local, sandbox: CommandSandbox, cmd: str, *, language: str = "shell", timeout: int = 120
+):
     loop = getattr(tls, "loop", None)
     if loop is None or loop.is_closed():
         loop = asyncio.new_event_loop()
@@ -170,72 +138,31 @@ def _exec_sync(tls: threading.local, sandbox: LocalSandbox, cmd: str, *, languag
     return loop.run_until_complete(sandbox.execute_code(cmd, language=language, timeout=timeout))[0]
 
 
-def _get_thread_test_sandbox() -> LocalSandbox:
+# Key under which eval_single returns the answer it graded (the extracted code block, before includes).
+GRADED_ANSWER_KEY = "graded_answer"
+
+
+def _get_thread_test_sandbox(sandbox_factory: SandboxFactory) -> CommandSandbox:
     sandbox = getattr(_test_sandbox_tls, "sandbox", None)
-    if sandbox is None:
-        sandbox = LocalSandbox()
+    if sandbox is None or getattr(_test_sandbox_tls, "factory", None) is not sandbox_factory:
+        sandbox = sandbox_factory()
         _test_sandbox_tls.sandbox = sandbox
+        _test_sandbox_tls.factory = sandbox_factory
     return sandbox
 
 
 def _compile_in_sandbox(
     tls: threading.local,
-    sandbox: LocalSandbox,
+    sandbox: CommandSandbox,
     work_dir: str,
-    local_compile_dir: str | None,
     *,
     timeout: int = 120,
     ignore_failure: bool = False,
 ) -> dict:
-    """Compile in node-local storage and publish the result to ``work_dir``.
-
-    ``work_dir`` remains on shared storage so a later sandbox request can run on
-    any node. When ``local_compile_dir`` is configured, the compiler only works
-    in a request-unique directory below that node-local root. The completed tree
-    is copied back once after compilation.
-    """
-    quoted_work_dir = shlex.quote(work_dir)
-    if not local_compile_dir:
-        command = f"cd {quoted_work_dir} && ./compile.sh"
-    else:
-        local_work_dir = os.path.join(local_compile_dir, os.path.basename(work_dir.rstrip(os.sep)))
-        quoted_local_work_dir = shlex.quote(local_work_dir)
-        command = f"""
-shared_work_dir={quoted_work_dir}
-local_work_dir={quoted_local_work_dir}
-cleanup_local_compile_dir() {{
-  rm -rf -- "$local_work_dir"
-}}
-trap cleanup_local_compile_dir EXIT
-mkdir -p -- "$local_work_dir"
-cp -R -- "$shared_work_dir"/. "$local_work_dir"/
-cd "$local_work_dir"
-compile_status=0
-./compile.sh || compile_status=$?
-publish_status=0
-cp -R -- "$local_work_dir"/. "$shared_work_dir"/ || publish_status=$?
-if [ "$publish_status" -ne 0 ]; then
-  exit "$publish_status"
-fi
-exit "$compile_status"
-""".strip()
-
+    command = f"cd {shlex.quote(work_dir)} && ./compile.sh"
     if ignore_failure:
         command = f"({command}) || true"
     return _exec_sync(tls, sandbox, command, language="shell", timeout=timeout)
-
-
-def wait_for_sandbox(sandbox, timeout: int = 240, poll: float = 1.0):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            resp = _exec_sync(_precompile_loop_tls, sandbox, "echo hello world", language="shell", timeout=10)
-            if resp.get("stdout", "").strip() == "hello world":
-                return
-        except Exception:
-            pass
-        time.sleep(poll)
-    raise RuntimeError(f"Sandbox not ready after waiting {timeout}s")
 
 
 def _safe_fs_name(text: str) -> str:
@@ -391,13 +318,13 @@ def _precompile_problem(
     grader_files,
     compile_code: str,
     run_code: str,
-    sandbox: LocalSandbox,
+    sandbox: CommandSandbox,
     shared_dir: str,
-    local_compile_dir: str | None,
+    *,
+    sandbox_factory: SandboxFactory,
 ) -> str:
     if getattr(sandbox, "_owner_tid", None) != threading.get_ident():
-        sandbox = LocalSandbox()
-        wait_for_sandbox(sandbox)
+        sandbox = sandbox_factory()
         sandbox._owner_tid = threading.get_ident()
 
     pre_dir = f"{shared_dir}/ccc_pre_{_safe_fs_name(problem_key)}_{os.getpid()}"
@@ -417,14 +344,7 @@ def _precompile_problem(
             f.write(script_content)
         os.chmod(script_path, 0o755)
 
-    _compile_in_sandbox(
-        _precompile_loop_tls,
-        sandbox,
-        pre_dir,
-        local_compile_dir,
-        timeout=120,
-        ignore_failure=True,
-    )
+    _compile_in_sandbox(_precompile_loop_tls, sandbox, pre_dir, timeout=120, ignore_failure=True)
     return pre_dir
 
 
@@ -446,9 +366,10 @@ def _compile_solution_once(
     generated_code: str,
     precompiled_dir: str,
     shared_dir: str,
-    local_compile_dir: str | None,
+    *,
+    sandbox_factory: SandboxFactory,
 ) -> tuple[str, dict]:
-    """Compile one generated solution and publish a reusable shared artifact."""
+    """Compile one generated solution into a directory that every test of it copies."""
     solution_dir = f"{shared_dir}/ccc_solution_{uuid4().hex}"
     try:
         os.makedirs(os.path.join(solution_dir, "graders"), exist_ok=True)
@@ -461,14 +382,8 @@ def _compile_solution_once(
             with open(os.path.join(solution_dir, "graders", f"{problem_id}.cpp"), "w", encoding="utf-8") as f:
                 f.write(generated_code)
 
-        sandbox = _get_thread_test_sandbox()
-        compile_result = _compile_in_sandbox(
-            _test_loop_tls,
-            sandbox,
-            solution_dir,
-            local_compile_dir,
-            timeout=120,
-        )
+        sandbox = _get_thread_test_sandbox(sandbox_factory)
+        compile_result = _compile_in_sandbox(_test_loop_tls, sandbox, solution_dir, timeout=120)
         return solution_dir, compile_result
     except Exception:
         shutil.rmtree(solution_dir, ignore_errors=True)
@@ -490,7 +405,7 @@ def run_test_case(task_args: dict, worker_id: int) -> dict:
         with open(os.path.join(unique_dir, "correct_output.txt"), "w", encoding="latin1") as f:
             f.write(task_args["test_output"])
 
-        sandbox = _get_thread_test_sandbox()
+        sandbox = _get_thread_test_sandbox(task_args["sandbox_factory"])
         run_timeout = max(30, int(30 * float(task_args.get("time_scale", 1.0))))
         run_start = time.monotonic()
         run_result = _exec_sync(
@@ -500,9 +415,9 @@ def run_test_case(task_args: dict, worker_id: int) -> dict:
             language="shell",
             timeout=run_timeout,
         )
-        result["run_time_s"] = time.monotonic() - run_start
         result["run_stdout"] = run_result.get("stdout", "")
         result["run_stderr"] = run_result.get("stderr", "")
+        result["run_time_s"] = time.monotonic() - run_start
         try:
             result["score"] = float(result["run_stdout"].strip())
         except (ValueError, TypeError):
@@ -533,6 +448,16 @@ def extract_task_config(problem_metadata: dict) -> dict:
     return {}
 
 
+def extract_graded_answer(generation: str, problem_metadata: dict) -> tuple[str, str]:
+    """The problem's task type and the answer graded from the generation.
+
+    The answer is the last C++ block, or for a SIMULATION problem the last text block.
+    """
+    task_type = str(extract_task_config(problem_metadata).get("task_type", "Batch"))
+    langs = ("txt", "text", "plain") if task_type == "SIMULATION" else ("cpp",)
+    return task_type, extract_final_code_block(generation, langs)
+
+
 def add_includes(code: str, problem_header_include: str | None = None, problem_id: str | None = None) -> str:
     if not code:
         return code
@@ -555,9 +480,13 @@ def add_includes(code: str, problem_header_include: str | None = None, problem_i
 
 
 class CCCEvaluator(BaseEvaluator):
-    def __init__(self, config: dict, num_parallel_requests: int = 20):
+    def __init__(
+        self, config: dict, num_parallel_requests: int = 20, *, sandbox_factory: SandboxFactory | None = None
+    ):
+        """``sandbox_factory`` runs the compile and test commands; without one the evaluator only loads metadata."""
         super().__init__(config, num_parallel_requests)
         self.eval_cfg = CCCEvaluatorConfig(_init_nested=True, **config)
+        self.sandbox_factory = sandbox_factory
         self.sandbox = None
         self.metadata = None
         self.metadata_by_competition = None
@@ -570,21 +499,31 @@ class CCCEvaluator(BaseEvaluator):
         if self.sandbox is not None:
             return
 
+        if self.sandbox_factory is None:
+            raise RuntimeError("CCCEvaluator needs a sandbox_factory to compile and run submissions")
+
         async with self._init_lock:
             if self.sandbox is not None:
                 return
 
             def _setup():
-                sbox = LocalSandbox()
-                wait_for_sandbox(sbox)
+                sbox = self.sandbox_factory()
                 sbox._owner_tid = threading.get_ident()
-                if not os.path.exists(self.eval_cfg.test_file):
-                    raise FileNotFoundError(f"Metadata file {self.eval_cfg.test_file} does not exist.")
-                metadata_by_competition_local, problem_index_local = _load_metadata_file(self.eval_cfg.test_file)
                 pool_local = ThreadPoolExecutor(max_workers=self.eval_cfg.test_batch_size)
-                return sbox, metadata_by_competition_local, problem_index_local, pool_local
+                return sbox, pool_local
 
-            self.sandbox, self.metadata_by_competition, self.problem_index, self.pool = await asyncio.to_thread(_setup)
+            await self.load_metadata()
+            self.sandbox, self.pool = await asyncio.to_thread(_setup)
+
+    async def load_metadata(self) -> None:
+        """Load problem metadata only; enough for scoring when execution happens elsewhere."""
+        if self.problem_index is not None:
+            return
+        if not os.path.exists(self.eval_cfg.test_file):
+            raise FileNotFoundError(f"Metadata file {self.eval_cfg.test_file} does not exist.")
+        self.metadata_by_competition, self.problem_index = await asyncio.to_thread(
+            _load_metadata_file, self.eval_cfg.test_file
+        )
         # Keep a flat fast-path for legacy callers when problem ids are globally unique.
         self.metadata = {
             problem_id: next(iter(problem_metadata_by_comp.values()))
@@ -639,7 +578,7 @@ class CCCEvaluator(BaseEvaluator):
             problem_metadata["run"],
             self.sandbox,
             self.eval_cfg.shared_dir,
-            self.eval_cfg.local_compile_dir,
+            sandbox_factory=self.sandbox_factory,
         )
         self.precompiled_cache[cache_key] = {"grader": grader_dir}
         return grader_dir
@@ -652,6 +591,7 @@ class CCCEvaluator(BaseEvaluator):
             "test_output": test_data["output"],
             "time_scale": self.eval_cfg.time_scale,
             "shared_dir": self.eval_cfg.shared_dir,
+            "sandbox_factory": self.sandbox_factory,
         }
 
     def _aggregate_subtask_score(self, subtask_meta: dict, outputs: list[dict], failed: bool = False) -> float:
@@ -692,7 +632,8 @@ class CCCEvaluator(BaseEvaluator):
 
         all_test_items = list(problem_metadata["all_tests"].items())
         target_subtask = entry.get("subtask")
-        if target_subtask and target_subtask in problem_metadata["subtasks"]:
+        # Unless every subtask is graded, only the row's own subtask matters, so its tests are the only ones run.
+        if not self.eval_cfg.grade_all_subtasks and target_subtask and target_subtask in problem_metadata["subtasks"]:
             target_tests = set(problem_metadata["subtasks"][target_subtask]["test_names"])
             all_test_items = [(name, data) for name, data in all_test_items if name in target_tests]
         batch_size = self.eval_cfg.test_batch_size
@@ -733,7 +674,12 @@ class CCCEvaluator(BaseEvaluator):
                     if not self.eval_cfg.run_all_tests and state["aggregation"] == "min" and state["failed"]:
                         continue
                     state["outputs"].append(dict(result))
-                    if state["aggregation"] == "min" and float(result.get("score", 0.0)) < 1.0:
+                    # A min subtask stops at the first test that settles it: any test below full marks
+                    # when only a full solve counts, or a zero with partial credit.
+                    score = float(result.get("score", 0.0))
+                    if state["aggregation"] == "min" and (
+                        score == 0.0 if self.eval_cfg.partial_credit else score < 1.0
+                    ):
                         state["failed"] = True
 
         test_case_results = {}
@@ -745,7 +691,7 @@ class CCCEvaluator(BaseEvaluator):
             }
 
         num_tests_run = len(all_run_times)
-        return {
+        details = {
             "name": entry["name"],
             "subtask": entry["subtask"],
             "test_case_results": test_case_results,
@@ -753,6 +699,7 @@ class CCCEvaluator(BaseEvaluator):
             "total_test_execution_time_s": sum(all_run_times),
             "mean_test_execution_time_s": sum(all_run_times) / num_tests_run if num_tests_run else 0.0,
         }
+        return details
 
     async def _evaluate_entry(self, entry: dict) -> dict:
         await self._initialize_runtime()
@@ -763,18 +710,11 @@ class CCCEvaluator(BaseEvaluator):
 
         competition_id = self._get_competition_id(entry)
         problem_metadata = self.get_problem_metadata(problem_id, competition_id)
-        task_config = extract_task_config(problem_metadata)
-        task_type = str(task_config.get("task_type", "Batch"))
-        if task_type == "SIMULATION":
-            completion = extract_final_code_block((entry.get("generation") or ""), ("txt", "text", "plain"))
-        elif task_type == "MULTIFILE":
-            completion = extract_final_code_block((entry.get("generation") or ""), ("cpp",))
+        task_type, answer = extract_graded_answer(entry.get("generation") or "", problem_metadata)
+        if task_type in ("SIMULATION", "MULTIFILE"):
+            completion = answer
         else:
-            completion = add_includes(
-                extract_final_code_block((entry.get("generation") or ""), ("cpp",)),
-                problem_metadata.get("problem_header_include"),
-                problem_id,
-            )
+            completion = add_includes(answer, problem_metadata.get("problem_header_include"), problem_id)
         cache_key = self._cache_key(problem_id, competition_id)
         pre_dir = await asyncio.to_thread(self._get_precompiled_dir, cache_key, problem_id, problem_metadata)
         time_scale = self.eval_cfg.time_scale * (0.5 if float(entry.get("total_time") or 0.0) > 300.0 else 1.0)
@@ -785,10 +725,10 @@ class CCCEvaluator(BaseEvaluator):
             completion,
             pre_dir,
             self.eval_cfg.shared_dir,
-            self.eval_cfg.local_compile_dir,
+            sandbox_factory=self.sandbox_factory,
         )
         try:
-            return await self._evaluate_compiled_solution(
+            details = await self._evaluate_compiled_solution(
                 entry,
                 problem_metadata,
                 compiled_solution_dir,
@@ -797,6 +737,9 @@ class CCCEvaluator(BaseEvaluator):
             )
         finally:
             shutil.rmtree(compiled_solution_dir, ignore_errors=True)
+        # The answer as graded, before includes are added: the server reports it as the row's vote identity.
+        details[GRADED_ANSWER_KEY] = answer
+        return details
 
     async def eval_full(self, input_files):  # type: ignore[override]
         await self._initialize_runtime()

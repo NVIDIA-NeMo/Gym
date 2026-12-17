@@ -1,0 +1,50 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: opencode_multimodal_benchmarks/vstar
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-verifier
+domain: agent
+description: 191 multiple-choice visual search tasks.
+modality:
+- text
+- image
+licensing: unknown
+authors:
+- NVIDIA NeMo Gym contributors
+maintainers:
+- katerynaCh
+capabilities:
+- multimodal_input_understanding
+- multimodal_input_understanding/scene_understanding
+- reasoning
+- reasoning/spatial_temporal_reasoning
+domains:
+- general
+primary_metric: accuracy
+requirements:
+  gpu: false
+  network: allowlist
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: unknown
+dataset_owner: opencode_multimodal_benchmarks
+resources_server: opencode_multimodal_benchmarks
+agent_server: opencode_agent
+datasets:
+- name: vstar
+  type: benchmark
+  jsonl_fpath: benchmarks/opencode_multimodal_benchmarks/data/vstar.jsonl
+  prepare_script: benchmarks/opencode_multimodal_benchmarks/prepare.py
+  num_repeats: 1
+model_server: policy_model
+canonical_split: test
+prompt_source: prepared
+adopted_from:
+  source: https://huggingface.co/datasets/xjtupanda/VStar_Bench
+  ref: b1312e6fbf89ace5a50cc5b0214010aeb0f69bdc  # pragma: allowlist secret
+  reconciled: '2026-11-13'

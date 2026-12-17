@@ -19,6 +19,7 @@ mmlu_pro_mcqa_simple_agent:
       datasets:
       - name: mmlu_pro
         type: benchmark
+        taskset: mmlu_pro
         jsonl_fpath: benchmarks/mmlu_pro/data/mmlu_pro_benchmark.jsonl
         prompt_config: benchmarks/prompts/eval/aai/mcq-10choices.yaml
         prepare_script: benchmarks/mmlu_pro/prepare.py
@@ -27,6 +28,9 @@ mmlu_pro_mcqa_simple_agent:
 mmlu_pro_mcqa_environment_server:
   _inherit_from: mcqa_environment_server
   environment_servers:
-    legacy_agent:
+    single_agent_turn_legacy:
+      resources_server:
+        type: resources_servers
+        name: mmlu_pro_mcqa_resources_server
       agent_server:
         name: mmlu_pro_mcqa_simple_agent

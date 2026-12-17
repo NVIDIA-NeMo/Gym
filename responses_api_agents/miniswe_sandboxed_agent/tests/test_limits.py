@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from aiohttp import ClientResponseError
 
-from nemo_gym.openai_utils import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
 from responses_api_agents.miniswe_sandboxed_agent.harness import HarnessContext, MiniSWEConfig
 
 
@@ -57,7 +57,7 @@ async def test_native_runner_preserves_output_token_cap(tmp_path, runner_factory
         model_name="model",
         directory=tmp_path / "artifacts",
     )
-    _, outcome, _ = await harness.execute(15)
+    _, outcome, _ = await harness.execute(30)
     assert outcome.reason == "completed"
     assert len(requests) == 1
     if cap is None:
@@ -104,7 +104,7 @@ async def test_length_limit_recovery_and_terminal_classification(
         )
 
     harness = await make_harness(tmp_path, query, runner_factory)
-    _, outcome, extra = await harness.execute(15)
+    _, outcome, extra = await harness.execute(30)
     assert len(requests) == (2 if recover else 3)
     recovery_prompt = requests[1]["input"][-1]["content"][0]["text"]
     assert ("output token limit" in recovery_prompt) == length_limited
@@ -136,7 +136,7 @@ async def test_context_overflow_stops_without_format_retries(
     error.response_content = json.dumps({"error": {"message": message}}).encode()
     query = AsyncMock(side_effect=error)
     harness = await make_harness(tmp_path, query, runner_factory)
-    _, outcome, extra = await harness.execute(15)
+    _, outcome, extra = await harness.execute(30)
     query.assert_awaited_once()
     assert outcome.reason == ("nonzero_exit" if is_context_overflow else "infrastructure_error")
     expected = (
@@ -150,3 +150,41 @@ async def test_context_overflow_stops_without_format_retries(
     assert json.loads((tmp_path / "trajectory.json").read_text())["info"]["exit_status"] == expected
     if is_context_overflow:
         assert outcome.detail == "ContextWindowExceededError"
+
+
+@pytest.mark.parametrize("saved_steps", [1, 0])
+async def test_a_runner_killed_mid_run_is_reported_only_from_a_saved_trajectory(tmp_path, runner_factory, saved_steps):
+    """mini-SWE records an exit status whenever its loop ends, so a saved trajectory without one means the process
+    was killed. Without a saved step there is no evidence that the run got going, and the failure stays
+    infrastructure."""
+    commands = ["echo working"] * saved_steps + ["kill -9 $PPID"]
+
+    async def query(params):
+        return NeMoGymResponse(
+            id=f"response-{len(commands)}",
+            created_at=0,
+            object="response",
+            model="model",
+            tools=[],
+            tool_choice="auto",
+            parallel_tool_calls=False,
+            output=[
+                {
+                    "type": "function_call",
+                    "call_id": f"call-{len(commands)}",
+                    "name": "bash",
+                    "arguments": json.dumps({"command": commands.pop(0)}),
+                }
+            ],
+        )
+
+    harness = await make_harness(tmp_path, query, runner_factory)
+    _, outcome, extra = await harness.execute(30)
+    assert commands == []
+    if saved_steps:
+        assert (outcome.reason, outcome.exit_code) == ("killed", -9)
+        assert outcome.detail.startswith("mini-SWE command exited -9")
+        assert extra["mini_swe_trajectory"]["info"]["exit_status"] == ""
+    else:
+        assert (outcome.reason, outcome.detail) == ("infrastructure_error", "mini-SWE produced no trajectory")
+        assert "mini_swe_trajectory" not in extra

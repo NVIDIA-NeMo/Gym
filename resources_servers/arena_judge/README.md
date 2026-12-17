@@ -77,7 +77,7 @@ text-verdict judge.
 
 ## Metrics
 
-`compute_metrics()` emits:
+With the default configuration, `compute_metrics()` emits:
 
 - **`arena_elo/score`** — headline Arena-Elo win-rate (%) vs baseline,
   computed by MLE logistic regression over the pairwise battles and
@@ -96,3 +96,39 @@ text-verdict judge.
 `get_key_metrics()` surfaces `arena_elo/score` and its CIs as the
 run's headline numbers alongside the highest-k `pass@1[avg-of-k]`
 flavors.
+
+### Indic Arena metrics
+
+Setting `indic_metrics_input_fpath` to an Indic Arena prepared JSONL opts into
+the language aggregation used by `indic/arena_proxy_v1`. The adjacent
+`preparation_report.json` binds coverage to the prepared file. This mode publishes:
+
+- `arena_elo/indic/score`: the arithmetic mean of all 12 Indic language scores,
+  selected by `get_key_metrics()` and included in repeat metrics for suite consumers.
+- `arena_elo/language/<lang>/<slice>/score`, confidence intervals, invalid-verdict
+  counts, and sample counts. Slices include `all`, `single_turn`, `multi_turn`, and
+  the seven chat400 groups. English is reported under `en` and excluded from the mean.
+- `arena_elo/coverage/*`: population scope, expected task count, task and verdict
+  coverage, and headline availability. Missing or masked tasks, limited populations, and
+  unverifiable preparation suppress the official headline.
+
+`judged` and `complete` describe returned, nonfailed tasks. Verdict coverage uses
+`fully_judged`, `partially_judged`, and `no_valid_verdicts` for returned tasks with
+two, one, or zero valid positional verdicts; `valid_verdicts` and `invalid_verdicts`
+count the individual calls. Missing or failed tasks are excluded from these counts.
+`expected_verdicts` is twice the expected task count, and `verdicts_complete`
+requires two valid verdicts for every expected task. These fields are also exposed
+per language and slice.
+
+The reference scoring protocol discards each invalid positional verdict while
+retaining its valid partner. A returned task with two invalid verdicts contributes
+no battles. Task completeness and an available headline therefore do not establish
+full verdict coverage; the additional counts expose that distinction without
+changing which comparisons contribute to Arena-Elo.
+
+The headline uses a 0–100 scale and requires all 4,799 eligible Indic tasks.
+Duplicate tasks and mixed repeats are rejected. Bootstrap settings must remain
+100 rounds and seed 42. The shared `indic_metrics.py` reducer also powers the
+benchmark's saved-rollout formatter, preserving verdict weights, prepared-input
+ordering, rounding, and invalid-verdict handling. Other Arena consumers retain
+the default pooled metrics above.

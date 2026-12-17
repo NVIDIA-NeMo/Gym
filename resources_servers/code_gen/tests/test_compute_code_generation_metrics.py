@@ -14,8 +14,8 @@ import json
 from unittest.mock import MagicMock
 
 import pytest
-from lcb_integration import compute_code_generation_metrics
-from lcb_integration.compute_code_generation_metrics import check_correctness
+from lcb_integration import correctness
+from lcb_integration.correctness import check_correctness
 
 
 _SAMPLE: dict[str, str] = {"input_output": json.dumps({"inputs": ["1", "2"], "outputs": ["1", "4"]})}
@@ -30,8 +30,8 @@ def patched_mp(monkeypatch):
     process_instance: MagicMock = MagicMock(name="Process")
     process_factory: MagicMock = MagicMock(return_value=process_instance)
 
-    monkeypatch.setattr(compute_code_generation_metrics.multiprocessing, "Manager", manager_factory)
-    monkeypatch.setattr(compute_code_generation_metrics.multiprocessing, "Process", process_factory)
+    monkeypatch.setattr(correctness.multiprocessing, "Manager", manager_factory)
+    monkeypatch.setattr(correctness.multiprocessing, "Process", process_factory)
 
     return manager, manager_factory, process_instance, process_factory
 
@@ -52,8 +52,9 @@ class TestCheckCorrectnessReap:
         second_join_timeout = process.join.call_args_list[1].kwargs.get("timeout")
         assert first_join_timeout is not None
         assert second_join_timeout is not None
-        assert result == [-1, -1]
-        assert metadata is None
+        assert result == [-3, -3]
+        assert metadata["error_code"] == -3
+        assert metadata["stage"] == "grading"
         manager.shutdown.assert_called_once()
 
     def test_manager_shutdown_runs_when_process_start_raises(self, patched_mp):
@@ -79,9 +80,8 @@ class TestCheckCorrectnessReap:
         manager.list.side_effect = _make_list
 
         def _start_side_effect() -> None:
-            assert len(captured_lists) >= 2
-            captured_lists[0].append([1, 1])
-            captured_lists[1].append({"ok": True})
+            assert len(captured_lists) == 1
+            captured_lists[0].append(([1, 1], {"ok": True}))
 
         process.start.side_effect = _start_side_effect
 

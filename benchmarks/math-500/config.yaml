@@ -16,6 +16,7 @@ math_500_math_with_judge_simple_agent:
       datasets:
         - name: math-500
           type: benchmark
+          taskset: math-500
           jsonl_fpath: benchmarks/math-500/data/math-500_benchmark.jsonl
           prompt_config: benchmarks/prompts/generic/math.yaml
           prepare_script: benchmarks/math-500/prepare.py
@@ -24,6 +25,9 @@ math_500_math_with_judge_simple_agent:
 math_500_math_with_judge_environment_server:
   _inherit_from: math_with_judge_environment_server
   environment_servers:
-    legacy_agent:
+    single_agent_turn_legacy:
+      resources_server:
+        type: resources_servers
+        name: math_500_math_with_judge_resources_server
       agent_server:
         name: math_500_math_with_judge_simple_agent

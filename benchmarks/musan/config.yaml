@@ -16,6 +16,7 @@ musan_asr_with_pc_simple_agent:
       datasets:
       - name: musan
         type: benchmark
+        taskset: musan
         jsonl_fpath: benchmarks/musan/data/musan_benchmark.jsonl
         prompt_config: benchmarks/musan/prompts/default.yaml
         prepare_script: benchmarks/musan/prepare.py
@@ -24,6 +25,9 @@ musan_asr_with_pc_simple_agent:
 musan_asr_with_pc_environment_server:
   _inherit_from: asr_with_pc_environment_server
   environment_servers:
-    legacy_agent:
+    single_agent_turn_legacy:
+      resources_server:
+        type: resources_servers
+        name: musan_asr_with_pc_resources_server
       agent_server:
         name: musan_asr_with_pc_simple_agent

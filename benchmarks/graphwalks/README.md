@@ -31,7 +31,7 @@ The N3 1M variant requires HF auth for the gated NVIDIA repo
 gym eval prepare --benchmark graphwalks
 
 # N3 1M variant
-gym eval prepare --benchmark graphwalks/config_n3_1m
+gym eval prepare --benchmark graphwalks/n3_1m
 ```
 
 For one-off custom builds (different tokenizer / cap / output path),
@@ -43,6 +43,17 @@ python benchmarks/graphwalks/prepare.py \
     --max_context_tokens 131072 \
     --output_fpath benchmarks/graphwalks/data/graphwalks_llama_128k_benchmark.jsonl
 ```
+
+When Gym runs preparation inside a daemon worker (`num_prepare_benchmark_processes > 1`),
+inner token counting falls back to one worker with a warning. Set
+`num_prepare_benchmark_processes=1` to use the requested inner worker count.
+
+For parallel token counting with the default preparation script, pass
+`+prepare_script_args.num_workers=64` to `gym eval prepare --benchmark graphwalks`,
+or `--num_workers 64` when running `benchmarks/graphwalks/prepare.py` directly.
+Each worker loads its own tokenizer. Select a count that fits the allocated CPU
+and memory budget; the default is one worker. Rows retain source order, prompt
+corrections, token counts, and length filtering regardless of the worker count.
 
 ## Start environment
 

@@ -1,0 +1,43 @@
+# Deprecated: opencode_sandboxed_agent and its legacy_agent relay will be removed after the Environment Server
+# migration. opencode_search.yaml runs opencode_agent on the 728 text-only questions, and
+# opencode_hle_tools_full.yaml is the agent-session preset over all 1000 questions (upstream's tools, not Tavily's,
+# on the reference image).
+# OpenCode preset with Tavily search on all 1000 HLE-Diamond questions, image questions included:
+# opencode_full.yaml's sandboxed agent and rows with opencode_search_legacy_agent.yaml's tools, note
+# and network policy. It runs the catalog entry hle_diamond/tavily_search.
+config_paths:
+- benchmarks/hle_diamond/opencode_full.yaml
+tavily:
+  resources_servers:
+    tavily_search:
+      entrypoint: app.py
+      domain: agent
+      description: Tavily search and page tools
+      expose_tools_over_mcp: true
+      tavily_api_key: ${oc.env:TAVILY_API_KEY}
+      exclude_domains_file_path: benchmarks/hle_diamond/search_exclusions.json
+      use_judge: false
+      max_cached_page_chars: 200000
+      max_scroll_words: 2000
+      verified: false
+hle_diamond_opencode_full_agent:
+  responses_api_agents:
+    opencode_sandboxed_agent:
+      # The taskset lives on the dataset entry, so this preset restates the dataset it inherits with its own taskset.
+      datasets:
+      - name: hle_diamond_opencode_full
+        type: benchmark
+        taskset: hle_diamond/tavily_search
+        jsonl_fpath: benchmarks/hle_diamond/data/hle_diamond_benchmark_opencode_full.jsonl
+        prompt_config: null
+        prepare_script: benchmarks/hle_diamond/prepare_opencode_legacy.py
+        num_repeats: 1
+      network_access: model_and_tools
+      sandbox_config:
+        files:
+          /tmp/nemo-gym-environment.txt: |
+            Direct internet access is disabled on this machine. Tavily search and browsing tools are available if useful for the task.
+            Scientific Python packages (including NumPy, SciPy, and SymPy), SageMath, and Lean/Mathlib are preinstalled. See /opt/science/README.md for available tools and usage.
+      tool_servers:
+      - type: resources_servers
+        name: tavily

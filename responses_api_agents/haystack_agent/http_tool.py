@@ -7,7 +7,7 @@ from typing import Any
 
 from haystack.tools import Tool
 
-from nemo_gym.server_utils import ServerClient, raise_for_status
+from nemo_gym.client import ServerClient, raise_for_status
 from responses_api_agents.haystack_agent import chat_generator
 
 
@@ -66,6 +66,8 @@ class HTTPTool(Tool):
             url_path=f"/{self.name}",
             json=arguments,
             cookies=state.resources_server_cookies,
+            # The request's tools name this path: without the run's token it reaches no route that requires it.
+            send_run_token=False,
         )
         await raise_for_status(response)
         state.resources_server_cookies = {**(state.resources_server_cookies or {}), **response.cookies}

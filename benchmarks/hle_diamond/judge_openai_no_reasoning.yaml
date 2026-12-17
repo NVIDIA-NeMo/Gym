@@ -1,0 +1,13 @@
+# Composable override (NOT a benchmark: it declares no dataset). Removes the `reasoning` block that
+# judge_openai.yaml adds to the judge request, for a judge model that rejects a reasoning parameter.
+# List it with judge_openai.yaml in the same raw Hydra token:
+#   '+config_paths=[benchmarks/hle_diamond/judge_openai.yaml,benchmarks/hle_diamond/judge_openai_no_reasoning.yaml]'
+# The judge request then holds only the preset's own keys: HLE_DIAMOND_JUDGE_EFFORT is not read, and
+# HLE_DIAMOND_JUDGE_MODEL still selects the model. Without judge_openai.yaml this file changes nothing.
+hle_diamond_equivalence_llm_judge_resources_server:
+  resources_servers:
+    equivalence_llm_judge:
+      judge_responses_create_params:
+        # Gym's _delete_key directive runs after every config file is merged, so the key goes whatever the
+        # position of this file in config_paths.
+        _delete_key: reasoning

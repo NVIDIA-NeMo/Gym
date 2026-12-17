@@ -36,7 +36,7 @@ subsets, and writes `benchmarks/hle_verified/data/hle_verified_benchmark.jsonl`.
 The vision variant includes image questions and is configured in `config_vision.yaml`:
 
 ```bash
-gym eval prepare --benchmark hle_verified/config_vision
+gym eval prepare --benchmark hle_verified/vision
 ```
 
 This prepares 1811 questions (1600 text questions and 211 image questions) and writes
@@ -66,7 +66,7 @@ Requires `policy_base_url` / `policy_api_key` / `policy_model_name` in
 For the vision variant:
 
 ```bash
-gym env start --model-type vllm_model --benchmark hle_verified/config_vision
+gym env start --model-type vllm_model --benchmark hle_verified/vision
 ```
 
 ## Collect rollouts
@@ -95,3 +95,7 @@ gym eval run --no-serve \
 
 `mean/reward` is the headline metric. `judgement_parsing_issue_rate` reports the
 fraction of judged rollouts with parsing issues.
+
+Both text and vision configurations report category, raw-subject and text/vision accuracy,
+output tokens and repeat-level intervals. See [HLE domain metrics](../hle/README.md#domain-metrics)
+for metric keys, uncertainty interpretation and missing-data behavior.
