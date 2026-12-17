@@ -22,6 +22,7 @@ stops parsing or stops setting a required field fails these tests.
 import asyncio
 import json
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -256,6 +257,72 @@ def _route(model_mock, rs_mock):
     return route_post
 
 
+# What a vllm_model server answers with propagate_context_overflow_errors on: OpenAI's
+# envelope around the engine's own sentence.
+_PROPAGATED_OVERFLOW = {
+    "error": {
+        "message": "This model's maximum context length is 8192 tokens. However, your request has 9000 input tokens.",
+        "type": "invalid_request_error",
+        "param": None,
+        "code": "context_length_exceeded",
+    }
+}
+
+
+def _http_error(status: int) -> ClientResponseError:
+    return ClientResponseError(
+        request_info=MagicMock(
+            url="http://model/v1/responses", real_url="http://model/v1/responses", method="POST", headers={}
+        ),
+        history=(),
+        status=status,
+        message="Bad Request",
+    )
+
+
+def _length_cut_reply(output_tokens: int) -> dict:
+    """A reply the engine stopped for length after generating ``output_tokens``."""
+    return _text_response("partial") | {
+        "incomplete_details": {"reason": "max_output_tokens"},
+        "usage": {
+            "input_tokens": 9000,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens": output_tokens,
+            "output_tokens_details": {"reasoning_tokens": 0},
+            "total_tokens": 9000 + output_tokens,
+        },
+    }
+
+
+def _search(call_id: str) -> dict:
+    """A turn that searches filings, as call ``call_id``."""
+    return _tool_call_response("sec_filing_search", json.dumps({"ticker": "AAPL"}), call_id=call_id)
+
+
+def _window_refusal() -> dict:
+    """The empty reply Gym's vLLM model server returns, marked, when the prompt fills the context window."""
+    return _text_response("") | {
+        "incomplete_details": {"reason": "max_output_tokens"},
+        "usage": {
+            "input_tokens": 0,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens": 0,
+            "output_tokens_details": {"reasoning_tokens": 0},
+            "total_tokens": 0,
+        },
+        "metadata": {"nemo_gym_context_window_exceeded": "true"},
+    }
+
+
+def _model_http_error(status: int, body: dict) -> AsyncMock:
+    """A model server's error reply, which ``raise_for_status`` raises with the body on ``response_content``."""
+    response = _dotjson_mock({})
+    response.ok = False
+    response.content.read = AsyncMock(return_value=json.dumps(body).encode())
+    response.raise_for_status = MagicMock(side_effect=_http_error(status))
+    return response
+
+
 # ---------------------------------------------------------------------------
 # Tests: Config and Construction
 # ---------------------------------------------------------------------------
@@ -424,6 +491,34 @@ class TestContextOverflowDetection:
     )
     def test_ignores_non_overflow(self, msg: str) -> None:
         assert not FinanceAgent._is_context_overflow_error(Exception(msg))
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"error": {"message": "The prompt does not fit.", "code": "context_length_exceeded"}},
+            {"error": {"message": "This model's maximum context length is 8192 tokens.", "code": 400}},
+        ],
+        ids=["propagated-code", "engine-sentence"],
+    )
+    def test_detects_overflow_in_http_error_body(self, body: dict) -> None:
+        error = _http_error(400)
+        error.response_content = json.dumps(body).encode()
+        assert FinanceAgent._is_context_overflow_error(error, read_body=True)
+        assert not FinanceAgent._is_context_overflow_error(error)
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"error": {"message": "Invalid tool schema", "code": None}},
+            {"error": {"message": "Unknown field: context_length_exceeded", "code": "invalid_request"}},
+            {"error": {"message": "x" * 10_000 + " maximum context length is 8192 tokens", "code": 400}},
+        ],
+        ids=["other-error", "code-named-in-the-message", "sentence-past-the-scanned-start"],
+    )
+    def test_ignores_other_http_error_body(self, body: dict) -> None:
+        error = _http_error(400)
+        error.response_content = json.dumps(body).encode()
+        assert not FinanceAgent._is_context_overflow_error(error, read_body=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1536,6 +1631,7 @@ class TestResponses:
         fn_names = [o.get("name") for o in output if o["type"] == "function_call"]
         assert "submit_final_result" in fn_names
         assert model_calls["n"] == 4
+        assert "truncated_exchanges" not in res.json()["metadata"]
 
     def test_context_overflow_without_truncation_breaks(self) -> None:
         """Context overflow with truncate_on_overflow=False → loop breaks."""
@@ -1550,6 +1646,173 @@ class TestResponses:
         assert res.status_code == 200
         assert res.json()["id"] == "error"
         assert res.json()["metadata"]["error_cause"] == "context_overflow"
+
+    def test_propagated_overflow_http_error_truncates_and_retries(self) -> None:
+        """The model server's HTTP 400 names the overflow only in its body; the retry drops the oldest exchange."""
+        agent, client = _make_agent_and_client(
+            _make_config(truncate_on_overflow=True, truncate_on_window_cut=True, max_steps=10)
+        )
+        tc1 = _tool_call_response("sec_filing_search", json.dumps({"ticker": "AAPL"}), call_id="c1")
+        tc2 = _tool_call_response("sec_filing_search", json.dumps({"ticker": "MSFT"}), call_id="c2")
+        submit = _tool_call_response("submit_final_result", json.dumps({"final_result": "Got it."}), call_id="c3")
+        replies = iter([_dotjson_mock(tc1), _dotjson_mock(tc2), _model_http_error(400, _PROPAGATED_OVERFLOW)])
+
+        def route_post(**kwargs):
+            if kwargs["server_name"] == _MODEL_SERVER:
+                return next(replies, None) or _dotjson_mock(submit)
+            return _dotjson_mock({"result": "filing data"})
+
+        agent.server_client.post = AsyncMock(side_effect=route_post)
+
+        res = client.post("/v1/responses", json=_INPUT)
+
+        assert res.status_code == 200
+        assert res.json()["metadata"]["stop_reason"] == "done_tool"
+        model_inputs = [
+            [getattr(item, "call_id", None) for item in call.kwargs["json"].input]
+            for call in agent.server_client.post.call_args_list
+            if call.kwargs["server_name"] == _MODEL_SERVER
+        ]
+        assert len(model_inputs) == 4
+        assert "c1" in model_inputs[2]
+        assert "c1" not in model_inputs[3] and "c2" in model_inputs[3]
+        assert res.json()["metadata"]["truncated_exchanges"] == "1"
+
+    def _run_until_cut(self, cut: dict, budget: int | None, **config) -> tuple[Any, list[list[Any]]]:
+        """Two tool rounds, then ``cut``, then a submission; returns the response and each model call's input."""
+        return self._run_replies([_search("c1"), _search("c2"), cut], budget, **config)
+
+    def _run_replies(self, replies: list[dict], budget: int | None, **config) -> tuple[Any, list[list[Any]]]:
+        """The model's ``replies`` in turn, then a submission; returns the response and each model call's input."""
+        agent, client = _make_agent_and_client(
+            _make_config(**({"truncate_on_overflow": True, "max_steps": 10} | config))
+        )
+        submit = _tool_call_response("submit_final_result", json.dumps({"final_result": "Got it."}), call_id="done")
+        queued = iter([_dotjson_mock(reply) for reply in replies])
+
+        def route_post(**kwargs):
+            if kwargs["server_name"] == _MODEL_SERVER:
+                return next(queued, None) or _dotjson_mock(submit)
+            return _dotjson_mock({"result": "filing data"})
+
+        agent.server_client.post = AsyncMock(side_effect=route_post)
+        request = _INPUT if budget is None else _INPUT | {"max_output_tokens": budget}
+        res = client.post("/v1/responses", json=request)
+        assert res.status_code == 200
+        model_inputs = [
+            list(call.kwargs["json"].input)
+            for call in agent.server_client.post.call_args_list
+            if call.kwargs["server_name"] == _MODEL_SERVER
+        ]
+        return res, model_inputs
+
+    @pytest.mark.parametrize(
+        ("reply", "budget"),
+        [(_length_cut_reply(300), 1000), (_window_refusal(), 1000), (_window_refusal(), None)],
+        ids=["cut", "refusal", "refusal-without-a-budget"],
+    )
+    def test_a_full_window_truncates_and_retries(self, reply: dict, budget: int | None) -> None:
+        res, model_inputs = self._run_until_cut(reply, budget=budget, truncate_on_window_cut=True)
+
+        assert res.json()["metadata"]["stop_reason"] == "done_tool"
+        assert res.json()["metadata"]["truncated_exchanges"] == "1"
+        assert len(model_inputs) == 4
+        retried = [getattr(item, "call_id", None) for item in model_inputs[3]]
+        assert "c1" not in retried and "c2" in retried
+        assert not any(getattr(item, "type", None) == "message" for item in model_inputs[3][1:])
+        assert all(item.get("type") != "message" for item in res.json()["output"])
+
+    def test_a_discarded_reply_counts_toward_usage(self) -> None:
+        res, _ = self._run_until_cut(_length_cut_reply(300), budget=1000, truncate_on_window_cut=True)
+
+        assert res.json()["metadata"]["truncated_exchanges"] == "1"
+        assert (res.json()["usage"]["input_tokens"], res.json()["usage"]["output_tokens"]) == (9000, 300)
+
+    @pytest.mark.parametrize(
+        ("reply", "budget", "config"),
+        [
+            (_length_cut_reply(1000), 1000, {"truncate_on_window_cut": True}),
+            (_length_cut_reply(300), None, {"truncate_on_window_cut": True}),
+            (_length_cut_reply(300), 1000, {"truncate_on_window_cut": False}),
+            (_window_refusal(), 1000, {"truncate_on_window_cut": False}),
+            (_window_refusal(), 1000, {"truncate_on_window_cut": True, "truncate_on_overflow": False}),
+        ],
+        ids=["whole-budget-used", "no-budget", "setting-off", "refusal-setting-off", "overflow-setting-off"],
+    )
+    def test_other_length_stops_still_end_the_episode(self, reply: dict, budget: int | None, config: dict) -> None:
+        res, model_inputs = self._run_until_cut(reply, budget=budget, **config)
+
+        assert res.json()["metadata"]["stop_reason"] == "max_output_tokens"
+        assert "truncated_exchanges" not in res.json()["metadata"]
+        assert len(model_inputs) == 3
+
+    @pytest.mark.parametrize(
+        ("reply", "stop_reason", "error_cause"),
+        [(_length_cut_reply(300), "max_output_tokens", None), (_window_refusal(), "error", "context_overflow")],
+        ids=["cut", "refusal"],
+    )
+    def test_a_full_window_with_no_exchange_to_drop_ends_the_episode(
+        self, reply: dict, stop_reason: str, error_cause: str | None
+    ) -> None:
+        res, model_inputs = self._run_replies([reply], budget=1000, truncate_on_window_cut=True)
+
+        metadata = res.json()["metadata"]
+        assert (metadata["stop_reason"], metadata.get("error_cause")) == (stop_reason, error_cause)
+        assert "truncated_exchanges" not in metadata
+        assert len(model_inputs) == 1
+
+    @pytest.mark.parametrize(
+        ("replies", "stop_reason", "truncated"),
+        [
+            ([_length_cut_reply(300), _length_cut_reply(500)], "done_tool", "2"),
+            ([_length_cut_reply(300), _length_cut_reply(300)], "max_output_tokens", "1"),
+            ([_length_cut_reply(300), _search("c4"), _length_cut_reply(200)], "done_tool", "2"),
+            ([_window_refusal(), _length_cut_reply(300)], "done_tool", "2"),
+        ],
+        ids=["longer-each-time", "capped-below-the-budget", "a-kept-reply-between", "after-a-refusal"],
+    )
+    def test_a_cut_right_after_another_counts_only_when_longer(
+        self, replies: list[dict], stop_reason: str, truncated: str
+    ) -> None:
+        res, _ = self._run_replies(
+            [_search("c1"), _search("c2"), _search("c3"), *replies], budget=1000, truncate_on_window_cut=True
+        )
+
+        metadata = res.json()["metadata"]
+        assert (metadata["stop_reason"], metadata["truncated_exchanges"]) == (stop_reason, truncated)
+
+    def test_the_step_limit_after_a_discarded_reply_keeps_the_last_reply_kept(self) -> None:
+        res, model_inputs = self._run_until_cut(
+            _length_cut_reply(300), budget=1000, truncate_on_window_cut=True, max_steps=3
+        )
+
+        assert res.json()["metadata"]["stop_reason"] == "max_turns"
+        assert res.json()["metadata"]["truncated_exchanges"] == "1"
+        assert len(model_inputs) == 3
+        assert [item.get("call_id") for item in res.json()["output"]] == ["c2", "c2"]
+
+    def test_propagated_overflow_http_error_without_truncation_records_overflow(self) -> None:
+        agent, client = _make_agent_and_client(_make_config(truncate_on_overflow=False, truncate_on_window_cut=True))
+        agent.server_client.post = AsyncMock(return_value=_model_http_error(400, _PROPAGATED_OVERFLOW))
+
+        res = client.post("/v1/responses", json=_INPUT)
+
+        assert res.status_code == 200
+        assert res.json()["id"] == "error"
+        assert res.json()["metadata"]["error_cause"] == "context_overflow"
+
+    @pytest.mark.parametrize(
+        "config", [{"truncate_on_overflow": True}, {}], ids=["truncate-on-overflow-only", "defaults"]
+    )
+    def test_without_truncate_on_window_cut_the_error_body_is_not_read(self, config: dict) -> None:
+        agent, client = _make_agent_and_client(_make_config(max_steps=10, **config))
+        agent.server_client.post = AsyncMock(return_value=_model_http_error(400, _PROPAGATED_OVERFLOW))
+
+        res = client.post("/v1/responses", json=_INPUT)
+
+        assert res.status_code == 200
+        assert res.json()["metadata"]["error_cause"] == "model_call_failed"
+        assert agent.server_client.post.call_count == 1
 
     def test_failed_model_call_records_its_cause(self) -> None:
         agent, client = _make_agent_and_client(_make_config())

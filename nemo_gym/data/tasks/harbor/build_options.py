@@ -23,7 +23,7 @@ from nemo_gym.data.tasks.harbor.registry import ImageConfigError, platform_pair
 
 # The top-level configuration block that sets Dockerfile builds up, and the settings it takes.
 BUILDS_KEY = "builds"
-BUILD_SETTINGS = ("tool", "repository", "platform", "enabled", "force")
+BUILD_SETTINGS = ("tool", "repository", "platform", "enabled", "force", "storage_root")
 HYDRA_QUIET_OVERRIDES = (
     "hydra.run.dir=.",
     "hydra.output_subdir=null",
@@ -42,7 +42,9 @@ class BuildOptions:
     in the Docker daemon). ``platform`` is passed to the tool (default ``linux/amd64``). With ``enabled``
     false nothing is built, and the tasks that need a build are skipped with the loader's message. With
     ``force``, a task's Dockerfile is built even when the task declares ``[environment].docker_image``, as
-    Harbor's ``--force-build`` does, and the task then runs the built image.
+    Harbor's ``--force-build`` does, and the task then runs the built image. ``storage_root`` is the absolute
+    folder buildah keeps its layers in (default: see
+    :func:`nemo_gym.data.tasks.harbor.build_plan.default_storage_root`); the other tools ignore it.
     """
 
     enabled: bool = True
@@ -50,6 +52,7 @@ class BuildOptions:
     repository: str | None = None
     platform: str | None = None
     force: bool = False
+    storage_root: Path | None = None
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any] | None) -> "BuildOptions":
@@ -78,12 +81,16 @@ class BuildOptions:
         if tool is not None and tool not in BUILD_TOOLS:
             raise ValueError(f"`{BUILDS_KEY}.tool` must be one of {', '.join(BUILD_TOOLS)}; got {tool!r}")
         _check_platform(block)
+        storage_root = _build_setting(block, "storage_root")
+        if storage_root is not None and not Path(storage_root).is_absolute():
+            raise ValueError(f"`{BUILDS_KEY}.storage_root` must be an absolute path; got {storage_root!r}")
         return cls(
             enabled=flags["enabled"],
             tool=tool,
             repository=_build_setting(block, "repository") or os.environ.get(REPOSITORY_ENV) or None,
             platform=_build_setting(block, "platform"),
             force=flags["force"],
+            storage_root=Path(storage_root) if storage_root is not None else None,
         )
 
 

@@ -46,6 +46,13 @@ gym eval run --benchmark frontier_finance \
 
 Add `--limit 2 --num-repeats 1 --concurrency 2` for a smoke run.
 
+A conversation that outgrows the context window makes the agent drop its oldest exchange and
+try again (`truncate_on_overflow`, `truncate_on_window_cut`), instead of ending the answer
+unsubmitted. That covers a model server's overflow error and the empty reply a `vllm_model`
+server marks as an overflow. A reply that the nearly full window cuts short is recognized only
+against an output budget, so with a `vllm_model` policy server add one, such as
+`--max-output-tokens 65536`; a reply that uses its whole budget still ends the answer.
+
 The official headline numbers are
 `frontier_finance/macro_avg_qualification_rate_on_all_queries` (equal to
 `mean/reward`) and its `micro` and `must_have` variants. Samples where every judge
@@ -58,8 +65,9 @@ judge panel. Scores are comparable to published FrontierFinance results only whe
 the same judges are used. The agent runs the Finance Agent v2 tools with the paper's
 limits of 200 tool calls and 300 seconds of tool calling per question, stated in the
 system prompt as in the paper. Remaining differences: the tools are NeMo Gym's Finance Agent v2
-implementation rather than the paper's, and the date cap does not cover live web
-pages (see the resources server README).
+implementation rather than the paper's, the date cap does not cover live web
+pages (see the resources server README), and an answer that outgrows the context
+window drops its oldest exchange and continues rather than ending.
 
 ## Licensing
 
