@@ -67,7 +67,6 @@ UNCATALOGUED_CONFIGS: dict[str, str] = {
     "benchmarks/prefix_pass_k/deepswe.yaml": _PREFIX_PASS_K,
     "benchmarks/prefix_pass_k/pro.yaml": _PREFIX_PASS_K,
     "benchmarks/prefix_pass_k/verified.yaml": _PREFIX_PASS_K,
-    "benchmarks/wildclawbench/config.yaml": f"{_ADDED_WITHOUT_MANIFEST} (#6015)",
     "environments/aviary_bbh/config_bundled.yaml": _AVIARY_BBH,
     "environments/aviary_bbh/config_remote.yaml": _AVIARY_BBH,
     "environments/aviary_bixbench/config.yaml": _NO_FINITE_REWARD,
