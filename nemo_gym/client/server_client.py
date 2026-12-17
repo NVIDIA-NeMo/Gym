@@ -24,8 +24,10 @@ from urllib.parse import urlsplit
 import requests
 from aiohttp import (
     ClientResponse,
+    RequestInfo,
 )
 from aiohttp.client import _RequestOptions
+from multidict import CIMultiDict, CIMultiDictProxy
 from omegaconf import DictConfig, OmegaConf
 from pydantic import BaseModel, ConfigDict, PrivateAttr
 from requests.exceptions import ConnectionError
@@ -63,6 +65,7 @@ from nemo_gym.core.model_call_sampling import (
     parse_generation_path,
     with_model_sampling_segment,
 )
+from nemo_gym.core.run_token import RUN_TOKEN_HEADER, read_run_token_file, run_token
 from nemo_gym.server_runtime._checkpoint.settings import checkpoint_settings
 from nemo_gym.telemetry.setup import is_trace_exporter_active
 from nemo_gym.utils.http_deadline import get_within_deadline
@@ -93,6 +96,23 @@ def _connectable_client_host(host: str) -> str:
     return host
 
 
+def _forget_run_token(response: ClientResponse) -> None:
+    """Drop the run's token from the request details that ``response``, and each redirect before it, keeps.
+
+    aiohttp copies those details into the error that its ``raise_for_status()`` or ``json()`` raises, whose repr shows
+    the headers, and an error can reach a log or a model. ``nemo_gym.client.raise_for_status`` drops the token from
+    its error too, but a caller may call aiohttp's own method.
+    """
+    for kept in (*response.history, response):
+        info = kept.request_info
+        if RUN_TOKEN_HEADER in info.headers:
+            headers = CIMultiDict(info.headers)
+            del headers[RUN_TOKEN_HEADER]
+            kept._request_info = RequestInfo(info.url, info.method, CIMultiDictProxy(headers), info.real_url)
+            # aiohttp computes request_info once and keeps it (reify), so the value read above goes too.
+            getattr(kept, "_cache", {}).pop("request_info", None)
+
+
 class ServerClient(BaseModel):
     head_server_config: BaseServerConfig
 
@@ -103,6 +123,10 @@ class ServerClient(BaseModel):
     # Resolved base URLs, cached by server name.
     _server_base_urls: dict[str, str] = PrivateAttr(default_factory=dict)
     _checkpoint_enabled: Optional[bool] = PrivateAttr(default=None)
+    # The token of the run whose head server this client loaded its config from, read from the file its launcher wrote
+    # (`load_from_global_config`). It stays with this client: a client of another run, or one built after this run
+    # restarted, reads its own. A token set in NEMO_GYM_RUN_TOKEN takes precedence.
+    _head_server_run_token: str | None = PrivateAttr(default=None)
 
     def model_post_init(self, context: Any) -> None:
         # Validate the ``checkpoint:`` block once, when the client is built at startup, rather than on every request.
@@ -193,7 +217,12 @@ class ServerClient(BaseModel):
         global_config_dict_yaml = response.content.decode()
         global_config_dict = OmegaConf.create(json.loads(global_config_dict_yaml))
 
-        return cls(head_server_config=head_server_config, global_config_dict=global_config_dict)
+        client = cls(head_server_config=head_server_config, global_config_dict=global_config_dict)
+        # The launcher did not start this process, so its environment holds no run token unless the user set one. The
+        # launcher keeps the token in a file that only its user can read on its host (nemo_gym.core.run_token).
+        if run_token() is None:
+            client._head_server_run_token = read_run_token_file(head_server_host, head_server_config.port)
+        return client
 
     async def request(
         self,
@@ -201,11 +230,18 @@ class ServerClient(BaseModel):
         url_path: str,
         method: str,
         *,
+        send_run_token: bool = True,
         _control: bool = False,
         _resend_after_disconnect: bool = True,
         **kwargs: Unpack[_RequestOptions],
     ) -> ClientResponse:
-        """Call another server. ``_control`` sends the call over the reserved control pool."""
+        """Call another server. ``_control`` sends the call over the reserved control pool.
+
+        The call carries the run's token, which a server can require on its orchestration routes
+        (``nemo_gym.core.run_token``). ``send_run_token=False`` leaves it out: pass it for a call whose path this
+        server did not choose, such as a tool call a model selected, so that the call reaches no route that requires
+        the token.
+        """
         model_server_name = getenv(NEMO_GYM_MODEL_SERVER_NAME_ENV_VAR_NAME)
         model_server_base_url = getenv(NEMO_GYM_MODEL_SERVER_BASE_URL_ENV_VAR_NAME)
         model_base_prefix = ""
@@ -268,7 +304,12 @@ class ServerClient(BaseModel):
             # calls then carry it too.
             url_path = with_model_sampling_segment(url_path, current_model_sampling_segment())
 
-        return await request(
+        token = (run_token() or self._head_server_run_token) if send_run_token else None
+        if token is not None:
+            # A server of the run may answer its orchestration routes only for callers that send the run's token.
+            kwargs["headers"] = {**(kwargs.get("headers") or {}), RUN_TOKEN_HEADER: token}
+
+        response = await request(
             method=method,
             url=f"{base_url}{url_path}",
             _internal=True,
@@ -285,6 +326,9 @@ class ServerClient(BaseModel):
             _read_body=url_path == "/run",
             **kwargs,
         )
+        if token is not None and isinstance(response, ClientResponse):
+            _forget_run_token(response)
+        return response
 
     async def get(
         self,
