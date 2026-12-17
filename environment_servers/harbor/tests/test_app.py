@@ -32,6 +32,7 @@ from environment_servers.harbor.app import (
     HarborEnvironmentServerConfig,
     HarborEpisodeRequest,
     _split_request_sampling,
+    _TurnProgress,
 )
 from environment_servers.harbor.sandboxes import SEED_CREATE_GRACE_S, _is_image_pull_failure
 from environment_servers.harbor.tests.conftest import (
@@ -679,6 +680,88 @@ class TestEpisode:
         assert server._sandbox_spec(task, "/app", image=task.image).user == "agent"
         # A separate verifier in a different image keeps that image's own default user.
         assert server._sandbox_spec(task, None, image="org/verifier:1", role="verifier").user is None
+
+
+class TestAgentTimeoutOverride:
+    """`agent_timeout_sec_override` gives every task one agent time limit in place of its `[agent].timeout_sec`."""
+
+    @staticmethod
+    def _request(task, **kwargs) -> HarborEpisodeRequest:
+        """A row as materialization writes it: the task's own limit (300 s) in the request's metadata."""
+        request = episode(task, **kwargs)
+        params = request.task.task_input.responses_create_params
+        request.task.task_input.responses_create_params = type(params).model_validate(
+            {**params.model_dump(mode="json", exclude_unset=True), "metadata": {"agent_timeout_sec": "300.0"}}
+        )
+        return request
+
+    @staticmethod
+    def _activation_metadata(server) -> list[dict]:
+        return [
+            call[2]["json"].model_dump(mode="json", exclude_unset=True).get("metadata")
+            for call in server.server_client.calls
+            if call[1].endswith("/v1/responses")
+        ]
+
+    async def test_without_it_every_task_keeps_its_own_agent_time_limit(self, tmp_path, monkeypatch):
+        server, task, _, _ = make_server(tmp_path, monkeypatch)
+
+        response = await server.run_request(self._request(task))
+
+        assert response.failure is None, response.failure
+        assert server.server_client.seed_bodies()[0]["agent_timeout_sec"] == 300.0
+        assert self._activation_metadata(server) == [{"agent_timeout_sec": "300.0"}]
+        assert response.result.responses_create_params.metadata == {"agent_timeout_sec": "300.0"}
+        config = server.config
+        assert server._post_seed_budget_s(task) == pytest.approx(
+            config.harness_setup_allowance_s + 300 + 120 + config.verifier_grace_s
+        )
+
+    async def test_it_reaches_the_seed_every_activation_and_the_result(self, tmp_path, monkeypatch):
+        server, task, _, _ = make_server(tmp_path, monkeypatch, agent_timeout_sec_override=14400)
+
+        response = await server.run_request(self._request(task))
+
+        assert response.failure is None, response.failure
+        # The harness is seeded with the override and reads it again from the activation, in place of the row's 300.
+        assert server.server_client.seed_bodies()[0]["agent_timeout_sec"] == 14400.0
+        assert self._activation_metadata(server) == [{"agent_timeout_sec": "14400.0"}]
+        # The result records the limit the episode ran with.
+        assert response.result.responses_create_params.metadata == {"agent_timeout_sec": "14400.0"}
+
+    def test_the_episode_budget_and_sandbox_lifetime_count_it(self, tmp_path, monkeypatch):
+        server, task, _, _ = make_server(tmp_path, monkeypatch, agent_timeout_sec_override=14400)
+        config = server.config
+
+        after_seed = config.harness_setup_allowance_s + 14400 + 120 + config.verifier_grace_s
+        assert server._post_seed_budget_s(task) == pytest.approx(after_seed)
+        # The sandbox lives for the episode budget, which holds the override with the sandbox start.
+        assert server._episode_budget_s(task) == pytest.approx(config.sandbox_ready_timeout_s + after_seed)
+        # A task that overruns it names the override, not its own limit.
+        failure = server._deadline_failure(task, after_seed, _TurnProgress())
+        assert "agent_timeout_sec_override=14400" in failure.failure_reason
+        assert "[agent].timeout_sec" not in failure.failure_reason
+
+    def test_an_override_the_episode_timeout_cannot_hold_is_refused_at_startup(self, tmp_path, monkeypatch):
+        # 900 s sandbox start + 300 s harness setup + 21600 + 30 s verifier grace does not fit the default 21600.
+        with pytest.raises(ValidationError, match="default_episode_timeout_seconds of at least 22830"):
+            make_server(tmp_path, monkeypatch, agent_timeout_sec_override=21600)
+        server, _, _, _ = make_server(
+            tmp_path, monkeypatch, agent_timeout_sec_override=21600, default_episode_timeout_seconds=26100
+        )
+        assert server.config.agent_timeout_sec_override == 21600
+
+    async def test_a_task_whose_verifier_does_not_fit_beside_it_is_refused_at_seed(self, tmp_path, monkeypatch):
+        # The startup floor is 900 + 300 + 20000 + 30 = 21230; the task's 120 s verifier takes it to 21350.
+        server, task, _, created = make_server(
+            tmp_path, monkeypatch, agent_timeout_sec_override=20000, default_episode_timeout_seconds=21300
+        )
+
+        response = await server.run_request(self._request(task))
+
+        assert response.failure.stage == "seed" and response.failure.terminal
+        assert "raise default_episode_timeout_seconds to at least 21350" in response.failure.failure_reason
+        assert created == [] and server.server_client.calls == []
 
 
 class TestDefaultUser:
@@ -4408,6 +4491,7 @@ def test_server_config_holds_only_deployment_settings():
         "artifacts_dir",
         "secrets",
         "enforce_task_timeouts",
+        "agent_timeout_sec_override",
         "harness_setup_allowance_s",
         "step_setup_timeout_s",
         "image_pull_retries",
