@@ -165,11 +165,11 @@ async def test_unsafe_run_settings_fail_before_model_setup(overrides: dict, erro
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("grade", ["pass", "fail"])
+@pytest.mark.parametrize("grade", ["pass", "fail", None])
 async def test_first_complete_stream_is_scored_once_and_retained(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, grade: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, grade: str | None
 ) -> None:
-    messages = [{"role": "user", "name": "planner", "content": "Say Cedar."}]
+    messages = [{"role": "user", "name": "planner", "content": [{"type": "text", "text": "Say Cedar."}]}]
     baseline = {"model": "frozen-model", "messages": messages, "temperature": 0.7, "seed": 17, "stream": False}
     row = {
         "id": "independent-synthetic-case",
@@ -258,15 +258,27 @@ async def test_first_complete_stream_is_scored_once_and_retained(
         "manifest_hash": "a" * 64,
         "caps": [32768, 65536, 131072],
         "rollout": {TASK_INDEX_KEY_NAME: 7, ROLLOUT_INDEX_KEY_NAME: 0},
-        "capture_dirs": [],
+        "capture_dirs": [tmp_path / "model-calls"] if grade == "pass" else [],
     }
     criteria = [{"criterion_id": "synthetic-criterion", "mechanical_checks": []}]
+    if grade is None:
+        # A malformed model envelope must leave the answer available for recovery.
+        completion["created"] = "invalid"
+        with pytest.raises(RuntimeError, match="represent the policy turn"):
+            await rollout_driver._evaluate(row, criteria, tmp_path / "work", tmp_path, tmp_path, **kwargs)
+        assert not (tmp_path / "work/result.json").exists()
+        judge.assert_not_awaited()
+        return
     result = await rollout_driver._evaluate(row, criteria, tmp_path / "work", tmp_path, tmp_path, **kwargs)
     resumed = await rollout_driver._evaluate(row, criteria, tmp_path / "work", tmp_path, tmp_path, **kwargs)
 
     assert result == resumed
     assert result["reward"] == float(grade == "pass")
     assert result["mask_sample"] is False
+    if kwargs["capture_dirs"]:
+        invocation = result["ng_trajectory"]["invocations"][0]
+        assert invocation["conversation"][0]["content"] == [{"type": "input_text", "text": "Say Cedar."}]
+        assert invocation["model_calls"][0]["response_id"] == completion["id"]
     assert "Private reasoning." in json.dumps(result["response"])
     assert any(item.get("generation_token_ids") == [3, 4] for item in result["response"]["output"])
     assert any(item.get("generation_log_probs") == [-0.1, -0.2] for item in result["response"]["output"])

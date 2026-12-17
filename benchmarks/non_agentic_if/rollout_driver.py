@@ -10,6 +10,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from aiohttp import ClientConnectorError, ClientError, ConnectionTimeoutError
+from pydantic import ValidationError
 
 from nemo_gym.client import NeMoGymAsyncOpenAI, ServerClient, get_response_json
 from nemo_gym.config import ATTEMPT_INDEX_KEY_NAME, ROLLOUT_PATH_PREFIX
@@ -221,7 +222,7 @@ async def _evaluate(
                             response_id=completion["id"],
                         )
                     ],
-                    conversation=[*request["messages"], completion["choices"][0]["message"]],
+                    conversation=[*parameters.input, *response.output],
                 )
                 output[NG_AGENT_OBSERVATIONS_KEY] = AgentObservationBundle(
                     source="non_agentic_if", records=[invocation]
@@ -270,6 +271,9 @@ async def _evaluate(
             )
     except (ClientError, TimeoutError) as error:
         raise RuntimeError("Policy endpoint unavailable. Resume from the saved requests.") from error
+    except ValidationError:
+        # An internal schema mismatch must not permanently mask a verified policy answer.
+        raise RuntimeError("Cannot represent the policy turn in Gym. Check the saved completion.") from None
     except (ValueError, KeyError) as error:
         output["failure_reason"] = type(error).__name__
     if output["mask_sample"]:
