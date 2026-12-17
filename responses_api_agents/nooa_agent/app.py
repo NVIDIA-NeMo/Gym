@@ -111,7 +111,9 @@ _COMMIT = r"^[0-9a-f]{40}$"
 # A distribution name as Python packaging defines it.
 _DISTRIBUTION_NAME = re.compile(r"[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?")
 _CONTEXT_LIMIT_RE = re.compile(
-    r"maximum context length|context length|context_length_exceeded|max_model_len|prompt is too long|too many tokens",
+    r"maximum context length|context_length_exceeded|"
+    r"context length[^.\n]*(?:exceed|limit|overflow)|"
+    r"max_model_len|prompt is too long|too many tokens",
     re.IGNORECASE,
 )
 _AGENT_LIMIT_RE = re.compile(
@@ -129,6 +131,14 @@ _INFRA_ERROR_RE = re.compile(
 def _is_context_limit_error(error: str | None) -> bool:
     text = error or ""
     return bool(_CONTEXT_LIMIT_RE.search(text)) and not _INFRA_ERROR_RE.search(text)
+
+
+def _is_non_http_context_limit(episode: GymEpisode) -> bool:
+    if episode.stop_reason == "completed" or episode.stop_reason in _INCOMPLETE_STOP_REASONS:
+        return False
+    last_call = episode.model_calls[-1] if episode.model_calls else None
+    has_http_error = last_call is not None and (last_call.status_code or 0) >= 400
+    return not has_http_error and _is_context_limit_error(episode.error)
 
 
 def _is_agent_limit_error(error: str | None) -> bool:
@@ -1146,7 +1156,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
                     failure_kind=MODEL_REQUEST_ERROR, status_code=last_call.status_code
                 ).model_dump_json(exclude_none=True)
             }
-        elif status == "failed" and _is_context_limit_error(episode.error):
+        elif status == "failed" and _is_non_http_context_limit(episode):
             # BaseResponsesAPIAgent.report_context_limit() marks a context-window stop as incomplete without an
             # error so the Environment Server verifies the agent's partial work.
             status, error, context_limit = "incomplete", None, True
@@ -1206,7 +1216,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             "completed"
             if episode.stop_reason == "completed"
             else "incomplete"
-            if episode.stop_reason in _INCOMPLETE_STOP_REASONS
+            if episode.stop_reason in _INCOMPLETE_STOP_REASONS or _is_non_http_context_limit(episode)
             else "failed"
         )
         ordered = [

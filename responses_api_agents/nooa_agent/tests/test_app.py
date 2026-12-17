@@ -1143,16 +1143,36 @@ def test_policy_limit_errors_classify_as_agent_limit_and_verify(error_text):
 
 
 def test_context_limit_error_reports_incomplete_context_limit_and_verifies():
-    response = _agent()._response(
-        _episode(stop_reason="error", error="maximum context length exceeded (262144 tokens)"), _body(), "r-0"
-    )
+    agent = _agent()
+    episode = _episode(stop_reason="error", error="maximum context length exceeded (262144 tokens)")
+    response = agent._response(episode, _body(), "r-0")
     assert response.status == "incomplete"
     assert response.error is None
     assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": "model_context_limit"}
     assert agent_outcome_policy(response) is OutcomeAction.VERIFY
 
+    state = app_module.NOOASession(request=_seed_request(), episode=episode)
+    invocations = [r for r in agent._evidence(state).records if r.kind == "agent_invocation"]
+    assert invocations and all(inv.status == "incomplete" for inv in invocations)
 
-@pytest.mark.parametrize("error_text", ["LLM API error: HTTP 503 Service Unavailable", "boom"])
+
+def test_http_400_context_limit_keeps_model_request_error_and_failed_evidence():
+    agent = _agent()
+    episode = _rejected(400, {"error": {"message": "maximum context length exceeded"}})
+    response = agent._response(episode, _body(), "r-0")
+    assert response.status == "failed"
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {
+        "failure_kind": "model_request_error",
+        "status_code": 400,
+    }
+    state = app_module.NOOASession(request=_seed_request(), episode=episode)
+    invocations = [r for r in agent._evidence(state).records if r.kind == "agent_invocation"]
+    assert invocations and all(inv.status == "failed" for inv in invocations)
+
+
+@pytest.mark.parametrize(
+    "error_text", ["LLM API error: HTTP 503 Service Unavailable", "KeyError: 'context length'", "boom"]
+)
 def test_infra_and_unknown_errors_remain_unknown(error_text):
     response = _agent()._response(_episode(stop_reason="error", error=error_text), _body(), "r-0")
     assert response.status == "failed"
