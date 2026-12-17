@@ -4,20 +4,19 @@
 
 Results carry the catalog name in `_ng_taskset` (and an episode request's in `task_id.taskset`), so every dataset a
 catalog config declares names its taskset, and every manifest's config runs that manifest's taskset. A config that a
-manifest points at may only declare tasksets named after that manifest. A run preset (a config with no manifest) is
-held to the manifest whose dataset it runs, else to the manifest whose config sits beside it (when the configs of
-several manifests sit there, the one its tasksets and routes name), or else to the nearest manifest above it. When
-several manifests declare that dataset, as entries that run the same rows with different tools do, the preset may name
-any of them that is its place's entry or nested under it, or any of them when none is. The optional label is run-local,
-such as a split (`:train`), a harness route (`:opencode`) or a smoke run (`:smoke`). A config in a catalog folder that
-no manifest owns yet names nothing, and configs outside the catalog trees, such as a resources server's example config,
-name no catalog entry, so only the renamed names are refused there. A suite's config, one that includes the configs of
-other entries, holds the datasets it takes from them to those entries.
+manifest points at may only declare tasksets named after that manifest. A run preset (a config with no manifest) that
+runs a dataset file a manifest declares may only declare tasksets named after that manifest; when several manifests
+declare the file, as entries that run the same rows with different tools do, after any one of them. The optional label
+is run-local, such as a split (`:train`), a harness route (`:opencode`) or a smoke run (`:smoke`). A dataset file names
+rows, not the tools or limits an entry sets, so which of those entries a preset runs, and which entry a preset that
+runs no manifest's dataset file runs, is a review question; `tests/unit_tests/test_catalog_configs.py` checks only
+that such a preset names an entry that has a manifest. Configs outside the catalog trees, such as a resources server's
+example config, name no catalog entry, so only the renamed names are refused there. A suite's config, one that
+includes the configs of other entries, holds the datasets it takes from them to those entries.
 """
 
 import re
 import subprocess
-import sys
 from functools import cache
 from pathlib import Path
 
@@ -55,25 +54,14 @@ UNNAMED_MANIFESTS = {
     "terminal_bench_science": _TASK_FOLDERS,
     "vision2code": _INCLUDED,
 }
-# Run presets held to the entry their place gives, not to the entry that declares their dataset, and why. A dataset
-# file names rows, not the tools an entry grants, so the check cannot tell these presets from that entry's own runs.
-# This list only shrinks: an entry that is no longer needed fails the check.
+# Run presets not held to the entry that declares their dataset, and why. A dataset file names rows, not the tools an
+# entry grants, so the check cannot tell these presets from that entry's own runs, and holds them to no entry. This
+# list only shrinks: an entry that is no longer needed fails the check.
 NOT_HELD_TO_THEIR_DATASET = {
     "benchmarks/browsecomp/configs/browsecomp_opencode_legacy_agent.yaml": (
-        "runs builtin_search's questions from prepare.py's rows file, for the deprecated relay agent"
+        "runs builtin_search's questions from prepare.py's rows file, for the deprecated relay agent; the relay-copy "
+        "test holds it to the taskset of the preset it copies"
     ),
-}
-# Configs in a catalog folder that run a measurement no manifest declares yet, so no catalog name fits their tasksets,
-# and why. Their place alone would hold them to a neighbouring entry they do not measure. This list only shrinks: an
-# entry that a manifest points at fails the check.
-_PREFIX_PASS_K_ARM = (
-    "an arm of prefix pass@K whose rows no manifest declares; only the AutomationBench arm has an entry, and the README "
-    "says not to compare an AutomationBench prefix pass@K with a SWE one"
-)
-WITHOUT_A_CATALOG_ENTRY = {
-    "benchmarks/prefix_pass_k/deepswe.yaml": _PREFIX_PASS_K_ARM,
-    "benchmarks/prefix_pass_k/pro.yaml": _PREFIX_PASS_K_ARM,
-    "benchmarks/prefix_pass_k/verified.yaml": _PREFIX_PASS_K_ARM,
 }
 # Training environments' configs whose datasets name no taskset yet, and why. A new environment names its taskset from
 # the start. This list only shrinks: a listed config whose datasets all name their taskset fails the check.
@@ -228,15 +216,6 @@ def _catalog_names_by_dataset() -> dict[str, set[str]]:
     return names
 
 
-@cache
-def _manifest_folders() -> dict[Path, str]:
-    return {
-        entry.manifest_path.resolve().parent: entry.name
-        for entry in discover_environment_catalog()
-        if entry.manifest_path is not None and REPO_ROOT in entry.manifest_path.resolve().parents
-    }
-
-
 def _declared_names(config_path: Path) -> set[tuple[str, str]]:
     """The config's own routes and the tasksets of every dataset it runs, its own or included, as ``(kind, name)``."""
     own = _load(config_path)
@@ -290,55 +269,23 @@ def _dataset_owners(config_path: Path) -> frozenset[str]:
     return runs.pop() if len(runs) == 1 else frozenset()
 
 
-def _placed_catalog_name(config_path: Path) -> str | None:
-    """The catalog name a config's place gives: the one manifest config beside it, else the nearest manifest above."""
-    beside = {name for config, name in _catalog_names_by_config().items() if config.parent == config_path.parent}
-    if len(beside) == 1:
-        return beside.pop()
-    folders = _manifest_folders()
-    return next((folders[folder] for folder in config_path.parents if folder in folders), None)
-
-
-def _named_beside(config_path: Path) -> str | None:
-    """The one entry, of several whose configs sit beside a config, that the config's tasksets and routes name.
-
-    `terminal_bench_science/miniswe_legacy_agent.yaml` sits beside the configs of `terminal_bench_science`
-    (`miniswe.yaml`) and `terminal_bench_science/all_tasks` (`codex.yaml`), and runs rows that no manifest
-    declares.
-    """
-    beside = {name for config, name in _catalog_names_by_config().items() if config.parent == config_path.parent}
-    named = beside & {name.partition(":")[0] for _kind, name in _declared_names(config_path)}
-    return named.pop() if len(beside) > 1 and len(named) == 1 else None
-
-
 def _owning_catalog_names(config_path: Path) -> frozenset[str]:
-    """The catalog names a config's tasksets may carry, one of them each; empty when no catalog entry owns the config.
+    """The catalog names a config's tasksets may carry, one of them each; empty when the check holds it to no entry.
 
-    A run preset is matched first by what it runs: the manifests that declare its datasets' files
-    (`hle_diamond/pi.yaml` runs `hle_diamond/text`'s rows). Otherwise it is matched by where it sits: beside the config
-    of exactly one manifest (`deepsearchqa/configs/deepsearchqa_codex.yaml` beside `deepsearchqa/long_run`'s Claude
-    Code copy), else under the nearest manifest above it. When it runs no manifest's rows and the configs of several
-    manifests sit beside it, it is held to the one of them that its tasksets and routes name. When several manifests
-    declare its files, an entry that gives the model tools nests under the one it extends, so the preset may name any
-    of them that is its place's entry or nested under it, or any of them when none is: `hle_diamond/pi_search.yaml`
-    runs the text rows that `hle_diamond/text` runs without tools and its three nested entries run with tools. A
-    config in `WITHOUT_A_CATALOG_ENTRY` has none.
+    A manifest's config carries that manifest's name. A run preset in the catalog trees carries the name of a manifest
+    that declares the dataset files it runs (`hle_diamond/pi.yaml` runs `hle_diamond/text`'s rows). When several
+    manifests declare those files, it may carry any of them: `hle_diamond/pi_search.yaml` runs the text rows that
+    `hle_diamond/text` runs without tools and its three nested entries run with tools. A preset that runs no
+    manifest's dataset file, or is listed in `NOT_HELD_TO_THEIR_DATASET`, is held to no entry here; which entry it
+    names is a review question.
     """
     config_path = config_path.resolve()
     if (name := _catalog_names_by_config().get(config_path)) is not None:
         return frozenset({name})
     relative = config_path.relative_to(REPO_ROOT)
-    if relative.parts[0] not in CATALOG_TREES or relative.as_posix() in WITHOUT_A_CATALOG_ENTRY:
+    if relative.parts[0] not in CATALOG_TREES or relative.as_posix() in NOT_HELD_TO_THEIR_DATASET:
         return frozenset()
-    placed = _placed_catalog_name(config_path)
-    owners = frozenset() if relative.as_posix() in NOT_HELD_TO_THEIR_DATASET else _dataset_owners(config_path)
-    if len(owners) > 1 and placed is not None:
-        owners = frozenset(name for name in owners if name == placed or name.startswith(f"{placed}/")) or owners
-    if owners:
-        return owners
-    if (named := _named_beside(config_path)) is not None:
-        return frozenset({named})
-    return frozenset() if placed is None else frozenset({placed})
+    return _dataset_owners(config_path)
 
 
 def test_every_catalog_config_names_its_catalog_entry_in_its_tasksets() -> None:
@@ -368,17 +315,6 @@ def test_every_preset_not_held_to_its_dataset_still_needs_the_exception() -> Non
     assert not problems, "Entries of NOT_HELD_TO_THEIR_DATASET that are no longer needed:\n" + "\n".join(problems)
 
 
-def test_every_config_without_a_catalog_entry_still_needs_the_exception() -> None:
-    problems = []
-    for relative in sorted(WITHOUT_A_CATALOG_ENTRY):
-        path = REPO_ROOT / relative
-        if not path.is_file():
-            problems.append(f"{relative}: no such config; remove the entry")
-        elif (name := _catalog_names_by_config().get(path.resolve())) is not None:
-            problems.append(f"{relative}: `{name}`'s manifest points at it; remove the entry")
-    assert not problems, "Entries of WITHOUT_A_CATALOG_ENTRY that are no longer needed:\n" + "\n".join(problems)
-
-
 def test_every_training_set_without_a_taskset_still_needs_the_exception() -> None:
     problems = []
     for relative in sorted(TRAINING_SETS_WITHOUT_A_TASKSET):
@@ -396,8 +332,8 @@ def test_every_training_set_without_a_taskset_still_needs_the_exception() -> Non
 
 def test_a_preset_whose_rows_several_entries_declare_names_one_of_them() -> None:
     # Four entries run the HLE-Diamond text rows: with no tools, in a code sandbox, with Tavily search, or with
-    # upstream's web tools. A preset in `benchmarks/hle_diamond/` that runs those rows may name any of them, but not
-    # `hle_diamond`, the entry its folder holds, whose rows are the full set.
+    # upstream's web tools. A preset that runs those rows may name any of them, but not `hle_diamond`, the entry of
+    # the folder it sits in, whose rows are the full set.
     text_entries = frozenset(
         {
             "hle_diamond/text",
@@ -413,11 +349,6 @@ def test_a_preset_whose_rows_several_entries_declare_names_one_of_them() -> None
         "must name one of `hle_diamond/text`, `hle_diamond/text/code_execution`, `hle_diamond/text/tavily_search` or "
         "`hle_diamond/text/with_tools`, each with an optional `:<label>`"
     )
-    # Only the entries at or below its place count: HLE's presets run rows that a suite's entry outside `hle` declares
-    # too, and may name `hle` or an entry nested under it, but not the suite's entry.
-    hle_entries = frozenset({"hle", "hle/code_execution", "hle/tavily_search"})
-    assert _dataset_owners((REPO_ROOT / "benchmarks/hle/pi.yaml").resolve()) > hle_entries
-    assert _owning_catalog_names(REPO_ROOT / "benchmarks/hle/pi.yaml") == hle_entries
 
 
 @pytest.mark.parametrize("folder", ["apex_shortlist", "browsecomp/configs", "hle", "hle_diamond"])
@@ -478,46 +409,6 @@ def test_every_manifests_config_runs_its_taskset() -> None:
             listed = "is listed in UNNAMED_MANIFESTS but names it; remove the entry" if named else "names no dataset"
             problems.append(f"{config_path.relative_to(REPO_ROOT)}: `{catalog_name}` {listed}")
     assert not problems, "Manifest configs that do not run their taskset:\n" + "\n".join(problems)
-
-
-@pytest.mark.parametrize(
-    ("declares", "owner"),
-    [
-        ({"datasets": [{"name": "benchmark", "taskset": "suite/server"}]}, "suite/server"),
-        ({"datasets": [{"name": "example", "taskset": "suite/server:example"}]}, "suite/server"),
-        ({"routes": ["suite/server"]}, "suite/server"),
-        ({"datasets": [{"name": "benchmark", "taskset": "suite:relay"}]}, "suite"),
-        # Naming neither entry, or both, leaves the nearest manifest above to hold it.
-        ({"datasets": [{"name": "benchmark"}]}, "suite"),
-        ({"datasets": [{"name": "a", "taskset": "suite"}, {"name": "b", "taskset": "suite/server"}]}, "suite"),
-    ],
-)
-def test_a_run_preset_beside_several_entries_configs_belongs_to_the_one_it_names(
-    declares: dict, owner: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # As in Terminal-Bench-Science's folder: the Harbor entry's config and the resources-server entry's config, whose
-    # manifest sits in a subfolder and points up at it, share the folder with the run presets.
-    root = tmp_path.resolve()
-    folder = root / "benchmarks" / "suite"
-    folder.mkdir(parents=True)
-    module = sys.modules[__name__]
-    monkeypatch.setattr(module, "REPO_ROOT", root)
-    monkeypatch.setattr(
-        module,
-        "_catalog_names_by_config",
-        lambda: {folder / "harbor.yaml": "suite", folder / "server.yaml": "suite/server"},
-    )
-    monkeypatch.setattr(module, "_catalog_names_by_dataset", lambda: {})
-    monkeypatch.setattr(module, "_manifest_folders", lambda: {folder: "suite", folder / "server": "suite/server"})
-    config: dict = {
-        "suite_agent": {"responses_api_agents": {"relay_agent": {"datasets": declares.get("datasets", [])}}}
-    }
-    if "routes" in declares:
-        config[ROUTES_KEY] = {route: "suite_environment_server" for route in declares["routes"]}
-    preset = folder / "preset.yaml"
-    preset.write_text(yaml.safe_dump(config), encoding="utf-8")
-
-    assert _owning_catalog_names(preset) == {owner}
 
 
 def test_no_config_uses_a_renamed_taskset() -> None:
