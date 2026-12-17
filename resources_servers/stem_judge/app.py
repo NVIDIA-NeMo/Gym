@@ -243,6 +243,12 @@ class StemJudgeRunRequest(TaskData, BaseRunRequest):
             }
             for key, field in fields.items():
                 if key in row and row[key] != field:
+                    if saved_grade and key == "rubric" and isinstance(field, list):
+                        # Older responses echoed raw criteria in the legacy container and their
+                        # validated representation at the top level (e.g. "1" points became 1.0).
+                        canonical = [RubricCriterion.model_validate(item).model_dump() for item in field]
+                        if row[key] == canonical:
+                            continue
                     if saved_grade and (row[key] is None or key in ("answer_format", "expected_answer")):
                         row[key] = field
                         continue
@@ -255,7 +261,26 @@ class StemJudgeRunRequest(TaskData, BaseRunRequest):
 
 
 class StemJudgeVerifyRequest(StemJudgeRunRequest, BaseVerifyRequest):
-    pass
+    replay_shared_call_id: str | None = Field(default=None, alias="_ng_replay_shared_judge_call_id", exclude=True)
+
+    @model_validator(mode="after")
+    def consume_previous_evaluations(self) -> "StemJudgeVerifyRequest":
+        # A failed /verify serializes this request into the failure sidecar. Prior evaluations
+        # and the replay selector must never become evidence of a new call on that failure.
+        extras = self.model_extra or {}
+        saved = extras.pop("judge_evaluations", None)
+        if extras.get("_ng_failure_class") == "judge_failed":
+            self.replay_shared_call_id = None
+        elif "replay_shared_call_id" not in self.model_fields_set and (
+            saved is not None or "grading_status" in extras
+        ):
+            call_id = (
+                saved[0].get("shared_call_id")
+                if isinstance(saved, list) and len(saved) == 1 and isinstance(saved[0], dict)
+                else None
+            )
+            self.replay_shared_call_id = call_id if isinstance(call_id, str) and call_id else None
+        return self
 
 
 class JudgeEvaluation(BaseModel):
@@ -728,15 +753,9 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
         if not self.config.share_inflight_answer_judgments or row is None:
             return await fetch(), None
         extra = row.model_extra or {}
-        previous = None
-        if "judge_evaluations" in extra:
-            # File requests carry just this part of the previous grade. A directly resubmitted
-            # verifier response carries the full evaluation. Missing evidence means an independent draw.
-            saved = extra["judge_evaluations"]
-            if isinstance(saved, list) and len(saved) == 1 and isinstance(saved[0], dict):
-                previous = saved[0].get("shared_call_id")
-            if not isinstance(previous, str) or not previous:
-                return await fetch(), None
+        previous = row.replay_shared_call_id
+        if "replay_shared_call_id" in row.model_fields_set and not previous:
+            return await fetch(), None
         group = extra.get("_ng_group_id")
         attempt = extra.get("_ng_group_attempt", 0)
         if not isinstance(group, str) or not group or type(attempt) is not int or attempt < 0:

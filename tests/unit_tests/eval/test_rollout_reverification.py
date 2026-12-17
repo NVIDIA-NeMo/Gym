@@ -1518,48 +1518,6 @@ class TestPreparePayloads:
         assert [p[TASK_INDEX_KEY_NAME] for p in payloads] == [0, 1, 2]
         assert all(p["response"] == {"out": p[TASK_INDEX_KEY_NAME]} for p in payloads)
 
-    def test_stem_replays_only_recorded_shared_calls_and_genrm_keeps_its_group(self, tmp_path, monkeypatch):
-        stem, genrm = "question_bank_semantic", "genrm"
-        config = {
-            stem: {"resources_servers": {"stem_judge": {}}},
-            genrm: {"resources_servers": {"genrm_compare": {}}},
-            "agent": {"responses_api_agents": {"simple_agent": {"resources_server": {"name": stem}}}},
-            "env": {"environment_servers": {"single_agent_turn_legacy": {"resources_server": {"name": stem}}}},
-        }
-        monkeypatch.setattr(
-            "nemo_gym.eval.rollout_reverification.setup_server_client", lambda: MagicMock(global_config_dict=config)
-        )
-        group = {"_ng_group_id": "g", "_ng_group_attempt": 2}
-        typed = {"task_id": {"taskset": "qb", "task_id": "one"}, "task_input": {"expected_answer": "2"}}
-        flat = {"expected_answer": "2", "judge_evaluations": [{"shared_call_id": "from-task"}]}
-        cases = [
-            (typed, {}, []),
-            (flat, {}, []),
-            (flat, {"grading_status": "judged", **group}, []),
-            (
-                flat,
-                {
-                    "grading_status": "judged",
-                    "judge_evaluations": [{"shared_call_id": "physical-call", "response": {"id": "private-response"}}],
-                    **group,
-                },
-                [{"shared_call_id": "physical-call"}],
-            ),
-            (typed | {"task_source": genrm}, {}, "absent"),
-        ]
-        inputs, saved = [], []
-        for i, (row, grade, _) in enumerate(cases):
-            indices = {"_ng_task_index": 0, "_ng_rollout_index": i}
-            inputs.append(row | indices | group)
-            saved.append(indices | grade | {"response": {}, "_ng_environment_server": "env"})
-        materialized, rollouts = tmp_path / "inputs.jsonl", tmp_path / "rollouts.jsonl"
-        for path, rows in [(materialized, inputs), (rollouts, saved)]:
-            path.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
-
-        payloads = _prepare_payloads(materialized, rollouts, self._paths(tmp_path), resume_from_cache=False)
-        assert [row.get("judge_evaluations", "absent") for row in payloads] == [expected for _, _, expected in cases]
-        assert all({k: row[k] for k in group} == group for row in payloads)
-
     def test_limit_is_forwarded_to_yield_pairs(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         capture: dict = {}
         self._patch_yield(monkeypatch, [], capture)
@@ -1611,7 +1569,13 @@ class TestPreparePayloads:
         """With an existing output file marking (0,0) done, resuming re-verifies only the missing keys."""
         paths = self._paths(tmp_path)
         paths.output.write_bytes(orjson.dumps({TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0}) + b"\n")
-        self._patch_yield(monkeypatch, [self._pair(0), self._pair(1)])
+        cached = self._pair(0)
+        cached.input.update(_ng_group_id="g", agent_ref={"name": "retired"})
+        self._patch_yield(monkeypatch, [cached, self._pair(1)])
+        monkeypatch.setattr(
+            "nemo_gym.eval.rollout_reverification.setup_server_client",
+            lambda: pytest.fail("cached rows must not need a current verifier route"),
+        )
 
         payloads = _prepare_payloads(tmp_path / "in.jsonl", tmp_path / "r.jsonl", paths, resume_from_cache=True)
 
@@ -1872,6 +1836,51 @@ class TestRunVerificationPayloads:
         [(_, result)] = await self._collect(_run_verification_payloads([self._make_row("agent_a")], timeout_s=5))
 
         assert result == {"reward": 1.0}
+
+    async def test_shared_calls_on_native_and_atif_replay(self, monkeypatch):
+        stem, genrm = "question_bank_semantic", "genrm"
+        config = {stem: {"resources_servers": {"stem_judge": {}}}, genrm: {"resources_servers": {"genrm_compare": {}}}}
+        client = MagicMock(global_config_dict=config)
+        client.post = AsyncMock(return_value=MagicMock(headers={}))
+        self._patch(monkeypatch, client, {}, response_json={"reward": 1})
+        marker = "_ng_replay_shared_judge_call_id"
+        group = {"_ng_group_id": "g", "_ng_group_attempt": 2}
+        typed = {"task_id": {"taskset": "qb", "task_id": "one"}, "task_input": {}}
+        graded = {"judge_evaluations": [{"shared_call_id": "physical-call", "response": {"id": "prior-response"}}]}
+        cases = [
+            (typed, graded, None),
+            ({marker: "authored", "judge_evaluations": graded["judge_evaluations"]}, {}, None),
+            ({}, graded, "physical-call"),
+            ({}, graded | {"_ng_failure_class": "judge_failed"}, None),
+            ({"task_source": genrm}, graded, "absent"),
+        ]
+        payloads = [
+            _build_verify_payload(
+                InputRolloutPair(
+                    input=self._make_row("a", i) | group | {"task_source": stem} | row,
+                    rollout={"response": {}} | outcome,
+                )
+            )
+            for i, (row, outcome, _) in enumerate(cases)
+        ]
+        # External projections have no native judge, even if a materialized input includes a matching private key.
+        payloads.append(
+            self._make_row("a", len(cases))
+            | group
+            | {
+                "task_source": stem,
+                "response": {},
+                ATIF_PROVENANCE_KEY: {"trajectory_id": "external"},
+                marker: "authored",
+            }
+        )
+        await self._collect(_run_verification_payloads(payloads))
+        sent = sorted(
+            (call.kwargs["json"] for call in client.post.await_args_list), key=lambda row: row[TASK_INDEX_KEY_NAME]
+        )
+        assert [row.get(marker, "absent") for row in sent] == [expected for _, _, expected in cases] + [None]
+        assert all({k: row[k] for k in group} == group for row in sent)
+        assert all("judge_evaluations" not in row for row in sent)
 
     async def test_identity_stamps_stay_on_the_row_and_out_of_the_verify_request(
         self, monkeypatch: pytest.MonkeyPatch

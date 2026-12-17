@@ -129,22 +129,12 @@ class SingleAgentTurnLegacyEnvironmentServer(SingleAgentTurnEnvironmentServer):
 
     def _verify_body(self, request: SingleAgentTurnRequest, agent_response: NeMoGymResponse) -> dict[str, Any]:
         body = super()._verify_body(request, agent_response)
-        if not self.config.forward_verifier_group:
-            if "_ng_group_id" not in body and "_ng_group_attempt" not in body:
-                return body
-            # Other verifiers may use task-supplied cohort coordinates. In STEM these keys grant
-            # permission to share a sampled judge call, which belongs to the collecting caller.
-            resource = self.server_client.global_config_dict.get(self.config.resources_server.name) or {}
-            if "stem_judge" not in (resource.get("resources_servers") or {}):
-                return body
-        body.pop("_ng_group_id", None)
-        body.pop("_ng_group_attempt", None)
-        if (
-            self.config.forward_verifier_group
-            and isinstance(request, _FlatRequest)
-            and request.verifier_group is not None
-        ):
-            body["_ng_group_id"], body["_ng_group_attempt"] = request.verifier_group
+        if self.config.forward_verifier_group:
+            # A nested task_data field of the same name is task-authored. Only the flat /run caller groups rollouts.
+            body.pop("_ng_group_id", None)
+            body.pop("_ng_group_attempt", None)
+            if isinstance(request, _FlatRequest) and request.verifier_group is not None:
+                body["_ng_group_id"], body["_ng_group_attempt"] = request.verifier_group
         return body
 
     def _legacy_result(self, response: SingleAgentTurnResponse) -> dict[str, Any]:

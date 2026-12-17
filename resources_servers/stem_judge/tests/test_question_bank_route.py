@@ -13,6 +13,7 @@ import httpx
 import pytest
 from omegaconf import OmegaConf
 
+from environment_servers.single_agent_turn.app import SingleAgentTurnEnvironmentServer
 from environment_servers.single_agent_turn_legacy.app import (
     SingleAgentTurnLegacyEnvironmentServer,
     SingleAgentTurnLegacyEnvironmentServerConfig,
@@ -160,7 +161,8 @@ async def test_question_bank_group_through_run(monkeypatch, coordinates, expecte
         assert result["reward"] == 1 and not result["mask_sample"]
 
 
-async def test_authored_group_does_not_enable_stem_sharing_when_forwarding_is_disabled():
+@pytest.mark.parametrize("native", [False, True])
+async def test_authored_group_does_not_enable_stem_sharing_when_forwarding_is_disabled(native):
     config, resource, _, relay = deployment()
     relay.forward_verifier_group = False
     client = ServerClient(head_server_config={"host": "head", "port": 1}, global_config_dict=config)
@@ -175,6 +177,9 @@ async def test_authored_group_does_not_enable_stem_sharing_when_forwarding_is_di
     requests = [
         adapter._episode_request_from_row(row | {"_ng_rollout_index": i, "_ng_group_id": str(i)}) for i in range(2)
     ]
+    if native:
+        # The typed environment builds its verify body directly, without the legacy forwarding hook.
+        adapter = SingleAgentTurnEnvironmentServer(config=relay, server_client=client)
     verifier = _training_verifier(config, resource, "invalid", "invalid")
     grades = await asyncio.gather(
         *(

@@ -123,6 +123,7 @@ JUDGE_FAILED_FAILURE_CLASS = "judge_failed"
 ATIF_PROVENANCE_KEY = "_ng_atif_provenance"
 _SOURCE_RUN_ID_KEY = "_ng_reverification_source_run_id"
 _SOURCE_ANSWER_KEY = "_ng_reverification_source_answer"
+_SHARED_JUDGE_CALL_KEY = "_ng_replay_shared_judge_call_id"
 ATIF_NO_PERSIST_FAILURE_CLASS = "kill_shaped"
 _CONFIG_BOOL_ADAPTER = TypeAdapter(bool)
 
@@ -862,6 +863,21 @@ def _build_verify_payload(
     for key in (*_IDENTITY_KEYS, _SOURCE_RUN_ID_KEY, _SOURCE_ANSWER_KEY, "is_looping"):
         if key in pair.rollout:
             payload[key] = pair.rollout[key]
+    # Only the verifier's own evaluation can attest to the physical call. Ignore authored hints
+    # and old evaluations echoed by a failed request. The sender consumes this key after routing.
+    payload.pop(_SHARED_JUDGE_CALL_KEY, None)
+    evaluations = pair.rollout.get("judge_evaluations")
+    if (
+        "_ng_group_id" in payload
+        and not is_materialized_task_row(pair.input)
+        and not _is_judge_failure(pair.rollout)
+        and isinstance(evaluations, list)
+        and len(evaluations) == 1
+        and isinstance(evaluations[0], dict)
+        and isinstance(call_id := evaluations[0].get("shared_call_id"), str)
+        and call_id
+    ):
+        payload[_SHARED_JUDGE_CALL_KEY] = call_id
     return payload
 
 
@@ -943,38 +959,16 @@ def _prepare_payloads(
 ) -> List[Dict]:
     # Forwarded evidence of a row_media: reference row reads its images from the directories its run wrote them to.
     media_dirs = row_media_dirs(rollouts_jsonl_fpath) if forward_agent_evidence else None
-    client = None
-    all_payloads = []
-    for pair in _yield_inputs_and_rollouts_paired(
-        materialized_inputs_jsonl_fpath,
-        rollouts_jsonl_fpath,
-        limit=limit,
-        rollout_predicate=rollout_predicate,
-        **({"selected_rollouts": selected_rollouts} if selected_rollouts is not None else {}),
-    ):
-        payload = _build_verify_payload(pair, forward_agent_evidence=forward_agent_evidence, media_dirs=media_dirs)
-        # STEM can reuse a judgment only among rows that previously shared the physical call.
-        # The collector group alone is also present on independent judgments and transport failures.
-        if "_ng_group_id" in payload:
-            if client is None:
-                client = setup_server_client()
-                config = client.global_config_dict
-                agents = _build_agent_to_resources_server_mapping(config)
-            destination = _rs_for_row(payload, agents, config)
-            if "stem_judge" in config[destination].get("resources_servers", {}):
-                # Forward only sharing provenance, never old judge prompts, answers or verdicts.
-                evaluations = pair.rollout.get("judge_evaluations")
-                payload["judge_evaluations"] = []
-                if (
-                    not is_materialized_task_row(pair.input)
-                    and isinstance(evaluations, list)
-                    and len(evaluations) == 1
-                    and isinstance(evaluations[0], dict)
-                    and isinstance(call_id := evaluations[0].get("shared_call_id"), str)
-                    and call_id
-                ):
-                    payload["judge_evaluations"] = [{"shared_call_id": call_id}]
-        all_payloads.append(payload)
+    all_payloads = [
+        _build_verify_payload(pair, forward_agent_evidence=forward_agent_evidence, media_dirs=media_dirs)
+        for pair in _yield_inputs_and_rollouts_paired(
+            materialized_inputs_jsonl_fpath,
+            rollouts_jsonl_fpath,
+            limit=limit,
+            rollout_predicate=rollout_predicate,
+            **({"selected_rollouts": selected_rollouts} if selected_rollouts is not None else {}),
+        )
+    ]
     if resume_from_cache:
         cache = _load_cache_keys_by_status(output_fpaths, retry_terminal_timeouts=retry_terminal_timeouts)
         payloads = list(_drop_cache_from_payloads(all_payloads, cache))
@@ -1056,9 +1050,24 @@ def _run_verification_payloads(
             request_row = {
                 key: value
                 for key, value in row.items()
-                if key not in (ATIF_PROVENANCE_KEY, _SOURCE_RUN_ID_KEY, _SOURCE_ANSWER_KEY, AGENT_CONTEXT_KEY_NAME)
+                if key
+                not in (
+                    ATIF_PROVENANCE_KEY,
+                    _SOURCE_RUN_ID_KEY,
+                    _SOURCE_ANSWER_KEY,
+                    _SHARED_JUDGE_CALL_KEY,
+                    AGENT_CONTEXT_KEY_NAME,
+                )
                 and key not in (*_IDENTITY_KEYS, "is_looping")
             }
+            if "_ng_group_id" in row:
+                resources = server_client.global_config_dict.get(rs_name, {}).get("resources_servers") or {}
+                if "stem_judge" in resources:
+                    request_row.pop("judge_evaluations", None)
+                    # ATIF carries the agent trajectory only. No native judge call can be attributed to it.
+                    request_row[_SHARED_JUDGE_CALL_KEY] = (
+                        None if ATIF_PROVENANCE_KEY in row else row.get(_SHARED_JUDGE_CALL_KEY)
+                    )
             # Agent context belongs only to the agent, including when a flat row keeps it in task_data.
             # Filter at the shared HTTP boundary so native and ATIF inputs preserve the same separation.
             if isinstance(request_row.get("task_data"), dict):

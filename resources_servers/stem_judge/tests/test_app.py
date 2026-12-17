@@ -851,6 +851,26 @@ class TestQuestionBankJudging:
             r.judge_evaluations[0].shared_call_id is None for r in independent
         )
 
+    async def test_failed_regrade_cannot_echo_a_prior_shared_call(self, question_bank_config, monkeypatch):
+        monkeypatch.setattr("nemo_gym.verification.judge._judge_retry_wait_s", lambda _: 0)
+        answer = _request(
+            _split(r"\boxed{2}"),
+            _ng_group_id="g",
+            _ng_replay_shared_judge_call_id="previous",
+            judge_evaluations=[{"shared_call_id": "previous"}],
+        )
+        failed = _server(question_bank_config)
+        failed.server_client.post = AsyncMock(side_effect=ConnectionError("judge unavailable"))
+        saved = json.loads((await judge_failsafe(failed.verify)(answer)).body)
+        assert saved["_ng_failure_class"] == "judge_failed"
+        assert "_ng_replay_shared_judge_call_id" not in saved and "judge_evaluations" not in saved
+        rows = [StemJudgeVerifyRequest.model_validate(saved) for _ in range(2)]
+        retry = _server(question_bank_config, "invalid", "invalid")
+        results = await asyncio.gather(*(retry.verify(row) for row in rows))
+        assert retry.server_client.post.await_count == 2 and all(
+            r.judge_evaluations[0].shared_call_id is None for r in results
+        )
+
     async def test_saved_legacy_grading_fields_survive_retries(self, question_bank_config):
         answer = _request(_split(r"\boxed{2}"), verifier_metadata={"answer_format": None, "category": "math"})
         masked = await _server(question_bank_config, "invalid").verify(answer)
@@ -863,6 +883,11 @@ class TestQuestionBankJudging:
         }
         retry = StemJudgeVerifyRequest.model_validate(archived)
         assert retry.rubric and [item.id for item in retry.rubric] == [item["id"] for item in RUBRIC]
+        archived["rubric"] = [c.model_dump(mode="json") for c in retry.rubric]
+        archived["verifier_metadata"]["rubric"] = [
+            dict(item, points=str(item["points"]), source="original annotation") for item in RUBRIC
+        ]
+        assert StemJudgeVerifyRequest.model_validate(archived).rubric == retry.rubric
         with raises(ValueError, match="Conflicting task field"):
             _request(_split(r"\boxed{2}"), answer_format="boxed", verifier_metadata={"answer_format": "free"})
 
