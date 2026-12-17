@@ -2735,6 +2735,18 @@ class TestConfigLoadErrors:
         assert server["participant_a"]["name"] == "participant_a"
         assert server["participant_b"]["name"] == "participant_b_swapped"
 
+    @mark.parametrize("runtime_value", ["???", "${runtime_url}"])
+    def test_agent_retargeting_leaves_unrelated_runtime_values_unresolved(self, runtime_value: str) -> None:
+        config = self._multi_agent_environment_config()
+        config["unrelated_runtime_url"] = runtime_value
+
+        GlobalConfigDictParser._retarget_environment_servers(config, {"participant_b": "participant_b_swapped"})
+
+        server = config["multi_agent_environment"]["environment_servers"]["multi_agent"]
+        assert server["participant_a"]["name"] == "participant_a"
+        assert server["participant_b"]["name"] == "participant_b_swapped"
+        assert OmegaConf.to_container(config, resolve=False)["unrelated_runtime_url"] == runtime_value
+
     def test_agent_rename_preserves_multi_agent_environment_and_taskset(self) -> None:
         resolved = GlobalConfigDictParser().parse(
             GlobalConfigDictParserConfig(
