@@ -870,6 +870,10 @@ def _build_verify_payload(
     if (
         "_ng_group_id" in payload
         and not is_materialized_task_row(pair.input)
+        and pair.rollout.get("grading_status") in ("judged", "judge_unresolved", "judge_unparsed")
+        and not pair.rollout.get("verification_skipped")
+        and not pair.rollout.get("_ng_failure_class")
+        and not pair.rollout.get("_ng_failure_counts_as_zero")
         and not _is_judge_failure(pair.rollout)
         and isinstance(evaluations, list)
         and len(evaluations) == 1

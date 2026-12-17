@@ -871,6 +871,21 @@ class TestQuestionBankJudging:
             r.judge_evaluations[0].shared_call_id is None for r in results
         )
 
+    async def test_skipped_verify_cannot_attest_to_a_shared_call(self, question_bank_config):
+        skipped = _request(
+            _split(r"\boxed{2}"),
+            _ng_group_id="g",
+            verification_skipped=True,
+            grading_status="judged",
+            judge_evaluations=[{"shared_call_id": "authored"}],
+        )
+        server = _server(question_bank_config, "invalid", "invalid")
+        grades = await asyncio.gather(server.verify(skipped), server.verify(skipped))
+        assert server.server_client.post.await_count == 2
+        for grade in grades:
+            assert grade.judge_evaluations[0].shared_call_id is None
+            assert "verification_skipped" not in grade.model_dump()
+
     async def test_saved_legacy_grading_fields_survive_retries(self, question_bank_config):
         answer = _request(_split(r"\boxed{2}"), verifier_metadata={"answer_format": None, "category": "math"})
         masked = await _server(question_bank_config, "invalid").verify(answer)

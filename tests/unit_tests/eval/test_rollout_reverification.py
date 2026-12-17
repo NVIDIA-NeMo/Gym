@@ -1846,12 +1846,18 @@ class TestRunVerificationPayloads:
         marker = "_ng_replay_shared_judge_call_id"
         group = {"_ng_group_id": "g", "_ng_group_attempt": 2}
         typed = {"task_id": {"taskset": "qb", "task_id": "one"}, "task_input": {}}
-        graded = {"judge_evaluations": [{"shared_call_id": "physical-call", "response": {"id": "prior-response"}}]}
+        graded = {
+            "grading_status": "judged",
+            "judge_evaluations": [{"shared_call_id": "physical-call", "response": {"id": "prior-response"}}],
+        }
         cases = [
             (typed, graded, None),
             ({marker: "authored", "judge_evaluations": graded["judge_evaluations"]}, {}, None),
             ({}, graded, "physical-call"),
             ({}, graded | {"_ng_failure_class": "judge_failed"}, None),
+            ({}, graded | {"verification_skipped": True}, None),
+            ({}, graded | {"_ng_failure_class": "agent_run_error", "_ng_failure_counts_as_zero": True}, None),
+            ({}, graded | {"grading_status": "math_verified"}, None),
             ({"task_source": genrm}, graded, "absent"),
         ]
         payloads = [

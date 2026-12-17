@@ -87,6 +87,44 @@ class TaskData(BaseModel):
         json_schema_extra={"consumed_by": ["verify"]},
     )
 
+    @model_validator(mode="before")
+    @classmethod
+    def accept_nested_grading_fields(cls, value: object) -> object:
+        # The single-agent adapter unwraps task_data. Both collection and file replay may still
+        # carry the legacy verifier_metadata container. Only task-owned grading fields move up.
+        if not isinstance(value, dict) or not ("task_data" in value or "verifier_metadata" in value):
+            return value
+        row = dict(value)
+        # Older verifier responses wrote resolved defaults beside the original nested task fields.
+        saved_grade = "grading_status" in row and "reward" in row and "judge_evaluations" in row
+        for container in ("task_data", "verifier_metadata"):
+            nested = row.get(container)
+            if not isinstance(nested, dict):
+                continue
+            fields = {
+                k: v
+                for k, v in nested.items()
+                if k in TaskData.model_fields
+                or (container == "task_data" and k in ("verifier_metadata", "instance_config"))
+            }
+            for key, field in fields.items():
+                if key in row and row[key] != field:
+                    if saved_grade and key == "rubric" and isinstance(field, list):
+                        # Older responses echoed raw criteria in the legacy container and their
+                        # validated representation at the top level (e.g. "1" points became 1.0).
+                        canonical = [RubricCriterion.model_validate(item).model_dump() for item in field]
+                        if row[key] == canonical:
+                            continue
+                    if saved_grade and (row[key] is None or key in ("answer_format", "expected_answer")):
+                        row[key] = field
+                        continue
+                    raise ValueError(f"Conflicting task field {key!r} inside and outside {container}")
+                row[key] = field
+            row.pop(container)
+            if remaining := {k: v for k, v in nested.items() if k not in fields}:
+                row[container] = remaining
+        return row
+
     @model_serializer(mode="wrap")
     def _omit_missing_question(self, handler):
         row = handler(self)

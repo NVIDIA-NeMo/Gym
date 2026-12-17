@@ -19,6 +19,7 @@ from environment_servers.single_agent_turn_legacy.app import (
     SingleAgentTurnLegacyEnvironmentServerConfig,
 )
 from nemo_gym.client import ServerClient
+from nemo_gym.data import load_task_data_schema, validate_jsonl_rows
 from nemo_gym.rollouts import RolloutCollectionHelper
 from resources_servers.stem_judge.app import StemJudgeConfig, StemJudgeResourcesServer, StemJudgeVerifyRequest
 from resources_servers.stem_judge.tests.test_app import _msg, _request, _response, _server, _split
@@ -236,6 +237,13 @@ async def test_training_routes(source, agent_prefix, expected_answer, judge_verd
         assert "discard-this" not in params.input[-1].content
         assert params.max_output_tokens == 32768 and params.temperature == 1
         assert params.reasoning["effort"] == "high" and params.text["format"]["type"] == "json_object"
+
+
+def test_nested_proof_without_reference_passes_strict_dataset_validation():
+    criterion = {"id": "proof", "points": 1, "criterion": "shows a proof"}
+    row = {"task_data": {"verifier_metadata": {"question": "Prove the claim.", "rubric": [criterion]}}}
+    report = validate_jsonl_rows("stem_judge", load_task_data_schema(SERVER_DIR), "train.jsonl", [json.dumps(row)])
+    assert report.clean, report.summary()
 
 
 @pytest.mark.parametrize("rubric,container", [(True, "task_data"), (True, "verifier_metadata"), (False, "task_data")])

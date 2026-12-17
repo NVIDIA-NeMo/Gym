@@ -221,44 +221,6 @@ class StemJudgeConfig(BaseResourcesServerConfig):
 class StemJudgeRunRequest(TaskData, BaseRunRequest):
     """The row contract is ``TaskData`` (task_data.py), shared with dataset tooling."""
 
-    @model_validator(mode="before")
-    @classmethod
-    def accept_nested_grading_fields(cls, value: object) -> object:
-        # The single-agent adapter unwraps task_data. Both collection and file replay may still
-        # carry the legacy verifier_metadata container. Only task-owned grading fields move up.
-        if not isinstance(value, dict) or not ("task_data" in value or "verifier_metadata" in value):
-            return value
-        row = dict(value)
-        # Older verifier responses wrote resolved defaults beside the original nested task fields.
-        saved_grade = "grading_status" in row and "reward" in row and "judge_evaluations" in row
-        for container in ("task_data", "verifier_metadata"):
-            nested = row.get(container)
-            if not isinstance(nested, dict):
-                continue
-            fields = {
-                k: v
-                for k, v in nested.items()
-                if k in TaskData.model_fields
-                or (container == "task_data" and k in ("verifier_metadata", "instance_config"))
-            }
-            for key, field in fields.items():
-                if key in row and row[key] != field:
-                    if saved_grade and key == "rubric" and isinstance(field, list):
-                        # Older responses echoed raw criteria in the legacy container and their
-                        # validated representation at the top level (e.g. "1" points became 1.0).
-                        canonical = [RubricCriterion.model_validate(item).model_dump() for item in field]
-                        if row[key] == canonical:
-                            continue
-                    if saved_grade and (row[key] is None or key in ("answer_format", "expected_answer")):
-                        row[key] = field
-                        continue
-                    raise ValueError(f"Conflicting task field {key!r} inside and outside {container}")
-                row[key] = field
-            row.pop(container)
-            if remaining := {k: v for k, v in nested.items() if k not in fields}:
-                row[container] = remaining
-        return row
-
 
 class StemJudgeVerifyRequest(StemJudgeRunRequest, BaseVerifyRequest):
     replay_shared_call_id: str | None = Field(default=None, alias="_ng_replay_shared_judge_call_id", exclude=True)
@@ -269,14 +231,21 @@ class StemJudgeVerifyRequest(StemJudgeRunRequest, BaseVerifyRequest):
         # and the replay selector must never become evidence of a new call on that failure.
         extras = self.model_extra or {}
         saved = extras.pop("judge_evaluations", None)
-        if extras.get("_ng_failure_class") == "judge_failed":
+        if (
+            extras.pop("verification_skipped", False)
+            or extras.get("_ng_failure_class")
+            or extras.get("_ng_failure_counts_as_zero")
+        ):
             self.replay_shared_call_id = None
         elif "replay_shared_call_id" not in self.model_fields_set and (
             saved is not None or "grading_status" in extras
         ):
             call_id = (
                 saved[0].get("shared_call_id")
-                if isinstance(saved, list) and len(saved) == 1 and isinstance(saved[0], dict)
+                if extras.get("grading_status") in ("judged", "judge_unresolved", "judge_unparsed")
+                and isinstance(saved, list)
+                and len(saved) == 1
+                and isinstance(saved[0], dict)
                 else None
             )
             self.replay_shared_call_id = call_id if isinstance(call_id, str) and call_id else None
