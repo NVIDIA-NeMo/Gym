@@ -1035,6 +1035,63 @@ async def test_the_task_deadline_counts_every_turn(tmp_path, monkeypatch):
     assert server._task_budget_s(task) == pytest.approx(server.config.sandbox_ready_timeout_s + per_turn)
 
 
+async def test_the_agent_time_limit_override_replaces_every_steps_own(tmp_path, monkeypatch):
+    """`agent_timeout_sec_override` is every step's agent time limit: each fresh session is seeded with it, each
+    activation carries it in place of the step's own, and the episode budget and bound count it per step."""
+    server, task, _, _ = multi_turn_server(
+        tmp_path,
+        monkeypatch,
+        THREE_STEPS,
+        {"plan": "P", "build": "B", "check": "C"},
+        harness_setup_allowance_s=10,
+        verifier_grace_s=5,
+        agent_timeout_sec_override=1000,
+    )
+
+    response = await server.run_request(request_for(task))
+
+    assert response.result is not None, response.failure
+    assert [seed["agent_timeout_sec"] for seed in server.server_client.seed_bodies()] == [1000.0] * 3
+    turns = [
+        call[2]["json"].model_dump(mode="json", exclude_unset=True)
+        for call in server.server_client.calls
+        if call[1].endswith("/v1/responses")
+    ]
+    # The steps' own 60, 300 and 300 are replaced; the harness still gets no metadata key but the budget.
+    assert [turn["metadata"] for turn in turns] == [{"agent_timeout_sec": "1000.0"}] * 3
+    # The step verifiers keep their own timeouts: plan 600, build 30, check 600.
+    per_turn = (10 + 1000 + 600 + 5) + (10 + 1000 + 30 + 5) + (10 + 1000 + 600 + 5)
+    assert server._post_seed_budget_s(task) == pytest.approx(per_turn)
+    assert server._episode_bound_s(task) == pytest.approx(server._seed_bound_s(task) + per_turn)
+    assert server._episode_budget_s(task) == pytest.approx(min(21600, server._task_budget_s(task)))
+
+
+async def test_a_continued_session_carries_the_agent_time_limit_override_on_every_activation(tmp_path, monkeypatch):
+    """With `turn_sessions: continue` the one session is seeded with the override, and every step's activation
+    carries it, where the harness reads the step's budget."""
+    server, task, _, _ = multi_turn_server(
+        tmp_path,
+        monkeypatch,
+        THREE_STEPS,
+        {"plan": "P", "build": "B", "check": "C"},
+        turn_sessions="continue",
+        agent_timeout_sec_override=1000,
+    )
+    server.server_client.continuation_capabilities = CONTINUES
+
+    response = await server.run_request(request_for(task))
+
+    assert response.result is not None, response.failure
+    (seed,) = server.server_client.seed_bodies()
+    assert seed["agent_timeout_sec"] == 1000.0
+    turns = [
+        call[2]["json"].model_dump(mode="json", exclude_unset=True)
+        for call in server.server_client.calls
+        if call[1].endswith("/v1/responses")
+    ]
+    assert [turn["metadata"]["agent_timeout_sec"] for turn in turns] == ["1000.0"] * 3
+
+
 async def test_the_task_deadline_ends_an_overrunning_turn(tmp_path, monkeypatch):
     steps = """
 [[steps]]

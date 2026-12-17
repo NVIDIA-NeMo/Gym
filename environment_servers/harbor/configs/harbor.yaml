@@ -35,6 +35,13 @@ harbor_environment_server:
       # `[agent].timeout_sec`, `[verifier].timeout_sec` and `verifier_grace_s`. With one sandbox start it is capped
       # by `default_episode_timeout_seconds`; the sandbox lives for that budget. `false` ignores task timeouts.
       enforce_task_timeouts: true
+      # One agent time limit in seconds for every task, in place of its own `[agent].timeout_sec` (and each step's),
+      # for a benchmark protocol that gives every task the same agent budget. The harness gets it on every activation
+      # and the episode budget counts it; the harness's own run limit (its `timeout`) still applies, so raise that
+      # too. `default_episode_timeout_seconds` must hold it with the sandbox start, harness setup and verifier time:
+      # an override it cannot hold is refused at startup, and a task whose verifier does not fit is refused at seed.
+      # null: every task keeps its own limit.
+      agent_timeout_sec_override: null
       harness_setup_allowance_s: 300
       # Bound on a multi-step task's per-step `workdir/setup.sh`; unset, the step's own agent budget applies.
       step_setup_timeout_s: null

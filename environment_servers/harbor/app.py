@@ -29,7 +29,8 @@ rows were materialized (see ``nemo_gym.data.tasks.harbor``).
 - cleanup: stop the sandbox, whatever happened before.
 
 Every episode runs under its task's own time budget unless ``enforce_task_timeouts`` is off, and
-the sandbox lives for that budget. Operator secrets reach the ``test.sh`` process only.
+the sandbox lives for that budget; ``agent_timeout_sec_override`` gives every task one agent time
+limit. Operator secrets reach the ``test.sh`` process only.
 
 Reward rule: when ``test.sh`` ran, the sample is measured. In ``reward.json`` a ``reward``
 key is the score and the other keys are metrics; without one every key is a component of the
@@ -89,6 +90,7 @@ from environment_servers.harbor.verifier import (
 from nemo_gym import RESULTS_DIR
 from nemo_gym.agents import (
     AGENT_ACTIVATION_HEADER,
+    AGENT_TIMEOUT_METADATA_KEY,
     AgentCloseSessionRequest,
     AgentCloseSessionResponse,
     AgentContinuationRequirements,
@@ -393,6 +395,14 @@ class HarborEnvironmentServerConfig(BaseEnvironmentServerConfig):
     # retries included, is not charged
     # against it; the sandbox lifetime covers both. Off ignores task timeouts.
     enforce_task_timeouts: bool = True
+    # One agent time limit, in seconds, for every task in place of its own `[agent].timeout_sec` (and each step's
+    # `[steps.agent].timeout_sec`), for a benchmark protocol that gives every task the same agent budget. The harness
+    # gets it in its session seed and in every activation's `metadata.agent_timeout_sec`, and the episode budget and
+    # the sandbox lifetime count it in place of the task's. A harness still applies its own run limit below it.
+    # `default_episode_timeout_seconds` must hold it: a value that leaves no room for one sandbox start and the
+    # harness setup is refused at startup, and a task whose verifier then does not fit is refused at seed.
+    # Unset: every task keeps its own limit.
+    agent_timeout_sec_override: float | None = Field(default=None, gt=0)
     # Seconds a harness may spend setting itself up in the sandbox before the task's `[agent].timeout_sec` starts.
     # With `model_sidecar` set, the episode budget adds its `start_timeout_s`: the harness starts the sidecar then.
     harness_setup_allowance_s: float = Field(default=300, ge=0)
@@ -428,6 +438,26 @@ class HarborEnvironmentServerConfig(BaseEnvironmentServerConfig):
     # with them, and a `prompt_template` rendered around the instruction of the episode's first turn. Prepare
     # reads the same block, so the overlay's images are recorded and its merge checked with the tasks'.
     compose_overlay: HarborComposeOverlay | None = None
+
+    @model_validator(mode="after")
+    def _episode_holds_agent_timeout_override(self) -> "HarborEnvironmentServerConfig":
+        """Refuse an ``agent_timeout_sec_override`` that ``default_episode_timeout_seconds`` cannot hold with one
+        sandbox start, the harness setup and the verifier grace: every episode would be cut short and retried."""
+        override = self.agent_timeout_sec_override
+        if override is None:
+            return self
+        sidecar = self.model_sidecar.start_timeout_s if self.model_sidecar is not None else 0.0
+        floor = (
+            self.sandbox_ready_timeout_s + self.harness_setup_allowance_s + sidecar + override + self.verifier_grace_s
+        )
+        if self.default_episode_timeout_seconds < floor:
+            raise ValueError(
+                f"agent_timeout_sec_override={override:g} needs default_episode_timeout_seconds of at least "
+                f"{floor:.0f} (sandbox_ready_timeout_s, the harness setup, the agent time limit and verifier_grace_s) "
+                f"plus the tasks' verifier time, but it is {self.default_episode_timeout_seconds:g}; raise "
+                "default_episode_timeout_seconds"
+            )
+        return self
 
 
 def min_reward_failure(rewards: dict[str, float] | None, min_reward: float | dict[str, float] | None) -> str | None:
@@ -755,10 +785,16 @@ class HarborEnvironmentServer(
             budget += task.config.environment.build_timeout_sec
         return budget
 
+    def _agent_timeout_s(self, declared: float) -> float:
+        """The agent time limit of a turn whose task declares ``declared``: ``agent_timeout_sec_override`` when set."""
+        override = self.config.agent_timeout_sec_override
+        return declared if override is None else override
+
     def _post_seed_budget_s(self, task: HarborTask) -> float:
         """What an episode may take once its sandbox is ready: the per-task deadline.
 
-        The harness's setup (:meth:`_harness_setup_budget_s`), `[agent].timeout_sec`, the `[[verifier.collect]]`
+        The harness's setup (:meth:`_harness_setup_budget_s`), `[agent].timeout_sec` (or
+        ``agent_timeout_sec_override``, :meth:`_agent_timeout_s`), the `[[verifier.collect]]`
         hooks (run one after the other in both verifier modes, each within its own `timeout_sec` plus the exec
         grace), then `[verifier].timeout_sec` with its grace, plus a second sandbox start (and overlay) for a separate
         verifier. A multi-step task sums that per step, plus the bound of each step's `setup.sh` when it ships
@@ -776,7 +812,7 @@ class HarborEnvironmentServer(
                 self._harness_setup_budget_s()
                 + self._step_setup_budget_s(task, turn)
                 + self._step_healthcheck_budget_s(turn)
-                + task.config.step_agent_timeout_sec(turn.config)
+                + self._agent_timeout_s(task.config.step_agent_timeout_sec(turn.config))
                 + hooks
                 + sum(hook.timeout_sec + COLLECT_HOOK_GRACE_S for hook in turn.config.verifier.collect)
                 + task.config.step_verifier_timeout_sec(turn.config)
@@ -791,7 +827,7 @@ class HarborEnvironmentServer(
             return budget
         budget = (
             self._harness_setup_budget_s()
-            + task.config.agent.timeout_sec
+            + self._agent_timeout_s(task.config.agent.timeout_sec)
             + hooks
             + task.config.verifier.timeout_sec
             + self.config.verifier_grace_s
@@ -908,6 +944,7 @@ class HarborEnvironmentServer(
             request = self._with_prompt_template(request)
         except ComposeOverlayError as error:
             raise self._failure(stage="seed", failure_reason=str(error), terminal=True)
+        request = self._with_agent_timeout_override(request)
         task_input = request.task.task_input
         if len(task_input.turns) > 1 and self.config.turn_sessions == "continue":
             # Before anything is provisioned, as Harbor refuses `resume_trajectory` for an agent without resume
@@ -957,7 +994,7 @@ class HarborEnvironmentServer(
                     cleanup,
                     session.task,
                     progress,
-                    agent_timeout_sec=session.task.config.agent.timeout_sec,
+                    agent_timeout_sec=self._agent_timeout_s(session.task.config.agent.timeout_sec),
                 )
                 progress.stage = "verification"
                 try:
@@ -1040,17 +1077,43 @@ class HarborEnvironmentServer(
             task_input.responses_create_params = wrapped(task_input.responses_create_params)
         return request
 
+    def _with_agent_timeout_override(self, request: HarborEpisodeRequest) -> HarborEpisodeRequest:
+        """``request`` with ``agent_timeout_sec_override`` as every turn's ``metadata.agent_timeout_sec``.
+
+        A row carries its task's own limit there, and a harness reads its budget from each activation's request,
+        so the override replaces it in every turn. The result's ``responses_create_params`` then records the limit
+        the episode ran with. Without an override the request is returned as it is.
+        """
+        seconds = self.config.agent_timeout_sec_override
+        if seconds is None:
+            return request
+        request = request.model_copy(deep=True)
+        task_input = request.task.task_input
+        if task_input.turns:
+            for turn in task_input.turns:
+                turn.responses_create_params = _with_agent_timeout(turn.responses_create_params, seconds)
+        else:
+            task_input.responses_create_params = _with_agent_timeout(task_input.responses_create_params, seconds)
+        return request
+
     def _deadline_failure(self, task: HarborTask, budget: float, progress: "_TurnProgress") -> NgFailureEvent:
         """The staged failure of an episode that ran past its task's time budget, with the turn's evidence so far."""
+        override = self.config.agent_timeout_sec_override
         if task.turns:
+            agent_limit = "its [agent].timeout_sec" if override is None else f"agent_timeout_sec_override={override:g}"
             budget_parts = (
                 f"over {len(task.turns)} turn(s): each step's workdir/setup.sh and [steps.healthcheck] bounds, "
-                f"harness setup, its [agent].timeout_sec, {len(task.config.verifier.collect)} [[verifier.collect]] "
+                f"harness setup, {agent_limit}, {len(task.config.verifier.collect)} [[verifier.collect]] "
                 "hook(s) plus its own, and its [verifier].timeout_sec"
             )
         else:
+            agent_limit = (
+                f"[agent].timeout_sec={task.config.agent.timeout_sec:g}"
+                if override is None
+                else f"agent_timeout_sec_override={override:g}"
+            )
             budget_parts = (
-                f"harness setup, [agent].timeout_sec={task.config.agent.timeout_sec:g}, "
+                f"harness setup, {agent_limit}, "
                 f"{len(task.config.verifier.collect)} [[verifier.collect]] hook(s) "
                 f"and [verifier].timeout_sec={task.config.verifier.timeout_sec:g}"
             )
@@ -1555,7 +1618,7 @@ class HarborEnvironmentServer(
                         cleanup,
                         task,
                         progress,
-                        agent_timeout_sec=task.config.step_agent_timeout_sec(turn.config),
+                        agent_timeout_sec=self._agent_timeout_s(task.config.step_agent_timeout_sec(turn.config)),
                         continuation=True,
                     )
                 response = await self._activate_agent_session(
@@ -1585,7 +1648,7 @@ class HarborEnvironmentServer(
                     cleanup,
                     task,
                     progress,
-                    agent_timeout_sec=task.config.step_agent_timeout_sec(turn.config),
+                    agent_timeout_sec=self._agent_timeout_s(task.config.step_agent_timeout_sec(turn.config)),
                 )
             progress.stage = "verification"
             try:
@@ -1942,6 +2005,21 @@ class HarborEnvironmentServer(
             # value, so it changes between prepare and serve more easily than a task file. The three are file work
             # (the Compose and overlay files, their env files, the image records), so they run in a worker thread.
             await asyncio.to_thread(self._compose_preflight, task, episode_key)
+        override = self.config.agent_timeout_sec_override
+        if override is not None and not task.turns:
+            # A single-step episode stays within `default_episode_timeout_seconds`, which the startup check sizes for
+            # the override without any task's verifier, hooks or overlay: a task whose own share does not fit would
+            # be cut short and retried, never scored, so it is refused with the figure to raise the default to.
+            nominal = self._task_budget_s(task)
+            default = self.config.default_episode_timeout_seconds
+            if nominal > default:
+                raise HTTPException(
+                    422,
+                    f"Task {task.task_id!r}: with agent_timeout_sec_override={override:g} one episode needs up to "
+                    f"{nominal:.0f}s with one sandbox start (harness setup, the agent time limit, hooks, the verifier "
+                    f"and its grace), above default_episode_timeout_seconds={default:.0f}, so it would be cut short "
+                    f"and retried; raise default_episode_timeout_seconds to at least {nominal:.0f}",
+                )
         if task.turns:
             # Three figures of one episode: what the steps need once the sandbox is ready (`_post_seed_budget_s`),
             # the nominal episode of one sandbox start, with the overlay build, before that (`_task_budget_s`), and
@@ -2283,6 +2361,15 @@ def _split_request_sampling(responses_create_params: Any) -> tuple[Any, ModelCal
         # Unset, not null: the request is serialized with only the fields the row set.
         stripped.model_fields_set.difference_update(found)
     return stripped, sampling
+
+
+def _with_agent_timeout(responses_create_params: Any, seconds: float) -> Any:
+    """A turn's request with ``seconds`` as the agent's time limit in its ``metadata``, its other entries kept."""
+    if isinstance(responses_create_params, dict):
+        metadata = {**(responses_create_params.get("metadata") or {}), AGENT_TIMEOUT_METADATA_KEY: str(seconds)}
+        return {**responses_create_params, "metadata": metadata}
+    metadata = {**(responses_create_params.metadata or {}), AGENT_TIMEOUT_METADATA_KEY: str(seconds)}
+    return responses_create_params.model_copy(update={"metadata": metadata})
 
 
 def _harness_params(responses_create_params: Any) -> Any:
