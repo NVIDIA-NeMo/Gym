@@ -827,6 +827,65 @@ def test_declared_sampling_is_sent_unless_the_request_sets_its_own():
     assert agent._sampling(plain)["reasoning"] == {"effort": "high"}
 
 
+def test_metadata_chat_template_kwargs_reasoning_overrides_declared_setting():
+    agent = _agent()
+    agent.config.reasoning_effort = "medium"
+
+    max_body = NeMoGymResponseCreateParamsNonStreaming.model_validate(
+        {"input": "task", "metadata": {"chat_template_kwargs": json.dumps({"reasoning_effort": "max"})}}
+    )
+    assert agent._sampling(max_body)["reasoning"] == {"effort": "max"}
+
+    none_body = NeMoGymResponseCreateParamsNonStreaming.model_validate(
+        {"input": "task", "metadata": {"chat_template_kwargs": json.dumps({"reasoning_effort": "none"})}}
+    )
+    assert agent._sampling(none_body)["reasoning"] == {"effort": "none"}
+
+    no_think_body = NeMoGymResponseCreateParamsNonStreaming.model_validate(
+        {"input": "task", "metadata": {"chat_template_kwargs": json.dumps({"enable_thinking": False})}}
+    )
+    assert agent._sampling(no_think_body)["reasoning"] == {"effort": "none"}
+
+    paired_body = NeMoGymResponseCreateParamsNonStreaming.model_validate(
+        {
+            "input": "task",
+            "metadata": {"chat_template_kwargs": json.dumps({"reasoning_effort": "high", "enable_thinking": True})},
+        }
+    )
+    assert agent._sampling(paired_body)["reasoning"] == {"effort": "high"}
+
+    empty_body = NeMoGymResponseCreateParamsNonStreaming.model_validate(
+        {"input": "task", "metadata": {"chat_template_kwargs": "{}"}}
+    )
+    assert agent._sampling(empty_body)["reasoning"] == {"effort": "medium"}
+
+    explicit_body = NeMoGymResponseCreateParamsNonStreaming.model_validate(
+        {
+            "input": "task",
+            "reasoning": {"effort": "low"},
+            "metadata": {"chat_template_kwargs": json.dumps({"reasoning_effort": "max"})},
+        }
+    )
+    assert agent._sampling(explicit_body)["reasoning"] == {"effort": "low"}
+
+    for bad_value in (
+        "not json",
+        json.dumps(["max"]),
+        json.dumps({"reasoning_effort": 42}),
+        json.dumps({"enable_thinking": "false"}),
+        json.dumps({"enable_thinking": True}),
+        json.dumps({"reasoning_effort": "none", "enable_thinking": True}),
+        json.dumps({"reasoning_effort": "high", "enable_thinking": False}),
+        json.dumps({"truncate_history_thinking": False}),
+    ):
+        bad_body = NeMoGymResponseCreateParamsNonStreaming.model_validate(
+            {"input": "task", "metadata": {"chat_template_kwargs": bad_value}}
+        )
+        with pytest.raises(HTTPException) as exc:
+            agent._sampling(bad_body)
+        assert exc.value.status_code == 422
+
+
 def test_a_timeout_result_the_supervisor_does_not_vouch_for_is_a_failure(monkeypatch):
     """A `timeout_exceeded` result without a timed-out receipt is a stop nobody asked for (or a forged
     file), not a gradable budget stop."""
@@ -1063,6 +1122,59 @@ def test_a_run_that_completed_or_stopped_at_a_limit_states_no_failure(stop_reaso
 def test_a_run_that_broke_is_not_graded(stop_reason):
     """A failed response that states no outcome is graded as it is, which would score a crash 0."""
     response = _agent()._response(_episode(stop_reason=stop_reason, error="boom"), _body(), "r-0")
+    assert response.status == "failed"
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": "unknown"}
+    assert agent_outcome_policy(response) is not OutcomeAction.VERIFY
+
+
+@pytest.mark.parametrize(
+    "error_text",
+    [
+        "Atom ended without a TaskResult: plain text",
+        "return_result validation failed: missing report",
+        "used all available output tokens",
+    ],
+)
+def test_policy_limit_errors_classify_as_agent_limit_and_verify(error_text):
+    response = _agent()._response(_episode(stop_reason="error", error=error_text), _body(), "r-0")
+    assert response.status == "failed"
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": "agent_limit"}
+    assert agent_outcome_policy(response) is OutcomeAction.VERIFY
+
+
+def test_context_limit_error_reports_incomplete_context_limit_and_verifies():
+    agent = _agent()
+    episode = _episode(stop_reason="error", error="maximum context length exceeded (262144 tokens)")
+    response = agent._response(episode, _body(), "r-0")
+    assert response.status == "incomplete"
+    assert response.error is None
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": "model_context_limit"}
+    assert agent_outcome_policy(response) is OutcomeAction.VERIFY
+
+    state = app_module.NOOASession(request=_seed_request(), episode=episode)
+    invocations = [r for r in agent._evidence(state).records if r.kind == "agent_invocation"]
+    assert invocations and all(inv.status == "incomplete" for inv in invocations)
+
+
+def test_http_400_context_limit_keeps_model_request_error_and_failed_evidence():
+    agent = _agent()
+    episode = _rejected(400, {"error": {"message": "maximum context length exceeded"}})
+    response = agent._response(episode, _body(), "r-0")
+    assert response.status == "failed"
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {
+        "failure_kind": "model_request_error",
+        "status_code": 400,
+    }
+    state = app_module.NOOASession(request=_seed_request(), episode=episode)
+    invocations = [r for r in agent._evidence(state).records if r.kind == "agent_invocation"]
+    assert invocations and all(inv.status == "failed" for inv in invocations)
+
+
+@pytest.mark.parametrize(
+    "error_text", ["LLM API error: HTTP 503 Service Unavailable", "KeyError: 'context length'", "boom"]
+)
+def test_infra_and_unknown_errors_remain_unknown(error_text):
+    response = _agent()._response(_episode(stop_reason="error", error=error_text), _body(), "r-0")
     assert response.status == "failed"
     assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": "unknown"}
     assert agent_outcome_policy(response) is not OutcomeAction.VERIFY

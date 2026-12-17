@@ -83,6 +83,7 @@ from nemo_gym.core import (
     split_text_and_media,
 )
 from nemo_gym.core.correlation import TOKEN_CAPTURE_PATH_SEGMENT
+from nemo_gym.core.failure_kinds import AGENT_LIMIT
 from nemo_gym.models.token_capture import TOKEN_FIELDS
 from nemo_gym.sandbox import (
     AsyncSandbox,
@@ -109,6 +110,42 @@ from nemo_gym.trajectory import (
 _COMMIT = r"^[0-9a-f]{40}$"
 # A distribution name as Python packaging defines it.
 _DISTRIBUTION_NAME = re.compile(r"[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?")
+_CONTEXT_LIMIT_RE = re.compile(
+    r"maximum context length|context_length_exceeded|"
+    r"context length[^.\n]*(?:exceed|limit|overflow)|"
+    r"max_model_len|prompt is too long|too many tokens",
+    re.IGNORECASE,
+)
+_AGENT_LIMIT_RE = re.compile(
+    r"IterationLimitExceeded|used all available output tokens|"
+    r"RetryLimitExceeded: Generation failed after|Atom ended without a TaskResult|"
+    r"returned plain text without a tool call|return_result validation failed"
+)
+_INFRA_ERROR_RE = re.compile(
+    r"LLM API error|SandboxConnection|Server disconnected|HTTP 50[0-9]|"
+    r"SandboxTimeout|PydanticSerializationError|UnicodeEncodeError|"
+    r"ConnectionError|TimeoutError"
+)
+
+
+def _is_context_limit_error(error: str | None) -> bool:
+    text = error or ""
+    return bool(_CONTEXT_LIMIT_RE.search(text)) and not _INFRA_ERROR_RE.search(text)
+
+
+def _is_non_http_context_limit(episode: GymEpisode) -> bool:
+    if episode.stop_reason == "completed" or episode.stop_reason in _INCOMPLETE_STOP_REASONS:
+        return False
+    last_call = episode.model_calls[-1] if episode.model_calls else None
+    has_http_error = last_call is not None and (last_call.status_code or 0) >= 400
+    return not has_http_error and _is_context_limit_error(episode.error)
+
+
+def _is_agent_limit_error(error: str | None) -> bool:
+    text = error or ""
+    return bool(_AGENT_LIMIT_RE.search(text)) and not _INFRA_ERROR_RE.search(text)
+
+
 NOOA_REPOSITORY = "https://github.com/NVIDIA-NeMo/labs-OO-Agents"
 
 
@@ -303,6 +340,51 @@ class NOOASession(AgentSessionState):
 
 # Request fields a benchmark's own `responses_create_params` may set; they win over the declared settings.
 _REQUEST_SAMPLING_FIELDS = ("temperature", "top_p", "max_output_tokens", "reasoning")
+_CHAT_TEMPLATE_KWARG_KEYS = frozenset({"reasoning_effort", "enable_thinking"})
+
+
+def _chat_template_reasoning_override(body: NeMoGymResponseCreateParamsNonStreaming) -> dict[str, str] | None:
+    """Translate ``metadata.chat_template_kwargs`` reasoning overrides into a Responses ``reasoning`` dict.
+
+    ``nooa_bench.gym`` accepts only ``_REQUEST_SAMPLING_FIELDS`` on worker model calls, so keys that cannot be
+    represented via ``reasoning`` are rejected with HTTP 422 instead of being dropped silently.
+    """
+    metadata = body.metadata if isinstance(body.metadata, dict) else None
+    raw = metadata.get("chat_template_kwargs") if metadata else None
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise HTTPException(422, "metadata.chat_template_kwargs must be a JSON object string")
+    try:
+        decoded = json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise HTTPException(422, f"metadata.chat_template_kwargs is not valid JSON: {error}") from error
+    if not isinstance(decoded, dict):
+        raise HTTPException(422, "metadata.chat_template_kwargs must encode a JSON object")
+    unsupported = sorted(set(decoded) - _CHAT_TEMPLATE_KWARG_KEYS)
+    if unsupported:
+        raise HTTPException(
+            422,
+            f"metadata.chat_template_kwargs keys {unsupported} are not supported by nooa_agent "
+            "(only reasoning_effort and enable_thinking can be forwarded via sampling.reasoning)",
+        )
+    effort = decoded.get("reasoning_effort")
+    if effort is not None:
+        if not isinstance(effort, str) or not effort.strip():
+            raise HTTPException(422, "metadata.chat_template_kwargs.reasoning_effort must be a non-empty string")
+        effort = effort.strip()
+    enable_thinking = decoded.get("enable_thinking")
+    if enable_thinking is not None and not isinstance(enable_thinking, bool):
+        raise HTTPException(422, "metadata.chat_template_kwargs.enable_thinking must be a boolean")
+    if enable_thinking is False:
+        if effort is not None and effort.lower() != "none":
+            raise HTTPException(422, "metadata.chat_template_kwargs cannot disable thinking with a non-'none' effort")
+        return {"effort": "none"}
+    if enable_thinking is True and (effort is None or effort.lower() == "none"):
+        raise HTTPException(
+            422, "metadata.chat_template_kwargs.enable_thinking=true requires a non-'none' reasoning_effort"
+        )
+    return {"effort": effort} if effort is not None else None
 
 
 def _final_text(value: Any) -> str:
@@ -785,6 +867,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         # A request NOOA cannot run is a terminal 422, never a cached activation.
         task, media = _task(body)
         self._check_media(media)
+        _chat_template_reasoning_override(body)
         route = self.url_path_for_request("/v1/responses", request)
         async with state.lock:
             if state.closing:
@@ -880,6 +963,9 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         if self.config.reasoning_effort != "none":
             declared["reasoning"] = {"effort": self.config.reasoning_effort}
         requested = body.model_dump(include=set(_REQUEST_SAMPLING_FIELDS), exclude_none=True, mode="json")
+        if "reasoning" not in requested:
+            if (reasoning_override := _chat_template_reasoning_override(body)) is not None:
+                declared["reasoning"] = reasoning_override
         return {**declared, **requested}
 
     def _payload(
@@ -1060,6 +1146,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         # failure from this outcome and the upstream HTTP status, not from the agent's HTTP 200.
         outcome: dict[str, str] = {}
         last_call = episode.model_calls[-1] if episode.model_calls else None
+        context_limit = False
         if status == "failed" and last_call is not None and (last_call.status_code or 0) >= 400:
             upstream = (last_call.response or {}).get("error")
             if isinstance(upstream, dict) and upstream.get("message"):
@@ -1068,6 +1155,16 @@ class NOOAAgent(SimpleResponsesAPIAgent):
                 AGENT_OUTCOME_METADATA_KEY: AgentOutcome(
                     failure_kind=MODEL_REQUEST_ERROR, status_code=last_call.status_code
                 ).model_dump_json(exclude_none=True)
+            }
+        elif status == "failed" and _is_non_http_context_limit(episode):
+            # BaseResponsesAPIAgent.report_context_limit() marks a context-window stop as incomplete without an
+            # error so the Environment Server verifies the agent's partial work.
+            status, error, context_limit = "incomplete", None, True
+        elif status == "failed" and _is_agent_limit_error(episode.error):
+            # Policy-budget or model-output-format stops (e.g. plain text without a tool call, return_result
+            # validation failure, output/iteration/retry limits) should be verified rather than retried as crashes.
+            outcome = {
+                AGENT_OUTCOME_METADATA_KEY: AgentOutcome(failure_kind=AGENT_LIMIT).model_dump_json(exclude_none=True)
             }
         elif status == "failed":
             # The agent or its worker broke: a worker that was killed without warning, an error the agent
@@ -1078,7 +1175,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             outcome = {
                 AGENT_OUTCOME_METADATA_KEY: AgentOutcome(failure_kind="unknown").model_dump_json(exclude_none=True)
             }
-        return NeMoGymResponse.model_validate(
+        response = NeMoGymResponse.model_validate(
             {
                 # The root agent's last model response: Gym attributes the rollout's final answer to the
                 # tokens of that call, which training needs.
@@ -1100,6 +1197,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
                 },
             }
         )
+        return self.report_context_limit(response) if context_limit else response
 
     def _evidence(self, state: NOOASession) -> AgentObservationBundle:
         """Observations only. Gym joins the model server's capture to these invocations by
@@ -1118,7 +1216,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             "completed"
             if episode.stop_reason == "completed"
             else "incomplete"
-            if episode.stop_reason in _INCOMPLETE_STOP_REASONS
+            if episode.stop_reason in _INCOMPLETE_STOP_REASONS or _is_non_http_context_limit(episode)
             else "failed"
         )
         ordered = [
