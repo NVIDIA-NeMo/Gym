@@ -1162,6 +1162,28 @@ async def test_a_rollout_stop_that_cuts_a_step_short_leaves_its_usage_unknown(se
     ]
 
 
+@pytest.mark.parametrize(
+    "stop",
+    [RolloutStopRequest(reason="task_ended", completed=True), RolloutStopRequest(reason="budget")],
+    ids=["task-ended", "budget"],
+)
+async def test_a_rollout_stop_excuses_the_step_it_cut(setup, tmp_path, stop):
+    agent, sandbox = setup
+    sandbox.blocked = True
+    save_an_open_step(sandbox)
+    capture_observations(sandbox, tmp_path)
+    expire_on_marker(sandbox)
+    request, session_id, task = await activate(agent, sandbox)
+
+    assert (await agent.stop_rollout(seed().episode_id.capture_key, stop)).stopped is True
+    await asyncio.wait_for(task, 10)
+    closed = await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
+
+    # The stop ended OpenCode inside the open step, as its time limit would, so that step is not missing evidence.
+    assert [turn.source_message_id for turn in closed.trajectory.turns] == ["message-1"]
+    assert "turns_unavailable" not in {gap.code for gap in closed.trajectory.gaps}
+
+
 def list_store(sandbox, *names):
     """Make the sandbox list ``names`` as the files of OpenCode's session store."""
     run_exec = sandbox.run_exec
@@ -2159,9 +2181,8 @@ def test_partial_output_survives_model_failure_and_timeout(setup, kind, tmp_path
     sandbox.disconnect.assert_awaited_once()
 
 
-@pytest.mark.parametrize("timed_out", [True, False], ids=["time-limit", "own-exit"])
-def test_a_close_excuses_the_open_step_of_a_run_its_time_limit_ended(setup, tmp_path, timed_out):
-    agent, sandbox = setup
+def save_an_open_step(sandbox):
+    """Make the saved session end in a step OpenCode started and never finished, after its answered step."""
     export = json.loads(sandbox.events)
     answered = export["messages"][-1]
     answered["parts"] = [{"type": "step-start"}, *answered["parts"], {"type": "step-finish"}]
@@ -2169,9 +2190,19 @@ def test_a_close_excuses_the_open_step_of_a_run_its_time_limit_ended(setup, tmp_
         {"info": {"role": "assistant", "time": {"created": 101}}, "parts": [{"type": "step-start"}]}
     )
     sandbox.events = json.dumps(export)
+
+
+@pytest.mark.parametrize(
+    "receipt",
+    [{"timed_out": True}, {"timed_out": True, "pause_expired": True}, {}],
+    ids=["time-limit", "expired-pause", "own-exit"],
+)
+def test_a_close_excuses_the_open_step_of_a_run_its_time_limit_ended(setup, tmp_path, receipt):
+    agent, sandbox = setup
+    save_an_open_step(sandbox)
+    timed_out = bool(receipt)
     if timed_out:
-        sandbox.result["timed_out"] = True
-        sandbox.result["return_code"] = -9
+        sandbox.result.update(receipt, return_code=-9)
     capture_observations(sandbox, tmp_path)
     with TestClient(agent.setup_webserver()) as client:
         created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
@@ -2180,7 +2211,7 @@ def test_a_close_excuses_the_open_step_of_a_run_its_time_limit_ended(setup, tmp_
     assert closed.status_code == 200
     trajectory = closed.json()["trajectory"]
     assert [turn["source_message_id"] for turn in trajectory["turns"]] == ["message-1"]
-    # Only the time limit explains a last step without its end.
+    # Only a run ended at its time limit, or as at it, explains a last step without its end.
     assert ("turns_unavailable" in {gap["code"] for gap in trajectory["gaps"]}) is not timed_out
 
 

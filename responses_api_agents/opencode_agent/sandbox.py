@@ -920,6 +920,8 @@ class OpenCodeSandboxSession(AgentSessionState):
                 clock_domain=self.tool_clock_domain,
                 agent_instance=self.agent_instance,
                 message_ids=set(export.get("activation_message_ids", [])) if scoped else None,
+                # The supervisor ended OpenCode at its time limit, or as at it: a rollout stop and an expired
+                # checkpoint pause end OpenCode inside a step in the same way, whatever the reply then states.
                 ended_at_time_limit=self.session.cleanup is not None and self.session.cleanup["timed_out"],
             )
             lifecycle = json.dumps(

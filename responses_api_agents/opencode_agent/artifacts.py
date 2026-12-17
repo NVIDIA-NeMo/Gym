@@ -117,7 +117,8 @@ def _parse_opencode_session(
 ) -> AgentObservationBundle:
     """Read persisted sessions; opt into v2 for qualified timings and stable attempt IDs.
 
-    ``ended_at_time_limit`` says the agent's time limit ended OpenCode, so the step that limit cut is not a gap.
+    ``ended_at_time_limit`` says OpenCode was ended at the agent's time limit, or as at it (a rollout stop or an
+    expired checkpoint pause of a sandbox session), so the step that cut is not a gap.
     """
     if observation_schema_version not in {"1.0", "2.0"}:
         raise ValueError("observation_schema_version must be 1.0 or 2.0")
