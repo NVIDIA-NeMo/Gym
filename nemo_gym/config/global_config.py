@@ -1275,7 +1275,12 @@ Duplicate config paths:
         alone and only its references to the swapped agent have to follow.
         """
         # Composition precedes missing-value validation; unrelated runtime inputs stay unresolved.
-        for _name, instance in global_config_dict.items_ex(resolve=False):
+        for name, instance in global_config_dict.items_ex(resolve=False):
+            if OmegaConf.is_interpolation(global_config_dict, name):
+                try:
+                    instance = global_config_dict[name]
+                except InterpolationResolutionError:
+                    continue
             if not isinstance(instance, DictConfig):
                 continue
             servers = instance.get(ENVIRONMENT_SERVER_TYPE_KEY_NAME)
