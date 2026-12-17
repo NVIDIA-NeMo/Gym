@@ -13,6 +13,7 @@ speed_bench_throughput_2k_simple_agent:
       datasets:
       - name: speed_bench_throughput_2k
         type: benchmark
+        taskset: speed-bench/config_throughput_2k
         jsonl_fpath: benchmarks/speed-bench/data/speed_bench_throughput_2k_benchmark.jsonl
         prompt_config: null
         prepare_script: benchmarks/speed-bench/prepare_throughput_2k.py

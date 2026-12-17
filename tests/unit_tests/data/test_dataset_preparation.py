@@ -2092,6 +2092,15 @@ class TestCollateTypedTaskRows:
         with raises(ValueError, match="differs from the dataset taskset"):
             self._collate(tmp_path, monkeypatch, [other])
 
+    def test_a_typed_row_under_the_examples_spelling_collates_as_officeqa_pro_example(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """Rows collated as `officeqa_pro:examples`, the name before the label became the split's, still run."""
+        old = self.TASK | {"task_id": {"taskset": "officeqa_pro:examples", "task_id": "a:1"}}
+        rows = self._collate(tmp_path, monkeypatch, [old], taskset="officeqa_pro:example")
+
+        assert [row["task_id"] for row in rows] == [{"taskset": "officeqa_pro:example", "task_id": "a:1"}]
+
     def test_a_typed_row_prepared_under_a_renamed_taskset_collates_under_the_new_name(
         self, tmp_path, monkeypatch, caplog
     ) -> None:

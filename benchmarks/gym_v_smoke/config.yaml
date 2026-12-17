@@ -16,6 +16,7 @@ gym_v_smoke_agent:
       datasets:
         - name: gym_v_smoke
           type: benchmark
+          taskset: gym_v_smoke
           jsonl_fpath: benchmarks/gym_v_smoke/data/gym_v_smoke_benchmark.jsonl
           prepare_script: benchmarks/gym_v_smoke/prepare.py
           num_repeats: 1
