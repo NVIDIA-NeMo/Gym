@@ -1998,8 +1998,10 @@ def _bad_arguments_call(call_id: str, arguments: str) -> dict[str, Any]:
         (
             [_assistant_message("m1", "ls"), _reasoning("rs", "half a thought")],
             ["trailing_reasoning"],
-            lambda t: (t.steps[-1].message, t.steps[-1].reasoning_content, t.steps[-1].extra)
-            == ("", "half a thought", {"nemo_gym": {"incomplete": "max_output_tokens"}}),
+            lambda t: (
+                (t.steps[-1].message, t.steps[-1].reasoning_content, t.steps[-1].extra)
+                == ("", "half a thought", {"nemo_gym": {"incomplete": "max_output_tokens"}})
+            ),
         ),
         # Terminus keeps that output and goes on after compaction: the next user turn is its observation.
         (
@@ -2013,22 +2015,27 @@ def _bad_arguments_call(call_id: str, arguments: str) -> dict[str, Any]:
                 _assistant_message("m2", "```bash\nls\n```"),
             ],
             ["trailing_reasoning"],
-            lambda t: [(s.source, s.message, s.reasoning_content) for s in t.steps]
-            == [
-                ("user", "go", None),
-                ("agent", "```bash\nmake\n```", "plan"),
-                ("agent", "", "cut off"),
-                ("agent", "```bash\nls\n```", "retry"),
-            ]
-            and t.steps[2].observation.results[0].content == "(terminal unchanged)"
-            and t.steps[2].extra["nemo_gym"] == {"incomplete": "max_output_tokens", "observation_source": "user_turn"},
+            lambda t: (
+                [(s.source, s.message, s.reasoning_content) for s in t.steps]
+                == [
+                    ("user", "go", None),
+                    ("agent", "```bash\nmake\n```", "plan"),
+                    ("agent", "", "cut off"),
+                    ("agent", "```bash\nls\n```", "retry"),
+                ]
+                and t.steps[2].observation.results[0].content == "(terminal unchanged)"
+                and t.steps[2].extra["nemo_gym"]
+                == {"incomplete": "max_output_tokens", "observation_source": "user_turn"}
+            ),
         ),
         # Reasoning between a call and its result (the harness returned the result after the cut-off turn).
         (
             [_function_call("c1", "t", {}), _reasoning("rs", "x"), _function_output("c1", "out")],
             ["trailing_reasoning"],
-            lambda t: [s.reasoning_content for s in t.steps[1:]] == [None, "x"]
-            and t.steps[1].observation.results[0].content == "out",
+            lambda t: (
+                [s.reasoning_content for s in t.steps[1:]] == [None, "x"]
+                and t.steps[1].observation.results[0].content == "out"
+            ),
         ),
         # Two <think> blocks in one completion: one reasoning item per block, or one item with two parts.
         (
@@ -2062,8 +2069,10 @@ def _bad_arguments_call(call_id: str, arguments: str) -> dict[str, Any]:
         (
             [_bad_arguments_call("c1", ""), _function_output("c1", "error"), _assistant_message("m", "ok")],
             ["unparsable_arguments"],
-            lambda t: t.steps[1].tool_calls[0].arguments == {}
-            and t.steps[1].tool_calls[0].extra["nemo_gym"] == {"source_item_id": "item-c1", "raw_arguments": ""},
+            lambda t: (
+                t.steps[1].tool_calls[0].arguments == {}
+                and t.steps[1].tool_calls[0].extra["nemo_gym"] == {"source_item_id": "item-c1", "raw_arguments": ""}
+            ),
         ),
         (
             [_bad_arguments_call("c1", '{"cmd": "ls" '), _function_output("c1", "error")],
@@ -2084,12 +2093,14 @@ def _bad_arguments_call(call_id: str, arguments: str) -> dict[str, Any]:
                 _assistant_message("m2", "```bash\nls\n```"),
             ],
             ["refusal"],
-            lambda t: t.steps[1].message == "I can't help with that."
-            and t.steps[1].extra["nemo_gym"]
-            == {"source_item_id": "m1", "refusal": True, "observation_source": "user_turn"}
-            and t.steps[1].observation.results[0].content == "(terminal unchanged)"
-            and t.steps[2].message == "```bash\nls\n```"
-            and t.steps[2].extra == {"nemo_gym": {"source_item_id": "m2"}},
+            lambda t: (
+                t.steps[1].message == "I can't help with that."
+                and t.steps[1].extra["nemo_gym"]
+                == {"source_item_id": "m1", "refusal": True, "observation_source": "user_turn"}
+                and t.steps[1].observation.results[0].content == "(terminal unchanged)"
+                and t.steps[2].message == "```bash\nls\n```"
+                and t.steps[2].extra == {"nemo_gym": {"source_item_id": "m2"}}
+            ),
         ),
         # An empty refusal is exactly Harbor's own shape for a refused turn: an agent step with an empty message.
         (
@@ -2220,3 +2231,57 @@ async def test_omitted_failure_report_preserves_v1_export(report):
         await enrich_run_result(row, result, capture_dirs=[], observability_enabled=False)
         assert result["ng_trajectory"]["gaps"] == []
         assert gym_rollout_to_atif(result, session_id="legacy", agent_version="test") == expected
+
+
+def test_transcript_to_atif_names_an_mcp_call_by_the_tools_own_name() -> None:
+    """Each harness names an MCP tool its own way; a verifier that reads the trajectory checks one name."""
+    emitted = ["mcp__weather__get_weather", "weather__get_weather", "weather_get_weather"]
+    for name in emitted:
+        trajectory = _transcript(
+            "What is it like in Paris?",
+            [
+                _function_call("call_1", name, {"city": "Paris"}),
+                _function_call("call_2", "terminal", {"cmd": "date"}),
+                _function_output("call_1", "cold"),
+                _function_output("call_2", "Mon"),
+                _assistant_message("msg_1", "Cold."),
+            ],
+            mcp_tool_identities={name: ("weather", "get_weather")},
+        )
+        mcp_call, own_call = trajectory.steps[1].tool_calls
+        assert mcp_call.function_name == "get_weather"
+        assert mcp_call.extra["nemo_gym"]["mcp_server"] == "weather"
+        assert mcp_call.extra["nemo_gym"]["emitted_name"] == name
+        # The harness's own tool, and any name without a recorded identity, stays as the model emitted it.
+        assert own_call.function_name == "terminal"
+        assert "emitted_name" not in (own_call.extra or {}).get("nemo_gym", {})
+
+    unrecorded = _transcript(
+        "What is it like in Paris?",
+        [_function_call("call_1", emitted[0], {"city": "Paris"}), _function_output("call_1", "cold")],
+    )
+    assert unrecorded.steps[1].tool_calls[0].function_name == emitted[0]
+
+
+def test_rollout_export_names_an_mcp_call_by_the_tools_own_name() -> None:
+    """A 1.0 trajectory cannot name a call's MCP server and tool; the rollout's response records them."""
+    rollout = copy.deepcopy(_canonical_rollout())
+    rollout["response"] = {"metadata": {"nemo_gym_mcp_tool_identities": json.dumps({"search": ["docs", "find"]})}}
+
+    trajectory = gym_rollout_to_atif(rollout, session_id="evaluation-42", agent_version="2.3.1")
+
+    calls = {call.tool_call_id: call for step in trajectory.steps for call in step.tool_calls or []}
+    assert calls["call-search"].function_name == "find"
+    assert calls["call-search"].extra["nemo_gym"]["mcp_server"] == "docs"
+    assert calls["call-search"].extra["nemo_gym"]["emitted_name"] == "search"
+    assert calls["call-read"].function_name == "read"
+    assert "emitted_name" not in (calls["call-read"].extra or {}).get("nemo_gym", {})
+
+
+def test_a_1_0_trajectory_with_mcp_fields_is_refused() -> None:
+    """The fields belong to the 2.0 format, so a 1.0 reader never meets them."""
+    rollout = copy.deepcopy(_canonical_rollout())
+    record = next(tool for tool in rollout["ng_trajectory"]["tool_calls"] if tool["tool_name"] == "search")
+    record["mcp_server"], record["mcp_tool"] = "docs", "find"
+    with pytest.raises(AtifExportError, match="missing or invalid v1.0 trajectory"):
+        gym_rollout_to_atif(rollout, session_id="evaluation-42", agent_version="2.3.1")
