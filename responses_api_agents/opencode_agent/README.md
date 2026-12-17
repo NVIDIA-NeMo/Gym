@@ -390,8 +390,8 @@ sessions refuse `reasoning_effort`, `interleaved_reasoning_field`, `output_token
   default field on supported paths (OpenCode 1 sandbox sessions and local calls through a model server; OpenCode 2
   sandbox sessions refuse it as noted above). By default (`separate_reasoning_in_chat_replies: false`), Gym's
   `vllm_model` serves reasoning inline in `content`, so OpenCode replays the field empty; under token capture with
-  `parent_resolution: source_history` that empty field stops each call from chaining to the one before it, so set
-  `null` there. When `separate_reasoning_in_chat_replies: true`, reasoning is served only in `reasoning_content`
+  `parent_resolution: source_history`, the parent match ignores an empty `reasoning_content` field, so `null` is not
+  needed there. When `separate_reasoning_in_chat_replies: true`, reasoning is served only in `reasoning_content`
   without inline `<think>`, so setting `null` would drop prior reasoning and break `source_history`.
 - `output_token_policy: remaining_context`: requests carry no `max_tokens`, so the endpoint chooses the
   output budget from the context left (default `fixed`: `max_output_tokens`).
