@@ -5,7 +5,18 @@ position: 4
 ---
 
 <AccordionGroup>
-<Accordion title="v0.7.0" defaultOpen>
+<Accordion title="v0.7.1" defaultOpen>
+
+Patch release focused on security fixes and dependency updates, with no breaking changes from v0.7.0.
+
+- **Security**: Google Search sends its API key in a request header instead of the URL and returns only the HTTP status or error type in tool errors; MCP tool exposure refuses tools whose FastAPI dependencies would be skipped by direct dispatch; raised the `mcp`, `hydra-core`, `mlflow`, and `GitPython` floors for security fixes; replaced `orjson` with `meteorjson`, which serves existing `orjson` imports
+- **Models**: upgraded the local vLLM model server to vLLM 0.33.0, which requires MCP 2; fresh `local_vllm_model` and `genrm_model` environments keep `nvcc` on the CUDA release that PyTorch uses, so vLLM starts
+- **CLI and configuration**: server environments install the same Git commit as a Git-installed NeMo Gym instead of looking up the version on PyPI; Hydra no longer saves per-run config copies
+- **Benchmarks**: the arena judge pins `scikit-learn` 1.9.1 to keep unregularized Elo scores; removed redundant Claude policy credentials from the JobBench and WorkspaceBench Claude Code configs
+- **Documentation**: clarified NeMo RL container compatibility
+
+</Accordion>
+<Accordion title="v0.7.0">
 
 ### Release Summary
 
