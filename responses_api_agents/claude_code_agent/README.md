@@ -416,13 +416,16 @@ An activation that ended on a limit of the agent's is returned `incomplete` with
 Environment Server verifies it: `agent_timeout` when `timeout` stopped Claude Code, and `agent_limit` when Claude
 Code ended the turn at `max_turns`. A run that `POST /rollouts/{rollout_id}/stop` ended states no cause.
 
-A turn that ended on a request above the model's context window is returned `incomplete`, without an error, with the
+A turn that the model's context window ended is returned `incomplete`, without an error, with the
 cause `model_context_limit` in `metadata.ng_agent_outcome`. `SimpleResponsesAPIAgent.report_context_limit` writes that
 cause: see
 [Report a cause; let the environment decide](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#report-a-cause-let-the-environment-decide).
 The Environment Server verifies an `incomplete` response,
-whatever its `agent_outcome_policy` holds. The agent recognizes two `result` events of Claude Code 2.1.312. In one,
-Claude Code names the overflow itself with the terminal reason `prompt_too_long`. In the other, vLLM refused the
+whatever its `agent_outcome_policy` holds. The agent recognizes three `result` events of Claude Code 2.1.312. In one,
+Claude Code names a request above the window itself with the terminal reason `prompt_too_long`. In another, the
+terminal reason is `rapid_refill_breaker`: the context was at the window again within three turns of a compaction,
+three times in a row, so Claude Code stopped compacting. That happens, for example, when each reply fills the rest
+of the window and stops at `max_tokens`. In the third, vLLM refused the
 request with the status 400 and a message that names the maximum context length or the maximum model length, such as
 `This model's maximum context length is 32768 tokens.` Claude Code states that refusal like a refused parameter: the
 text of its `result` event is `API Error: 400` and then the engine's message, which the agent reads. A message that

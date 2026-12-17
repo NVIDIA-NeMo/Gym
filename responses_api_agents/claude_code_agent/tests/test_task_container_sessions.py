@@ -267,6 +267,21 @@ PROMPT_TOO_LONG_RESULT = failed_result(
 )
 
 
+# The result event of a turn that Claude Code 2.1.312 ended because the context kept refilling. It wrote the event
+# after a stand-in endpoint had answered the first request after each of three compactions in a row with a reply
+# that held only thinking, stopped at `max_tokens` and reported a usage of the whole context window.
+RAPID_REFILL_RESULT = failed_result(
+    terminal_reason="rapid_refill_breaker",
+    api_error_status=None,
+    api_error="autocompact_thrashing",
+    result=(
+        "Autocompact is thrashing: the context refilled to the limit within 3 turns of the previous compact, 3 times "
+        "in a row. A file being read or a tool output is likely too large for the context window. Try reading in "
+        "smaller chunks, or use /clear to start fresh."
+    ),
+)
+
+
 # The event of a reply that the model gave earlier in the turn.
 REPLY = json.dumps(
     {"type": "assistant", "message": {"id": "served", "content": [{"type": "text", "text": "partial"}]}}
@@ -284,6 +299,7 @@ REPLY = json.dumps(
         refused_request(PROMPT_ABOVE_MODEL_LENGTH),
         refused_request(json.dumps({"detail": json.dumps({"error": {"message": PROMPT_ABOVE_WINDOW, "code": 400}})})),
         PROMPT_TOO_LONG_RESULT,
+        RAPID_REFILL_RESULT,
     ],
     ids=[
         "the prompt and the output",
@@ -295,9 +311,10 @@ REPLY = json.dumps(
         "the decoder prompt",
         "a body without a message",
         "Claude Code's own reason",
+        "a context that refilled after each compaction",
     ],
 )
-async def test_request_above_the_context_window_is_incomplete_with_its_cause(monkeypatch, result):
+async def test_turn_that_the_context_window_ended_is_incomplete_with_its_cause(monkeypatch, result):
     instance = agent(anthropic_base_url="https://model.example")
     state = sandbox_session()
     transcripts = transcript_archive(PROMPT_RECORD)

@@ -155,6 +155,10 @@ fi
 # moves to the background (`run_in_background`) can therefore hold the run open long after the final answer, up to
 # the agent timeout. Keep commands in the foreground, where the Bash tool's own timeout bounds them.
 _HEADLESS_RUN_ENV = {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}
+# The terminal reasons with which Claude Code names a turn that the model's context window ended. With
+# ``prompt_too_long`` a request did not fit the window. With ``rapid_refill_breaker`` the context was at the window
+# again within three turns of a compaction, three times in a row, so Claude Code stopped compacting.
+_CONTEXT_LIMIT_TERMINAL_REASONS = ("prompt_too_long", "rapid_refill_breaker")
 # The phrases with which vLLM names the model's context window in the HTTP 400 for a request that does not fit it.
 # They occur in "This model's maximum context length is ...", "Input length (N) exceeds model's maximum context
 # length (M)." and "The decoder prompt ... is longer than the maximum model length of M". A request does not fit when
@@ -298,8 +302,8 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
 
         ``api_error_status`` is the HTTP status of the failed model request that ended it. A turn that ended on a
         limit names the limit: the agent's own deadline (``timed_out``, which the caller adds, since a run stopped
-        at its deadline writes no ``result`` event), the turn cap, or the per-call output cap. Any other ending
-        stays unknown.
+        at its deadline writes no ``result`` event), the turn cap, the per-call output cap, or the model's context
+        window. Any other ending stays unknown.
         """
         if native_result.get("timed_out"):
             return AgentOutcome(failure_kind=AGENT_TIMEOUT)
@@ -307,7 +311,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
             return AgentOutcome(failure_kind=AGENT_LIMIT)
         status = native_result.get("api_error_status")
         # Claude Code names a context overflow itself.
-        if native_result.get("terminal_reason") == "prompt_too_long":
+        if native_result.get("terminal_reason") in _CONTEXT_LIMIT_TERMINAL_REASONS:
             return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
         # vLLM's refusal for the context window differs from a refused parameter only in the text of the result,
         # which is ``API Error: 400`` and then the engine's message.
@@ -1085,7 +1089,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         else:
             status, reason = _invocation_outcome(run_metadata, cleanup["return_code"] if cleanup else None)
             if status == "failed" and outcome.failure_kind == MODEL_CONTEXT_LIMIT:
-                # A request above the context window ends the turn at a limit of the model, not with a failure.
+                # A turn that the context window ended stopped at a limit of the model, not with a failure.
                 status, reason = "incomplete", "context_limit"
         if artifacts is not None:
             state.observations = await asyncio.to_thread(
