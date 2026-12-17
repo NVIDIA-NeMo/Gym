@@ -1086,6 +1086,31 @@ async def test_local_run_reports_how_opencode_ended(
     assert (root.status, root.error_type) == (status or "completed", error_type)
 
 
+async def test_a_local_run_that_reaches_its_time_limit_excuses_the_step_it_cut(tmp_path) -> None:
+    agent = _make_agent(workspace_root=str(tmp_path / "work"))
+    answered = (
+        {"role": "assistant", "time": {"created": 1, "completed": 2}},
+        [{"type": "step-start"}, {"type": "text", "text": "known"}, {"type": "step-finish"}],
+    )
+    cut = ({"role": "assistant", "time": {"created": 3}}, [{"type": "step-start"}])
+    prepared = _session_db(tmp_path, [("user", [{"type": "text", "text": "solve"}]), answered, cut])
+
+    async def create_process(*args, env, **kwargs):
+        database = Path(env["XDG_DATA_HOME"]) / "opencode" / "opencode.db"
+        database.parent.mkdir(parents=True)
+        database.write_bytes(prepared.read_bytes())
+        # The first wait reaches the time limit; the second returns once the process is killed.
+        return MagicMock(returncode=-9, communicate=AsyncMock(side_effect=[TimeoutError(), (b"", b"")]))
+
+    trajectory = TrajectoryRecord(task_id="task", rollout_id="rollout")
+    with patch("responses_api_agents.opencode_agent.app.asyncio.create_subprocess_exec", side_effect=create_process):
+        _, _, _, observations, _ = await agent._run_opencode("solve", None, trajectory=trajectory)
+
+    assert "agent_run_timeout" in {gap.code for gap in observations.gaps}
+    assert [turn.source_message_id for turn in trajectory.turns] == ["m1"]
+    assert not trajectory.gaps
+
+
 @pytest.mark.parametrize("recipe", ["opencode_math", "opencode_reasoning_gym"])
 @pytest.mark.parametrize(
     ("last_assistant", "graded"),

@@ -2159,6 +2159,31 @@ def test_partial_output_survives_model_failure_and_timeout(setup, kind, tmp_path
     sandbox.disconnect.assert_awaited_once()
 
 
+@pytest.mark.parametrize("timed_out", [True, False], ids=["time-limit", "own-exit"])
+def test_a_close_excuses_the_open_step_of_a_run_its_time_limit_ended(setup, tmp_path, timed_out):
+    agent, sandbox = setup
+    export = json.loads(sandbox.events)
+    answered = export["messages"][-1]
+    answered["parts"] = [{"type": "step-start"}, *answered["parts"], {"type": "step-finish"}]
+    export["messages"].append(
+        {"info": {"role": "assistant", "time": {"created": 101}}, "parts": [{"type": "step-start"}]}
+    )
+    sandbox.events = json.dumps(export)
+    if timed_out:
+        sandbox.result["timed_out"] = True
+        sandbox.result["return_code"] = -9
+    capture_observations(sandbox, tmp_path)
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "task"})
+        closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
+    assert closed.status_code == 200
+    trajectory = closed.json()["trajectory"]
+    assert [turn["source_message_id"] for turn in trajectory["turns"]] == ["message-1"]
+    # Only the time limit explains a last step without its end.
+    assert ("turns_unavailable" in {gap["code"] for gap in trajectory["gaps"]}) is not timed_out
+
+
 def test_an_expired_checkpoint_pause_is_incomplete_without_an_agent_timeout(setup, tmp_path):
     """The supervisor ends a run whose checkpoint pause expired as at its time limit (``timed_out`` and
     ``pause_expired``), but the run did not spend its time budget: the reply names no limit."""
