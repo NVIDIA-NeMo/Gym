@@ -102,6 +102,13 @@ class TrainDataProcessorConfig(BaseNeMoGymCLIConfig):
     mode: Union[Literal["train_preparation"], Literal["example_validation"]] = Field(
         description="Processing mode: 'train_preparation' prepares train/validation datasets for training, 'example_validation' validates example data for PR submission."
     )
+    split: Optional[Union[Literal["train"], Literal["validation"], Literal["benchmark"]]] = Field(
+        default=None,
+        description=(
+            "Prepare only the datasets of this type in 'train_preparation' mode, e.g. the split `gym eval run "
+            "--split` dispatches. Unset prepares every train, validation and benchmark dataset."
+        ),
+    )
     should_download: bool = Field(
         default=False,
         description="Whether to automatically download missing datasets from remote registries (default: False).",
@@ -145,7 +152,9 @@ class TrainDataProcessorConfig(BaseNeMoGymCLIConfig):
     @property
     def in_scope_dataset_types(self) -> List[DatasetType]:
         if self.mode == "train_preparation":
-            return ["train", "validation", "benchmark"]
+            # A run that dispatches one split reads only that split's collated file, so the other splits are
+            # neither downloaded nor checked against their committed metrics.
+            return [self.split] if self.split is not None else ["train", "validation", "benchmark"]
         elif self.mode == "example_validation":
             return ["example"]
         else:
