@@ -52,6 +52,7 @@ from nemo_gym.agents.agent_activation_types import (
 )
 from nemo_gym.agents.agent_outcome import (
     AGENT_OUTCOME_METADATA_KEY,
+    LIMIT_FAILURE_KINDS,
     AgentOutcome,
     policy_timeout_failure,
     reject_configuration_refusal,
@@ -128,7 +129,12 @@ from nemo_gym.server_runtime.base_resources_server import (
     BaseRunRequest,
     BaseVerifyResponse,
 )
-from nemo_gym.server_runtime.base_server import BaseRunServerInstanceConfig, BaseServer, SimpleServer
+from nemo_gym.server_runtime.base_server import (
+    BaseRunServerInstanceConfig,
+    BaseServer,
+    SimpleServer,
+    uses_run_session_secret,
+)
 from nemo_gym.server_runtime.request_handling.model_sampling import ModelSamplingContextMiddleware
 from nemo_gym.server_runtime.request_handling.session_routing import SessionKind, SessionOwners
 from nemo_gym.server_runtime.tool_access import ToolAccess
@@ -826,7 +832,8 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         """How this instance takes part in checkpoints; the class's ``checkpoint_mode`` unless an override knows better.
 
         Status, discovery and seed replies report it. An agent whose capture depends on its configuration,
-        such as on a sandbox provider that can snapshot, overrides it.
+        such as on a sandbox provider that can snapshot, overrides it. An agent that signs its sessions with the run's
+        secret takes part as ``restart_only`` whatever this returns (``setup_agent_checkpoint``).
         """
         return self.checkpoint_mode
 
@@ -856,6 +863,15 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         mode = self.checkpoint_mode_in_effect()
         if mode not in _AGENT_CHECKPOINT_MODES:
             raise ValueError(f"{type(self).__name__}.checkpoint_mode_in_effect() returned {mode!r}")
+        if mode != "restart_only" and uses_run_session_secret(self):
+            # A restart replaces the run's secret, so the cookie a restored session arrives with would not decode.
+            LOG.warning(
+                "%s signs its sessions with the run's secret, which a restart replaces, so it takes part in "
+                "checkpoints as restart_only, not %s",
+                self.config.name,
+                mode,
+            )
+            mode = "restart_only"
         if mode == "restart_only":
             # Fail closed: in-flight work is reported as restarts,
             # which never hold up a checkpoint and start over after a crash.
@@ -968,6 +984,20 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         accesses = {access.name: access for access in self.config.tool_accesses}
         accesses.update((access.name, access) for access in request.tool_accesses)
         return list(accesses.values())
+
+    def run_token_routes(self) -> frozenset[str]:
+        """The run, agent session and stop routes, which only the run's own servers and clients call (``SimpleServer``).
+
+        ``/v1/responses`` and an agent's own routes are not among them: code in a sandbox may call them.
+        """
+        return super().run_token_routes() | {
+            "/run",
+            "/aggregate_metrics",
+            "/v1/agent_sessions",
+            "/v1/agent_sessions/close",
+            "/v1/agent_sessions/capabilities",
+            "/rollouts/{rollout_id}/stop",
+        }
 
     def setup_webserver(self) -> FastAPI:
         app = FastAPI(lifespan=self._drain_sessions_on_shutdown)
@@ -1739,14 +1769,30 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
     def report_outcome(self, response: NeMoGymResponse, native_result: Mapping[str, Any]) -> NeMoGymResponse:
         """Attach validated evidence through the existing string-valued response metadata.
 
+        A failed response reports its cause. An incomplete response reports only the limit that ended the run
+        (``LIMIT_FAILURE_KINDS``), so a reader of the results finds it in the same place whether the harness calls
+        such a run incomplete or failed.
+
         On a run that sets ``forward_configuration_refusals`` (a task-folder run of a harness that reports such a
         refusal), an HTTP 400 whose message says the run's own settings are invalid, such as an output limit above the
         model's cap, is reported as ``model_request_rejected`` (see ``reject_configuration_refusal``). When the reply
         carries the Model Server's ``failure_report``, the rejection is selected there too, caused by that 400.
         """
-        if response.status != "failed":
+        if response.status not in ("failed", "incomplete"):
             return response
         outcome = AgentOutcome.model_validate(self.classify_outcome(native_result))
+        if response.status == "incomplete":
+            # An incomplete response names only the limit that ended the run; any other cause belongs to a failure.
+            if outcome.failure_kind not in LIMIT_FAILURE_KINDS:
+                return response
+            return response.model_copy(
+                update={
+                    "metadata": {
+                        **(response.metadata or {}),
+                        AGENT_OUTCOME_METADATA_KEY: outcome.model_dump_json(exclude_none=True),
+                    }
+                }
+            )
         update: dict[str, Any] = {}
         if self._configuration_refusals_forwarded():
             # ``model_copy(update=...)`` keeps an ``error`` given as a dict unvalidated.

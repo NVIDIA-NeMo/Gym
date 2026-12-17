@@ -134,6 +134,21 @@ gym eval run --benchmark aci_bench --config model.yaml \
 
 Here `model.yaml` configures the policy model; the README's [Run](https://github.com/NVIDIA-NeMo/Gym/blob/main/benchmarks/aci_bench/README.md#run) section has the full setup. The headline aggregate metric is `mean/jury_score` on MedHELM's 1–5 scale; `mean/reward` is the bounded Gym reward, `(jury_score - 1) / 4`. Sampling follows MedHELM (temperature 0, 768 output tokens); a model that reasons before it answers needs `--max-output-tokens 4000`. Rows whose judges fail are masked and can be graded again with `gym eval reverify --judge-failed-only`; report `empty_answer_rate`, `mean/answer_truncated` and the number of masked rows with every score.
 
+## Synthetic Hospital summarization
+
+[Synthetic Hospital whole-patient summarization](https://github.com/NVIDIA-NeMo/Gym/blob/main/benchmarks/synthetic_hospital_summarization/README.md) (`benchmarks/synthetic_hospital_summarization`) asks the policy model to summarize a synthetic longitudinal patient chart, following the whole-patient summarization task of [Synthetic Hospital](https://github.com/sparkcpark/synthetic_hospital) v1.3 as its authors ran it: the 200 patients of the public split, the prompts of the source's `structured` strategy, whose hint names up to ten of the patient's key findings, and a deterministic score, the share of the task's must-include findings that the summary mentions. It is an experimental integration. The README's [measurement contract](https://github.com/NVIDIA-NeMo/Gym/blob/main/benchmarks/synthetic_hospital_summarization/README.md#measurement-contract) gives the dataset provenance, scoring, run conditions and the differences from the source.
+
+The verifier calls no model, so a run needs no judge credentials. Preparation downloads the released database (92 MB) from the source repository at a pinned commit and checks its SHA-256; a job without access to that host can run on a copy staged at the path the README names.
+
+```bash
+gym eval prepare --benchmark synthetic_hospital_summarization
+
+gym eval run --benchmark synthetic_hospital_summarization --config model.yaml \
+  --split benchmark --output results/synthetic_hospital_summarization/rollouts.jsonl
+```
+
+Here `model.yaml` configures the policy model; the README's [Run](https://github.com/NVIDIA-NeMo/Gym/blob/main/benchmarks/synthetic_hospital_summarization/README.md#run) section has the full setup. The headline aggregate metric is `mean/finding_recall`, which is also the reward; the source's paper reports this figure as finding-level F1, and it is a recall. Sampling follows the source (temperature 0, 16,384 output tokens). The matcher is lexical and the hint names four in ten of the scored findings: an answer that only repeats the hint scores 0.414, and a longer summary mentions more findings. Report `mean/summary_words`, `empty_answer_rate` and `mean/answer_truncated` with every score.
+
 ## NL2RepoBench
 
 [NL2RepoBench](https://github.com/multimodal-art-projection/NL2RepoBench) is an experimental integration of a
@@ -320,6 +335,47 @@ Contribution checklist for adding a new benchmark to Gym.
 
 </Cards>
 
+## LongFact
+
+LongFact measures factuality in long-form answers. The benchmark prepares all
+2,280 upstream prompts and includes a separate 200-prompt stress set. Configure
+a policy model, an evaluator model and a retrieval backend (Tantivy, Milvus or
+Tavily) before running. Hosted evaluators need their endpoint, API key and model
+identity; Tavily needs its API key except when replaying an existing cache.
+Milvus also needs the optional component dependencies selected by
+`'+config_paths=[benchmarks/longfact/milvus.yaml]'`.
+
+The prompts retain their upstream training-contamination canary and are held
+out for evaluation. The verifier does not deduplicate extracted claims, so
+repetition can inflate F1@100; this reward is unsuitable for RL training.
+
+```bash
+gym eval prepare --benchmark longfact
+gym eval run --benchmark longfact --model-type vllm_model \
+  --model "$POLICY_MODEL" --model-url "$POLICY_BASE_URL" \
+  --model-api-key "$POLICY_API_KEY" --split benchmark \
+  --output results/longfact/rollouts.jsonl
+```
+
+The stress set uses a running server rather than end-to-end serving:
+
+```bash
+gym env start --benchmark longfact --model-type vllm_model \
+  --model "$POLICY_MODEL" --model-url "$POLICY_BASE_URL" \
+  --model-api-key "$POLICY_API_KEY"
+# In another terminal, after the servers are ready:
+gym eval run --no-serve --agent longfact_longfact_simple_agent \
+  --input benchmarks/longfact/data/hard200.jsonl \
+  --output results/longfact-hard200/rollouts.jsonl
+```
+
+The verifier reports SAFE-style F1@100 and claim diagnostics. The optional
+GPT-5 system-card grading mode uses batched fact checks and reports error and
+unsure rates. Neither mode is the official SAFE harness, and the card adaptation
+plans retrieval once rather than browsing iteratively, so its scores are not
+validated as equivalent to the published scores. See the
+[LongFact benchmark guide](https://github.com/NVIDIA-NeMo/Gym/blob/main/benchmarks/longfact/README.md)
+for evaluator and retrieval setup, grading modes and comparability limits.
 
 ## Experimental skill-opening benchmark
 

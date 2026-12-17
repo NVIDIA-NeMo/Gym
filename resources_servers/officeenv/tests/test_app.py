@@ -21,6 +21,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
+from omegaconf import DictConfig
 from pydantic import ValidationError
 
 
@@ -34,6 +35,7 @@ from officeenv.emit import gym_row
 
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
 from nemo_gym.core import SESSION_LOST, EpisodeId, NeMoGymResponse, TaskId
+from nemo_gym.core.run_token import RUN_TOKEN_ENV, RUN_TOKEN_HEADER
 from nemo_gym.server_runtime import (
     NEMO_GYM_MCP_SESSION_TOKEN_HEADER,
     ResourcesSeedSessionRequest,
@@ -226,6 +228,25 @@ def test_the_task_state_of_a_session_the_server_does_not_hold_is_refused(client:
     client.post("/close_session", json=close_body(seed), cookies=seeded.cookies)
     assert client.get("/task_state", cookies=seeded.cookies).status_code == 404
     assert client.get("/task_state").status_code == 404
+
+
+def test_a_run_that_requires_its_token_guards_the_task_state_routes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the Environment Server reads the task state and releases a held task end. With the run's token required,
+    a session's cookie, which a harness's code may hold, does neither, and still reaches the tools."""
+    monkeypatch.setenv(RUN_TOKEN_ENV, "the-run-token")
+    server = make_server()
+    app = server.setup_webserver()
+    maybe_auto_expose(server, app)
+    guarded = server.setup_run_token_check(app, DictConfig({"require_run_token": True}))
+    assert {"/task_state", "/task_state/release"} <= set(guarded)
+
+    client = TestClient(app, cookies=StatelessCookieJar())
+    token = {RUN_TOKEN_HEADER: "the-run-token"}
+    seeded = client.post("/seed_session", json=gym_row(DONE_SPEC, PROMPT), headers=token)
+    assert client.get("/task_state", cookies=seeded.cookies).status_code == 401
+    assert client.post("/task_state/release", cookies=seeded.cookies).status_code == 401
+    assert client.get("/task_state", cookies=seeded.cookies, headers=token).json() == {"task_ended": False}
+    assert client.post("/slack_post_message", json=POST, cookies=seeded.cookies).status_code == 200
 
 
 def test_the_task_state_is_published_when_the_whole_call_is_over() -> None:

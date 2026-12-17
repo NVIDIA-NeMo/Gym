@@ -504,11 +504,15 @@ def test_the_runtime_holds_every_distribution_the_loop_imports() -> None:
 
     assert not imported & {"numpy", "pandas", "scipy", "pyarrow"}
     covered: set[str] = set()
-    pending = [Requirement(line).name.lower() for line in sandbox_module.RUNTIME_REQUIREMENTS]
+    visited: set[tuple[str, frozenset[str]]] = set()
+    pending = [Requirement(line) for line in sandbox_module.RUNTIME_REQUIREMENTS]
     while pending:
-        name = pending.pop()
-        if name in covered:
+        requested = pending.pop()
+        name = requested.name.lower().replace("_", "-")
+        key = (name, frozenset(requested.extras))
+        if key in visited:
             continue
+        visited.add(key)
         covered.add(name)
         try:
             requirements = importlib.metadata.requires(name) or []
@@ -516,8 +520,10 @@ def test_the_runtime_holds_every_distribution_the_loop_imports() -> None:
             continue
         for line in requirements:
             requirement = Requirement(line)
-            if requirement.marker is None or requirement.marker.evaluate({"extra": ""}):
-                pending.append(requirement.name.lower().replace("_", "-"))
+            if requirement.marker is None or any(
+                requirement.marker.evaluate({"extra": extra}) for extra in requested.extras or {""}
+            ):
+                pending.append(requirement)
     assert imported <= covered, sorted(imported - covered)
 
 

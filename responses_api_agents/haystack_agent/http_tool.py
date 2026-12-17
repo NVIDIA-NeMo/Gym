@@ -66,6 +66,8 @@ class HTTPTool(Tool):
             url_path=f"/{self.name}",
             json=arguments,
             cookies=state.resources_server_cookies,
+            # The request's tools name this path: without the run's token it reaches no route that requires it.
+            send_run_token=False,
         )
         await raise_for_status(response)
         state.resources_server_cookies = {**(state.resources_server_cookies or {}), **response.cookies}

@@ -1,0 +1,30 @@
+# Prepare the unified v0.3 train.jsonl, then collate both agents' datasets.
+# For a local export, append --source-dir /path/to/release to the first command.
+# uv run --locked --project resources_servers/synclaw python -m benchmarks.litmus-bench.prepare --train
+# gym dataset collate --config benchmarks/litmus-bench/config_train.yaml --mode train_preparation --output-dir data/litmus-bench
+#
+# To prepare only litmus-direct_train.jsonl without BioNeMo-SynClaw, run the command below.
+# This config still collates both datasets.
+# python -m benchmarks.litmus-bench.prepare --train --direct-only
+config_paths:
+  - resources_servers/litmus_agent/configs/litmus_agent.yaml
+  - resources_servers/synclaw/configs/synclaw.yaml
+  - responses_api_agents/synclaw_agent/configs/synclaw_agent.yaml
+
+litmus_agent_agent:
+  responses_api_agents:
+    simple_agent:
+      datasets:
+        - name: litmus-direct
+          type: train
+          jsonl_fpath: benchmarks/litmus-bench/data/litmus-direct_train.jsonl
+          license: CC-BY-SA-4.0 AND LicenseRef-OpenMDW-1.1
+
+synclaw_agent:
+  responses_api_agents:
+    synclaw_agent:
+      datasets:
+        - name: litmus-tier7
+          type: train
+          jsonl_fpath: benchmarks/litmus-bench/data/litmus-tier7_train.jsonl
+          license: CC BY-SA 4.0

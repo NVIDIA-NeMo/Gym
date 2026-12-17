@@ -1,8 +1,9 @@
 # OfficeEnv's sandboxed episodes (configs/officeenv_sandbox_episodes.yaml) for OpenCode, on rows whose apps are
 # commands (`cli`: sandbox/prepare_rows.py --exposure cli). OpenCode borrows each episode's sandbox, and these episodes
 # grant it no MCP tools. Compose and run as configs/officeenv_sandbox.yaml shows, with this config and
-# `--agent officeenv_sandbox_opencode_agent`. OpenCode installs its release in each sandbox at session start (from
-# GitHub) and its plugin dependencies at every start (from the npm registry), so its sandboxes need the internet.
+# `--agent officeenv_sandbox_opencode_agent`; the Environment Server ends OpenCode's run once the task has ended, as
+# Pi's. OpenCode installs its release in each sandbox at session start (from GitHub) and its plugin dependencies at
+# every start (from the npm registry), so its sandboxes need the internet.
 config_paths:
   - resources_servers/officeenv_sandbox/configs/officeenv_sandbox_episodes.yaml
   - responses_api_agents/opencode_agent/configs/opencode_agent.yaml
@@ -42,6 +43,8 @@ officeenv_sandbox_opencode_environment_server:
       agent_server:
         name: officeenv_sandbox_opencode_agent
       resources_tool_transports: []
+      # Stop OpenCode's run once its task has ended, as configs/officeenv_sandbox.yaml explains for Pi.
+      end_on_task_state: true
       # No more episodes than OpenCode runs at once, as configs/officeenv_sandbox.yaml explains for Pi.
       max_concurrent_episodes: ${officeenv_sandbox_opencode_agent.responses_api_agents.opencode_agent.concurrency}
       queue_timeout_seconds: 86400
