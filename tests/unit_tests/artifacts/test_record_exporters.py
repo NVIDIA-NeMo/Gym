@@ -109,6 +109,7 @@ def _backend(artifacts: RunArtifacts, **overrides: Any) -> RecordingBackend:
 
 def test_flatten_aggregate_metrics_keeps_primitives_under_agent_prefixes() -> None:
     counts = {"looping/completed_total": 10, "looping/assessed_total": 8, "looping/flagged_total": 4}
+    counts.update({"looping/unknown_total": 2, "looping/output_limit/assessed_total": 3})
     entry = {
         "agent_ref": {"name": "looping"},
         "agent_metrics": {**counts, "looping/rate": 0.5, "looping/coverage": 0.8, "completed_total": 12},

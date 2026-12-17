@@ -272,6 +272,7 @@ class NeMoGymSummary(Summary):
 
 class NeMoGymResponseReasoningItem(BaseModel):
     id: str
+    ng_harness_generated_output: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
     # Override the Iterable to avoid lazy iterators in Pydantic validation.
     summary: List[NeMoGymSummary]
     type: Literal["reasoning"] = "reasoning"
@@ -345,6 +346,7 @@ NeMoGymContent: TypeAlias = Union[NeMoGymResponseOutputText, NeMoGymResponseOutp
 
 class NeMoGymResponseOutputMessage(BaseModel):
     id: str
+    ng_harness_generated_output: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
     # Override the Iterable to avoid lazy iterators in Pydantic validation.
     content: List[NeMoGymContent]
     role: Literal["assistant"] = "assistant"
@@ -964,6 +966,15 @@ NeMoGymResponseInput: TypeAlias = List[NeMoGymResponseInputItem]
 
 def _normalize_output_item_for_replay(item: Any) -> Any:
     """Convert a provider output item for request replay."""
+    # The harness marker is local assessment evidence. Never replay it to the model provider.
+    if (
+        isinstance(item, (NeMoGymResponseOutputMessage, NeMoGymResponseReasoningItem))
+        and item.ng_harness_generated_output
+    ):
+        return item.model_copy(update={"ng_harness_generated_output": False})
+    if isinstance(item, dict) and "ng_harness_generated_output" in item:
+        item = item.copy()
+        item.pop("ng_harness_generated_output")
     if isinstance(item, BaseModel):
         # Only these two need rewriting; dumping any other typed item without its unset defaults drops its
         # type and role tags, and the bare remainder validates as a different item.

@@ -881,6 +881,7 @@ class TestRolloutCollection:
         saved = [orjson.loads(line) for line in Path(config.output_jsonl_fpath).read_bytes().splitlines()]
         assert len(saved) == 8
         assert all(row["is_looping"] is True for row in saved)
+        assert all(row["_ng_looping_stop"] == "other" for row in saved)
         assert all(row["reward"] == 1.0 and row["response"] == {"output": []} for row in saved)
         stats = orjson.loads((tmp_path / "output_looping_assessment.json").read_bytes())
         assert stats["looping/attempted_total"] == stats["looping/assessed_total"] == 8
@@ -934,7 +935,8 @@ class TestRolloutCollection:
         install_fake_server_client(
             monkeypatch, AsyncMock(return_value=FakeResponse(200, response)), agent_names=("agent",)
         )
-        assessor = SimpleNamespace(assess=AsyncMock(side_effect=lambda value: True if value else None))
+        assessor = module.LoopingAssessor()
+        monkeypatch.setattr(assessor, "assess", AsyncMock(side_effect=lambda value: True if value else None))
         row = {
             AGENT_REF_KEY_NAME: {"name": "agent"},
             ROLLOUT_ID_KEY_NAME: "looping-test",
@@ -948,8 +950,11 @@ class TestRolloutCollection:
         )
         [completed] = [await future for future in completions]
         retained = generation if judge_failed else None
-        assessor.assess.assert_awaited_once_with(retained)
-        assert completed.is_looping is (True if judge_failed else None)
+        if judge_failed:
+            assessor.assess.assert_awaited_once_with(retained)
+        else:
+            assessor.assess.assert_not_awaited()
+        assert completed.looping_fields["is_looping"] is (True if judge_failed else None)
         assert module._collected_outcome(completed, completed.result).record.get("response") == retained
 
     @pytest.mark.parametrize(
@@ -9470,6 +9475,7 @@ class TestRolloutCollection:
             assert written[0][name] == {
                 "mean/reward": 0.5,
                 "looping/completed_total": 3,
+                "looping/unknown_total": 1,
                 "looping/assessed_total": 2,
                 "looping/flagged_total": 1,
                 "looping/rate": 0.5,

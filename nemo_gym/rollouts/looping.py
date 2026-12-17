@@ -16,9 +16,19 @@ from dataclasses import dataclass, field
 from math import ceil
 from typing import Literal
 
-from pydantic import BaseModel, Field, PositiveInt
+from pydantic import BaseModel, Field, PositiveInt, ValidationError
 
+from nemo_gym.agents.agent_outcome import AGENT_OUTCOME_METADATA_KEY, AgentOutcome
+from nemo_gym.core.failure_kinds import (
+    MODEL_CONTEXT_LIMIT,
+    MODEL_OUTPUT_LIMIT,
+    MODEL_REQUEST_ERROR,
+    MODEL_REQUEST_REJECTED,
+)
+from nemo_gym.core.outcome_policy import is_policy_counted_zero
 from nemo_gym.metrics.looping import (
+    LOOPING_EXCLUDED_KEY,
+    LOOPING_STOP_KEY,
     LoopingLimits,
     assess_text,
     collect_response_text,
@@ -144,6 +154,54 @@ class LoopingAssessor:
         self._closed = False
         self.stats = LoopingAssessmentStats()
 
+    async def assess_record(self, record: Mapping[str, object]) -> dict[str, object]:
+        """Return the fields to save with a rollout before its response is stripped for aggregation."""
+        if record.get(LOOPING_EXCLUDED_KEY) or is_policy_counted_zero(record):
+            return {"is_looping": None, LOOPING_EXCLUDED_KEY: True}
+        response = record.get("response")
+        if not isinstance(response, Mapping):
+            return {"is_looping": None, LOOPING_STOP_KEY: "other"}
+        metadata = response.get("metadata")
+        if not isinstance(metadata, Mapping):
+            metadata = {}
+        kind = None
+        raw_outcome = metadata.get(AGENT_OUTCOME_METADATA_KEY)
+        if isinstance(raw_outcome, str):
+            try:
+                kind = AgentOutcome.model_validate_json(raw_outcome).failure_kind
+            except ValidationError:
+                pass
+
+        # A context limit can end a real generation. Exclude only rejections without a generation.
+        metrics = response.get("metrics")
+        if (
+            kind in (MODEL_REQUEST_ERROR, MODEL_REQUEST_REJECTED)
+            or (kind == MODEL_CONTEXT_LIMIT and not response.get("output"))
+            or (isinstance(metrics, Mapping) and isinstance(metrics.get("provider_http_refusal"), Mapping))
+            or metadata.get("ng_no_generation") in (True, "true")
+            or metadata.get("nemo_gym_context_window_exceeded") in (True, "true")
+            or metadata.get("nemo_gym_request_refusal_reason")
+            in ("context_length_exceeded", "invalid_output_token_parameter")
+        ):
+            return {"is_looping": None, LOOPING_EXCLUDED_KEY: True}
+
+        status = response.get("status")
+        details = response.get("incomplete_details")
+        stop = "other"
+        if status == "completed" and not details:
+            stop = "completed"
+        elif kind == MODEL_OUTPUT_LIMIT or (
+            kind is None
+            and status in (None, "incomplete")
+            and isinstance(details, Mapping)
+            and details.get("reason") in ("length", "max_tokens", "max_output_tokens")
+        ):
+            stop = "output_limit"
+            # An explicit null means the original text was lost. Do not assess the verifier's substitute.
+            response = record.get("cutoff_diagnostic_response", response)
+        label = await self.assess(response if isinstance(response, Mapping) else None)
+        return {"is_looping": label, LOOPING_STOP_KEY: stop}
+
     async def assess(self, response: Mapping[str, object] | None) -> bool | None:
         """Return whether episode text has severe repetition, or None when assessment cannot finish."""
         if response is None:
@@ -167,7 +225,7 @@ class LoopingAssessor:
                         record("worker_error")
                         return None
                     chunks = collect_response_text(response, self._limits)
-                    if chunks is None:
+                    if chunks is None or not any(chunk.strip() for chunk in chunks):
                         record("input_unavailable")
                         return None
                     if self._pool is None:

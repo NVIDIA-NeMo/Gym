@@ -17,6 +17,9 @@ from nemo_gym.core.responses_api_types import (
 
 
 LOOPING_EXCLUDED_KEY = "_ng_looping_excluded"
+LOOPING_STOP_KEY = "_ng_looping_stop"
+LOOPING_FIELDS = ("is_looping", LOOPING_EXCLUDED_KEY, LOOPING_STOP_KEY)
+LOOPING_STOPS = ("completed", "output_limit", "other")
 
 
 @dataclass(frozen=True)
@@ -45,6 +48,8 @@ def collect_response_text(response: Mapping[str, object] | None, limits: Looping
     for item in output:
         if not isinstance(item, Mapping):
             return None
+        if item.get("ng_harness_generated_output") is True:
+            continue
         model = NeMoGymResponseReasoningItem if item.get("summary") is not None else NeMoGymResponseOutputMessage
         kind = item.get("type", model.model_fields["type"].default)
         if kind == NeMoGymResponseOutputMessage.model_fields["type"].default:
@@ -169,14 +174,31 @@ def assess_text(chunks: tuple[str, ...], limits: LoopingLimits = LoopingLimits()
     return False
 
 
-def looping_metrics(rows: Iterable[Mapping[str, object]]) -> dict[str, int | float]:
-    """Count selected completed outputs, including masked outputs, before computing ratios.
+def looping_summary(prefix: str, completed: int, assessed: int, flagged: int) -> dict[str, int | float]:
+    """Compute ratios from pooled counts, omitting ratios without a denominator."""
+    result: dict[str, int | float] = {
+        f"{prefix}/completed_total": completed,
+        f"{prefix}/assessed_total": assessed,
+        f"{prefix}/flagged_total": flagged,
+        f"{prefix}/unknown_total": completed - assessed,
+    }
+    if completed:
+        result[f"{prefix}/coverage"] = assessed / completed
+    if assessed:
+        result[f"{prefix}/rate"] = flagged / assessed
+    return result
 
-    Failed and imputed benchmark zeros have no completed output and are excluded. Saved
-    completed outputs without an assessment contribute to coverage's denominator only.
+
+def looping_metrics(rows: Iterable[Mapping[str, object]]) -> dict[str, int | float]:
+    """Count eligible outputs, including masked outputs, before computing ratios.
+
+    Keep unassessed outputs in coverage. Older records lack stop metadata, so
+    only report a breakdown when the input includes a recorded stop category.
     """
-    completed = assessed = flagged = 0
-    enabled = False
+    completed: Counter[str] = Counter()
+    assessed: Counter[str] = Counter()
+    flagged: Counter[str] = Counter()
+    enabled = by_stop = False
     for row in rows:
         enabled |= "is_looping" in row
         if (
@@ -186,20 +208,19 @@ def looping_metrics(rows: Iterable[Mapping[str, object]]) -> dict[str, int | flo
             or row.get("_ng_failure_class") is not None
         ):
             continue
-        completed += 1
+        by_stop |= LOOPING_STOP_KEY in row
+        stop = row.get(LOOPING_STOP_KEY)
+        if not isinstance(stop, str) or stop not in LOOPING_STOPS:
+            stop = "other"
+        completed[stop] += 1
         value = row.get("is_looping")
         if type(value) is bool:
-            assessed += 1
-            flagged += value
+            assessed[stop] += 1
+            flagged[stop] += value
     if not enabled:
         return {}
-    result = {
-        "looping/completed_total": completed,
-        "looping/assessed_total": assessed,
-        "looping/flagged_total": flagged,
-    }
-    if completed:
-        result["looping/coverage"] = assessed / completed
-    if assessed:
-        result["looping/rate"] = flagged / assessed
+    result = looping_summary("looping", completed.total(), assessed.total(), flagged.total())
+    if by_stop:
+        for stop in LOOPING_STOPS:
+            result.update(looping_summary(f"looping/{stop}", completed[stop], assessed[stop], flagged[stop]))
     return result

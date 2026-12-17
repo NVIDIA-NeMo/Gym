@@ -866,7 +866,7 @@ class _CompletedRollout:
     failure_report: Optional[FailureReport] = None
     # A failed `/run` with route_failures_to_sidecar off: the writer keeps evidence of it, then raises this error.
     run_error: Optional[BaseException] = None
-    is_looping: bool | None = None
+    looping_fields: dict[str, object] | None = None
     # The failure a failed `/run` reply selected in the report it forwarded; Collection's own failure is the saved one.
     reply_failure_id: str | None = None
 
@@ -3400,6 +3400,7 @@ def _counted_failure_row(row: Dict[str, Any]) -> Dict[str, Any]:
 _AGGREGATION_DROPPED_KEYS = frozenset(
     {
         "response",
+        "cutoff_diagnostic_response",
         "responses_create_params",
         NG_AGENT_OBSERVATIONS_KEY,
         "ng_model_call_capture",
@@ -5253,8 +5254,8 @@ executions → not run again (left to recovery)
 
                 _record_policy_model_server(result, global_config, self._agent_name_for_row(row, global_config))
 
-                if looping_assessor is not None:
-                    result["is_looping"] = completed.is_looping
+                if completed.looping_fields is not None:
+                    result.update(completed.looping_fields)
 
                 # Fold this rollout's captured model calls into its record (uniform across agents; no-op
                 # when capture is off), project ng_trajectory and assemble ng_perf. Never alters the
@@ -6734,13 +6735,9 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
             result = completed.result
             if isinstance(result, dict) and result.get(NG_DISPATCH_DRAINED_KEY):
                 return completed
-            response = None
-            if isinstance(result, dict):
-                response = result.get("response")
-            else:
-                response = completed.verification_response
             if looping_assessor is not None:
-                completed = replace(completed, is_looping=await looping_assessor.assess(response))
+                record = result if isinstance(result, dict) else {"response": completed.verification_response}
+                completed = replace(completed, looping_fields=await looping_assessor.assess_record(record))
             return completed
 
         post = assessed_post if looping_assessor is not None else _post_subroutine
