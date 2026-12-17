@@ -20,7 +20,8 @@ WORKDIR /app
 RUN chown node:node /app
 USER node
 
-# overrides: motion-dom/motion-utils keep motion's internals in lockstep; sharp is pinned to 0.35.6 so the
+# overrides: motion-dom/motion-utils keep motion's internals at its own version (the lock guard test checks they
+# match); sharp is pinned to 0.35.6 so the
 # copies colorthief and ndarray-pixels pull in (both still declare ^0.33) match next's. Drop it once they
 # require >=0.35, and move it with any next bump that wants a newer sharp.
 # dompurify and cross-spawn are caret floors for transitive dependencies (pulled in by jspdf and cross-env).

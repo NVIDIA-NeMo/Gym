@@ -20,6 +20,9 @@ WORKDIR /app
 RUN chown node:node /app
 USER node
 
+# overrides: motion-dom/motion-utils keep framer-motion's internals at its own version (the lock guard test checks
+# they match). dompurify, cross-spawn and websocket-driver are caret floors for transitive dependencies (pulled in
+# by jspdf, cross-env and faye-websocket); drop each once its parent requires that version.
 COPY --chown=node:node <<'EOF' /app/package.json
 {
   "name": "ui-vite",
