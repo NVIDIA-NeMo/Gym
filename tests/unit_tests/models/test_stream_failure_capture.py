@@ -1,10 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Model-call capture saves a failure after the keepalive events of a Messages stream as it saves it before them.
+"""Model-call capture saves a failure after the keepalive events of a stream as it saves it before them.
 
-With ``stream_keepalive_s`` a streamed ``/v1/messages`` request has sent its HTTP status 200 before its backend
-call ends, so a later failure reaches the client as a terminal event. The saved call then has the category, the
-server fault, the status of the backend and the failure events of a call that failed before the stream opened.
+A streaming route with keepalive events has sent its HTTP status 200 before its backend call ends, so a later
+failure reaches the client as a terminal event. The saved call then has the category, the server fault, the
+status of the backend and the failure events of a call that failed before the stream opened.
 """
 
 import asyncio
@@ -14,7 +14,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from aiohttp import ClientResponseError
-from fastapi import Body, FastAPI, HTTPException
+from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 
 from nemo_gym.client.server_client import ServerClient
@@ -22,7 +22,13 @@ from nemo_gym.core.failure_kinds import FailureClass, FailureClassificationConfi
 from nemo_gym.core.failure_records import FailureBoundary
 from nemo_gym.core.failure_transport import FailureReportRow, observe_failure, report_for_current_request
 from nemo_gym.core.typed_exceptions import NgFailureEvent
-from nemo_gym.models.base_responses_api_model import BaseResponsesAPIModelConfig, SimpleResponsesAPIModel
+from nemo_gym.models.base_responses_api_model import (
+    PROPAGATED_REFUSAL_CODE_ATTRIBUTE,
+    BaseResponsesAPIModelConfig,
+    SimpleResponsesAPIModel,
+)
+from nemo_gym.models.model_call_capture import start_model_execution
+from nemo_gym.models.token_capture.records import CONTEXT_LENGTH_EXCEEDED_ERROR_CODE
 from nemo_gym.rollouts.model_calls import merge_model_call_capture_into_record
 from nemo_gym.rollouts.rollout_recovery import (
     captured_model_calls,
@@ -42,7 +48,12 @@ _FIRST_INTERVAL_S = 30.0
 _ROLLOUT_ID = "0-0"
 _REQUESTS = {
     "messages": ("/v1/messages", {"stream": True, "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]}),
+    "responses": ("/v1/responses", {"stream": True, "input": [{"role": "user", "content": "hi"}]}),
+    "chat": ("/v1/chat/completions", {"stream": True, "messages": [{"role": "user", "content": "hi"}]}),
 }
+# The Responses route reports a failure without an HTTP status in a stream before its stream opens too, so capture
+# saves these alike at any time: as ``upstream_error``, a server fault, with no selected failure.
+_UNNOTED_ON_RESPONSES = ("timeout", "typed")
 
 
 def _model_failure(reason: str, event_id: str, status: int = 503) -> NgFailureEvent:
@@ -73,6 +84,13 @@ def _client_error(status: int) -> ClientResponseError:
     return error
 
 
+def _refusal() -> ClientResponseError:
+    """The model client's error for a request that the backend refused, marked as one that the server propagates."""
+    error = _client_error(400)
+    setattr(error, PROPAGATED_REFUSAL_CODE_ATTRIBUTE, CONTEXT_LENGTH_EXCEEDED_ERROR_CODE)
+    return error
+
+
 def _typed_failure() -> NgFailureEvent:
     """A failure of the model boundary with one cause."""
     failure = _model_failure("request failed", "final")
@@ -85,6 +103,7 @@ _FAILURES = {
     "422": lambda: _upstream_error(422),
     "429": lambda: _upstream_error(429),
     "client 422": lambda: _client_error(422),
+    "refusal": _refusal,
     "timeout": lambda: TimeoutError("the backend did not answer"),
     "typed": _typed_failure,
     "http 409": lambda: HTTPException(status_code=409, detail="refused"),
@@ -126,6 +145,7 @@ def _served_app(server: SimpleResponsesAPIModel) -> FastAPI:
 
 def _saved_row(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     route: str,
     failure: str,
     *,
@@ -140,6 +160,8 @@ def _saved_row(
     """
     capture_dir = tmp_path / f"{route}-{failure}-{keepalive}-{after_keepalive}"
     interval = _KEEPALIVE_S if after_keepalive else _FIRST_INTERVAL_S
+    # The chat route always sends keepalive comments; its interval is a module constant.
+    monkeypatch.setattr("nemo_gym.models.base_responses_api_model._CHAT_KEEPALIVE_SECONDS", interval)
     settings = {"stream_keepalive_s": interval} if keepalive else {}
     global_config = {"observability_enabled": True, "model_call_capture_dir": str(capture_dir)}
     server = _FailingModel(
@@ -183,6 +205,7 @@ def _saved_failure(row: dict) -> dict:
         ("422", "client_error", False, 422, None),
         ("429", "rate_limit", False, 429, None),
         ("client 422", "client_error", False, 422, "attempt"),
+        ("refusal", "client_error", False, 400, "attempt"),
         ("timeout", "timeout", False, None, None),
         ("typed", "exception", True, None, "final"),
     ],
@@ -190,6 +213,7 @@ def _saved_failure(row: dict) -> dict:
 @pytest.mark.parametrize("route", list(_REQUESTS))
 def test_a_failure_is_saved_alike_before_and_after_a_keepalive_event(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     route: str,
     failure: str,
     category: str,
@@ -197,8 +221,12 @@ def test_a_failure_is_saved_alike_before_and_after_a_keepalive_event(
     backend_status: int | None,
     failure_id: str | None,
 ) -> None:
-    early = [_saved_row(tmp_path, route, failure, keepalive=keepalive) for keepalive in (False, True)]
-    late = _saved_row(tmp_path, route, failure, keepalive=True, after_keepalive=True)
+    if route == "responses" and failure in _UNNOTED_ON_RESPONSES:
+        category, server_fault, backend_status, failure_id = "upstream_error", True, None, None
+    # The chat route has no setting for its keepalive comments, so it has one case before the first of them.
+    before = (False,) if route == "chat" else (False, True)
+    early = [_saved_row(tmp_path, monkeypatch, route, failure, keepalive=keepalive) for keepalive in before]
+    late = _saved_row(tmp_path, monkeypatch, route, failure, keepalive=True, after_keepalive=True)
 
     late_failure = _saved_failure(late)
     for row in early:
@@ -213,15 +241,30 @@ def test_a_failure_is_saved_alike_before_and_after_a_keepalive_event(
     assert _saved_call(late)["failure_report"]["failure_id"] == failure_id
 
 
+@pytest.mark.parametrize("route", list(_REQUESTS))
+def test_a_late_http_error_is_saved_alike_on_a_server_that_does_not_propagate_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    monkeypatch.setattr(_FailingModel, "_should_propagate_upstream_http_error", lambda self, error: False)
+    early = _saved_row(tmp_path, monkeypatch, route, "client 422", keepalive=False)
+    late = _saved_row(tmp_path, monkeypatch, route, "client 422", keepalive=True, after_keepalive=True)
+
+    assert _saved_failure(late) == _saved_failure(early)
+    assert _saved_failure(late)["backend_status"] == 422
+    # The early error passes through capture as an exception, so both calls select the attempt.
+    for row in (early, late):
+        assert _saved_call(row)["failure_report"]["failure_id"] == "attempt"
+
+
 @pytest.mark.parametrize(
     ("status", "category", "server_fault"), [(504, "timeout", True), (409, "client_error", False)]
 )
 @pytest.mark.parametrize("route", list(_REQUESTS))
 def test_a_late_http_exception_keeps_its_category_without_a_status_of_the_backend(
-    tmp_path: Path, route: str, status: int, category: str, server_fault: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, status: int, category: str, server_fault: bool
 ) -> None:
-    early = _saved_row(tmp_path, route, f"http {status}", keepalive=False)
-    late = _saved_row(tmp_path, route, f"http {status}", keepalive=True, after_keepalive=True)
+    early = _saved_row(tmp_path, monkeypatch, route, f"http {status}", keepalive=False)
+    late = _saved_row(tmp_path, monkeypatch, route, f"http {status}", keepalive=True, after_keepalive=True)
     early_call, late_call = _saved_call(early), _saved_call(late)
 
     assert late_call["error_category"] == early_call["error_category"] == category
@@ -242,10 +285,29 @@ def test_a_late_http_exception_keeps_its_category_without_a_status_of_the_backen
 
 
 @pytest.mark.parametrize("route", list(_REQUESTS))
-def test_a_late_typed_failure_stays_selected_in_the_saved_call(tmp_path: Path, route: str) -> None:
+def test_a_status_that_the_adapter_noted_is_kept_for_a_late_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    async def noting(self: _FailingModel, request: Request, body=Body()) -> None:
+        # The adapter notes a status of its backend that differs from the status of the failure it then raises.
+        start_model_execution(request, upstream_attempted=True)["upstream_status_code"] = 502
+        await self._fail()
+
+    monkeypatch.setattr(_FailingModel, "responses", noting)
+    monkeypatch.setattr(_FailingModel, "chat_completions", noting)
+    late = _saved_call(_saved_row(tmp_path, monkeypatch, route, "429", keepalive=True, after_keepalive=True))
+
+    assert (late["error_category"], late["upstream_status_code"]) == ("rate_limit", 502)
+
+
+# The Responses route notes no typed failure (``_UNNOTED_ON_RESPONSES``).
+@pytest.mark.parametrize("route", ["messages", "chat"])
+def test_a_late_typed_failure_stays_selected_in_the_saved_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
     episode = NgFailureEvent(boundary="resources_server", failure_kind="judge_failed", failure_reason="judge error")
     episode_fields = FailureReportRow.fields(report_for_current_request(episode))
-    row = _saved_row(tmp_path, route, "typed", keepalive=True, after_keepalive=True, row=episode_fields)
+    row = _saved_row(tmp_path, monkeypatch, route, "typed", keepalive=True, after_keepalive=True, row=episode_fields)
 
     report = ModelCallRecord.model_validate(_saved_call(row)).failure_report
     assert report.failure_id == "final"

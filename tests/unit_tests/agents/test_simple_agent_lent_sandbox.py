@@ -11,7 +11,7 @@ loop is closed and never falls back to the host. The sandbox runtime has its own
 import sys
 from types import ModuleType, SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import urlsplit
 
 import pytest
@@ -223,6 +223,30 @@ async def test_a_seed_whose_servers_the_sandbox_cannot_reach_is_refused_before_b
     with pytest.raises(AgentSeedRejectedError, match=refusal):
         await _agent()._seed_agent_session_state(_seed(sandbox_access=ACCESS, tool_accesses=[grant]))
     assert lent.borrowed == []
+
+
+async def test_a_sidecar_grant_requires_its_sandbox_and_matching_tool_origin(
+    lent: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    grant = {
+        "name": "tools",
+        "kind": "direct_http",
+        "required": True,
+        "sandbox_sidecar": "tools",
+        "base_url": "http://other:8000",
+    }
+    agent = _agent()
+    with pytest.raises(AgentSeedRejectedError, match="requires its lent sandbox"):
+        await agent._seed_agent_session_state(_seed(tool_accesses=[grant]))
+    assert not lent.loops
+
+    sandbox = MagicMock()
+    sandbox.sidecar.return_value.url.return_value = "http://tools:8000"
+    monkeypatch.setattr(f"{APP}.borrow", AsyncMock(return_value=sandbox))
+    with pytest.raises(AgentSeedRejectedError, match="cannot use the tool sidecar.*does not match"):
+        await agent._seed_agent_session_state(_seed(sandbox_access=ACCESS, tool_accesses=[grant]))
+    [loop] = lent.loops
+    assert not loop.installed and loop.closed == 1
 
 
 async def test_a_loop_that_cannot_install_releases_the_sandbox_and_fails_the_seed(lent: SimpleNamespace) -> None:

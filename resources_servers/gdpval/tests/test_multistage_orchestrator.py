@@ -37,6 +37,7 @@ from nemo_gym.config import (
     ROLLOUT_INDEX_KEY_NAME,
     TASK_INDEX_KEY_NAME,
     TASK_SOURCE_KEY_NAME,
+    ConfigError,
 )
 from nemo_gym.core import AGENT_TIMEOUT, maybe_rollout_id_from_run_body
 from nemo_gym.models import CaptureStore
@@ -3817,6 +3818,16 @@ class TestCompletionContract:
 
 
 class TestIntegrationWiring:
+    async def test_looping_assessment_rejected_before_preprocessing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        helper = MagicMock()
+        monkeypatch.setattr("nemo_gym.rollouts.RolloutCollectionHelper", helper)
+        config = SimpleNamespace(assess_looping=True)
+
+        with pytest.raises(ConfigError, match=r"\+\+assess_looping.*\+\+multistage.enabled"):
+            await run_e2e_multistage(config, {"multistage": {"enabled": True}})
+
+        helper.assert_not_called()
+
     async def test_multistage_forwards_one_budget_and_shared_tracker(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -4228,6 +4239,7 @@ class TestCachedDeliverableReuse:
         resume_from_cache: bool = False,
         capture_dir: Optional[Path] = None,
         deliverable_dir: Optional[Path] = None,
+        model_call_payloads: Optional[str] = None,
     ):
         self.inputs_at_dispatch: List[List[int]] = []
         self.judged_deliverables: List[bytes] = []
@@ -4329,6 +4341,8 @@ class TestCachedDeliverableReuse:
         }
         if capture_dir is not None:
             global_config.update(observability_enabled=True, model_call_capture_dir=str(capture_dir))
+        if model_call_payloads is not None:
+            global_config["model_call_payloads"] = model_call_payloads
         verify_app = web.Application()
         verify_app.router.add_post("/verify", verify_endpoint)
         async with TestServer(verify_app) as server:
@@ -4455,6 +4469,33 @@ class TestCachedDeliverableReuse:
         assert calls_by_stage == {0: ["dispatched"], 1: ["seeded"]}
         # The merge waits on the claims file's lock, so it runs off the event loop.
         assert merged_on_loop == [False, False]
+
+    @pytest.mark.parametrize("model_call_payloads", ["reference", "none"])
+    async def test_the_configured_model_call_payloads_reach_the_merge(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model_call_payloads: str
+    ) -> None:
+        """`model_call_payloads` decides what a multistage row keeps of each request, as it does in collection."""
+        capture_dir = tmp_path / "capture"
+        reused_key = {TASK_INDEX_KEY_NAME: 1, ROLLOUT_INDEX_KEY_NAME: 0}
+        CaptureStore(capture_dir).record(maybe_rollout_id_from_run_body(reused_key), _capture_exchange("seeded"))
+        merge = multistage_module.merge_model_call_capture_into_record
+        modes = []
+
+        def observed_merge(*args, **kwargs):
+            modes.append(kwargs.get("model_call_payloads"))
+            return merge(*args, **kwargs)
+
+        monkeypatch.setattr(multistage_module, "merge_model_call_capture_into_record", observed_merge)
+
+        _, _, persisted = await self._run_two_stages(
+            tmp_path, monkeypatch, cached=True, capture_dir=capture_dir, model_call_payloads=model_call_payloads
+        )
+
+        assert modes == [model_call_payloads, model_call_payloads]
+        calls = [call for row in persisted for call in row["ng_model_call_capture"]["calls"]]
+        assert calls and all(call.get("request") is None for call in calls)
+        # `none` keeps no request either, but names each call's capture line, as `reference` does.
+        assert all(("payload_ref" in call) == (model_call_payloads in ("reference", "none")) for call in calls)
 
     @pytest.mark.parametrize("held", [0, 1], ids=["dispatched", "reused"])
     async def test_a_cancel_while_calls_are_joined_still_saves_the_finished_rollout(

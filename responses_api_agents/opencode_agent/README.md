@@ -74,7 +74,8 @@ It requires `resources_server` and refuses sandbox-session `/run` calls.
 New configurations should use the default `app.py` and agent sessions below.
 
 A local run that OpenCode ends with a nonzero exit is reported as a sandbox session reports it. The response is
-`failed`, with the endpoint's HTTP status when OpenCode recorded one; a context overflow leaves it `incomplete`.
+`failed`, with the endpoint's HTTP status when OpenCode recorded one; a context overflow leaves it `incomplete`,
+with the cause `model_context_limit`.
 This entry point verifies only the responses the agent outcome policy grades: an endpoint outage or an unexplained
 exit fails the rollout with HTTP 502 and no reward instead of scoring 0, while a rejected request (400, 413, 422)
 and a context overflow are graded.
@@ -129,6 +130,21 @@ create an agent-owned sandbox; it is destroyed on close. Verifiers that inspect
 task files must use a Resources-owned sandbox. Missing access and provider is an
 error, never a fallback to local execution.
 
+An EnvironmentServer can stop a run in flight with `POST /rollouts/{rollout_id}/stop`,
+as `single_agent_turn` does with `end_on_task_state` once the episode's task has ended.
+The supervisor ends OpenCode as at its time limit, and the reply is built from what
+OpenCode saved, as for a timeout, with `metadata.ng_rollout_stop` recording the stop;
+a stop that says the task has ended (`"completed": true`) answers `status: completed`.
+As at the time limit, a step the stop cut short (at a task's end, the step whose tool
+call ended it) has no stored usage, so the reply has none (see `model_call_usage_unavailable`
+below). A stop before OpenCode saved anything, or before its launch, answers with no output;
+a saved conversation that cannot be copied out of the sandbox fails the capture instead.
+With [partial-rollout checkpoints](#partial-rollout-checkpoints), a launch that a
+checkpoint stopped is not relaunched after a rollout stop: its output is the reply. That
+holds for a stop that arrives once the launch has ended, while the checkpoint holds the
+activation or while the relaunch is prepared or stages its files; such a stop answers
+`"stopped": true`.
+
 `network_access: model_only` limits an agent-owned sandbox's egress to the model
 server's host; `model_and_tools` also allows the host of each MCP grant. Each
 allowed host is open on every port. The OpenSandbox policy is set when the sandbox
@@ -153,11 +169,16 @@ apt-get or apk when running as root; otherwise preinstall it.
 Online installation needs GitHub access, curl, tar, gzip and a Debian or RHEL CA
 bundle, and `sha256sum` for a release whose digests are pinned (`OPENCODE_RELEASE_SHA256` in `runtime.py`: 1.17.11,
 1.19.6, 2.2.7 and 2.3.2), which setup does not install. Missing required packages are installed with apt-get or apk as root;
-non-root images must preinstall them. OpenCode's grep and glob tools need `rg`:
-setup tries apt-get or apk as root and fails if `rg` is still missing, since those
-tools would otherwise fail inside the trajectory with no failure recorded. Preinstall
-it, pin one (see [Owner extensions](#owner-extensions)), or set
-`sandbox_ripgrep_download: true` to let OpenCode download ripgrep on demand, which
+non-root images must preinstall them. OpenCode's grep and glob tools need `rg`, and
+would otherwise fail inside the trajectory with no failure recorded. Setup runs
+`rg --version` on the task `PATH` and keeps a working `rg`. Without one, the agent
+server downloads ripgrep 15.1.0 on its own host (`x86_64` and `aarch64`), checks the
+release archive against its pinned SHA-256, caches it under
+`~/.cache/nemo_gym/opencode/ripgrep`, and uploads the executable, which is then staged
+like a pinned rg (see [Owner extensions](#owner-extensions)); a sandbox without network
+still gets one (`sandbox_ripgrep_upload`, on by default). With the upload off, setup tries
+apt-get or apk as root and fails if `rg` is still missing, unless
+`sandbox_ripgrep_download: true` lets OpenCode download ripgrep on demand, which
 needs GitHub access from the sandbox. Cached matching OpenCode runtimes need no
 runtime download. A pinned binary is never downloaded. Task dependencies are preserved.
 
@@ -193,10 +214,13 @@ Use absolute paths for OpenCode file tools and shell `workdir`; CLI-side tilde r
 its private HOME. The adapter requires a fresh successful-initialization receipt from
 the task environment hook before accepting a gradable result. A missing or invalid
 receipt fails the activation even if the CLI ignored a plugin-loading error.
-`SandboxAccess.env` is forwarded over the sandbox's values, except `OPENCODE_*`,
-`OPENAI_*` and `NEMO_GYM_*` variables and `PWD`, which stays the task workdir. A `HOME`
-or XDG directory in it is the task's, which tool shells get. `SandboxAccess.user` is
-not applied: OpenCode runs as the sandbox's default user.
+`SandboxAccess.env` is forwarded over the sandbox's values, except `PWD`, which stays the
+task workdir. A seed is rejected with HTTP 422, before the agent connects to the sandbox,
+when an entry's name begins with `OPENCODE_`, `OPENAI_` or `NEMO_GYM_` or is not a shell
+variable name, or when its value holds a NUL character: see
+[Check the environment variables of a borrowed sandbox](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#check-the-environment-variables-of-a-borrowed-sandbox).
+A `HOME` or XDG directory in `SandboxAccess.env` is the task's, which tool shells get.
+`SandboxAccess.user` is not applied: OpenCode runs as the sandbox's default user.
 
 The session path accepts one user task, optional system/developer text and
 `instructions`. The user task may include images as base64 data-URI `input_image` parts,
@@ -251,6 +275,9 @@ adapter then omits `tools` and passes `permission` exactly as given.
 Setting `compaction.auto: false` keeps OpenCode from
 summarizing the session and continuing from the summary, in model calls that training cannot join
 to the scored call; a run that fills the context then ends with a context-limit error.
+With automatic compaction on, OpenCode 1 still exits 1 after it compacts away a context overflow and finishes;
+such a run, whose only error events name `ContextOverflowError` and whose last reply after the compaction summary
+finished with `stop`, is classified from its messages rather than failed for its exit code.
 `compaction.reserved` (a positive integer) is the token buffer OpenCode 1 keeps below `context_window`:
 automatic compaction starts after a call whose tokens reach `context_window` minus this buffer. Unset,
 the buffer is the smaller of 20000 and `max_output_tokens`. It moves only that trigger;
@@ -294,6 +321,11 @@ SSE error whose message starts with `HTTP <status>: `. The adapter classifies th
 like an API error, with and without `verify_after_agent_error`: the response is `failed` and states the outcome
 `model_request_error` with that status. The refusal of a request above the context window states no status in its
 message and is not classified this way.
+A turn that OpenCode ended with its own context overflow error (`ContextOverflowError`) is returned `incomplete`,
+without an error, with the cause `model_context_limit` in `metadata.ng_agent_outcome`.
+`SimpleResponsesAPIAgent.report_context_limit` writes that cause: see
+[Report a cause; let the environment decide](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#report-a-cause-let-the-environment-decide).
+The Environment Server verifies an `incomplete` response under every outcome policy.
 For training, enable run-level and agent-level `token_id_capture`: Gym records each call's
 prompt token IDs, generated token IDs and log probabilities at the model server, and a call whose backend returns
 none leaves the capture incomplete. OpenCode’s session store supplies turn and tool evidence. On 1.19.6 and 2.3.2 the
@@ -301,6 +333,16 @@ recorded arrays were checked against the sampler's on single-turn calls; multi-t
 observations use the shared
 `FailureStage` vocabulary: execution is `agent`, while OpenCode’s own setup failure events use `seed`.
 An existing failure stage is preserved when forwarded; scoring and retries belong to the caller’s outcome policy.
+
+An `incomplete` response states `incomplete_details.reason: max_output_tokens` when the last reply ended at the
+output-token limit. With `vllm_model`'s defaults, a request over the context window gets such a reply too: the model
+server answers it with an empty `length` reply, unless `propagate_context_overflow_errors` or token-ID capture with
+`parent_resolution: source_history` makes it forward the engine's refusal. The response of a run that ended at its
+time limit, or on a context overflow that OpenCode reported as an error, has no `incomplete_details`; the root
+invocation of the session's observations names that cause in `error_type`, as `timeout` or `context_limit`. A time
+limit takes precedence over a last reply that ended at the output-token limit. OpenCode 1.17.11, 1.19.6, 2.2.7 and
+2.3.2 record a reply that a content filter ended as an error, so that run fails and its response states no
+`content_filter`. OpenCode 2 also fails a run after its third truncated reply in a row (see [OpenCode 2](#opencode-2)).
 
 For local calls, OpenCode is installed on first use in a shared background-thread
 task, without blocking the event loop. Failed installs can be retried. A configured `repo_dir` is
@@ -333,14 +375,24 @@ benchmark whose Resources server serves its tools over direct HTTP does not pair
 ## Task-container settings
 
 These sandbox-session settings are off by default. They run OpenCode the way a harness started in
-the task container runs it, for benchmarks that grade such a harness. Local calls ignore them. OpenCode 2
+the task container runs it, for benchmarks that grade such a harness. Local calls ignore them except
+`interleaved_reasoning_field` when using a model server. OpenCode 2
 sessions refuse `reasoning_effort`, `interleaved_reasoning_field`, `output_token_policy`,
 `declare_model_limits` and `argv_prompt_quoting`, which set OpenCode 1's provider configuration and launch.
 
 - `reasoning_effort`: sent as chat `reasoning_effort` on every request (the model's `reasoningEffort`
-  option), e.g. `max`.
+  option), e.g. `max`. A task that sets `reasoning_effort` in its `metadata.chat_template_kwargs` (a JSON object as a
+  string, as rows of single-turn environments carry a per-task effort) overrides it for its session, as request
+  `temperature` and `top_p` override sampling. Any other key there is refused (422), as is a task effort in an
+  OpenCode 2 session.
 - `interleaved_reasoning_field`: the assistant-message field that replays each turn's reasoning
-  (default `reasoning_content`; set the field the endpoint reads, e.g. `reasoning`).
+  (default `reasoning_content`; set the field the endpoint reads, e.g. `reasoning`). `null` omits the adapter's
+  default field on supported paths (OpenCode 1 sandbox sessions and local calls through a model server; OpenCode 2
+  sandbox sessions refuse it as noted above). By default (`separate_reasoning_in_chat_replies: false`), Gym's
+  `vllm_model` serves reasoning inline in `content`, so OpenCode replays the field empty; under token capture with
+  `parent_resolution: source_history` that empty field stops each call from chaining to the one before it, so set
+  `null` there. When `separate_reasoning_in_chat_replies: true`, reasoning is served only in `reasoning_content`
+  without inline `<think>`, so setting `null` would drop prior reasoning and break `source_history`.
 - `output_token_policy: remaining_context`: requests carry no `max_tokens`, so the endpoint chooses the
   output budget from the context left (default `fixed`: `max_output_tokens`).
 - `declare_model_limits: false`: the model's size stays unknown to OpenCode, so it compacts only when
@@ -371,6 +423,22 @@ sessions refuse `reasoning_effort`, `interleaved_reasoning_field`, `output_token
   cause (`ng_agent_outcome`) for the Environment Server's outcome policy. Anything else stays an execution
   error and the episode is retried.
 
+## Prompt date
+
+OpenCode 1 writes `Today's date: <date>` into the `<env>` block of its system prompt on every model call. When a
+session runs past midnight, that line changes near the start of the prompt, so the model endpoint can no longer
+reuse its cached prompt prefix (the attention state it computed for the tokens before the change) and recomputes
+the whole conversation. Every session that crosses midnight does so at the same moment.
+
+`cache_prompt_date: true` (sandbox sessions; off by default) stages `cached_date.mjs`, which rewrites that line to
+the first date the session rendered, for every model call of the session, subagents included. Nothing else in the
+system prompt changes, and the date keeps OpenCode's format and the sandbox's time zone, so after midnight the model
+sees that first date. Each activation runs its own OpenCode process, so the plugin saves the date beside itself in
+the session root (`cached-date.txt`), where later activations of a multi-turn session and a relaunch after a
+checkpoint restore read it. A new session, including one that imports an exported session, renders its own date. If
+the date cannot be saved, the process still keeps it for its own calls. OpenCode 2 has no hook that rewrites its
+system prompt, so OpenCode 2 sessions refuse the setting. Local calls ignore it.
+
 ## Configuration compatibility
 
 The shipped YAML now uses `model: ${policy_model_name}`, `thinking: true` (the class
@@ -391,7 +459,9 @@ stricter, single-activation contract described above. The intentional difference
 | `env`, `extra_args`, custom `command` | Applied | Rejected at seed, not silently ignored |
 | Request controls | Existing local compatibility behavior | `temperature` and `top_p` applied with OpenCode 1.17.11 and 1.19.6; `max_output_tokens` (a per-call limit) accepted when at least the configured limit; other controls rejected explicitly |
 
-Both paths honor configured `thinking` and declare interleaved `reasoning_content`.
+Both paths honor configured `thinking`, and both OpenCode 1 sandbox sessions and local
+model-server calls honor `interleaved_reasoning_field` (default `reasoning_content`; `null`
+omits the adapter's default field; OpenCode 2 sandbox sessions refuse non-default values).
 Different prompt placement can affect results; this integration does not establish
 local/session score parity or migrate existing benchmark defaults.
 
@@ -521,8 +591,9 @@ killer's), is a retryable setup error.
 
 | Item | Fields | Where it goes | How to build it |
 | --- | --- | --- | --- |
-| ripgrep | `sandbox_ripgrep_path`, `sandbox_ripgrep_sha256` | `XDG_CACHE_HOME/opencode/bin/rg` in the session's private directories, where OpenCode 1.17.11 and 1.19.6 look after `PATH`; it stays off task shells' `PATH`. Must answer `--version`. Replaces the installer's package install | ripgrep 15.1.0, which OpenCode 1.17.11 and 1.19.6 would download (`ripgrep-15.1.0-<arch>-unknown-linux-musl`) |
+| ripgrep | `sandbox_ripgrep_path`, `sandbox_ripgrep_sha256` | `XDG_CACHE_HOME/opencode/bin/rg` in the session's private directories, where OpenCode 1.17.11 and 1.19.6 look after `PATH`; it stays off task shells' `PATH`. Must answer `--version`. Replaces the installer's package install and the agent server's upload (`sandbox_ripgrep_upload`) | ripgrep 15.1.0, which OpenCode 1.17.11 and 1.19.6 would download (`ripgrep-15.1.0-<arch>-unknown-linux-musl`) |
 | Plugin dependencies | `sandbox_plugin_dependencies_path`, `sandbox_plugin_dependencies_sha256` | Unpacked into `XDG_CONFIG_HOME/opencode` before launch by the sandbox's `tar`, once the agent server has checked a download of the verified copy: members must be files, folders or links that stay inside it, no member path or link target may pass through a link, and none may carry setuid, setgid or sticky bits; npm's `node_modules/.bin` links pass | See below |
+| Plugin dependency packages | `sandbox_plugin_dependency_packages_dir` | Instead of that archive, the npm tarballs that `plugin_dependencies/<version>/packages.sha256` lists for the configured release, each in that folder as `<SHA-256>.tgz`. Each is checked like the archive, may hold only files and folders under one top folder, and unpacks without it at its `node_modules` path, and the release's `package.json` and `package-lock.json` follow. Suits a store that mirrors npm tarballs | See below |
 
 With any plugin configured (the adapter always configures `task_environment.mjs`),
 OpenCode 1 installs `@opencode-ai/plugin` of its own release into its config directory at every start
@@ -805,3 +876,14 @@ activation: `"1"` means no checkpoint or crash caused a relaunch. The session's 
 per launch: `launch`, `reprompted`, `interrupted_tool_calls`, `outcome` (`finished` or `stopped`), `return_code` and
 `paused_s`, the time the activation has spent parked so far. The record of a launch that a restore brought back and the
 activation took over where it was also has `resumed_in_place: true`.
+
+
+### Task-local policy model sidecar
+
+For a borrowed task sandbox, `model_sidecar` serves the policy model from a sidecar of that sandbox, as for
+mini-SWE. OpenCode 1 and OpenCode 2 use the sidecar URL, including the episode's rollout prefix. Local execution is
+rejected. [Sandboxes](../../fern/versions/latest/pages/infrastructure/sandbox/index.mdx#model-server-sidecar) has the
+requirements and an owner and agent example.
+At checkpoints, these sessions use the existing episode restart path instead of restoring the harness in place:
+the sidecar supervisor and its attempt-specific model configuration are not part of OpenCode's exported state.
+MCP grants keep their configured routes and authorization independently of this model route.

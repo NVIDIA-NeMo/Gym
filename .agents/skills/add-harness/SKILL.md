@@ -49,6 +49,7 @@ Before moving on, confirm each of these in the code:
 - [ ] All agent-session state lives in the session, so several workers are safe; anything else overrides `multiple_workers_unsupported_reason()`.
 - [ ] A sandbox failure never falls back to running on the host.
 - [ ] An adapter that creates its own sandbox exposes `network_access` (`inherit`, `model_only`, `model_and_tools`) and passes the spec through `restrict_sandbox_network` before creating it. Settings it cannot enforce raise `AgentSeedRejectedError` (a final 422), and a restricted sandbox gets its runtime by upload or from a preinstalled `sandbox_runtime_dir`. See [Restrict the egress of an owned sandbox](../../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#restrict-the-egress-of-an-owned-sandbox).
+- [ ] The seed passes `sandbox_access` through `check_sandbox_access_env` with the prefixes or names of the harness's own settings, before it creates or connects to a sandbox provider. An adapter that re-binds restored sessions does the same in that hook. The README names the entries that the adapter does not forward. See [Check the environment variables of a borrowed sandbox](../../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#check-the-environment-variables-of-a-borrowed-sandbox).
 - [ ] Controls the harness does not support are rejected or documented, not silently dropped.
 - [ ] The harness's own files (configuration, history, caches) stay out of the task repository. Where the harness has no setting to move them, the README says what it writes under the task's home.
 - [ ] A CLI harness launches through the shared `harness_runner.sh` (`HARNESS_RUNNER_FILE` and `HARNESS_RUNNER_SCRIPT`) with `SandboxCommand(argv=...)`. A Python SDK shim uses an explicit interpreter from an adapter-managed runtime, such as `SandboxPythonRuntime`, rather than the task image's Python. See [Code layout](../../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#code-layout).
@@ -81,6 +82,7 @@ Wire the adapter to the benchmark you named in Step 0 so that the benchmark's ta
 - Existing flat-row configs migrate to `single_agent_turn_legacy`. Name both `resources_server` and `agent_server` in its block.
 - Set `resources_tool_transports` to the grants the adapter consumes, or `[]` when it uses only its own tools.
 - Swapping in another compatible harness must change only agent configuration and wiring. A pairing that needs pair-specific adapter code is a design problem; stop and report it.
+- A harness pairing is a run preset, a config beside the benchmark's config, with no manifest of its own. Add a manifest only when the config changes tasks, scoring, tools or limits, and name it after what it measures, not the harness.
 
 Check the config offline, then start it:
 

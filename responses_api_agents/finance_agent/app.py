@@ -60,6 +60,7 @@ from nemo_gym.core import (
     accumulate_response_usage,
     observe_scored_despite_failure,
 )
+from nemo_gym.models.token_capture import CONTEXT_LENGTH_EXCEEDED_ERROR_CODE
 from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyRequest, BaseVerifyResponse
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 
@@ -93,6 +94,11 @@ _CONTEXT_OVERFLOW_RE = re.compile(
     r"input exceeded the context window",
     re.IGNORECASE,
 )
+# An overflow names itself at the start of an error body, so only this much of one is read.
+_ERROR_BODY_SCAN_CHARS = 8192
+# Gym's vLLM model server sets this on the empty reply it returns for a call whose prompt fills the
+# context window, when it does not propagate the refusal as an error.
+_WINDOW_EXCEEDED_METADATA_KEY = "nemo_gym_context_window_exceeded"
 
 
 def _decoded_object(raw: str) -> Optional[dict]:
@@ -225,6 +231,19 @@ class FinanceAgentConfig(BaseResponsesAPIAgentConfig):
         "errors and retry. Intended for eval only — during training the full "
         "trajectory must be preserved so reward assignment is accurate.",
     )
+    truncate_on_window_cut: bool = Field(
+        default=False,
+        description="With truncate_on_overflow, also recognize an overflow error from its HTTP body, where a model "
+        "server's refusal keeps OpenAI's context_length_exceeded code or the engine's sentence, and treat two "
+        "replies as a context overflow. One is the empty "
+        "reply Gym's vLLM model server returns, marked nemo_gym_context_window_exceeded, when the prompt fills the "
+        "window and the server does not propagate the refusal. The other stopped for length before using the "
+        "request's max_output_tokens: the window had less room left than the budget, and the server shortened the "
+        "reply instead of refusing the call. Such a reply counts when it is the first in a row or longer than the "
+        "one before it, since dropping an exchange gives a reply the window cuts more room. The reply is discarded "
+        "and the turn retried after dropping the oldest exchange. A reply that used its whole budget still ends "
+        "the episode.",
+    )
     continue_if_not_tool_call: bool = Field(
         default=True,
         description="When True (Gym eval default), a turn with assistant text and "
@@ -250,9 +269,55 @@ class FinanceAgent(SimpleResponsesAPIAgent):
     config: FinanceAgentConfig
 
     @staticmethod
-    def _is_context_overflow_error(exc: Exception) -> bool:
-        """True when *exc* indicates the input exceeded the model's context window."""
-        return _CONTEXT_OVERFLOW_RE.search(str(exc)) is not None
+    def _is_context_overflow_error(exc: Exception, *, read_body: bool = False) -> bool:
+        """True when *exc* indicates the input exceeded the model's context window.
+
+        The engine's sentence is looked for in the exception's message. With *read_body*, the model server's
+        HTTP error body is read too: ``raise_for_status`` keeps it on ``response_content``, not in the message.
+        A refusal the model server propagates carries OpenAI's error envelope with the ``context_length_exceeded``
+        code; another engine's refusal is recognised by its sentence. Only the first ``_ERROR_BODY_SCAN_CHARS`` of
+        the message and the body are read then.
+        """
+        if not read_body:
+            return _CONTEXT_OVERFLOW_RE.search(str(exc)) is not None
+        body = getattr(exc, "response_content", None) or b""
+        if isinstance(body, (bytes, bytearray)):
+            body = body[:_ERROR_BODY_SCAN_CHARS].decode(errors="replace")
+        body = str(body)[:_ERROR_BODY_SCAN_CHARS]
+        envelope = _decoded_object(body)
+        error = envelope.get("error") if envelope is not None else None
+        if isinstance(error, dict) and error.get("code") == CONTEXT_LENGTH_EXCEEDED_ERROR_CODE:
+            return True
+        return _CONTEXT_OVERFLOW_RE.search(f"{str(exc)[:_ERROR_BODY_SCAN_CHARS]}\n{body}") is not None
+
+    @staticmethod
+    def _refused_for_length(response: NeMoGymResponse) -> bool:
+        """True for the empty reply Gym's vLLM model server returns when the prompt fills the context window."""
+        return (response.metadata or {}).get(_WINDOW_EXCEEDED_METADATA_KEY) == "true"
+
+    def _window_filled(
+        self,
+        response: NeMoGymResponse,
+        body: NeMoGymResponseCreateParamsNonStreaming,
+        previous_cut: Optional[int],
+    ) -> bool:
+        """True when *response* shows the context window filled, with ``truncate_on_window_cut`` on.
+
+        The empty reply ``_refused_for_length`` recognises always does. A reply that stopped for length before
+        using the request's ``max_output_tokens`` does when it is the first such reply in a row, or when it is
+        longer than the one before it (*previous_cut* output tokens): dropping an exchange gives a reply the
+        window cuts more room, but not one a cap below the budget cuts.
+        """
+        if not (self.config.truncate_on_overflow and self.config.truncate_on_window_cut):
+            return False
+        if self._refused_for_length(response):
+            return True
+        details = response.incomplete_details
+        budget = body.max_output_tokens
+        if details is None or details.reason != "max_output_tokens" or budget is None or response.usage is None:
+            return False
+        output_tokens = response.usage.output_tokens
+        return output_tokens < budget and (previous_cut is None or output_tokens > previous_cut)
 
     @staticmethod
     def _is_model_output(item: Any) -> bool:
@@ -446,6 +511,9 @@ class FinanceAgent(SimpleResponsesAPIAgent):
         started_at = time.monotonic()
         stop_reason = StopReason.ERROR
         error_cause: Optional[ErrorCause] = None
+        truncated_exchanges = 0
+        # Output tokens of the reply last discarded for a full window, while no reply has been kept since.
+        previous_cut: Optional[int] = None
 
         # Check max_steps at the TOP so we never start a turn past the limit.
         while max_steps is None or step < max_steps:
@@ -489,7 +557,8 @@ class FinanceAgent(SimpleResponsesAPIAgent):
                 error_cause = ErrorCause.MODEL_CALL_FAILED
                 break
             except Exception as e:
-                if self.config.truncate_on_overflow and self._is_context_overflow_error(e):
+                overflow = self._is_context_overflow_error(e, read_body=self.config.truncate_on_window_cut)
+                if self.config.truncate_on_overflow and overflow:
                     truncated = self._truncate_oldest_exchange(new_outputs)
                     if len(truncated) < len(new_outputs):
                         logger.info(
@@ -499,20 +568,41 @@ class FinanceAgent(SimpleResponsesAPIAgent):
                             len(truncated),
                         )
                         new_outputs = truncated
+                        truncated_exchanges += 1
+                        previous_cut = 0
                         continue
                 logger.error("Model call failed on step %d: %s: %s", step, type(e).__name__, e)
                 stop_reason = StopReason.ERROR
-                error_cause = (
-                    ErrorCause.CONTEXT_OVERFLOW if self._is_context_overflow_error(e) else ErrorCause.MODEL_CALL_FAILED
-                )
+                error_cause = ErrorCause.CONTEXT_OVERFLOW if overflow else ErrorCause.MODEL_CALL_FAILED
                 break
+
+            usage = accumulate_response_usage(usage, model_response.usage)
+
+            if self._window_filled(model_response, body, previous_cut):
+                truncated = self._truncate_oldest_exchange(new_outputs)
+                if len(truncated) < len(new_outputs):
+                    logger.info(
+                        "Context window filled on step %d — truncated oldest exchange: %d → %d output items",
+                        step,
+                        len(new_outputs),
+                        len(truncated),
+                    )
+                    new_outputs = truncated
+                    truncated_exchanges += 1
+                    previous_cut = model_response.usage.output_tokens if model_response.usage is not None else 0
+                    continue
+                if self._refused_for_length(model_response):
+                    # As when the refusal arrives as an error with nothing left to drop.
+                    logger.error("Context overflow on step %d with no exchange left to drop", step)
+                    stop_reason = StopReason.ERROR
+                    error_cause = ErrorCause.CONTEXT_OVERFLOW
+                    break
+            previous_cut = None
 
             output = model_response.output
             last_model_response = model_response
             final_model_turn_start = len(new_outputs)
             new_outputs.extend(output)
-
-            usage = accumulate_response_usage(usage, model_response.usage)
 
             if model_response.incomplete_details and model_response.incomplete_details.reason == "max_output_tokens":
                 stop_reason = StopReason.MAX_OUTPUT_TOKENS
@@ -673,6 +763,8 @@ class FinanceAgent(SimpleResponsesAPIAgent):
         }
         if error_cause is not None:
             last_model_response.metadata["error_cause"] = error_cause.value
+        if truncated_exchanges and self.config.truncate_on_window_cut:
+            last_model_response.metadata["truncated_exchanges"] = str(truncated_exchanges)
         if tool_call_error_status:
             # Keep explicit provenance for stateless reverification without
             # adding fields to the shared Responses API tool-output type.

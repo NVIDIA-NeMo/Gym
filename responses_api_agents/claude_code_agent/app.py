@@ -34,7 +34,6 @@ from fastapi import HTTPException, Request
 from pydantic import ConfigDict, Field, PrivateAttr, field_validator
 
 from nemo_gym.agents import (
-    AGENT_OUTCOME_METADATA_KEY,
     AGENT_TIMEOUT_METADATA_KEY,
     HARNESS_RUNNER_FILE,
     HARNESS_RUNNER_SCRIPT,
@@ -47,18 +46,22 @@ from nemo_gym.agents import (
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     Body,
+    SandboxLogsDir,
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
+    check_sandbox_access_env,
     resolve_agent_timeout,
     restrict_sandbox_network,
-    shell_assignments,
     stage_skills,
 )
 from nemo_gym.client import apply_rollout_prefix, get_response_json, raise_for_status
 from nemo_gym.config import SKILLS_REF_KEY_NAME, ModelServerRef, ResourcesServerRef, get_first_server_config_dict
 from nemo_gym.core import (
+    AGENT_LIMIT,
+    AGENT_TIMEOUT,
     MODEL_CONTEXT_LIMIT,
+    MODEL_OUTPUT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
     NeMoGymEasyInputMessage,
@@ -103,7 +106,6 @@ from responses_api_agents.claude_code_agent.sandbox import (
     ClaudeCodeSandboxSession,
     parse_artifact_observations,
     read_artifact_transcripts,
-    unreserved_access_env,
 )
 from responses_api_agents.claude_code_agent.setup_claude_code import ensure_claude_code
 from responses_api_agents.claude_code_agent.system_dependencies import system_dependencies_command
@@ -242,19 +244,7 @@ class ClaudeCodeAgentConfig(BaseResponsesAPIAgentConfig):
     # after Claude Code stops, before the session directory is removed. Point it at a directory the resources
     # server collects, such as /logs/agent for Harbor-format tasks. The sandbox image must provide timeout(1),
     # which ends the copy at its limit.
-    sandbox_logs_dir: str | None = None
-
-    @field_validator("sandbox_logs_dir")
-    @classmethod
-    def _absolute_logs_dir(cls, value: str | None) -> str | None:
-        """Accept an absolute sandbox directory other than ``/`` without a ``..`` part, and return it without a
-        trailing slash."""
-        if value is None:
-            return None
-        path = PurePosixPath(value)
-        if not path.is_absolute() or ".." in path.parts or path == PurePosixPath("/"):
-            raise ValueError("sandbox_logs_dir must be an absolute sandbox directory other than /")
-        return str(path)
+    sandbox_logs_dir: SandboxLogsDir | None = None
 
     @field_validator("extra_env", mode="before")
     @classmethod
@@ -291,11 +281,17 @@ class ClaudeCodeAgentVerifyResponse(BaseVerifyResponse):
 
 class ClaudeCodeAgent(SimpleResponsesAPIAgent):
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
-        """Read the failed model request that ended the turn from Claude Code 2.1.312's ``result`` event.
+        """Read what ended the turn from Claude Code 2.1.312's ``result`` event.
 
-        ``api_error_status`` is the HTTP status of that request. An ending that names no failed model request
+        ``api_error_status`` is the HTTP status of the failed model request that ended it. A turn that ended on a
+        limit names the limit: the agent's own deadline (``timed_out``, which the caller adds, since a run stopped
+        at its deadline writes no ``result`` event), the turn cap, or the per-call output cap. Any other ending
         stays unknown.
         """
+        if native_result.get("timed_out"):
+            return AgentOutcome(failure_kind=AGENT_TIMEOUT)
+        if native_result.get("subtype") == "error_max_turns":
+            return AgentOutcome(failure_kind=AGENT_LIMIT)
         status = native_result.get("api_error_status")
         # Claude Code names a context overflow itself.
         if native_result.get("terminal_reason") == "prompt_too_long":
@@ -312,12 +308,12 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
             return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
         if type(status) is int and 400 <= status <= 599:
             return AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=status)
-        # A request without an HTTP response, such as a refused connection, has no status. A turn at the per-call
-        # output cap has none either, although its requests got responses, and ``api_error`` names it.
-        if (
-            native_result.get("terminal_reason") == "api_error"
-            and native_result.get("api_error") != OUTPUT_LIMIT_API_ERROR
-        ):
+        # A turn at the per-call output cap has no status, although its requests got responses, and ``api_error``
+        # names it.
+        if native_result.get("api_error") == OUTPUT_LIMIT_API_ERROR:
+            return AgentOutcome(failure_kind=MODEL_OUTPUT_LIMIT)
+        # A request without an HTTP response, such as a refused connection, has no status either.
+        if native_result.get("terminal_reason") == "api_error":
             return AgentOutcome(failure_kind=MODEL_TRANSPORT_ERROR)
         return AgentOutcome(failure_kind="unknown")
 
@@ -351,6 +347,19 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
     def _clear_failed_local_setup(self, task: asyncio.Task[None]) -> None:
         if (task.cancelled() or task.exception() is not None) and self._local_setup_task is task:
             self._local_setup_task = None
+
+    def _missing_direct_api_key(self) -> Optional[str]:
+        """Return why a direct Anthropic API call cannot authenticate, or None when it can.
+
+        With no Gym model server and no anthropic_base_url the CLI calls Anthropic's own API, which
+        needs a key. Refuse up front so a missing key is a config error, not a run scored as zero.
+        """
+        if self.config.model_server or self.config.anthropic_base_url or self.config.anthropic_api_key:
+            return None
+        return (
+            "Claude calls the Anthropic API directly when neither model_server nor anthropic_base_url is set; "
+            "set anthropic_api_key (for example ++anthropic_api_key=...) or configure model_server"
+        )
 
     def _resolve_base_url(self) -> str:
         if self.config.model_server:
@@ -783,6 +792,8 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
             raise HTTPException(
                 422, "Claude sandbox execution uses native tools; required remote tools are unsupported"
             )
+        if missing_key := self._missing_direct_api_key():
+            raise AgentSeedRejectedError(missing_key)
         version = self.config.claude_code_version
         if not version or not re.fullmatch(r"\d+\.\d+\.\d+", version):
             raise HTTPException(422, "Claude sandbox execution requires an exact claude_code_version")
@@ -800,20 +811,9 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
             raise AgentSeedRejectedError(
                 "Claude network_access applies only to a sandbox it creates, not a borrowed one"
             )
-        # The activation stages these entries as NAME=VALUE words for env(1). env(1) could take a name that is not a
-        # shell variable name for an option or for an assignment to another variable, and a bash word cannot hold a
-        # NUL character. Each entry is checked alone, so the refusal lists names only: a value can be a credential.
-        invalid = []
-        for name, value in unreserved_access_env(access).items():
-            try:
-                shell_assignments({"access_env": {name: value}})
-            except ValueError:
-                invalid.append(name)
-        if invalid:
-            raise AgentSeedRejectedError(
-                "Claude does not accept SandboxAccess.env entries whose name is not a shell variable name or whose "
-                f"value holds a NUL character: {sorted(invalid)}"
-            )
+        # ANTHROPIC_ and CLAUDE_CODE_ begin the names of Claude Code's own settings, among them the model endpoint and
+        # the credentials.
+        check_sandbox_access_env(access, harness="Claude Code", reserved_prefixes=("ANTHROPIC_", "CLAUDE_CODE_"))
         if owns_sandbox and not self.config.sandbox_provider:
             raise HTTPException(422, "Claude requires sandbox_access or a configured sandbox_provider")
         spec = SandboxSpec(**{"workdir": "/app", **self.config.sandbox_config}) if owns_sandbox else None
@@ -1046,7 +1046,10 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
                 transcript_records=transcripts.usage_records if transcripts is not None else None,
             )
         cleanup = state.session.cleanup
-        outcome = self.classify_outcome(run_metadata)
+        # The deadline, not a rollout stop (POST /rollouts/{rollout_id}/stop), which is no limit of the agent's.
+        timed_out = bool(cleanup and cleanup["timed_out"] and not state.session.expired)
+        native_result = {**run_metadata, "timed_out": timed_out}
+        outcome = self.classify_outcome(native_result)
         if cleanup and cleanup["timed_out"]:
             status, reason = "incomplete", "timeout"
         elif isinstance(failure, asyncio.CancelledError):
@@ -1071,7 +1074,11 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
             state.observations = AgentObservationBundle(
                 source="claude_code", gaps=[ObservationGap(code="agent_artifact_unavailable")]
             )
-        model_request_failed = status == "failed" and outcome.failure_kind != "unknown"
+        # A failed turn names its failed model request. A limit is named on an incomplete turn only (below).
+        model_request_failed = status == "failed" and outcome.failure_kind in (
+            MODEL_REQUEST_ERROR,
+            MODEL_TRANSPORT_ERROR,
+        )
         runtime = state.runtime_info
         response = self._response_from_output(
             body,
@@ -1095,13 +1102,12 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         )
         if model_request_failed:
             # A turn that failed otherwise stays unclassified, which the Environment Server verifies.
-            response = self.report_outcome(response, run_metadata)
+            response = self.report_outcome(response, native_result)
         elif reason == "context_limit":
-            # report_outcome states the cause of a failed response only.
-            response.metadata = {
-                **(response.metadata or {}),
-                AGENT_OUTCOME_METADATA_KEY: outcome.model_dump_json(exclude_none=True),
-            }
+            response = self.report_context_limit(response)
+        elif status == "incomplete":
+            # The limit that ended the turn: the agent's deadline, the turn cap, or the per-call output cap.
+            response = self.report_outcome(response, native_result)
         state.observations = await self._reconcile_captured_calls(
             state.observations, rollout_id=state.request.episode_id.capture_key, response=response
         )
@@ -1238,6 +1244,8 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
             raise AgentSessionConflictError("Claude Code sandbox sessions must use EnvironmentServer /run")
         if self.config.resources_server is None:
             raise HTTPException(422, "Local Claude Code /run requires resources_server")
+        if missing_key := self._missing_direct_api_key():
+            raise HTTPException(422, missing_key)
         async with self.sem:
             cookies = request.cookies
 

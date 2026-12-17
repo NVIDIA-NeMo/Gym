@@ -52,6 +52,7 @@ from nemo_gym.agents.agent_activation_types import (
 )
 from nemo_gym.agents.agent_outcome import (
     AGENT_OUTCOME_METADATA_KEY,
+    LIMIT_FAILURE_KINDS,
     AgentOutcome,
     policy_timeout_failure,
     reject_configuration_refusal,
@@ -82,7 +83,12 @@ from nemo_gym.core.episode_context import (
     skips_token_capture,
 )
 from nemo_gym.core.episode_types import EpisodeId, TaskId
-from nemo_gym.core.failure_kinds import MODEL_REQUEST_REJECTED, PROVIDER_OOM_KILLED, FailureStage
+from nemo_gym.core.failure_kinds import (
+    MODEL_CONTEXT_LIMIT,
+    MODEL_REQUEST_REJECTED,
+    PROVIDER_OOM_KILLED,
+    FailureStage,
+)
 from nemo_gym.core.failure_records import FailureBoundary, FailureReport
 from nemo_gym.core.model_call_sampling import (
     MODEL_SAMPLING_NULL,
@@ -1734,14 +1740,30 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
     def report_outcome(self, response: NeMoGymResponse, native_result: Mapping[str, Any]) -> NeMoGymResponse:
         """Attach validated evidence through the existing string-valued response metadata.
 
+        A failed response reports its cause. An incomplete response reports only the limit that ended the run
+        (``LIMIT_FAILURE_KINDS``), so a reader of the results finds it in the same place whether the harness calls
+        such a run incomplete or failed.
+
         On a run that sets ``forward_configuration_refusals`` (a task-folder run of a harness that reports such a
         refusal), an HTTP 400 whose message says the run's own settings are invalid, such as an output limit above the
         model's cap, is reported as ``model_request_rejected`` (see ``reject_configuration_refusal``). When the reply
         carries the Model Server's ``failure_report``, the rejection is selected there too, caused by that 400.
         """
-        if response.status != "failed":
+        if response.status not in ("failed", "incomplete"):
             return response
         outcome = AgentOutcome.model_validate(self.classify_outcome(native_result))
+        if response.status == "incomplete":
+            # An incomplete response names only the limit that ended the run; any other cause belongs to a failure.
+            if outcome.failure_kind not in LIMIT_FAILURE_KINDS:
+                return response
+            return response.model_copy(
+                update={
+                    "metadata": {
+                        **(response.metadata or {}),
+                        AGENT_OUTCOME_METADATA_KEY: outcome.model_dump_json(exclude_none=True),
+                    }
+                }
+            )
         update: dict[str, Any] = {}
         if self._configuration_refusals_forwarded():
             # ``model_copy(update=...)`` keeps an ``error`` given as a dict unvalidated.
@@ -1770,6 +1792,25 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         if not isinstance(global_config, Mapping):
             return False
         return bool(global_config.get(FORWARD_CONFIGURATION_REFUSALS_KEY_NAME, False))
+
+    def report_context_limit(self, response: NeMoGymResponse) -> NeMoGymResponse:
+        """``response`` with ``model_context_limit`` as the agent's outcome.
+
+        An adapter calls it on the reply of a turn that ended because a model request exceeded the model's context
+        window. The adapter returns such a turn ``incomplete`` and without an error, so the Environment Server
+        verifies its partial work. ``report_outcome`` states the cause of a ``failed`` response only. The adapter
+        decides from the harness's own evidence that the turn ended this way.
+        """
+        return response.model_copy(
+            update={
+                "metadata": {
+                    **(response.metadata or {}),
+                    AGENT_OUTCOME_METADATA_KEY: AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT).model_dump_json(
+                        exclude_none=True
+                    ),
+                }
+            }
+        )
 
     def report_rollout_stop(self, response: NeMoGymResponse, session: SandboxSession) -> NeMoGymResponse:
         """Mark the response of a run that ``POST /rollouts/{rollout_id}/stop`` ended.

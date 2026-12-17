@@ -3,6 +3,7 @@
 
 import asyncio
 import atexit
+import hashlib
 import logging
 import multiprocessing as mp
 import sys
@@ -76,6 +77,7 @@ class SynClawVerifier:
     """Scores a submission. It reads only the submission and the target, so it needs no database."""
 
     config: SynClawResourcesServerConfig
+    _db_sha256: str | None
 
     async def verify(self, body: SynClawVerifyRequest) -> SynClawVerifyResponse:
         submission = (body.response.model_extra or {}).get(SYNCLAW_SUBMISSION_KEY)
@@ -93,7 +95,8 @@ class SynClawVerifier:
         reward = 1.0 if is_exact else alpha * similarity * accepted
 
         return SynClawVerifyResponse(
-            **(body.model_dump() | {"evaluation_completed": True}),
+            **(body.model_dump(exclude={"db_sha256"}) | {"evaluation_completed": True}),
+            db_sha256=self._db_sha256,
             reward=reward,
             submitted=submitted,
             accepted=accepted,
@@ -107,10 +110,14 @@ class SynClawResourcesServer(SynClawVerifier, SimpleResourcesServer):
     config: SynClawResourcesServerConfig
 
     _db_path: Path = PrivateAttr()
+    _db_sha256: str | None = PrivateAttr()
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self._db_path = self.config.db_path
+        # SQLite staging can change header bytes. Identify the configured source across runs.
+        with self._db_path.open("rb") as stream:
+            self._db_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
         if self.config.db_staging_dir is not None:
             self._db_path = stage_prepared_search_database(
                 self.config.db_path, destination_directory=self.config.db_staging_dir
@@ -186,6 +193,7 @@ class _FixtureVerifier(SynClawVerifier):
 
     def __init__(self) -> None:
         self.config = SynClawResourcesServerConfig.model_construct()
+        self._db_sha256 = None
 
 
 VERIFIER_FIXTURE = VerifierFixture(
