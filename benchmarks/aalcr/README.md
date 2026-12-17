@@ -2,7 +2,7 @@
 
 AA-LCR provides two versioned configs in one benchmark:
 
-- `aalcr/config_v1_1`: the recommended AA-LCR v1.1 grading update introduced with the
+- `aalcr/v1_1`: the recommended AA-LCR v1.1 grading update introduced with the
   [Artificial Analysis Intelligence Index v4.2](https://artificialanalysis.ai/articles/artificial-analysis-intelligence-index-v4-2).
   It pins [dataset commit `9a77ef5`](https://huggingface.co/datasets/ArtificialAnalysis/AA-LCR/commit/9a77ef56b717057ade24ceab4d273712a0b4f19e),
   which corrects 16 answer keys, adds the published judge system prompt, uses
@@ -14,7 +14,7 @@ AA-LCR provides two versioned configs in one benchmark:
 
 ### Prepare data
 ```bash
-gym eval prepare --benchmark aalcr/config_v1_1
+gym eval prepare --benchmark aalcr/v1_1
 ```
 
 The v1.1 config always sends its grading requests to
@@ -37,7 +37,7 @@ judge.
 ```bash
 gym eval run \
     --model-type vllm_model \
-    --benchmark aalcr/config_v1_1 \
+    --benchmark aalcr/v1_1 \
     ++output_jsonl_fpath=results/benchmarks/aalcr_v1_1.jsonl \
     ++overwrite_metrics_conflicts=true \
     ++split=benchmark \

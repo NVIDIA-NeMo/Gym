@@ -53,9 +53,9 @@ python benchmarks/beam/prepare.py \
 ## Example usage
 
 ```bash
-gym eval prepare --benchmark beam/config_muse_128k
+gym eval prepare --benchmark beam/muse_128k
 
-gym env start --model-type vllm_model --benchmark beam/config_muse_128k \
+gym env start --model-type vllm_model --benchmark beam/muse_128k \
     +judge_base_url=https://inference-api.nvidia.com/v1 \
     +judge_api_key=$INFERENCE_API_KEY \
     +judge_model_name=azure/openai/gpt-5.4

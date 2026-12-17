@@ -6,7 +6,7 @@
 # A judge endpoint is REQUIRED and is deliberately separate from the model under
 # test — supply it at start time:
 #
-#   gym env start --model-type vllm_model --benchmark rolemrc/config_judge \
+#   gym env start --model-type vllm_model --benchmark rolemrc/judge \
 #     +judge_base_url=https://api.openai.com/v1/ \
 #     +judge_api_key=$OPEN_AI_KEY \
 #     +judge_model_name=gpt-4.1
@@ -20,7 +20,7 @@ rolemrc_judge_benchmark_simple_agent:
       datasets:
       - name: rolemrc_judge
         type: benchmark
-        taskset: rolemrc/config_judge
+        taskset: rolemrc/judge
         jsonl_fpath: benchmarks/rolemrc/data/rolemrc_judge_benchmark.jsonl
         prepare_script: benchmarks/rolemrc/prepare_judge.py
         prompt_config: null

@@ -296,7 +296,7 @@ The JSON output includes three path fields:
 - `manifest_path`: the entry's `manifest.yaml`, or `null` when the entry has no manifest.
 
 All non-null paths are absolute with symlinks resolved. A path reached through a symlink therefore uses its target's location in the output.
-For example, the config for `aalcr/config_v1_1` is `benchmarks/aalcr/config_v1_1.yaml`, beside its entry directory `benchmarks/aalcr/config_v1_1/`.
+For example, the config for `aalcr/v1_1` is `benchmarks/aalcr/config_v1_1.yaml`, beside its entry directory `benchmarks/aalcr/v1_1/`.
 
 The inspect view and `--json` report server **implementation names**, such as `simple_agent`, rather than config instance names, such as `demo_agent`. This differs from `agent_name` in `gym list benchmarks --json`, which identifies an instance.
 

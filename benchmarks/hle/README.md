@@ -34,10 +34,10 @@ Downloads `cais/hle`, filters to text-only questions, and writes
 ### Vision (multimodal) subset
 
 HLE's image questions are exposed as a variant config in this directory,
-`config_vision.yaml`, i.e. the benchmark `hle/config_vision`:
+`config_vision.yaml`, i.e. the benchmark `hle/vision`:
 
 ```bash
-gym eval prepare --benchmark hle/config_vision
+gym eval prepare --benchmark hle/vision
 ```
 
 This downloads the full `cais/hle` split (2500 questions: the same 2158 text
@@ -61,7 +61,7 @@ python benchmarks/hle/prepare.py --include-vision
 Evaluating the vision variant requires a vision-capable policy model:
 
 ```bash
-gym env start --model-type vllm_model --benchmark hle/config_vision
+gym env start --model-type vllm_model --benchmark hle/vision
 ```
 
 ## Running servers
@@ -75,7 +75,7 @@ gym env start \
 Requires `policy_base_url` / `policy_api_key` / `policy_model_name` in
 `env.yaml` (or passed as CLI overrides).
 
-For the vision variant use `--benchmark hle/config_vision` (agent
+For the vision variant use `--benchmark hle/vision` (agent
 `hle_vision_equivalence_llm_judge_simple_agent`) with a vision-capable policy
 model.
 

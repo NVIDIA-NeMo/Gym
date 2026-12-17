@@ -255,8 +255,8 @@ def _declared_names(config_path: Path) -> set[tuple[str, str]]:
 def _member_tasksets(config_path: Path) -> set[str]:
     """The tasksets a suite takes from the configs of other catalog entries that it includes.
 
-    `litmus-bench`'s config only combines the configs of `litmus-bench/config_direct` and
-    `litmus-bench/config_tier7`, whose datasets name those entries; each is held to its own entry, not to the suite's.
+    `litmus-bench`'s config only combines the configs of `litmus-bench/direct` and
+    `litmus-bench/tier7`, whose datasets name those entries; each is held to its own entry, not to the suite's.
     """
     own = _load(config_path)
     members: set[str] = set()
@@ -303,7 +303,7 @@ def _named_beside(config_path: Path) -> str | None:
     """The one entry, of several whose configs sit beside a config, that the config's tasksets and routes name.
 
     `terminal_bench_science/miniswe_legacy_agent.yaml` sits beside the configs of `terminal_bench_science`
-    (`miniswe.yaml`) and `terminal_bench_science/resources_server` (`codex.yaml`), and runs rows that no manifest
+    (`miniswe.yaml`) and `terminal_bench_science/all_tasks` (`codex.yaml`), and runs rows that no manifest
     declares.
     """
     beside = {name for config, name in _catalog_names_by_config().items() if config.parent == config_path.parent}
@@ -562,7 +562,7 @@ def test_a_suite_holds_the_datasets_it_includes_to_their_own_entries() -> None:
     # `litmus-bench` runs the direct and Tier 7 sets by including their entries' configs; their tasksets name those
     # entries, so they are not the suite's own.
     suite = REPO_ROOT / "benchmarks/litmus-bench/config.yaml"
-    assert _member_tasksets(suite) == {"litmus-bench/config_direct", "litmus-bench/config_tier7"}
+    assert _member_tasksets(suite) == {"litmus-bench/direct", "litmus-bench/tier7"}
     assert {name for kind, name in _declared_names(suite) if kind == "taskset"} == set()
     assert _owning_catalog_names(suite) == frozenset({"litmus-bench"})
 

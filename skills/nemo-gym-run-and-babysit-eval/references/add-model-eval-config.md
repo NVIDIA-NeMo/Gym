@@ -262,15 +262,15 @@ config points at it instead of restating it.
 ### Where a benchmark's evaluation config lives
 
 `gym list benchmarks` prints every selectable benchmark; the name it prints is the `--benchmark` value,
-variant included (`ifeval`, `aalcr/config_v1_1`, `livecodebench/v6_2408_2505/config`). A directory that
+variant included (`ifeval`, `aalcr/v1_1`, `livecodebench/v6_2408_2505`). A directory that
 only groups variants is not selectable itself. Each benchmark is a directory `benchmarks/<benchmark>/` in
 the Gym commit that `driver.gym_install.ref` pins. Most hold one `config.yaml`. Some hold one config per
 harness or setting, `benchmarks/<benchmark>/<flavor>.yaml`, which `gym eval run --benchmark
 <benchmark>/<flavor>` loads, and a few hold variants in subdirectories,
 `benchmarks/<benchmark>/<variant>/`. A variant directory often holds only a `manifest.yaml` whose
 `config_path`, relative to it, names a YAML beside it: AA-LCR v1.1 is
-`benchmarks/aalcr/config_v1_1/manifest.yaml` with `config_path: ../config_v1_1.yaml`, and `--benchmark
-aalcr/config_v1_1` loads `benchmarks/aalcr/config_v1_1.yaml`. Name the YAML file itself, never the
+`benchmarks/aalcr/v1_1/manifest.yaml` with `config_path: ../config_v1_1.yaml`, and `--benchmark
+aalcr/v1_1` loads `benchmarks/aalcr/config_v1_1.yaml`. Name the YAML file itself, never the
 directory. The benchmark's README names the config to use. Most directories also have these files:
 
 - The config (`config.yaml` or a flavor file) is the evaluation config. Through its own `config_paths`
@@ -294,7 +294,7 @@ code are part of what the run measures. The commit pins the prepare code, not da
 downloads: check the URL in the prepare script, and compare runs' materialized inputs.
 
 The key under `driver.benchmarks` is the job's label for the benchmark, not the `--benchmark` selector,
-and has no slash: for `aalcr/config_v1_1` use a label such as `aalcr_v1_1`, with
+and has no slash: for `aalcr/v1_1` use a label such as `aalcr_v1_1`, with
 `benchmarks/aalcr/config_v1_1.yaml` in both `config_paths` lists.
 
 Do not copy the benchmark's config into the submit config; name it. Put the file that

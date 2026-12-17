@@ -15,7 +15,7 @@ litmus_tier7_agent:
       datasets:
       - name: litmus-tier7
         type: benchmark
-        taskset: litmus-bench/config_tier7
+        taskset: litmus-bench/tier7
         jsonl_fpath: benchmarks/litmus-bench/data/litmus-tier7_benchmark.jsonl
         prepare_script: benchmarks/litmus-bench/prepare_tier7.py
         # Rendering the prompts needs BioNeMo-SynClaw, which the Resources Server's environment pins.
