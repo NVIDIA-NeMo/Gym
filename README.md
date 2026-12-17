@@ -53,6 +53,16 @@ NeMo Gym is a standalone library and is also part of [NVIDIA NeMo](https://docs.
 
 ## 📣 News
 
+* **[12/17/2026]** [Release v0.7.1](https://github.com/NVIDIA-NeMo/Gym/releases/tag/v0.7.1):
+  Highlights:
+  - Security fixes for Google Search API key handling and MCP tool exposure, with raised `mcp`, `hydra-core`, `mlflow`, and `GitPython` floors
+  - Local vLLM model server upgraded to vLLM 0.33.0
+  - Server environments install the same Git commit as a Git-installed NeMo Gym
+  - Hydra no longer saves per-run config copies
+
+<details>
+<summary>Previous News</summary>
+
 * **[10/06/2026]** [Release v0.7.0](https://github.com/NVIDIA-NeMo/Gym/releases/tag/v0.7.0):
   Highlights:
   - Define reusable agent-environment interactions with Environment Servers that manage sessions, verification, cleanup, and failures
@@ -60,9 +70,6 @@ NeMo Gym is a standalone library and is also part of [NVIDIA NeMo](https://docs.
   - Finish large evaluations reliably with job-time-aware scheduling, predictable memory use, and automatic Slurm resume after timeout or preemption
   - Preserve token-level training trajectories with durable worker-side capture for vLLM and Megatron
   - Run multi-service OpenSandbox workloads from Compose files and pause or resume sandboxes without losing task state
-
-<details>
-<summary>Previous News</summary>
 
 * **[09/03/2026]** [Release v0.6.0](https://github.com/NVIDIA-NeMo/Gym/releases/tag/v0.6.0):
   Highlights:
