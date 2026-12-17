@@ -1157,7 +1157,10 @@ credentials (`mlflow_tracking_uri`, `wandb_api_key`, ...) come from the export c
 never from the run's saved config, which masks them. A backend SDK's own environment variables, such as
 `WANDB_API_KEY`, are also used when the command sets no key. Rollouts are uploaded unless the run's saved
 `upload_rollouts` is false; pass `+upload_rollouts=true|false` to override. The rollouts file itself is only needed
-when the rollouts are uploaded, so `+upload_rollouts=false` also exports a run whose rollouts file is gone.
+when the rollouts are uploaded, so `+upload_rollouts=false` also exports a run whose rollouts file is gone. `mlflow`
+creates its run with the [taskset tag](/reference/configuration#taskset-tag), read from the rollouts file whether or not
+it uploads the rollouts. A run exported without that file gets none, and so does a run exported without its rollouts
+whose file cannot be read: the export warns and carries on.
 
 Once a run is exported, `<stem>_<exporter>_export_done` is written next to the rollouts: a version-1 receipt that names
 the backend run, the sha256 of each run file it sent, whether the rollouts were uploaded and the rollout projection
