@@ -66,7 +66,7 @@ from nemo_gym.config.global_config import (
     rollout_run_key,
     rollout_run_labels,
 )
-from nemo_gym.core import VERIFIER_ERROR
+from nemo_gym.core import VERIFIER_ERROR, is_materialized_task_row
 from nemo_gym.core.failure_transport import FailureHeader, FailureReportRow
 from nemo_gym.metrics.looping import looping_metrics
 from nemo_gym.rollouts.rollout_collection import (
@@ -943,16 +943,31 @@ def _prepare_payloads(
 ) -> List[Dict]:
     # Forwarded evidence of a row_media: reference row reads its images from the directories its run wrote them to.
     media_dirs = row_media_dirs(rollouts_jsonl_fpath) if forward_agent_evidence else None
-    all_payloads = [
-        _build_verify_payload(pair, forward_agent_evidence=forward_agent_evidence, media_dirs=media_dirs)
-        for pair in _yield_inputs_and_rollouts_paired(
-            materialized_inputs_jsonl_fpath,
-            rollouts_jsonl_fpath,
-            limit=limit,
-            rollout_predicate=rollout_predicate,
-            **({"selected_rollouts": selected_rollouts} if selected_rollouts is not None else {}),
-        )
-    ]
+    config = None
+    all_payloads = []
+    for pair in _yield_inputs_and_rollouts_paired(
+        materialized_inputs_jsonl_fpath,
+        rollouts_jsonl_fpath,
+        limit=limit,
+        rollout_predicate=rollout_predicate,
+        **({"selected_rollouts": selected_rollouts} if selected_rollouts is not None else {}),
+    ):
+        payload = _build_verify_payload(pair, forward_agent_evidence=forward_agent_evidence, media_dirs=media_dirs)
+        # A typed single-agent episode receives no collector group at /run. Its STEM verdict was sampled
+        # independently. Other verifiers (e.g. GenRM) use the outer coordinates to reconstruct their cohorts.
+        if (
+            "_ng_group_id" in payload
+            and is_materialized_task_row(pair.input)
+            and payload.get(NG_RESULT_TYPE_KEY) in (None, "single_agent_turn", "single_agent_turn_legacy")
+        ):
+            if config is None:
+                config = setup_server_client().global_config_dict
+                agents = _build_agent_to_resources_server_mapping(config)
+            destination = _rs_for_row(payload, agents, config)
+            if "stem_judge" in config[destination].get("resources_servers", {}):
+                payload.pop("_ng_group_id")
+                payload.pop("_ng_group_attempt", None)
+        all_payloads.append(payload)
     if resume_from_cache:
         cache = _load_cache_keys_by_status(output_fpaths, retry_terminal_timeouts=retry_terminal_timeouts)
         payloads = list(_drop_cache_from_payloads(all_payloads, cache))

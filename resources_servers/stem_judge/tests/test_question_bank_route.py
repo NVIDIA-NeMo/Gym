@@ -3,6 +3,7 @@
 
 import asyncio
 import json
+from copy import deepcopy
 from http.cookies import SimpleCookie
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,7 +19,7 @@ from environment_servers.single_agent_turn_legacy.app import (
 )
 from nemo_gym.client import ServerClient
 from nemo_gym.rollouts import RolloutCollectionHelper
-from resources_servers.stem_judge.app import StemJudgeConfig, StemJudgeResourcesServer
+from resources_servers.stem_judge.app import StemJudgeConfig, StemJudgeResourcesServer, StemJudgeVerifyRequest
 from resources_servers.stem_judge.tests.test_app import _msg, _request, _response, _server, _split
 from responses_api_agents.simple_agent.app import SimpleAgent, SimpleAgentConfig
 
@@ -159,6 +160,13 @@ async def test_question_bank_group_through_run(monkeypatch, coordinates, expecte
         assert result["reward"] == 1 and not result["mask_sample"]
 
 
+def _training_verifier(config, source, *replies):
+    verifier = StemJudgeConfig(name=source, host="localhost", port=8000, **config[source].resources_servers.stem_judge)
+    for field in ("answer_prompt_template_fpath", "rubric_prompt_template_fpath"):
+        setattr(verifier, field, str(SERVER_DIR / getattr(verifier, field)))
+    return _server(verifier, *replies)
+
+
 @pytest.mark.parametrize(
     ("source", "agent_prefix", "expected_answer", "judge_verdict", "status", "reward"),
     [
@@ -178,11 +186,8 @@ async def test_training_routes(source, agent_prefix, expected_answer, judge_verd
     assert (
         relay.resources_server.name == config[agent].responses_api_agents.simple_agent.resources_server.name == source
     )
-    verifier = StemJudgeConfig(name=source, host="localhost", port=8000, **config[source].resources_servers.stem_judge)
-    for field in ("answer_prompt_template_fpath", "rubric_prompt_template_fpath"):
-        setattr(verifier, field, str(SERVER_DIR / getattr(verifier, field)))
     reply = json.dumps({"verdict": judge_verdict, "reason_code": "comparison", "evidence": "selected box"})
-    server = _server(verifier, reply)
+    server = _training_verifier(config, source, reply)
     result = await server.verify(_request(_split(r"discard-this \boxed{5} then \boxed{2}"), expected=expected_answer))
     assert (result.grading_status, result.reward, result.mask_sample) == (
         status,
@@ -199,3 +204,51 @@ async def test_training_routes(source, agent_prefix, expected_answer, judge_verd
         assert "discard-this" not in params.input[-1].content
         assert params.max_output_tokens == 32768 and params.temperature == 1
         assert params.reasoning["effort"] == "high" and params.text["format"]["type"] == "json_object"
+
+
+@pytest.mark.parametrize("rubric", [True, False], ids=["boxed-proof-with-rubric", "authored-question"])
+async def test_nested_grading_fields_match_collection_on_replay(rubric):
+    config = OmegaConf.load(SERVER_DIR / "configs/question_bank_training.yaml")
+    source = "question_bank_math" if rubric else "question_bank_semantic"
+    prefix = "math_with_judge" if rubric else "stem_judge"
+    name = f"{prefix}_environment_server"
+    relay_config = SingleAgentTurnLegacyEnvironmentServerConfig(
+        name=name, host="localhost", port=8000, **config[name].environment_servers.single_agent_turn_legacy
+    )
+    client = ServerClient(head_server_config={"host": "head", "port": 1}, global_config_dict=config)
+    adapter = SingleAgentTurnLegacyEnvironmentServer(config=relay_config, server_client=client)
+    question = (
+        "Prove the claim.\n\nSolve the problem step by step. "
+        + r"Put your final answer, and only your final answer, in \boxed{}."
+    )
+    nested = {"verifier_metadata": {"question": question}}
+    if rubric:
+        nested["rubric"] = [{"id": "proof", "points": 1, "criterion": "shows a proof"}]
+    row = {
+        "_ng_task_index": 0,
+        "_ng_rollout_index": 0,
+        "task_source": source,
+        "expected_answer": "2",
+        "responses_create_params": {"input": question},
+        "task_data": nested,
+    }
+    original = deepcopy(row)
+    answer = _split(r"\boxed{2}")
+    collected = adapter._verify_body(adapter._episode_request_from_row(row), answer)
+    # Native flat replay sends the original row and the saved policy response to /verify.
+    replay = row | {"response": answer.model_dump(mode="json")}
+    replies = (
+        "malformed rubric verdict"
+        if rubric
+        else '{"verdict":"unresolved","reason_code":"comparison","evidence":"unknown"}'
+    )
+    prompts = []
+    for payload in (collected, replay):
+        server = _training_verifier(config, source, replies)
+        result = await server.verify(StemJudgeVerifyRequest.model_validate(payload))
+        assert result.reward == 0 and result.mask_sample
+        assert result.grading_status == ("judge_unparsed" if rubric else "judge_unresolved")
+        server.server_client.post.assert_awaited_once()
+        prompts.append(server.server_client.post.await_args.kwargs["json"].input[-1].content)
+    assert question in prompts[0] and prompts[1] == prompts[0]
+    assert row == original

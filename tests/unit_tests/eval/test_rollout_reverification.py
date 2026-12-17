@@ -1518,6 +1518,40 @@ class TestPreparePayloads:
         assert [p[TASK_INDEX_KEY_NAME] for p in payloads] == [0, 1, 2]
         assert all(p["response"] == {"out": p[TASK_INDEX_KEY_NAME]} for p in payloads)
 
+    def test_typed_stem_judgments_stay_independent_and_genrm_keeps_its_group(self, tmp_path, monkeypatch):
+        stem, genrm = "question_bank_semantic", "genrm"
+        config = {
+            stem: {"resources_servers": {"stem_judge": {}}},
+            genrm: {"resources_servers": {"genrm_compare": {}}},
+            "agent": {"responses_api_agents": {"simple_agent": {"resources_server": {"name": stem}}}},
+            "env": {"environment_servers": {"single_agent_turn_legacy": {"resources_server": {"name": stem}}}},
+            "genrm_env": {"environment_servers": {"single_agent_turn_legacy": {"resources_server": {"name": genrm}}}},
+        }
+        monkeypatch.setattr(
+            "nemo_gym.eval.rollout_reverification.setup_server_client", lambda: MagicMock(global_config_dict=config)
+        )
+        group = {"_ng_group_id": "g", "_ng_group_attempt": 2}
+        typed = {"task_id": {"taskset": "qb", "task_id": "one"}, "task_input": {"expected_answer": "2"}}
+        inputs = [typed, typed, {"expected_answer": "2"}, typed | {"task_source": genrm}]
+        saved = []
+        for i, row in enumerate(inputs):
+            indices = {"_ng_task_index": 0, "_ng_rollout_index": i}
+            inputs[i] = row | indices | group
+            saved.append(
+                indices
+                | {
+                    "response": {},
+                    "_ng_environment_server": "genrm_env" if row.get("task_source") == genrm else "env",
+                    "_ng_result_type": "single_agent_turn_legacy",
+                }
+            )
+        materialized, rollouts = tmp_path / "inputs.jsonl", tmp_path / "rollouts.jsonl"
+        for path, rows in [(materialized, inputs), (rollouts, saved)]:
+            path.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+
+        payloads = _prepare_payloads(materialized, rollouts, self._paths(tmp_path), resume_from_cache=False)
+        assert [{key: row[key] for key in group if key in row} for row in payloads] == [{}, {}, group, group]
+
     def test_limit_is_forwarded_to_yield_pairs(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         capture: dict = {}
         self._patch_yield(monkeypatch, [], capture)

@@ -69,7 +69,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import ClassVar, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_serializer, model_validator
 
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
@@ -222,7 +222,25 @@ class StemJudgeRunRequest(TaskData, BaseRunRequest):
 
 
 class StemJudgeVerifyRequest(StemJudgeRunRequest, BaseVerifyRequest):
-    pass
+    @model_validator(mode="before")
+    @classmethod
+    def accept_nested_grading_fields(cls, value: object) -> object:
+        # Flat saved inputs may still wrap the grading fields that the live single-agent adapter unpacked.
+        if not isinstance(value, dict) or not isinstance(nested := value.get("task_data"), dict):
+            return value
+        fields = {
+            k: v
+            for k, v in nested.items()
+            if k in TaskData.model_fields or k in ("verifier_metadata", "instance_config")
+        }
+        for key in fields.keys() & value.keys():
+            if fields[key] != value[key]:
+                raise ValueError(f"Conflicting task field {key!r} inside and outside task_data")
+        row = dict(value)
+        row.pop("task_data")
+        if remaining := {k: v for k, v in nested.items() if k not in fields}:
+            row["task_data"] = remaining
+        return fields | row
 
 
 class JudgeEvaluation(BaseModel):
@@ -528,12 +546,9 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
             if suffix:
                 original = body.question
                 if "question" not in body.model_fields_set:
-                    # A flat saved row can carry task fields in either supported container.
-                    for key in ("verifier_metadata", "task_data"):
-                        fields = (body.model_extra or {}).get(key)
-                        if isinstance(fields, dict) and "question" in fields:
-                            original = fields["question"]
-                            break
+                    metadata = (body.model_extra or {}).get("verifier_metadata")
+                    if isinstance(metadata, dict):
+                        original = metadata.get("question")
                 raw = original.strip().replace("\r\n", "\n") if isinstance(original, str) else ""
                 instruction = suffix.group().strip()
                 before = text[: suffix.start()].rstrip().replace("\r\n", "\n")

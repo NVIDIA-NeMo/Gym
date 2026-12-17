@@ -191,6 +191,11 @@ For flat rows, use the dataset's `task_source` or the explicit agent name. For m
 tasks, map each `task_id.taskset` in `environment_server_routes` to
 `math_with_judge_environment_server` (math) or `stem_judge_environment_server` (semantic).
 
+File-backed replay uses the collected route and grading fields. A rubric inside
+`task_data` still requires a rubric judgment, including for a matching boxed answer.
+Flat siblings with a shared group can reuse an overlapping judge call. Typed
+single-agent episodes receive independent judgments during collection and replay.
+
 ## Question-bank grading options
 
 The question-bank preset uses the same resources server, agent and rubric grader.
