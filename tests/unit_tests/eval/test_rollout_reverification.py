@@ -1518,54 +1518,47 @@ class TestPreparePayloads:
         assert [p[TASK_INDEX_KEY_NAME] for p in payloads] == [0, 1, 2]
         assert all(p["response"] == {"out": p[TASK_INDEX_KEY_NAME]} for p in payloads)
 
-    @pytest.mark.parametrize("forward,checkpoint", [(True, False), (False, False), (True, True)])
-    def test_replay_uses_collected_stem_groups_and_preserves_genrm_groups(
-        self, tmp_path, monkeypatch, forward, checkpoint
-    ):
+    def test_stem_replays_only_recorded_shared_calls_and_genrm_keeps_its_group(self, tmp_path, monkeypatch):
         stem, genrm = "question_bank_semantic", "genrm"
-        adapter = {"resources_server": {"name": stem}, "forward_verifier_group": forward}
         config = {
             stem: {"resources_servers": {"stem_judge": {}}},
             genrm: {"resources_servers": {"genrm_compare": {}}},
             "agent": {"responses_api_agents": {"simple_agent": {"resources_server": {"name": stem}}}},
-            "env": {"environment_servers": {"single_agent_turn_legacy": adapter}},
-            "genrm_env": {"environment_servers": {"single_agent_turn_legacy": {"resources_server": {"name": genrm}}}},
+            "env": {"environment_servers": {"single_agent_turn_legacy": {"resources_server": {"name": stem}}}},
         }
         monkeypatch.setattr(
-            "nemo_gym.eval.rollout_reverification.setup_server_client",
-            lambda: MagicMock(global_config_dict=config, checkpoint_enabled=lambda: checkpoint),
+            "nemo_gym.eval.rollout_reverification.setup_server_client", lambda: MagicMock(global_config_dict=config)
         )
         group = {"_ng_group_id": "g", "_ng_group_attempt": 2}
         typed = {"task_id": {"taskset": "qb", "task_id": "one"}, "task_input": {"expected_answer": "2"}}
-        flat = {"expected_answer": "2"}
-        shared = {} if checkpoint else group
+        flat = {"expected_answer": "2", "judge_evaluations": [{"shared_call_id": "from-task"}]}
         cases = [
-            (typed, {}, {}),
-            (flat, {}, shared if forward else {}),
-            (flat, {"grading_status": "judged"}, {}),
-            (flat, {"grading_status": "judged", **group}, shared),
-            (flat, {"grading_status": "judged", **group, "_ng_group_attempt": 1}, {}),
-            (flat, {"grading_status": "judged", **group, "ng_verifier_invocations": [{"invocation_id": "own"}]}, {}),
-            (typed | {"task_source": genrm}, {}, group),
+            (typed, {}, []),
+            (flat, {}, []),
+            (flat, {"grading_status": "judged", **group}, []),
+            (
+                flat,
+                {
+                    "grading_status": "judged",
+                    "judge_evaluations": [{"shared_call_id": "physical-call", "response": {"id": "private-response"}}],
+                    **group,
+                },
+                [{"shared_call_id": "physical-call"}],
+            ),
+            (typed | {"task_source": genrm}, {}, "absent"),
         ]
         inputs, saved = [], []
         for i, (row, grade, _) in enumerate(cases):
             indices = {"_ng_task_index": 0, "_ng_rollout_index": i}
             inputs.append(row | indices | group)
-            env = "genrm_env" if row.get("task_source") == genrm else "env"
-            saved.append(
-                indices
-                | grade
-                | {"response": {}, "_ng_environment_server": env, "_ng_result_type": "single_agent_turn_legacy"}
-            )
+            saved.append(indices | grade | {"response": {}, "_ng_environment_server": "env"})
         materialized, rollouts = tmp_path / "inputs.jsonl", tmp_path / "rollouts.jsonl"
         for path, rows in [(materialized, inputs), (rollouts, saved)]:
             path.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
 
         payloads = _prepare_payloads(materialized, rollouts, self._paths(tmp_path), resume_from_cache=False)
-        assert [{key: row[key] for key in group if key in row} for row in payloads] == [
-            expected for _, _, expected in cases
-        ]
+        assert [row.get("judge_evaluations", "absent") for row in payloads] == [expected for _, _, expected in cases]
+        assert all({k: row[k] for k in group} == group for row in payloads)
 
     def test_limit_is_forwarded_to_yield_pairs(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         capture: dict = {}

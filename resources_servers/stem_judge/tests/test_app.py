@@ -823,6 +823,49 @@ class TestQuestionBankJudging:
         await server.verify(rows[0])
         assert server.server_client.post.await_count == 2
 
+    async def test_replay_preserves_separate_physical_judge_calls_within_one_group(self, question_bank_config):
+        yes = '{"verdict":"correct","reason_code":"equal","evidence":"same answer"}'
+        no = '{"verdict":"incorrect","reason_code":"different","evidence":"different answer"}'
+        rows = [_request(_split(r"\boxed{2}"), _ng_group_id="g") for _ in range(2)]
+        server = _server(question_bank_config, yes, no)
+        first = await asyncio.gather(*(server.verify(row) for row in rows))
+        second = await asyncio.gather(*(server.verify(row) for row in rows))
+        assert first[0].judge_evaluations[0].shared_call_id and second[0].judge_evaluations[0].shared_call_id
+        assert first[0].judge_evaluations[0].shared_call_id == first[1].judge_evaluations[0].shared_call_id
+        assert second[0].judge_evaluations[0].shared_call_id == second[1].judge_evaluations[0].shared_call_id
+        assert first[0].judge_evaluations[0].shared_call_id != second[0].judge_evaluations[0].shared_call_id
+        replay = _server(question_bank_config, yes, no)
+        grades = await asyncio.gather(
+            *(
+                replay.verify(StemJudgeVerifyRequest.model_validate_json(old.model_dump_json()))
+                for old in [*first, *second]
+            )
+        )
+        assert [grade.reward for grade in grades] == [1, 1, 0, 0]
+        assert replay.server_client.post.await_count == 2
+        recovery = _server(question_bank_config, yes, no)
+        sparse = [_request(_split(r"\boxed{2}"), _ng_group_id="g", judge_evaluations=[]) for _ in rows]
+        independent = await asyncio.gather(*(recovery.verify(row) for row in sparse))
+        assert [grade.reward for grade in independent] == [1, 0]
+        assert recovery.server_client.post.await_count == 2 and all(
+            r.judge_evaluations[0].shared_call_id is None for r in independent
+        )
+
+    async def test_saved_legacy_grading_fields_survive_retries(self, question_bank_config):
+        answer = _request(_split(r"\boxed{2}"), verifier_metadata={"answer_format": None, "category": "math"})
+        masked = await _server(question_bank_config, "invalid").verify(answer)
+        retry = StemJudgeVerifyRequest.model_validate_json(masked.model_dump_json())
+        assert retry.answer_format == "boxed" and retry.verifier_metadata == {"category": "math"}
+        # Older servers echoed their resolved defaults while leaving the authored fields in verifier_metadata.
+        archived = masked.model_dump(mode="json") | {
+            "rubric": None,
+            "verifier_metadata": {"answer_format": None, "rubric": RUBRIC},
+        }
+        retry = StemJudgeVerifyRequest.model_validate(archived)
+        assert retry.rubric and [item.id for item in retry.rubric] == [item["id"] for item in RUBRIC]
+        with raises(ValueError, match="Conflicting task field"):
+            _request(_split(r"\boxed{2}"), answer_format="boxed", verifier_metadata={"answer_format": "free"})
+
     @mark.parametrize(
         "change", ["group", "attempt", "candidate", "reference", "sampling", "ungrouped", "observed", "checkpoint"]
     )

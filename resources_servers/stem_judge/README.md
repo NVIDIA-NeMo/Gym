@@ -193,9 +193,10 @@ tasks, map each `task_id.taskset` in `environment_server_routes` to
 
 File-backed replay uses the collected route and grading fields. A rubric inside
 `task_data` or `verifier_metadata` still requires a rubric judgment, including for
-a matching boxed answer. Flat siblings can reuse an overlapping judge call when
-the adapter forwarded their group during collection. Typed
-single-agent episodes receive independent judgments during collection and replay.
+a matching boxed answer. New grades record a `shared_call_id` in the judge evaluation for answer judgments eligible for sharing.
+File replay can reuse a call among flat siblings carrying the same recorded ID.
+Typed episodes, older rows without that ID, and failures with only a saved answer
+receive independent judgments.
 
 ## Question-bank grading options
 

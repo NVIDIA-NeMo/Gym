@@ -160,8 +160,35 @@ async def test_question_bank_group_through_run(monkeypatch, coordinates, expecte
         assert result["reward"] == 1 and not result["mask_sample"]
 
 
+async def test_authored_group_does_not_enable_stem_sharing_when_forwarding_is_disabled():
+    config, resource, _, relay = deployment()
+    relay.forward_verifier_group = False
+    client = ServerClient(head_server_config={"host": "head", "port": 1}, global_config_dict=config)
+    adapter = SingleAgentTurnLegacyEnvironmentServer(config=relay, server_client=client)
+    answer = _split(r"\boxed{2}")
+    row = {
+        "_ng_task_index": 0,
+        "responses_create_params": {"input": "1+1?"},
+        "expected_answer": "2",
+        "task_data": {"_ng_group_id": "authored", "_ng_group_attempt": 0},
+    }
+    requests = [
+        adapter._episode_request_from_row(row | {"_ng_rollout_index": i, "_ng_group_id": str(i)}) for i in range(2)
+    ]
+    verifier = _training_verifier(config, resource, "invalid", "invalid")
+    grades = await asyncio.gather(
+        *(
+            verifier.verify(StemJudgeVerifyRequest.model_validate(adapter._verify_body(req, answer)))
+            for req in requests
+        )
+    )
+    assert verifier.server_client.post.await_count == 2
+    assert all(grade.judge_evaluations[0].shared_call_id is None for grade in grades)
+
+
 def _training_verifier(config, source, *replies):
-    verifier = StemJudgeConfig(name=source, host="localhost", port=8000, **config[source].resources_servers.stem_judge)
+    fields = {"host": "localhost", "port": 8000, **config[source].resources_servers.stem_judge}
+    verifier = StemJudgeConfig(name=source, **fields)
     for field in ("answer_prompt_template_fpath", "rubric_prompt_template_fpath"):
         setattr(verifier, field, str(SERVER_DIR / getattr(verifier, field)))
     return _server(verifier, *replies)

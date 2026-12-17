@@ -68,6 +68,7 @@ import time
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import ClassVar, Literal, Optional
+from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_serializer, model_validator
 
@@ -228,6 +229,8 @@ class StemJudgeRunRequest(TaskData, BaseRunRequest):
         if not isinstance(value, dict) or not ("task_data" in value or "verifier_metadata" in value):
             return value
         row = dict(value)
+        # Older verifier responses wrote resolved defaults beside the original nested task fields.
+        saved_grade = "grading_status" in row and "reward" in row and "judge_evaluations" in row
         for container in ("task_data", "verifier_metadata"):
             nested = row.get(container)
             if not isinstance(nested, dict):
@@ -240,12 +243,14 @@ class StemJudgeRunRequest(TaskData, BaseRunRequest):
             }
             for key, field in fields.items():
                 if key in row and row[key] != field:
+                    if saved_grade and (row[key] is None or key in ("answer_format", "expected_answer")):
+                        row[key] = field
+                        continue
                     raise ValueError(f"Conflicting task field {key!r} inside and outside {container}")
                 row[key] = field
-            if container == "task_data":
-                row.pop(container)
-                if remaining := {k: v for k, v in nested.items() if k not in fields}:
-                    row[container] = remaining
+            row.pop(container)
+            if remaining := {k: v for k, v in nested.items() if k not in fields}:
+                row[container] = remaining
         return row
 
 
@@ -254,6 +259,8 @@ class StemJudgeVerifyRequest(StemJudgeRunRequest, BaseVerifyRequest):
 
 
 class JudgeEvaluation(BaseModel):
+    # Identifies the physical model request for sharing on replay, regardless of provider response IDs.
+    shared_call_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     responses_create_params: NeMoGymResponseCreateParamsNonStreaming
     response: NeMoGymResponse
     # Answer rows record "Judgement: yes", "Judgement: no", or "Judgement: unresolved".
@@ -293,7 +300,14 @@ class StemJudgeVerifyResponse(BaseVerifyResponse):
     judge_evaluations: list[JudgeEvaluation]
 
 
-RESPONSE_FIELDS = ("reward", "expected_answer", "answer_format", "grading_status", "rubric_score", "judge_evaluations")
+RESPONSE_FIELDS = (
+    "reward",
+    "expected_answer",
+    "answer_format",
+    "grading_status",
+    "rubric_score",
+    "judge_evaluations",
+)
 FAILURE_FIELDS = (
     "mask_sample",
     "failure_kind",
@@ -487,6 +501,7 @@ def _extract_step(req: BaseVerifyRequest) -> Optional[str]:
 
 @dataclass
 class _PendingJudgeCall:
+    call_id: str
     task: asyncio.Task[NeMoGymResponse]
     observations: RequestFailureLog
     waiters: int = 0
@@ -502,7 +517,7 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._pending_judge_calls: dict[tuple[str, int, str, str | None, bytes], _PendingJudgeCall] = {}
+        self._pending_judge_calls: dict[tuple[str, int, str | None, str, str | None, bytes], _PendingJudgeCall] = {}
 
         if self.config.judge_endpoint_max_concurrency is not None:
             self._judge_endpoint_max_concurrency = asyncio.Semaphore(value=self.config.judge_endpoint_max_concurrency)
@@ -672,12 +687,12 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
         msgs.append(NeMoGymEasyInputMessage(role="user", content=prompt))
         params.input = msgs
 
-        judge_response = await self._judge_response(params, answer_row)
+        judge_response, call_id = await self._judge_response(params, answer_row)
 
         if judge_response.status == "failed" or judge_response.error is not None:
             # The judge's own failure, not a verdict on the answer: mask the row (judge_failsafe).
             raise JudgeError(f"judge response failed: {judge_response.error or judge_response.status}")
-        evaluation = JudgeEvaluation(responses_create_params=params, response=judge_response)
+        evaluation = JudgeEvaluation(responses_create_params=params, response=judge_response, shared_call_id=call_id)
         if judge_response.status == "incomplete" or (
             self.config.verdict_mode == "yes_no_unresolved"
             and (
@@ -697,7 +712,7 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
 
     async def _judge_response(
         self, params: NeMoGymResponseCreateParamsNonStreaming, row: StemJudgeVerifyRequest | None
-    ) -> NeMoGymResponse:
+    ) -> tuple[NeMoGymResponse, str | None]:
         server_name = self.config.judge_model_server.name
 
         async def fetch() -> NeMoGymResponse:
@@ -711,30 +726,39 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
                 )
 
         if not self.config.share_inflight_answer_judgments or row is None:
-            return await fetch()
+            return await fetch(), None
         extra = row.model_extra or {}
+        previous = None
+        if "judge_evaluations" in extra:
+            # File requests carry just this part of the previous grade. A directly resubmitted
+            # verifier response carries the full evaluation. Missing evidence means an independent draw.
+            saved = extra["judge_evaluations"]
+            if isinstance(saved, list) and len(saved) == 1 and isinstance(saved[0], dict):
+                previous = saved[0].get("shared_call_id")
+            if not isinstance(previous, str) or not previous:
+                return await fetch(), None
         group = extra.get("_ng_group_id")
         attempt = extra.get("_ng_group_attempt", 0)
         if not isinstance(group, str) or not group or type(attempt) is not int or attempt < 0:
-            return await fetch()
+            return await fetch(), None
         # Gym binds observed calls and partial-rollout checkpoints to their owning rollout.
         if current_verifier_invocation_id() is not None or (
             current_rollout_id() is not None and self.server_client.checkpoint_enabled()
         ):
-            return await fetch()
+            return await fetch(), None
 
         digest = hashlib.sha256(params.model_dump_json(exclude_unset=True).encode()).digest()
-        key = (group, attempt, server_name, current_model_sampling_segment(), digest)
+        key = (group, attempt, previous, server_name, current_model_sampling_segment(), digest)
         pending = self._pending_judge_calls.get(key)
         if pending is None or pending.task.done():
             # The fetch may outlive its initiator. Each waiter receives the same physical attempt IDs.
             with RequestFailureLog.capture() as observations:
                 pending = self._pending_judge_calls[key] = _PendingJudgeCall(
-                    asyncio.create_task(fetch()), observations
+                    uuid4().hex, asyncio.create_task(fetch()), observations
                 )
         pending.waiters += 1
         try:
-            return await asyncio.shield(pending.task)
+            return await asyncio.shield(pending.task), pending.call_id
         finally:
             caller = RequestFailureLog.current()
             if caller is not None:
