@@ -38,7 +38,8 @@ from tests.helpers.recovery_store_runs import save_store_run
 
 # Counts binary reads of artifacts/rollouts.jsonl. MUTATE=append adds a row just before the parse opens the file.
 # MUTATE=aba rewrites the rows after the first in place (same size) once the parse has read the first one, and
-# restores the bytes and modification time when the parse is done, so the file ends as it started. MUTATE=frozen
+# restores the bytes and modification time when the parse is done, so the file ends as it started; from the rewrite on
+# it reports the file's stat as before it, so only a digest can see the rewrite. MUTATE=frozen
 # rewrites the rewards after the first row in place (same size, not undone) once the parse has read that row, and
 # from then on reports the file's stat as before the rewrite, as a filesystem with coarse timestamps would.
 _INSTRUMENT = r"""
@@ -81,6 +82,7 @@ class _ABAReader:
                 self._original = handle.read()
             self._stat = os.stat(self._path)
         if self._lines == 1:
+            _frozen.append(self._stat)
             with _open(self._path, "r+b") as handle:
                 handle.seek(self._first_length)
                 handle.write(self._original[self._first_length:].replace(b"x", b"y"))
@@ -184,8 +186,8 @@ def test_a_same_size_rewrite_during_the_parse_is_caught_even_when_undone_before_
 
     collected, opens = run_collector(job, mutate="aba")
 
-    # The bytes and modification time are back, but the parse digest covers the rewritten bytes and the closing
-    # hash the restored ones.
+    # The bytes and modification time are back and every stat the collector takes is the original one, but the parse
+    # digest covers the rewritten bytes and the closing hash the restored ones.
     assert (saved.read_bytes(), saved.stat().st_mtime_ns) == (original, mtime)
     assert opens == ["rows", "sha256"]
     assert collected.source_digests is None

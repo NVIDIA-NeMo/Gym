@@ -168,6 +168,44 @@ def test_an_outcome_appended_after_the_store_read_stops(tmp_path, monkeypatch, n
     assert decide(after).action.value == "stop"
 
 
+@pytest.mark.parametrize(("name", "kind"), [("rollouts.jsonl", "healthy"), ("rollouts_failures.jsonl", "infra")])
+def test_a_same_size_rewrite_after_the_store_read_stops_when_stat_is_unchanged(tmp_path, monkeypatch, name, kind):
+    # Within one timestamp tick a same-size rewrite changes no stat field; only the closing hash sees it.
+    save_store_run(tmp_path, kind)
+    raw = collect_isolated(tmp_path)
+    path = tmp_path / "artifacts" / name
+    original_read, real_stat, real_fstat = RolloutStore.read, os.stat, os.fstat
+    frozen = {}
+
+    def rewriting(*args, **kwargs):
+        store = original_read(*args, **kwargs)
+        data = bytearray(path.read_bytes())
+        letter = next(i for i, byte in enumerate(data) if chr(byte).isalpha())
+        data[letter] ^= 0x20
+        frozen["stat"] = real_stat(path)
+        path.write_bytes(bytes(data))
+        return store
+
+    def stat(target, *args, **kwargs):
+        if "stat" in frozen and os.fspath(target) == os.fspath(path):
+            return frozen["stat"]
+        return real_stat(target, *args, **kwargs)
+
+    def fstat(fd):
+        if "stat" in frozen and os.readlink(f"/proc/self/fd/{fd}") == os.fspath(path):
+            return frozen["stat"]
+        return real_fstat(fd)
+
+    monkeypatch.setattr(RolloutStore, "read", rewriting)
+    monkeypatch.setattr(os, "stat", stat)
+    monkeypatch.setattr(os, "fstat", fstat)
+    after = select_managed_evidence(raw, tmp_path)
+    assert "stat" in frozen and (tmp_path / "artifacts" / name).stat() == frozen["stat"]
+    assert after.managed_selection is None
+    assert "during authoritative selection" in after.managed_reader_error
+    assert decide(after).action.value == "stop"
+
+
 def test_outcome_files_linked_under_another_stem_are_selected(tmp_path):
     save_store_run(tmp_path, "healthy")
     artifacts = tmp_path / "artifacts"
@@ -288,9 +326,10 @@ class _CountingFile:
         return data
 
 
-def test_managed_selection_reads_each_outcome_file_once(tmp_path, monkeypatch):
-    # The Store hashes the outcome bytes it parses. Hashing the files again before and after the selection would
-    # read multi-hundred-GB histories several more times before a continuation can start.
+def test_managed_selection_reads_each_outcome_file_twice(tmp_path, monkeypatch):
+    # The Store hashes the outcome bytes it parses, and one closing hash checks them after the selection. Hashing the
+    # files again before the selection, or twice after it, would read multi-hundred-GB histories several more times
+    # before a continuation can start.
     save_store_run(tmp_path, "infra", n=64)
     raw = collect_isolated(tmp_path)
     artifacts = tmp_path / "artifacts"
@@ -306,7 +345,7 @@ def test_managed_selection_reads_each_outcome_file_once(tmp_path, monkeypatch):
     selected = select_managed_evidence(raw, tmp_path)
     assert selected.managed_reader_error is None
     assert decide(selected).action.value == "resubmit"
-    assert {name: counts[name] for name in sizes} == sizes
+    assert {name: counts[name] for name in sizes} == {name: 2 * size for name, size in sizes.items()}
 
 
 def test_a_rewrite_during_the_store_read_is_refused_even_when_undone_after_it(tmp_path, monkeypatch):

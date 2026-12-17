@@ -1489,15 +1489,17 @@ class CollectedEvidence(BaseModel):
 READER_PLACEMENT_FIELDS = ("collector_host", "collector_fallback_reason", "reader_host", "reader_fallback_reason")
 
 
-def _managed_source_digest(path: Path) -> str | None:
+def _managed_source_digest(path: Path, *, passes: int = 2) -> str | None:
     """Hash one stable file with bounded memory, using the exporter's existing identity checks.
 
     Two streaming passes must agree on stat identity and bytes: a same-size in-place rewrite within one timestamp
     tick changes no stat field. This doubles source reads; it does not make the reader atomic against ABA writes.
+    One pass is enough when the caller compares the digest with one an earlier reader recorded: a rewrite during the
+    pass then yields a digest that differs from it.
     """
     identity = lambda stat: (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
     first = None
-    for _ in range(2):
+    for _ in range(passes):
         try:
             source = path.open("rb")
         except FileNotFoundError:
@@ -1588,7 +1590,9 @@ def select_managed_evidence(collected: CollectedEvidence, job_dir: Path) -> Coll
         from nemo_gym.rollouts import RolloutStore, logical_rollout_id
 
         artifacts = job_dir / "artifacts"
-        # The Store hashes the outcome files while it parses them, so they are not hashed again here.
+        # The Store hashes the outcome files while it parses them, so they are not hashed before its read. They are
+        # hashed once after the selection: the Store reads some rows again while it loads, which its digest does not
+        # cover, and a same-size rewrite within one timestamp tick changes no stat field.
         outcome_names = ("rollouts.jsonl", "rollouts_failures.jsonl")
         names = (
             "rollouts_materialized_inputs.jsonl",
@@ -1693,7 +1697,11 @@ def select_managed_evidence(collected: CollectedEvidence, job_dir: Path) -> Coll
         results, checkpoint_enabled = _managed_trial_metadata(
             artifacts, collected.source_digests, collected.quality, results, store
         )
-        if not unchanged(snapshot()) or outcome_stats() != outcomes_before:
+        if (
+            not unchanged(snapshot())
+            or outcome_stats() != outcomes_before
+            or not unchanged({name: _managed_source_digest(artifacts / name, passes=1) for name in outcome_names})
+        ):
             raise ValueError("managed source changed during authoritative selection")
         return collected.model_copy(
             update={
