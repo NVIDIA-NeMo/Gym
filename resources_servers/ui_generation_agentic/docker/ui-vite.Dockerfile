@@ -152,7 +152,10 @@ COPY --chown=node:node <<'EOF' /app/package.json
   },
   "overrides": {
     "motion-dom": "12.23.28",
-    "motion-utils": "12.23.28"
+    "motion-utils": "12.23.28",
+    "dompurify": "^3.5.1",
+    "cross-spawn": "^7.1.2",
+    "websocket-driver": "^0.8.3"
   }
 }
 EOF

@@ -20,9 +20,10 @@ WORKDIR /app
 RUN chown node:node /app
 USER node
 
-# overrides: motion-dom/motion-utils keep motion's internals in lockstep; sharp is pinned to 0.35.5 so the
+# overrides: motion-dom/motion-utils keep motion's internals in lockstep; sharp is pinned to 0.35.6 so the
 # copies colorthief and ndarray-pixels pull in (both still declare ^0.33) match next's. Drop it once they
 # require >=0.35, and move it with any next bump that wants a newer sharp.
+# dompurify and cross-spawn are caret floors for transitive dependencies (pulled in by jspdf and cross-env).
 COPY --chown=node:node <<'EOF' /app/package.json
 {
   "name": "ui-next",
@@ -96,7 +97,7 @@ COPY --chown=node:node <<'EOF' /app/package.json
     "aos": "^2.3.4",
     "apexcharts": "^5.3.6",
     "autoprefixer": "^10.4.27",
-    "axios": "^1.21.1",
+    "axios": "^1.22.0",
     "browser-image-compression": "^2.0.2",
     "canvas-confetti": "^1.9.4",
     "canvg": "^4.0.3",
@@ -113,7 +114,7 @@ COPY --chown=node:node <<'EOF' /app/package.json
     "date-fns": "^4.1.0",
     "dayjs": "^1.11.23",
     "diff": "^8.0.4",
-    "echarts": "^6.0.0",
+    "echarts": "^6.1.0",
     "echarts-for-react": "^3.0.6",
     "emoji-picker-react": "^4.13.3",
     "file-saver": "^2.0.5",
@@ -143,7 +144,7 @@ COPY --chown=node:node <<'EOF' /app/package.json
     "motion": "^12.23.28",
     "motion-dom": "^12.23.28",
     "nanoid": "^5.1.16",
-    "next": "^15.5.29",
+    "next": "^15.5.31",
     "next-themes": "^0.4.6",
     "ogl": "^1.0.11",
     "openmeteo": "^1.2.3",
@@ -204,7 +205,7 @@ COPY --chown=node:node <<'EOF' /app/package.json
     "sonner": "^2.0.8",
     "styled-components": "^6.1.19",
     "sweetalert2": "^11.22.5",
-    "swiper": "^14.4.0",
+    "swiper": "^14.5.0",
     "swr": "^2.3.8",
     "tailwind-merge": "^3.3.1",
     "tailwindcss": "^3.4.19",
@@ -224,7 +225,9 @@ COPY --chown=node:node <<'EOF' /app/package.json
   "overrides": {
     "motion-dom": "$motion-dom",
     "motion-utils": "12.23.28",
-    "sharp": "0.35.5"
+    "sharp": "0.35.6",
+    "dompurify": "^3.5.1",
+    "cross-spawn": "^7.1.2"
   }
 }
 EOF
