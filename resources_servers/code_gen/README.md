@@ -33,16 +33,25 @@ The stack limit cannot exceed the provider's hard limit. The overall deadline is
 With the server setting `unit_test_timeout_secs: 0`, the per-case timer is disabled and the overall deadline still
 applies. The response then reports `limits.time_limit_s` as null. An explicit task time limit must be positive.
 
-A task's `memory_limit_mb` also caps address space (`RLIMIT_AS`) at the grading process's size before grading
-(harness, NumPy and test inputs) plus `memory_limit_mb`. The harness's per-test stdin copies, about 11 times the
+Unit tests separate running from grading. The sandbox receives the candidate and the test inputs, never the
+expected outputs. It runs each test in a new process that holds only that test's input: the candidate is compiled
+there, with its module-level code, and run once. The process returns what the candidate printed or, for
+`fn_name` tasks, its return value as JSON, so a returned object cannot compare equal to anything it is not.
+The server compares the outputs with the expected ones (`lcb_integration/grading.py`) using the harness's own
+comparisons. A test's own state, such as a `Solution` instance, does not carry over to the next test. The sandbox
+cannot tell a wrong answer from a right one, so it runs every test unless one fails to produce an output; an
+output over 32 MiB, or over 256 MiB for all tests, is graded as a wrong answer.
+
+A task's `memory_limit_mb` also caps address space (`RLIMIT_AS`) in each test's process at its size before the
+test (harness, NumPy and that test's input) plus `memory_limit_mb`. The harness's stdin copies, about 11 times the
 input, count against it. `metadata.memory` records the baseline and cap; without Linux's `/proc` the sample is masked.
 A fresh sandbox of this server's own gets the task's `memory_limit_mb` plus 2 GiB; the verifier's group the
 Environment Server lends has the memory its pairing's `verifier_sandbox.resources` sets, so set it above the largest
 task's.
 
 Confirmed timeouts return `-3`. `metadata.stage` identifies `compilation` (including module initialization),
-`test`, `preparation`, or the overall `grading` deadline. A worker that exits early without a result returns
-`-1` with stage `worker` and its `exit_code`; it is not reported as a timeout.
+`test`, `preparation`, or the overall `grading` deadline. A test's process that exits without a result returns
+`-1` for every test with stage `worker` and its `exit_code`; it is not reported as a timeout.
 
 All assertion statements are compiled before measuring the worker's memory baseline and held in an immutable
 tuple, so fixture compilation does not consume the candidate's memory allowance. Invalid task syntax or a worker
@@ -88,7 +97,8 @@ Where each part runs:
 | Files | Where they run |
 |---|---|
 | `sandbox/sandbox_runner.py` | Only in the sandbox; uploaded with every verification. |
-| `lcb_integration/__init__.py`, `correctness.py`, `testing_util.py` | The grading harness, uploaded next to the runner in each sandbox. |
+| `lcb_integration/__init__.py`, `correctness.py`, `testing_util.py` | The unit-test harness, uploaded next to the runner in each sandbox. |
+| `lcb_integration/grading.py` | Only in the Gym server: compares the outputs the sandbox returns with the expected outputs, using the comparisons in `testing_util.py`. |
 | `assertion_harness/__init__.py`, `check.py` | The assertion harness, uploaded the same way. |
 | `sandbox_limits.py` | Task memory limits for both harnesses, uploaded the same way. |
 | `sandbox/Dockerfile` | Builds the sandbox image; not uploaded. |

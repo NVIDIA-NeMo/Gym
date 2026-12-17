@@ -39,6 +39,10 @@ import numpy as np
 
 
 import_string = "from string import *\nfrom re import *\nfrom datetime import *\nfrom collections import *\nfrom heapq import *\nfrom bisect import *\nfrom copy import *\nfrom math import *\nfrom random import *\nfrom statistics import *\nfrom itertools import *\nfrom functools import *\nfrom operator import *\nfrom io import *\nfrom sys import *\nfrom json import *\nfrom builtins import *\nfrom typing import *\nimport string\nimport re\nimport datetime\nimport collections\nimport heapq\nimport bisect\nimport copy\nimport math\nimport random\nimport statistics\nimport itertools\nimport functools\nimport operator\nimport io\nimport sys\nimport json\nsys.setrecursionlimit(50000)\nsys.set_int_max_str_digits(1 << 20)\n"
+# The modules import_string loads, so a process that runs many candidates can import them once.
+PRELUDE_MODULES = tuple(
+    line.split()[1] for line in import_string.splitlines() if line.startswith(("from ", "import "))
+)
 
 
 def truncatefn(s, length=300):
@@ -337,19 +341,25 @@ def values_are_close(expected, predicted) -> bool:
         return False
 
 
-def grade_call_based(code: str, all_inputs: list, all_outputs: list, fn_name: str, timeout: float):
+def _numpy_scalar(value):
+    # NumPy scalars compared equal to the expected value in-process; keep them gradable as plain numbers.
+    if isinstance(value, np.generic):
+        return value.item()
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
+def run_call_based(code: str, test_input: str, fn_name: str, timeout: float):
+    """Call *fn_name* with one test's arguments and return the outcome: its return value as JSON, or a failure.
+
+    The return value leaves this process as JSON, so grading compares plain data and never calls candidate code.
+    """
     # call-based clean up logic
     # need to wrap in try-catch logic after to catch the correct errors, but for now this is fine.
     code = import_string + "\n\n" + code
     try:
         compiled_sol = compile_code(code, timeout)
     except TimeoutException as e:
-        return [-3], {
-            "error": repr(e),
-            "error_code": -3,
-            "error_message": "Time Limit Exceeded",
-            "stage": "compilation",
-        }
+        return {"status": "timeout", "stage": "compilation", "error": repr(e)}
 
     if compiled_sol is None:
         return
@@ -359,91 +369,39 @@ def grade_call_based(code: str, all_inputs: list, all_outputs: list, fn_name: st
     if method is None:
         return
 
-    all_inputs = [[json.loads(line) for line in inputs.split("\n")] for inputs in all_inputs]
+    gt_inp = [json.loads(line) for line in test_input.split("\n")]
 
-    all_outputs = [json.loads(output) for output in all_outputs]
+    _start_timer(timeout)
+    faulthandler.enable()
+    try:
+        # can lock here so time is useful
+        start = time.time()
+        prediction = method(*gt_inp)
+        execution_time = time.time() - start
+        _cancel_timer()
+    except Exception as e:
+        _cancel_timer()
+        if isinstance(e, TimeoutException):
+            return {"status": "timeout", "stage": "test", "error": repr(e)}
+        return {"status": "runtime_error", "error": repr(e), "traceback": traceback.format_exc()}
+    finally:
+        _cancel_timer()
+        faulthandler.disable()
 
-    total_execution = 0
-    all_results = []
-    for idx, (gt_inp, gt_out) in enumerate(zip(all_inputs, all_outputs)):
-        _start_timer(timeout)
-        faulthandler.enable()
-        try:
-            # can lock here so time is useful
-            start = time.time()
-            prediction = method(*gt_inp)
-            total_execution += time.time() - start
-            _cancel_timer()
-
-            # don't penalize model if it produces tuples instead of lists
-            # ground truth sequences are not tuples
-            if isinstance(prediction, tuple):
-                prediction = list(prediction)
-
-            tmp_result = prediction == gt_out
-
-            # handle floating point comparisons
-            # Adopted improved floating point comparison from https://huggingface.co/nvidia/Nemotron-Cascade-8B/blob/main/evaluation/eval/tools/code_verifier_utils.py#L326-L335
-            try:
-                tmp_result = tmp_result or (json.dumps(prediction) == json.dumps(gt_out))
-            except Exception:
-                pass
-
-            if not tmp_result:
-                tmp_result = values_are_close(gt_out, prediction)
-
-            if not tmp_result and isinstance(prediction, list) and isinstance(gt_out, list):
-                tmp_result = len(prediction) == len(gt_out) and all(
-                    values_are_close(expected_item, predicted_item)
-                    for predicted_item, expected_item in zip(prediction, gt_out)
-                )
-
-            all_results.append(tmp_result)
-
-            if not tmp_result:
-                return all_results, {
-                    "output": truncatefn(prediction),
-                    "inputs": truncatefn(gt_inp),
-                    "expected": truncatefn(gt_out),
-                    "error_code": -2,
-                    "error_message": "Wrong Answer",
-                }
-        except Exception as e:
-            _cancel_timer()
-            if isinstance(e, TimeoutException):
-                all_results.append(-3)
-                return all_results, {
-                    "error": repr(e),
-                    "error_code": -3,
-                    "error_message": "Time Limit Exceeded",
-                    "stage": "test",
-                    "inputs": truncatefn(gt_inp),
-                    "expected": truncatefn(gt_out),
-                }
-            else:
-                all_results.append(-4)
-                return all_results, {
-                    "error": repr(e),
-                    "error_code": -4,
-                    "error_message": "Runtime Error",
-                    "inputs": truncatefn(gt_inp),
-                    "expected": truncatefn(gt_out),
-                    "traceback": traceback.format_exc(),
-                }
-
-        finally:
-            _cancel_timer()
-            faulthandler.disable()
-
-    return all_results, {"execution time": total_execution}
+    # don't penalize model if it produces tuples instead of lists
+    # ground truth sequences are not tuples
+    if isinstance(prediction, tuple):
+        prediction = list(prediction)
+    try:
+        output = json.dumps(prediction, default=_numpy_scalar)
+    except Exception as e:
+        # Grading sees only data; a value JSON cannot carry is a wrong answer.
+        return {"status": "unserializable", "output": truncatefn(prediction), "error": repr(e)}
+    return {"status": "ok", "output": output, "execution_time": execution_time}
 
 
-def grade_stdio(
-    code: str,
-    all_inputs: list,
-    all_outputs: list,
-    timeout: float,
-):
+def run_stdio(code: str, test_input: str, timeout: float):
+    """Run the program on one test's stdin and return the outcome: its stdout, a timeout, or an error."""
     ## runtime doesn't interact well with __name__ == '__main__'
     code = clean_if_name(code)
 
@@ -453,12 +411,7 @@ def grade_stdio(
     try:
         compiled_sol = compile_code(code, timeout)
     except TimeoutException as e:
-        return [-3], {
-            "error": repr(e),
-            "error_code": -3,
-            "error_message": "Time Limit Exceeded",
-            "stage": "compilation",
-        }
+        return {"status": "timeout", "stage": "compilation", "error": repr(e)}
     if compiled_sol is None:
         return
 
@@ -467,115 +420,35 @@ def grade_stdio(
     if method is None:
         return
 
-    all_results = []
-    total_execution_time = 0
-    for idx, (gt_inp, gt_out) in enumerate(zip(all_inputs, all_outputs)):
-        _start_timer(timeout)
-        faulthandler.enable()
+    _start_timer(timeout)
+    faulthandler.enable()
 
-        _start_timer(timeout)
-        with Capturing() as captured_output:
-            try:
-                start = time.time()
-                call_method(method, gt_inp)
-                total_execution_time += time.time() - start
-                # reset the alarm
-                _cancel_timer()
-            except Exception as e:
-                _cancel_timer()
-                if isinstance(e, TimeoutException):
-                    all_results.append(-3)
-                    return all_results, {
-                        "error": repr(e),
-                        "error_code": -3,
-                        "error_message": "Time Limit Exceeded",
-                        "stage": "test",
-                        "inputs": truncatefn(gt_inp),
-                        "expected": truncatefn(gt_out),
-                    }
-                else:
-                    all_results.append(-4)
-                    return all_results, {
-                        "error": repr(e),
-                        "error_code": -4,
-                        "error_message": "Runtime Error",
-                        "inputs": truncatefn(gt_inp),
-                        "expected": truncatefn(gt_out),
-                        "traceback": traceback.format_exc(),
-                    }
+    _start_timer(timeout)
+    with Capturing() as captured_output:
+        try:
+            start = time.time()
+            call_method(method, test_input)
+            execution_time = time.time() - start
+            # reset the alarm
+            _cancel_timer()
+        except Exception as e:
+            _cancel_timer()
+            if isinstance(e, TimeoutException):
+                return {"status": "timeout", "stage": "test", "error": repr(e)}
+            return {"status": "runtime_error", "error": repr(e), "traceback": traceback.format_exc()}
 
-            finally:
-                _cancel_timer()
-                faulthandler.disable()
+        finally:
+            _cancel_timer()
+            faulthandler.disable()
 
-        prediction = captured_output[0]
-
-        stripped_prediction_lines = get_stripped_lines(prediction)
-        stripped_gt_out_lines = get_stripped_lines(gt_out)
-
-        ## WA happens in multiple circumstances
-        ## so cache the return to make it clean!
-        WA_send_args = {
-            "output": truncatefn(prediction),
-            "inputs": truncatefn(gt_inp),
-            "expected": truncatefn(gt_out),
-            "error_code": -2,
-        }
-
-        if len(stripped_prediction_lines) != len(stripped_gt_out_lines):
-            all_results.append(-2)
-            WA_send_args["error_message"] = "Wrong answer: mismatched output length"
-            return all_results, WA_send_args
-
-        for output_line_idx, (
-            stripped_prediction_line,
-            stripped_gt_out_line,
-        ) in enumerate(zip(stripped_prediction_lines, stripped_gt_out_lines)):
-            WA_send_args["error_message"] = (
-                f"Wrong answer at {output_line_idx=}: {truncatefn(stripped_prediction_line)} != {truncatefn(stripped_gt_out_line)}"
-            )
-
-            ## CASE 1: exact match
-            if stripped_prediction_line == stripped_gt_out_line:
-                continue
-
-            if is_case_insensitive_verdict(stripped_gt_out_line, stripped_prediction_line):
-                continue
-
-            ## CASE 2: element-wise comparision
-            ## if there are floating elements
-            ## use `decimal` library for good floating point comparision
-            ## otherwise gotcha: np.isclose(50000000000000000, 50000000000000001) = True
-            ## note that we should always be able to convert to decimals
-
-            success, decimal_prediction_line = convert_line_to_decimals(stripped_prediction_line)
-            if not success:
-                all_results.append(-2)
-                return all_results, WA_send_args
-            success, decimal_gtout_line = convert_line_to_decimals(stripped_gt_out_line)
-            if not success:
-                all_results.append(-2)
-                return all_results, WA_send_args
-
-            if decimal_lines_match(
-                stripped_gt_out_line.split(),
-                stripped_prediction_line.split(),
-                decimal_gtout_line,
-                decimal_prediction_line,
-            ):
-                continue
-
-            all_results.append(-2)
-            return all_results, WA_send_args
-        all_results.append(True)
-
-    return all_results, {"execution time": total_execution_time}
+    return {"status": "ok", "output": captured_output[0], "execution_time": execution_time}
 
 
-def run_test(in_outs, test=None, debug=False, timeout=6):
-    """
-    if test(generated_code) is not None it'll try to run the code.
-    otherwise it'll just return an input and output pair.
+def run_one_test(code: str, test_input: str, fn_name: str | None, *, timeout: float, debug: bool = False) -> dict:
+    """Run the candidate on one test's input in this process and return the outcome, never a grade.
+
+    Called in a process of its own for each test (``correctness.run_tests``): that process holds this test's input
+    but no expected output, so nothing the candidate does here can change how its output is graded.
     """
     signal.signal(signal.SIGALRM, timeout_handler_factory(debug))
 
@@ -586,85 +459,21 @@ def run_test(in_outs, test=None, debug=False, timeout=6):
     if debug:
         print(f"start = {datetime.now().time()}")
 
-    # The in_outs is already loaded from the sample from the parent process
-    # try:
-    #     in_outs = json.loads(sample["input_output"])
-    # except ValueError as e:
-    #     raise e
-    #     in_outs = None
-
-    if in_outs:
-        if in_outs.get("fn_name") is None:
-            which_type = CODE_TYPE.standard_input  # Standard input
-            method_name = None
-
+    _start_timer(timeout)
+    try:
+        if fn_name is None:
+            outcome = run_stdio(code=code, test_input=test_input, timeout=timeout)
         else:
-            which_type = CODE_TYPE.call_based  # Call-based
-            method_name = in_outs["fn_name"]
-
-    if debug:
-        print(f"loaded input_output = {datetime.now().time()}")
-
-    if test is None:
-        assert False, "should not happen: test code is none"
-        return in_outs, {"error": "no test code provided"}
-    elif test is not None:
-        results = []
-        if debug:
-            print(f"loading test code = {datetime.now().time()}")
-
-        if which_type == CODE_TYPE.call_based:
-            _start_timer(timeout)
-            try:
-                results, metadata = grade_call_based(
-                    code=test,
-                    all_inputs=in_outs["inputs"],
-                    all_outputs=in_outs["outputs"],
-                    fn_name=method_name,
-                    timeout=timeout,
-                )
-                return results, metadata
-            except TimeoutException as e:
-                return [-3], {
-                    "error": repr(e),
-                    "error_code": -3,
-                    "error_message": "Time Limit Exceeded",
-                    "stage": "preparation",
-                }
-            except Exception as e:
-                return [-4], {
-                    "error_code": -4,
-                    "error_message": f"Error during testing: {e}",
-                }
-            finally:
-                _cancel_timer()
-        elif which_type == CODE_TYPE.standard_input:
-            # sol
-            # if code has if __name__ == "__main__": then remove it
-
-            _start_timer(timeout)
-            try:
-                results, metadata = grade_stdio(
-                    code=test,
-                    all_inputs=in_outs["inputs"],
-                    all_outputs=in_outs["outputs"],
-                    timeout=timeout,
-                )
-                return results, metadata
-            except TimeoutException as e:
-                return [-3], {
-                    "error": repr(e),
-                    "error_code": -3,
-                    "error_message": "Time Limit Exceeded",
-                    "stage": "preparation",
-                }
-            except Exception as e:
-                return [-4], {
-                    "error_code": -4,
-                    "error_message": f"Error during testing: {e}",
-                }
-            finally:
-                _cancel_timer()
+            outcome = run_call_based(code=code, test_input=test_input, fn_name=fn_name, timeout=timeout)
+        if outcome is None:
+            raise AttributeError(f"the candidate defines no {fn_name}")
+        return outcome
+    except TimeoutException as e:
+        return {"status": "timeout", "stage": "preparation", "error": repr(e)}
+    except Exception as e:
+        return {"status": "preparation_error", "error_message": f"Error during testing: {e}"}
+    finally:
+        _cancel_timer()
 
 
 def _set_resource_limit(resource_type: str, target_soft_limit):

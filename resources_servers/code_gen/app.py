@@ -423,7 +423,7 @@ class CompCodingResourcesServer(SimpleResourcesServer):
                 memory_limit_mb=memory_limit_mb,
                 config=self.config.sandbox_config,
             )
-        # A task's own time limit also bounds compilation; otherwise check_correctness keeps its deadline.
+        # A task's own time limit also bounds compilation; otherwise run_tests keeps its default deadline.
         deadline_s = task_deadline_s(timeout, len(tests.inputs)) if task_limits.time_limit_s is not None else None
         return functools.partial(
             check_correctness_in_sandbox,
