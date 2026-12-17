@@ -4,6 +4,8 @@
 from pathlib import Path
 from typing import Any, ClassVar
 
+from fastapi import Body, FastAPI
+from fastapi.responses import PlainTextResponse
 from pydantic import ConfigDict, Field
 
 from nemo_gym.server_runtime.base_resources_server import (
@@ -13,10 +15,26 @@ from nemo_gym.server_runtime.base_resources_server import (
     ReverifyMode,
     SimpleResourcesServer,
 )
+from nemo_gym.server_runtime.tool_access import TOOL_ERROR_HEADER
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from nemo_gym.verification import VerifierFixture
 
 from .evaluator.runner import evaluate_task
+from .tools import calculator_tools, yfinance_tools
+
+
+TOOL_HANDLERS = {
+    "get_historical_stock_prices": yfinance_tools.get_historical_stock_prices,
+    "get_stock_info": yfinance_tools.get_stock_info,
+    "get_yahoo_finance_news": yfinance_tools.get_yahoo_finance_news,
+    "get_stock_actions": yfinance_tools.get_stock_actions,
+    "get_financial_statement": yfinance_tools.get_financial_statement,
+    "get_holder_info": yfinance_tools.get_holder_info,
+    "get_option_expiration_dates": yfinance_tools.get_option_expiration_dates,
+    "get_option_chain": yfinance_tools.get_option_chain,
+    "get_recommendations": yfinance_tools.get_recommendations,
+    "calculate": calculator_tools.calculate,
+}
 
 
 class McpUniverseResourcesServerConfig(BaseResourcesServerConfig):
@@ -37,6 +55,22 @@ class McpUniverseVerifier:
 
 class McpUniverseResourcesServer(McpUniverseVerifier, SimpleResourcesServer):
     config: McpUniverseResourcesServerConfig
+
+    def setup_webserver(self) -> FastAPI:
+        app = super().setup_webserver()
+        for name in TOOL_HANDLERS:
+            app.post(f"/{name}")(self._tool_route(name))
+        return app
+
+    def _tool_route(self, name: str):
+        async def route(body: dict = Body(default={})) -> PlainTextResponse:
+            try:
+                result = await TOOL_HANDLERS[name](**body)
+            except Exception as error:  # noqa: BLE001 - the model sees the tool error, as upstream's server returns
+                return PlainTextResponse(f"Error: {error}", headers={TOOL_ERROR_HEADER: "true"})
+            return PlainTextResponse(str(result))
+
+        return route
 
 
 VERIFIER_FIXTURE = VerifierFixture(

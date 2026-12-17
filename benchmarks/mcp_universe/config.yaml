@@ -19,7 +19,6 @@ mcp_universe_resources_server:
         type: benchmark
         jsonl_fpath: benchmarks/mcp_universe/data/financial_analysis.jsonl
         prepare_script: benchmarks/mcp_universe/prepare.py
-        prompt_config: benchmarks/mcp_universe/prompt.yaml
         num_repeats: 1
 mcp_universe_environment_server:
   environment_servers:

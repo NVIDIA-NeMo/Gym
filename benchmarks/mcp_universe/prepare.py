@@ -20,6 +20,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from resources_servers.mcp_universe.tool_schemas import tools_for_servers
+
 
 BENCHMARK_DIR = Path(__file__).parent
 OUTPUT_FPATH = BENCHMARK_DIR / "data" / "financial_analysis.jsonl"
@@ -68,15 +70,18 @@ def load_tasks(archive_url: str = ARCHIVE_URL) -> list[tuple[str, dict[str, Any]
 def build_rows(tasks: list[tuple[str, dict[str, Any]]]) -> list[dict[str, Any]]:
     rows = []
     for name, task in tasks:
+        servers = task.get("mcp_servers", [])
         rows.append(
             {
-                "question": _prompt(task),
-                "output_format": task.get("output_format"),
+                "responses_create_params": {
+                    "input": [{"role": "user", "content": _prompt(task)}],
+                    "tools": tools_for_servers(servers),
+                },
                 "verifier_metadata": {
                     "task_id": f"{DOMAIN}/{name}",
                     "domain": DOMAIN,
                     "category": task.get("category"),
-                    "mcp_servers": task.get("mcp_servers", []),
+                    "mcp_servers": servers,
                     "use_specified_server": task.get("use_specified_server", True),
                     "evaluators": task.get("evaluators", []),
                 },

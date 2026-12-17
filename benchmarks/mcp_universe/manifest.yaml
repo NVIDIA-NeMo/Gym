@@ -41,12 +41,10 @@ datasets:
   type: benchmark
   jsonl_fpath: benchmarks/mcp_universe/data/financial_analysis.jsonl
   prepare_script: benchmarks/mcp_universe/prepare.py
-  prompt_config: benchmarks/mcp_universe/prompt.yaml
   num_repeats: 1
 model_server: policy_model
 canonical_split: full
-prompt_source: template
-standard_prompt_config: benchmarks/mcp_universe/prompt.yaml
+prompt_source: prepared
 adopted_from:
   source: https://github.com/SalesforceAIResearch/MCP-Universe
   ref: 0df6c42717f2a618d34f5b271efd05be462b9e4d  # pragma: allowlist secret
