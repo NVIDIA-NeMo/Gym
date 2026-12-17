@@ -148,6 +148,55 @@ class DraftGateTest(unittest.TestCase):
                     )
                     self.assertEqual(log.exists(), expected)
 
+    def test_welcome_requires_complete_comment_pagination(self) -> None:
+        """Post only after every comments page was read without an existing guide."""
+        workflow = yaml.safe_load((ROOT / ".github/workflows/force-draft-pr.yml").read_text())
+        step = next(
+            step
+            for step in workflow["jobs"]["force-draft"]["steps"]
+            if step.get("name") == "Explain the draft review flow"
+        )
+        command = ["bash", "-e"]
+        if step.get("shell") == "bash":
+            command.extend(["-o", "pipefail"])
+        command.extend(["-c", step["run"]])
+        guide = {"user": {"login": "github-actions[bot]"}, "body": "<!-- gym-draft-review --> guide"}
+        cases = [
+            ([[], []], 0, True),
+            ([[], [guide]], 0, False),
+            ([[]], 1, False),
+        ]
+        for pages, exit_code, expected_comment in cases:
+            with self.subTest(pages=pages, exit_code=exit_code):
+                with tempfile.TemporaryDirectory() as directory:
+                    stub = Path(directory) / "gh"
+                    stub.write_text(
+                        '#!/bin/sh\nif [ "$1" = api ]; then\n'
+                        '  cat "$FIXTURE"\n  exit "$GH_EXIT_CODE"\n'
+                        'fi\nprintf "%s\\n" "$*" > "$COMMENT_LOG"\n'
+                    )
+                    stub.chmod(0o755)
+                    fixture = Path(directory) / "response.json"
+                    fixture.write_text("\n".join(json.dumps(item) for item in pages))
+                    log = Path(directory) / "comment.log"
+                    result = subprocess.run(
+                        command,
+                        env={
+                            **os.environ,
+                            "PATH": f"{directory}:{os.environ['PATH']}",
+                            "FIXTURE": str(fixture),
+                            "GH_EXIT_CODE": str(exit_code),
+                            "COMMENT_LOG": str(log),
+                            "GITHUB_REPOSITORY": "NVIDIA-NeMo/Gym",
+                            "PR_NUMBER": "123",
+                        },
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(result.returncode == 0, exit_code == 0)
+                    self.assertEqual(log.exists(), expected_comment)
+
 
 if __name__ == "__main__":
     unittest.main()

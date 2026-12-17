@@ -43,6 +43,7 @@ jobs:
 
       - name: Explain the draft review flow
         if: ${{ !cancelled() && github.event.action == 'opened' }}
+        shell: bash
         run: |
           guide_count=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments?per_page=100" |
             jq -s '[.[][] | select(.user.login == "github-actions[bot]" and
