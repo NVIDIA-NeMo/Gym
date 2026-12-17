@@ -19,8 +19,15 @@ from nemo_gym.server_runtime.tool_access import TOOL_ERROR_HEADER
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from nemo_gym.verification import VerifierFixture
 
-from .evaluator.runner import evaluate_task
-from .tools import calculator_tools, yfinance_tools
+
+# Support both package import (tests) and flat script execution: the Gym entrypoint runs app.py
+# directly, so relative imports would fail there.
+try:
+    from .evaluator.runner import evaluate_task
+    from .tools import calculator_tools, yfinance_tools
+except ImportError:  # pragma: no cover - exercised only under flat entrypoint execution
+    from evaluator.runner import evaluate_task
+    from tools import calculator_tools, yfinance_tools
 
 
 TOOL_HANDLERS = {
