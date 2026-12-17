@@ -65,9 +65,10 @@ Each prepared task writes a single `solve` step with:
   `/logs/agent/trajectory.json` (recording `tool_outcomes_source: "harness"` in `grade_meta.json`; if disabled,
   `judge_claweval.py` falls back to treating tool results as settled-OK and records `tool_outcomes_source: "absent"`).
 - **OpenCode 1.19.6 turn, image-cap, and permission config:** `opencode_config.agent.build.steps: 30` (OpenCode's soft
-  step limit), `compaction: { auto: false }`, multimodal image attachment caps (`max_width: 1280`, `max_height: 1280`,
-  `max_base64_bytes: 300000`, overridable via `claweval_image_max_width` / `claweval_image_max_height` /
-  `claweval_image_max_base64_bytes`), explicit permission overrides replacing the default bash/skill restriction
+  step limit), `compaction: { auto: false, prune: false }`, multimodal image attachment caps (`max_width: 1280`,
+  `max_height: 1280`, `max_base64_bytes: 300000`, overridable via `claweval_image_max_width` /
+  `claweval_image_max_height` / `claweval_image_max_base64_bytes`), explicit permission overrides replacing the default
+  bash/skill restriction
   profile, and shared `claweval_concurrency` scaling both Harbor and OpenCode together.
 
 Materialize the Harbor rows and run config once, restore manifest order (or apply an upsampling order spec such as

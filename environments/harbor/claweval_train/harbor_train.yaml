@@ -63,6 +63,7 @@ opencode_agent:
             max_base64_bytes: ${oc.select:claweval_image_max_base64_bytes,300000}
         compaction:
           auto: false
+          prune: false
         # Override inherited bash/edit/skill entries from permissions/default.yaml so the sandbox
         # runs with ClawEval's exact tool permission map (omit top-level `tools:` because OpenCode 1.19.6
         # orders `tools` keys before permission `"*": allow`, which would re-enable `task`).

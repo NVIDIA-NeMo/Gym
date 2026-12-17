@@ -129,7 +129,7 @@ def test_committed_entry_metadata_and_resolved_overlay_load_without_judge_key(mo
     assert _session_opencode_config_error(agent_dict["opencode_config"]) is None
     assert "tools" not in agent_dict["opencode_config"]
     assert agent_dict["opencode_config"]["agent"] == {"build": {"steps": 30}}
-    assert agent_dict["opencode_config"]["compaction"] == {"auto": False}
+    assert agent_dict["opencode_config"]["compaction"] == {"auto": False, "prune": False}
     assert agent_dict["opencode_config"]["permission"] == {
         "*": "allow",
         "bash": "allow",
