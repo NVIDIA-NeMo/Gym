@@ -4310,11 +4310,18 @@ async def test_failed_native_snapshot_preserves_collected_cli_events(setup):
 
 
 @pytest.mark.parametrize(
-    ("capture", "served", "expected"),
-    [(True, True, "resp_turn_2"), (False, True, None), (True, False, None)],
-    ids=["capture", "capture-off", "no-served-response"],
+    ("capture", "served", "oversized", "expected"),
+    [
+        (True, True, False, "resp_turn_2"),
+        (False, True, False, None),
+        (True, False, False, None),
+        (True, True, True, None),
+    ],
+    ids=["capture", "capture-off", "no-served-response", "unread-final-event"],
 )
-async def test_capture_names_the_response_by_the_root_threads_last_served_call(setup, capture, served, expected):
+async def test_capture_names_the_response_by_the_root_threads_last_served_call(
+    setup, capture, served, oversized, expected
+):
     agent, sandbox = setup
     state = await agent._seed_agent_session_state(seed())
     root = seed().episode_id.capture_key
@@ -4332,6 +4339,9 @@ async def test_capture_names_the_response_by_the_root_threads_last_served_call(s
         attempt("resp_turn_2"),
         attempt("resp_child", invocation=f"{root}.child-thread"),
     ]
+    if oversized:
+        # An event of the last turn's stream was too large to read, so the turn's record names no response.
+        attempts[2] = {"status": 200, "invocation_id": root, "request_kind": "turn", "served_event_oversized": True}
     original_publish = sandbox.publish
 
     def publish():

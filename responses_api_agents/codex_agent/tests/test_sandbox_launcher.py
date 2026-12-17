@@ -20,7 +20,7 @@ import pytest
 
 from nemo_gym.agents import REQUEST_GZIP_SCRIPT
 from responses_api_agents.codex_agent.sandbox import LAUNCHER_FILE
-from tests.helpers.codex_served_responses import CASES, COMPLETED, CREATED, chunkings
+from tests.helpers.codex_served_responses import CASES, COMPLETED, CREATED, OVERSIZE, OVERSIZED_CASES, chunkings, event
 
 
 LAUNCHER = Path(__file__).parents[1] / LAUNCHER_FILE
@@ -175,7 +175,7 @@ for (const [name, [encoded, sizes]] of Object.entries(JSON.parse(readFileSync(pr
     results[name] = sizes.map((size) => {
         const reader = servedResponseReader();
         for (let start = 0; start < stream.length; start += size) reader.feed(stream.subarray(start, start + size));
-        return reader.result();
+        return [reader.result(), reader.skippedOversizedEvent()];
     });
 }
 console.log(JSON.stringify(results));
@@ -189,7 +189,40 @@ console.log(JSON.stringify(results));
     )
     results = json.loads(read.stdout)
     for name, (stream, expected) in CASES.items():
-        assert results[name] == [expected] * len(chunkings(stream)), name
+        assert results[name] == [[expected, name in OVERSIZED_CASES]] * len(chunkings(stream)), name
+
+
+def test_forwarder_marks_a_stream_whose_unread_event_may_have_named_the_call(tmp_path):
+    # Its final event is over the reader's 8 MiB cap, so the record names no response and says why.
+    stream = CREATED + event("response.completed", {"id": "resp_1", "status": "completed", "pad": "y" * OVERSIZE})
+
+    class Upstream(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(stream)
+
+    body = json.dumps(
+        {
+            "client_metadata": {
+                "session_id": "root",
+                "thread_id": "root",
+                "x-codex-turn-metadata": json.dumps({"request_kind": "turn"}),
+            }
+        }
+    ).encode()
+    attempts_path = tmp_path / "attempts.jsonl"
+    with upstream_server(Upstream) as upstream, rate_limit_proxy(upstream, attempts_path, timeout=10) as proxy:
+        with urlopen(Request(f"{proxy}/responses", data=body)) as forwarded:
+            assert forwarded.read() == stream
+    assert [json.loads(line) for line in attempts_path.read_text().splitlines()] == [
+        {"status": 200, "invocation_id": "invocation", "request_kind": "turn", "served_event_oversized": True}
+    ]
 
 
 @pytest.mark.parametrize("kind", ["turn", "compaction"])

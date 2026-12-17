@@ -56,7 +56,10 @@ CASES = {
         CREATED + event("response.completed", {"id": "resp_1", "status": "completed", "pad": "y" * OVERSIZE}),
         None,
     ),
+    "oversized_unterminated": (CREATED + b"data: " + b"y" * OVERSIZE, None),
 }
+# The cases whose stream holds an event over the readers' 8 MiB cap, so each reader reports a skipped event.
+OVERSIZED_CASES = {"oversized_comment_first", "oversized_terminal", "oversized_unterminated"}
 
 
 def chunkings(stream: bytes) -> list[int]:

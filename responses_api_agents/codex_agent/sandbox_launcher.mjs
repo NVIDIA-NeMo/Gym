@@ -112,7 +112,8 @@ export function compactionRequest(body) {
  *
  * `feed` takes each forwarded chunk. `result` gives `{ response_id, status }` when every event that names a
  * response names the same id and exactly one terminal event ends the stream; otherwise null. Only the current
- * event is held, up to MAX_SERVED_EVENT_BYTES; a larger event is skipped, so a stream ended by one names nothing.
+ * event is held, up to MAX_SERVED_EVENT_BYTES; a larger event is skipped, so a stream ended by one names nothing,
+ * and `skippedOversizedEvent` says one was skipped.
  */
 export function servedResponseReader() {
     const ids = new Set();
@@ -122,6 +123,7 @@ export function servedResponseReader() {
     let endsWithNewline = false;
     let afterCarriageReturn = false;
     let skipping = false;
+    let skippedOversized = false;
     const read = (frame) => {
         const data = frame
             .split("\n")
@@ -147,7 +149,8 @@ export function servedResponseReader() {
         size = 0;
         const oversized = skipping || frame.length > MAX_SERVED_EVENT_BYTES;
         skipping = false;
-        if (!oversized) read(frame);
+        if (oversized) skippedOversized = true;
+        else read(frame);
     };
     return {
         feed(chunk) {
@@ -180,11 +183,15 @@ export function servedResponseReader() {
                 parts = [];
                 size = 0;
                 skipping = true;
+                skippedOversized = true;
             }
         },
         result() {
             if (ids.size !== 1 || statuses.length !== 1) return null;
             return { response_id: [...ids][0], status: statuses[0] };
+        },
+        skippedOversizedEvent() {
+            return skippedOversized;
         },
     };
 }
@@ -345,6 +352,8 @@ async function forward(incoming, outgoing, url, invocationId, record, timeoutMs,
         if (error) attemptRecord.transport_error = error;
         const servedResponse = served && !error ? served.result() : null;
         if (servedResponse) attemptRecord.served_response = servedResponse;
+        // An event too large to read may have named the call Codex used, so the adapter must not name an earlier one.
+        else if (served?.skippedOversizedEvent()) attemptRecord.served_event_oversized = true;
         const helper = evidence && !error ? compactionResponse(Buffer.concat(evidence)) : null;
         if (helper) attemptRecord.compaction_response = helper;
         record(attemptRecord);

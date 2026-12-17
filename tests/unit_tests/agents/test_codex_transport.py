@@ -16,7 +16,7 @@ from responses_api_agents.codex_agent.transport import (
     rate_limit_proxy,
     served_terminal_response_id,
 )
-from tests.helpers.codex_served_responses import CASES, COMPLETED, CREATED, chunkings
+from tests.helpers.codex_served_responses import CASES, COMPLETED, CREATED, OVERSIZE, OVERSIZED_CASES, chunkings, event
 
 
 @pytest.mark.parametrize("statuses", [(429, 429, 200), (429, 429, 429), (400,), (500,)])
@@ -60,6 +60,7 @@ def test_reader_names_one_served_response_in_any_chunking(name) -> None:
         for start in range(0, len(stream), size):
             reader.feed(stream[start : start + size])
         assert reader.result() == expected, size
+        assert reader.skipped_oversized_event == (name in OVERSIZED_CASES), size
 
 
 def _attempt(response_id, *, status=200, invocation="owner", kind="turn", served="completed", **extra):
@@ -82,6 +83,17 @@ def _attempt(response_id, *, status=200, invocation="owner", kind="turn", served
         ([_attempt("resp_1"), _attempt("resp_2", served="failed")], "resp_1"),
         ([_attempt("resp_1"), _attempt("resp_2", served=None)], "resp_1"),
         ([_attempt("resp_1"), _attempt("resp_2", transport_error="upstream response ended early")], "resp_1"),
+        # An event too large to read may have named the last root call: name none rather than an earlier call.
+        ([_attempt("resp_1"), _attempt(None, served=None, served_event_oversized=True)], None),
+        ([_attempt(None, served=None, served_event_oversized=True), _attempt("resp_2")], "resp_2"),
+        ([_attempt("resp_1"), _attempt(None, served=None, served_event_oversized=True, kind="compaction")], "resp_1"),
+        (
+            [
+                _attempt("resp_1"),
+                _attempt(None, served=None, served_event_oversized=True, invocation="owner.child-thread"),
+            ],
+            "resp_1",
+        ),
         ([_attempt("resp_1"), _attempt(None, status=400, served=None)], "resp_1"),
         ([_attempt("resp_1"), {"status": None, "error": "ECONNREFUSED", "invocation_id": "owner"}], "resp_1"),
         ([{"status": 200}, {"status": 429}], None),
@@ -148,6 +160,66 @@ async def test_proxy_records_each_relayed_response_when_asked(record, monkeypatc
         assert served_terminal_response_id(attempts, "owner") == "resp_1"
     else:
         assert attempts is None
+
+
+async def test_an_oversized_last_event_names_no_call_rather_than_an_earlier_one(monkeypatch) -> None:
+    monkeypatch.setattr("nemo_gym.client.http_client.get_global_config_dict", lambda **kwargs: {})
+    monkeypatch.setattr("nemo_gym.client.http_client._GLOBAL_AIOHTTP_CLIENT", None)
+    # The second root turn's final event is over the readers' 8 MiB cap.
+    streams = [
+        CREATED + COMPLETED,
+        event("response.created", {"id": "resp_2", "status": "in_progress", "output": []})
+        + event("response.completed", {"id": "resp_2", "status": "completed", "pad": "y" * OVERSIZE}),
+    ]
+
+    async def upstream(incoming):
+        await incoming.read()
+        response = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream"})
+        await response.prepare(incoming)
+        await response.write(streams.pop(0))
+        await response.write_eof()
+        return response
+
+    body = json.dumps(
+        {
+            "client_metadata": {
+                "session_id": "root",
+                "thread_id": "root",
+                "x-codex-turn-metadata": json.dumps({"request_kind": "turn"}),
+            }
+        }
+    ).encode()
+    attempts = []
+    app = web.Application()
+    app.router.add_post("/responses", upstream)
+    runner = web.AppRunner(app)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        await runner.setup()
+        try:
+            await web.SockSite(runner, sock).start()
+            async with rate_limit_proxy(
+                f"http://127.0.0.1:{sock.getsockname()[1]}", "owner", attempts=attempts
+            ) as url:
+                for _ in range(2):
+                    response = await request("POST", f"{url}/responses", data=body)
+                    try:
+                        await response.read()
+                    finally:
+                        response.release()
+        finally:
+            await runner.cleanup()
+            await get_global_aiohttp_client().close()
+    assert attempts == [
+        {
+            "status": 200,
+            "invocation_id": "owner",
+            "request_kind": "turn",
+            "served_response": {"response_id": "resp_1", "status": "completed"},
+        },
+        {"status": 200, "invocation_id": "owner", "request_kind": "turn", "served_event_oversized": True},
+    ]
+    assert served_terminal_response_id(attempts, "owner") is None
 
 
 @pytest.mark.parametrize(

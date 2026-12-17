@@ -32,7 +32,7 @@ class ServedResponseReader:
     Keep this reading identical to the sandbox launcher's ``servedResponseReader``. ``result`` gives
     ``{"response_id": ..., "status": ...}`` when every event that names a response names the same id and exactly one
     terminal event ends the stream; otherwise ``None``. Only the current event is held, up to 8 MiB; a larger event
-    is skipped, so a stream ended by one names nothing.
+    is skipped, so a stream ended by one names nothing, and ``skipped_oversized_event`` says one was skipped.
     """
 
     def __init__(self) -> None:
@@ -43,6 +43,7 @@ class ServedResponseReader:
         self._ends_with_newline = False
         self._after_carriage_return = False
         self._skipping = False
+        self.skipped_oversized_event = False
 
     def feed(self, chunk: bytes) -> None:
         # A CRLF split across chunks: its CR already ended the line.
@@ -75,6 +76,7 @@ class ServedResponseReader:
             self._parts = []
             self._size = 0
             self._skipping = True
+            self.skipped_oversized_event = True
 
     def _finish(self, tail: bytes) -> None:
         frame = b"".join(self._parts) + tail
@@ -82,7 +84,9 @@ class ServedResponseReader:
         self._size = 0
         oversized = self._skipping or len(frame) > _MAX_SERVED_EVENT_BYTES
         self._skipping = False
-        if not oversized:
+        if oversized:
+            self.skipped_oversized_event = True
+        else:
             self._read(frame)
 
     def _read(self, frame: bytes) -> None:
@@ -112,21 +116,28 @@ def served_terminal_response_id(attempts: Sequence[Mapping[str, JsonValue]], inv
     ``attempts`` are the forwarder's records in request order (the sandbox launcher's ``model_attempts.jsonl``).
     Only a ``turn`` request of the root thread whose stream completed and named one completed or incomplete
     response counts. A compaction request is skipped: after a compaction the scored call is the root thread's last
-    call after the summary. A child thread's calls are skipped too, since they belong to another chain.
+    call after the summary. A child thread's calls are skipped too, since they belong to another chain. A root
+    ``turn`` call whose stream named nothing because an event was too large to read ends the search with ``None``:
+    that event may have named the scored call, so an earlier call would be the wrong one.
     """
     for attempt in reversed(attempts):
-        served = attempt.get("served_response")
-        if (
+        if not (
             attempt.get("status") == 200
             and not attempt.get("transport_error")
             and attempt.get("invocation_id") == invocation_id
             and attempt.get("request_kind") == "turn"
-            and isinstance(served, Mapping)
+        ):
+            continue
+        served = attempt.get("served_response")
+        if (
+            isinstance(served, Mapping)
             and served.get("status") in ("completed", "incomplete")
             and isinstance(served.get("response_id"), str)
             and served["response_id"]
         ):
             return served["response_id"]
+        if attempt.get("served_event_oversized") is True:
+            return None
     return None
 
 
@@ -168,7 +179,8 @@ async def rate_limit_proxy(
     """Forward Responses requests, retaining every attempt at the Gym capture endpoint.
 
     ``attempts``, when given, receives one record per relayed response in the sandbox launcher's attempt form:
-    its HTTP status, the request's invocation ID and Codex request kind, and the response its stream served.
+    its HTTP status, the request's invocation ID and Codex request kind, and the response its stream served, or
+    ``served_event_oversized`` when it named none and an event was too large to read.
     """
 
     async def forward(incoming: web.Request) -> web.StreamResponse:
@@ -216,15 +228,18 @@ async def rate_limit_proxy(
                     reader.observe()
                     # Codex hangs up once it reads the terminal event, so a later write can fail: record the attempt.
                     if attempts is not None:
+                        record: dict[str, JsonValue] = {
+                            "status": upstream.status,
+                            "invocation_id": headers["x-session-id"],
+                        }
+                        if kind is not None:
+                            record["request_kind"] = kind
                         served_response = served.result() if served is not None else None
-                        attempts.append(
-                            {
-                                "status": upstream.status,
-                                "invocation_id": headers["x-session-id"],
-                                **({"request_kind": kind} if kind is not None else {}),
-                                **({"served_response": served_response} if served_response is not None else {}),
-                            }
-                        )
+                        if served_response is not None:
+                            record["served_response"] = served_response
+                        elif served is not None and served.skipped_oversized_event:
+                            record["served_event_oversized"] = True
+                        attempts.append(record)
                 return response
             finally:
                 upstream.release()
