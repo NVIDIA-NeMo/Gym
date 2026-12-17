@@ -35,6 +35,9 @@ from resources_servers.deepcad.app import (
 from resources_servers.deepcad.geometry import load_solid, score
 
 
+ROOT_CHECK = 'test "$(id -u)" -eq 0'
+
+
 def request(text: str) -> DeepCADVerifyRequest:
     return DeepCADVerifyRequest.model_validate(
         {
@@ -257,7 +260,7 @@ async def test_opensandbox_grading_runs_code_unprivileged_without_egress(server:
     sandbox.download.side_effect = write_sealed_step
     sandbox.exec.side_effect = [
         SandboxExecResult("", "", 0),
-        SandboxExecResult('{"status": 0}', "", 0),
+        SandboxExecResult('{"status": 401}', "", 0),
         SandboxExecResult("", "", 0),
         SandboxExecResult("", "", 0),
         SandboxExecResult("100", "", 0),
@@ -272,7 +275,7 @@ async def test_opensandbox_grading_runs_code_unprivileged_without_egress(server:
     assert result["reward"] == 0.82
     assert factory.call_args.args[1].provider_options == {"network_policy": {"defaultAction": "deny", "egress": []}}
     probe, service, switch, execution, check, seal = sandbox.exec.call_args_list
-    assert switch.args[0] == "true" and switch.kwargs["user"] == "root"
+    assert switch.args[0] == ROOT_CHECK and switch.kwargs["user"] == "root"
     assert probe.kwargs["user"] == service.kwargs["user"] == execution.kwargs["user"] == check.kwargs["user"] == "cad"
     assert service.args[0].endswith(f" {EXEC_SERVICE_PORT}") and " -I -c " in service.args[0]
     assert seal.kwargs["user"] == "root"
@@ -327,7 +330,7 @@ async def test_opensandbox_grading_by_name_runs_code_as_the_configured_user(serv
     sandbox.download.side_effect = write_sealed_step
     sandbox.exec.side_effect = [
         SandboxExecResult("", "", 0),
-        SandboxExecResult('{"status": 0}', "", 0),
+        SandboxExecResult('{"status": 401}', "", 0),
         SandboxExecResult("", "", 0),
         SandboxExecResult("", "", 0),
         SandboxExecResult("100", "", 0),
@@ -342,7 +345,7 @@ async def test_opensandbox_grading_by_name_runs_code_as_the_configured_user(serv
     assert result["reward"] == 0.82
     assert factory.call_args.args[1].provider_options == {"network_policy": {"defaultAction": "deny", "egress": []}}
     probe, service, switch, execution, check, seal = sandbox.exec.call_args_list
-    assert switch.args[0] == "true" and switch.kwargs["user"] == "root"
+    assert switch.args[0] == ROOT_CHECK and switch.kwargs["user"] == "root"
     assert probe.kwargs["user"] == service.kwargs["user"] == execution.kwargs["user"] == "builder"
     assert check.kwargs["user"] == "builder"
     assert seal.kwargs["user"] == "root"
@@ -436,7 +439,7 @@ async def test_sandbox_user_setup_errors_are_masked_not_scored(
     # the seal are canned.
     canned = [
         None,
-        SandboxExecResult('{"status": 0}', "", 0),
+        SandboxExecResult('{"status": 401}', "", 0),
         SandboxExecResult("", "", 0),
         None,
         SandboxExecResult("100", "", 0),
@@ -886,33 +889,53 @@ def _sealed_sandbox(*results: SandboxExecResult) -> tuple[AsyncMock, MagicMock]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "size, scored", [(0, False), (64, True), (65, False)], ids=["empty", "at-limit", "over-limit"]
+    "sizes, scored",
+    [([64], True), ([0, 64], True), ([65, 64], True), ([0, 0], False), ([65, 65], False)],
+    ids=["at-limit", "empty-then-good", "over-limit-then-good", "empty-twice", "over-limit-twice"],
 )
-async def test_the_host_checks_the_size_of_the_downloaded_step(server, size, scored):
-    # On a deployment where the program can get root in the sandbox, it can replace the sealed copy after the seal
-    # step. The host then checks the size again before it parses the file.
-    server.config.inconclusive_verification_retries = 0
+async def test_a_download_that_contradicts_the_seal_is_retried_then_masked(server, sizes, scored):
+    # The seal step returns a path only for a nonempty file within the limit, so a download that disagrees is an
+    # infrastructure failure. The host checks the size before it parses the file, and grades the same submission
+    # again in a fresh sandbox.
+    server.config.inconclusive_verification_retries = 1
     server.config.max_step_bytes = 64
-    sandbox, context = _sealed_sandbox(
-        SandboxExecResult("", "", 0),
-        SandboxExecResult("", "", 0),
-        SandboxExecResult("10", "", 0),
-        SandboxExecResult('{"path":"/tmp/deepcad-sealed-test/prediction.step"}', "", 0),
-    )
-    sandbox.download.side_effect = lambda source, destination: Path(destination).write_bytes(b"x" * size)
+    sandboxes = []
+    for size in sizes:
+        sandbox, context = _sealed_sandbox(
+            SandboxExecResult("", "", 0),
+            SandboxExecResult("", "", 0),
+            SandboxExecResult("10", "", 0),
+            SandboxExecResult('{"path":"/tmp/deepcad-sealed-test/prediction.step"}', "", 0),
+        )
+        sandbox.download.side_effect = lambda source, destination, size=size: Path(destination).write_bytes(
+            b"x" * size
+        )
+        sandboxes.append((sandbox, context))
     scorer = AsyncMock(return_value={"reward": 0.82})
     with (
-        patch("resources_servers.deepcad.app.AsyncSandbox", return_value=context),
+        patch("resources_servers.deepcad.app.AsyncSandbox", side_effect=[context for _, context in sandboxes]),
+        patch("resources_servers.deepcad.app.asyncio.sleep", new_callable=AsyncMock),
         patch.object(DeepCADResourcesServer, "_score", scorer),
     ):
         result = await server._evaluate("result=1", "box.step")
+    assert all(sandbox.download.await_count == 1 for sandbox, _ in sandboxes)
     if scored:
-        assert result["reward"] == 0.82
+        assert result["reward"] == 0.82 and not result.get("mask_sample", False)
         scorer.assert_awaited_once()
     else:
-        assert result["reward"] == 0 and not result.get("mask_sample", False)
-        assert result["failure_kind"] == "deepcad:artifact"
+        assert result["mask_sample"] and result["failure_kind"] == PROVIDER_UNAVAILABLE
+        assert result["evaluation_completed"] is False and result["reward"] == 0
+        assert "Downloaded STEP artifact is empty or larger than max_step_bytes" in result["failure_reason"]
         scorer.assert_not_awaited()
+
+
+def _as_another_user() -> tuple[str, ...]:
+    # A prefix that runs a local command as a user that is not root.
+    if os.geteuid() != 0:
+        return ()
+    if shutil.which("setpriv") is None:
+        pytest.skip("Needs setpriv to run as another user")
+    return ("setpriv", "--reuid=65534", "--regid=65534", "--clear-groups")
 
 
 @pytest.mark.asyncio
@@ -922,40 +945,55 @@ async def test_the_host_checks_the_size_of_the_downloaded_step(server, size, sco
         SandboxExecResult("", "su: Authentication failure", 1),
         SandboxExecResult(None, None, -1, "user_switch_unavailable"),
         SandboxExecResult("", "", 0, "runtime"),
+        None,
     ],
-    ids=["refused", "switch-unavailable", "runtime"],
+    ids=["refused", "switch-unavailable", "runtime", "keeps-the-default-user"],
 )
-async def test_a_failed_switch_to_root_masks_the_sample_before_the_program_runs(server, switch):
+async def test_a_failed_switch_to_root_masks_the_sample_before_the_program_runs(server, tmp_path, switch):
     # If only the switch to root fails, the seal step finds it only for answers that reach it. The check before the
-    # program masks every row the same way.
+    # program masks every row the same way. In the last case the provider accepts the user but ignores it, as
+    # OpenShell does, so the check runs for real as a user that is not root.
     server.config.inconclusive_verification_retries = 0
     server.config.sandbox_provider = {"opensandbox": {}}
     server.config.sandbox_user = "cad"
-    sandbox, context = _sealed_sandbox(SandboxExecResult("", "", 0), SandboxExecResult('{"status": 0}', "", 0), switch)
+    prefix = _as_another_user() if switch is None else ()
+    results = [SandboxExecResult("", "", 0), SandboxExecResult('{"status": 401}', "", 0), switch]
+
+    async def run(command: str, **kwargs) -> SandboxExecResult:
+        result = results[sandbox.exec.await_count - 1]
+        return result if result is not None else _run_locally(tmp_path, command, prefix)
+
+    sandbox, context = _sealed_sandbox()
+    sandbox.exec.side_effect = run
     with patch("resources_servers.deepcad.app.AsyncSandbox", return_value=context):
         result = await server._evaluate("result=1", "box.step")
     assert result["mask_sample"] and result["failure_kind"] == PROVIDER_UNAVAILABLE
-    assert "switch to root" in result["failure_reason"]
-    if switch.stderr:
+    assert "switch to root (user ID 0)" in result["failure_reason"]
+    if switch is not None and switch.stderr:
         assert result["failure_reason"].endswith(switch.stderr)
+    # The program never ran.
     probe, service, root = sandbox.exec.call_args_list
     assert probe.kwargs["user"] == service.kwargs["user"] == "cad"
-    assert root.args[0] == "true" and root.kwargs["user"] == "root"
+    assert root.args[0] == ROOT_CHECK and root.kwargs["user"] == "root"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("user", [None, "cad"])
-async def test_a_failed_probe_reports_its_error_output(server, user):
+@pytest.mark.parametrize("background", [False, True], ids=["foreground", "background"])
+async def test_a_failed_probe_reports_its_error_output(server, user, background):
     server.config.inconclusive_verification_retries = 0
     if user:
         server.config.sandbox_provider = {"opensandbox": {}}
         server.config.sandbox_user = user
     error = "Traceback (most recent call last):\n  ...\nModuleNotFoundError: No module named 'cadquery'\n"
-    sandbox, context = _sealed_sandbox(SandboxExecResult("", error, 1))
+    # A background command on OpenSandbox puts both streams in stdout, and stderr can hold only the exit status.
+    probe = SandboxExecResult(error, "exit status 1", 1) if background else SandboxExecResult("", error, 1)
+    sandbox, context = _sealed_sandbox(probe)
     with patch("resources_servers.deepcad.app.AsyncSandbox", return_value=context):
         result = await server._evaluate("result=1", "box.step")
     assert result["mask_sample"] and result["failure_kind"] == PROVIDER_UNAVAILABLE
-    assert result["failure_reason"].endswith("ModuleNotFoundError: No module named 'cadquery'")
+    ending = "ModuleNotFoundError: No module named 'cadquery'" + (" exit status 1" if background else "")
+    assert result["failure_reason"].endswith(ending)
     assert sandbox.exec.await_count == 1
 
 
@@ -1006,10 +1044,22 @@ async def test_an_open_command_service_masks_the_sample_before_the_program_runs(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [0, 401, 403], ids=["no-service", "unauthorized", "forbidden"])
-async def test_a_command_service_that_refuses_or_is_absent_lets_grading_go_on(server, status):
+@pytest.mark.parametrize(
+    "provider, status",
+    [("opensandbox", 401), ("opensandbox", 403), ("docker", 401), ("docker", 403), ("docker", 0)],
+    ids=[
+        "opensandbox-unauthorized",
+        "opensandbox-forbidden",
+        "docker-unauthorized",
+        "docker-forbidden",
+        "docker-none",
+    ],
+)
+async def test_a_command_service_that_refuses_or_is_absent_lets_grading_go_on(server, provider, status):
+    # OpenSandbox runs the service in every sandbox, so there only a refusal lets grading go on. With another
+    # provider, a refused connection (status 0) means that there is no service.
     server.config.inconclusive_verification_retries = 0
-    server.config.sandbox_provider = {"opensandbox": {}}
+    server.config.sandbox_provider = {provider: {}}
     server.config.sandbox_user = "cad"
     sandbox, context = _sealed_sandbox(
         SandboxExecResult("", "", 0),
@@ -1039,14 +1089,36 @@ async def test_a_command_service_that_refuses_or_is_absent_lets_grading_go_on(se
             SandboxExecResult("", "Traceback (most recent call last):\nBadStatusLine: x", 1),
             "check failed: Traceback (most recent call last): BadStatusLine: x",
         ),
+        (
+            SandboxExecResult(
+                "", "Traceback (most recent call last):\nhttp.client.RemoteDisconnected: Remote end closed", 1
+            ),
+            "check failed: Traceback (most recent call last): http.client.RemoteDisconnected: Remote end closed",
+        ),
+        (
+            SandboxExecResult("Traceback (most recent call last):\nTimeoutError: timed out\n", "exit status 1", 1),
+            "check failed: Traceback (most recent call last): TimeoutError: timed out exit status 1",
+        ),
+        (SandboxExecResult('{"status": 0}', "", 0), "refused the connection on port 44772"),
         (SandboxExecResult("", "", 0), "gave no status: Expecting value"),
         (SandboxExecResult('{"state": "ok"}', "", 0), "gave no status: 'status'"),
         (SandboxExecResult("", "", 0, "runtime"), "command service check failed"),
     ],
-    ids=["not-found", "server-error", "check-crashed", "no-reply", "no-status", "runtime"],
+    ids=[
+        "not-found",
+        "server-error",
+        "check-crashed",
+        "lost-reply",
+        "timed-out",
+        "no-service-on-opensandbox",
+        "no-output",
+        "no-status",
+        "runtime",
+    ],
 )
 async def test_an_unexpected_command_service_answer_is_retried_then_masked(server, service, reason):
-    # Only a refusal or no service lets grading go on. Any other answer is an infrastructure failure.
+    # On OpenSandbox only a refusal lets grading go on. Any other answer, or no answer, is an infrastructure failure,
+    # so the sample is retried and then masked, and the program never runs.
     server.config.inconclusive_verification_retries = 1
     server.config.sandbox_provider = {"opensandbox": {}}
     server.config.sandbox_user = "cad"
@@ -1064,12 +1136,20 @@ async def test_an_unexpected_command_service_answer_is_retried_then_masked(serve
 
 
 class _CommandService(http.server.BaseHTTPRequestHandler):
-    status = 200
+    # A number is the status of the reply. "lost" closes the connection with no reply. "late" replies after the
+    # check stops waiting.
+    status: int | str = 200
     requests: list[tuple[str, dict]] = []
+    release = threading.Event()
 
     def do_POST(self) -> None:
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         type(self).requests.append((self.path, body))
+        if type(self).status == "lost":
+            return
+        if type(self).status == "late":
+            type(self).release.wait(30)
+            return
         self.send_response(type(self).status)
         self.send_header("Content-Length", "0")
         self.end_headers()
@@ -1078,16 +1158,21 @@ class _CommandService(http.server.BaseHTTPRequestHandler):
         pass
 
 
-@pytest.mark.parametrize("status", [200, 401, 403, None], ids=["open", "unauthorized", "forbidden", "no-service"])
+@pytest.mark.parametrize(
+    "status",
+    [200, 401, 403, None, "lost", "late"],
+    ids=["open", "unauthorized", "forbidden", "no-service", "lost-reply", "timed-out"],
+)
 def test_the_command_service_check_reports_what_the_service_answers(status):
-    # The check runs for real against a local service on a free port.
+    # The check runs for real against a local service on a free port. Status 0 means only a refused connection. A
+    # lost reply or a timeout fails the check, so the caller retries the sample.
     if status is None:
         with socket.socket() as free:
             free.bind(("127.0.0.1", 0))
             port = free.getsockname()[1]
         service = None
     else:
-        handler = type("Handler", (_CommandService,), {"status": status, "requests": []})
+        handler = type("Handler", (_CommandService,), {"status": status, "requests": [], "release": threading.Event()})
         service = http.server.HTTPServer(("127.0.0.1", 0), handler)
         port = service.server_address[1]
         threading.Thread(target=service.serve_forever, daemon=True).start()
@@ -1101,9 +1186,14 @@ def test_the_command_service_check_reports_what_the_service_answers(status):
         )
     finally:
         if service is not None:
+            handler.release.set()
             service.shutdown()
             service.server_close()
-    assert done.returncode == 0, done.stderr
-    assert json.loads(done.stdout.strip().splitlines()[-1]) == {"status": status or 0}
+    if isinstance(status, str):
+        assert done.returncode != 0 and not done.stdout.strip()
+        assert ("RemoteDisconnected" if status == "lost" else "TimeoutError") in done.stderr
+    else:
+        assert done.returncode == 0, done.stderr
+        assert json.loads(done.stdout.strip().splitlines()[-1]) == {"status": status or 0}
     if service is not None:
         assert handler.requests == [("/command", {"command": "true", "background": True})]

@@ -57,20 +57,27 @@ can replace the sealed STEP before download, even with outbound network access
 disabled. The user drop is only as strong as that service. On some deployments,
 the service runs a command as root for any process in the sandbox that asks.
 DeepCAD checks for this before the program runs. As `sandbox_user`, it asks the
-service on port 44772 to run `true`. If the service runs it, DeepCAD masks the
-sample at once, with no retry, so every sample on such a deployment is masked.
+service on port 44772 to run `true`. If the service runs it, DeepCAD immediately
+masks every submission that reaches this check, without retrying. Empty,
+oversized or syntactically invalid code still scores zero before this check.
 To fix the deployment, make the service require its per-sandbox token
-(`X-EXECD-ACCESS-TOKEN`). A refusal (HTTP 401 or 403), or no service on that
-port, lets grading go on. Any other answer masks the sample after the retries.
+(`X-EXECD-ACCESS-TOKEN`). OpenSandbox runs the service in every sandbox, so
+there only a refusal (HTTP 401 or 403) lets grading go on. With other
+providers, such as Docker, a refused connection means that there is no service
+on that port, so grading goes on too. Any other result, such as a timeout or a
+lost reply, masks the sample after the retries, and the program does not run.
 
 Before the program runs, DeepCAD checks as `sandbox_user` that the user ID is
 not 0, that the user can read the program and the runner, and that it can write
 `/sandbox` and the log. It also checks that the command service refuses
-`sandbox_user`, as above, and that a command can switch to root, as the seal
-step needs. If a check fails, DeepCAD masks the sample, and the reason
-includes the error output of the check. After the download, the host checks the
-size of the sealed STEP again, before it reads the file. An empty file, or one
-larger than `max_step_bytes`, counts as a zero.
+`sandbox_user`, as above, and that a command run as root has user ID 0, as the
+seal step needs. If a check fails, DeepCAD masks the sample, and the reason
+includes the end of the output of the check. The seal step returns a file only
+if it is not empty and not larger than `max_step_bytes`. After the download, the
+host checks the size again, before it reads the file. If the downloaded file is
+empty or too large, DeepCAD grades the same submission again in a fresh sandbox,
+and masks the sample if the retries fail. Code or geometry that fails before or
+during the seal step still scores zero.
 
 Each grading sandbox asks for a deny-all egress policy. Only the deployment can
 enforce it, at the packet level. The provider setting

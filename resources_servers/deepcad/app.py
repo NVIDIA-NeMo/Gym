@@ -49,8 +49,9 @@ NO_EGRESS = {"defaultAction": "deny", "egress": []}
 # same fixed port (``opensandbox.constants.DEFAULT_EXECD_PORT``).
 EXEC_SERVICE_PORT = 44772
 # Runs as the grading user before the program. The service runs commands as the image's default user, which is root
-# when sandbox_user is needed. A deployment that requires its per-sandbox token answers 401 or 403. No answer means
-# no such service. Proxies are skipped, so the request stays on loopback.
+# when sandbox_user is needed. A deployment that requires its per-sandbox token answers 401 or 403. Status 0 means a
+# refused connection, so no service on the port. A timeout or a lost reply leaves the answer unknown, so the check
+# fails and the sample is retried. Proxies are skipped, so the request stays on loopback.
 EXEC_SERVICE_PROBE = """
 import json, sys, urllib.error, urllib.request
 
@@ -64,7 +65,9 @@ try:
         status = reply.status
 except urllib.error.HTTPError as error:
     status = error.code
-except OSError:
+except urllib.error.URLError as error:
+    if not isinstance(error.reason, ConnectionRefusedError):
+        raise
     status = 0
 print(json.dumps({"status": status}))
 """
@@ -187,8 +190,13 @@ class _ConfigurationError(RuntimeError):
 
 
 def _error_detail(result: SandboxExecResult) -> str:
-    """Return the end of a failed check's error output, so the reason of a masked row tells the causes apart."""
-    detail = " ".join((result.stderr or "").split())[-300:]
+    """Return the end of a failed check's output, so the reason of a masked row tells the causes apart.
+
+    Both streams count. A background command on OpenSandbox puts both in stdout, and stderr can hold only the exit
+    status.
+    """
+    output = f"{result.stdout or ''} {result.stderr or ''}"
+    detail = " ".join(output.split())[-300:]
     return f": {detail}" if detail else ""
 
 
@@ -450,14 +458,25 @@ class DeepCADResourcesServer(SimpleResourcesServer):
                                 f"sandbox_user {self.config.sandbox_user}, so the program can get root and replace the "
                                 "sealed STEP. The deployment must require its per-sandbox token"
                             )
+                        if status == 0 and remote:
+                            # OpenSandbox runs the service in every sandbox. If the check finds no service, it did
+                            # not reach that service, so only an explicit refusal lets grading go on.
+                            raise RuntimeError(
+                                f"Sandbox command service refused the connection on port {EXEC_SERVICE_PORT}, but "
+                                "OpenSandbox runs one in every sandbox"
+                            )
                         if status not in (0, 401, 403):
                             raise RuntimeError(f"Sandbox command service answered sandbox_user with HTTP {status}")
                         # The seal step switches to root. If only that switch fails, a failure found there masks
                         # only the answers that reach it, so the mean is biased. Checking it here masks every row.
-                        switch = await sandbox.exec("true", user="root", env={"HOME": "/root"}, timeout_s=30)
+                        # A provider can also accept the user and run the command as the default user, so the check
+                        # asks for user ID 0.
+                        switch = await sandbox.exec(
+                            'test "$(id -u)" -eq 0', user="root", env={"HOME": "/root"}, timeout_s=30
+                        )
                         if switch.return_code or switch.error_type:
                             raise RuntimeError(
-                                f"Sandbox cannot switch to root for the seal step{_error_detail(switch)}"
+                                f"Sandbox cannot switch to root (user ID 0) for the seal step{_error_detail(switch)}"
                             )
                     preload_flag = " --preload-cq" if self.config.preload_cq else ""
                     execution_deadline = time.monotonic() + self.config.execution_timeout_s
@@ -521,14 +540,14 @@ class DeepCADResourcesServer(SimpleResourcesServer):
                     if not re.fullmatch(r"/tmp/deepcad-sealed-[A-Za-z0-9_-]+/prediction\.step", sealed_path):
                         raise RuntimeError("Invalid sealed artifact path")
                     await sandbox.download(sealed_path, prediction)
-                # The seal step bounds the size. Check it again on the host before the host parses the file: on a
-                # deployment where the program can get root in the sandbox, the program can replace the sealed copy.
+                # The seal step returns a path only for a nonempty file within the limit. A download that disagrees
+                # is an infrastructure failure, so the same submission is retried and then masked. The host checks
+                # the size before it parses the file.
                 if not 0 < prediction.stat().st_size <= self.config.max_step_bytes:
-                    return {
-                        "reward": 0.0,
-                        "failure_kind": "deepcad:artifact",
-                        "failure_reason": "Downloaded STEP artifact is empty or larger than max_step_bytes",
-                    }
+                    raise RuntimeError(
+                        "Downloaded STEP artifact is empty or larger than max_step_bytes, although the seal step "
+                        "accepted it"
+                    )
                 failure_kind = VERIFIER_ERROR
                 scored = await self._score(prediction, reference, view_mode=view_mode, artifact_dir=None)
                 return scored
