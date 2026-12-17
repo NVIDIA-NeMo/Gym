@@ -337,11 +337,11 @@ jobs:
 
   provider_e2e_tests:
     name: ${{ matrix.provider }}-e2e
-    needs: [classify_changes, unit_tests]
+    needs: [classify_changes, cicd-wait-for-ci-command, unit_tests]
     # Nightly only: exercises a live external inference provider (Fireworks).
     # Run nightly, or on-demand via workflow_dispatch, instead of on every PR
-    # push. Only needs [classify_changes, unit_tests] (no pre-flight/
-    # container_build dependency), so only those two are checked here.
+    # push. Checks classification, the CI command gate, and unit tests
+    # without depending on pre-flight or the container build.
     # TEMPORARILY DISABLED: this live Fireworks smoke test is currently failing.
     # Remove the leading `false &&` once the provider is healthy again.
     if: >-
@@ -350,6 +350,7 @@ jobs:
         false &&
         needs.classify_changes.outputs.is_nightly == 'true' &&
         needs.classify_changes.result == 'success' &&
+        needs.cicd-wait-for-ci-command.result == 'success' &&
         (needs.unit_tests.result == 'success' || needs.unit_tests.result == 'skipped')
       }}
     timeout-minutes: 20
