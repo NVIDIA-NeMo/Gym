@@ -47,7 +47,12 @@ Partial credit does not count as a terminal win for binary task success.
 | PegJump | Pegs removed out of 13 |
 | RushHour | Fraction of the initial distance to the exit covered by the red car |
 | TowerOfHanoiMultiTurn | Disks in the correct stack from the bottom of tower C |
-| WordSearch | Target words found. Only the first complete coordinate group is played each turn, even if it is out of bounds. |
+| WordSearch | Target words found. Only the first coordinate group TextArena can parse is played each turn. |
+
+WordSearch expects four unsigned integers in brackets, separated by exactly
+one whitespace character. It skips malformed groups such as `[-1 0 0 0]`
+and `[1  2 3 4]`. A well-formed but out-of-bounds guess still uses the turn.
+For example, `[99 0 0 0][7 2 7 11]` plays only the first guess.
 
 RushHour uses the same net progress rule at cutoff and provider termination.
 Starting in column 1 with the exit in column 4, advancing to column 2 earns
