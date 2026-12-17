@@ -6,7 +6,7 @@
 name = "gym-mcp-universe"
 version = "0.0.0"
 requires-python = ">=3.13.14"
-dependencies = ["nemo-gym[dev]", "yfinance", "pandas"]
+dependencies = ["nemo-gym[dev]", "yfinance==0.2.61", "pandas"]
 
 [tool.uv]
 package = false
