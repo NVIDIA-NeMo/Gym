@@ -167,8 +167,8 @@ dataset digest under `tasksets.<name>.dataset_digest`.
 - **One entry of `compose-images.json`**, keyed by the image reference as written, to pick up a tag that moved, such
   as a republished `FROM myorg/env:latest`. The next prepare reads that image again. Moving the whole file aside
   reads every image again and also rebuilds every built image.
-- **The buildah storage folder** (`/raid/scratch/<user>/nemo-gym-buildah`, or `nemo-gym-buildah` in the system temp
-  folder), when no build runs.
+- **The buildah storage folder** (`builds.storage_root`, by default `/raid/scratch/<user>/nemo-gym-buildah`, or
+  `nemo-gym-buildah` in the system temp folder), when no build runs.
 
 Otherwise keep `compose-images.json` and `built-images.json` with the task folders while you still run the dataset.
 
