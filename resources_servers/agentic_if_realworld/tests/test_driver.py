@@ -115,7 +115,10 @@ def test_adaptive_capture_selected_parameters_and_resume(
             )
             result = await resources.aggregate_metrics(body)
             return SimpleNamespace(value=result.model_dump(), release=lambda: None)
-        assert kwargs["url_path"] == "/verify" and kwargs["_max_num_tries"] == 1
+        assert kwargs["url_path"] == "/verify"
+        cache_validation = body.get("cached_judge_only") or body.get("validate_judge_cache")
+        assert kwargs["_max_num_tries"] == (3 if cache_validation else 1)
+        assert kwargs["_retry_other_errors"] is False
         verification.append(copy.deepcopy(body))
         result = await verifier.verify(VerifyRequest.model_validate(body))
         return SimpleNamespace(value=result.model_dump(), release=lambda: None)

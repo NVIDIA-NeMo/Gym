@@ -34,6 +34,7 @@ from responses_api_agents.nooa_agent.tests.test_app import close, open_session
 from responses_api_agents.nooa_agent.tests.test_config import agent_config
 from responses_api_agents.nooa_agent.tests.test_environment import _environment, _paths, _request, _Response
 from responses_api_agents.nooa_agent.tests.test_gym_llm import FakeHTTPResponse, model_response
+from responses_api_agents.nooa_agent.tests.test_limit_wrappers import fail_codeact_cleanup
 
 
 class IterationLimitedAgent(Agent):
@@ -414,12 +415,11 @@ async def test_codeact_cleanup_failure_after_policy_stop_skips_verification(
     instance, model_calls = iteration_agent(scenario=scenario)
     environment, client = _environment(instance)
     cleanup_failure = ConnectionError("sandbox cleanup connection lost")
-    cleanup = AsyncMock(side_effect=cleanup_failure)
-    monkeypatch.setattr(CodeActStrategy, "_close_sandbox", cleanup)
+    cleaned = fail_codeact_cleanup(monkeypatch, cleanup_failure)
 
     result = await environment.run_request(_request())
 
-    cleanup.assert_awaited_once()
+    assert len(cleaned) == 1
     assert isinstance(cleanup_failure.__context__, GenerationError)
     assert result.failure.stage == "agent"
     assert result.result is None

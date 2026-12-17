@@ -82,7 +82,7 @@ TOOL_HOST_REQUIREMENTS = (
     "itsdangerous",
     "openai",
     "opentelemetry-sdk",
-    "orjson",
+    "meteorjson[orjson]",
     "packaging",
     "pydot",
     "python-multipart",
@@ -329,6 +329,11 @@ class ToolSidecarResources:
             if type(self).export_tool_state is not ToolSidecarResources.export_tool_state:
                 _guard_route(app, "/verify", self._graded_after_collecting)
             _guard_route(app, "/close_session", _forget_collected_on_close)
+
+    def run_token_routes(self) -> frozenset[str]:
+        """The routes only the run's own servers call (``SimpleServer.run_token_routes``), with the state import: only
+        the Environment Server copies a session's tool state back."""
+        return super().run_token_routes() | {TOOL_SIDECAR_IMPORT_STATE_PATH}  # type: ignore[misc]
 
     async def import_tool_sidecar_state(
         self, request: Request, body: ToolSidecarImportStateRequest

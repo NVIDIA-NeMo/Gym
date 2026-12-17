@@ -7,7 +7,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
-from copy import deepcopy
+from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -23,23 +23,24 @@ from resources_servers.litmus_agent.app import LitmusAgentConfig, LitmusAgentRes
 
 prepare_module = importlib.import_module("benchmarks.litmus-bench.prepare")
 BENCHMARK_DIR = Path(__file__).resolve().parents[1]
-CONFIG_FPATH = BENCHMARK_DIR / "config.yaml"
+DIRECT_CONFIG = BENCHMARK_DIR / "config_direct.yaml"
 
 
 def _source_row(*, uuid: str = "litmus-1", answer: float | str = 1.9231974) -> dict:
     return {
-        "dataset": "litmus_bench",
         "question_family": "tier5_admet_direct",
         "question_license": "OpenMDW-1.1",
-        "responses_create_params": {"input": [{"role": "user", "content": "Predict the property. Answer: number"}]},
+        "messages": [{"role": "user", "content": "Predict the property. Answer: number"}],
         "expected_answer": answer,
         "answer_type": "float",
-        "output_regex": r"Answer:\s*([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)",
-        "match": {"rule": "abs_window", "abs_tol": 0.3},
+        "task_config": {
+            "output_regex": r"Answer:\s*([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)",
+            "match": {"rule": "abs_window", "abs_tol": 0.3},
+        },
         "property": "LOG HLM_CLint (mL/min/kg)",
         "method": "direct",
-        "metadata": {"uuid": uuid, "sources": [{"dataset": "biogen", "row_id": "Mol2465"}]},
-        "agent_ref": {"name": "litmus_agent_agent"},
+        "uuid": uuid,
+        "metadata": {"sources": [{"dataset": "biogen", "row_id": "Mol2465"}]},
     }
 
 
@@ -71,8 +72,9 @@ def test_prepare_downloads_release_and_preserves_scoring_and_provenance(monkeypa
         _source_row(uuid="string", answer=" Paris "),
     ]
     rows[1]["answer_type"] = "bool"
-    rows[1].pop("match")
-    rows[2].update(answer_type="string", output_regex=r"Answer:\s*(.+)", match={"rule": "string_eq"})
+    rows[1]["task_config"].pop("match")
+    rows[2]["answer_type"] = "string"
+    rows[2]["task_config"].update(output_regex=r"Answer:\s*(.+)", match={"rule": "string_eq"})
     calls = _patch_release(monkeypatch, tmp_path, rows)
 
     output_path = prepare_module.prepare()
@@ -92,9 +94,8 @@ def test_prepare_downloads_release_and_preserves_scoring_and_provenance(monkeypa
     )
     prepared = [json.loads(line) for line in first_content.splitlines()]
     for source, result in zip(rows, prepared):
-        expected = deepcopy(source)
-        expected.pop("agent_ref")
-        expected["task_id"] = source["metadata"]["uuid"]
+        expected = source | source["task_config"] | {"task_id": source["uuid"], "dataset": "litmus_bench_v0.3"}
+        expected["responses_create_params"] = {"input": expected.pop("messages"), "max_output_tokens": 131072}
         assert result == expected
     assert prepared[0]["expected_answer"] == 1.9231974
     assert "match" not in prepared[1]
@@ -104,18 +105,21 @@ def test_prepare_downloads_release_and_preserves_scoring_and_provenance(monkeypa
 @pytest.mark.parametrize(
     ("mutate", "error"),
     [
-        (lambda row: row.pop("output_regex"), "missing required fields"),
+        (lambda row: row.pop("task_config"), "missing required fields"),
+        (lambda row: row.update(task_config=None), "task_config must be an object"),
+        (lambda row: row["task_config"].pop("output_regex"), "task_config.output_regex"),
         (lambda row: row.update(method="mcp-python"), "method must be 'direct'"),
-        (lambda row: row["responses_create_params"].update(tools=[{"type": "function"}]), "must not expose tools"),
+        (lambda row: row.update(messages=[]), "non-empty list"),
+        (lambda row: row["messages"][0].update(type="message"), "only role and content"),
         (lambda row: row.update(expected_answer=float("nan")), "finite and numeric"),
         (lambda row: row.update(expected_answer=True), "finite and numeric"),
         (lambda row: row.update(answer_type="unsupported"), "unsupported answer_type"),
         (lambda row: row.update(answer_type="string"), "expected_answer must be a string"),
         (lambda row: row.update(expected_answer="1.5"), "finite and numeric"),
         (lambda row: row.update(answer_type="bool", expected_answer=2), "must be 0 or 1"),
-        (lambda row: row.update(output_regex="("), "invalid output_regex"),
-        (lambda row: row.update(output_regex="(one)(two)"), "exactly one capture group"),
-        (lambda row: row["metadata"].pop("uuid"), "metadata.uuid"),
+        (lambda row: row["task_config"].update(output_regex="("), "invalid output_regex"),
+        (lambda row: row["task_config"].update(output_regex="(one)(two)"), "exactly one capture group"),
+        (lambda row: row.pop("uuid"), "uuid"),
     ],
 )
 def test_prepare_rejects_schema_drift(monkeypatch, tmp_path, mutate, error) -> None:
@@ -127,7 +131,7 @@ def test_prepare_rejects_schema_drift(monkeypatch, tmp_path, mutate, error) -> N
     assert not (tmp_path / "prepared/litmus-bench_benchmark.jsonl").exists()
 
 
-def test_prepare_rejects_duplicate_metadata_uuids(monkeypatch, tmp_path) -> None:
+def test_prepare_rejects_duplicate_uuids(monkeypatch, tmp_path) -> None:
     _patch_release(monkeypatch, tmp_path, [_source_row(), _source_row()])
     with pytest.raises(ValueError, match="duplicate uuid"):
         prepare_module.prepare()
@@ -158,6 +162,15 @@ def test_cache_rejects_old_modified_and_changed_release_data(monkeypatch, tmp_pa
     assert not prepare_module.is_prepared_data_current(output_path)
     prepare_module.prepare()
     assert prepare_module.is_prepared_data_current(output_path)
+    metrics = output_path.with_name(f"{output_path.stem}_metrics.json")
+    metrics.write_text("{}")
+    prepare_module.prepare()
+    assert metrics.exists()
+    with monkeypatch.context() as patch:
+        patch.setitem(prepare_module.EVAL_MAX_OUTPUT_TOKENS, None, 1024)
+        assert not prepare_module.is_prepared_data_current(output_path)
+        prepare_module.prepare()
+        assert not metrics.exists()
     output_path.write_text("modified benchmark\n")
     assert not prepare_module.is_prepared_data_current(output_path)
     prepare_module.prepare()
@@ -190,11 +203,11 @@ async def test_prepared_rows_keep_verifier_semantics(answer_type, expected, matc
     row = _source_row(answer=expected)
     row["answer_type"] = answer_type
     if answer_type == "string":
-        row["output_regex"] = r"Answer:\s*(.+)"
+        row["task_config"]["output_regex"] = r"Answer:\s*(.+)"
     if match is None:
-        row.pop("match")
+        row["task_config"].pop("match")
     else:
-        row["match"] = match
+        row["task_config"]["match"] = match
     prepared = json.loads(prepare_module._render_rows([row], expected_rows=1))
     server = LitmusAgentResourcesServer(
         config=LitmusAgentConfig(host="127.0.0.1", port=8080, entrypoint=""),
@@ -222,23 +235,37 @@ async def test_prepared_rows_keep_verifier_semantics(answer_type, expected, matc
         assert (await server.verify(request)).reward == expected_reward
 
 
-def test_benchmark_config_is_discoverable_and_isolated() -> None:
-    benchmark = BenchmarkConfig.from_config_path(CONFIG_FPATH, strict=False)
+def test_default_config_combines_direct_and_tier7():
+    initial = OmegaConf.merge(
+        OmegaConf.load(BENCHMARK_DIR / "config.yaml"), GlobalConfigDictParserConfig.NO_MODEL_GLOBAL_CONFIG_DICT
+    )
+    resolved = GlobalConfigDictParser().parse_no_environment(initial_global_config_dict=initial)
+    assert "max_output_tokens" not in resolved.get("responses_create_params", {})
+    direct = resolved.litmus_bench_benchmark_agent.responses_api_agents.simple_agent
+    tier7 = resolved.litmus_tier7_agent.responses_api_agents.synclaw_agent
+    assert [(d.name, d.num_repeats) for d in direct.datasets] == [("litmus-bench", 5)]
+    assert [(d.name, d.num_repeats) for d in tier7.datasets] == [("litmus-tier7", 1)]
+    assert direct.resources_server.name == "litmus_bench_benchmark_resources_server"
+    assert tier7.resources_server.name == "litmus_tier7_resources_server"
+
+
+def test_direct_config_is_discoverable_and_isolated() -> None:
+    benchmark = BenchmarkConfig.from_config_path(DIRECT_CONFIG, strict=False)
     assert benchmark is not None
     assert benchmark.name == "litmus-bench"
     assert benchmark.agent_name == "litmus_bench_benchmark_agent"
     assert benchmark.num_repeats == 5
     assert benchmark.dataset.prompt_config is None
     assert benchmark.dataset.jsonl_fpath == Path("benchmarks/litmus-bench/data/litmus-bench_benchmark.jsonl")
-    assert benchmark.dataset.prepare_script == Path("benchmarks/litmus-bench/prepare.py")
+    assert benchmark.dataset.prepare_script == Path("benchmarks/litmus-bench/prepare_direct.py")
 
     initial_config = OmegaConf.merge(
-        OmegaConf.load(CONFIG_FPATH), GlobalConfigDictParserConfig.NO_MODEL_GLOBAL_CONFIG_DICT
+        OmegaConf.load(DIRECT_CONFIG), GlobalConfigDictParserConfig.NO_MODEL_GLOBAL_CONFIG_DICT
     )
     resolved = GlobalConfigDictParser().parse_no_environment(initial_global_config_dict=initial_config)
+    assert "litmus_tier7_agent" not in resolved
     assert "litmus_agent" not in resolved
     assert "litmus_agent_agent" not in resolved
-    assert resolved.responses_create_params.max_output_tokens == 131072
     resource = resolved.litmus_bench_benchmark_resources_server.resources_servers.litmus_agent
     agent = resolved.litmus_bench_benchmark_agent.responses_api_agents.simple_agent
     assert resource.verified is False
@@ -246,31 +273,38 @@ def test_benchmark_config_is_discoverable_and_isolated() -> None:
     assert len(agent.datasets) == 1
     assert agent.datasets[0].license == "CC-BY-SA-4.0 AND LicenseRef-OpenMDW-1.1"
     manifest = EnvironmentManifest.model_validate(
-        OmegaConf.to_container(OmegaConf.load(BENCHMARK_DIR / "manifest.yaml"))
+        OmegaConf.to_container(OmegaConf.load(BENCHMARK_DIR / "config_direct/manifest.yaml"))
     )
     assert manifest.licensing == agent.datasets[0].license
 
 
 @pytest.mark.parametrize("config_name", ["litmus_agent", "litmus_agent_apptainer"])
-def test_training_sources_use_release_layout_and_combined_license(config_name: str) -> None:
+def test_standalone_verifier_registers_only_examples(config_name: str) -> None:
     config = OmegaConf.load(BENCHMARK_DIR.parents[1] / f"resources_servers/litmus_agent/configs/{config_name}.yaml")
-    dataset = DatasetConfig.model_validate(
-        OmegaConf.to_container(config.litmus_agent_agent.responses_api_agents.simple_agent.datasets[0])
-    )
-    assert dataset.source.repo_id == prepare_module.HF_DATASET
-    assert dataset.source.artifact_fpath == "train.jsonl"
-    assert dataset.jsonl_fpath == "resources_servers/litmus_agent/data/litmus-bench/train.jsonl"
-    assert dataset.license == "CC-BY-SA-4.0 AND LicenseRef-OpenMDW-1.1"
+    [data] = config.litmus_agent_agent.responses_api_agents.simple_agent.datasets
+    dataset = DatasetConfig.model_validate(OmegaConf.to_container(data))
+    assert dataset.type == "example"
+    assert dataset.jsonl_fpath == "resources_servers/litmus_agent/data/example.jsonl"
+
+
+SUBSET_PREPARERS = {
+    None: "prepare_direct",
+    "tier12": "prepare_tier12",
+    "direct": "prepare_adme_direct",
+    "analogue": "prepare_adme_analogue",
+    "comparison": "prepare_adme_comparison",
+    "tier7": "prepare_tier7",
+}
 
 
 @pytest.mark.parametrize("subset", ["tier12", "direct", "analogue", "comparison"])
-def test_subset_config_uses_shared_preparation(subset: str) -> None:
+def test_subset_config_uses_its_own_preparation(subset: str) -> None:
     name = "config_tier12" if subset == "tier12" else f"config_adme_{subset}"
     config = OmegaConf.load(BENCHMARK_DIR / f"{name}.yaml")
     benchmark = BenchmarkConfig.from_config_path(BENCHMARK_DIR / f"{name}.yaml", strict=False)
-    assert config.prepare_script_args.subset == subset
+    assert "prepare_script_args" not in config
     assert benchmark is not None
-    assert benchmark.dataset.prepare_script == Path("benchmarks/litmus-bench/prepare.py")
+    assert benchmark.dataset.prepare_script == Path(f"benchmarks/litmus-bench/{SUBSET_PREPARERS[subset]}.py")
     assert benchmark.dataset.jsonl_fpath.name == prepare_module._output_filename(subset)
     assert benchmark.num_repeats == 5
     manifest = EnvironmentManifest.model_validate(
@@ -281,10 +315,10 @@ def test_subset_config_uses_shared_preparation(subset: str) -> None:
 
 def test_subset_filters_by_family_and_preserves_rows_without_match(monkeypatch, tmp_path) -> None:
     direct = _source_row(uuid="direct")
-    direct.pop("match")
+    direct["task_config"].pop("match")
     comparison = _source_row(uuid="comparison", answer=1)
     comparison.update(question_family="tier5_admet_comparison", answer_type="bool")
-    comparison.pop("match")
+    comparison["task_config"].pop("match")
     _patch_release(monkeypatch, tmp_path, [direct, comparison])
     monkeypatch.setattr(
         prepare_module,
@@ -296,9 +330,8 @@ def test_subset_filters_by_family_and_preserves_rows_without_match(monkeypatch, 
     )
     for subset, source in [("direct", direct), ("comparison", comparison)]:
         output = prepare_module.prepare(subset=subset)
-        expected = deepcopy(source)
-        expected.pop("agent_ref")
-        expected["task_id"] = source["metadata"]["uuid"]
+        expected = source | source["task_config"] | {"task_id": source["uuid"], "dataset": "litmus_bench_v0.3"}
+        expected["responses_create_params"] = {"input": expected.pop("messages"), "max_output_tokens": 8192}
         assert json.loads(output.read_text()) == expected
         assert prepare_module.is_prepared_data_current(output)
 
@@ -316,8 +349,17 @@ def test_examples_follow_release_schema_and_subset(subset: str) -> None:
     name = "litmus-tier12" if subset == "tier12" else f"adme-tier5-{subset}"
     path = BENCHMARK_DIR / "data/examples" / f"{name}_example.jsonl"
     rows = [json.loads(line) for line in path.read_text().splitlines()]
-    rendered = prepare_module._render_rows(rows, expected_rows=10)
-    assert len(rendered.splitlines()) == 10
+    for row in rows:
+        assert row["dataset"] == "litmus_bench_v0.3"
+        assert row["task_id"] == row["uuid"]
+        assert "uuid" not in row["metadata"]
+    source = []
+    for row in rows:
+        item = {key: row[key] for key in (prepare_module.REQUIRED_FIELDS - {"messages"}) | {"uuid"}}
+        item["messages"] = row["responses_create_params"]["input"]
+        source.append(item)
+    rendered = prepare_module._render_rows(source, expected_rows=10)
+    assert [json.loads(line) for line in rendered.splitlines()] == rows
     assert all(row["question_family"] in prepare_module.SUBSET_FAMILIES[subset] for row in rows)
     assert all("agent_ref" not in row for row in rows)
     if subset == "tier12":
@@ -327,3 +369,115 @@ def test_examples_follow_release_schema_and_subset(subset: str) -> None:
 def test_unknown_subset_is_rejected() -> None:
     with pytest.raises(ValueError, match="Unknown Litmus-Bench subset"):
         prepare_module.prepare(subset="unknown")
+
+
+def test_tier7_cache_is_stale_without_synclaw(monkeypatch, tmp_path):
+    path = tmp_path / prepare_module._output_filename("tier7")
+    path.write_text("{}")
+    path.with_suffix(".source.json").write_text("{}")
+    monkeypatch.setattr(prepare_module, "_synclaw_version", MagicMock(side_effect=PackageNotFoundError("synclaw")))
+    assert not prepare_module.is_prepared_data_current(path)
+
+
+def test_tier7_uses_synclaw_project_and_agent():
+    benchmark = BenchmarkConfig.from_config_path(BENCHMARK_DIR / "config_tier7.yaml", strict=False)
+    assert benchmark.agent_name == "litmus_tier7_agent"
+    assert benchmark.dataset.prepare_project == Path("resources_servers/synclaw")
+    assert benchmark.dataset.jsonl_fpath.name == prepare_module._output_filename("tier7")
+    assert benchmark.num_repeats == 1
+    manifest = EnvironmentManifest.model_validate(
+        OmegaConf.to_container(OmegaConf.load(BENCHMARK_DIR / "config_tier7/manifest.yaml"))
+    )
+    assert manifest.agent_server == "synclaw_agent"
+    assert manifest.resources_server == "synclaw"
+
+
+@pytest.mark.parametrize("subset", list(SUBSET_PREPARERS))
+def test_subset_preparer_ignores_subset_of_another_benchmark(monkeypatch, subset: str | None) -> None:
+    # Gym passes a run's top-level prepare_script_args to every benchmark it prepares, whoever set them.
+    module = importlib.import_module(f"benchmarks.litmus-bench.{SUBSET_PREPARERS[subset]}")
+    calls = []
+    monkeypatch.setattr(module, "prepare_subset", lambda **kwargs: calls.append(kwargs) or Path("out.jsonl"))
+
+    assert module.prepare(subset="other", source_dir="/src") == Path("out.jsonl")
+    assert calls == [{"subset": subset, "source_dir": "/src"}]
+    assert module.is_prepared_data_current is prepare_module.is_prepared_data_current
+
+
+def test_benchmark_configs_use_dedicated_preparers() -> None:
+    configs = sorted(BENCHMARK_DIR.glob("config*.yaml"))
+    shared = [path.name for path in configs if "litmus-bench/prepare.py" in path.read_text()]
+    assert not shared
+    assert not [path.name for path in configs if "prepare_script_args" in path.read_text()]
+
+
+def test_direct_preparation_checks_but_never_dispatches_tier7(monkeypatch, tmp_path):
+    direct = _source_row()
+    tier7 = _source_row(uuid="route", answer="CCO")
+    tier7.update(question_family="tier7_synclaw", method="agentic", answer_type="string")
+    tier7["metadata"]["synclaw"] = {"synclaw_version": "v0.1.1"}
+    tier7["task_config"] = dict(
+        target_smiles="CCO",
+        excluded_tools=[],
+        max_turns=2,
+        max_tool_calls=3,
+        max_model_len=8192,
+        max_tokens=100,
+    )
+    tier7["messages"].insert(0, {"role": "system", "content": "Plan"})
+    _patch_release(monkeypatch, tmp_path, [direct, tier7])
+    monkeypatch.setattr(
+        prepare_module, "SUBSET_FAMILIES", {"direct": {"tier5_admet_direct": 1}, "tier7": {"tier7_synclaw": 1}}
+    )
+    assert json.loads(prepare_module.prepare().read_text())["task_id"] == direct["uuid"]
+    monkeypatch.setattr(prepare_module, "TRAIN_FILE", prepare_module.RELEASE_FILE)
+    monkeypatch.setattr(prepare_module, "TRAIN_COUNTS", {"tier5_admet_direct": 1, "tier7_synclaw": 1})
+    prepare_module.prepare_train(direct_only=True)
+    output = prepare_module.DATA_DIR / "litmus-direct_train.jsonl"
+    assert json.loads(output.read_text())["task_id"] == direct["uuid"]
+    assert not (prepare_module.DATA_DIR / "litmus-tier7_train.jsonl").exists()
+
+    del tier7["task_config"]["target_smiles"]
+    with pytest.raises(ValueError, match="target_smiles"):
+        prepare_module._render_rows([tier7], expected_rows=1)
+
+
+def test_direct_training_omits_direct_output_limit(monkeypatch, tmp_path):
+    _patch_release(monkeypatch, tmp_path, [_source_row()])
+    monkeypatch.setattr(prepare_module, "TRAIN_FILE", prepare_module.RELEASE_FILE)
+    monkeypatch.setattr(prepare_module, "TRAIN_COUNTS", {"tier5_admet_direct": 1})
+    prepare_module.prepare_train()
+    row = json.loads((prepare_module.DATA_DIR / "litmus-direct_train.jsonl").read_text())
+    assert "max_output_tokens" not in row["responses_create_params"]
+
+
+def test_training_invalidates_metrics_only_for_changed_rows(monkeypatch, tmp_path):
+    _patch_release(monkeypatch, tmp_path, [_source_row()])
+    monkeypatch.setattr(prepare_module, "TRAIN_FILE", prepare_module.RELEASE_FILE)
+    monkeypatch.setattr(prepare_module, "TRAIN_COUNTS", {"tier5_admet_direct": 1})
+    prepare_module.prepare_train(direct_only=True)
+    metrics = prepare_module.DATA_DIR / "litmus-direct_train_metrics.json"
+    metrics.write_text("{}")
+    prepare_module.prepare_train(direct_only=True)
+    assert metrics.exists()
+    _patch_release(monkeypatch, tmp_path, [_source_row(answer=2.9231974)])
+    monkeypatch.setattr(prepare_module, "TRAIN_FILE", prepare_module.RELEASE_FILE)
+    prepare_module.prepare_train(direct_only=True)
+    assert not metrics.exists()
+
+
+def test_training_config_binds_each_dataset_to_its_own_agent():
+    config = OmegaConf.merge(
+        OmegaConf.load(BENCHMARK_DIR / "config_train.yaml"), GlobalConfigDictParserConfig.NO_MODEL_GLOBAL_CONFIG_DICT
+    )
+    resolved = GlobalConfigDictParser().parse_no_environment(initial_global_config_dict=config)
+    for agent, kind, name in [
+        ("litmus_agent_agent", "simple_agent", "litmus-direct"),
+        ("synclaw_agent", "synclaw_agent", "litmus-tier7"),
+    ]:
+        [data] = resolved[agent].responses_api_agents[kind].datasets
+        dataset = DatasetConfig.model_validate(OmegaConf.to_container(data))
+        assert dataset.type == "train"
+        if name == "litmus-direct":
+            assert dataset.license == "CC-BY-SA-4.0 AND LicenseRef-OpenMDW-1.1"
+        assert dataset.jsonl_fpath == f"benchmarks/litmus-bench/data/{name}_train.jsonl"

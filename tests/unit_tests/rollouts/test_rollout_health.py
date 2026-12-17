@@ -21,12 +21,13 @@ import nemo_gym.cli.main as cli_main
 import nemo_gym.rollouts.health.checks as health_checks
 import nemo_gym.rollouts.rollout_collection as rollout_collection
 import nemo_gym.rollouts.rollout_health as health
-from nemo_gym.core.failure_kinds import VERIFIER_ERROR
+from nemo_gym.core.failure_kinds import VERIFIER_ERROR, FailureClass, FailureClassificationConfig
 from nemo_gym.core.responses_api_types import NeMoGymChatCompletion, NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.metrics.reward_profile import compute_aggregate_metrics
 from nemo_gym.models.capture_format import opening_key
 from nemo_gym.models.chat_completions_converter import ChatCompletionsConverter
 from nemo_gym.rollouts import trajectory_builder
+from nemo_gym.rollouts.health.types import RolloutDigest
 from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig, RolloutCollectionHelper, _CompletedRollout
 from nemo_gym.rollouts.rollout_health import CHECK_REGISTRY, RolloutStore, run_health_checks
 from nemo_gym.rollouts.rollout_recovery import RunManifest
@@ -200,7 +201,7 @@ def test_invocation_owned_calls_are_observed_without_turns(tmp_path: Path) -> No
         ("model_call_zero_completion_tokens", [{"model_call_id": "c1"}], _call(tokens_out=0)),
         ("model_call_missing_token_counts", [{"model_call_id": "c1"}], _call(tokens_out=None)),
         ("trajectory_capture_mismatch", [{"model_call_id": "missing"}], _call()),
-        ("model_call_runaway_generation", [{"model_call_id": "c1"}], _call(finish_reason="length", response={})),
+        ("model_call_runaway_generation", [{"model_call_id": "c1"}], _call(finish_reason="repetition", response={})),
     ],
 )
 def test_invocation_owned_call_checks_fire_without_turns(
@@ -309,7 +310,7 @@ def test_all_registered_semantic_checks_fire_on_synthetic_artifacts(tmp_path: Pa
         (_record(6, 0, usage={"input_tokens": 99, "output_tokens": 99}), [_call()]),
         (
             _record(7, 0, usage={"input_tokens": 3, "output_tokens": 2}),
-            [_call(finish_reason="length", response={})],
+            [_call(finish_reason="repetition", response={})],
         ),
         (_record(8, 0, usage={"input_tokens": 3, "output_tokens": 2}), [_call(status_code=500)]),
         (_record(8, 1, usage={"input_tokens": 3, "output_tokens": 2}), [_call(status_code=408)]),
@@ -1204,7 +1205,7 @@ def test_zero_token_call_is_flagged_and_nonempty_length_response_is_exempt(tmp_p
         ),
     ],
 )
-def test_current_capture_length_limit_reasons_trigger_runaway_generation(
+def test_current_capture_length_limit_reasons_are_model_budget_exhaustion(
     tmp_path: Path, response: dict, expected_reason: str
 ) -> None:
     call = build_model_call_record(
@@ -1222,10 +1223,10 @@ def test_current_capture_length_limit_reasons_trigger_runaway_generation(
     )
 
     [digest] = run_health_checks(rollout_path, workers=1).rollouts
-    [finding] = [item for item in digest.findings if item.check == "model_call_runaway_generation"]
-
     assert call["finish_reason"] == expected_reason
-    assert finding.detail == {"finish_reason": expected_reason}
+    assert not digest.findings
+    assert digest.responses == {"selected": ["c1"], "faulted": []}
+    assert digest.model_call_errors == 0
 
 
 _REASONING_ONLY = {
@@ -1260,18 +1261,12 @@ _ACTIONABLE = {
 
 
 @pytest.mark.parametrize(
-    ("response", "flagged"),
-    [
-        *((response, True) for response in _REASONING_ONLY.values()),
-        *((response, False) for response in _ACTIONABLE.values()),
-    ],
+    "response",
+    [*_REASONING_ONLY.values(), *_ACTIONABLE.values()],
     ids=[*_REASONING_ONLY, *_ACTIONABLE],
 )
-def test_a_length_limited_call_with_only_reasoning_is_a_runaway_generation(
-    tmp_path: Path, response: dict, flagged: bool
-) -> None:
-    """Reasoning gives the agent nothing to act on; an answer or a tool call does. A later call's recovery does not
-    erase the clipped one."""
+def test_a_length_limited_call_is_not_a_runaway_generation(tmp_path: Path, response: dict) -> None:
+    """Exhausting the budget is a model outcome even if the model never produced an actionable answer."""
     clipped = _call(
         model_call_id="clipped", response_id="r-clipped", started_at=1.0, finish_reason="length", response=response
     )
@@ -1292,7 +1287,8 @@ def test_a_length_limited_call_with_only_reasoning_is_a_runaway_generation(
     [digest] = run_health_checks(rollout_path, workers=1).rollouts
 
     flagged_calls = [f.locator["call_id"] for f in digest.findings if f.check == "model_call_runaway_generation"]
-    assert flagged_calls == (["clipped"] if flagged else [])
+    assert flagged_calls == []
+    assert digest.responses == {"selected": ["clipped", "recovered"], "faulted": []}
 
 
 @pytest.mark.parametrize("dialect", ["chat", "responses"])
@@ -1478,7 +1474,7 @@ def test_a_messages_turn_with_only_thinking_is_not_hollow(tmp_path: Path, conten
             {"native_finish_reason": "repetition"},
             True,
         ),
-        ("length", {"output": [{"type": "reasoning", "summary": []}]}, {}, True),
+        ("length", {"output": [{"type": "reasoning", "summary": []}]}, {}, False),
         ("stop", {"output_text": "kept"}, {}, False),
     ],
     ids=["explicit-stop", "native-finish", "saved-reasoning-cap", "usable-control"],
@@ -2083,9 +2079,9 @@ def test_a_rollout_ending_on_a_context_overflow_is_not_flagged(tmp_path, overflo
     [INVALID_OUTPUT_BUDGETS["answered_locally"], CONTEXT_OVERFLOWS["answered_locally"]],
     ids=["invalid-budget", "context-overflow"],
 )
-@pytest.mark.parametrize("with_clipped", [True, False], ids=["beside-a-clipped-call", "alone"])
+@pytest.mark.parametrize("with_repetition", [True, False], ids=["beside-a-repetition-stop", "alone"])
 def test_a_length_refusal_without_a_saved_body_leaves_runaway_generation_observed(
-    tmp_path: Path, refusal: dict, with_clipped: bool
+    tmp_path: Path, refusal: dict, with_repetition: bool
 ) -> None:
     """The engine refused before generating anything, so a missing body is no missing evidence, and another call's
     runaway generation is still found."""
@@ -2100,18 +2096,18 @@ def test_a_length_refusal_without_a_saved_body_leaves_runaway_generation_observe
         )
     ]
     refs = [{"model_call_id": "refusal"}]
-    if with_clipped:
+    if with_repetition:
         reasoning = {"type": "reasoning", "summary": [{"type": "summary_text", "text": "partial"}]}
         calls.append(
             _call(
-                model_call_id="clipped",
-                response_id="r-clipped",
+                model_call_id="repetition",
+                response_id="r-repetition",
                 started_at=2.0,
-                finish_reason="length",
+                finish_reason="repetition",
                 response={"output": [reasoning]},
             )
         )
-        refs.append({"model_call_id": "clipped"})
+        refs.append({"model_call_id": "repetition"})
     record = _record(0, 0, refs=refs, usage={"input_tokens": 6, "output_tokens": 4})
     rollout_path = _write_fixture(tmp_path, [(record, calls)])
 
@@ -2119,7 +2115,7 @@ def test_a_length_refusal_without_a_saved_body_leaves_runaway_generation_observe
 
     assert "model_call_runaway_generation" not in digest.unobserved
     flagged = [f.locator["call_id"] for f in digest.findings if f.check == "model_call_runaway_generation"]
-    assert flagged == (["clipped"] if with_clipped else [])
+    assert flagged == (["repetition"] if with_repetition else [])
 
 
 @pytest.mark.parametrize("invalid", INVALID_OUTPUT_BUDGETS.values(), ids=INVALID_OUTPUT_BUDGETS.keys())
@@ -2191,6 +2187,367 @@ def test_a_context_overflow_after_only_failed_calls_still_flags(tmp_path, failur
     [digest] = run_health_checks(rollout_path, workers=1).rollouts
 
     assert "rollout_ended_on_failed_model_call" in {finding.check for finding in digest.findings}
+
+
+def _agent_outcome(failure_kind: str, **fields: object) -> dict:
+    return {"ng_agent_outcome": json.dumps({"failure_kind": failure_kind, **fields})}
+
+
+# How an agent outcome says that a limit of the agent's own ended the run, whatever the response's status.
+AGENT_LIMIT_ENDINGS = {
+    "incomplete_naming_the_time_limit": {"status": "incomplete", "metadata": _agent_outcome("agent_timeout")},
+    "failed_naming_the_time_limit": {"status": "failed", "metadata": _agent_outcome("agent_timeout")},
+    "failed_naming_the_agent_limit": {"status": "failed", "metadata": _agent_outcome("agent_limit")},
+}
+# Responses that say nothing of a limit: a cancelled last call under one of these is a failure like any other.
+OTHER_ENDINGS = {
+    "completed": {"status": "completed"},
+    "no_status": {},
+    "incomplete_without_an_outcome": {"status": "incomplete"},
+    "incomplete_naming_the_context_limit": {"status": "incomplete", "metadata": _agent_outcome("model_context_limit")},
+    "failed_without_an_outcome": {"status": "failed"},
+    "failed_on_a_model_error": {
+        "status": "failed",
+        "metadata": _agent_outcome("model_request_error", status_code=500),
+    },
+    "failed_with_an_unreadable_outcome": {"status": "failed", "metadata": {"ng_agent_outcome": "{not json"}},
+    "failed_with_an_outcome_that_is_no_object": {
+        "status": "failed",
+        "metadata": {"ng_agent_outcome": '"agent_timeout"'},
+    },
+    "metadata_that_is_no_object": {"status": "failed", "metadata": "agent_timeout"},
+    "failed_with_a_kind_that_is_a_list": {
+        "status": "failed",
+        "metadata": {"ng_agent_outcome": '{"failure_kind": ["agent_timeout"]}'},
+    },
+    "failed_with_a_kind_that_is_an_object": {
+        "status": "failed",
+        "metadata": {"ng_agent_outcome": '{"failure_kind": {"agent_timeout": true}}'},
+    },
+}
+_CANCELLED = {"tokens_in": None, "tokens_out": None, **FAILED_ATTEMPTS["cancelled"]}
+
+
+def _ended(record: dict, ending: dict) -> dict:
+    record["response"].update(ending)
+    return record
+
+
+@pytest.mark.parametrize("kind", ["agent_timeout", "agent_limit", "model_output_limit", "model_context_limit"])
+def test_a_limit_ended_rollout_without_a_usage_total_is_not_left_unobserved(tmp_path, kind):
+    """A limit can end a run inside a step whose usage was never stored, so the agent states no usage total: the token
+    count check has nothing to compare, and the rollout is healthy on its other checks."""
+    record = _ended(_record(0, 0), {"status": "incomplete", "metadata": _agent_outcome(kind)})
+
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, [_call()])]), workers=1).rollouts
+
+    assert "rollout_token_count_mismatch" not in digest.unobserved
+    assert digest.verdict == "healthy"
+
+
+@pytest.mark.parametrize(
+    "ending",
+    [
+        {"status": "completed"},
+        {"status": "incomplete"},
+        {"status": "failed", "metadata": _agent_outcome("model_request_error", status_code=500)},
+        {"status": "incomplete", "metadata": {"ng_agent_outcome": "{not json"}},
+    ],
+    ids=["completed", "incomplete_without_an_outcome", "failed_on_a_model_error", "unreadable_outcome"],
+)
+def test_a_missing_usage_total_stays_unobserved_when_no_limit_ended_the_rollout(tmp_path, ending):
+    record = _ended(_record(0, 0), ending)
+
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, [_call()])]), workers=1).rollouts
+
+    assert "rollout_token_count_mismatch" in digest.unobserved
+    assert digest.verdict == "unobserved"
+
+
+def test_a_limit_ended_rollout_that_states_a_usage_total_is_still_compared(tmp_path):
+    record = _ended(
+        _record(0, 0, usage={"input_tokens": 30, "output_tokens": 2}),
+        {"status": "incomplete", "metadata": _agent_outcome("agent_timeout")},
+    )
+
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, [_call()])]), workers=1).rollouts
+
+    assert "rollout_token_count_mismatch" in {finding.check for finding in digest.findings}
+
+
+@pytest.mark.parametrize("ending", AGENT_LIMIT_ENDINGS.values(), ids=AGENT_LIMIT_ENDINGS.keys())
+def test_a_last_call_cut_by_the_agents_own_limit_is_not_a_failed_ending(tmp_path, ending):
+    """The agent stopped at its limit with a model call in flight: the cancelled call is how the run ended, and the
+    rollout is scored on the work done before it."""
+    succeeded = _call(model_call_id="first", started_at=1.0)
+    cut = _call(model_call_id="last", started_at=2.0, **_CANCELLED)
+    record = _ended(_owned_attempts(succeeded, cut), ending)
+
+    result = run_health_checks(_write_fixture(tmp_path, [(record, [succeeded, cut])]), workers=1)
+    [digest] = result.rollouts
+
+    assert digest.verdict == "healthy"
+    assert not digest.findings
+    assert digest.ended_on_error is False
+    assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_error"] == 0
+    # The cut call is still a failed call in the error counts, with unknown usage.
+    assert digest.model_call_errors == 1
+    assert digest.model_call_errors_usage_unknown == 1
+
+
+@pytest.mark.parametrize("ending", OTHER_ENDINGS.values(), ids=OTHER_ENDINGS.keys())
+def test_a_cancelled_last_call_still_flags_when_no_agent_limit_ended_the_run(tmp_path, ending):
+    """Without the agent saying a limit ended the run, nothing explains the cancelled call: it was never replaced."""
+    succeeded = _call(model_call_id="first", started_at=1.0)
+    cancelled = _call(model_call_id="last", started_at=2.0, **_CANCELLED)
+    record = _ended(_owned_attempts(succeeded, cancelled), ending)
+
+    result = run_health_checks(_write_fixture(tmp_path, [(record, [succeeded, cancelled])]), workers=1)
+    [digest] = result.rollouts
+
+    assert {finding.check for finding in digest.findings} == {"rollout_ended_on_failed_model_call"}
+    assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_error"] == 1
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        FAILED_ATTEMPTS["http_429"],
+        FAILED_ATTEMPTS["http_500"],
+        {"status_code": None, "error_category": "timeout", "response": None, **_NO_GENERATION},
+        {"status_code": None, "error_category": "connection", "response": None, **_NO_GENERATION},
+        # A cancelled stream that had already finished is not a call the stop cut short.
+        {"status_code": 200, "error_category": "cancelled", "response_status": None, "finish_reason": "stop"},
+    ],
+    ids=["http_429", "http_500", "timeout", "connection", "cancelled-after-finishing"],
+)
+@pytest.mark.parametrize("ending", AGENT_LIMIT_ENDINGS.values(), ids=AGENT_LIMIT_ENDINGS.keys())
+def test_an_agent_limit_excuses_only_a_cancelled_last_call(tmp_path, ending, failure):
+    """A last call that failed any other way is a failed call, whatever ended the run."""
+    succeeded = _call(model_call_id="first", started_at=1.0)
+    failed = _call(model_call_id="last", started_at=2.0, tokens_in=None, tokens_out=None, **failure)
+    record = _ended(_owned_attempts(succeeded, failed), ending)
+
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, [succeeded, failed])]), workers=1).rollouts
+
+    assert "rollout_ended_on_failed_model_call" in {finding.check for finding in digest.findings}
+
+
+@pytest.mark.parametrize("ordered", [True, False], ids=["ordered", "unordered"])
+@pytest.mark.parametrize("ending", AGENT_LIMIT_ENDINGS.values(), ids=AGENT_LIMIT_ENDINGS.keys())
+def test_an_agent_limit_before_the_model_ever_answered_still_flags(tmp_path, ending, ordered):
+    """A model that never answered before the limit is a broken run, not a run the limit cut short."""
+    calls = [
+        _call(
+            call_index=index,
+            model_call_id=None,
+            response_id=None,
+            **({"started_at": float(index)} if ordered else {}),
+            **_CANCELLED,
+        )
+        for index in range(2)
+    ]
+    record = _ended(_unreferenced_failure_record([]), ending)
+
+    result = run_health_checks(_write_fixture(tmp_path, [(record, calls)]), workers=1)
+    [digest] = result.rollouts
+
+    assert "rollout_ended_on_failed_model_call" in {finding.check for finding in digest.findings}
+    assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_error"] == 1
+
+
+def test_another_models_answer_does_not_excuse_a_call_the_limit_cut(tmp_path):
+    """Judged per model: a judge's answer says nothing of whether the policy ever answered."""
+    judge = _call(
+        model_call_id="judge", started_at=1.0, model_ref={"type": "responses_api_models", "name": "judge_model"}
+    )
+    cut = _call(model_call_id="last", started_at=2.0, model_ref=_POLICY_REF, **_CANCELLED)
+    record = _ended(_owned_attempts(judge, cut), AGENT_LIMIT_ENDINGS["incomplete_naming_the_time_limit"])
+
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, [judge, cut])]), workers=1).rollouts
+
+    assert "rollout_ended_on_failed_model_call" in {finding.check for finding in digest.findings}
+
+
+_SIMULATOR_REF = {"type": "responses_api_models", "name": "user_simulator"}
+_JUDGE_REF = {"type": "responses_api_models", "name": "judge_model"}
+
+
+def _models_flagged_for_a_failed_ending(tmp_path: Path, calls: list[dict]) -> list[str]:
+    """The models that `rollout_ended_on_failed_model_call` flags in a rollout whose agent names its time limit."""
+    numbered = [{**call, "model_call_id": f"c{index}", "response_id": f"r{index}"} for index, call in enumerate(calls)]
+    record = _ended(_unreferenced_failure_record([]), AGENT_LIMIT_ENDINGS["incomplete_naming_the_time_limit"])
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, numbered)]), workers=1).rollouts
+    return sorted(
+        finding.detail["model_ref"]
+        for finding in digest.findings
+        if finding.check == "rollout_ended_on_failed_model_call"
+    )
+
+
+def test_a_call_of_another_model_cancelled_before_the_limit_still_flags(tmp_path):
+    """Only the run's last call, across every model, was in flight at the limit. A simulator call that was
+    cancelled while the policy went on is a failure of its own, whatever ended the run later."""
+    calls = [
+        _call(started_at=1.0, model_ref=_SIMULATOR_REF),
+        _call(started_at=2.0, model_ref=_POLICY_REF),
+        _call(started_at=3.0, model_ref=_SIMULATOR_REF, **_CANCELLED),
+        _call(started_at=4.0, model_ref=_POLICY_REF),
+        _call(started_at=5.0, model_ref=_POLICY_REF, **_CANCELLED),
+    ]
+
+    assert _models_flagged_for_a_failed_ending(tmp_path, calls) == ["responses_api_models/user_simulator"]
+
+
+def test_a_cancelled_call_is_not_cut_by_the_limit_when_another_model_of_the_run_went_on(tmp_path):
+    """The policy's last call was cancelled, then the simulator, already in use, was called again: the cancelled
+    call was not the one in flight when the limit ended the run."""
+    calls = [
+        _call(started_at=1.0, model_ref=_POLICY_REF),
+        _call(started_at=2.0, model_ref=_SIMULATOR_REF),
+        _call(started_at=3.0, model_ref=_POLICY_REF, **_CANCELLED),
+        _call(started_at=4.0, model_ref=_SIMULATOR_REF),
+    ]
+
+    assert _models_flagged_for_a_failed_ending(tmp_path, calls) == ["responses_api_models/policy_model"]
+
+
+def test_a_model_first_called_after_the_cut_call_does_not_make_it_a_failed_ending(tmp_path):
+    """A judge that scores the finished run is called only after the limit ended it, so its calls say nothing of
+    which call was in flight at the limit."""
+    calls = [
+        _call(started_at=1.0, model_ref=_POLICY_REF),
+        _call(started_at=2.0, model_ref=_POLICY_REF, **_CANCELLED),
+        _call(started_at=3.0, model_ref=_JUDGE_REF),
+    ]
+
+    assert _models_flagged_for_a_failed_ending(tmp_path, calls) == []
+
+
+def test_only_one_call_is_cut_by_the_limit(tmp_path):
+    """The judge's own cancelled last call came after the call the limit cut, so it is a failed call."""
+    calls = [
+        _call(started_at=1.0, model_ref=_POLICY_REF),
+        _call(started_at=2.0, model_ref=_POLICY_REF, **_CANCELLED),
+        _call(started_at=3.0, model_ref=_JUDGE_REF),
+        _call(started_at=4.0, model_ref=_JUDGE_REF, **_CANCELLED),
+    ]
+
+    assert _models_flagged_for_a_failed_ending(tmp_path, calls) == ["responses_api_models/judge_model"]
+
+
+def test_no_call_is_cut_by_the_limit_when_another_models_calls_cannot_be_ordered(tmp_path):
+    """A call without a timestamp cannot be placed before or after the cancelled call."""
+    calls = [
+        _call(started_at=1.0, model_ref=_POLICY_REF),
+        _call(started_at=2.0, model_ref=_POLICY_REF, **_CANCELLED),
+        _call(model_ref=_SIMULATOR_REF),
+    ]
+
+    assert _models_flagged_for_a_failed_ending(tmp_path, calls) == ["responses_api_models/policy_model"]
+
+
+def _turn(turn_no: int, answer: str | None, call_id: str) -> dict:
+    return {
+        "invocation_id": "root",
+        "task_id": "0",
+        "rollout_id": "0-0",
+        "turn_no": turn_no,
+        "timestamp": float(turn_no),
+        "answer": answer,
+        "step_count": 1,
+        "model_calls": [{"model_call_id": call_id}],
+    }
+
+
+def _turns_record(*turns: dict, ending: dict) -> dict:
+    answered = sum(turn["answer"] is not None for turn in turns)
+    record = _record(0, 0, usage={"input_tokens": 3 * answered, "output_tokens": 2 * answered})
+    record["ng_trajectory"]["turns"] = list(turns)
+    return _ended(record, ending)
+
+
+@pytest.mark.parametrize("ending", AGENT_LIMIT_ENDINGS.values(), ids=AGENT_LIMIT_ENDINGS.keys())
+def test_the_empty_turn_of_the_call_the_limit_cut_is_not_hollow(tmp_path, ending):
+    """The turn is empty because the agent's limit cut its model call, not because the model returned nothing."""
+    answered = _call(model_call_id="c1", started_at=1.0)
+    cut = _call(model_call_id="c2", started_at=2.0, **_CANCELLED)
+    record = _turns_record(_turn(1, "ok", "c1"), _turn(2, None, "c2"), ending=ending)
+
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, [answered, cut])]), workers=1).rollouts
+
+    assert digest.verdict == "healthy"
+    assert not digest.findings
+
+
+@pytest.mark.parametrize("ending", OTHER_ENDINGS.values(), ids=OTHER_ENDINGS.keys())
+def test_the_empty_turn_of_a_cancelled_last_call_is_hollow_when_no_agent_limit_ended_the_run(tmp_path, ending):
+    answered = _call(model_call_id="c1", started_at=1.0)
+    cancelled = _call(model_call_id="c2", started_at=2.0, **_CANCELLED)
+    record = _turns_record(_turn(1, "ok", "c1"), _turn(2, None, "c2"), ending=ending)
+
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, [answered, cancelled])]), workers=1).rollouts
+
+    assert {finding.check for finding in digest.findings} == {
+        "agent_turn_hollow",
+        "rollout_ended_on_failed_model_call",
+    }
+
+
+@pytest.mark.parametrize("ending", AGENT_LIMIT_ENDINGS.values(), ids=AGENT_LIMIT_ENDINGS.keys())
+def test_the_empty_turn_of_a_call_cancelled_before_the_limit_is_still_hollow(tmp_path, ending):
+    """Only the call in flight at the limit is cut by it. A call cancelled earlier, with further calls after it,
+    was cancelled for another reason, and its empty turn is flagged whatever ended the run later."""
+    answered = _call(model_call_id="c1", started_at=1.0)
+    cancelled = _call(model_call_id="c2", started_at=2.0, **_CANCELLED)
+    resumed = _call(model_call_id="c3", started_at=3.0)
+    cut = _call(model_call_id="c4", started_at=4.0, **_CANCELLED)
+    record = _turns_record(
+        _turn(1, "ok", "c1"), _turn(2, None, "c2"), _turn(3, "ok", "c3"), _turn(4, None, "c4"), ending=ending
+    )
+
+    rollout_path = _write_fixture(tmp_path, [(record, [answered, cancelled, resumed, cut])])
+    [digest] = run_health_checks(rollout_path, workers=1).rollouts
+
+    assert [(finding.check, finding.locator) for finding in digest.findings] == [("agent_turn_hollow", {"turn": 2})]
+
+
+def test_an_unanswered_overflow_stays_hollow_when_the_limit_cut_another_conversation(tmp_path):
+    """The call the limit cut excuses its own turn only. Once the rollout check no longer flags the model's chain,
+    no check accounts for an overflow in a conversation that never answered, so its empty turn stays hollow."""
+    overflow = _call(
+        model_call_id="c1",
+        started_at=1.0,
+        tokens_in=None,
+        tokens_out=0,
+        request={"input": "conversation a"},
+        **CONTEXT_OVERFLOWS["propagated"],
+    )
+    answered = _call(model_call_id="c2", started_at=2.0, request={"input": "conversation b"})
+    cut = _call(model_call_id="c3", started_at=3.0, request={"input": "conversation b"}, **_CANCELLED)
+    record = _turns_record(
+        _turn(1, None, "c1"),
+        _turn(2, "ok", "c2"),
+        _turn(3, None, "c3"),
+        ending=AGENT_LIMIT_ENDINGS["incomplete_naming_the_time_limit"],
+    )
+
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, [overflow, answered, cut])]), workers=1).rollouts
+
+    assert [(finding.check, finding.locator) for finding in digest.findings] == [("agent_turn_hollow", {"turn": 1})]
+
+
+def test_an_empty_turn_is_hollow_when_its_cancelled_call_cannot_be_ordered(tmp_path):
+    """Without timestamps nothing says the cancelled call was the one in flight at the limit."""
+    answered = _call(model_call_id="c1")
+    cancelled = _call(model_call_id="c2", **_CANCELLED)
+    record = _turns_record(
+        _turn(1, "ok", "c1"), _turn(2, None, "c2"), ending=AGENT_LIMIT_ENDINGS["incomplete_naming_the_time_limit"]
+    )
+
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, [answered, cancelled])]), workers=1).rollouts
+
+    assert "agent_turn_hollow" in {finding.check for finding in digest.findings}
 
 
 def test_another_models_answer_does_not_excuse_an_overflow(tmp_path):
@@ -3137,7 +3494,6 @@ def test_uncertain_or_real_generations_keep_quality_checks(tmp_path, mutation):
     assert {
         "model_call_missing_token_counts",
         "model_call_zero_completion_tokens",
-        "model_call_runaway_generation",
     } <= {f.check for f in digest.findings}
 
 
@@ -4411,6 +4767,94 @@ def test_rows_are_counted_by_their_own_context_window_step_status(tmp_path: Path
     assert stats["context_window_exceeded"] == {"true": 1, "false": 1, "absent": 2}
 
 
+def test_rollouts_are_counted_by_the_failure_kind_in_their_agent_outcome(tmp_path: Path) -> None:
+    endings = [
+        {"status": "incomplete", "metadata": _agent_outcome("agent_timeout")},
+        {"status": "failed", "metadata": _agent_outcome("agent_timeout")},
+        {"status": "failed", "metadata": _agent_outcome("agent_limit")},
+        {"status": "incomplete", "metadata": _agent_outcome("model_context_limit")},
+        {"status": "failed", "metadata": _agent_outcome("model_output_limit")},
+        {"status": "failed", "metadata": _agent_outcome("model_request_error", status_code=500)},
+        {"status": "completed"},
+        # The response's status alone is no outcome: an incomplete response that names nothing is not counted.
+        {"status": "incomplete"},
+        {"status": "incomplete", "metadata": {"ng_agent_outcome": "{not json"}},
+        # Neither a malformed outcome nor an unregistered kind is counted as a kind.
+        {"status": "failed", "metadata": _agent_outcome("agent_timeout", status_code=500)},
+        {"status": "failed", "metadata": _agent_outcome("not_a_registered_kind")},
+        # An agent that cannot determine the cause states `unknown`, which is counted like a registered kind.
+        {"status": "failed", "metadata": _agent_outcome("unknown")},
+    ]
+    rows = [
+        (_ended(_record(t, 0, refs=[{"model_call_id": f"c{t}"}]), ending), [_call(model_call_id=f"c{t}")])
+        for t, ending in enumerate(endings)
+    ]
+
+    result = run_health_checks(_write_fixture(tmp_path, rows), output_dir=tmp_path / "report", workers=1)
+
+    assert json.loads(result.summary_path.read_text())["run"]["stats"]["agent_outcomes"] == {
+        "rollouts": 12,
+        "reported": 7,
+        "ended_on_limit": {
+            "total": 5,
+            "agent_limit": 1,
+            "agent_timeout": 2,
+            "model_context_limit": 1,
+            "model_output_limit": 1,
+        },
+        "other_failure_kinds": {"model_request_error": 1, "unknown": 1},
+    }
+
+
+def test_a_run_without_agent_outcomes_names_every_limit_kind_as_zero(tmp_path: Path) -> None:
+    rows = [(_record(0, 0), [_call()])]
+
+    result = run_health_checks(_write_fixture(tmp_path, rows), output_dir=tmp_path / "report", workers=1)
+
+    assert json.loads(result.summary_path.read_text())["run"]["stats"]["agent_outcomes"] == {
+        "rollouts": 1,
+        "reported": 0,
+        "ended_on_limit": {
+            "total": 0,
+            "agent_limit": 0,
+            "agent_timeout": 0,
+            "model_context_limit": 0,
+            "model_output_limit": 0,
+        },
+        "other_failure_kinds": {},
+    }
+
+
+def test_every_limit_kind_is_a_model_failure_in_the_shared_classification() -> None:
+    # Recovery classifies failures with this table, so health and recovery read these endings the same way.
+    classes = FailureClassificationConfig().by_failure_kind
+
+    assert {kind: classes[kind] for kind in health._LIMIT_OUTCOME_KINDS} == dict.fromkeys(
+        ("agent_timeout", "agent_limit", "model_output_limit", "model_context_limit"), FailureClass.MODEL
+    )
+
+
+@pytest.mark.parametrize(
+    ("kind", "accepted"),
+    [("agent_timeout", True), ("unknown", True), (None, True), ("not_a_registered_kind", False)],
+)
+def test_a_digest_keeps_only_a_registered_agent_outcome_kind(kind: str | None, accepted: bool) -> None:
+    fields = {
+        "task_index": 0,
+        "rollout_index": 0,
+        "rollout_id": "0-0",
+        "verdict": "healthy",
+        "findings": [],
+        "unobserved": [],
+        "capture_observed": False,
+    }
+    if accepted:
+        assert RolloutDigest(**fields, agent_outcome_kind=kind).agent_outcome_kind == kind
+    else:
+        with pytest.raises(ValueError, match="Unregistered failure kind"):
+            RolloutDigest(**fields, agent_outcome_kind=kind)
+
+
 @pytest.mark.parametrize(
     ("names", "configured"),
     [
@@ -4437,10 +4881,10 @@ def result_text(root: Path) -> str:
 @pytest.mark.parametrize(
     ("updates", "expected"),
     [
-        # A stream that stopped on its output budget is selected and faulted as truncated.
+        # A stream that stopped on its output budget remains selected without a health fault.
         (
             {"response_status": "incomplete", "error_category": "incomplete", "finish_reason": "max_output_tokens"},
-            {"selected": ["c1"], "faulted": ["c1"]},
+            {"selected": ["c1"], "faulted": []},
         ),
         ({"response_status": "incomplete", "error_category": "incomplete", "finish_reason": "length"}, None),
         # Failed, cancelled and transport-failed calls stay trial matters, not selected responses.
@@ -4450,13 +4894,13 @@ def result_text(root: Path) -> str:
         ({"response_status": "incomplete", "error_category": "incomplete", "finish_reason": "stop"}, []),
     ],
 )
-def test_an_output_budget_incomplete_stream_is_a_selected_truncated_response(
+def test_an_output_budget_incomplete_stream_is_a_selected_healthy_response(
     tmp_path: Path, updates: dict, expected
 ) -> None:
     rows = [(_record(0, 0, refs=[{"model_call_id": "c1"}]), [_call(**updates)])]
     result = run_health_checks(_write_fixture(tmp_path, rows), output_dir=tmp_path / "report", workers=1)
     if expected is None:
-        expected = {"selected": ["c1"], "faulted": ["c1"]}
+        expected = {"selected": ["c1"], "faulted": []}
     elif expected == []:
         expected = {"selected": [], "faulted": []}
     assert [d.responses for d in result.rollouts] == [expected]
@@ -4468,7 +4912,7 @@ def test_an_output_budget_incomplete_stream_is_a_selected_truncated_response(
         ({"role": "assistant", "content": None, "refusal": "I can't help with that."}, "stop", []),
         ({"role": "assistant", "content": None, "refusal": "   "}, "stop", ["c1"]),
         ({"role": "assistant", "content": None, "refusal": ""}, "stop", ["c1"]),
-        ({"role": "assistant", "content": None, "refusal": "I can't help with that."}, "length", ["c1"]),
+        ({"role": "assistant", "content": None, "refusal": "I can't help with that."}, "length", []),
     ],
 )
 def test_a_chat_refusal_is_usable_output(tmp_path: Path, message: dict, finish_reason: str, faulted: list) -> None:
@@ -4480,7 +4924,7 @@ def test_a_chat_refusal_is_usable_output(tmp_path: Path, message: dict, finish_r
 
 @pytest.mark.parametrize(
     ("stream_status", "expected_selected", "expected_faulted"),
-    [("incomplete", 1, 1), ("completed", 1, 0), ("failed", 0, 0)],
+    [("incomplete", 1, 0), ("completed", 1, 0), ("failed", 0, 0)],
 )
 def test_raw_responses_stream_capture_preserves_response_population(
     tmp_path, stream_status, expected_selected, expected_faulted
@@ -4639,12 +5083,12 @@ def test_chat_tool_identity_is_required_in_persisted_response_population(tmp_pat
     ],
 )
 @pytest.mark.parametrize("finish_reason", ["stop", "length"])
-def test_chat_actionable_output_and_length_fault_remain_distinct(tmp_path, message, finish_reason):
+def test_chat_actionable_output_is_healthy_at_its_generation_budget(tmp_path, message, finish_reason):
     response = {"choices": [{"finish_reason": finish_reason, "message": message}]}
     path = _write_fixture(tmp_path, [(_record(0, 0), [_call(response=response, finish_reason=finish_reason)])])
     before = path.read_bytes()
     result = run_health_checks(path, output_dir=tmp_path / "report", workers=1)
-    assert result.rollouts[0].responses == {"selected": ["c1"], "faulted": ["c1"] if finish_reason == "length" else []}
+    assert result.rollouts[0].responses == {"selected": ["c1"], "faulted": []}
     assert path.read_bytes() == before
 
 
@@ -5061,3 +5505,17 @@ class TestScoredDespiteFailureCheck:
         )
 
         assert all(finding.check != "rollout_scored_despite_failure" for finding in result.rollouts[0].findings)
+
+
+@pytest.mark.parametrize("tokens_out", [2, None])
+def test_accepted_judge_refusal_preserves_candidate_health_checks(tmp_path, tokens_out):
+    from tests.unit_tests.core.test_evaluation_exclusion import REFUSED
+
+    record = _record(0, 0, usage={"input_tokens": 3, "output_tokens": 2}) | REFUSED
+    rollout = _write_fixture(tmp_path, [(record, [_call(tokens_out=tokens_out)])])
+    [digest] = run_health_checks(rollout, workers=1).rollouts
+    if tokens_out is None:
+        assert digest.verdict == "unhealthy"
+        assert "model_call_missing_token_counts" in {finding.check for finding in digest.findings}
+    else:
+        assert digest.verdict == "healthy"
