@@ -5069,14 +5069,12 @@ class TestGeneralization:
     async def test_a_transcript_that_cannot_be_exported_is_noted_and_the_episode_is_still_graded(
         self, tmp_path, monkeypatch, caplog
     ):
-        """The transcript is the verifier's optional input, not the measurement: a function result that matches
-        no pending call cannot be exported, so test.sh runs without trajectory.json, and the row says why."""
+        """The transcript is the verifier's optional input, not the measurement: two function calls with one
+        call ID cannot be exported, so test.sh runs without trajectory.json, and the row says why."""
         server, task, sandbox, _ = make_server(tmp_path, monkeypatch)
         turn = agent_response().model_dump(mode="json")
-        turn["output"] = [
-            {"type": "function_call_output", "call_id": "call_404", "output": "hello.txt created"},
-            turn["output"][0],
-        ]
+        call = {"type": "function_call", "call_id": "c1", "name": "write", "arguments": "{}"}
+        turn["output"] = [call, call, turn["output"][0]]
         server.server_client.turn_response = turn
 
         with caplog.at_level("WARNING"):
@@ -5088,7 +5086,7 @@ class TestGeneralization:
         assert result.reward == 1.0 and result.verifier_rewards == {"reward": 1.0}
         assert result.verifier_mode == "shared" and result.response.id == "response"
         assert any("test.sh" in call["command"] for call in sandbox.execs)
-        error = "transcript[1]: function result 'call_404' matches no pending call"
+        error = "transcript[2]: duplicate function call ID 'c1'"
         assert result.trajectory_export_error == error
         assert result.model_dump(mode="json")["trajectory_export_error"] == error
         assert f"the verifier runs without it: {error}" in caplog.text
@@ -5164,6 +5162,33 @@ class TestGeneralization:
         assert steps[2]["message"] == "echo hello > hello.txt"
         assert trajectory["extra"]["nemo_gym"]["conversion"]["reasons"] == ["media_dropped"]
         assert result.trajectory_export_error is None and "trajectory_export_error" not in result.model_dump()
+
+    async def test_a_function_result_for_no_pending_call_is_exported_and_the_episode_is_still_graded(
+        self, tmp_path, monkeypatch
+    ):
+        """A result whose call the transcript does not hold is something the agent saw: the verifier gets a
+        transcript that keeps it, marked partial, instead of none."""
+        server, task, sandbox, _ = make_server(tmp_path, monkeypatch)
+        turn = agent_response().model_dump(mode="json")
+        turn["output"] = [
+            turn["output"][0],
+            {"type": "function_call_output", "call_id": "call_404", "output": "hello.txt created"},
+        ]
+        server.server_client.turn_response = turn
+
+        response = await run_episode(server, task)
+
+        result = response.result
+        assert result is not None, response.failure
+        assert result.mask_sample is False and result.failure_kind is None
+        assert result.reward == 1.0 and result.trajectory_export_error is None
+        assert any("test.sh" in call["command"] for call in sandbox.execs)
+        trajectory = json.loads((Path(result.verifier_logs_dir) / "trajectory.json").read_text())
+        assert trajectory["steps"][1]["observation"]["results"] == [
+            {"content": "hello.txt created", "extra": {"nemo_gym": {"unmatched_call_id": "call_404"}}}
+        ]
+        conversion = trajectory["extra"]["nemo_gym"]["conversion"]
+        assert conversion["status"] == "partial" and conversion["reasons"] == ["unmatched_function_result"]
 
     async def test_terminus_shaped_transcript_exports_user_turns_as_observations(self, tmp_path, monkeypatch):
         server, task, sandbox, _ = make_server(tmp_path, monkeypatch)

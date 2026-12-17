@@ -1265,11 +1265,13 @@ def transcript_to_atif(
     ``input_items`` is the task's ``responses_create_params.input`` (a string or item list) and
     ``output_items`` the agent's ``response.output``. Shapes a model causes (reasoning without an answer
     when it ran out of tokens, several reasoning segments, empty or encrypted reasoning, arguments that are
-    not a JSON object) and media parts of a message or tool output (exported as a placeholder such as
-    ``[image]``) export with the departure named under ``extra.nemo_gym.conversion`` (``status:
-    partial``, ``reasons``); raises :class:`AtifExportError` only for what the mapping cannot represent at
-    all (a copied assistant turn, a later system turn, a result for no call or a second
-    ``function_call_output`` for the same ``call_id``, item types ATIF has no place for).
+    not a JSON object), media parts of a message or tool output (exported as a placeholder such as
+    ``[image]``) and a function result that matches no pending call (a result for no call, or a second
+    ``function_call_output`` for the same ``call_id``; kept as an observation of the agent step before it)
+    export with the departure named under ``extra.nemo_gym.conversion`` (``status: partial``, ``reasons``);
+    raises :class:`AtifExportError` only for what the mapping cannot represent at all (a copied assistant
+    turn, a later system turn, a second function call with the same ``call_id``, item types ATIF has no
+    place for).
     """
     if not isinstance(session_id, str) or not session_id.strip():
         raise _path_error("session_id", "expected a non-empty string")
@@ -1375,14 +1377,24 @@ def transcript_to_atif(
         if isinstance(item, NeMoGymFunctionCallOutput):
             flush_reasoning(path)
             step = open_calls.pop(item.call_id, None)
+            result_extra = {"source_item_id": item.id} if item.id is not None else {}
+            matched = step is not None
             if step is None:
-                raise _path_error(path, f"function result {item.call_id!r} matches no pending call")
+                # The transcript no longer holds the call (the harness dropped it, or answered one call twice),
+                # but the agent still saw the result: it stays with the agent step before it, with no call to
+                # reference (ATIF allows a ``source_call_id`` only for a call of the same step).
+                reasons.add("unmatched_function_result")
+                result_extra["unmatched_call_id"] = item.call_id
+                if not agent_steps:
+                    steps.append(AtifStep(step_id=len(steps) + 1, source="agent", message=""))
+                    agent_steps.append(steps[-1])
+                step = agent_steps[-1]
             results = list(step.observation.results) if step.observation is not None else []
             results.append(
                 AtifObservationResult(
-                    source_call_id=item.call_id,
+                    source_call_id=item.call_id if matched else None,
                     content=_transcript_text(item.output, path=f"{path}.output", reasons=reasons),
-                    extra={"nemo_gym": {"source_item_id": item.id}} if item.id is not None else None,
+                    extra={"nemo_gym": result_extra} if result_extra else None,
                 )
             )
             step.observation = AtifObservation(results=results)

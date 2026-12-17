@@ -1018,13 +1018,14 @@ async def test_each_turn_seeds_its_own_budget_and_hands_its_own_transcript_to_th
 
 
 async def test_a_turn_whose_transcript_cannot_be_exported_is_noted_and_still_graded(tmp_path, monkeypatch):
-    """The single-turn rule holds per turn: a transcript the converter cannot represent (here a function result
-    that matches no pending call) does not end the episode; each step's verifier runs without trajectory.json
-    and the turn says why."""
+    """The single-turn rule holds per turn: a transcript the converter cannot represent (here two function
+    calls with one call ID) does not end the episode; each step's verifier runs without trajectory.json and the
+    turn says why."""
     steps = '[[steps]]\nname = "plan"\n[[steps]]\nname = "build"\n'
     server, task, sandbox, _ = multi_turn_server(tmp_path, monkeypatch, steps, {"plan": "P", "build": "B"})
     turn = agent_response().model_dump(mode="json")
-    turn["output"] = [{"type": "function_call_output", "call_id": "call_404", "output": "done"}, turn["output"][0]]
+    call = {"type": "function_call", "call_id": "c1", "name": "write", "arguments": "{}"}
+    turn["output"] = [call, call, turn["output"][0]]
     server.server_client.turn_response = turn
 
     result = (await server.run_request(request_for(task))).result
@@ -1032,7 +1033,7 @@ async def test_a_turn_whose_transcript_cannot_be_exported_is_noted_and_still_gra
     assert [turn.name for turn in result.turns] == ["plan", "build"] and result.stopped_after_turn is None
     assert [turn.reward for turn in result.turns] == [1.0, 1.0] and result.reward == 1.0
     assert result.mask_sample is False and not any(turn.mask_sample or turn.failure_kind for turn in result.turns)
-    error = "transcript[1]: function result 'call_404' matches no pending call"
+    error = "transcript[2]: duplicate function call ID 'c1'"
     assert [turn.trajectory_export_error for turn in result.turns] == [error, error]
     assert uploaded_files(sandbox, "trajectory.json") == []
     assert not any((Path(turn.verifier_logs_dir) / "trajectory.json").exists() for turn in result.turns)

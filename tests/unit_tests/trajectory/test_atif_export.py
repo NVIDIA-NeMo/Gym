@@ -1954,7 +1954,6 @@ def test_transcript_to_atif_maps_developer_to_system_and_keeps_pending_calls_ope
 @pytest.mark.parametrize(
     ("output_items", "message"),
     [
-        ([_function_output("call_404", "x")], "matches no pending call"),
         ([_assistant_message("m", "a"), {"role": "system", "content": "later"}], "later system or developer"),
         ([_reasoning("rs", "thinking"), {"role": "system", "content": "later"}], "later system or developer"),
         ([{"role": "assistant", "content": "copied"}], "copied assistant context"),
@@ -1985,6 +1984,42 @@ def test_transcript_to_atif_accepts_a_refusal_only_in_the_models_own_message(
     (the item union may read such a turn as some other, unsupported item; either way it never exports)."""
     with pytest.raises(AtifExportError, match="not a Responses API|only text content parts|unsupported transcript"):
         _transcript([{"role": "user", "content": "go"}], output_items)
+
+
+def test_transcript_to_atif_keeps_a_function_result_that_matches_no_pending_call() -> None:
+    """A harness can return a result whose call the transcript no longer holds, or two results for one call.
+    The agent saw them, so each stays with the agent step before it, without a call to reference, and the
+    conversion record says so."""
+    trajectory = _transcript(
+        [{"role": "user", "content": "go"}],
+        [
+            {**_function_output("call_gone", "from an earlier call"), "id": "out-0"},
+            _function_call("c1", "read", {"path": "a.txt"}),
+            _function_output("c1", "first"),
+            _function_output("c1", "second"),
+            _assistant_message("m", "Done."),
+        ],
+    )
+
+    assert [step.source for step in trajectory.steps] == ["user", "agent", "agent", "agent"]
+    orphan, called, answer = trajectory.steps[1:]
+    # No agent step came before the first result: an empty one holds it.
+    assert orphan.message == "" and orphan.tool_calls is None
+    assert [result.model_dump(exclude_none=True) for result in orphan.observation.results] == [
+        {
+            "content": "from an earlier call",
+            "extra": {"nemo_gym": {"source_item_id": "out-0", "unmatched_call_id": "call_gone"}},
+        }
+    ]
+    assert [result.model_dump(exclude_none=True) for result in called.observation.results] == [
+        {"source_call_id": "c1", "content": "first"},
+        {"content": "second", "extra": {"nemo_gym": {"unmatched_call_id": "c1"}}},
+    ]
+    assert answer.message == "Done." and answer.observation is None
+    conversion = trajectory.extra["nemo_gym"]["conversion"]
+    assert conversion["status"] == "partial" and conversion["reasons"] == ["unmatched_function_result"]
+    assert conversion["open_tool_calls"] == []
+    AtifTrajectoryV1_7.model_validate_json(encode_atif_trajectory(trajectory))
 
 
 def test_transcript_to_atif_exports_a_media_part_as_a_placeholder_and_keeps_the_text() -> None:
