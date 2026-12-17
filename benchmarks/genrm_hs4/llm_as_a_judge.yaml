@@ -8,6 +8,7 @@ genrm_hs4_benchmark_agent:
       datasets:
         - name: genrm_hs4_llm_as_a_judge
           type: benchmark
+          taskset: genrm_hs4
           jsonl_fpath: benchmarks/genrm_hs4/data/hs4_llm_as_a_judge_validation.jsonl
           prepare_script: benchmarks/genrm_hs4/prepare_llm_as_a_judge.py
           prompt_config: null
