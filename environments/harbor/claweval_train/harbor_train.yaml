@@ -1,0 +1,75 @@
+# Training overlay for ClawEval tasks on the Harbor task shape (the generic `harbor` environment server with
+# Gym's `opencode_agent`). Pass it after `--sandbox <provider>` to `gym eval run`, and list it in a NeMo RL run's
+# `env.nemo_gym.config_paths` after the generated `run_config_opencode_agent.yaml` (see README.md).
+#
+# Every prepared task declares `/workspace` (excluding `./.claw_tools` and `./fixtures`) as a step artifact, so
+# `separate_verifier_for_artifacts: true` grades every task in a fresh verifier sandbox of the task image: the agent
+# sandbox never receives judge credentials, and verifier exit 75 (`EX_TEMPFAIL`) masks outages cleanly as
+# `harbor:verifier_unavailable`.
+harbor_environment_server:
+  environment_servers:
+    harbor:
+      separate_verifier_for_artifacts: true
+      agent_outcome_policy:
+        default_action: retry
+      image_pull_retries: 2
+      max_concurrent_episodes: ${oc.select:claweval_concurrency,12}
+      queue_timeout_seconds: 21600
+      cleanup_timeout_seconds: 180
+      default_episode_timeout_seconds: 21600
+      sandbox_ready_timeout_s: 600
+      harness_setup_allowance_s: 600
+      secrets:
+        # Empty-string default lets judge-free (`judge_mode: zero`) runs start without credentials;
+        # judged tasks still fail closed inside judge_claweval.py if the key is empty.
+        CLAW_EVAL_JUDGE_API_KEY: ${oc.env:CLAW_EVAL_JUDGE_API_KEY,${oc.env:NVINFERENCE_API_KEY,''}}
+        CLAW_EVAL_JUDGE_BASE_URL: ${oc.env:CLAW_EVAL_JUDGE_BASE_URL,https://inference-api.nvidia.com/v1}
+        CLAW_EVAL_JUDGE_MODEL: ${oc.env:CLAW_EVAL_JUDGE_MODEL,gcp/google/gemini-3-flash-preview}
+        CLAW_EVAL_JUDGE_MODE: ${oc.env:CLAW_EVAL_JUDGE_MODE,''}
+
+# Both halves are required: the run-wide store and the harness opt-in. A training framework that configures the
+# store itself (NeMo RL does) keeps its own values; these are the local-run defaults.
+token_id_capture:
+  enabled: true
+  dir: ${oc.env:NEMO_GYM_TOKEN_ID_CAPTURE_DIR,/tmp/nemo_gym_token_id_captures}
+  delta_records: true
+  mask_incomplete_when_attributed: false
+
+opencode_agent:
+  responses_api_agents:
+    opencode_agent:
+      concurrency: ${oc.select:claweval_concurrency,12}
+      token_id_capture: true
+      image_input: true
+      # Ceiling: each task's own agent_timeout_sec (from task.yaml, 600 s by default) applies.
+      timeout: 7200
+      # Override via claweval_context_tokens (e.g. 262144 when exercising the full 160-frame media budget).
+      context_window: ${oc.select:claweval_context_tokens,131072}
+      max_output_tokens: ${oc.select:claweval_output_tokens,8192}
+      opencode_version: 1.19.6
+      opencode_config:
+        # OpenCode's soft turn limit: on the step limit OpenCode appends MAX_STEPS_PROMPT asking for a final
+        # text response while still offering tools (not a hard refusal at the turn boundary).
+        agent:
+          build:
+            steps: ${oc.select:claweval_max_turns,30}
+        # Cap multimodal image attachments (1280px longest side, 300 KB base64) so oversized screenshots
+        # and PDF renders cannot exhaust the policy context window or blow up token capture payloads.
+        attachment:
+          image:
+            max_width: ${oc.select:claweval_image_max_width,1280}
+            max_height: ${oc.select:claweval_image_max_height,1280}
+            max_base64_bytes: ${oc.select:claweval_image_max_base64_bytes,300000}
+        compaction:
+          auto: false
+        # Override inherited bash/edit/skill entries from permissions/default.yaml so the sandbox
+        # runs with ClawEval's exact tool permission map (omit top-level `tools:` because OpenCode 1.19.6
+        # orders `tools` keys before permission `"*": allow`, which would re-enable `task`).
+        permission:
+          "*": allow
+          bash: allow
+          edit: allow
+          skill: allow
+          task: deny
+          webfetch: deny
+          websearch: deny

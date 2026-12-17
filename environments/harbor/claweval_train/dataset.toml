@@ -1,0 +1,18 @@
+# ClawEval training tasks on the Harbor task shape: synthetic and benchmark ClawEval-MM tasks
+# (document extraction, webpage recreation, video QA, video OCR, video search, video edit)
+# written into this folder by `python -m benchmarks.claweval.prepare_harbor_env` from a task root
+# (and optional JSONL row manifest) plus a ClawEval package checkout. The task packages, the
+# `claw_eval` package, and judge credentials are external and carry their own licenses; nothing of
+# them is committed here.
+#
+# `dataset.toml` declares no hub source: the prepare script writes the task folders here (gitignored
+# beside this file), and `gym eval run claweval_train ...` resolves the entry name to it.
+[dataset]
+name = "nvidia/claweval-train"
+version = "0.1.0"
+
+[gym]
+type = "train"
+domain = "agent"
+license = "Apache 2.0"
+allowed_agents = ["opencode_agent"]
