@@ -1202,6 +1202,7 @@ class VLLMModel(SimpleResponsesAPIModel):
             return
         context.match_responses_reasoning = (
             self.config.match_responses_reasoning
+            and not context.from_anthropic_messages
             and context.parent_resolution_mode == "fingerprint"
             and isinstance(body, NeMoGymResponseCreateParamsNonStreaming)
         )

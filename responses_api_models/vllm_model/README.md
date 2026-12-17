@@ -135,7 +135,8 @@ from `prompt_logprobs` — no separate `/tokenize` round-trip is needed.
 Set `match_responses_reasoning: true` only for Responses agents that echo every output item, including reasoning IDs, summaries and empty messages.
 With fingerprint parent resolution, a reasoning-only retry then identifies its own parent even when the visible answer is empty.
 Use a fresh capture ledger and the same setting across workers. Leave it off for clients that drop or rewrite reasoning.
-Chat Completions, source-history matching and the served response are unchanged.
+A worker that sees an incompatible stored setting rejects the lookup with `responses_mode_mismatch`.
+Chat Completions, Anthropic Messages, source-history matching and the served response are unchanged.
 
 ### Comparing reasoning in captured Chat tool turns
 

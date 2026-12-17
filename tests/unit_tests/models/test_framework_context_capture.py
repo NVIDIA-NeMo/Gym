@@ -1009,3 +1009,38 @@ async def test_responses_retry_parent(ledger, empty, enabled):
         edited[len(following)][field] = value
         context, admission = await _serve(ledger, "edited-" + field, edited, **options)
         assert admission is None and context.parent_resolution.reason == "no_match"
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("first_retry", [False, True])
+async def test_responses_reject_mixed_ledger_modes(ledger, enabled, first_retry):
+    options = dict(mode="fingerprint", match_responses_reasoning=enabled)
+    history = [{"role": "user", "content": "board"}]
+    if not first_retry:
+        move = [{"role": "assistant", "content": "move"}]
+        await _serve(ledger, "first", history, served_output=move, **options)
+        history += move + [{"role": "user", "content": "next"}]
+    retry = [{"type": "reasoning", "id": "r1", "summary": []}]
+    await _serve(ledger, "retry", history, served_output=retry, splice=not first_retry, **options)
+    context, admission = await _serve(
+        ledger,
+        "mixed",
+        history + retry + [{"role": "user", "content": "retry"}],
+        mode="fingerprint",
+        match_responses_reasoning=not enabled,
+    )
+    assert admission is None
+    assert context.parent_resolution.reason == "responses_mode_mismatch"
+
+
+async def test_responses_tool_fallback_requires_reasoning(ledger):
+    options = dict(mode="fingerprint", match_responses_reasoning=True)
+    question = [{"role": "user", "content": "board"}]
+    reasoning = {"type": "reasoning", "id": "r1", "summary": []}
+    call = {"type": "function_call", "name": "move", "call_id": "c1", "arguments": "{}"}
+    await _serve(ledger, "first", question, served_output=[reasoning, call], **options)
+    edited = dict(call, arguments='{"x":1}')
+    context, admission = await _serve(ledger, "echo", question + [reasoning, edited], splice=True, **options)
+    assert admission.parent_call_id == "first" and context.parent_resolution.reason == "tool_call_turn"
+    context, admission = await _serve(ledger, "missing", question + [call], **options)
+    assert admission is None and context.parent_resolution.reason == "no_match"

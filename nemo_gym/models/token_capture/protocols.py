@@ -195,7 +195,12 @@ class LineageResolver(Protocol):
     """
 
     async def resolve(
-        self, rollout_id: str, request_items: list[dict], *, identity: CallIdentity
+        self,
+        rollout_id: str,
+        request_items: list[dict],
+        *,
+        identity: CallIdentity,
+        match_responses_reasoning: bool = False,
     ) -> LineageResolution:
         """Return whether the request is a root, resolved, or unresolved.
 

@@ -3633,3 +3633,52 @@ async def test_responses_retry_keeps_terminal_evidence_and_rejects_conflicting_p
             assert context.parent_resolution.match.model_call_id == "1"
         else:
             assert context.parent_resolution.reason == "ambiguous"
+
+
+@pytest.mark.parametrize("file_backed", [False, True])
+async def test_responses_inline_tool_lookup_and_mixed_workers(tmp_path, file_backed):
+    question = [{"role": "user", "content": "board"}]
+    reasoning = {"type": "reasoning", "id": "r1", "summary": []}
+    call = {"type": "function_call", "name": "move", "call_id": "c1", "arguments": "{}"}
+    ledger = InMemoryLineageStore()
+    for idx, output in enumerate(([reasoning, call], [reasoning])):
+        entry = TokenEntry(
+            capture_key="r",
+            model_call_id=str(idx),
+            prompt_token_ids=[10],
+            generation_token_ids=[idx],
+            generation_log_probs=[-0.1],
+            output_items=output,
+        )
+        stamp_lineage(entry, None, parent_resolution=ParentResolutionStatus.ROOT)
+        stamp_continuation(entry, question, match_responses_reasoning=True)
+        if file_backed:
+            TokenCaptureStore(tmp_path).append(entry)
+        else:
+            await ledger.put(entry)
+        if not idx:
+            first = question + output
+            question = first + [{"role": "user", "content": "next"}]
+    if file_backed:
+        ledger = FileLineageStore(tmp_path)
+
+    async def lookup(items, enabled=True):
+        context = CaptureContext(
+            capture_key="r",
+            model_call_id="lookup",
+            token_sink=None,
+            lineage_store=ledger,
+            match_responses_reasoning=enabled,
+        )
+        token = set_token_sink(context)
+        try:
+            await resolve_parent(items)
+            return context.parent_resolution
+        finally:
+            reset_token_sink(token)
+
+    assert (await lookup(first)).match.model_call_id == "0"
+    assert (await lookup(first[:-1] + [dict(call, arguments='{"x":1}')])).reason == "tool_call_turn"
+    assert (await lookup([first[0], call])).reason == "no_match"
+    assert (await lookup(question + [reasoning], False)).reason == "responses_mode_mismatch"
+    assert (await lookup(question + [reasoning])).match.model_call_id == "1"

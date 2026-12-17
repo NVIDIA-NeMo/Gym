@@ -8716,6 +8716,35 @@ class TestPrefixSupply:
         finally:
             reset_token_sink(token)
 
+    async def test_anthropic_thinking_does_not_enable_responses_matching(self, monkeypatch, tmp_path):
+        server = self._server(monkeypatch, enabled=True, match_responses_reasoning=True)
+        context = self._armed("anthropic", tmp_path)
+        token = set_token_sink(context)
+        body = {
+            "model": "model",
+            "max_tokens": 32,
+            "messages": [
+                {"role": "user", "content": "board"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "move", "signature": ""},
+                        {"type": "text", "text": "answer"},
+                    ],
+                },
+                {"role": "user", "content": "retry"},
+            ],
+        }
+        try:
+            # Stop at the model boundary after real Messages conversion and parent admission.
+            monkeypatch.setattr(type(server), "responses", AsyncMock(side_effect=RuntimeError("model boundary")))
+            with raises(RuntimeError, match="model boundary"):
+                await server.messages(MagicMock(), body)
+            assert context.request_items and any(i.get("type") == "reasoning" for i in context.request_items)
+            assert not context.match_responses_reasoning
+        finally:
+            reset_token_sink(token)
+
     def test_reasoning_equivalence_rejects_message_replacement_by_sampling_overrides(self, monkeypatch):
         with raises(ValueError, match="no messages override"):
             self._server(

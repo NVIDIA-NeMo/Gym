@@ -466,6 +466,7 @@ class _BaseExternalCaptureHandler(ABC):
             staging_chain=() if context.parent_resolution_mode == "source_history" else tuple(child_staging_chain),
             request_items=request_items,
             response_items=match_response_items,
+            match_responses_reasoning=context.match_responses_reasoning,
             alias_lookup_fingerprint=alias_fingerprint or None,
             alias_lookup_context_digest=alias_context_digest or None,
         )

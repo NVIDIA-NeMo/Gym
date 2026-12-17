@@ -1016,6 +1016,9 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
         Anthropic SSE event stream. Servers may override this for native Messages handling.
         ``stream_keepalive_s`` holds the event stream open while the call runs.
         """
+        # Messages also dispatches through Responses, but its conversion cannot round-trip reasoning IDs.
+        if (context := current_capture_context()) is not None:
+            context.from_anthropic_messages = True
         if self.config.forward_anthropic_reasoning_effort:
             _validate_forwarded_output_config(body)
         params = _ANTHROPIC_CONVERTER.anthropic_request_to_responses(

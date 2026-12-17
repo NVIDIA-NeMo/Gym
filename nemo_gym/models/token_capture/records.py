@@ -297,6 +297,7 @@ class TokenEntry(OmitsAbsentIdentity):
     continuation_fingerprint: str = ""
     # An opt-in projection can also supply a separate key for parent lookup.
     parent_lookup_fingerprint: str = ""
+    match_responses_reasoning: bool = False
     alias_lookup_fingerprint: str = ""
     alias_lookup_context_digest: str = ""
     # The context fields verify the request that produced this call.

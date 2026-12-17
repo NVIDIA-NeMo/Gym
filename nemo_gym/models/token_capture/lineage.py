@@ -330,6 +330,7 @@ def stamp_continuation(
     """Add compact lookup metadata before the token entry is committed."""
     output_items = list(entry.output_items)
     entry.continuation_fingerprint = assistant_fingerprint(list(request_items) + output_items)
+    entry.match_responses_reasoning = match_responses_reasoning
     entry.parent_lookup_fingerprint = ""
     entry.alias_lookup_fingerprint = ""
     entry.alias_lookup_context_digest = ""
@@ -363,12 +364,19 @@ class RolloutLineage:
     # Cache the cumulative token count for memory bounds.
     total_tokens: int = 0
 
-    def resolve_node(self, messages: list[dict]) -> tuple[ParentResolutionStatus, "LineageNode | None", str]:
+    # A changed projection can otherwise turn a retry into a unique match for its grandparent.
+    responses_modes: set[bool] = field(default_factory=set)
+
+    def resolve_node(
+        self, messages: list[dict], *, match_responses_reasoning: bool = False
+    ) -> tuple[ParentResolutionStatus, "LineageNode | None", str]:
         """Return the parent decision without touching token arrays.
 
         Matching needs only fingerprints, digests, and lengths.
         The caller materializes tokens for the single winner.
         """
+        if self.responses_modes and self.responses_modes != {match_responses_reasoning}:
+            return ParentResolutionStatus.UNRESOLVED, None, "responses_mode_mismatch"
         fingerprint = assistant_fingerprint(messages)
         if not fingerprint:
             return ParentResolutionStatus.ROOT, None, ""
@@ -417,14 +425,14 @@ class RolloutLineage:
         if key:
             self.by_tool_call_turn.setdefault(key, []).append(call_id)
 
-    def resolve(self, messages: list[dict]) -> LineageResolution:
+    def resolve(self, messages: list[dict], *, match_responses_reasoning: bool = False) -> LineageResolution:
         """Return the immutable parent decision for this request.
 
         A request without model-authored history is a root.
         A request with unverified history is unresolved.
         Calls with identical cumulative tokens resolve to the smallest call ID.
         """
-        status, node, reason = self.resolve_node(messages)
+        status, node, reason = self.resolve_node(messages, match_responses_reasoning=match_responses_reasoning)
         if status != ParentResolutionStatus.RESOLVED:
             return LineageResolution(status, reason=reason)
         if node.cum_tokens is None:
@@ -471,10 +479,12 @@ class RolloutLineage:
         ``store_tokens=False`` keeps token arrays in the durable log.
         """
         lookup_fingerprint = entry.parent_lookup_fingerprint or entry.continuation_fingerprint
-        if not lookup_fingerprint:
-            return
         if entry.fingerprint_version is not None and entry.fingerprint_version != FINGERPRINT_VERSION:
             # A different algorithm produced this fingerprint; matching it would be luck.
+            return
+        if entry.fingerprint_version is not None:
+            self.responses_modes.add(entry.match_responses_reasoning)
+        if not lookup_fingerprint:
             return
         if getattr(entry, "prompt_is_delta", False) and store_tokens:
             # A memory-only index cannot reconstruct a delta chain.
@@ -500,7 +510,10 @@ class RolloutLineage:
         self.total_tokens += node.cum_len
         self.by_call_id[entry.model_call_id] = node
         self._index_fingerprints(node, lookup_fingerprint)
-        self._index_tool_call_turn(entry.model_call_id, list(entry.output_items or []))
+        output = list(entry.output_items or [])
+        self._index_tool_call_turn(
+            entry.model_call_id, capture_responses_turns(output) if entry.match_responses_reasoning else output
+        )
 
     def record(
         self,
@@ -516,6 +529,7 @@ class RolloutLineage:
         chain_hash: str = "",
         alias_lookup_fingerprint: str = "",
         alias_lookup_context_digest: str = "",
+        match_responses_reasoning: bool = False,
     ) -> None:
         """Index a completed call by its continuation fingerprint.
 
@@ -548,6 +562,7 @@ class RolloutLineage:
             return
         self.total_tokens += node.cum_len
         self.by_call_id[call_id] = node
+        self.responses_modes.add(match_responses_reasoning)
         self._index_fingerprints(node, assistant_fingerprint(messages))
         self._index_tool_call_turn(call_id, list((messages or [])[node.context_len :]))
 
@@ -559,7 +574,11 @@ FIRST_CALL_REASON = "first_call"
 
 
 def resolve_within_lineage_scope(
-    lineages: Mapping[LineageScopeKey, RolloutLineage], scope: LineageScopeKey, request_items: list[dict]
+    lineages: Mapping[LineageScopeKey, RolloutLineage],
+    scope: LineageScopeKey,
+    request_items: list[dict],
+    *,
+    match_responses_reasoning: bool = False,
 ) -> tuple[ParentResolutionStatus, LineageNode | None, str]:
     """Resolve a request's parent among its own lineage scope's calls only.
 
@@ -568,11 +587,12 @@ def resolve_within_lineage_scope(
     tokens cannot continue.
     """
     lineage = lineages.get(scope) or RolloutLineage()
-    status, node, reason = lineage.resolve_node(request_items)
+    status, node, reason = lineage.resolve_node(request_items, match_responses_reasoning=match_responses_reasoning)
     if status == ParentResolutionStatus.UNRESOLVED and reason == "no_match":
         for other, other_lineage in lineages.items():
             if same_agent_other_server(scope, other) and (
-                other_lineage.resolve_node(request_items)[0] == ParentResolutionStatus.RESOLVED
+                other_lineage.resolve_node(request_items, match_responses_reasoning=match_responses_reasoning)[0]
+                == ParentResolutionStatus.RESOLVED
             ):
                 return ParentResolutionStatus.ROOT, None, MODEL_SERVER_CHANGED_REASON
     return status, node, reason
@@ -660,13 +680,22 @@ class InMemoryLineageStore:
         self._started: set[str] = set()
 
     async def resolve(
-        self, rollout_id: str, request_items: list[dict], *, identity: CallIdentity
+        self,
+        rollout_id: str,
+        request_items: list[dict],
+        *,
+        identity: CallIdentity,
+        match_responses_reasoning: bool = False,
     ) -> LineageResolution:
         scope = lineage_scope_key(identity)
         scopes = self.index.lineage_scopes(rollout_id)
-        status, node, reason = resolve_within_lineage_scope(scopes, scope, request_items)
+        status, node, reason = resolve_within_lineage_scope(
+            scopes, scope, request_items, match_responses_reasoning=match_responses_reasoning
+        )
         if status == ParentResolutionStatus.RESOLVED:
-            return self.index.for_rollout(rollout_id, scope).resolve(request_items)
+            return self.index.for_rollout(rollout_id, scope).resolve(
+                request_items, match_responses_reasoning=match_responses_reasoning
+            )
         return LineageResolution(status, reason=reason)
 
     async def put(self, entry: TokenEntry) -> None:
@@ -712,6 +741,8 @@ class InMemoryLineageStore:
             return
         rows = self._ledgers.setdefault(commit.capture_key, [])
         row = {"model_call_id": record.model_call_id, **_custody_columns(record, commit.staging_chain)}
+        if commit.match_responses_reasoning:
+            row["match_responses_reasoning"] = True
         if commit.alias_lookup_fingerprint:
             row["alias_lookup_fingerprint"] = commit.alias_lookup_fingerprint
             row["alias_lookup_context_digest"] = commit.alias_lookup_context_digest
@@ -736,6 +767,7 @@ class InMemoryLineageStore:
                 parent_staging_chain=list(commit.staging_chain),
                 cum_len=record.cum_len,
                 chain_hash=record.chain_hash,
+                match_responses_reasoning=commit.match_responses_reasoning,
                 alias_lookup_fingerprint=commit.alias_lookup_fingerprint or "",
                 alias_lookup_context_digest=commit.alias_lookup_context_digest or "",
             )
@@ -993,20 +1025,47 @@ class IncrementalLineageStore:
         return materialized
 
     async def resolve(
-        self, rollout_id: str, request_items: list[dict], *, identity: CallIdentity
+        self,
+        rollout_id: str,
+        request_items: list[dict],
+        *,
+        identity: CallIdentity,
+        match_responses_reasoning: bool = False,
     ) -> LineageResolution:
-        return await asyncio.to_thread(self._resolve, rollout_id, request_items, lineage_scope_key(identity))
+        return await asyncio.to_thread(
+            self._resolve,
+            rollout_id,
+            request_items,
+            lineage_scope_key(identity),
+            match_responses_reasoning=match_responses_reasoning,
+        )
 
-    def _resolve(self, rollout_id: str, request_items: list[dict], scope: LineageScopeKey) -> LineageResolution:
-        return self._resolve_entries(rollout_id, request_items, scope)[0]
+    def _resolve(
+        self,
+        rollout_id: str,
+        request_items: list[dict],
+        scope: LineageScopeKey,
+        *,
+        match_responses_reasoning: bool = False,
+    ) -> LineageResolution:
+        return self._resolve_entries(
+            rollout_id, request_items, scope, match_responses_reasoning=match_responses_reasoning
+        )[0]
 
     def _resolve_entries(
-        self, rollout_id: str, request_items: list[dict], scope: LineageScopeKey
+        self,
+        rollout_id: str,
+        request_items: list[dict],
+        scope: LineageScopeKey,
+        *,
+        match_responses_reasoning: bool = False,
     ) -> tuple[LineageResolution, bool]:
         """Resolve among the lineage scope's committed entries; also return whether the lineage scope has any."""
         with self._rollout_lock(rollout_id), self._read_locked(rollout_id):
             refs, lineages = self._refresh(rollout_id)
-            status, node, reason = resolve_within_lineage_scope(lineages, scope, request_items)
+            status, node, reason = resolve_within_lineage_scope(
+                lineages, scope, request_items, match_responses_reasoning=match_responses_reasoning
+            )
             if status != ParentResolutionStatus.RESOLVED:
                 return LineageResolution(status, reason=reason), scope in lineages
             lineage = lineages[scope]
@@ -1211,12 +1270,29 @@ class FileLineageStore(IncrementalLineageStore):
         records.append(record)
         self._ledger_cache[rollout_id] = (inode, offset, records)
 
-    def _resolve(self, rollout_id: str, request_items: list[dict], scope: LineageScopeKey) -> LineageResolution:
+    def _resolve(
+        self,
+        rollout_id: str,
+        request_items: list[dict],
+        scope: LineageScopeKey,
+        *,
+        match_responses_reasoning: bool = False,
+    ) -> LineageResolution:
         no_match = (ParentResolutionStatus.UNRESOLVED, "no_match")
-        resolution, scope_has_entries = self._resolve_entries(rollout_id, request_items, scope)
+        resolution, scope_has_entries = self._resolve_entries(
+            rollout_id, request_items, scope, match_responses_reasoning=match_responses_reasoning
+        )
+        if resolution.status == ParentResolutionStatus.ROOT and not scope_has_entries:
+            # Check for a different matcher on an external reasoning-only parent.
+            if any(item.get("type") == "reasoning" for item in request_items):
+                return self._resolve_row(
+                    rollout_id, request_items, scope, match_responses_reasoning=match_responses_reasoning
+                )[0]
         if (resolution.status, resolution.reason) != no_match:
             return resolution
-        resolution, scope_has_rows = self._resolve_row(rollout_id, request_items, scope)
+        resolution, scope_has_rows = self._resolve_row(
+            rollout_id, request_items, scope, match_responses_reasoning=match_responses_reasoning
+        )
         if (resolution.status, resolution.reason) != no_match or scope_has_entries or scope_has_rows:
             return resolution
         # A dispatched call leaves an intent in the token store, so a lineage scope with one has called before,
@@ -1228,7 +1304,12 @@ class FileLineageStore(IncrementalLineageStore):
         return LineageResolution(ParentResolutionStatus.ROOT, reason=FIRST_CALL_REASON)
 
     def _resolve_row(
-        self, rollout_id: str, request_items: list[dict], scope: LineageScopeKey
+        self,
+        rollout_id: str,
+        request_items: list[dict],
+        scope: LineageScopeKey,
+        *,
+        match_responses_reasoning: bool = False,
     ) -> tuple[LineageResolution, bool]:
         """Apply the shared matcher to versioned, token-free custody metadata.
 
@@ -1244,7 +1325,7 @@ class FileLineageStore(IncrementalLineageStore):
             records = {
                 str(record["model_call_id"]): record
                 for record in rows
-                if record.get("fingerprint") and record.get("fingerprint_version") == FINGERPRINT_VERSION
+                if record.get("fingerprint_version") == FINGERPRINT_VERSION
             }
             scope_has_rows = (
                 bool(_rows_of_lineage_scope(rows, scope))
@@ -1255,6 +1336,9 @@ class FileLineageStore(IncrementalLineageStore):
         lineages: dict[LineageScopeKey, RolloutLineage] = {}
         for call_id, record in records.items():
             lineage = lineages.setdefault(row_lineage_scope(record), RolloutLineage())
+            lineage.responses_modes.add(record.get("match_responses_reasoning", False))
+            if not record.get("fingerprint"):
+                continue
             node = LineageNode(
                 call_id=call_id,
                 cum_tokens=None,
@@ -1269,7 +1353,9 @@ class FileLineageStore(IncrementalLineageStore):
             lineage._index_fingerprints(node, record["fingerprint"])
             if key := record.get("tool_call_turn_fingerprint"):
                 lineage.by_tool_call_turn.setdefault(key, []).append(call_id)
-        status, node, reason = resolve_within_lineage_scope(lineages, scope, request_items)
+        status, node, reason = resolve_within_lineage_scope(
+            lineages, scope, request_items, match_responses_reasoning=match_responses_reasoning
+        )
         if status != ParentResolutionStatus.RESOLVED:
             return LineageResolution(status, reason=reason), scope_has_rows
         record = records[node.call_id]
@@ -1344,6 +1430,8 @@ class FileLineageStore(IncrementalLineageStore):
             "digest": commit.record.cumulative_hash,
             **_custody_columns(commit.record, commit.staging_chain),
         }
+        if commit.match_responses_reasoning:
+            record["match_responses_reasoning"] = True
         if commit.alias_lookup_fingerprint:
             record["alias_lookup_fingerprint"] = commit.alias_lookup_fingerprint
             record["alias_lookup_context_digest"] = commit.alias_lookup_context_digest
