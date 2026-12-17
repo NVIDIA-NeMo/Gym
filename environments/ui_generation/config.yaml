@@ -17,6 +17,7 @@ ui_generation_resources_server:
       datasets:
       - name: example
         type: example
+        taskset: ui_generation:example
         jsonl_fpath: resources_servers/ui_generation/data/example.jsonl
         num_repeats: 1
 ui_generation_environment_server:

@@ -7,6 +7,7 @@ import asyncio
 import json
 import shlex
 from dataclasses import dataclass, field
+from itertools import pairwise
 from pathlib import Path
 from time import time
 from uuid import uuid4
@@ -298,7 +299,13 @@ class Probe:
                             "id": f"msg_{uuid4().hex}",
                             "role": "assistant",
                             "status": "completed",
-                            "content": [{"type": "output_text", "text": self.compaction_summary, "annotations": []}],
+                            "content": [
+                                {
+                                    "type": "output_text",
+                                    "text": reply.get("text", self.compaction_summary),
+                                    "annotations": [],
+                                }
+                            ],
                         }
                     ]
                 elif reply["kind"] == "tool":
@@ -606,6 +613,34 @@ class Probe:
         return app
 
 
+class OpenCodeCompactionProbe(Probe):
+    """Recognize the call and result pairs OpenCode flattens into its summary request."""
+
+    def _observe_tool_results(self, body: dict) -> None:
+        super()._observe_tool_results(body)
+        index = len(self.attempts)
+        if index >= len(self.responses) or self.responses[index]["kind"] != "summary":
+            return
+        messages = body.get("messages") or []
+        if not messages or messages[-1].get("role") != "user":
+            return
+        content = messages[-1].get("content")
+        if not isinstance(content, str):
+            return
+        _, start, rest = content.partition("\n<conversation>\n")
+        transcript, end, _ = rest.partition("\n</conversation>")
+        if not (start and end):
+            return
+        pairs = set(pairwise(transcript.splitlines()))
+        for call in self.tool_calls:
+            arguments = json.dumps(call["arguments"], separators=(",", ":"), ensure_ascii=False)
+            invocation = f"[Assistant tool call]: {call['name']}({arguments})"
+            result = f"[Tool result]: {call['token']}"
+            if not call["result_seen"] and (invocation, result) in pairs:
+                call["result_seen"] = True
+                call["outputs"].append(call["token"])
+
+
 @dataclass
 class ContextOverflowProbe(Probe):
     """Return a prescribed context-limit error without consuming a successful reply."""
@@ -666,6 +701,32 @@ class OpenClawProbe(ContextOverflowProbe):
                 ):
                     result_ids.add(replay_id)
         return result_ids
+
+
+@dataclass
+class OpenClawSafeguardProbe(OpenClawProbe):
+    """Supply the prescribed history and split-turn summaries with quality checks enabled."""
+
+    def _next_reply(self, index: int) -> dict:
+        reply = super()._next_reply(index)
+        if reply["kind"] != "summary":
+            return reply
+        if self.compaction_response_ids:
+            text = (
+                "Turn context: The user requested shell checks and a final CONFORMANCE_DONE report. "
+                "All shell checks executed; the next step is to provide that report."
+            )
+        else:
+            task = self.scenario.task()["responses_create_params"]["input"][0]["content"]
+            identifiers = "\n".join(f"{call['token']} {call['marker']} {call['id']}" for call in self.tool_calls)
+            text = (
+                f"## Decisions\n{self.compaction_summary}\n\n"
+                "## Open TODOs\nReport CONFORMANCE_DONE.\n\n"
+                "## Constraints/Rules\nRun the requested shell checks.\n\n"
+                f'## Pending user asks\nLatest user request context: "{task}"\n{task}\n\n'
+                f"## Exact identifiers\n{identifiers}"
+            )
+        return {**reply, "text": text}
 
 
 @dataclass

@@ -104,12 +104,15 @@ class TestSanity:
         assert cfg.model is None
         assert cfg.model_context_window is None
         assert cfg.model_auto_compact_token_limit is None
+        assert cfg.tool_output_token_limit is None
         assert cfg.sandbox_mode == "danger-full-access"
         assert cfg.cwd is None
         assert cfg.extra_config == {}
         assert cfg.features == {"multi_agent": False, "code_mode": False}
 
-    @pytest.mark.parametrize("field", ["model_context_window", "model_auto_compact_token_limit"])
+    @pytest.mark.parametrize(
+        "field", ["model_context_window", "model_auto_compact_token_limit", "tool_output_token_limit"]
+    )
     @pytest.mark.parametrize("value", [0, -1, True, 1.5, "40960"])
     def test_context_settings_require_positive_integers(self, field: str, value: object) -> None:
         with pytest.raises(ValidationError, match=field):
@@ -160,14 +163,19 @@ class TestSanity:
 
     @pytest.mark.parametrize(
         "settings",
-        [{}, {"model_context_window": 40960}, {"model_auto_compact_token_limit": 32768}],
+        [
+            {},
+            {"model_context_window": 40960},
+            {"model_auto_compact_token_limit": 32768},
+            {"tool_output_token_limit": 8192},
+        ],
     )
     def test_optional_context_settings_preserve_unset_cli_defaults(self, settings: dict[str, int]) -> None:
         config = _make_agent(**settings)._build_config("http://model:9000/v1")
         emitted = {
             key: value
             for key, value in config.items()
-            if key in ("model_context_window", "model_auto_compact_token_limit")
+            if key in ("model_context_window", "model_auto_compact_token_limit", "tool_output_token_limit")
         }
         assert emitted == settings
 

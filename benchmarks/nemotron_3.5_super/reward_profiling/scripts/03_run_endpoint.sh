@@ -20,8 +20,6 @@
 #   ENV_PORT_RANGE_LOW/HIGH 20000 / 30000
 #
 # Needs `gym` on PATH: activate the venv (see README 00) or run inside the eval container.
-# For the sandbox entries also set NEMO_SKILLS_SANDBOX_HOST/PORT at a reachable sandbox; without
-# one they fail per rollout rather than at startup.
 set -euo pipefail
 
 SWEEP_DIR=${SWEEP_DIR:?set SWEEP_DIR to the <out-dir>/<nickname> directory 01_materialize.sh wrote}

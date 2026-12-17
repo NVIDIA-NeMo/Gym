@@ -37,6 +37,7 @@ from nemo_gym.config import (
     ROLLOUT_INDEX_KEY_NAME,
     TASK_INDEX_KEY_NAME,
     TASK_SOURCE_KEY_NAME,
+    ConfigError,
 )
 from nemo_gym.core import AGENT_TIMEOUT, maybe_rollout_id_from_run_body
 from nemo_gym.models import CaptureStore
@@ -3817,6 +3818,16 @@ class TestCompletionContract:
 
 
 class TestIntegrationWiring:
+    async def test_looping_assessment_rejected_before_preprocessing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        helper = MagicMock()
+        monkeypatch.setattr("nemo_gym.rollouts.RolloutCollectionHelper", helper)
+        config = SimpleNamespace(assess_looping=True)
+
+        with pytest.raises(ConfigError, match=r"\+\+assess_looping.*\+\+multistage.enabled"):
+            await run_e2e_multistage(config, {"multistage": {"enabled": True}})
+
+        helper.assert_not_called()
+
     async def test_multistage_forwards_one_budget_and_shared_tracker(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

@@ -9,6 +9,7 @@ ugphysics_ugphysics_judge_simple_agent:
       datasets:
         - name: ugphysics
           type: benchmark
+          taskset: ugphysics
           jsonl_fpath: benchmarks/ugphysics/data/ugphysics_benchmark.jsonl
           prompt_config: benchmarks/ugphysics/prompts/default.yaml
           prepare_script: benchmarks/ugphysics/prepare.py

@@ -12,7 +12,9 @@ from nemo_gym.client.openai_client import MODEL_RESPONSE_TIMEOUT_REASON
 from nemo_gym.core.failure_kinds import (
     AGENT_INVALID_OUTPUT,
     AGENT_LIMIT,
+    AGENT_TIMEOUT,
     FAILURE_KINDS,
+    MODEL_OUTPUT_LIMIT,
     MODEL_POLICY_RESPONSE_TIMEOUT,
     MODEL_REQUEST_ERROR,
     MODEL_REQUEST_REJECTED,
@@ -55,11 +57,18 @@ AGENT_OUTCOME_METADATA_KEY = "ng_agent_outcome"
 HARNESS_STEP_LIMIT_METADATA_KEY = "harness_step_limit_reached"
 
 
-class AgentOutcome(BaseModel):
-    """Additional evidence distinguishing causes of a failed agent response.
+# The kinds that name the limit which ended a run: the run's time limit, the harness's own cap on steps, and a model
+# reply that stopped at its output-token limit. A harness adapter reports them on an incomplete response too.
+LIMIT_FAILURE_KINDS = frozenset({AGENT_TIMEOUT, AGENT_LIMIT, MODEL_OUTPUT_LIMIT})
 
-    Ordinary completion and limits already use response.status. HTTP status here
-    belongs to the upstream model request, not the agent endpoint's HTTP 200.
+
+class AgentOutcome(BaseModel):
+    """Additional evidence distinguishing causes of a failed agent response, and the limit that ended an incomplete one.
+
+    Ordinary completion uses response.status alone. A response a limit ended is incomplete or failed, depending on the
+    harness, and names the limit with one of ``LIMIT_FAILURE_KINDS`` either way. A context-limit stop likewise states
+    ``model_context_limit`` on its ``incomplete`` response (``report_context_limit``). HTTP status here belongs to the
+    upstream model request, not the agent endpoint's HTTP 200.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -133,6 +142,9 @@ class AgentOutcomePolicyConfig(OutcomePolicyConfig):
         default_factory=lambda: {
             AGENT_INVALID_OUTPUT: OutcomeAction.VERIFY,
             AGENT_LIMIT: OutcomeAction.VERIFY,
+            # A reply that stopped at its output-token limit is the model's result as well: what it produced is
+            # graded. ``agent_timeout`` on a failed response keeps the action of its failure class.
+            MODEL_OUTPUT_LIMIT: OutcomeAction.VERIFY,
             MODEL_TRANSPORT_ERROR: OutcomeAction.RETRY,
             MODEL_SERVER_QUEUE_TIMEOUT: OutcomeAction.RETRY,
             # Transient sandbox-provider failures reported by an agent: the episode runs again, which is not a
@@ -165,6 +177,20 @@ class AgentOutcomePolicyConfig(OutcomePolicyConfig):
     default_action: OutcomeAction = OutcomeAction.FAIL
 
 
+def reported_agent_outcome(response: "NeMoGymResponse") -> AgentOutcome | None:
+    """The outcome that the agent stated in ``response``, or ``None`` when it stated none or a malformed one.
+
+    An agent states its outcome as JSON under ``ng_agent_outcome`` in the response's metadata. In a ``failed``
+    response the outcome names the cause of the failure, which ``report_outcome`` and ``report_sandbox_oom`` write.
+    In an ``incomplete`` response it names the limit that ended the turn: ``report_context_limit`` writes
+    ``model_context_limit``.
+    """
+    try:
+        return AgentOutcome.model_validate_json((response.metadata or {}).get(AGENT_OUTCOME_METADATA_KEY, ""))
+    except ValidationError:
+        return None
+
+
 # Statuses with which a model endpoint refuses the caller's credentials.
 CREDENTIAL_REJECTION_STATUS_CODES = frozenset({401, 403})
 
@@ -177,12 +203,8 @@ def agent_outcome_credentials_rejected(response: "NeMoGymResponse") -> bool:
     ``PROVIDER_CREDENTIALS_REJECTED`` for it: the kind that makes the collector stop the evaluation with the recover
     hint (``gym eval resubmit --recover``), instead of masking the remaining tasks one by one.
     """
-    raw = (response.metadata or {}).get(AGENT_OUTCOME_METADATA_KEY)
-    if response.status != "failed" or raw is None:
-        return False
-    try:
-        outcome = AgentOutcome.model_validate_json(raw)
-    except ValidationError:
+    outcome = reported_agent_outcome(response)
+    if response.status != "failed" or outcome is None:
         return False
     return outcome.failure_kind == MODEL_REQUEST_ERROR and outcome.status_code in CREDENTIAL_REJECTION_STATUS_CODES
 
@@ -198,12 +220,10 @@ def agent_outcome_policy(
     Unclassified legacy responses retain their existing grading behavior; malformed
     metadata is an ungraded, nonretryable failure regardless of configuration.
     """
-    raw = (response.metadata or {}).get(AGENT_OUTCOME_METADATA_KEY)
-    if response.status != "failed" or raw is None:
+    if response.status != "failed" or (response.metadata or {}).get(AGENT_OUTCOME_METADATA_KEY) is None:
         return OutcomeAction.VERIFY
-    try:
-        outcome = AgentOutcome.model_validate_json(raw)
-    except ValidationError:
+    outcome = reported_agent_outcome(response)
+    if outcome is None:
         # Keep malformed classification in the partial response for diagnosis, not scoring.
         return OutcomeAction.FAIL
     config = config or AgentOutcomePolicyConfig()
