@@ -95,14 +95,14 @@ c-Interact opens no further turn.
 
 ## Database sandbox
 
-The episode starts a sandbox and stops it when the episode ends, on every path; at shutdown the server finishes
-the cleanups of episodes still running, and `sandbox_config.ttl_s` lets the provider reclaim a sandbox that a
-crashed server left. The server uploads `grading.py`, and for SQLite the database source, and runs
-`python3 grading.py <setup|execute|grade> <request.json>` there. For SQLite the image needs only `python3` 3.10 or
-newer (default `python:3.12-slim`); for PostgreSQL see [PostgreSQL (Lite and Full)](#postgresql-lite-and-full). The
-agent's SQL and the grading run in the sandbox, never in the server process, and the agent never gets the sandbox
-itself. `grading.py` deletes each request file once it has read it, so the solution SQL in a grade request does not
-stay in the sandbox.
+The episode starts a sandbox and stops it when the episode ends, on every path; at shutdown the server finishes the
+cleanups of episodes still running, and `database_sandbox.ttl_s` lets the provider reclaim a sandbox that a crashed
+server left. With a [sandbox group](#sandbox-group), the database is the group's sidecar instead. The server uploads
+`grading.py`, and for SQLite the database source, and runs `python3 grading.py <setup|execute|grade> <request.json>`
+there. For SQLite the image needs only `python3` 3.10 or newer (default `python:3.12-slim`); for PostgreSQL see
+[PostgreSQL (Lite and Full)](#postgresql-lite-and-full). The agent's SQL and the grading run in the sandbox, never in
+the server process, and the agent never gets the sandbox itself. `grading.py` deletes each request file once it has
+read it, so the solution SQL in a grade request does not stay in the sandbox.
 
 `sandbox_provider: sandbox` names the provider block that a provider config binds, such as
 `nemo_gym/sandbox/providers/docker/configs/docker.yaml`. The local provider
@@ -114,6 +114,50 @@ infrastructure failure, not the agent's mistake. It runs again on a fresh sandbo
 `inconclusive_verification_retries` times (default 1); the fresh sandbox's setup applies phase 1's SQL too, once it
 has passed. If it still fails, the result masks the sample with `failure_kind: bird_interact:sandbox_failed`, and
 c-Interact opens no further turn.
+
+## Sandbox group
+
+By default the agent is lent no sandbox: a harness that needs one starts its own, from the `sandbox_provider` in the
+agent's config. With `sandbox_config` set, each episode starts one sandbox group on `sandbox_provider` instead, and
+stops it when the episode ends, after the agent closes:
+
+- **The agent's container**, from `sandbox_config`, which the agent borrows from its seed (`sandbox_access`) and never
+  stops. Its harness runs there.
+- **The database, as the container's sidecar** (`database`), from `database_sandbox.image` and `resources`. The server
+  runs `grading.py` there as it does in a database sandbox. The sidecar offers the container no port and has no
+  network (`no_network`). With the container's restricted rule (below), the database and the ground truth stay out of
+  the agent's reach.
+
+```yaml
+bird_interact_c_interact:
+  environment_servers:
+    bird_interact:
+      sandbox_provider: sandbox  # a provider block that starts sidecars and lends sandboxes: OpenSandbox
+      sandbox_config:
+        image: nemo-gym/bird-interact-catalog:full
+        workdir: /tmp/nemo-gym-auto-ontology
+        network: model_and_tools
+        model_server: policy_model
+        tool_servers: [bird_interact_c_interact]
+        allowed_hosts: [<embedding host>]
+        ttl_s: 7200
+      database_sandbox:
+        image: benchmarks/bird_interact:full
+```
+
+- `sandbox_config` is the container's block, as in `single_agent_turn`: it needs `image`, `workdir`, `network` and
+  `ttl_s`, and `ttl_s` must exceed `default_episode_timeout_seconds` plus `cleanup_timeout_seconds`.
+  `sandbox_provider` must name a provider block, by which the agent borrows the container.
+- **Only OpenSandbox starts sidecars today.** Startup refuses a provider that cannot start sidecars, keep one off the
+  network or lend a sandbox, such as Docker or the local provider. There, leave `sandbox_config` unset.
+- **Give the container a restricted rule.** On OpenSandbox a sandbox without an egress policy reaches every port of
+  every sandbox on the cell it finds an address for, its sidecars' execd included. `model_and_tools` allows the Model
+  Server and the servers in `tool_servers`, here this one; `allowed_hosts` adds other hosts the harness calls, such as
+  an embedding endpoint.
+- **A sidecar is not replaced.** It starts and ends with the agent's container, so a command it cannot run masks the
+  sample at once (`failure_kind: bird_interact:sandbox_failed`), with no `inconclusive_verification_retries`.
+- A group that does not start fails the episode at seed for a retry.
+- `benchmarks/bird_interact/auto_ontology_agent.yaml` runs the Auto Ontology agent in such a group.
 
 ## Grading
 
@@ -195,9 +239,10 @@ with a model; the other rows are not results from runs.
 | Kilo, OpenClaw | No: no multi-turn sessions | Yes, over `mcp`, in its own sandbox |
 | Claude Code | No: no multi-turn sessions | No: it refuses required tool grants, MCP included |
 
-- **Neither mode grants a sandbox.** BIRD's sandbox holds the database and the ground truth. A sandboxed harness
-  runs in its own sandbox, from the `sandbox_provider` in the agent's config. Turn off its built-in tools where the
-  adapter allows it, so scores stay comparable with the paper's.
+- **Neither mode lends the database**, which holds the database and the ground truth. A sandboxed harness runs in
+  the container of a [sandbox group](#sandbox-group) or, without one, in its own sandbox, from the `sandbox_provider`
+  in the agent's config. Turn off its built-in tools where the adapter allows it, so scores stay
+  comparable with the paper's.
 - **Over `mcp`, the harness calls this server from inside its sandbox**, so the server's address must be reachable
   from there. To run a-Interact on Codex or Pi, point `agent_server` at the harness and set
   `tool_transports: [mcp]`. `benchmarks/gdpval/codex.yaml` and `benchmarks/gdpval/pi.yaml` show the agent settings.

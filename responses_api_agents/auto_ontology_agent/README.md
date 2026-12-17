@@ -28,7 +28,8 @@ Environment Server (single_agent_turn)
   holds the Auto Ontology version Gym pins, the databases and their catalog. The agent's process imports only Gym.
 - **Who owns the sandbox.** When the seed lends a sandbox (`sandbox_access`), the agent borrows it, and its owner, the
   Environment Server, stops it. BIRD dev's config has `single_agent_turn` start and lend it
-  (`sandbox_provider` and `sandbox_config` in `benchmarks/birdbench/auto_ontology_agent.yaml`). When the seed lends
+  (`sandbox_provider` and `sandbox_config` in `benchmarks/birdbench/auto_ontology_agent.yaml`), and BIRD-Interact's
+  configs have `bird_interact` lend it, as the container of its sandbox group (`sandbox_config`). When the seed lends
   none, the agent starts the sandbox with its own `sandbox_provider` and `sandbox_config`, stops it at the close, and
   names it on the seed reply (`x-ng-agent-owned-sandbox-id`).
 
