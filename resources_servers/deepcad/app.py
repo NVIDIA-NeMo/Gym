@@ -51,17 +51,25 @@ EXEC_SERVICE_PORT = 44772
 # Runs as the grading user before the program. The service runs commands as the image's default user, which is root
 # when sandbox_user is needed. A deployment that requires its per-sandbox token answers 401 or 403. Status 0 means a
 # refused connection, so no service on the port. A timeout or a lost reply leaves the answer unknown, so the check
-# fails and the sample is retried. Proxies are skipped, so the request stays on loopback.
+# fails and the sample is retried. Proxies are skipped, so the request stays on loopback. Redirects are not followed,
+# because the answer of another endpoint says nothing about this one. A redirect status is retried like any other.
 EXEC_SERVICE_PROBE = """
 import json, sys, urllib.error, urllib.request
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
 
 request = urllib.request.Request(
     f"http://127.0.0.1:{int(sys.argv[1])}/command",
     data=json.dumps({"command": "true", "background": True}).encode(),
     headers={"Content-Type": "application/json"},
 )
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 try:
-    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=5) as reply:
+    with opener.open(request, timeout=5) as reply:
         status = reply.status
 except urllib.error.HTTPError as error:
     status = error.code
@@ -465,11 +473,14 @@ class DeepCADResourcesServer(SimpleResourcesServer):
                                 f"Sandbox command service refused the connection on port {EXEC_SERVICE_PORT}, but "
                                 "OpenSandbox runs one in every sandbox"
                             )
+                        # Any other status, a redirect (3xx) included, leaves the answer of the service unknown.
                         if status not in (0, 401, 403):
                             raise RuntimeError(f"Sandbox command service answered sandbox_user with HTTP {status}")
                         # The seal step switches to root. If only that switch fails, a failure found there masks
-                        # only the answers that reach it, so the mean is biased. Checking it here masks every row.
-                        # A provider can also accept the user and run the command as the default user, so the check
+                        # only the answers that reach the seal step, so the mean is biased. Checking it here, before
+                        # the program runs, masks every row that reaches this check, whatever the program does.
+                        # Empty, oversized or syntactically invalid code still scores zero before this check. A
+                        # provider can also accept the user and run the command as the default user, so the check
                         # asks for user ID 0.
                         switch = await sandbox.exec(
                             'test "$(id -u)" -eq 0', user="root", env={"HOME": "/root"}, timeout_s=30

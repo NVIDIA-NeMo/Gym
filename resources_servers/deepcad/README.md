@@ -64,8 +64,10 @@ To fix the deployment, make the service require its per-sandbox token
 (`X-EXECD-ACCESS-TOKEN`). OpenSandbox runs the service in every sandbox, so
 there only a refusal (HTTP 401 or 403) lets grading go on. With other
 providers, such as Docker, a refused connection means that there is no service
-on that port, so grading goes on too. Any other result, such as a timeout or a
-lost reply, masks the sample after the retries, and the program does not run.
+on that port, so grading goes on too. The check does not follow a redirect,
+because the answer of another endpoint says nothing about the service. Any other
+result, such as a timeout, a lost reply or a redirect, masks the sample after
+the retries, and the program does not run.
 
 Before the program runs, DeepCAD checks as `sandbox_user` that the user ID is
 not 0, that the user can read the program and the runner, and that it can write

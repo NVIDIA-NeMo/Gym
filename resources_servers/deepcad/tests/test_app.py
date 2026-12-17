@@ -951,8 +951,9 @@ def _as_another_user() -> tuple[str, ...]:
 )
 async def test_a_failed_switch_to_root_masks_the_sample_before_the_program_runs(server, tmp_path, switch):
     # If only the switch to root fails, the seal step finds it only for answers that reach it. The check before the
-    # program masks every row the same way. In the last case the provider accepts the user but ignores it, as
-    # OpenShell does, so the check runs for real as a user that is not root.
+    # program masks every row that reaches it, whatever the program does. Empty, oversized or syntactically invalid
+    # code still scores zero before it. In the last case the provider accepts the user but ignores it, as OpenShell
+    # does, so the check runs for real as a user that is not root.
     server.config.inconclusive_verification_retries = 0
     server.config.sandbox_provider = {"opensandbox": {}}
     server.config.sandbox_user = "cad"
@@ -1085,6 +1086,7 @@ async def test_a_command_service_that_refuses_or_is_absent_lets_grading_go_on(se
     [
         (SandboxExecResult('{"status": 404}', "", 0), "HTTP 404"),
         (SandboxExecResult('{"status": 500}', "", 0), "HTTP 500"),
+        (SandboxExecResult('{"status": 302}', "", 0), "HTTP 302"),
         (
             SandboxExecResult("", "Traceback (most recent call last):\nBadStatusLine: x", 1),
             "check failed: Traceback (most recent call last): BadStatusLine: x",
@@ -1107,6 +1109,7 @@ async def test_a_command_service_that_refuses_or_is_absent_lets_grading_go_on(se
     ids=[
         "not-found",
         "server-error",
+        "redirect",
         "check-crashed",
         "lost-reply",
         "timed-out",
@@ -1137,42 +1140,84 @@ async def test_an_unexpected_command_service_answer_is_retried_then_masked(serve
 
 class _CommandService(http.server.BaseHTTPRequestHandler):
     # A number is the status of the reply. "lost" closes the connection with no reply. "late" replies after the
-    # check stops waiting.
+    # check stops waiting. A redirect (3xx) points to /auth, which answers with the status "then".
     status: int | str = 200
-    requests: list[tuple[str, dict]] = []
+    then: int | None = None
+    requests: list[tuple[str, dict | None]] = []
     release = threading.Event()
+
+    def _reply(self, status: int) -> None:
+        self.send_response(status)
+        if 300 <= status < 400:
+            self.send_header("Location", "/auth")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self) -> None:
+        type(self).requests.append((self.path, None))
+        self._reply(type(self).then)
 
     def do_POST(self) -> None:
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         type(self).requests.append((self.path, body))
+        if self.path != "/command":
+            self._reply(type(self).then)
+            return
         if type(self).status == "lost":
             return
         if type(self).status == "late":
             type(self).release.wait(30)
             return
-        self.send_response(type(self).status)
-        self.send_header("Content-Length", "0")
-        self.end_headers()
+        self._reply(type(self).status)
 
     def log_message(self, *args) -> None:
         pass
 
 
 @pytest.mark.parametrize(
-    "status",
-    [200, 401, 403, None, "lost", "late"],
-    ids=["open", "unauthorized", "forbidden", "no-service", "lost-reply", "timed-out"],
+    "status, then",
+    [
+        (200, None),
+        (401, None),
+        (403, None),
+        (None, None),
+        ("lost", None),
+        ("late", None),
+        (301, 401),
+        (302, 401),
+        (303, 403),
+        (307, 401),
+        (308, 403),
+    ],
+    ids=[
+        "open",
+        "unauthorized",
+        "forbidden",
+        "no-service",
+        "lost-reply",
+        "timed-out",
+        "moved-then-unauthorized",
+        "found-then-unauthorized",
+        "see-other-then-forbidden",
+        "temporary-redirect-then-unauthorized",
+        "permanent-redirect-then-forbidden",
+    ],
 )
-def test_the_command_service_check_reports_what_the_service_answers(status):
+def test_the_command_service_check_reports_what_the_service_answers(status, then):
     # The check runs for real against a local service on a free port. Status 0 means only a refused connection. A
-    # lost reply or a timeout fails the check, so the caller retries the sample.
+    # lost reply or a timeout fails the check, so the caller retries the sample. A redirect is not followed, so the
+    # check reports the redirect and not the answer of the endpoint that it points to.
     if status is None:
         with socket.socket() as free:
             free.bind(("127.0.0.1", 0))
             port = free.getsockname()[1]
         service = None
     else:
-        handler = type("Handler", (_CommandService,), {"status": status, "requests": [], "release": threading.Event()})
+        handler = type(
+            "Handler",
+            (_CommandService,),
+            {"status": status, "then": then, "requests": [], "release": threading.Event()},
+        )
         service = http.server.HTTPServer(("127.0.0.1", 0), handler)
         port = service.server_address[1]
         threading.Thread(target=service.serve_forever, daemon=True).start()
@@ -1197,3 +1242,89 @@ def test_the_command_service_check_reports_what_the_service_answers(status):
         assert json.loads(done.stdout.strip().splitlines()[-1]) == {"status": status or 0}
     if service is not None:
         assert handler.requests == [("/command", {"command": "true", "background": True})]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status, then, outcome",
+    [
+        (401, None, "graded"),
+        (403, None, "graded"),
+        (200, None, "masked at once"),
+        (301, 401, "retried"),
+        (302, 401, "retried"),
+        (303, 403, "retried"),
+        (307, 401, "retried"),
+        (308, 403, "retried"),
+    ],
+    ids=[
+        "unauthorized",
+        "forbidden",
+        "open",
+        "moved-then-unauthorized",
+        "found-then-unauthorized",
+        "see-other-then-forbidden",
+        "temporary-redirect-then-unauthorized",
+        "permanent-redirect-then-forbidden",
+    ],
+)
+async def test_only_a_direct_refusal_by_the_command_service_lets_grading_go_on(
+    server, tmp_path, monkeypatch, status, then, outcome
+):
+    # The real check runs against a local service. A refusal by the endpoint that a redirect points to is not a
+    # refusal by the service, so the sample is retried, then masked, and the program never runs.
+    server.config.inconclusive_verification_retries = 1
+    server.config.sandbox_provider = {"opensandbox": {}}
+    server.config.sandbox_user = "cad"
+    server.config.sandbox_python = sys.executable
+    handler = type(
+        "Handler", (_CommandService,), {"status": status, "then": then, "requests": [], "release": threading.Event()}
+    )
+    service = http.server.HTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=service.serve_forever, daemon=True).start()
+    monkeypatch.setattr("resources_servers.deepcad.app.EXEC_SERVICE_PORT", service.server_address[1])
+
+    def sandbox_for_one_attempt() -> tuple[AsyncMock, MagicMock]:
+        sandbox, context = _sealed_sandbox()
+        results = [
+            SandboxExecResult("", "", 0),
+            SandboxExecResult("", "", 0),
+            SandboxExecResult("", "", 0),
+            SandboxExecResult("10", "", 0),
+            SandboxExecResult('{"path":"/tmp/deepcad-sealed-test/prediction.step"}', "", 0),
+        ]
+
+        async def run(command: str, **kwargs) -> SandboxExecResult:
+            if shlex.quote(EXEC_SERVICE_PROBE) in command:
+                return _run_locally(tmp_path, command)
+            return results.pop(0)
+
+        sandbox.exec.side_effect = run
+        sandbox.download.side_effect = write_sealed_step
+        return sandbox, context
+
+    sandboxes = [sandbox_for_one_attempt() for _ in range(2)]
+    scorer = AsyncMock(return_value={"reward": 0.82})
+    try:
+        with (
+            patch("resources_servers.deepcad.app.AsyncSandbox", side_effect=[context for _, context in sandboxes]),
+            patch("resources_servers.deepcad.app.asyncio.sleep", new_callable=AsyncMock),
+            patch.object(DeepCADResourcesServer, "_score", scorer),
+        ):
+            result = await server._evaluate("result=1", "box.step")
+    finally:
+        service.shutdown()
+        service.server_close()
+    attempts = 2 if outcome == "retried" else 1
+    assert handler.requests == [("/command", {"command": "true", "background": True})] * attempts
+    if outcome == "graded":
+        assert result["reward"] == 0.82 and not result.get("mask_sample", False)
+        assert [sandbox.exec.await_count for sandbox, _ in sandboxes] == [6, 0]
+        return
+    assert result["mask_sample"] and result["failure_kind"] == PROVIDER_UNAVAILABLE
+    assert result["evaluation_completed"] is False and result["reward"] == 0
+    expected = "per-sandbox token" if outcome == "masked at once" else f"HTTP {status}"
+    assert expected in result["failure_reason"]
+    # The program never ran.
+    assert [sandbox.exec.await_count for sandbox, _ in sandboxes] == [2, 2 if attempts == 2 else 0]
+    scorer.assert_not_awaited()
