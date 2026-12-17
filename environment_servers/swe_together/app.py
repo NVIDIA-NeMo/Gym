@@ -92,6 +92,9 @@ from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint, monotonic_timeout
 
 LOGGER = logging.getLogger(__name__)
 
+# An agent can see its time limit a moment before the deadline it was given, for example when a timer fires early.
+_TIME_LIMIT_SEEN_EARLY_SECONDS = 0.1
+
 
 class SWETConfig(BaseEnvironmentServerConfig):
     """Models, pinned assets and budgets for one benchmark implementation."""
@@ -181,6 +184,8 @@ class Episode:
     runtime: RuntimeProvisioner | None = None
     interaction_started: float | None = None
     interaction_deadline: float | None = None
+    # Whether the interaction budget, not the activation timeout, set the current activation's time limit.
+    budget_set_time_limit: bool = False
     cleanup_receipts: dict = field(default_factory=dict)
     dependency_token: str = field(default_factory=lambda: uuid4().hex + uuid4().hex)
     dependency_access: DependencyAccess | None = None
@@ -361,6 +366,7 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
                         (started + state.interaction_deadline) / 2,
                     ),
                 )
+                state.budget_set_time_limit = candidate_deadline < turn_deadline
                 collection_deadline = min(
                     turn_deadline + self.config.cleanup_timeout_seconds, state.interaction_deadline
                 )
@@ -684,11 +690,14 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
         remaining = self._remaining_interaction_seconds(state)
         # A candidate that stopped at its time limit inside the reply reserve was given what was left of the budget.
         # Its agent outcome names that limit; the invocation's stop reason can name another error of the same run.
+        # When the budget set that limit, a stop the candidate saw a moment early still falls to the budget; a stop
+        # at the activation timeout keeps the exact boundary.
         outcome = reported_agent_outcome(activation.response)
+        reserve = self.config.activation_reply_reserve_seconds
+        if state.budget_set_time_limit:
+            reserve += _TIME_LIMIT_SEEN_EARLY_SECONDS
         budget_ended_activation = (
-            outcome is not None
-            and outcome.failure_kind == AGENT_TIMEOUT
-            and remaining <= self.config.activation_reply_reserve_seconds
+            outcome is not None and outcome.failure_kind == AGENT_TIMEOUT and remaining <= reserve
         )
         if remaining <= 0 or budget_ended_activation:
             return UserTurn(

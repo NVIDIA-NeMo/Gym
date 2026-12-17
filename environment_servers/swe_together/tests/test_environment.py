@@ -299,6 +299,37 @@ async def test_a_time_limit_stop_inside_the_reply_reserve_ends_on_the_budget(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("budget_set_time_limit", "states_limit", "budget_stop"),
+    [
+        # The budget set the candidate's time limit, and the candidate saw it a few milliseconds early.
+        (True, True, True),
+        # The activation timeout set the time limit: the boundary is exact, so the user is consulted.
+        (False, True, False),
+        # A step that timed out before the time limit states no limit, however close to the reserve it ended.
+        (True, False, False),
+    ],
+)
+async def test_a_time_limit_seen_just_before_the_reply_reserve_ends_on_the_budget(
+    tmp_path, monkeypatch, budget_set_time_limit, states_limit, budget_stop
+):
+    value, llm = state(tmp_path, [("redirect", "Fix tests")])
+    now = monotonic()
+    monkeypatch.setattr(app, "monotonic", lambda: now)
+    value.interaction_deadline = now + 10.007
+    value.budget_set_time_limit = budget_set_time_limit
+    turn = stopped_at_time_limit(activation(), stop_reason="timeout", states_limit=states_limit)
+    result = await server(tmp_path, activation_reply_reserve_seconds=10)._next_user_turn(value, turn)
+    if budget_stop:
+        assert result.kind == "stop" and result.stop_reason == "session_budget_exhausted"
+        value.snapshots.capture.assert_not_awaited()
+        llm.call.assert_not_awaited()
+    else:
+        assert result.kind == "continue"
+        llm.call.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_provider_timeout_is_not_an_interaction_budget_stop(tmp_path):
     value, _ = state(tmp_path, [])
     value.snapshots.capture.side_effect = TimeoutError("command status GET exceeded 10s")
@@ -1184,11 +1215,13 @@ async def test_the_candidate_time_limit_leaves_the_reply_reserve_before_the_inte
     assert limits == [pytest.approx(expected, abs=2)] and limits[0] <= expected
 
 
+@pytest.mark.parametrize("seen_early", [0, 0.007])
 async def test_a_candidate_that_stops_at_its_time_limit_before_the_deadline_reports_its_own_outcome(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, seen_early
 ):
     # The candidate honors its time limit, which ends one second before the interaction deadline, so its reply is
-    # collected and the deadline close is not needed.
+    # collected and the deadline close is not needed. A candidate that sees the limit a few milliseconds early
+    # replies just before the reserve starts, and the episode still ends on the budget.
     environment = server(tmp_path, interaction_timeout_seconds=2, activation_reply_reserve_seconds=1)
     close_count = 0
     usage = NeMoGymResponseUsage(
@@ -1227,7 +1260,7 @@ async def test_a_candidate_that_stops_at_its_time_limit_before_the_deadline_repo
             close_count += 1
             data = {"agent_session_id": json.agent_session_id, "cleanup_confirmed": True}
         else:
-            await asyncio.sleep(float(json.metadata["agent_timeout_sec"]))
+            await asyncio.sleep(float(json.metadata["agent_timeout_sec"]) - seen_early)
             turn = stopped_at_time_limit(activation())
             turn.response.usage = usage
             data = turn.response.model_dump(mode="json")
