@@ -47,7 +47,7 @@ Partial credit does not count as a terminal win for binary task success.
 | PegJump | Pegs removed out of 13 |
 | RushHour | Fraction of the initial distance to the exit covered by the red car |
 | TowerOfHanoiMultiTurn | Disks in the correct stack from the bottom of tower C |
-| WordSearch | Target words found |
+| WordSearch | Target words found. Only the first complete coordinate group is played each turn, even if it is out of bounds. |
 
 RushHour uses the same net progress rule at cutoff and provider termination.
 Starting in column 1 with the exit in column 4, advancing to column 2 earns

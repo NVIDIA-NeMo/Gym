@@ -18,6 +18,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass
@@ -292,6 +293,8 @@ class GymVResourcesServer(SimpleResourcesServer):
             operation.close_requested = True
             if env is None:
                 env = constructed_env[0]
+            # A failed seed has no score to verify, even if teardown needs a later /close.
+            operation.discard_reward_requested = True
             self._discard_session_state(env_id)
             close_failed = False
             try:
@@ -367,6 +370,11 @@ class GymVResourcesServer(SimpleResourcesServer):
         # transport since Path A was removed. The schema's Pydantic validator
         # already enforces presence.
         answer = body.action_string
+        if env_id_str == "Games/WordSearch-v0":
+            # One word per turn. TextArena otherwise iterates multiple guesses in hash order.
+            guess = re.search(r"\[\d+(?:\s\d+){3}\]", answer)
+            if guess:
+                answer = guess.group()
 
         # These pinned MiniGrid wrappers reject malformed actions before stepping.
         # Validate at that boundary; never classify an arbitrary ValueError as a

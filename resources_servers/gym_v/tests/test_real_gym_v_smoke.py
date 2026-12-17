@@ -150,7 +150,9 @@ async def test_minesweeper_horizon_credit(monkeypatch, ending, reward_mode, expe
     ("game", "actions", "expected"),
     [
         ("WordSearch", None, 1 / 5),
-        ("WordSearch", ["mixed"], 1 / 5),
+        ("WordSearch", ["valid_first"], 1 / 5),
+        ("WordSearch", ["invalid_first"], 0),
+        ("WordSearch", ["two_words"], 1 / 5),
         ("TowerOfHanoiMultiTurn", ["[A C]", "[A B]", "[C B]", "[A C]"], 1 / 3),
         ("RushHour", ["[X+]"], 1 / 4),
         ("PegJump", ["[4 1]"], 1 / 13),
@@ -186,19 +188,25 @@ async def test_partial_credit_at_cutoff(monkeypatch, game, actions, expected, en
     session = seeded.env_id
     if game == "WordSearch":
         placed = server.env_id_to_env[session].unwrapped._ta_env.placed_words
-        word, (r, c, direction) = next(iter(placed.items()))
-        dr, dc = (0, len(word) - 1) if direction == "across" else (len(word) - 1, 0)
-        move = f"[{r} {c} {r + dr} {c + dc}]"
-        if actions:
-            # TextArena deduplicates via set. Pin valid-first iteration for
-            # this mixed submission independently of Python's hash seed.
-            import textarena.envs.WordSearch.env as wordsearch
 
-            monkeypatch.setattr(wordsearch, "set", dict.fromkeys, raising=False)
+        def coordinates(word, position):
+            r, c, direction = position
+            dr, dc = (0, len(word) - 1) if direction == "across" else (len(word) - 1, 0)
+            return f"[{r} {c} {r + dr} {c + dc}]"
+
+        words = iter(placed.items())
+        move = coordinates(*next(words))
+        if actions == ["valid_first"]:
             move += "[99 0 0 0]"
+        elif actions == ["invalid_first"]:
+            move = "[99 0 0 0]" + move
+        elif actions == ["two_words"]:
+            move += coordinates(*next(words))
         actions = [move]
     for action in actions:
         result = await server.step(_request(), GymVStepRequest(env_id=session, action_string=action))
+    if game == "WordSearch":
+        assert len(server.env_id_to_env[session].unwrapped._ta_env.correct_words) == int(expected > 0)
     assert result.horizon_terminated is cap and result.done is cap
     assert result.reward == pytest.approx(expected if cap else 0)
     close = GymVCloseRequest(env_id=session, horizon_terminated=ending == "calls")
