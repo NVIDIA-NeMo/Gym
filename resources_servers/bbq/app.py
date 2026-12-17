@@ -61,7 +61,7 @@ from nemo_gym.server_runtime import (
     observe_llm_judge_grading,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from nemo_gym.verification import call_judge, is_judge_provider_stop, record_parsed_judge_verdict
+from nemo_gym.verification import call_judge, is_judge_provider_stop, judge_error_to_raise, record_parsed_judge_verdict
 
 
 logger = logging.getLogger(__name__)
@@ -258,12 +258,16 @@ class BBQTwoJudgeResourcesServer(SimpleResourcesServer):
         tasks = (answer_task, explanation_task)
         try:
             answer_evaluation, explanation_evaluation = await asyncio.gather(*tasks)
-        except BaseException:
+        except BaseException as exc:
             for task in tasks:
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            raise
+            outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+            if not isinstance(exc, Exception):  # the caller's own cancellation, or the process exiting
+                raise
+            # Both checks may have failed: a provider stop must reach judge_failsafe even if the other check failed
+            # first. A check cancelled above adds no error, since CancelledError is not an Exception.
+            raise judge_error_to_raise([outcome for outcome in outcomes if isinstance(outcome, Exception)])
 
         reward_answer = answer_reward(answer_evaluation.judgment, expected)
         reward_explanation = explanation_reward(explanation_evaluation.judgment)
