@@ -81,11 +81,15 @@ Session install/close timeouts default to 600/60 seconds.
 - `command`: the OpenClaw command, split on spaces so a multi-word launcher works (e.g. `npx openclaw`)
 - `model`: `<provider>/<model-name>` (see Model id)
 - `model_server`: optional Gym model server used to generate the provider entry
-- `compaction_mode`: optional `default` or `safeguard` compaction strategy, supported in both
-  local and sandbox sessions. When unset, OpenClaw chooses its runtime default.
+- `compaction_mode`: optional `default` or `safeguard` strategy for local and sandbox sessions.
+  When omitted, OpenClaw 2026.11.5 selects `safeguard`, which already skips the automatic
+  threshold check inside a fresh, one-shot Gym session.
 - `compaction_enabled` (OpenClaw 2026.8.1 or later): set to `false` to disable proactive
-  compaction in local or sandbox sessions. Overflow recovery and manual `/compact` remain available.
-  Leave it unset to keep OpenClaw's default or the local `openclaw_config` setting.
+  compaction without changing the strategy. With `compaction_mode: default`, this can avoid
+  a summary request after the model answers. If local CLI calls reuse an OpenClaw session,
+  `false` can also suppress maintenance before the next turn. Gym sandbox sessions allow
+  one activation. Preflight context checks and overflow recovery can still trigger compaction.
+  Omit the field to keep OpenClaw's default or the local `openclaw_config` setting.
 - `context_window`: context limit for a generated model entry. Set it to the model server's maximum
   context length (`max_model_len` for vLLM). OpenClaw uses it to lower a call's requested output when
   the input is long, to decide when to compact (summarize) the conversation, and to cap long tool
@@ -571,7 +575,7 @@ The registry also selects OpenClaw in the shared conformance CI matrix.
 See the [runner guide](../../scripts/harness_conformance/README.md) for reports and rerun flags.
 These probes use an agent-owned local sandbox and retained-output verification; borrowed sandbox
 and real process cleanup are covered separately by the adapter tests. To enable the optional
-real CLI termination test after the probe installer has run:
+real CLI replay, compaction and termination tests after the probe installer has run:
 
 ```bash
 export GYM_TEST_OPENCLAW_ENTRYPOINT=/tmp/nemo-gym-openclaw-node-24.22.3-2026.11.5/openclaw/node_modules/openclaw/openclaw.mjs
