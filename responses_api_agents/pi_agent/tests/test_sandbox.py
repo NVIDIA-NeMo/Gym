@@ -802,6 +802,31 @@ def test_failed_or_partial_pi_output_is_preserved(setup, reason, expected):
 
 
 @pytest.mark.parametrize(
+    "policy,output_tokens,limit",
+    [
+        ("fixed", 64, "model_output_limit"),
+        ("fixed", 63, "model_context_limit"),
+        ("remaining_context", 64, "model_context_limit"),
+    ],
+    ids=["at-the-output-cap", "below-the-output-cap", "cap-left-to-the-model-server"],
+)
+def test_a_cut_reply_names_the_output_cap_only_when_it_reached_it(setup, policy, output_tokens, limit):
+    agent, sandbox = setup
+    agent.config.max_output_tokens = 64
+    agent.config.output_token_policy = policy
+    saved = [json.loads(line) for line in events(stop_reason="length").splitlines()]
+    # Pi's last assistant message carries the usage of the reply the model stopped at its token limit.
+    saved[-1][1]["messages"][-1]["usage"] = {"input": 5, "output": output_tokens, "cacheRead": 0}
+    sandbox.events = "\n".join(json.dumps(line) for line in saved)
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        result = client.post("/ng-rollout/pi-smoke-a2/v1/responses", json={"input": "task"})
+        assert result.json()["status"] == "incomplete"
+        assert json.loads(result.json()["metadata"][AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": limit}
+        assert client.post("/v1/agent_sessions/close", json=close_body(session_id)).status_code == 200
+
+
+@pytest.mark.parametrize(
     "override",
     [
         {"temperature": 0.2},
