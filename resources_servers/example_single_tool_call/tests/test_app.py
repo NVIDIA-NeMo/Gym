@@ -13,13 +13,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from omegaconf import OmegaConf
 
 from nemo_gym.client import ServerClient
+from nemo_gym.config import (
+    GlobalConfigDictParser,
+    GlobalConfigDictParserConfig,
+    environment_servers_by_agent,
+    taskset_environment_server_name,
+)
 from nemo_gym.core import EpisodeId, NeMoGymResponse, TaskId
 from nemo_gym.server_runtime import (
     BaseVerifyRequest,
@@ -195,3 +203,34 @@ class TestApp:
         assert close(EpisodeId(rollout_id="other", attempt=0)) == 409
         # The refused close leaves the record of the episode that closed the session.
         assert server._fences.get("resources-session") == episode_id
+
+
+def test_taskset_example_config_resolves_and_routes() -> None:
+    config_path = Path(__file__).resolve().parents[1] / "configs" / "example_single_tool_call_taskset.yaml"
+    config = GlobalConfigDictParser().parse(
+        GlobalConfigDictParserConfig(
+            initial_global_config_dict=OmegaConf.merge(
+                GlobalConfigDictParserConfig.NO_MODEL_GLOBAL_CONFIG_DICT,
+                {"config_paths": [str(config_path)]},
+            ),
+            skip_load_from_cli=True,
+            skip_load_from_dotenv=True,
+            offline=True,
+        )
+    )
+
+    assert (
+        taskset_environment_server_name(config, "example_single_tool_call:example")
+        == "example_single_tool_call_environment_server"
+    )
+    assert environment_servers_by_agent(config) == {
+        "example_single_tool_call_simple_agent": ["example_single_tool_call_environment_server"]
+    }
+    env = config.example_single_tool_call_environment_server.environment_servers.single_agent_turn
+    assert env.resources_server.name == "example_single_tool_call"
+    assert env.agent_server.name == "example_single_tool_call_simple_agent"
+    assert list(env.resources_tool_transports) == ["direct_http"]
+    assert config.example_single_tool_call_simple_agent.responses_api_agents.simple_agent.resources_server is None
+    assert [
+        d.taskset for d in config.example_single_tool_call.resources_servers.example_single_tool_call.datasets
+    ] == ["example_single_tool_call:example"]
