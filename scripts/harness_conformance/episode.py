@@ -64,8 +64,10 @@ def check_runtime(harness: str, *, use_agent_sessions: bool = False) -> dict:
     return {"executable": shutil.which(harness), "version": version.stdout.strip()}
 
 
-def _settings(harness: str, directory: Path, timeout: float, scenario: Scenario | None = None) -> DictConfig:
-    return HARNESSES[harness].settings(directory, timeout, scenario)
+def _settings(
+    harness: str, directory: Path, timeout: float, scenario: Scenario | None = None, *, run: str | None = None
+) -> DictConfig:
+    return HARNESSES[harness].settings(directory, timeout, scenario, run=run)
 
 
 def _adapter_defaults(harness: str) -> DictConfig:
@@ -83,11 +85,12 @@ def _config(
     *,
     use_agent_sessions: bool = False,
     scenario: Scenario | None = None,
+    run: str | None = None,
 ) -> dict:
     def server(port: int) -> dict:
         return {"name": "unused", "host": "127.0.0.1", "port": port, "entrypoint": "app.py", "num_workers": 1}
 
-    settings = _settings(harness, directory, timeout, scenario)
+    settings = _settings(harness, directory, timeout, scenario, run=run)
     defaults = _adapter_defaults(harness)
     for module_name in settings.get("required_imports", []):
         importlib.import_module(module_name)
@@ -149,7 +152,9 @@ def _config(
     return OmegaConf.to_container(OmegaConf.create(config), resolve=True, throw_on_missing=True)
 
 
-async def run_episode(*, harness: str, scenario_name: str, directory: Path, timeout: float) -> None:
+async def run_episode(
+    *, harness: str, scenario_name: str, directory: Path, timeout: float, run: str | None = None
+) -> None:
     """Start fresh servers and let Gym write the rollout without modifying the harness."""
     entrypoint = Path(_adapter_defaults(harness).entrypoint)
     module = importlib.import_module(f"responses_api_agents.{harness}_agent.{entrypoint.stem}")
@@ -167,7 +172,9 @@ async def run_episode(*, harness: str, scenario_name: str, directory: Path, time
     )
     (directory / "runtime.json").write_text(json.dumps(runtime, indent=2) + "\n")
     scenario = next(s for s in SCENARIOS if s.name == scenario_name)
-    settings = _settings(harness, directory, timeout, scenario)
+    settings = _settings(harness, directory, timeout, scenario, run=run)
+    if settings.get("runs") and run is None:
+        raise ValueError(f"select one of the scenario's runs: {', '.join(settings.runs)}")
     probe_module, probe_name = settings.probe.split(":")
     probe_cls = getattr(importlib.import_module(probe_module, package=__package__), probe_name)
     probe = probe_cls(scenario, directory, **settings.get("probe_overrides", {}))
@@ -188,6 +195,7 @@ async def run_episode(*, harness: str, scenario_name: str, directory: Path, time
             timeout,
             use_agent_sessions=use_agent_sessions,
             scenario=scenario,
+            run=run,
         )
         os.environ["NEMO_GYM_CONFIG_DICT"] = json.dumps(config)
         (directory / "launch.json").write_text(json.dumps(config, indent=2) + "\n")
@@ -303,10 +311,15 @@ def main() -> None:
     parser.add_argument("--scenario", required=True, choices=[s.name for s in SCENARIOS])
     parser.add_argument("--directory", required=True, type=Path)
     parser.add_argument("--timeout", required=True, type=float)
+    parser.add_argument("--run", help="named run configured for this harness/scenario")
     args = parser.parse_args()
     asyncio.run(
         run_episode(
-            harness=args.harness, scenario_name=args.scenario, directory=args.directory.resolve(), timeout=args.timeout
+            harness=args.harness,
+            scenario_name=args.scenario,
+            directory=args.directory.resolve(),
+            timeout=args.timeout,
+            run=args.run,
         )
     )
 

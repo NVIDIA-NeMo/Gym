@@ -18,6 +18,11 @@ Boxes are integers on a 0-1000 grid and are converted to video pixels. A box ans
 box at every annotated whole second: the IoU at that second, or 0 when the answer has no box for it. The per-task
 reward is 1.0 for a VQA rating of 2 or 3 (else 0.0), the temporal IoU, or the mean box IoU.
 
+An answer is read from the first `<answer>...</answer>` block, or from the whole reply when there is none, so a reply
+without the block can earn the full reward. `missing_answer_tag_penalty` withholds that fraction of the reward of such
+a reply; it changes only the reward, not the benchmark metrics. `answer_tag_found` records, for every task, whether
+the reply had the block.
+
 The benchmark metrics are defined per item, not per task, so `compute_metrics` folds the five tasks of an item back
 together. As in the V-STaR evaluation, an item whose VQA answer is empty contributes nothing to the temporal and
 spatial means, and still counts in the denominator of the overall VQA accuracy. An item whose VQA task has no scored
@@ -111,6 +116,9 @@ class VstarResourcesServerConfig(BaseResourcesServerConfig):
             input=[], temperature=0.0, max_output_tokens=512
         )
     )
+    # The fraction of a task's reward withheld when the reply has no `<answer>...</answer>` block: 0 keeps the
+    # reward as scored, 1 gives such a reply no reward. The scores the benchmark metrics are built from do not change.
+    missing_answer_tag_penalty: float = Field(default=0.0, ge=0.0, le=1.0)
 
 
 class VstarVerifyRequest(BaseVerifyRequest):
@@ -126,11 +134,12 @@ class VstarVerifyResponse(BaseVerifyResponse):
     item_index: int
     # Whether the reply held something to score: a non-empty answer, a time span, or at least one box.
     parsed: bool
+    # Whether the reply had an `<answer>...</answer>` block.
+    answer_tag_found: Optional[bool] = None
     # vqa: the answer text sent to the judge, whether it was non-empty, the judge's reply and its rating (-1 when the
     # reply was not a single integer from 0 to 3). An empty model reply is rated 0 without calling the judge.
     answer_vqa: Optional[str] = None
     answered: Optional[bool] = None
-    answer_tag_found: Optional[bool] = None
     judge_output: Optional[str] = None
     vqa_score: Optional[int] = None
     # temporal, temporal_2: the parsed [start, end] (empty when unreadable) and its IoU with the annotated span.
@@ -316,17 +325,16 @@ def parse_judge_score(text: str) -> int:
 def score_reply(text: str, metadata: VstarVerifierMetadata) -> dict[str, Any]:
     """Everything about one task that needs no judge. A VQA task still needs its rating (`vqa_score`)."""
     sub_task = metadata.sub_task
-    result: dict[str, Any] = {"sub_task": sub_task, "item_index": metadata.item_index}
+    answer_tag_found = ANSWER_PATTERN.search(text) is not None
+    result: dict[str, Any] = {
+        "sub_task": sub_task,
+        "item_index": metadata.item_index,
+        "answer_tag_found": answer_tag_found,
+    }
     if sub_task == "vqa":
         answer = answer_text(text)
         # A reply with no text is kept as an answered item that rates 0, like any other wrong answer.
-        result.update(
-            answer_vqa=answer,
-            answered=bool(answer) or not text,
-            answer_tag_found=ANSWER_PATTERN.search(text) is not None,
-            parsed=ANSWER_PATTERN.search(text) is not None,
-            reward=0.0,
-        )
+        result.update(answer_vqa=answer, answered=bool(answer) or not text, parsed=answer_tag_found, reward=0.0)
     elif sub_task in ("temporal", "temporal_2"):
         span = parse_span(text)
         iou = temporal_iou(metadata.timestamps, span)
@@ -441,6 +449,7 @@ def aggregate_metrics(rollouts: list[dict[str, Any]]) -> dict[str, Any]:
     lengths: dict[str, dict[str, Any]] = {}
     domains: dict[str, dict[str, Any]] = {}
     parsed = {sub_task: 0 for sub_task in SUB_TASKS}
+    answer_tags = {sub_task: 0 for sub_task in SUB_TASKS}
     for index in sorted(items):
         tasks = items[index]
         metadata = next(iter(tasks.values()))["verifier_metadata"]
@@ -448,6 +457,7 @@ def aggregate_metrics(rollouts: list[dict[str, Any]]) -> dict[str, Any]:
         domain_stats = domains.setdefault(metadata.get("domain") or "unknown", _new_stats())
         for sub_task in SUB_TASKS:
             parsed[sub_task] += bool((tasks.get(sub_task) or {}).get("parsed"))
+            answer_tags[sub_task] += bool((tasks.get(sub_task) or {}).get("answer_tag_found"))
         vqa = tasks.get("vqa") or {}
         # An item with no VQA answer contributes nothing further, though it stays in the overall denominator.
         if not vqa.get("answered"):
@@ -493,6 +503,9 @@ def aggregate_metrics(rollouts: list[dict[str, Any]]) -> dict[str, Any]:
     for sub_task in SUB_TASKS:
         metrics[f"parsed_rate_{sub_task}"] = parsed[sub_task] / len(items)
     metrics["parsed_rate_mean"] = sum(parsed.values()) / len(items) / len(SUB_TASKS)
+    for sub_task in SUB_TASKS:
+        metrics[f"answer_tag_rate_{sub_task}"] = answer_tags[sub_task] / len(items)
+    metrics["answer_tag_rate_mean"] = sum(answer_tags.values()) / len(items) / len(SUB_TASKS)
     for prefix, groups in (("length", lengths), ("domain", domains)):
         for name, stats in groups.items():
             summary = _summarize(stats, len(stats["ratings"]))
@@ -534,6 +547,10 @@ class VstarVerifier:
     async def rate_answer(self, question: str, reference: str, candidate: str) -> str:
         raise JudgeError("Configure judge_model_server to rate V-STaR VQA answers")
 
+    def missing_answer_tag_penalty(self) -> float:
+        """The fraction of the reward withheld from a reply with no `<answer>...</answer>` block."""
+        return 0.0
+
     async def verify(self, body: VstarVerifyRequest) -> VstarVerifyResponse:
         metadata = body.verifier_metadata
         result = score_reply(_assistant_text(body.response), metadata)
@@ -546,6 +563,8 @@ class VstarVerifier:
             else:
                 result["vqa_score"] = 0
             result["reward"] = 1.0 if result["vqa_score"] >= 2 else 0.0
+        if not result["answer_tag_found"]:
+            result["reward"] *= 1.0 - self.missing_answer_tag_penalty()
         return VstarVerifyResponse(**body.model_dump(), **result)
 
 
@@ -572,6 +591,9 @@ class VstarResourcesServer(VstarVerifier, SimpleResourcesServer):
             response_model=NeMoGymResponse,
         )
         return _assistant_text(judged)
+
+    def missing_answer_tag_penalty(self) -> float:
+        return self.config.missing_answer_tag_penalty
 
     def compute_metrics(self, tasks: list[list[dict[str, Any]]]) -> dict[str, Any]:
         return aggregate_repeats(tasks)

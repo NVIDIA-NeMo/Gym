@@ -253,10 +253,17 @@ async def test_create_sandbox_scales_phase_limits_from_task_toml(
     monkeypatch.setattr(app_module, "resolve_provider_metadata", lambda *_: {})
     monkeypatch.setattr(app_module, "AsyncSandbox", MagicMock(return_value=sandbox))
 
+    sidecar = {"name": "gym-model", "image": "example/gym:sidecar", "ports": [19001]}
+    server.config.sandbox_config["sidecars"] = [sidecar]
     created = await server._create_sandbox(server._task_store.get("example-task"), phase=phase)
 
     assert created is sandbox
     spec = sandbox.start_with_setup.await_args.args[0]
+    assert len(spec.sidecars) == (1 if phase == "agent" else 0)
+    if phase == "agent":
+        assert spec.sidecars[0].name == sidecar["name"]
+        assert spec.sidecars[0].image == sidecar["image"]
+        assert spec.sidecars[0].ports == (19001,)
     assert spec.resources == expected_resources
     assert spec.image == UPSTREAM_IMAGE
 
@@ -1911,7 +1918,7 @@ async def test_a_failed_ripgrep_staging_cannot_start_a_session(
 def test_a_missing_ripgrep_refuses_to_start_the_server(task_assets: Path, tmp_path: Path) -> None:
     config = _config(task_assets, golden=False)
     config.agent_ripgrep_path = tmp_path / "rg"
-    with pytest.raises(ValueError, match=re.escape("run `gym eval prepare --benchmark deepswe/opencode`")):
+    with pytest.raises(ValueError, match=re.escape("run `gym eval prepare --benchmark deepswe`")):
         DeepSWEResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
 
 
@@ -2193,8 +2200,17 @@ def test_every_harness_preset_is_allowed_and_shares_the_one_deepswe_manifest() -
     config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     allowed = config["deepswe_resources_server"]["resources_servers"]["deepswe"]["allowed_agents"]
 
-    assert {f"{path.stem}_agent" for path in _DEEPSWE_BENCHMARKS.glob("*.yaml")} <= set(allowed)
-    assert [path.parent.name for path in _DEEPSWE_BENCHMARKS.glob("*/manifest.yaml")] == ["opencode"]
+    presets = [path for path in _DEEPSWE_BENCHMARKS.glob("*.yaml") if path.name != "manifest.yaml"]
+    assert {f"{path.stem}_agent" for path in presets} <= set(allowed)
+    # The one manifest sits at the benchmark folder (catalog name `deepswe`) and points at `opencode.yaml`.
+    manifests = [
+        path.relative_to(_DEEPSWE_BENCHMARKS).as_posix() for path in _DEEPSWE_BENCHMARKS.rglob("manifest.yaml")
+    ]
+    assert manifests == ["manifest.yaml"]
+    assert (
+        yaml.safe_load((_DEEPSWE_BENCHMARKS / "manifest.yaml").read_text(encoding="utf-8"))["config_path"]
+        == "opencode.yaml"
+    )
 
 
 @pytest.mark.parametrize(

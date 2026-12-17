@@ -180,7 +180,9 @@ async def test_unset_extensions_keep_setup_activation_and_capture_unchanged(setu
         "",
         digests,
     ]
-    assert index(events, "install_opencode_runtime.sh") == 1
+    # After the bootstrap, setup checks the task PATH for a working rg, which the fake sandbox reports.
+    assert index(events, "install_opencode_runtime.sh") == 2
+    assert "rg --version" in events[1]
     for marker in (PLUGIN_CHECK, EXPORT_SESSION, EVENT_LOG, PINNED_COPY, IMPORT_CHECK, "NG_OPENCODE_SKIP_RIPGREP"):
         assert not any(marker in event for event in events)
     assert _CHECK_EXPORT_DIR not in events[0]

@@ -77,7 +77,12 @@ from nemo_gym.core import (
     UnsupportedContentError,
     split_text_and_media,
 )
-from nemo_gym.models import ChatCompletionsConverter
+from nemo_gym.models import CaptureStore, ChatCompletionsConverter
+from nemo_gym.rollouts import (
+    await_model_call_capture_quiescence,
+    model_call_capture_dirs_from_config,
+    read_available_model_call_records,
+)
 from nemo_gym.sandbox import (
     AsyncSandbox,
     DirectSandboxConnection,
@@ -93,6 +98,7 @@ from nemo_gym.trajectory import (
     AgentInvocation,
     AgentObservationBundle,
     ContextCompactionObservation,
+    ModelCallRecord,
     ModelCallRef,
     ObservationGap,
     ToolCallObservation,
@@ -549,6 +555,7 @@ def _build_pi_observations(
         elif event_type == "compaction_end":
             reason = event.get("reason")
             started_at, started_reason, before_model_call = compaction_start or (observed_at, None, None)
+            reason = reason if isinstance(reason, str) else started_reason
             raw_result = event.get("result")
             result: dict[str, Any] = raw_result if isinstance(raw_result, dict) else {}
             before = result.get("tokensBefore")
@@ -567,7 +574,9 @@ def _build_pi_observations(
             compaction = ContextCompactionObservation(
                 invocation_id=invocation_id,
                 observed_at=started_at,
-                trigger=reason if isinstance(reason, str) else started_reason,
+                trigger="automatic"
+                if (reason or started_reason) in {"overflow", "threshold"}
+                else reason or started_reason,
                 tokens_before=before if type(before) is int and before >= 0 else None,
                 tokens_after=after if type(after) is int and after >= 0 else None,
                 outcome=outcome,
@@ -702,6 +711,49 @@ class PiMCPServerConfig(BaseModel):
     timeout: int = Field(default=60000, gt=0)
 
 
+def _associate_pi_compaction_calls(bundle: AgentObservationBundle, calls: list[ModelCallRecord]) -> None:
+    """Join a persisted summary to its unique captured call in the same session."""
+    owners = {record.invocation_id for record in bundle.records if isinstance(record, AgentInvocation)}
+    calls = [call for call in calls if call.client_session_id in owners]
+    # Native message_end references identify policy replies, never summary helpers.
+    policy_responses = {
+        (record.invocation_id, ref.response_id)
+        for record in bundle.records
+        if isinstance(record, AgentInvocation)
+        for ref in record.model_calls
+        if ref.response_id
+    }
+    for event in bundle.records:
+        if not isinstance(event, ContextCompactionObservation) or event.outcome != "completed":
+            continue
+        matches = []
+        for call in calls:
+            choices = (call.response or {}).get("choices") or []
+            text = (choices[0].get("message") or {}).get("content") if len(choices) == 1 else None
+            if (
+                call.client_session_id == event.invocation_id
+                and (call.client_session_id, call.response_id) not in policy_responses
+                and call.status_code == 200
+                and not (call.request or {}).get("tools")
+                and isinstance(text, str)
+                and text.strip()
+                and event.summary
+                and (event.summary == text.strip() or event.summary.endswith("\n\n" + text.strip()))
+            ):
+                matches.append(call)
+        if len(matches) == 1:
+            call = matches[0]
+            event.model_calls = [
+                ModelCallRef(model_call_id=call.model_call_id, model_ref=call.model_ref, response_id=call.response_id)
+            ]
+        else:
+            bundle.gaps.append(
+                ObservationGap(code="compaction_model_call_reference_unavailable", invocation_id=event.invocation_id)
+            )
+    if any(call.tokens_in is None or call.tokens_out is None for call in calls):
+        bundle.gaps.append(ObservationGap(code="model_call_usage_unavailable"))
+
+
 class PiAgentConfig(BaseResponsesAPIAgentConfig):
     gzip_requests_enabled: bool = False
     # Only the direct /run compatibility path calls Resources. Sandbox sessions
@@ -717,6 +769,18 @@ class PiAgentConfig(BaseResponsesAPIAgentConfig):
     system_prompt: Optional[str] = None
     system_prompt_mode: Literal["append", "replace"] = "append"
     enable_tools: bool = True
+    plain_system_prompt: bool = Field(
+        default=False,
+        description=(
+            "Leave out of Pi's system prompt the part that points at Pi's documentation, whose paths name the "
+            "runtime's folder (a <docs> section in Pi 1.5.2), and the line with the machine's date that Pi 0.80 adds "
+            "before the working directory at the end of its prompt, for tasks whose prompt sets their own time. Pi "
+            "1.5.2, the version configs/pi_agent.yaml pins, adds no date line, so there the option leaves out the "
+            "documentation part only. The rest of the prompt stays, the task's own instructions and any date line of "
+            "theirs included; a prompt without either part, as under system_prompt_mode replace on Pi 1.5.2, goes to "
+            "the model as Pi builds it."
+        ),
+    )
     timeout: int = Field(default=900, gt=0)
     bash_timeout: Optional[int] = Field(default=None, gt=0)
     extra_args: list[str] = []
@@ -765,6 +829,18 @@ class PiAgentConfig(BaseResponsesAPIAgentConfig):
         description=(
             "Timeout of each call to a granted MCP tool in sandbox sessions. The call keeps running on the server "
             "after the timeout, and the run as a whole stays bounded by `timeout`."
+        ),
+    )
+    sandbox_mcp_discovery_timeout_seconds: float = Field(
+        default=30,
+        ge=0.001,
+        # Node timers overflow above 2**31 - 1 ms.
+        le=2_147_483,
+        allow_inf_nan=False,
+        description=(
+            "Timeout of each request that sets up a sandbox session's MCP tools (initialize, tools/list), at most "
+            "`sandbox_mcp_timeout_seconds`. A required grant whose server does not answer in time stops Pi before its "
+            "first model call; raise it for a server that may be busy for longer with other sessions."
         ),
     )
     finish_tool_names: list[str] = Field(
@@ -1126,6 +1202,7 @@ class PiAgent(SimpleResponsesAPIAgent):
                 "url": str(access.connection.url),
                 "headers": access.connection.headers,
                 "timeout": round(self.config.sandbox_mcp_timeout_seconds * 1000),
+                "discovery_timeout": round(self.config.sandbox_mcp_discovery_timeout_seconds * 1000),
                 "required": access.required,
                 "terminal_tools": list(self.config.finish_tool_names),
             }
@@ -1147,6 +1224,10 @@ class PiAgent(SimpleResponsesAPIAgent):
         extensions = [
             "remaining-context.mjs" if self.config.output_token_policy == "remaining_context" else "output-limit.mjs"
         ]
+        # Before the runtime guards, which add to the system prompt: plain-prompt.mjs finds Pi 0.80's date line by its
+        # place at the end of the prompt Pi built.
+        if self.config.plain_system_prompt:
+            extensions.append("plain-prompt.mjs")
         if self.config.enable_tools and self.config.sandbox_runtime_guards:
             extensions.append("runtime-guards.mjs")
         extensions.append("outcome.mjs")
@@ -1572,6 +1653,21 @@ class PiAgent(SimpleResponsesAPIAgent):
                     detail="Pi cache counters are absent, invalid, or defaulted to zero",
                 )
             )
+        if self.config.model_server is not None:
+            try:
+                capture_dirs = model_call_capture_dirs_from_config(self.server_client.global_config_dict)
+                if capture_dirs:
+                    rollout_id = state.request.episode_id.capture_key
+                    await await_model_call_capture_quiescence(rollout_id, capture_dirs)
+                    calls, _ = await asyncio.to_thread(
+                        read_available_model_call_records, CaptureStore(capture_dirs[0], create=False), rollout_id
+                    )
+                    _associate_pi_compaction_calls(
+                        state.observations, [call for call in calls if call.model_ref == self.config.model_server]
+                    )
+            except Exception:
+                LOG.warning("Could not reconcile Pi captured calls", exc_info=True)
+                state.observations.gaps.append(ObservationGap(code="model_call_reconciliation_failed"))
         if error:
             if reported_error:
                 return self.report_outcome(response, assistant)
@@ -1692,6 +1788,8 @@ class PiAgent(SimpleResponsesAPIAgent):
             cmd += ["--extension", str(Path(__file__).with_name("bash-timeout.mjs"))]
         if self.config.output_token_policy == "remaining_context":
             cmd += ["--extension", str(Path(__file__).with_name("remaining-context.mjs"))]
+        if self.config.plain_system_prompt:
+            cmd += ["--extension", str(Path(__file__).with_name("plain-prompt.mjs"))]
         if self.config.mcp_servers:
             mcp_path = home / "mcp-servers.json"
             with open(mcp_path, "w", opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:
