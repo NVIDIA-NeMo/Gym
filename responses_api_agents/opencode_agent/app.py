@@ -1179,7 +1179,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
     def _check_row_reasoning_effort(self, effort: str | None) -> None:
         super()._check_row_reasoning_effort(effort)
         if effort is not None and self.config.model_server is None:
-            raise HTTPException(409, "OpenCode requires a Gym model_server for per-row reasoning_effort")
+            raise AgentSessionConflictError("OpenCode requires a Gym model_server for per-row reasoning_effort")
 
     async def _ensure_local_runtime(self) -> str | None:
         """Install the local runtime once; for OpenCode 2, return the pinned release binary to run."""
