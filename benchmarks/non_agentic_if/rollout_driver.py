@@ -24,7 +24,14 @@ from nemo_gym.trajectory import NG_AGENT_OBSERVATIONS_KEY, AgentInvocation, Agen
 from nemo_gym.utils import materialized_path_for
 
 from .delivery import canonical_bytes, canonical_hash, judge_projection, visible_delivery
-from .judge import DIRECT_CODEX_PROFILE, DeferredJudgeError, assess, check_judge_access, check_judge_configuration
+from .judge import (
+    DIRECT_CODEX_PROFILE,
+    INFERENCE_HUB_PROFILE,
+    DeferredJudgeError,
+    assess,
+    check_judge_access,
+    check_judge_configuration,
+)
 from .prepare import (
     DEFAULT_DATA_DIR,
     ROOT,
@@ -238,11 +245,23 @@ async def _evaluate(
             if delivery_receipt is not None:
                 write_private_bytes(work / "delivery.json", canonical_bytes(delivery_receipt) + b"\n")
                 work_receipts.append("delivery.json")
-            grade = await assess(payload, dataset, work / "judge", profile=judge_profile)
+            try:
+                grade = await assess(payload, dataset, work / "judge", profile=judge_profile)
+            except (ValueError, KeyError) as error:
+                raise RuntimeError("Reconcile the saved judge evidence before resuming") from error
             if grade["status"] == "interrupted_assessment":
                 raise RuntimeError("Reconcile the ambiguous judge dispatch before resuming")
             if (work / "judge/result.json").is_file():
                 work_receipts.append("judge/result.json")
+                if "response" in grade:
+                    attempt_dir = f"judge/attempt-{grade['attempt']}"
+                    names = ["binding.json", "response.json"]
+                    names.extend(
+                        ["http-status", "hub-response.json"]
+                        if judge_profile == INFERENCE_HUB_PROFILE
+                        else ["events.jsonl"]
+                    )
+                    work_receipts.extend(f"{attempt_dir}/{name}" for name in names)
             output.update(
                 reward=float(grade["grade"] == "pass"),
                 mask_sample=grade["grade"] is None,
@@ -322,7 +341,14 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
         selected = prepared[: config.limit]
         helper = RolloutCollectionHelper()
         rows = helper.preprocess_examples(selected, agent_map={"_default": "non_agentic_if_agent"})
-        by_id = {row["task_id"]: {**row, "_ng_environment_server": "non_agentic_if_environment"} for row in rows}
+        by_id = {
+            row["task_id"]: {
+                **row,
+                "_ng_environment_server": "non_agentic_if_environment",
+                "selected_count": len(selected),
+            }
+            for row in rows
+        }
         inventory = materialized_path_for(output_file)
         inventory_bytes = b"".join(canonical_bytes(row) + b"\n" for row in by_id.values())
         if inventory.exists():

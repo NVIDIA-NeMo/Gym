@@ -136,12 +136,22 @@ async def _hub_review(prompt: str, schema: dict, attempt: Path) -> dict:
         _resend_after_disconnect=False,
     )
     async with response:
-        raw = await response.read()
         status = response.status
-    (attempt / "hub-response.json").write_bytes(raw)
-    (attempt / "http-status").write_text(f"{status}\n")
+        write_private_bytes(attempt / "http-status", f"{status}\n".encode())
+        try:
+            raw = await response.read()
+        except (ClientError, TimeoutError) as error:
+            # Error headers establish non-delivery even if the error body was truncated.
+            if 300 <= status < 600:
+                raise ValueError(f"Inference Hub returned HTTP {status}") from error
+            raise
+    write_private_bytes(attempt / "hub-response.json", raw)
     if status != 200:
         raise ValueError(f"Inference Hub returned HTTP {status}")
+    return _hub_response(raw)
+
+
+def _hub_response(raw: bytes) -> dict:
     completion = json.loads(raw)
     if completion["model"] != HUB_MODEL:
         raise ValueError("Inference Hub returned an unexpected judge model")
@@ -256,16 +266,14 @@ async def assess(
         **judge_settings(profile),
     }
     result_file = root / "result.json"
-    if result_file.exists():
-        result = json.loads(result_file.read_bytes())
-        if result["binding"] != binding:
-            raise ValueError("Saved judge result has a different input binding")
-        if "response" in result:
-            validated = validate_review(result["response"], payload, schema)
-            if any(result[field] != validated[field] for field in ("grade", "status")):
-                raise ValueError("Saved judgment differs from its validated response")
-        return result
+    # Replay the attempt receipts even if the summary was written before an interruption.
+    cached = json.loads(result_file.read_bytes()) if result_file.exists() else None
+    if result_file.exists() and (not isinstance(cached, dict) or cached.get("binding") != binding):
+        raise ValueError("Saved judge result has a different input binding")
 
+    attempts = {path.name for path in root.glob("attempt-*")}
+    if attempts != {f"attempt-{n + 1}" for n in range(len(attempts))}:
+        raise RuntimeError("Saved judge attempt sequence has a gap")
     reviews = requests = 0
     for number in count(1):
         if reviews >= MAX_REVIEW_ATTEMPTS:
@@ -276,6 +284,8 @@ async def assess(
         saved = attempt / "binding.json"
         status_path = attempt / "http-status"
         recovering = False
+        if cached is not None and not attempt.is_dir():
+            raise RuntimeError("Saved judge result is missing its attempt")
         if requests >= MAX_REQUESTS_PER_INVOCATION:
             raise DeferredJudgeError("Judge request retry budget reached. Resume to grade the saved policy response.")
         try:
@@ -287,6 +297,8 @@ async def assess(
             if json.loads(saved.read_bytes()) != binding:
                 raise ValueError("Existing judge attempt has a different input binding")
             status = int(status_path.read_text()) if status_path.is_file() else None
+            if profile == INFERENCE_HUB_PROFILE and response_path.exists() and status != 200:
+                raise RuntimeError("Saved judge response has no successful HTTP receipt")
             if _spent_quota(status, attempt):
                 continue
             if status is not None and 300 <= status < 500 and status not in HUB_RETRYABLE_CLIENT_ERRORS:
@@ -309,6 +321,10 @@ async def assess(
                 if profile == DIRECT_CODEX_PROFILE:
                     _validated_event_log(attempt / "events.jsonl")
                 response = json.loads(response_path.read_bytes())
+                if profile == INFERENCE_HUB_PROFILE and response != _hub_response(
+                    (attempt / "hub-response.json").read_bytes()
+                ):
+                    raise RuntimeError("Saved judge response differs from the Hub receipt")
             elif profile == INFERENCE_HUB_PROFILE:
                 try:
                     response = await _hub_review(prompt, schema, attempt)
@@ -359,5 +375,9 @@ async def assess(
                 "status": validated["status"],
             }
             break
-    write_private_bytes(result_file, canonical_bytes(result) + b"\n")
+    if cached is not None:
+        if cached != result:
+            raise RuntimeError("Saved judge result differs from its verified attempt")
+    else:
+        write_private_bytes(result_file, canonical_bytes(result) + b"\n")
     return result

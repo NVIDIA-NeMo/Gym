@@ -70,12 +70,16 @@ Use the same private output path and add `--resume` after a transient outage.
 A judge server error can leave an answer waiting for grading while unrelated
 tasks finish. The command reports the interruption after publishing settled
 rows. Compare these rows against the materialized inventory before interpreting
-coverage. Do not report a partial run as complete. A policy disconnect with
+coverage. The selected count comes from the inventory. Missing counts selected
+tasks with no published result, including answers awaiting judgment. Unscored
+counts published results without a grade. Unattempted counts the rest of the
+frozen cohort outside this selection. A policy disconnect with
 uncertain delivery, an interrupted judge dispatch or a changed receipt requires
 reconciliation before continuing. Preserve the original run directory.
 
 Keep observability enabled for deployed runs. Each output cap has a separate
 attempt ID. Gym attaches the selected policy call to the rollout. The frozen
 history stays in assistant content even when it contains reasoning delimiters.
-The run root, dataset and upstream stream cache must be owner-only. Slurm's
-readable artifact subdirectories can reside under that protected run root.
+Keep the run root, dataset and upstream stream cache owner-only. Under Slurm,
+the driver also restricts its staged artifacts and model calls to the owner
+because the container may see only the benchmark directory.

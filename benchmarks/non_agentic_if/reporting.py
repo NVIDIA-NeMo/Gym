@@ -16,7 +16,12 @@ def aggregate(rows: list[dict]) -> AggregateMetrics:
     task_ids = {row.get("task_id") for row in rows}
     if None in task_ids or len(task_ids) != len(rows) or len(rows) > expected:
         raise ValueError("Expected one result per selected benchmark task")
+    selected = rows[0].get("selected_count") if rows else 0
+    if type(selected) is not int or not len(rows) <= selected <= expected:
+        raise ValueError("Invalid selected task count")
     for row in rows:
+        if row.get("selected_count") != selected:
+            raise ValueError("Rollouts disagree on the selected task count")
         grade = row.get("grade")
         if (
             grade not in {"pass", "fail", None}
@@ -29,11 +34,12 @@ def aggregate(rows: list[dict]) -> AggregateMetrics:
     decided = passed + failed
     metrics = {
         "membership/expected": expected,
-        "membership/selected": len(rows),
+        "membership/selected": selected,
+        "count/missing": selected - len(rows),
         "count/pass": passed,
         "count/fail": failed,
         "count/unscored": counts[None],
-        "count/unattempted": expected - len(rows),
+        "count/unattempted": expected - selected,
         "composite/complete_accuracy": passed / expected if decided == expected else None,
         "composite/accuracy_among_scored": passed / decided if decided else None,
     }

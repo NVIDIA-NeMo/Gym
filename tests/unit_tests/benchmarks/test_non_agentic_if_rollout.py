@@ -9,13 +9,14 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import yaml
-from aiohttp import ClientConnectionError, ConnectionTimeoutError
+from aiohttp import ClientConnectionError, ClientPayloadError, ConnectionTimeoutError
 from fastapi import Request
 from httpx import ASGITransport, AsyncClient
 
 from benchmarks.non_agentic_if import judge as judge_runtime
 from benchmarks.non_agentic_if import rollout_driver
 from benchmarks.non_agentic_if.delivery import canonical_bytes, canonical_hash, visible_delivery
+from benchmarks.non_agentic_if.reporting import aggregate
 from benchmarks.non_agentic_if.scoring import validate_review
 from environment_servers.non_agentic_if.app import NonAgenticIFEnvironmentServer
 from nemo_gym.client.server_client import ServerClient
@@ -96,6 +97,7 @@ async def test_environment_reaggregates_saved_outcomes_without_running_tasks() -
                 TASK_INDEX_KEY_NAME: index,
                 ROLLOUT_INDEX_KEY_NAME: 0,
                 "task_id": f"synthetic-{index}",
+                "selected_count": 3,
                 "reward": float(grade == "pass"),
                 "mask_sample": grade is None,
                 "grade": grade,
@@ -237,12 +239,18 @@ async def test_first_complete_stream_is_scored_once_and_retained(
         return response
 
     generate = AsyncMock(side_effect=deliver)
-    judge = AsyncMock(return_value={"grade": grade, "status": "graded"})
+    attempt = tmp_path / "work/judge/attempt-1"
+    attempt.mkdir(parents=True)
+    for name in ("binding.json", "response.json", "http-status", "hub-response.json"):
+        (attempt / name).write_bytes(b"original")
+    (attempt.parent / "result.json").write_text("{}")
+    judge = AsyncMock(return_value={"grade": grade, "status": "graded", "response": {}, "attempt": 1})
     monkeypatch.setattr(rollout_driver, "_completion", generate)
     monkeypatch.setattr(rollout_driver, "assess", judge)
     engine = AsyncMock()
     engine.create_tokenize.return_value = {"count": 100}
     kwargs = {
+        "judge_profile": judge_runtime.INFERENCE_HUB_PROFILE,
         "client": AsyncMock(),
         "engine": engine,
         "model": "policy",
@@ -269,6 +277,12 @@ async def test_first_complete_stream_is_scored_once_and_retained(
     projection = judge.call_args.args[0]
     assert projection["input_request"]["messages"] == messages
     assert projection["new_response"] == {"content": "Cedar.", "refusal": ""}
+
+    for receipt in attempt.iterdir():
+        receipt.write_bytes(b"changed")
+        with pytest.raises(ValueError, match="original receipts"):
+            await rollout_driver._evaluate(row, criteria, tmp_path / "work", tmp_path, tmp_path, **kwargs)
+        receipt.write_bytes(b"original")
 
     capture_path = tmp_path / f"{raw_hash}.sse"
     capture_path.write_bytes(raw + b"corruption")
@@ -337,6 +351,22 @@ async def test_hub_judge_validates_and_resumes_with_its_own_profile(
     assert await judge_runtime.assess(payload, tmp_path, work, profile=judge_runtime.INFERENCE_HUB_PROFILE) == result
     with pytest.raises(ValueError, match="different input binding"):
         await judge_runtime.assess(payload, tmp_path, work, profile=judge_runtime.DIRECT_CODEX_PROFILE)
+    summary = work / "result.json"
+    summary.write_bytes(canonical_bytes({k: v for k, v in result.items() if k != "response"}))
+    with pytest.raises(RuntimeError, match="verified attempt"):
+        await judge_runtime.assess(payload, tmp_path, work, profile=judge_runtime.INFERENCE_HUB_PROFILE)
+    summary.unlink()
+    attempt = work / "attempt-1"
+    (attempt / "http-status").write_text("503")
+    with pytest.raises(RuntimeError, match="HTTP receipt"):
+        await judge_runtime.assess(payload, tmp_path, work, profile=judge_runtime.INFERENCE_HUB_PROFILE)
+    (attempt / "http-status").write_text("200")
+    (attempt / "response.json").write_bytes(canonical_bytes(review | {"item_id": "different"}))
+    with pytest.raises(RuntimeError, match="Hub receipt"):
+        await judge_runtime.assess(payload, tmp_path, work, profile=judge_runtime.INFERENCE_HUB_PROFILE)
+    attempt.rename(work / "attempt-2")
+    with pytest.raises(RuntimeError, match="sequence"):
+        await judge_runtime.assess(payload, tmp_path, work, profile=judge_runtime.INFERENCE_HUB_PROFILE)
     transport.assert_awaited_once()
     assert transport.call_args.args == ("POST", judge_runtime.HUB_ENDPOINT)
     assert transport.call_args.kwargs["allow_redirects"] is False
@@ -382,12 +412,21 @@ async def test_hub_judge_validates_and_resumes_with_its_own_profile(
     assert result["grade"] == "pass" and result["attempt"] == 5
     assert transport.await_count == 5
 
+    work = tmp_path / "incomplete-success"
+    transport.reset_mock()
+    response.read.side_effect = ClientPayloadError("truncated")
+    for _ in range(2):
+        result = await judge_runtime.assess(payload, tmp_path, work, profile=judge_runtime.INFERENCE_HUB_PROFILE)
+        assert result["status"] == "interrupted_assessment"
+    transport.assert_awaited_once()
     work = tmp_path / "outage"
     transport.reset_mock()
     response.status = 503
     with pytest.raises(judge_runtime.DeferredJudgeError):
         await judge_runtime.assess(payload, tmp_path, work, profile=judge_runtime.INFERENCE_HUB_PROFILE)
     assert transport.await_count == 4 and not (work / "result.json").exists()
+    assert (work / "attempt-1/http-status").read_text().strip() == "503"
+    response.read.side_effect = None
     response.status = 200
     result = await judge_runtime.assess(payload, tmp_path, work, profile=judge_runtime.INFERENCE_HUB_PROFILE)
     assert result["grade"] == "pass" and result["attempt"] == 5
@@ -548,6 +587,12 @@ async def test_run_materializes_selected_tasks_before_dispatch_and_checks_resume
             await rollout_driver.run_rollout_collection(config, resolved)
         expected = [ids[1]] if failure == judge_runtime.DeferredJudgeError else []
         assert [item["task_id"] for item in rollout_driver.records(output)] == expected
+        if expected:
+            metrics = aggregate(list(rollout_driver.records(output))).agent_metrics
+            assert metrics["membership/selected"] == 2
+            assert metrics["count/pass"] == 1
+            assert metrics["count/missing"] == 1
+            assert metrics["count/unattempted"] == 569
         assert evaluation.await_count == 1 + len(expected)
         return
     await rollout_driver.run_rollout_collection(config, resolved)
@@ -580,6 +625,22 @@ def test_staged_output_needs_a_private_root(tmp_path):
     assert rollout_driver.private_directory(staged, allow_private_ancestor=True) == staged
     staged.chmod(0o775)
     with pytest.raises(ValueError, match="owner-only"):
+        rollout_driver.private_directory(staged, allow_private_ancestor=True)
+
+
+@pytest.mark.parametrize("name", ["artifacts", "model-calls"])
+def test_slurm_driver_secures_only_its_staged_output(tmp_path, monkeypatch, name):
+    mount = tmp_path / "non_agentic_if"
+    staged = mount / name
+    staged.mkdir(parents=True)
+    mount.chmod(0o755)
+    staged.chmod(0o755)
+    monkeypatch.setenv("NEMO_GYM_BENCH_DIR", str(mount))
+    rollout_driver.private_directory(staged, allow_private_ancestor=True)
+    assert staged.stat().st_mode & 0o777 == 0o700
+    assert mount.stat().st_mode & 0o777 == 0o755
+    staged.chmod(0o775)
+    with pytest.raises(ValueError, match="Unsafe staged"):
         rollout_driver.private_directory(staged, allow_private_ancestor=True)
 
 

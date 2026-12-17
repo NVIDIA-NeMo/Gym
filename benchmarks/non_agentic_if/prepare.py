@@ -28,7 +28,14 @@ def private_directory(path: Path, *, allow_private_ancestor: bool = False) -> Pa
     if any((parent / ".git").is_file() or (parent / ".git/HEAD").is_file() for parent in (path, *path.parents)):
         raise ValueError("Keep private benchmark artifacts outside Git")
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    # Slurm stages artifacts at 0755. A private run root can protect those subdirectories.
+    # Slurm bind-mounts the benchmark directory without the host's private ancestors.
+    bench = os.environ.get("NEMO_GYM_BENCH_DIR")
+    if allow_private_ancestor and bench and path.parent == Path(bench) and path.name in {"artifacts", "model-calls"}:
+        for staged in (path.parent, path):
+            info = staged.stat()
+            if info.st_uid != os.getuid() or info.st_mode & 0o022:
+                raise ValueError("Unsafe staged benchmark directory")
+        path.chmod(0o700)
     for parent in (path, *path.parents):
         info = parent.stat()
         if info.st_uid != os.getuid() or info.st_mode & 0o022:
