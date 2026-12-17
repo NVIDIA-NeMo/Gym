@@ -77,6 +77,7 @@ from nemo_gym.models import (
     validate_framework_context_options,
 )
 from nemo_gym.models.base_responses_api_model import _request_messages, _validate_responses_params
+from nemo_gym.models.chat_via_responses import chat_request_to_responses_request, responses_reply_to_chat_completion
 from nemo_gym.models.model_call_capture import AGENT_INSTANCE_STATE_KEY, note_finish_reason
 from nemo_gym.models.reasoning_items_store import ReasoningItemsStore, strip_reasoning_items
 from nemo_gym.models.token_capture import (
@@ -207,8 +208,9 @@ def _lift_dynamo_capture_refusal(error: ClientResponseError) -> None:
 
 
 def _refuses_reasoning_items(error: ClientResponseError) -> bool:
-    """Whether the endpoint refused the request over an encrypted reasoning item it could not read."""
-    return error.status == 400 and b"encrypted content" in error.response_content.lower()
+    """Whether the endpoint refused the request over a reasoning item: one it could not read, or one out of place."""
+    text = error.response_content.lower()
+    return error.status == 400 and (b"encrypted content" in text or (b"reasoning" in text and b"item" in text))
 
 
 def _is_context_length_error(error: ClientResponseError) -> bool:
@@ -758,6 +760,18 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             "Chat path only."
         ),
     )
+    chat_via_responses_api: bool = Field(
+        default=False,
+        description=(
+            "Make each endpoint call of the Chat Completions path on the endpoint's /v1/responses and read the "
+            "reply back as a chat completion. For an endpoint whose /v1/chat/completions returns less of a "
+            "reasoning model's reply: one encrypted reasoning item where /v1/responses returns all of them, and no "
+            "message `phase`. Request preparation, capture and the stream to the harness stay those of the Chat "
+            "Completions path, for every harness protocol. Set `preserve_reasoning_items` with it to carry the "
+            "reply's reasoning and message items into the later requests of the session; without it they are "
+            "dropped as before. Requires `is_responses_native: false` and `use_completions_api: false`."
+        ),
+    )
     reasoning_items_dir: str | None = Field(
         default=None,
         description=(
@@ -1031,6 +1045,7 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
                 "inline_tool_output_images",
                 "preserve_thinking_blocks",
                 "preserve_reasoning_items",
+                "chat_via_responses_api",
                 "stream_keepalive_s",
             ):
                 if getattr(self, option):
@@ -1060,6 +1075,14 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             raise ValueError(
                 "preserve_reasoning_items requires use_completions_api=false: /v1/completions has no assistant "
                 "messages to carry the reasoning items on"
+            )
+        if self.chat_via_responses_api and self.use_completions_api:
+            raise ValueError(
+                "chat_via_responses_api requires use_completions_api=false: the two name different endpoint routes"
+            )
+        if self.chat_via_responses_api and self.return_token_id_information:
+            raise ValueError(
+                "chat_via_responses_api requires return_token_id_information=false: /v1/responses returns no token IDs"
             )
         if self.match_hermes_parallel_tool_ids and not self.match_chat_tool_reasoning:
             raise ValueError("match_hermes_parallel_tool_ids requires match_chat_tool_reasoning=true")
@@ -3284,7 +3307,17 @@ class VLLMModel(SimpleResponsesAPIModel):
         """One chat call to the engine; a compaction summary call goes through the summary recovery."""
         if summary:
             return await self._create_compaction_summary(client, {**transport_options, **body})
-        return await self._call_endpoint(client, client.create_chat_completion(**transport_options, **body))
+        return await self._call_endpoint(client, self._create_chat_completion(client, {**transport_options, **body}))
+
+    async def _create_chat_completion(self, client: NeMoGymAsyncOpenAI, body: Dict[str, Any]) -> Dict[str, Any]:
+        """One chat completion from the endpoint, asked on /v1/responses with ``chat_via_responses_api``."""
+        if not self.config.chat_via_responses_api:
+            return await client.create_chat_completion(**body)
+        transport = {key: body[key] for key in ("_resend_after_disconnect", "_headers") if key in body}
+        request = chat_request_to_responses_request(
+            {key: value for key, value in body.items() if key not in transport}
+        )
+        return responses_reply_to_chat_completion(await client.create_response(**transport, **request))
 
     async def _create_compaction_summary(self, client: NeMoGymAsyncOpenAI, body: Dict[str, Any]) -> Dict[str, Any]:
         """Serve a compaction summary the session can use, or refuse with 422 after the configured attempts.
@@ -3325,7 +3358,7 @@ class VLLMModel(SimpleResponsesAPIModel):
                     },
                 ]
             note_generation_request(body)
-            result = await self._call_endpoint(client, client.create_chat_completion(**deepcopy(body)))
+            result = await self._call_endpoint(client, self._create_chat_completion(client, deepcopy(body)))
             choice = (result.get("choices") or [{}])[0]
             if choice.get("finish_reason") == "abort":
                 return result  # A provider abort keeps its own classification downstream.
