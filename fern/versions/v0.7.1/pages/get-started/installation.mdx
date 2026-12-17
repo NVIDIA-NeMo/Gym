@@ -47,7 +47,7 @@ Container choice depends on your NeMo Gym version and model recipe. See [RL Fram
 
 ### Pre-built NeMo Gym image
 
-NeMo Gym publishes a pre-built container to NGC with each release, tagged with the release version (for example `v0.7.1`):
+NeMo Gym publishes a pre-built container to NGC with each release, tagged with the release version (for example `v0.7.0`):
 
 ```bash
 docker run --gpus all -it --rm \
@@ -58,7 +58,7 @@ docker run --gpus all -it --rm \
   -p 6006:6006 \
   --ulimit memlock=-1 \
   --ulimit stack=67108864 \
-  nvcr.io/nvidia/nemo-gym:v0.7.1
+  nvcr.io/nvidia/nemo-gym:v0.7.0
 ```
 
 The image's default entrypoint is `gym`, so it drops you straight into the CLI. To get a shell instead, override the entrypoint:
@@ -73,7 +73,7 @@ docker run --gpus all -it --rm \
   -p 6006:6006 \
   --ulimit memlock=-1 \
   --ulimit stack=67108864 \
-  nvcr.io/nvidia/nemo-gym:v0.7.1
+  nvcr.io/nvidia/nemo-gym:v0.7.0
 ```
 
 <Note>
