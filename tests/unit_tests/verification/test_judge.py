@@ -27,6 +27,7 @@ from nemo_gym.verification.judge import (
     call_judge,
     judge_error_to_raise,
     judge_failsafe,
+    judge_provider_stop_for,
     judge_provider_stopped,
     normalize_math_judge_verdict,
     reraise_judge_errors,
@@ -584,6 +585,40 @@ def test_a_row_raises_a_cancellation_then_a_judge_provider_stop_then_its_first_e
     assert judge_error_to_raise([stop, failed]) is stop
     assert judge_error_to_raise([failed, stop, cancelled]) is cancelled
     assert judge_error_to_raise([bug, failed]) is bug
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "stops"),
+    [
+        (422, b'{"error": {"type": "budget_exceeded", "message": "Budget has been exceeded!"}}', True),
+        (429, b'{"error": {"code": "insufficient_quota"}}', True),
+        (429, b'{"error": {"code": "rate_limit_exceeded"}}', False),
+        (400, b'{"error": {"type": "budget_exceeded"}}', False),
+    ],
+    ids=["422-budget-exceeded", "429-insufficient-quota", "429-rate-limit", "400-budget-window"],
+)
+def test_a_handler_that_owns_its_judge_call_gets_a_stop_only_for_a_spent_key(status, body, stops):
+    error = ClientResponseError(request_info=MagicMock(), history=(), status=status)
+    error.response_content = body
+
+    stop = judge_provider_stop_for(error)
+
+    if stops:
+        assert stop.failure_kind == "provider_quota_exhausted"
+        assert stop.__cause__ is error
+    else:
+        assert stop is None
+
+
+def test_judge_provider_stop_for_keeps_a_stop_and_ignores_an_error_without_a_reply():
+    import asyncio
+
+    from nemo_gym.core.failure_kinds import PROVIDER_QUOTA_EXHAUSTED
+
+    stop = judge_provider_stopped("budget exceeded", failure_kind=PROVIDER_QUOTA_EXHAUSTED, operation="judge.request")
+    assert judge_provider_stop_for(stop) is stop
+    assert judge_provider_stop_for(RuntimeError("HTTP 429")) is None
+    assert judge_provider_stop_for(asyncio.CancelledError()) is None
 
 
 @pytest.mark.parametrize(

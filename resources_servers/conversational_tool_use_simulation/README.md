@@ -95,7 +95,8 @@ Judge retries distinguish provider availability from semantic output quality. `j
 `408`, `409`, `425`, `429`, `5xx`, connection failures, and timeouts, using exponential backoff bounded by
 `judge_provider_retry_max_backoff_seconds`. `generation_attempts` independently controls retries for judge responses
 that arrive successfully but cannot be parsed or validated. Valid judge decisions, including reward zero, are never
-retried.
+retried. A `422` or `429` reply that names a spent key (`insufficient_quota`, `budget_exceeded`) is not retried: the
+sample is masked as `provider_quota_exhausted`, and the run stops until quota is restored.
 
 An exhausted transient judge request makes `/verify` return `503`. The conversational tool-use agent converts that into
 Gym's `_ng_failure_class: transient` result, so the collector writes the attempt to the failure sidecar and applies

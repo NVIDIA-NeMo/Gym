@@ -47,7 +47,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from fastapi import FastAPI
 from pydantic import ConfigDict, PrivateAttr
 
-from nemo_gym.client import get_response_json
+from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.server_runtime import (
@@ -58,6 +58,7 @@ from nemo_gym.server_runtime import (
     SimpleResourcesServer,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
+from nemo_gym.verification import judge_provider_stop_for
 
 
 LOG = logging.getLogger(__name__)
@@ -249,7 +250,7 @@ class AgentIFResourcesServer(SimpleResourcesServer):
         return super().setup_webserver()
 
     async def _call_judge(self, judge_prompt: str) -> Optional[str]:
-        """Call the judge model on one prompt; return None on any failure."""
+        """Call the judge model on one prompt; return None on any failure but a spent judge key."""
         params = self.config.judge_responses_create_params.model_dump()
         params["input"] = [{"role": "user", "content": judge_prompt}]
         try:
@@ -259,10 +260,14 @@ class AgentIFResourcesServer(SimpleResourcesServer):
                     url_path="/v1/responses",
                     json=params,
                 )
+                await raise_for_status(resp)
                 result = await get_response_json(resp)
             judge_text = _strip_think(_response_text(NeMoGymResponse(**result)))
             return judge_text or None
         except Exception as exc:  # noqa: BLE001
+            if (stop := judge_provider_stop_for(exc)) is not None:
+                # A spent key fails every later call too: judge_failsafe masks the row and the run stops.
+                raise stop
             LOG.warning("agentif judge call failed: %s: %s", type(exc).__name__, exc)
             return None
 

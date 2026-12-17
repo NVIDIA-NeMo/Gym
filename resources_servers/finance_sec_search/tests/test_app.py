@@ -25,6 +25,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import yaml
+from aiohttp import ClientResponseError
 
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
@@ -2085,6 +2086,25 @@ class TestRubricReward:
         request = MagicMock()
         request.session = {}
         return request
+
+    @pytest.mark.asyncio
+    async def test_a_spent_judge_key_is_a_provider_stop_not_an_unresolved_criterion(self, tmp_path) -> None:
+        """A spent judge key reaches judge_failsafe as itself, which stops the run, and is not retried."""
+        body = b'{"error": {"type": "budget_exceeded", "message": "Budget has been exceeded!"}}'
+        spent = MagicMock(ok=False, status=422)
+        spent.read = AsyncMock(return_value=body)
+        spent.content.read = AsyncMock(return_value=body)
+        spent.raise_for_status = MagicMock(
+            side_effect=ClientResponseError(request_info=MagicMock(), history=(), status=422)
+        )
+        server = self._server(tmp_path, lambda _: spent)
+        rubric = json.dumps([{"criteria": "Revenue was $391.0 billion"}])
+
+        with pytest.raises(NgFailureEvent) as raised:
+            await server.verify(self._http_request(), self._request("$391.0 billion", rubric=rubric))
+
+        assert raised.value.failure_kind == "provider_quota_exhausted"
+        assert server.server_client.post.await_count == 1
 
     @pytest.mark.asyncio
     async def test_binary_mode_takes_a_rubric_of_any_shape_and_keeps_its_response(self, tmp_path) -> None:

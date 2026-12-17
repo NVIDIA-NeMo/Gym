@@ -252,6 +252,25 @@ def _judge_error(
     )
 
 
+def judge_provider_stop_for(error: BaseException) -> NgFailureEvent | None:
+    """The provider stop for a judge call's ``error`` when it names a spent key, else ``None``.
+
+    For a judge call made without ``call_judge`` or ``reraise_judge_errors``, whose handler scores, retries or
+    rewraps the error itself: a 422 or 429 reply whose error code or type is ``budget_exceeded`` or
+    ``insufficient_quota`` is a ``provider_quota_exhausted`` stop, with ``error`` as its cause. The handler raises it
+    as is, so ``judge_failsafe`` masks the row and the collector stops the run. A provider stop comes back as itself.
+    """
+    if is_judge_provider_stop(error):
+        return error
+    if not isinstance(error, Exception):
+        return None
+    failure = _judge_error(error)
+    if not is_judge_provider_stop(failure):
+        return None
+    failure.__cause__ = error
+    return failure
+
+
 JUDGE_CALL_MAX_ATTEMPTS = 3
 """Attempts of one ``call_judge`` call (the first one included) before its failure masks the row."""
 JUDGE_RETRY_BASE_WAIT_S = 2.0

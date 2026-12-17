@@ -216,6 +216,7 @@ async def test_direct_judge_owns_retries_and_releases_slot_during_backoff(monkey
         server_client=MagicMock(spec=ServerClient),
     )
     failed = MagicMock(status=503)
+    failed.read = AsyncMock(return_value=b"")
     failed.__aenter__ = AsyncMock(return_value=failed)
     failed.__aexit__ = AsyncMock(return_value=None)
     success = MagicMock(status=200)
@@ -241,6 +242,7 @@ async def test_direct_judge_does_not_retry_permanent_http_errors(monkeypatch, st
 
     monkeypatch.setenv("OPENAI_API_KEY", "fake-test-key")
     response = MagicMock(status=status)
+    response.read = AsyncMock(return_value=b'{"error": {"code": "invalid_request_error"}}')
     response.__aenter__ = AsyncMock(return_value=response)
     response.__aexit__ = AsyncMock(return_value=None)
     transport = AsyncMock(return_value=response)
@@ -259,6 +261,41 @@ async def test_direct_judge_does_not_retry_permanent_http_errors(monkeypatch, st
     )
     with pytest.raises(JudgeError):
         await server._judge("prompt")
+    transport.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [422, 429])
+async def test_direct_judge_stops_on_a_spent_key_without_retries(monkeypatch, status):
+    """A spent key reaches judge_failsafe as a provider stop, which stops the run, and keeps the URL out."""
+    from resources_servers.opencode_multimodal_benchmarks import app as module
+
+    monkeypatch.setenv("OPENAI_API_KEY", "fake-test-key")
+    response = MagicMock(status=status)
+    response.read = AsyncMock(
+        return_value=b'{"error": {"type": "budget_exceeded", "message": "Budget has been exceeded!"}}'
+    )
+    response.__aenter__ = AsyncMock(return_value=response)
+    response.__aexit__ = AsyncMock(return_value=None)
+    transport = AsyncMock(return_value=response)
+    monkeypatch.setattr(module, "request", transport)
+    monkeypatch.setattr(module.asyncio, "sleep", AsyncMock())
+    server = VisualBenchmarksServer(
+        config=VisualBenchmarksConfig(
+            host="localhost",
+            port=1,
+            name="visual",
+            entrypoint="app.py",
+            judge_model="judge",
+            judge_endpoint="https://judge.example/chat",
+            judge_attempts=3,
+        ),
+        server_client=MagicMock(spec=ServerClient),
+    )
+    with pytest.raises(NgFailureEvent) as raised:
+        await server._judge("prompt")
+    assert raised.value.failure_kind == "provider_quota_exhausted"
+    assert "judge.example" not in str(raised.value) and "fake-test-key" not in str(raised.value)
     transport.assert_awaited_once()
 
 

@@ -21,7 +21,7 @@ from nemo_gym.server_runtime import (
 )
 from nemo_gym.utils import explicit_causes, is_nemo_gym_fastapi_entrypoint
 from nemo_gym.utils.exception_inspection import error_to_http_status
-from nemo_gym.verification import JUDGE_FAILURES, JudgeError, call_judge, is_judge_failure
+from nemo_gym.verification import JUDGE_FAILURES, JudgeError, call_judge, is_judge_failure, judge_provider_stop_for
 from resources_servers.opencode_multimodal_benchmarks.metrics import average_repeats, pass_at_k
 from resources_servers.opencode_multimodal_benchmarks.reporting import benchmark_report
 from resources_servers.opencode_multimodal_benchmarks.verifier import (
@@ -40,11 +40,12 @@ VERIFIER_FIXTURE = visual_fixture()
 
 
 class JudgeHTTPError(JudgeError):
-    """HTTP status without credential-bearing request headers or URLs."""
+    """HTTP status and reply body without credential-bearing request headers or URLs."""
 
-    def __init__(self, status: int) -> None:
+    def __init__(self, status: int, content: bytes = b"") -> None:
         super().__init__(f"Visual judge HTTP {status}")
         self.status_code = status
+        self.response_content = content
 
 
 class VisualBenchmarksConfig(BaseResourcesServerConfig):
@@ -168,7 +169,11 @@ class VisualBenchmarksServer(VisualVerifier, SimpleResourcesServer):
                         )
                         async with response:
                             if response.status != 200:
-                                raise JudgeHTTPError(response.status)
+                                error = JudgeHTTPError(response.status, await response.read())
+                                if (stop := judge_provider_stop_for(error)) is not None:
+                                    # A spent key fails every later call: judge_failsafe masks the row, the run stops.
+                                    raise stop
+                                raise error
                             value = await response.json()
                         choice = value["choices"][0]
                         finish_reason = choice.get("finish_reason")

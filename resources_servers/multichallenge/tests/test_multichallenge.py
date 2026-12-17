@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import json
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -24,12 +25,14 @@ from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
     JUDGE_UNPARSEABLE,
+    PROVIDER_QUOTA_EXHAUSTED,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseOutputMessage,
     NeMoGymResponseOutputText,
+    NgFailureEvent,
 )
-from nemo_gym.verification import JudgeError, judge_failsafe
+from nemo_gym.verification import JudgeError, judge_failsafe, judge_provider_stopped
 from resources_servers.multichallenge.app import (
     AggregationMode,
     MultiChallengeConfig,
@@ -325,6 +328,35 @@ async def test_verify_propagates_judge_failure(monkeypatch: pytest.MonkeyPatch) 
 
     with pytest.raises(JudgeError, match="RuntimeError: judge unavailable"):
         await make_server().verify(request)
+
+
+async def test_verify_raises_a_spent_judge_key_ahead_of_another_items_judge_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A spent judge key reaches judge_failsafe, which stops the run, though another item's judge failed first."""
+    stop = judge_provider_stopped("budget exceeded", failure_kind=PROVIDER_QUOTA_EXHAUSTED, operation="judge.request")
+
+    async def fake_call_judge(*args, **kwargs) -> NeMoGymResponse:
+        if "dessert" in kwargs["json"].input[-1].content:
+            await asyncio.sleep(0)
+            raise stop
+        return make_response("I cannot determine whether the response makes the claim.")
+
+    monkeypatch.setattr("resources_servers.multichallenge.app.call_judge", AsyncMock(side_effect=fake_call_judge))
+    request = MultiChallengeVerifyRequest(
+        responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
+        response=make_response("Try a nut-free pasta."),
+        context="Earlier conversation",
+        rubric=[
+            {"question": "Did the response remember the allergy?", "pass_criteria": "YES"},
+            {"question": "Did the response include a dessert?", "pass_criteria": "YES"},
+        ],
+    )
+
+    with pytest.raises(NgFailureEvent) as raised:
+        await make_server().verify(request)
+
+    assert raised.value is stop
 
 
 @pytest.mark.parametrize(

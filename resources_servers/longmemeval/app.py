@@ -110,6 +110,7 @@ from nemo_gym.server_runtime import (
     SimpleResourcesServer,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
+from nemo_gym.verification import is_judge_provider_stop, judge_provider_stop_for
 
 
 LOG = logging.getLogger(__name__)
@@ -281,7 +282,7 @@ class LongMemEvalResourcesServer(SimpleResourcesServer):
         self._semaphore = asyncio.Semaphore(mc) if mc is not None else nullcontext()
 
     async def _call_judge(self, judge_prompt: str) -> str:
-        """Call the judge on one rubric prompt, retrying rate-limited replies."""
+        """Call the judge on one rubric prompt, retrying rate-limited replies but not a spent judge key."""
         params = self.config.judge_responses_create_params.model_dump()
         params["input"] = [{"role": "user", "content": judge_prompt}]
         max_retries = max(0, self.config.judge_max_retries)
@@ -293,8 +294,15 @@ class LongMemEvalResourcesServer(SimpleResourcesServer):
                     url_path="/v1/responses",
                     json=params,
                 )
-                if attempt >= max_retries or not _is_retryable_status(resp):
+                try:
                     await raise_for_status(resp)
+                except Exception as error:
+                    if (stop := judge_provider_stop_for(error)) is not None:
+                        # A spent key fails every later call too: judge_failsafe masks the row and the run stops.
+                        raise stop
+                    if attempt >= max_retries or not _is_retryable_status(resp):
+                        raise
+                else:
                     result = await get_response_json(resp)
                     return _strip_think(_response_text(NeMoGymResponse(**result))).strip()
             # Sleep outside the semaphore so a stalled retry does not hold a slot.
@@ -345,6 +353,8 @@ class LongMemEvalResourcesServer(SimpleResourcesServer):
                 else:
                     label = "yes" in judge_raw.lower()
             except Exception as exc:  # noqa: BLE001
+                if is_judge_provider_stop(exc):
+                    raise
                 LOG.warning("longmemeval judge call failed: %s: %s", type(exc).__name__, exc)
                 judge_error = ERROR_JUDGE_CALL_FAILED
                 judge_error_detail = f"{type(exc).__name__}: {exc}"
