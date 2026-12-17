@@ -6,7 +6,7 @@ position: 5
 
 # Tavily Search Access and Setup
 
-The [Tavily resources server](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/tavily_search)
+The [Tavily resources server](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/tavily_search)
 requires a Tavily key, a local domain-exclusion policy, and a policy model.
 Judge-enabled configs also need a judge model.
 
@@ -36,7 +36,7 @@ Set `TAVILY_EXCLUDE_DOMAINS_FILE` to that path and compare its SHA-256 with the
 owner-provided checksum. Record the version and follow the owner's instructions
 for downloading and refreshing this file.
 
-The [parser](https://github.com/NVIDIA-NeMo/Gym/blob/main/resources_servers/tavily_search/app.py)
+The [parser](https://github.com/NVIDIA-NeMo/Gym/blob/v0.7.1/resources_servers/tavily_search/app.py)
 reads a `notices` list containing `properties` entries with `type: "domain"`
 and `value`. Use the complete, unmodified approved policy. If the file is missing
 or fails to load, request a compatible approved artifact from its owner.
@@ -44,7 +44,7 @@ or fails to load, request a compatible approved artifact from its owner.
 ## Configure services
 
 Add these references to the repo-root, gitignored `env.yaml`, matching the
-[shipped vLLM-judge config](https://github.com/NVIDIA-NeMo/Gym/blob/main/resources_servers/tavily_search/configs/tavily_search_judge_vllm_model.yaml):
+[shipped vLLM-judge config](https://github.com/NVIDIA-NeMo/Gym/blob/v0.7.1/resources_servers/tavily_search/configs/tavily_search_judge_vllm_model.yaml):
 
 ```yaml
 tavily_api_key: ${oc.env:TAVILY_API_KEY}
@@ -62,7 +62,7 @@ unauthenticated access. Configure the policy model separately using the
 ## Datasets
 
 For a small setup check, use the committed
-[example dataset](https://github.com/NVIDIA-NeMo/Gym/blob/main/resources_servers/tavily_search/data/example.jsonl).
+[example dataset](https://github.com/NVIDIA-NeMo/Gym/blob/v0.7.1/resources_servers/tavily_search/data/example.jsonl).
 For larger evaluations, provide a dataset you are authorized to use and pass
 its local JSONL path to `gym eval run --input`.
 

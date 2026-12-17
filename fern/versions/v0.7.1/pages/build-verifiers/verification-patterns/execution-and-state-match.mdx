@@ -57,7 +57,7 @@ Avoid comparing implementation details when the task only requires an outcome. F
 
 A code verifier extracts code, combines it with task-specific tests, executes it under a timeout, and maps the test outcome to a reward.
 
-The [`bigcodebench`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/bigcodebench) server runs each candidate in a dedicated virtual environment subprocess. Its core flow is:
+The [`bigcodebench`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/bigcodebench) server runs each candidate in a dedicated virtual environment subprocess. Its core flow is:
 
 ```python
 async with self._semaphore:
@@ -93,7 +93,7 @@ except asyncio.TimeoutError:
 text = stdout.decode("utf-8", errors="replace")
 ```
 
-For distributed evaluation, put the blocking checker in a Ray task. [`code_gen`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/code_gen), [`evalplus`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/evalplus), and [`code_fim`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/code_fim) use Ray remote functions to isolate work and distribute it across workers:
+For distributed evaluation, put the blocking checker in a Ray task. [`code_gen`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/code_gen), [`evalplus`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/evalplus), and [`code_fim`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/code_fim) use Ray remote functions to isolate work and distribute it across workers:
 
 ```python
 @ray.remote(scheduling_strategy="SPREAD")
@@ -107,8 +107,8 @@ Ray futures are directly awaitable. In async server code, use `await future`; do
 
 Other examples:
 
-- [`competitive_coding_challenges`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/competitive_coding_challenges) checks competitive-programming inputs and outputs.
-- [`nvarc`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/nvarc) executes a generated Python transformation and validates its returned grid.
+- [`competitive_coding_challenges`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/competitive_coding_challenges) checks competitive-programming inputs and outputs.
+- [`nvarc`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/nvarc) executes a generated Python transformation and validates its returned grid.
 
 ---
 
@@ -121,7 +121,7 @@ Text-to-SQL verification should compare query semantics, not query text:
 3. Execute the predicted query against the same database.
 4. Normalize and compare the result sets.
 
-[`bird_sql`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/bird_sql) runs SQLite work in a bounded worker thread so blocking database calls do not block the event loop:
+[`bird_sql`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/bird_sql) runs SQLite work in a bounded worker thread so blocking database calls do not block the event loop:
 
 ```python
 async def execute_sqlite_async(db_path, sql, semaphore, timeout_s):
@@ -141,7 +141,7 @@ match = gold_rows is not None and pred_rows is not None and set(gold_rows) == se
 
 Result normalization is benchmark-specific. Decide whether row order, duplicate rows, floating-point tolerance, column order, and `NULL` values are significant. Record execution errors separately from valid but incorrect results so infrastructure failures are diagnosable.
 
-[`spider2_lite`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/spider2_lite) is another execution-based SQL example and uses Ray for its evaluator.
+[`spider2_lite`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/spider2_lite) is another execution-based SQL example and uses Ray for its evaluator.
 
 ---
 
@@ -163,7 +163,7 @@ reference_state = normalize(snapshot(reference_env))
 reward = float(predicted_state == reference_state)
 ```
 
-[`workplace_assistant`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/workplace_assistant) applies this pattern across calendar, email, analytics, project-management, and CRM state. It executes the predicted and ground-truth actions in separate fresh tool environments, normalizes fields where comparison is case-insensitive, and requires every relevant state table to match:
+[`workplace_assistant`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/workplace_assistant) applies this pattern across calendar, email, analytics, project-management, and CRM state. It executes the predicted and ground-truth actions in separate fresh tool environments, normalizes fields where comparison is case-insensitive, and requires every relevant state table to match:
 
 ```python
 predict_env = execute_actions_and_reset_state(predicted_actions)
@@ -187,7 +187,7 @@ Define a canonical state projection rather than comparing every internal field. 
 
 For formal mathematics, successful compilation is a deterministic correctness signal. The verifier builds a complete proof file from the task statement and generated proof, invokes the compiler in a sandbox, and checks both process status and benchmark-specific forbidden constructs.
 
-[`math_formal_lean`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/math_formal_lean) uses this flow:
+[`math_formal_lean`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/math_formal_lean) uses this flow:
 
 ```python
 predicted_proof = build_lean4_proof(
@@ -214,7 +214,7 @@ Compiler diagnostics are useful observations, not only failures. `math_formal_le
 
 Use a sandbox when generated artifacts need compilers, simulators, system tools, or stronger isolation than a subprocess provides.
 
-[`cvdp`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/cvdp) verifies generated RTL and testbench files with task-provided harnesses. It translates Docker Compose metadata into an Apptainer sandbox specification, creates a temporary workspace per rollout, runs the harness, and always closes the sandbox:
+[`cvdp`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/cvdp) verifies generated RTL and testbench files with task-provided harnesses. It translates Docker Compose metadata into an Apptainer sandbox specification, creates a temporary workspace per rollout, runs the harness, and always closes the sandbox:
 
 ```python
 with tempfile.TemporaryDirectory(prefix=f"cvdp_{task_id}_") as workdir:

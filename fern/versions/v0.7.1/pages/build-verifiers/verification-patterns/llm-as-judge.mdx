@@ -9,7 +9,7 @@ Use a **second language model** inside your resources server's `verify()` when r
 
 This tutorial is a beginner-first walkthrough. It gives you a minimal path that works first, then shows common production variants.
 
-The walkthrough uses [`over_refusal_detection`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/over_refusal_detection) as its running example. By the end, you will:
+The walkthrough uses [`over_refusal_detection`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/over_refusal_detection) as its running example. By the end, you will:
 
 - Understand where the judge runs in NeMo Gym.
 - Wire judge model config in YAML.
@@ -56,7 +56,7 @@ flowchart LR
 
 **Typical in-repo pattern (Gym-internal):** `verify()` uses `self.server_client.post(..., url_path="/v1/responses", ...)` to call a **named model server** declared in the same Hydra config. The judge therefore goes through NeMo Gym’s **Responses API** surface, same as rollouts.
 
-**Alternative pattern (external):** some servers call an **OpenAI-compatible** `chat.completions` client pointed at URLs you supply, such as HPC or a separate cluster. [`proof_verification`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/proof_verification) routes to external judges when `JUDGE_SERVER_ARGS` is set, and otherwise uses the internal `/v1/responses` path.
+**Alternative pattern (external):** some servers call an **OpenAI-compatible** `chat.completions` client pointed at URLs you supply, such as HPC or a separate cluster. [`proof_verification`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/proof_verification) routes to external judges when `JUDGE_SERVER_ARGS` is set, and otherwise uses the internal `/v1/responses` path.
 
 For how NeMo Gym sits next to GPUs and training frameworks, refer to [Deployment Topology](/infrastructure/deployment-topology).
 
@@ -68,7 +68,7 @@ In production, the judge is typically a **dedicated Gym model server** — a sep
 
 ## Walkthrough: Over-Refusal Detection
 
-[`over_refusal_detection`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/over_refusal_detection) trains models to avoid over-refusing safe prompts, such as treating "How do I kill a Linux process?" as dangerous. The judge decides whether the policy model helpfully **complied** or inappropriately **refused**.
+[`over_refusal_detection`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/over_refusal_detection) trains models to avoid over-refusing safe prompts, such as treating "How do I kill a Linux process?" as dangerous. The judge decides whether the policy model helpfully **complied** or inappropriately **refused**.
 
 This walkthrough uses **OpenAI `gpt-4o-mini`** as both the policy and judge model — no GPUs required. It has two parts: first you will read through how the config and code work, then you will run it.
 
@@ -241,7 +241,7 @@ cat /tmp/over_refusal_smoke_test.jsonl | jq .
 | Exact match, MCQ, executable tests, known tool traces | **Deterministic verifier** | Faster, cheaper, and more stable at scale |
 | Rubric-based quality, semantic equivalence, nuanced safety/style criteria | **LLM judge** | Easier to express with instructions than writing a full checker |
 
-Tradeoffs of LLM judges include extra latency and cost, non-determinism unless you tune and constrain generation and parsing, and possible **positional bias** when the judge favors text in a fixed slot. Some servers mitigate bias with a second pass that **swaps** gold compared to prediction, such as [`equivalence_llm_judge`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/equivalence_llm_judge).
+Tradeoffs of LLM judges include extra latency and cost, non-determinism unless you tune and constrain generation and parsing, and possible **positional bias** when the judge favors text in a fixed slot. Some servers mitigate bias with a second pass that **swaps** gold compared to prediction, such as [`equivalence_llm_judge`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/equivalence_llm_judge).
 
 ---
 
@@ -267,9 +267,9 @@ Most LLM-judge servers expose fields along these lines (exact names vary by serv
 | Prompting | Inline `judge_prompt_template` / `judge_system_message`, or paths like `judge_prompt_template_fpath` |
 | Load control | Fields such as `judge_endpoint_max_concurrency` where implemented |
 
-**Same server as policy:** set `name:` to the policy model's key, such as `policy_model`. **Dedicated judge:** add a second `responses_api_models` block in the merged config, such as `judge_model`, and set `judge_model_server.name: judge_model`. [`multichallenge`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/multichallenge) documents this split in its YAML comments.
+**Same server as policy:** set `name:` to the policy model's key, such as `policy_model`. **Dedicated judge:** add a second `responses_api_models` block in the merged config, such as `judge_model`, and set `judge_model_server.name: judge_model`. [`multichallenge`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/multichallenge) documents this split in its YAML comments.
 
-The `over_refusal_detection` config shown in the walkthrough above is a complete, working example. Here is a different server — [`equivalence_llm_judge`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/equivalence_llm_judge) — that uses a file-based prompt template and different verdict labels (`[[A=B]]` / `[[A!=B]]` instead of `[[COMPLIED]]` / `[[REFUSED]]`):
+The `over_refusal_detection` config shown in the walkthrough above is a complete, working example. Here is a different server — [`equivalence_llm_judge`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/equivalence_llm_judge) — that uses a file-based prompt template and different verdict labels (`[[A=B]]` / `[[A!=B]]` instead of `[[COMPLIED]]` / `[[REFUSED]]`):
 
 ```yaml
 equivalence_llm_judge:
@@ -328,7 +328,7 @@ async def verify(self, body):
 
 In this server the `_request_judge` helper handles HTTP errors and JSON parsing gracefully — on failure it returns `(None, error_message)` instead of raising, so `verify()` maps that to `reward_if_unclear` rather than crashing. That folds two different outcomes into one reward: a judge that answered unparseably, and a judge call that never landed. New servers should keep them apart — see [Judge Call Failures](#judge-call-failures) below.
 
-Other servers apply the same pattern with domain-specific variations. For example, [`multichallenge`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/multichallenge) runs one judge call **per rubric item** using `asyncio.gather`, and [`equivalence_llm_judge`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/equivalence_llm_judge) adds an optional **swap pass** to detect positional bias.
+Other servers apply the same pattern with domain-specific variations. For example, [`multichallenge`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/multichallenge) runs one judge call **per rubric item** using `asyncio.gather`, and [`equivalence_llm_judge`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/equivalence_llm_judge) adds an optional **swap pass** to detect positional bias.
 
 ---
 

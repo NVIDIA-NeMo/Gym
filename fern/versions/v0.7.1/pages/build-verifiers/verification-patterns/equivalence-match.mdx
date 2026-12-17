@@ -38,7 +38,7 @@ Keep extraction separate from comparison. This makes failures observable: you ca
 
 Exact matching is appropriate after extraction has reduced the output to a canonical value, such as one allowed multiple-choice letter. Do not compare the entire free-form response when reasoning or formatting may vary.
 
-This example is condensed from [`mcqa`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/mcqa):
+This example is condensed from [`mcqa`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/mcqa):
 
 ```python
 ANSWER_PATTERN = re.compile(r"(?i)answer\s*:\s*([A-Z])\b")
@@ -59,9 +59,9 @@ Validate extracted values against the allowed answer set. Otherwise an overly br
 
 Examples:
 
-- [`mcqa`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/mcqa) supports boxed, `Answer:`, Markdown-aware, and dataset-supplied extraction expressions before exact letter comparison.
-- [`gpqa_diamond`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/gpqa_diamond) extracts a choice and compares it with the reference answer.
-- [`circle_count`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/circle_count) extracts a discrete count and assigns a binary reward.
+- [`mcqa`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/mcqa) supports boxed, `Answer:`, Markdown-aware, and dataset-supplied extraction expressions before exact letter comparison.
+- [`gpqa_diamond`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/gpqa_diamond) extracts a choice and compares it with the reference answer.
+- [`circle_count`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/circle_count) extracts a discrete count and assigns a binary reward.
 
 ---
 
@@ -69,7 +69,7 @@ Examples:
 
 Normalize only differences that the task declares irrelevant. Common operations include lowercasing, removing punctuation or articles, canonicalizing Unicode, and collapsing whitespace.
 
-This SQuAD-style normalization is condensed from [`hotpotqa_qa`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/hotpotqa_qa):
+This SQuAD-style normalization is condensed from [`hotpotqa_qa`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/hotpotqa_qa):
 
 ```python
 def normalize_answer(text: str) -> str:
@@ -88,9 +88,9 @@ Store legitimate aliases as reference data or generate them with explicit, revie
 
 Examples:
 
-- [`hotpotqa_qa`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/hotpotqa_qa) parses an answer from JSON, applies SQuAD-style normalization, and supports curated surface-form alternatives.
-- [`equivalence_rule`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/equivalence_rule) lowercases and collapses whitespace before exact or fuzzy comparison.
-- [`ruler`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/ruler) uses task-specific deterministic answer matching for long-context retrieval tasks.
+- [`hotpotqa_qa`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/hotpotqa_qa) parses an answer from JSON, applies SQuAD-style normalization, and supports curated surface-form alternatives.
+- [`equivalence_rule`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/equivalence_rule) lowercases and collapses whitespace before exact or fuzzy comparison.
+- [`ruler`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/ruler) uses task-specific deterministic answer matching for long-context retrieval tasks.
 
 ---
 
@@ -98,7 +98,7 @@ Examples:
 
 Floating-point strings can differ while representing effectively the same result. First try normalized exact equality, then parse finite numeric values and compare them with an explicit relative and absolute tolerance.
 
-This example follows [`math_with_code`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/math_with_code):
+This example follows [`math_with_code`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/math_with_code):
 
 ```python
 import math
@@ -130,8 +130,8 @@ Choose tolerances from the task's units and expected numerical precision, not as
 
 Examples:
 
-- [`math_with_code`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/math_with_code) normalizes math delimiters, checks exact equality, then applies a relative numeric tolerance.
-- [`litmus_agent`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/litmus_agent) supports `isclose`, absolute-window, and relative-window numeric grading rules.
+- [`math_with_code`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/math_with_code) normalizes math delimiters, checks exact equality, then applies a relative numeric tolerance.
+- [`litmus_agent`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/litmus_agent) supports `isclose`, absolute-window, and relative-window numeric grading rules.
 
 ---
 
@@ -163,9 +163,9 @@ reward = float(prediction is not None and answers_match(prediction, expected_ans
 
 Examples:
 
-- [`mcqa`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/mcqa) handles nested boxed answers, `Answer:` payloads, and custom extraction regexes.
-- [`math_with_code`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/math_with_code) searches the final assistant response and tool output for the last boxed answer.
-- [`format_verification`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/format_verification) checks task-specific response formatting.
+- [`mcqa`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/mcqa) handles nested boxed answers, `Answer:` payloads, and custom extraction regexes.
+- [`math_with_code`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/math_with_code) searches the final assistant response and tool output for the last boxed answer.
+- [`format_verification`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/format_verification) checks task-specific response formatting.
 
 <Warning>
 Do not use `eval()` to parse model-generated answers. Prefer constrained regular expressions, `json.loads()`, or a domain parser.
@@ -177,7 +177,7 @@ Do not use `eval()` to parse model-generated answers. Prefer constrained regular
 
 String equality is insufficient for mathematics: `x(x + 1)` and `x^2 + x` are different strings but equivalent expressions. Use a maintained parser and symbolic verifier with time and concurrency limits.
 
-[`math_with_judge`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/math_with_judge) uses the `math-verify` library, which parses expressions and uses symbolic math checks:
+[`math_with_judge`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/math_with_judge) uses the `math-verify` library, which parses expressions and uses symbolic math checks:
 
 ```python
 from math_verify import grader
@@ -209,8 +209,8 @@ Symbolic simplification can be expensive or hang on adversarial expressions. Run
 
 Examples:
 
-- [`math_with_judge`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/math_with_judge) runs library verification in a killable subprocess and optionally falls back to an LLM judge.
-- [`imo_proofbench_judge`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/imo_proofbench_judge) combines deterministic math handling with proof-oriented judging.
+- [`math_with_judge`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/math_with_judge) runs library verification in a killable subprocess and optionally falls back to an LLM judge.
+- [`imo_proofbench_judge`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/imo_proofbench_judge) combines deterministic math handling with proof-oriented judging.
 
 ---
 
@@ -218,7 +218,7 @@ Examples:
 
 Use continuous similarity when partial overlap is meaningful, such as translation or long-form retrieval. Return a score in `[0, 1]` so it can be used directly as a dense reward.
 
-This example follows [`mrcr`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/mrcr):
+This example follows [`mrcr`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/mrcr):
 
 ```python
 from difflib import SequenceMatcher
@@ -238,9 +238,9 @@ Different metrics encode different notions of similarity. Pin metric versions an
 
 Examples:
 
-- [`mrcr`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/mrcr) uses `SequenceMatcher.ratio()` after enforcing a required prefix.
-- [`equivalence_rule`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/equivalence_rule) offers normalized sequence similarity and a weighted prefix variant.
-- [`wmt_translation`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/wmt_translation) computes sentence chrF and spBLEU, using normalized chrF as the reward.
+- [`mrcr`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/mrcr) uses `SequenceMatcher.ratio()` after enforcing a required prefix.
+- [`equivalence_rule`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/equivalence_rule) offers normalized sequence similarity and a weighted prefix variant.
+- [`wmt_translation`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/wmt_translation) computes sentence chrF and spBLEU, using normalized chrF as the reward.
 
 ---
 
@@ -251,7 +251,7 @@ Parse structured output before comparing it. Depending on the task, correctness 
 - **Value equality:** the parsed object must equal a reference object.
 - **Shape validity:** the parsed object must satisfy a schema, even when many values are valid.
 
-This grid-equality example is condensed from [`arc_agi`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/arc_agi):
+This grid-equality example is condensed from [`arc_agi`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/arc_agi):
 
 ```python
 def parse_grid(candidate: str) -> list[list[int]] | None:
@@ -283,8 +283,8 @@ reward = 1.0
 
 Examples:
 
-- [`arc_agi`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/arc_agi) extracts a JSON grid, validates integer cells, and compares the nested lists.
-- [`structured_outputs`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/structured_outputs) parses JSON, YAML, XML, TOML, CSV, or tool arguments and validates them against a strict OpenAPI schema.
+- [`arc_agi`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/arc_agi) extracts a JSON grid, validates integer cells, and compares the nested lists.
+- [`structured_outputs`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/structured_outputs) parses JSON, YAML, XML, TOML, CSV, or tool arguments and validates them against a strict OpenAPI schema.
 
 ---
 
@@ -292,7 +292,7 @@ Examples:
 
 Some tasks define correctness as satisfying a set of programmatic constraints rather than matching one answer. Build one checker per instruction, retain each boolean result for diagnostics, and then choose binary or fractional aggregation.
 
-This example is condensed from [`instruction_following`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/instruction_following):
+This example is condensed from [`instruction_following`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/instruction_following):
 
 ```python
 checks: list[bool] = []
@@ -310,8 +310,8 @@ else:
 
 Examples:
 
-- [`instruction_following`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/instruction_following) runs registry-backed checks and supports all-or-nothing or fractional reward.
-- [`ifbench`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/ifbench) records strict and loose instruction checks and supports binary or fractional grading.
+- [`instruction_following`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/instruction_following) runs registry-backed checks and supports all-or-nothing or fractional reward.
+- [`ifbench`](https://github.com/NVIDIA-NeMo/Gym/tree/v0.7.1/resources_servers/ifbench) records strict and loose instruction checks and supports binary or fractional grading.
 
 ---
 
