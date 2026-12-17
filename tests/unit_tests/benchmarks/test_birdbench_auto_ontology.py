@@ -117,7 +117,10 @@ def test_the_pairing_s_rows_are_bird_sql_s_so_its_task_data_checks_them():
 
     config = yaml.safe_load((AUTO_ONTOLOGY_DIR.parent / "auto_ontology_agent.yaml").read_text())
     [dataset] = config["birdbench_bird_sql_resources_server"]["resources_servers"]["bird_sql"]["datasets"]
-    assert dataset["taskset"] == "birdbench"
+    assert dataset["taskset"] == "birdbench/auto_ontology_agent"
+    assert config["environment_server_routes"] == {
+        "birdbench/auto_ontology_agent": "birdbench_bird_sql_environment_server"
+    }
     assert dataset["jsonl_fpath"].endswith("birdbench_sqlite_dev_auto_ontology_agent.jsonl")
     assert "auto_ontology_agent" not in config
     agent = config["birdbench_bird_sql_environment_server"]["environment_servers"]["single_agent_turn"]["agent_server"]

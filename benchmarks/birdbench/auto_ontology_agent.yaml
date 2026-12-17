@@ -31,7 +31,12 @@ birdbench_bird_sql_resources_server:
           jsonl_fpath: benchmarks/birdbench/data/birdbench_sqlite_dev_auto_ontology_agent.jsonl
           prepare_script: benchmarks/birdbench/prepare.py
           num_repeats: 1
-          taskset: birdbench
+          # The pairing's own catalog entry: Auto Ontology writes its own prompts and searches its own catalog, so
+          # its scores are not comparable with simple_agent's under `birdbench`.
+          taskset: birdbench/auto_ontology_agent
+
+environment_server_routes:
+  birdbench/auto_ontology_agent: birdbench_bird_sql_environment_server
 
 # simple_agent's instance, which declares BIRD dev's dataset without the agent context, does not run.
 birdbench_bird_sql_simple_agent: null
