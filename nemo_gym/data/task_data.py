@@ -182,6 +182,12 @@ def normalize_task_fields(row: Dict[str, Any]) -> tuple[Dict[str, Any], List[str
                 if container_key == TASK_DATA_ROW_KEY and key == AGENT_CONTEXT_KEY_NAME:
                     # single_agent_turn also accepts the context here; its TaskData excludes it in either place.
                     continue
+                if container_key == TASK_DATA_ROW_KEY and key == LEGACY_METADATA_KEY and key in row:
+                    # The outer legacy container was already expanded. The single-agent adapter
+                    # accepts a duplicate container only if both complete values agree.
+                    if row[key] != value:
+                        conflicts.append(key)
+                    continue
                 if key in fields and fields[key] != value:
                     conflicts.append(key)
                     continue

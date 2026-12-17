@@ -21,6 +21,7 @@ from environment_servers.single_agent_turn_legacy.app import (
 from nemo_gym.client import ServerClient
 from nemo_gym.data import load_task_data_schema, validate_jsonl_rows
 from nemo_gym.rollouts import RolloutCollectionHelper
+from nemo_gym.server_runtime import SingleAgentTurnTaskInput
 from resources_servers.stem_judge.app import StemJudgeConfig, StemJudgeResourcesServer, StemJudgeVerifyRequest
 from resources_servers.stem_judge.tests.test_app import _msg, _request, _response, _server, _split
 from responses_api_agents.simple_agent.app import SimpleAgent, SimpleAgentConfig
@@ -244,6 +245,29 @@ def test_nested_proof_without_reference_passes_strict_dataset_validation():
     row = {"task_data": {"verifier_metadata": {"question": "Prove the claim.", "rubric": [criterion]}}}
     report = validate_jsonl_rows("stem_judge", load_task_data_schema(SERVER_DIR), "train.jsonl", [json.dumps(row)])
     assert report.clean, report.summary()
+
+
+@pytest.mark.parametrize("same", [False, True])
+def test_duplicate_legacy_containers_match_dataset_and_runtime_validation(same):
+    outer = {"expected_answer": "2"}
+    inner = outer.copy() if same else {"question": "Q"}
+    row = {
+        "verifier_metadata": outer,
+        "task_data": {"verifier_metadata": inner},
+        "responses_create_params": {"input": "1+1?"},
+    }
+    report = validate_jsonl_rows("stem_judge", load_task_data_schema(SERVER_DIR), "train.jsonl", [json.dumps(row)])
+    request = row | {"response": _split(r"\boxed{2}").model_dump()}
+    if same:
+        assert report.clean, report.summary()
+        assert SingleAgentTurnTaskInput.model_validate(row).task_data["verifier_metadata"] == outer
+        assert StemJudgeVerifyRequest.model_validate(request).expected_answer == "2"
+    else:
+        assert report.conflicting_keys == {"verifier_metadata": 1}
+        with pytest.raises(ValueError, match="Conflicting task field 'verifier_metadata'"):
+            SingleAgentTurnTaskInput.model_validate(row)
+        with pytest.raises(ValueError, match="Conflicting task field 'verifier_metadata'"):
+            StemJudgeVerifyRequest.model_validate(request)
 
 
 @pytest.mark.parametrize("rubric,container", [(True, "task_data"), (True, "verifier_metadata"), (False, "task_data")])

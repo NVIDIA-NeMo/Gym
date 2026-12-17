@@ -109,6 +109,20 @@ class TaskData(BaseModel):
             }
             for key, field in fields.items():
                 if key in row and row[key] != field:
+                    if (
+                        saved_grade
+                        and key == "instance_config"
+                        and row.get("mask_sample") is True
+                        and isinstance(row[key], dict)
+                        and row[key].get("mask_sample") is True
+                        and isinstance(field, dict)
+                    ):
+                        # Older masked grades echo the original task container and set an effective
+                        # instance mask at the top. Only the saved prior-mask marker may undo it.
+                        effective = row[key]
+                        if all(field[k] == effective[k] for k in (field.keys() & effective.keys()) - {"mask_sample"}):
+                            row[key] = field | effective
+                            continue
                     if saved_grade and key == "rubric" and isinstance(field, list):
                         # Older responses echoed raw criteria in the legacy container and their
                         # validated representation at the top level (e.g. "1" points became 1.0).

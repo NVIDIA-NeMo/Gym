@@ -907,6 +907,35 @@ class TestQuestionBankJudging:
             _request(_split(r"\boxed{2}"), answer_format="boxed", verifier_metadata={"answer_format": "free"})
 
     @mark.parametrize(
+        "prior,expected_mask", [(None, {"mask_sample": True}), ("false", {"mask_sample": False}), ("absent", {})]
+    )
+    async def test_archived_mask_merges_original_task_settings(self, question_bank_config, prior, expected_mask):
+        body = _request(_split(r"\boxed{2}")).model_dump()
+        archived = body | {
+            "task_data": {"instance_config": {"mask_sample": False, "source": "dataset"}},
+            "instance_config": {"mask_sample": True},
+            "mask_sample": True,
+            "reward": 0.0,
+            "judge_evaluations": [],
+            "grading_status": "judge_unparsed",
+        }
+        if prior is not None:
+            archived["prior_instance_mask"] = prior
+        retry = StemJudgeVerifyRequest.model_validate_json(json.dumps(archived))
+        server = _server(question_bank_config, '{"verdict":"correct","reason_code":"match","evidence":"same answer"}')
+        graded = await server.verify(retry)
+        assert graded.reward == 1 and not graded.mask_sample
+        assert graded.instance_config == {"source": "dataset"} | expected_mask
+        with raises(ValueError, match="Conflicting task field 'instance_config'"):
+            StemJudgeVerifyRequest.model_validate(
+                body
+                | {
+                    "task_data": archived["task_data"],
+                    "instance_config": archived["instance_config"],
+                }
+            )
+
+    @mark.parametrize(
         "change", ["group", "attempt", "candidate", "reference", "sampling", "ungrouped", "observed", "checkpoint"]
     )
     async def test_independent_judge_calls(self, question_bank_config, change):
