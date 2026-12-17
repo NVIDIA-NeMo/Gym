@@ -79,6 +79,43 @@ async def test_judge_http_failure_never_completes_cohort(server, status):
     server._collect_comparisons.assert_awaited_once()
 
 
+spent_judge_key_replies = pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (422, b'{"error": {"type": "budget_exceeded", "message": "Budget has been exceeded!"}}'),
+        (429, b'{"error": {"code": "insufficient_quota", "message": "You exceeded your current quota."}}'),
+    ],
+    ids=["422-budget-exceeded", "429-insufficient-quota"],
+)
+
+
+@spent_judge_key_replies
+async def test_spent_judge_key_masks_every_member_as_a_provider_stop(server, status, body):
+    """A spent judge key reaches judge_failsafe for each member as a provider stop, which stops the run."""
+    response = failing_judge(status)
+    response.content.read = AsyncMock(return_value=body)
+    server.server_client.post = AsyncMock(return_value=response)
+    results = await asyncio.gather(
+        *(judge_failsafe(server.verify)(request_with_session(), member(i)) for i in range(2))
+    )
+    rows = [json.loads(result.body) for result in results]
+    assert all(row["mask_sample"] is True and row["failure_kind"] == "provider_quota_exhausted" for row in rows)
+    # One call for each of the two circular comparisons: none is retried.
+    assert server.server_client.post.await_count == 2
+
+
+@spent_judge_key_replies
+async def test_compare_answers_a_spent_judge_key_with_503_without_retries(server, status, body):
+    """/compare has no row to mask: a spent judge key keeps a judge failure's 503 and is not retried."""
+    response = failing_judge(status)
+    response.content.read = AsyncMock(return_value=body)
+    server.server_client.post = AsyncMock(return_value=response)
+    with pytest.raises(HTTPException, match="503"):
+        await server.compare(genrm.GenRMCompareRequest(conversation_history=[], response_objs=[{}, {}]))
+    # One call for each of the two circular comparisons: none is retried.
+    assert server.server_client.post.await_count == 2
+
+
 @pytest.mark.parametrize("error", [ConnectionError("offline"), TimeoutError("judge timeout")])
 async def test_judge_transport_failure_never_defaults(server, error):
     server.server_client.post = AsyncMock(side_effect=error)

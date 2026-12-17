@@ -65,7 +65,13 @@ from nemo_gym.server_runtime import (
     ReverifyMode,
     SimpleResourcesServer,
 )
-from nemo_gym.verification import JUDGE_FAILURES, JudgeError, is_judge_failure
+from nemo_gym.verification import (
+    JUDGE_FAILURES,
+    JudgeError,
+    is_judge_failure,
+    is_judge_provider_stop,
+    judge_provider_stop_for,
+)
 from resources_servers.genrm_compare.utils import (
     GenRMOutputParseError,
     aggregate_scores,
@@ -722,6 +728,9 @@ class GenRMCompareResourcesServer(SimpleResourcesServer):
                 " Reusing the task/prompt key could mix delayed answers with a replacement group."
             )
         if cohort.failure_kind == "judge":
+            if cause is not None and is_judge_provider_stop(cause):
+                # A spent judge key: judge_failsafe masks the row as that stop, and the run stops.
+                raise cause
             # The shared failsafe preserves the answer and sets both masking contracts.
             error = JudgeError(message)
         else:
@@ -1043,7 +1052,7 @@ class GenRMCompareResourcesServer(SimpleResourcesServer):
             )
             raise
         except JUDGE_FAILURES as error:
-            if is_judge_failure(error):
+            if is_judge_failure(error) or is_judge_provider_stop(error):
                 await self._fail_verify_cohort(
                     cohort,
                     str(error),
@@ -1778,7 +1787,8 @@ class GenRMCompareResourcesServer(SimpleResourcesServer):
                 ),
             )
         except JUDGE_FAILURES as error:
-            if not is_judge_failure(error):
+            # /compare has no row to mask, so a spent judge key answers 503 like a judge failure.
+            if not (is_judge_failure(error) or is_judge_provider_stop(error)):
                 raise
             raise HTTPException(status_code=503, detail=str(error)) from error
         detailed_results = [
@@ -1878,6 +1888,9 @@ class GenRMCompareResourcesServer(SimpleResourcesServer):
             try:
                 raw_response = await call()
             except Exception as error:
+                if (stop := judge_provider_stop_for(error)) is not None:
+                    # A spent key fails every later call too: judge_failsafe masks the rows and the run stops.
+                    raise stop
                 retryable = isinstance(error, (ClientPayloadError, ClientConnectionError)) or (
                     isinstance(error, ClientResponseError)
                     and (error.status in (408, 429) or 500 <= error.status < 600)
