@@ -29,9 +29,10 @@ One `/run` call is one whole episode, and no Resources Server takes part. For ea
 4. **Cleanup.** Stop every sandbox of the episode, whatever happened before.
 
 Once `test.sh` has run, the sample counts: a missing or invalid reward file scores 0 with a `failure_kind`. A Gym-side
-failure (a lost sandbox, a failed transfer) sets `mask_sample`. So do a failed ATIF export, an image without `bash` or
+failure (a lost sandbox, a failed transfer) sets `mask_sample`. So do an image without `bash` or
 `timeout`, an image `ENTRYPOINT` that exits non-zero during the rollout and an overlay or entrypoint that fails in a
-separate verifier's sandbox. A task that cannot be set up fails at `stage: seed`: terminally when the server refuses
+separate verifier's sandbox. A failed ATIF export does not: `test.sh` runs without `trajectory.json` and the row names
+the error under `trajectory_export_error`. A task that cannot be set up fails at `stage: seed`: terminally when the server refuses
 the task, row or configuration (such as a failed overlay `RUN` line or `ENTRYPOINT`), and retryably otherwise, even
 for a health check that never passes or an image that cannot be pulled. A task with `[[steps]]` runs one such turn
 per step in the same sandbox. It stops early after a step whose preparation fails, or one that is masked, leaves no

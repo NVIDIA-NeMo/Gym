@@ -2339,6 +2339,21 @@ class TestSeparateVerification:
         if cleared:
             assert commands.index(self.CLEAR_TRAJECTORY) < next(i for i, c in enumerate(commands) if "tar -xzf" in c)
 
+    async def test_without_a_transcript_the_upload_only_clears_what_a_restore_brought(self, tmp_path, monkeypatch):
+        """A transcript that could not be exported writes nothing, on the host or in the sandbox, and the
+        agent's own file at the reserved path still does not reach the verifier in its place."""
+        server, _, _, _ = make_server(tmp_path, monkeypatch)
+        logs_dir = tmp_path / "logs"
+        logs_dir.mkdir()
+
+        fresh, restored = FakeSandbox(), FakeSandbox()
+        await server._upload_trajectory(fresh, None, logs_dir)
+        await server._upload_trajectory(restored, None, logs_dir, restored=("/logs/agent",))
+
+        assert fresh.execs == [] and [c["command"] for c in restored.execs] == [self.CLEAR_TRAJECTORY]
+        assert fresh.uploaded_archives == [] and restored.uploaded_archives == []
+        assert not (logs_dir / "trajectory.json").exists()
+
     async def test_a_clear_the_sandbox_refuses_masks_the_sample_as_an_outage(self, tmp_path, monkeypatch):
         clear_line = self.CLEAR_TRAJECTORY
 
@@ -5051,22 +5066,36 @@ class TestGeneralization:
         assert verifier_exec["env"] == {"JUDGE": "sk-judge", "MODE": "strict"}
         assert "sk-from-the-process" not in str(sandbox.execs)
 
-    async def test_failed_trajectory_export_masks_the_turn_before_test_sh(self, tmp_path, monkeypatch):
-        from nemo_gym.trajectory import AtifExportError
-
+    async def test_a_transcript_that_cannot_be_exported_is_noted_and_the_episode_is_still_graded(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """The transcript is the verifier's optional input, not the measurement: a function result that matches
+        no pending call cannot be exported, so test.sh runs without trajectory.json, and the row says why."""
         server, task, sandbox, _ = make_server(tmp_path, monkeypatch)
+        turn = agent_response().model_dump(mode="json")
+        turn["output"] = [
+            {"type": "function_call_output", "call_id": "call_404", "output": "hello.txt created"},
+            turn["output"][0],
+        ]
+        server.server_client.turn_response = turn
 
-        def broken_export(request, agent_response):
-            raise AtifExportError("transcript[3]: unsupported transcript item")
-
-        monkeypatch.setattr(server, "_export_trajectory", broken_export)
-        response = await run_episode(server, task)
+        with caplog.at_level("WARNING"):
+            response = await run_episode(server, task)
 
         result = response.result
-        assert result.mask_sample is True and result.failure_kind == "harbor:trajectory_export_failed"
-        assert "unsupported transcript item" in result.failure_reason
-        assert result.verifier_mode is None and result.response.id == "response"
-        assert not any("test.sh" in call["command"] for call in sandbox.execs)
+        assert result is not None, response.failure
+        assert result.mask_sample is False and result.failure_kind is None and result.failure_reason is None
+        assert result.reward == 1.0 and result.verifier_rewards == {"reward": 1.0}
+        assert result.verifier_mode == "shared" and result.response.id == "response"
+        assert any("test.sh" in call["command"] for call in sandbox.execs)
+        error = "transcript[1]: function result 'call_404' matches no pending call"
+        assert result.trajectory_export_error == error
+        assert result.model_dump(mode="json")["trajectory_export_error"] == error
+        assert f"the verifier runs without it: {error}" in caplog.text
+        # Nothing stands in for the transcript: no file on the host, none uploaded, and the reserved path cleared.
+        assert not (Path(result.verifier_logs_dir) / "trajectory.json").exists()
+        assert uploaded_file(sandbox, "trajectory.json") == []
+        assert any("rm -rf -- /logs/agent/trajectory.json" in call["command"] for call in sandbox.execs)
         assert sandbox.stopped and not server._sandboxes
 
     async def test_a_refusal_turn_exports_as_text_and_the_episode_is_still_graded(self, tmp_path, monkeypatch):
@@ -5134,6 +5163,7 @@ class TestGeneralization:
         ]
         assert steps[2]["message"] == "echo hello > hello.txt"
         assert trajectory["extra"]["nemo_gym"]["conversion"]["reasons"] == ["media_dropped"]
+        assert result.trajectory_export_error is None and "trajectory_export_error" not in result.model_dump()
 
     async def test_terminus_shaped_transcript_exports_user_turns_as_observations(self, tmp_path, monkeypatch):
         server, task, sandbox, _ = make_server(tmp_path, monkeypatch)

@@ -208,6 +208,8 @@ class HarborTurnResult(BaseModel):
     verifier_network: str | None = None
     # "shared": the step's test.sh ran in the agent's sandbox; "separate": in a sandbox of its own for this turn.
     verifier_mode: Literal["shared", "separate"] | None = None
+    # Why the turn's transcript could not be exported to ATIF; the step's verifier ran without trajectory.json.
+    trajectory_export_error: str | None = Field(default=None, exclude_if=lambda value: value is None)
     response: NeMoGymResponse | None = None
     agent_observations: AgentObservationBundle | None = None
     # The harness's own turns from the session close, as ``ng_trajectory`` carries them for a single-turn task.
@@ -239,7 +241,6 @@ class _AgentSessionHandle:
 
 
 # The agent transcript could not be exported to ATIF; the turn is masked so a converter defect is never a reward.
-TRAJECTORY_EXPORT_KIND = "harbor:trajectory_export_failed"
 # The episode ran past the time budget of its task (see `enforce_task_timeouts`).
 TASK_DEADLINE_KIND = "harbor:task_deadline"
 
@@ -286,6 +287,9 @@ class HarborEpisodeResult(SingleAgentTurnResult):
     verifier_mode: Literal["shared", "separate", "mixed"] | None = None
     # The network the verifier ran under (the task's `[verifier].network_mode`, "public" when unset).
     verifier_network: str | None = None
+    # Why the transcript could not be exported to ATIF; the verifier ran without trajectory.json. A multi-step
+    # task says it on the turn.
+    trajectory_export_error: str | None = Field(default=None, exclude_if=lambda value: value is None)
     turns: list[HarborTurnResult] | None = None
     turn_reward_strategy: Literal["mean", "final"] | None = None
     turns_without_verifier_result: int | None = None
@@ -1066,17 +1070,33 @@ class HarborEnvironmentServer(
         episode, or, for ``turn`` (the step and the request it was sent), the turn's collection pass
         (:meth:`_collect_turn_artifacts`) and then the step's verifier with its settings and ``tests/``, in the
         agent's sandbox or, for a step that verifies separately (:meth:`_turn_separate`), in a verifier sandbox of
-        its own. A transcript the converter cannot represent masks the turn instead of grading it; a collection the
-        sandbox could not serve masks it as an outage."""
-        task = session.task
+        its own. A transcript the converter cannot represent does not stop the grading: the verifier runs without
+        ``/logs/agent/trajectory.json`` and the outcome names the error under ``trajectory_export_error``. A
+        collection the sandbox could not serve masks the turn as an outage."""
         try:
             if turn is None:
                 trajectory = self._export_trajectory(request, agent_response)
             else:
                 trajectory = self._export_trajectory(request, agent_response, turn[1])
         except AtifExportError as error:
-            LOGGER.error(f"{task.task_id}: could not export the agent transcript to ATIF: {error}")
-            return self._masked(TRAJECTORY_EXPORT_KIND, f"Could not export the agent transcript to ATIF: {error}")
+            LOGGER.warning(
+                f"{session.task.task_id}: could not export the agent transcript to ATIF, "
+                f"the verifier runs without it: {error}"
+            )
+            outcome = await self._verify_turn(session, None, agent_response, turn)
+            return outcome | {"trajectory_export_error": str(error)[:2000]}
+        return await self._verify_turn(session, trajectory, agent_response, turn)
+
+    async def _verify_turn(
+        self,
+        session: HarborSession,
+        trajectory: bytes | None,
+        agent_response: NeMoGymResponse,
+        turn: tuple[HarborTurn, Any] | None,
+    ) -> dict[str, Any]:
+        """Run the verifier of :meth:`_verified_outcome` with the turn's exported transcript, or with ``None``
+        when the export failed."""
+        task = session.task
         if turn is None:
             return await self._run_verifier(session, trajectory, response=agent_response)
         step = turn[0]

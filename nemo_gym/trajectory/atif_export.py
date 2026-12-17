@@ -1176,8 +1176,8 @@ def export_rollouts_to_atif(config: ExportAtifConfig) -> AtifExportResult:
 #   user turns, so a user message that follows agent output becomes the observation of the
 #   agent step before it (the "Terminus extension"; the step says so under ``extra``).
 #
-# Anything the mapping cannot represent raises :class:`AtifExportError`; the caller masks the
-# turn, so a converter defect can never appear as a reward.
+# Anything the mapping cannot represent raises :class:`AtifExportError`; the caller verifies the
+# turn without the trajectory and records the error on the result.
 
 TRANSCRIPT_EXPORT_PROFILE = "ng-transcript-to-atif-v1"
 _TEXT_PART_TYPES = frozenset({"input_text", "output_text", "text"})

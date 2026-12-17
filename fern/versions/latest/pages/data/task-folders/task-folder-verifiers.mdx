@@ -22,7 +22,9 @@ In the default shared mode, the server does this in the agent's sandbox:
    [ATIF v1.7](/main/reference/atif-export), the format Harbor's verifiers read. The oracle gets one too, though
    Harbor's oracle writes none, so a verifier that reads it works when the oracle validates the task. Beside it,
    the oracle leaves `oracle.txt`, the output of `solve.sh`, and, when `solve.sh` exits non-zero, `exit-code.txt`
-   with the exit code.
+   with the exit code. An image or other media part of a message or tool output is written as a placeholder that
+   names its kind, such as `[image]`. When the transcript cannot be exported, `test.sh` runs with no file at that
+   path and the row names the error under `trajectory_export_error`.
 5. Runs `bash /tests/test.sh` from the working directory under `timeout`, with its output in
    `/logs/verifier/test-stdout.txt`.
 

@@ -471,13 +471,14 @@ class HarborVerificationMixin:
     """
 
     async def _run_verifier(
-        self, session: HarborSession, trajectory: bytes, *, response: NeMoGymResponse | None = None
+        self, session: HarborSession, trajectory: bytes | None, *, response: NeMoGymResponse | None = None
     ) -> dict[str, Any]:
         """Run ``tests/test.sh`` and read the reward it wrote, in the agent's sandbox or a separate one.
 
         ``trajectory`` is the exported ATIF transcript, written to ``/logs/agent/trajectory.json`` in the
-        sandbox that runs ``test.sh`` before it starts. ``response`` is the agent's final response, handed to a
-        Python verifier that declares it (:meth:`_verifier_shim`).
+        sandbox that runs ``test.sh`` before it starts; ``None`` when the export failed, and ``test.sh`` then
+        runs with no file at that path (:meth:`_upload_trajectory`). ``response`` is the agent's final response,
+        handed to a Python verifier that declares it (:meth:`_verifier_shim`).
         """
         if self._separate_verifier(session.task):
             return await self._run_separate_verifier(session, trajectory, response=response) | {
@@ -624,7 +625,7 @@ class HarborVerificationMixin:
         return exit_record, rewards, problem
 
     async def _run_separate_verifier(
-        self, session: HarborSession, trajectory: bytes, *, response: NeMoGymResponse | None = None
+        self, session: HarborSession, trajectory: bytes | None, *, response: NeMoGymResponse | None = None
     ) -> dict[str, Any]:
         """Harbor's separate mode: collect the agent's artifacts, stop its sandbox, verify in a fresh one.
 
@@ -691,7 +692,7 @@ class HarborVerificationMixin:
         session: HarborSession,
         task: HarborTask,
         settings: Any,
-        trajectory: bytes,
+        trajectory: bytes | None,
         logs_dir: Path,
         restored: list[tuple[Path, str, str]],
         *,
@@ -1099,7 +1100,7 @@ class HarborVerificationMixin:
     async def _run_shared_verifier(
         self,
         session: HarborSession,
-        trajectory: bytes,
+        trajectory: bytes | None,
         *,
         settings: VerifierSettings | None = None,
         test_dirs: tuple[Path, ...] | None = None,
@@ -1407,9 +1408,13 @@ class HarborVerificationMixin:
         return resolve_env_templates(settings.env, self.config.secrets)
 
     async def _upload_trajectory(
-        self, sandbox: AsyncSandbox, trajectory: bytes, logs_dir: Path, *, restored: Sequence[str] = ()
+        self, sandbox: AsyncSandbox, trajectory: bytes | None, logs_dir: Path, *, restored: Sequence[str] = ()
     ) -> None:
         """Keep a host copy of the transcript beside the verifier logs and place it where the verifier reads it.
+
+        ``trajectory`` is ``None`` when the transcript could not be exported: nothing is written, on the host or
+        in the sandbox, and the reserved destination is still cleared as below, so nothing the agent left there
+        stands in for the transcript.
 
         ``restored`` names the artifact sources re-materialized in ``sandbox`` before this upload (the separate
         verifier restores every collected artifact at its own path). When one covers the reserved destination,
@@ -1418,7 +1423,8 @@ class HarborVerificationMixin:
         fresh at that path, or it was already cleared, and the upload needs no extra round trip.
         """
         host = logs_dir / TRAJECTORY_FILE_NAME
-        host.write_bytes(trajectory)
+        if trajectory is not None:
+            host.write_bytes(trajectory)
         target = f"{AGENT_LOGS_DIR}/{TRAJECTORY_FILE_NAME}"
         if any(_restores_under(source, target) for source in restored):
             clear = await exec_as_root(
@@ -1429,6 +1435,8 @@ class HarborVerificationMixin:
             )
             if clear.return_code != 0:
                 raise RuntimeError(f"Could not clear the restored {target}: {clear.stderr or clear.stdout}")
+        if trajectory is None:
+            return
         await upload_path(sandbox, host, target)
         # The host copy is created under the server's umask and the archive carries that mode, which root `tar`
         # keeps: under umask 077 the transcript would land root-owned 0600, unreadable by a non-root `[verifier].user`
@@ -1444,7 +1452,8 @@ class HarborVerificationMixin:
         """The agent's transcript as ATIF v1.7 JSON, for ``/logs/agent/trajectory.json``.
 
         Exported from the Gym transcript (the task's input and the harness's output); raises
-        :class:`AtifExportError` for anything the converter cannot represent, which masks the turn.
+        :class:`AtifExportError` for anything the converter cannot represent, and the turn is then verified
+        without the file.
         ``responses_create_params`` is the request the turn was sent when it is not the row's own (a
         multi-step task's turn); by default the row's ``responses_create_params`` is the input.
         """
