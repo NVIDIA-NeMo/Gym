@@ -219,6 +219,25 @@ class BirdSqlVerifyResponse(BaseVerifyResponse):
     failure_reason: Optional[FailureCode] = None
 
 
+_THINK_OPEN = re.compile(r"\s*<think>")
+
+
+def _strip_leading_reasoning(text: str, *, implicit_open: bool) -> str:
+    """Skip consecutive reasoning sections without removing tags inside the visible answer."""
+    offset = 0
+    # Some chat templates supply the opening tag, as in BIRD's saved example rollouts.
+    if implicit_open and not _THINK_OPEN.match(text):
+        closing = re.search(r"^[ \t]*</think>[ \t]*\r?$", text, re.MULTILINE)
+        if closing and "<think>" not in text[: closing.start()]:
+            offset = closing.end()
+    while opening := _THINK_OPEN.match(text, offset):
+        end = text.find("</think>", opening.end())
+        if end == -1:
+            return ""
+        offset = end + len("</think>")
+    return text[offset:]
+
+
 def _answer_texts(body: BirdSqlVerifyRequest) -> tuple[str, str]:
     """Keep the full model output for diagnostics and only grade the final assistant turn."""
     generated = []
@@ -243,14 +262,8 @@ def _answer_texts(body: BirdSqlVerifyRequest) -> tuple[str, str]:
             explicit_final = False
             has_reasoning_item = False
     text = "".join(final)
-    # An explicit final answer is already separated from reasoning. In unlabelled text, the
-    # chat template may have supplied the opening tag, as in BIRD's saved example rollouts.
-    if not explicit_final and text.lstrip().startswith("<think>"):
-        text = text.partition("</think>")[2]
-    elif not explicit_final and not has_reasoning_item:
-        before, separator, after = text.partition("\n</think>\n")
-        if separator and "<think>" not in before:
-            text = after
+    if not explicit_final:
+        text = _strip_leading_reasoning(text, implicit_open=not has_reasoning_item)
     return "".join(generated), text
 
 

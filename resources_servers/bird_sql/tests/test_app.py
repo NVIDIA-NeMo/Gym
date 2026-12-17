@@ -731,6 +731,29 @@ async def test_explicit_final_answer_excludes_drafts_but_keeps_all_final_parts(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("copies", [1, 2])
+async def test_multiple_leading_think_blocks(server_with_mocked_dbs, tiny_db, copies: int) -> None:
+    draft = "<think>Plan</think><think>\n```sql SELECT 2```\n</think>\n"
+    resp = await server_with_mocked_dbs.verify(_make_verify_request(draft + "```sql SELECT 1```\n" * copies))
+    if copies == 1:
+        _assert_scored(resp, 1.0, FailureCode.NONE)
+    else:
+        _assert_scored(resp, 0.0, FailureCode.MULTIPLE_SQL_BLOCKS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("final", ["", "\r\n```sql SELECT 1```"])
+async def test_standalone_thinking_end_at_eof_or_crlf(server_with_mocked_dbs, tiny_db, final: str) -> None:
+    body = _make_verify_request(f"Draft:\r\n```sql SELECT 1```\r\n  </think>{final}")
+    resp = await server_with_mocked_dbs.verify(body)
+    if final:
+        _assert_scored(resp, 1.0, FailureCode.NONE)
+    else:
+        _assert_scored(resp, 0.0, FailureCode.NO_SQL_EXTRACTED)
+        assert resp.extracted_sql is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("boundary", ["implicit", "explicit", "structured"])
 async def test_thinking_boundary_in_saved_responses(server_with_mocked_dbs, tiny_db, boundary: str) -> None:
     body = _make_verify_request("Draft:\n```sql SELECT 2```\n</think>\n```sql SELECT 1```")
