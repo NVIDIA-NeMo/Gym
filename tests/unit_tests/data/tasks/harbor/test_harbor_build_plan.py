@@ -92,16 +92,16 @@ class TestPlan:
         expanding = "FROM ubuntu:24.04\nRUN x\nWORKDIR $HOME/app\n"
         assert not needs_build(expanding, records) and needs_build(expanding)
 
-    def test_a_copy_the_overlay_cannot_reproduce_needs_a_build_when_the_context_is_given(self, tmp_path):
+    def test_a_copy_the_overlay_cannot_reproduce_needs_a_build(self, tmp_path):
         records = {"ubuntu:24.04": UBUNTU_RECORD}
         text = "FROM ubuntu:24.04\nCOPY docs /w/docs\n"
         (tmp_path / "docs").mkdir()
         (tmp_path / "docs" / "a.txt").write_text("a\n")
-        assert not needs_build(text, records, allow_copy=True, context=tmp_path)
+        assert not needs_build(text, records, copy_context=tmp_path)
         (tmp_path / ".dockerignore").write_text("docs/secret.txt\n")
-        assert needs_build(text, records, allow_copy=True, context=tmp_path)
-        # Without the context only the Dockerfile text is judged, as before.
-        assert not needs_build(text, records, allow_copy=True)
+        assert needs_build(text, records, copy_context=tmp_path)
+        # Without overlay_copy a COPY is a build whatever the context holds.
+        assert needs_build(text, records)
 
     def test_groups_tasks_by_context_and_skips_prebuilt_and_overlay(self, tmp_path):
         folder = tmp_path / "ds"

@@ -598,11 +598,11 @@ class TestLoadTask:
     def test_overlay_copy_refuses_a_missing_source_and_a_link(self, tmp_path):
         folder = self.write_copy_task(tmp_path, "FROM ubuntu:24.04\nWORKDIR /w\nCOPY nope /w/nope\n")
         (tmp_path / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
-        with pytest.raises(HarborTaskError, match="'nope' is missing from .*environment or a link"):
+        with pytest.raises(HarborTaskError, match="'nope' is missing or a link"):
             load_task(folder)
         (folder / "environment" / "real.txt").write_text("x")
         (folder / "environment" / "nope").symlink_to("real.txt")
-        with pytest.raises(HarborTaskError, match="'nope' is missing from .*environment or a link"):
+        with pytest.raises(HarborTaskError, match="'nope' is missing or a link"):
             load_task(folder)
 
     def test_overlay_copy_refuses_a_source_the_task_digest_skips(self, tmp_path):
@@ -613,22 +613,10 @@ class TestLoadTask:
         with pytest.raises(HarborTaskError, match="'x.pyc' is a name the task digest skips"):
             load_task(folder)
 
-    def test_overlay_copy_takes_a_dockerignore_that_names_only_what_the_upload_skips(self, tmp_path):
+    def test_overlay_copy_with_a_dockerignore_needs_a_build(self, tmp_path):
         (tmp_path / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
-        folder = self.write_copy_task(tmp_path, dockerignore="Dockerfile\n.dockerignore\n__pycache__/\n*.pyc\n# c\n\n")
-        assert load_task(folder).overlay
-        # The context itself as the source would upload the build files the ignore file leaves out.
-        (folder / "environment" / "Dockerfile").write_text("FROM ubuntu:24.04\nWORKDIR /w\nCOPY . /w\n")
-        with pytest.raises(
-            HarborTaskError, match="the .dockerignore line 'Dockerfile' excludes more than the overlay's"
-        ):
-            load_task(folder)
-
-    @pytest.mark.parametrize("pattern", ["docs/secret.txt", "!docs/a.txt", "*", "docs/**/x.txt"])
-    def test_overlay_copy_refuses_a_dockerignore_that_would_copy_less_than_the_upload(self, tmp_path, pattern):
-        (tmp_path / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
-        folder = self.write_copy_task(tmp_path, dockerignore=f"*.pyc\n{pattern}\n")
-        with pytest.raises(HarborTaskError, match=f"the .dockerignore line {re.escape(repr(pattern))} excludes more"):
+        folder = self.write_copy_task(tmp_path, dockerignore="*.pyc\n")
+        with pytest.raises(HarborTaskError, match=r"needs a build \(COPY with a .dockerignore"):
             load_task(folder)
 
     def test_a_copy_the_overlay_cannot_reproduce_runs_the_recorded_build(self, tmp_path):
@@ -637,7 +625,7 @@ class TestLoadTask:
 
         (tmp_path / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
         folder = self.write_copy_task(tmp_path, dockerignore="docs/secret.txt\n")
-        with pytest.raises(HarborTaskError, match=r"needs a build \(the .dockerignore line 'docs/secret.txt'"):
+        with pytest.raises(HarborTaskError, match=r"needs a build \(COPY with a .dockerignore"):
             load_task(folder)
         built = "registry.example/ds-t:abc"
         (tmp_path / BUILT_IMAGES_FILE).write_text(

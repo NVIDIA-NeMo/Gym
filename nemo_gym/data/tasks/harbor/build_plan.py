@@ -101,22 +101,18 @@ def detect_tool(repository: str | None = None) -> str | None:
 
 
 def needs_build(
-    dockerfile_text: str,
-    image_configs: dict[str, Any] | None = None,
-    *,
-    allow_copy: bool = False,
-    context: Path | None = None,
+    dockerfile_text: str, image_configs: dict[str, Any] | None = None, *, copy_context: Path | None = None
 ) -> bool:
     """Whether a Dockerfile is outside what pull and overlay mode can run.
 
     A file whose instructions can only be resolved against its base image's configuration is
     resolved against the record in ``image_configs`` (``compose-images.json``, as prepare records
     it before planning builds). Without a record the file is classed as a build, so a context is
-    never left unbuilt because the base image was unknown. With ``context`` (the Dockerfile's folder), a
-    ``COPY`` the overlay cannot reproduce (:func:`copy_sources_need_build`) is a build too, as the loader sees it.
+    never left unbuilt because the base image was unknown. ``copy_context`` (the Dockerfile's folder, for a
+    dataset with ``overlay_copy``) admits ``COPY`` lines the overlay can reproduce (:func:`copy_sources_need_build`).
     """
     try:
-        parsed = parse_dockerfile(dockerfile_text, allow_copy=allow_copy)
+        parsed = parse_dockerfile(dockerfile_text, allow_copy=copy_context is not None)
     except DockerfileNeedsBuild:
         return True
     try:
@@ -131,7 +127,7 @@ def needs_build(
             resolved = resolve_dockerfile(parsed, BaseImageConfig.from_record(record))
         except (DockerfileNeedsBuild, ImageConfigRequired):
             return True
-    return context is not None and copy_sources_need_build(context, resolved.runs) is not None
+    return copy_context is not None and copy_sources_need_build(copy_context, resolved.runs) is not None
 
 
 @dataclass(frozen=True)
@@ -321,7 +317,7 @@ def plan_builds(
             (force and config.environment.docker_image)
             or (
                 not config.environment.docker_image
-                and needs_build(text, image_configs, allow_copy=dataset.overlay_copy, context=context)
+                and needs_build(text, image_configs, copy_context=context if dataset.overlay_copy else None)
             )
         ):
             planned.append(MAIN_SERVICE)

@@ -160,20 +160,12 @@ class OverlayRun:
 
 @dataclass(frozen=True)
 class OverlayCopy:
-    """One ``COPY`` line: build-context files to place in the sandbox, as ``docker build`` places them.
-
-    ``sources`` are relative to the build context (``environment/``), normalised, ``"."`` for the context
-    itself. ``destination`` is absolute; ``into_directory`` is Docker's rule for it: with more than one source
-    or a trailing ``/`` the sources land inside it, otherwise a single file source becomes it (unless it is a
-    directory already). A directory source contributes its contents, not itself. Files arrive owned by root,
-    whatever ``USER`` is in effect, as Docker copies them; ``user`` is always ``None`` so a copy can sit among
-    :class:`OverlayRun` steps.
-    """
+    """One ``COPY`` line. ``sources`` are normalised paths in the build context (``"."`` for all of it);
+    ``into_directory`` means the sources land inside ``destination`` (several sources or a trailing ``/``)."""
 
     sources: tuple[str, ...]
     destination: str
     into_directory: bool = False
-    user: None = None
 
     @property
     def command(self) -> str:

@@ -357,42 +357,18 @@ def _build_required(dockerfile: Path, reason: Exception, root: Path) -> HarborTa
     )
 
 
-def _dockerignore_excess(context: Path, copies: list[OverlayCopy]) -> str | None:
-    """The first ``.dockerignore`` line that leaves out more than the overlay's upload does, or ``None``.
-
-    The upload skips the names the task digest skips (:func:`nemo_gym.data.tasks.harbor.digest.is_ignored`) and
-    applies no ``.dockerignore``. So the file is accepted when every line names only those, or the build files
-    ``Dockerfile`` and ``.dockerignore`` while no ``COPY`` source is the context itself or that file. A negation
-    or any other pattern means the build would have copied less than the upload does.
-    """
-    sources = {source for step in copies for source in step.sources}
-    for line in (context / ".dockerignore").read_text().splitlines():
-        line = line.strip().rstrip("/")
-        if not line or line.startswith("#") or is_ignored(line):
-            continue
-        if line in ("Dockerfile", ".dockerignore") and not sources & {".", line}:
-            continue
-        return line
-    return None
-
-
 def copy_sources_need_build(context: Path, overlay: tuple[OverlayRun | OverlayCopy, ...]) -> str | None:
-    """Why an overlay ``COPY`` could not be reproduced without a build, or ``None``: a missing source, a link, a
-    source the task digest skips (:func:`nemo_gym.data.tasks.harbor.digest.is_ignored`), or one that a
-    ``.dockerignore`` would filter (see :func:`_dockerignore_excess`). The loader and the build planner both ask,
-    so a context the overlay cannot copy is planned as a build and loaded from its recorded image."""
+    """Why the overlay cannot reproduce the ``COPY`` lines, or ``None``. The loader and the build planner both ask."""
     copies = [step for step in overlay if isinstance(step, OverlayCopy)]
+    if copies and (context / ".dockerignore").exists():
+        return "COPY with a .dockerignore"
     for step in copies:
         for source in step.sources:
             path = context / source
             if path.is_symlink() or not path.exists():
-                return f"{step.command}: {source!r} is missing from {context} or a link"
+                return f"{step.command}: {source!r} is missing or a link"
             if is_ignored(source):
-                # Docker would copy it, but the task digest skips it: changing it would not change the task.
-                return f"{step.command}: {source!r} is a name the task digest skips, so the overlay would not track it"
-    excess = _dockerignore_excess(context, copies) if copies and (context / ".dockerignore").is_file() else None
-    if excess is not None:
-        return f"the .dockerignore line {excess!r} excludes more than the overlay's upload skips"
+                return f"{step.command}: {source!r} is a name the task digest skips"
     return None
 
 

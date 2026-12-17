@@ -84,12 +84,8 @@ def overlay_workdir_command(workdir: str, user: str | int | None) -> str:
 
 
 def overlay_copy_target_command(step: OverlayCopy, source: str) -> str:
-    """Shell that prints where one file source of a ``COPY`` lands, after making the folder above it.
-
-    Docker puts a file inside the destination when the line copies into a directory (several sources or a
-    trailing ``/``) or the destination is a directory already, and else makes it the destination. The sandbox
-    knows which, so the command asks it.
-    """
+    """Shell that makes the parent folder and prints where a file source lands: inside the destination if it is a
+    directory (Docker's rule), else the destination itself."""
     destination = shlex.quote(step.destination)
     name = shlex.quote(posixpath.basename(source))
     inside = f"mkdir -p {destination} && echo {destination}/{name}"
@@ -189,11 +185,8 @@ class HarborOverlayMixin:
             prepared_workdirs.add(path)
 
         async def copy(step: OverlayCopy, label: str) -> None:
-            """Upload each source of the line from the build context, as root: a directory's contents into the
-            destination, a file where Docker would put it, with its mode. The upload skips what the task digest
-            skips. The remaining build budget bounds each source whole (packing, upload, extraction), as it bounds
-            a RUN line. A transfer command that fails in the sandbox is the task's fault, as a failing RUN line is;
-            a provider that cannot run it raises its own error, and the seed is retried."""
+            """Upload each source within the build budget. A failed transfer is terminal like a failed RUN line;
+            a provider outage raises its own (retryable) error."""
             context = task.path / "environment"
             for source in step.sources:
                 local = context / source
@@ -218,8 +211,7 @@ class HarborOverlayMixin:
             target = await as_root(overlay_copy_target_command(step, source), label, "destination")
             path = (target.stdout or "").strip().splitlines()[-1]
             await sandbox.upload(local, path)
-            # A single-file upload does not keep the mode on every provider (Apptainer writes 0664),
-            # and Docker's COPY keeps it: an executable script must stay executable.
+            # Docker keeps the file mode; some providers (Apptainer) do not.
             mode = stat.S_IMODE(local.stat().st_mode)
             await as_root(f"chmod {mode:o} {shlex.quote(path)}", label, "file mode")
 
