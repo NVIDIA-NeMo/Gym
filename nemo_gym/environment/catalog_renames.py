@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Catalog names that were renamed, each with the catalog name that replaced it.
+"""Catalog names that were renamed, each with the name that replaced it.
 
 A catalog name is a manifest's ``name``: the folder path of its manifest under ``benchmarks/`` or ``environments/``.
 It names a taskset, never the harness that runs it, so a config that only changes the harness is a run preset of its
@@ -14,6 +14,9 @@ with the same warning, when the old name selects that config or none at all. An 
 
 Every old name here was a benchmark's, so an environment name is never renamed: ``--environment bird_interact`` selects
 an environment of that name.
+
+Renamed tasksets are in ``nemo_gym.data.taskset_renames``, below this package, so that dataset collation
+can accept rows prepared under an old taskset.
 """
 
 RENAMED_CATALOG_NAMES: dict[str, str] = {
