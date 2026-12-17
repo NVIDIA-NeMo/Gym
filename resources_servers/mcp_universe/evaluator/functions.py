@@ -7,6 +7,7 @@
 """
 Evaluation functions and operators.
 """
+
 # pylint: disable=unused-argument
 import json
 from typing import Any, Callable, List
@@ -22,6 +23,7 @@ class FunctionResult(BaseModel):
     """
     The class for function output results.
     """
+
     result: Any
 
 
@@ -58,6 +60,7 @@ def compare_func(name: str):
 ##################################################################################
 # Functions for evaluation
 ##################################################################################
+
 
 @eval_func(name="json")
 async def json_decode(x: Any, *args, **kwargs) -> Any:
@@ -128,6 +131,7 @@ async def to_list(x: Any, *args, **kwargs) -> Any:
 ##################################################################################
 # Functions for comparison
 ##################################################################################
+
 
 @compare_func(name="=")
 async def equal(a: Any, b: Any, *args, **kwargs) -> (bool, str):

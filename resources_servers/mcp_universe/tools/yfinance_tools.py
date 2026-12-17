@@ -46,9 +46,7 @@ class RecommendationType(str, Enum):
     upgrades_downgrades = "upgrades_downgrades"
 
 
-async def get_historical_stock_prices(
-    ticker: str, start_date: str, end_date: str, interval: str = "1d"
-) -> str:
+async def get_historical_stock_prices(ticker: str, start_date: str, end_date: str, interval: str = "1d") -> str:
     """Get historical stock prices for a given ticker symbol from yahoo finance."""
     company = yf.Ticker(ticker)
     try:
