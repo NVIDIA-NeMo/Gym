@@ -40,6 +40,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any, ClassVar
 
+from nemo_gym.core.run_session_secrets import without_run_session_secrets
 from nemo_gym.sandbox.providers.base import (
     SandboxCapabilities,
     SandboxCreateError,
@@ -345,7 +346,8 @@ class EnrootProvider:
             Path(directory).mkdir(parents=True, exist_ok=True, mode=0o700)
 
         self._enroot_env = {
-            **os.environ,
+            # Without the run's secrets and token, whatever enroot passes on into the container.
+            **without_run_session_secrets(os.environ),
             "ENROOT_DATA_PATH": data_path,
             "ENROOT_CACHE_PATH": cache_path,
             "ENROOT_RUNTIME_PATH": runtime_path,

@@ -29,6 +29,7 @@ from nemo_gym.core import (
 )
 from nemo_gym.sandbox import SandboxStatus
 from nemo_gym.trajectory import NG_AGENT_SANDBOX_OBSERVATION_KEY, SandboxObservation
+from responses_api_agents.opencode_agent.app import _CACHED_DATE_PLUGIN as CACHED_DATE_PLUGIN
 from responses_api_agents.opencode_agent.continuation import classify_opencode_run
 from responses_api_agents.opencode_agent.snapshot import snapshot
 from responses_api_agents.opencode_agent.tests.test_sandbox_sessions import (  # noqa: F401
@@ -596,6 +597,73 @@ def test_timeout_opencode_error_overrides_partial_assistant(previous, assistant,
         assert outcome.status == "failed" and outcome.error_type == "server_error" and outcome.error
     else:
         assert outcome.status == "incomplete" and outcome.error_type == "timeout"
+
+
+def _compacted_after_overflow(*, last_finish="stop", summary=True, message_error=None):
+    """OpenCode 1's export after a refused overflow call, its compaction summary, and the next reply."""
+    done = {"completed": 1}
+    return {
+        "messages": [
+            {"info": {"role": "user"}, "parts": []},
+            {
+                "info": {"role": "assistant", "time": done, **({"error": message_error} if message_error else {})},
+                "parts": [],
+            },
+            {"info": {"role": "user"}, "parts": [{"type": "compaction"}]},
+            {"info": {"role": "assistant", "summary": summary, "finish": "stop", "time": done}, "parts": []},
+            {"info": {"role": "user"}, "parts": []},
+            {"info": {"role": "assistant", "finish": last_finish, "time": done}, "parts": []},
+        ]
+    }
+
+
+_OVERFLOW_EVENT = json.dumps({"type": "error", "error": {"name": "ContextOverflowError", "data": {}}})
+
+
+@pytest.mark.parametrize("continuation", [False, True])
+def test_context_overflow_recovered_by_compaction_completes(continuation):
+    # OpenCode exits 1 once it emitted an error event, even after its compaction recovered the session.
+    outcome = classify_opencode_run(
+        _compacted_after_overflow(),
+        cleanup={"return_code": 1, "error": None, "timed_out": False, "cleanup_confirmed": True},
+        previous_session_id=None,
+        session_id="opencode-session",
+        stdout=_OVERFLOW_EVENT,
+        continuation=continuation,
+    )
+    assert outcome.status == "completed"
+
+
+@pytest.mark.parametrize(
+    "export,stdout,return_code",
+    [
+        # No compaction summary, or the summary is the last message: nothing recovered.
+        (_compacted_after_overflow(summary=None), _OVERFLOW_EVENT, 1),
+        ({"messages": _compacted_after_overflow()["messages"][:4]}, _OVERFLOW_EVENT, 1),
+        # The reply after the summary did not finish.
+        (_compacted_after_overflow(last_finish="length"), _OVERFLOW_EVENT, 1),
+        # Another error event, an error on a message, or no error event at all.
+        (
+            _compacted_after_overflow(),
+            _OVERFLOW_EVENT + "\n" + json.dumps({"type": "error", "error": {"name": "APIError"}}),
+            1,
+        ),
+        (_compacted_after_overflow(message_error={"name": "APIError"}), _OVERFLOW_EVENT, 1),
+        (_compacted_after_overflow(), "", 1),
+        # Another exit code.
+        (_compacted_after_overflow(), _OVERFLOW_EVENT, 2),
+    ],
+)
+def test_exit_code_still_fails_runs_compaction_did_not_recover(export, stdout, return_code):
+    outcome = classify_opencode_run(
+        export,
+        cleanup={"return_code": return_code, "error": None, "timed_out": False, "cleanup_confirmed": True},
+        previous_session_id=None,
+        session_id="opencode-session",
+        stdout=stdout,
+        continuation=False,
+    )
+    assert outcome.status != "completed"
 
 
 def test_single_turn_timeout_keeps_existing_opencode_error_classification():
@@ -1318,6 +1386,24 @@ def test_continuation_keeps_declaring_image_input_once_a_prompt_has_images(setup
         for payload in payloads
     ]
     assert ["modalities" in model for model in models] == declared
+
+
+def test_every_activation_loads_the_cached_date_plugin_from_the_session_root(setup, tmp_path):
+    """The plugin saves the session's first date beside itself, so every activation must load the one copy."""
+    agent, sandbox = setup
+    agent.config.cache_prompt_date = True
+    payloads = install_artifact_runner(sandbox, tmp_path)
+    with TestClient(agent.setup_webserver()) as client:
+        request = start(client)
+        assert activate(client, 1).status_code == 200
+        assert activate(client, 2).status_code == 200
+        close(client, request)
+    directories = [Path(payload["directory"]) for payload in payloads]
+    assert len(set(directories)) == 2 and {directory.parent for directory in directories} == {directories[0].parent}
+    plugin = directories[0].parent / CACHED_DATE_PLUGIN
+    for payload in payloads:
+        assert plugin.as_uri() in json.loads(payload["env"]["OPENCODE_CONFIG_CONTENT"])["plugin"]
+    assert sandbox.files[str(plugin)] == (Path(__file__).parents[1] / CACHED_DATE_PLUGIN).read_text()
 
 
 def test_continuation_decodes_each_activation_image_once(setup, tmp_path, monkeypatch):

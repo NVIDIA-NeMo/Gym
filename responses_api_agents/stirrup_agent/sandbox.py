@@ -30,7 +30,7 @@ RUNTIME_DIR = RUNTIME.directory
 SANDBOX_PYTHON = RUNTIME.python
 _PACKAGE_DIR = f"{RUNTIME_DIR}/harness/responses_api_agents/stirrup_agent"
 # The runner and the modules it imports; the rest of this package needs Gym, which the sandbox lacks.
-HARNESS_FILES = ("nemo_agent.py", "nemo_client.py", "stirrup_utils.py", "sandbox_runner.py")
+HARNESS_FILES = ("nemo_agent.py", "nemo_client.py", "stirrup_utils.py", "web_tools.py", "sandbox_runner.py")
 
 
 def _stopped_without_output(resources_cookies: dict[str, str]) -> dict[str, Any]:

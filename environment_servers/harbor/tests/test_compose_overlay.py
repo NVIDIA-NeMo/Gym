@@ -32,6 +32,7 @@ from environment_servers.harbor.tests.conftest import (
 )
 from environment_servers.harbor.tests.test_app import COMPOSE_TOML, StubProvider
 from environment_servers.harbor.tests.test_multi_turn import MCP_TOML, THREE_STEPS, multi_turn_server
+from nemo_gym.agents import ModelSidecarConfig
 from nemo_gym.data.tasks.harbor import (
     RECORD_VERSION,
     HarborComposeOverlay,
@@ -41,6 +42,7 @@ from nemo_gym.data.tasks.harbor import (
     materialize_task,
     record_compose_images,
 )
+from nemo_gym.sandbox import AsyncSandbox
 
 
 # A memory stack the way the memory team ships one: a standalone file with host ports and a global network name,
@@ -183,6 +185,70 @@ def entrypoint_exec_of(sandbox: FakeSandbox) -> dict:
         r for r in sandbox.execs if r["command"].startswith("sh ") and r["command"].split()[1].endswith("/run.sh")
     ]
     return record
+
+
+@pytest.mark.parametrize("compose_task", [False, True])
+async def test_model_sidecar_is_lent_only_with_the_task_sandbox(tmp_path, monkeypatch, compose_task):
+    from nemo_gym.sandbox.adapters import docker_compose
+
+    class ModelSidecarProvider(DirectoryProvider):
+        async def serialize_handle(self, handle, *, scope=None):
+            return {"sandbox_id": handle.sandbox_id}
+
+        async def connect(self, descriptor):
+            return self.handles[descriptor["sandbox_id"]]
+
+        async def create(self, spec):
+            handle = await super().create(spec)
+            self.handles[handle.sandbox_id] = handle
+            return handle
+
+        def sidecar_host(self, handle, sidecar):
+            return sidecar
+
+        async def upload_sidecar_file(self, handle, sidecar, source_path, target_path):
+            raise AssertionError("Harbor should leave model setup to the agent")
+
+        async def download_sidecar_file(self, handle, sidecar, source_path, target_path):
+            raise AssertionError("Harbor should leave model setup to the agent")
+
+        async def sidecar_exec(self, handle, sidecar, argv, *, timeout_s, on_stdout=None):
+            raise AssertionError("Harbor should leave model setup to the agent")
+
+    config = ModelSidecarConfig(image="test/gym:sidecar", upstream_base_url="https://inference.invalid/v1")
+    if compose_task:
+        server, task, main, *_ = overlay_server(
+            tmp_path, monkeypatch, overlay=volume_free_overlay(tmp_path), model_sidecar=config
+        )
+        write_image_config(
+            task.path.parent, "org/memory:1", Cmd=["memory-server"], Healthcheck={"Test": ["CMD", "true"]}
+        )
+    else:
+        server, task, main, _ = make_server(tmp_path, monkeypatch, model_sidecar=config)
+    provider = ModelSidecarProvider(task, main)
+    provider.handles = {}
+    monkeypatch.setattr(harbor_sandboxes, "get_global_config_dict", lambda: {"sandbox": {"opensandbox": {}}})
+    monkeypatch.setattr(docker_compose, "create_provider", lambda config: provider)
+    monkeypatch.setattr(harbor_sandboxes, "AsyncSandbox", lambda config: AsyncSandbox(provider))
+
+    if compose_task:
+        owner = await harbor_app.HarborEnvironmentServer._create_compose(server, task, "rollout")
+        sandbox = owner.services["main"]
+    else:
+        owner = sandbox = await harbor_app.HarborEnvironmentServer._create_sandbox(
+            server, task, task.workdir, episode_key="rollout"
+        )
+    try:
+        assert main_spec_of(provider, task).sidecars == tuple(config.sidecars())
+        assert all(not spec.sidecars for spec in provider.created if spec.image != task.image)
+        assert not server._sandbox_spec(task, None, role="verifier").sidecars
+        borrowed = await AsyncSandbox.connect(await sandbox.serialize(), provider=provider, owns_provider=False)
+        try:
+            assert borrowed.sidecar(config.name).url() == f"http://{config.name}:{config.port}"
+        finally:
+            await borrowed.disconnect()
+    finally:
+        await owner.stop()
 
 
 class TestGroup:
@@ -1011,9 +1077,7 @@ class TestMcpGrants:
                 {"name": "memory", "transport": "sse", "url": "http://memory:9000/sse"},
             ]
         )
-        server, task, sandbox, _, _ = overlay_server(
-            tmp_path, monkeypatch, toml=TASK_TOML + MCP_TOML, overlay=overlay, task_mcp_grants="optional"
-        )
+        server, task, sandbox, _, _ = overlay_server(tmp_path, monkeypatch, toml=TASK_TOML + MCP_TOML, overlay=overlay)
 
         response = await run_episode(server, task)
 
@@ -1026,10 +1090,11 @@ class TestMcpGrants:
             ("memory", "sse", "http://memory:9000/sse"),
         ]
         (seed,) = server.server_client.seed_bodies()
-        # One grant list: the task's streamable-http entry and the overlay's; the sse entry cannot be granted.
-        assert [(a["name"], a["connection"]["url"]) for a in seed["tool_accesses"]] == [
-            ("user-server", "http://user-server:8000/mcp"),
-            ("legacy", "http://legacy:9000/mcp"),
+        # One grant list, every grant required: the task's streamable-http entry and the overlay's; the sse entry
+        # cannot be granted.
+        assert [(a["name"], a["required"], a["connection"]["url"]) for a in seed["tool_accesses"]] == [
+            ("user-server", True, "http://user-server:8000/mcp"),
+            ("legacy", True, "http://legacy:9000/mcp"),
         ]
 
     async def test_an_overlay_entry_that_cannot_be_granted_is_warned_about_once_per_run(
@@ -1041,9 +1106,7 @@ class TestMcpGrants:
         overlay = HarborComposeOverlay(
             mcp_servers=[{"name": "redis-memory", "transport": "sse", "url": "http://mcp:9000/sse"}]
         )
-        server, task, sandbox, _, _ = overlay_server(
-            tmp_path, monkeypatch, toml=TASK_TOML + MCP_TOML, overlay=overlay, task_mcp_grants="optional"
-        )
+        server, task, sandbox, _, _ = overlay_server(tmp_path, monkeypatch, toml=TASK_TOML + MCP_TOML, overlay=overlay)
         caplog.set_level("WARNING", logger="environment_servers.harbor.app")
 
         for rollout in ("r1", "r2", "r3"):
@@ -1067,56 +1130,70 @@ class TestMcpGrants:
         writes = [c["command"] for c in sandbox.execs if "/tmp/.nemo-gym/task.json" in c["command"]]
         assert len(writes) == 3 and all("http://mcp:9000/sse" in w and "http://legacy:9000/sse" in w for w in writes)
 
-    async def test_an_overlay_only_sse_entry_is_refused_under_required_grants(self, tmp_path, monkeypatch):
-        """The grant and the refusal read the same merged list: a job-level `sse` entry cannot be granted, so a
-        harness that reads no task.json is refused naming it even when `task_mcp_grants: required` granted every
-        streamable-http server, and an overlay-only streamable-http entry granted as required lets the task run."""
+    async def test_an_overlay_entry_the_grant_schema_rejects_is_warned_about_once_per_run_and_left_ungranted(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """A job-level `streamable-http` entry whose URL has no scheme cannot be granted, like an `sse` one: one warning
+        per run with the schema's reason, no grant, and the harness that reads task.json still takes the task."""
+        overlay = HarborComposeOverlay(
+            mcp_servers=[{"name": "memory", "transport": "streamable-http", "url": "memory:9000/mcp"}]
+        )
+        server, task, sandbox, _, _ = overlay_server(tmp_path, monkeypatch, overlay=overlay)
+        caplog.set_level("WARNING", logger="environment_servers.harbor.app")
+
+        for rollout in ("r1", "r2"):
+            assert (await run_episode(server, task, rollout=rollout)).failure is None
+
+        (warning,) = [r.getMessage() for r in caplog.records if "cannot be granted" in r.getMessage()]
+        assert warning.startswith(
+            "compose_overlay: MCP server 'memory' (streamable-http) cannot be granted; the tool grant schema rejects it ("
+        )
+        assert "url: URL scheme should be 'http' or 'https'" in warning
+        assert warning.endswith("; it reaches the harness in /tmp/.nemo-gym/task.json (said once per run)")
+        assert [seed["tool_accesses"] for seed in server.server_client.seed_bodies()] == [[], []]
+        writes = [c["command"] for c in sandbox.execs if "/tmp/.nemo-gym/task.json" in c["command"]]
+        assert len(writes) == 2 and all("memory:9000/mcp" in w for w in writes)
+
+    async def test_overlay_entries_alone_make_the_task_one_with_tools(self, tmp_path, monkeypatch):
+        """An overlay entry counts as the task's own: with only an `sse` one, a harness that cannot read task.json is
+        refused exactly as for a task's own entry, and one that declares support gets it there."""
         overlay = HarborComposeOverlay(
             mcp_servers=[{"name": "redis-memory", "transport": "sse", "url": "http://mcp:9000/sse"}]
         )
-        server, task, sandbox, _, _ = overlay_server(
-            tmp_path, monkeypatch, overlay=overlay, task_mcp_grants="required"
-        )
+        server, task, sandbox, _, _ = overlay_server(tmp_path, monkeypatch, overlay=overlay)
         assert not task.config.environment.mcp_servers
         server.server_client.supports_task_tool_context = False
 
         response = await run_episode(server, task)
 
-        failure = response.failure
-        assert response.result is None and failure.stage == "agent" and failure.terminal
-        assert "MCP server 'redis-memory'" in failure.failure_reason
-        assert "task_mcp_grants: required" not in failure.failure_reason
-        assert not any("test.sh" in call["command"] for call in sandbox.execs)
+        # A harness that cannot drive MCP servers is refused, exactly as for a task's own entries: the grant and the
+        # refusal read the same merged list, so the job-level entry that cannot be granted is the one named.
+        assert response.result is None and response.failure.stage == "agent" and response.failure.terminal
+        assert "declares MCP servers or a skills directory" in response.failure.failure_reason
+        assert "MCP server 'redis-memory'" in response.failure.failure_reason
+        assert "task_mcp_grants" not in response.failure.failure_reason
+        server.server_client.supports_task_tool_context = True
+        response = await run_episode(server, task, rollout="r2")
+        assert response.failure is None
+        context_write = next(c for c in sandbox.execs if "/tmp/.nemo-gym/task.json" in c["command"])
+        assert "http://mcp:9000/sse" in context_write["command"]
 
-        (tmp_path / "ok").mkdir()
-        granted = overlay_server(
-            tmp_path / "ok",
-            monkeypatch,
-            overlay=memory_overlay(tmp_path / "ok", files=False),
-            task_mcp_grants="required",
-        )
-        server2, task2, _, _, _ = granted
-        server2.server_client.supports_task_tool_context = False
-        response = await run_episode(server2, task2, rollout="r2")
-        assert response.failure is None, response.failure
-        (seed,) = server2.server_client.seed_bodies()
-        assert [(a["name"], a["required"]) for a in seed["tool_accesses"]] == [("memory", True)]
-
-    async def test_overlay_entries_alone_make_the_task_one_with_tools(self, tmp_path, monkeypatch):
+    async def test_a_streamable_http_overlay_entry_is_granted_to_any_harness(self, tmp_path, monkeypatch):
+        """The overlay's entries are granted with the task's, as required, whether or not the harness reads task.json."""
         server, task, sandbox, _, _ = overlay_server(
             tmp_path, monkeypatch, overlay=memory_overlay(tmp_path, files=False)
         )
         assert not task.config.environment.mcp_servers
-        server.server_client.supports_task_tool_context = False
 
-        response = await run_episode(server, task)
+        for rollout, supports in (("r1", True), ("r2", False)):
+            server.server_client.supports_task_tool_context = supports
+            response = await run_episode(server, task, rollout=rollout)
+            assert response.failure is None, response.failure
 
-        # A harness that cannot drive MCP servers is refused, exactly as for a task's own entries.
-        assert response.result is None and response.failure.stage == "agent" and response.failure.terminal
-        assert "declares MCP servers or a skills directory" in response.failure.failure_reason
-        server.server_client.supports_task_tool_context = True
-        response = await run_episode(server, task, rollout="r2")
-        assert response.failure is None
+        assert [
+            [(a["name"], a["required"], a["connection"]["url"]) for a in seed["tool_accesses"]]
+            for seed in server.server_client.seed_bodies()
+        ] == [[("memory", True, "http://memory:9000/mcp")]] * 2
         context_write = next(c for c in sandbox.execs if "/tmp/.nemo-gym/task.json" in c["command"])
         assert "http://memory:9000/mcp" in context_write["command"]
 

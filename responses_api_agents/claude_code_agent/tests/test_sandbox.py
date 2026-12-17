@@ -53,6 +53,7 @@ def seed(*, borrowed=True, workdir="/app"):
 
 
 def agent(**kwargs):
+    kwargs.setdefault("anthropic_api_key", "test-key")  # pragma: allowlist secret
     return app.ClaudeCodeAgent(
         config=app.ClaudeCodeAgentConfig(
             name="claude", host="127.0.0.1", port=8080, entrypoint="app.py", claude_code_version="2.1.108", **kwargs
@@ -254,6 +255,23 @@ async def test_unusable_network_access_is_rejected_before_connecting(monkeypatch
     constructor.connect.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("borrowed", [True, False])
+async def test_direct_api_without_a_key_is_rejected_before_connecting(monkeypatch, borrowed):
+    # No model_server, no anthropic_base_url and no key: every episode would fail auth and still be scored.
+    constructor = MagicMock()
+    constructor.connect = AsyncMock()
+    monkeypatch.setattr(app, "AsyncSandbox", constructor)
+    create_provider = MagicMock()
+    monkeypatch.setattr(app, "create_provider", create_provider)
+    instance = agent(sandbox_provider="sandbox", sandbox_config={"workdir": "/app"}, anthropic_api_key="")
+    with pytest.raises(AgentSeedRejectedError, match="anthropic_api_key"):
+        await instance._seed_agent_session_state(seed(borrowed=borrowed))
+    create_provider.assert_not_called()
+    constructor.assert_not_called()
+    constructor.connect.assert_not_awaited()
+
+
 @pytest.mark.parametrize(
     ("env", "rejected"),
     [
@@ -380,6 +398,7 @@ async def test_native_events_outcome_and_shared_command_options(monkeypatch, tim
             workdir="/app",
             cleanup={"timed_out": timed_out, "return_code": code, "cleanup_confirmed": True},
             artifacts=None,
+            expired=False,
         ),
     )
     execute = AsyncMock(return_value=adapter.ClaudeCodeArtifacts(raw))
@@ -405,6 +424,8 @@ async def test_native_events_outcome_and_shared_command_options(monkeypatch, tim
         "harness_execution": "sandbox",
         "claude_code_version": "2.1.108",
         "agent_timeout_sec": str(float(instance.config.timeout)),
+        # Only the run its deadline stopped names a limit.
+        **({AGENT_OUTCOME_METADATA_KEY: '{"failure_kind":"agent_timeout"}'} if timed_out else {}),
     }
     assert "model_call_ownership_unavailable" in [gap.code for gap in state.observations.gaps]
 
@@ -694,6 +715,7 @@ async def test_cancelled_activation_reports_sandbox_outcome(monkeypatch, timed_o
             workdir="/app",
             artifacts=adapter.ClaudeCodeArtifacts(""),
             cleanup={"timed_out": timed_out, "return_code": 143},
+            expired=False,
         ),
     )
     monkeypatch.setattr(adapter.ClaudeCodeSandboxSession, "execute", AsyncMock(side_effect=asyncio.CancelledError()))
