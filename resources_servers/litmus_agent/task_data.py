@@ -17,7 +17,7 @@ class TaskData(BaseModel):
 
     task_id: Optional[str] = Field(
         default=None,
-        description="Stable upstream task identifier, when the benchmark provides one (Litmus-Bench: `metadata.uuid`).",
+        description="Stable upstream task identifier, when the benchmark provides one.",
         json_schema_extra={"consumed_by": ["provenance"]},
     )
     expected_answer: Union[str, float, int] = Field(

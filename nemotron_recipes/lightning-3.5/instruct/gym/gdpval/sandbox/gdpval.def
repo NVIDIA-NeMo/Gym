@@ -281,12 +281,19 @@ From: debian:trixie
     else
         grep -E '^[A-Za-z0-9]' "$REQ" > "$EFFECTIVE"
     fi
+    # Replace the snapshot's serializer; retain the published manifest for provenance.
+    grep '^orjson==' "$EFFECTIVE" >> "$EXCLUDED"
+    sed '/^orjson==/d' "$EFFECTIVE" > /tmp/gdpval_requirements.txt
+    mv /tmp/gdpval_requirements.txt "$EFFECTIVE"
+    printf '%s\n' 'meteorjson==3.13.0' 'meteorjson-orjson==0.1.0' >> "$EFFECTIVE"
     echo "[gdpval.def] installing $(wc -l < "$EFFECTIVE") pins on $ARCH"
 
     # This MUST fully succeed: a pin that will not install means this sif is not
     # the advertised sandbox, and shipping it anyway would silently invalidate
     # every rollout run in it.
-    $PIP -r "$EFFECTIVE"
+    # The snapshot pins the full closure; prevent transitive upstream orjson installs.
+    $PIP --no-deps -r "$EFFECTIVE"
+    python /opt/gdpval/verify_gdpval_sandbox.py --dependencies-only
 
     # Fail loud if the pinned install did not land what the prompt advertises.
     # Import names differ from distribution names, hence the explicit mapping.
