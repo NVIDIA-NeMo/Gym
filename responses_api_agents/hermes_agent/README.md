@@ -152,7 +152,9 @@ stitched reply Hermes writes.
 The usage of a response counts every model call of the run: the root agent's, its context compression calls, and
 the calls of the agents its `delegate_task` calls start, which Hermes counts on each delegated agent and not on the
 root. When a delegated agent's count cannot be read, that count is reported as unknown and the worker records the
-gap `delegated_usage_unavailable`.
+gap `delegated_usage_unavailable`. Hermes leaves a model call out of its own counts when it discards the reply, as
+it does with one cut at the output limit, whether it then retries the call, continues the reply or ends the turn.
+The worker adds the usage of such a call, so the total matches the calls the Model Server served.
 
 Hermes retries a model call it dropped at its stale timeout, so a run can complete after one. The worker records
 each dropped call, and the response's failure report carries it as an observed harness failure

@@ -88,6 +88,21 @@ def _continuation_start(compacted: list[tuple[Any, tuple[Any, ...]]], messages: 
     return 0, False
 
 
+def _response_usage(response: Any) -> dict[str, int]:
+    """The token counts a model response reports, by exported result field; a count it leaves out is absent."""
+
+    def read(source: Any, key: str) -> Any:
+        return source.get(key) if isinstance(source, dict) else getattr(source, key, None)
+
+    usage = read(response, "usage")
+    if usage is None:
+        return {}
+    counts = {field: read(usage, field) for field in _USAGE_TOTAL_FIELDS}
+    for details, key, field in _USAGE_DETAIL_FIELDS:
+        counts[field] = read(read(usage, details), key)
+    return {field: count for field, count in counts.items() if type(count) is int and count >= 0}
+
+
 def _install_summary_capture(compressor: Any) -> None:
     # The pinned compressor calls this module-level function, including for
     # delegated agents. ContextVar keeps overlapping invocations separate.
@@ -151,6 +166,13 @@ class SandboxHermesObserver:
         self._history: dict[str, tuple[list[dict[str, Any]], list[tuple[Any, tuple[Any, ...]]]]] = {}
         self._summary_usage_unknown = False
         self._summary_details_unknown = False
+        # Hermes adds a model response's usage to its session counters when it accepts the response, before the
+        # agent's next model call. It never adds one it discards, such as a response cut at the output limit. Per
+        # invocation: the agent; the usage of its latest response with Hermes' own counts when it arrived, which
+        # show at the next call whether Hermes counted it; and what the observer added to the counters itself.
+        self._agents: dict[str, Any] = {}
+        self._latest_usage: dict[str, tuple[dict[str, int], dict[str, int]]] = {}
+        self._added_usage: dict[str, dict[str, int]] = {}
         self._gaps: list[dict[str, Any]] = []
         # Model calls Hermes dropped at its stale timeout, and per invocation how many it dropped in a row.
         self._model_call_timeouts: list[dict[str, Any]] = []
@@ -194,6 +216,8 @@ class SandboxHermesObserver:
 
     def _instrument(self, agent: Any, invocation_id: str, *, wrap_conversation: bool) -> None:
         agent._gym_invocation_id = invocation_id
+        with self._lock:
+            self._agents[invocation_id] = agent
         agent._gym_on_iteration_limit_reached = self.on_iteration_limit_reached
         self._chain_callback(agent, "tool_start_callback", self._tool_started, invocation_id)
         self._chain_callback(agent, "tool_complete_callback", self._tool_completed, invocation_id)
@@ -252,6 +276,10 @@ class SandboxHermesObserver:
         def call(*args: Any, **kwargs: Any) -> Any:
             # Observation failures must not prevent the underlying model request.
             try:
+                self._count_uncounted_usage(invocation_id)
+            except Exception as error:
+                self._gap("hermes_observer_error", invocation_id, f"model_usage:{type(error).__name__}")
+            try:
                 # The SDK preserves this on HTTP retries, including attempts without a response ID.
                 api_kwargs = dict(args[0] if args else kwargs["api_kwargs"])
                 api_kwargs["extra_headers"] = {
@@ -285,6 +313,10 @@ class SandboxHermesObserver:
                             response_ids.append(response_id)
                 else:
                     self._gap("model_response_id_unavailable", invocation_id)
+                usage, counts = _response_usage(response), self._hermes_counts(invocation_id)
+                if usage and counts is not None:
+                    with self._lock:
+                        self._latest_usage[invocation_id] = (usage, counts)
             except Exception as error:
                 self._gap("hermes_observer_error", invocation_id, f"model_response:{type(error).__name__}")
             return response
@@ -343,18 +375,10 @@ class SandboxHermesObserver:
                 usage = response.usage
                 if usage is not None:
                     for field in _USAGE_TOTAL_FIELDS:
-                        value = getattr(usage, field, None)
-                        target = SESSION_TOKEN_COUNTERS[field]
-                        current = getattr(agent, target, None)
-                        if type(value) is int and type(current) is int:
-                            setattr(agent, target, current + value)
+                        self._add_usage(invocation_id, field, getattr(usage, field, None))
                     for details, key, field in _USAGE_DETAIL_FIELDS:
                         value = getattr(getattr(usage, details, None), key, None)
-                        target = SESSION_TOKEN_COUNTERS[field]
-                        current = getattr(agent, target, None)
-                        if type(value) is int and type(current) is int:
-                            setattr(agent, target, current + value)
-                        else:
+                        if not self._add_usage(invocation_id, field, value):
                             self._summary_details_unknown = True
                             self._gap("compaction_usage_details_unavailable", invocation_id)
                 else:
@@ -458,6 +482,64 @@ class SandboxHermesObserver:
             }
             self._children.append(child)
         self._instrument(child, invocation_id, wrap_conversation=True)
+
+    def _add_usage(self, invocation_id: str, field: str, count: Any) -> bool:
+        """Add a token count to an invocation's Hermes session counter, when both are readable numbers."""
+        agent, counter = self._agents.get(invocation_id), SESSION_TOKEN_COUNTERS[field]
+        current = getattr(agent, counter, None)
+        if type(count) is not int or type(current) is not int:
+            return False
+        setattr(agent, counter, current + count)
+        with self._lock:
+            added = self._added_usage.setdefault(invocation_id, {})
+            added[field] = added.get(field, 0) + count
+        return True
+
+    def _hermes_counts(self, invocation_id: str) -> dict[str, int] | None:
+        """An invocation's session counters without what the observer added: the usage Hermes counted itself."""
+        agent = self._agents.get(invocation_id)
+        with self._lock:
+            added = dict(self._added_usage.get(invocation_id, {}))
+        counts = {}
+        for field, counter in SESSION_TOKEN_COUNTERS.items():
+            current = getattr(agent, counter, None)
+            if type(current) is not int:
+                return None
+            counts[field] = current - added.get(field, 0)
+        return counts
+
+    def _count_uncounted_usage(self, invocation_id: str) -> dict[str, int]:
+        """Add the usage of an invocation's latest model response to its counters if Hermes did not.
+
+        Returns what was added, by exported result field.
+        """
+        with self._lock:
+            latest = self._latest_usage.pop(invocation_id, None)
+        if latest is None:
+            return {}
+        usage, counts_then = latest
+        if self._hermes_counts(invocation_id) != counts_then:
+            return {}
+        return {field: count for field, count in usage.items() if self._add_usage(invocation_id, field, count)}
+
+    def add_uncounted_usage(self, result: dict[str, Any]) -> dict[str, Any]:
+        """Count the model responses Hermes left out of its session counters, so the result covers every model call.
+
+        Hermes counts a response's usage when it accepts the response. It discards a response that was cut at the
+        output limit, whether it then retries the call, continues the reply or ends the turn, and never counts
+        its usage, although the Model Server served the call. Each invocation's counters are completed here, and
+        a count the root agent's result already carries is raised by the same amount.
+        """
+        with self._lock:
+            invocation_ids = list(self._latest_usage)
+        for invocation_id in invocation_ids:
+            added = self._count_uncounted_usage(invocation_id)
+            if invocation_id == "root" and added:
+                result = dict(result)
+                for field, count in added.items():
+                    if type(result.get(field)) is int:
+                        result[field] += count
+        return result
 
     def add_delegated_usage(self, result: dict[str, Any]) -> dict[str, Any]:
         """Add the token counts of delegated agents to the root agent's, so the result covers every model call.

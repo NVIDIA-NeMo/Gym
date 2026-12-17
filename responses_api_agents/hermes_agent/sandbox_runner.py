@@ -191,6 +191,9 @@ def _run(payload: dict[str, Any], session_dir: Path, *, output_path: Path | None
         result["terminal_response_id"] = terminal_response_id
     else:
         result.pop("terminal_response_id", None)
+    # Before the counters are read: Hermes leaves a response it discarded, such as the cut one a turn ends on,
+    # out of them.
+    result = observer.add_uncounted_usage(result)
     for field, counter in SESSION_TOKEN_COUNTERS.items():
         count = getattr(agent, counter, None)
         if field not in result and type(count) is int and count >= 0:

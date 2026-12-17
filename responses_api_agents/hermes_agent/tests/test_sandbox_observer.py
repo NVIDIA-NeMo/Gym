@@ -380,6 +380,137 @@ def test_summary_calls_keep_invocation_identity_and_usage(monkeypatch, usage):
     assert observations["compactions"][0]["summary"] == "Preserve progress."
 
 
+def _reply(response_id: str, prompt: int, completion: int, *, cached: int = 0, reasoning: int = 0) -> dict:
+    return {
+        "id": response_id,
+        "usage": {
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "prompt_tokens_details": {"cached_tokens": cached},
+            "completion_tokens_details": {"reasoning_tokens": reasoning},
+        },
+    }
+
+
+class _CountingAgent(_Agent):
+    """Returns the scripted replies and, like Hermes, counts a reply's usage only when `accept` is called on it."""
+
+    def __init__(self, *replies: dict) -> None:
+        super().__init__()
+        self.replies = list(replies)
+        self.session_prompt_tokens = self.session_completion_tokens = 0
+        self.session_cache_read_tokens = self.session_reasoning_tokens = 0
+
+    def _interruptible_api_call(self, kwargs):
+        return self.replies.pop(0)
+
+    def accept(self, reply: dict) -> None:
+        usage = reply["usage"]
+        self.session_prompt_tokens += usage["prompt_tokens"]
+        self.session_completion_tokens += usage["completion_tokens"]
+        self.session_cache_read_tokens += usage["prompt_tokens_details"]["cached_tokens"]
+        self.session_reasoning_tokens += usage["completion_tokens_details"]["reasoning_tokens"]
+
+    def counts(self) -> tuple[int, int, int, int]:
+        return (
+            self.session_prompt_tokens,
+            self.session_completion_tokens,
+            self.session_cache_read_tokens,
+            self.session_reasoning_tokens,
+        )
+
+
+def test_usage_counts_a_reply_hermes_discarded_before_calling_the_model_again():
+    agent = _CountingAgent(
+        _reply("r1", 100, 10), _reply("r2", 120, 50, cached=40, reasoning=30), _reply("r3", 120, 20)
+    )
+    observer = SandboxHermesObserver().instrument(agent)
+    agent.accept(agent._interruptible_api_call({}))
+    # Cut at the output limit: Hermes discards the reply without counting it and calls the model again.
+    agent._interruptible_api_call({})
+    agent.accept(agent._interruptible_api_call({}))
+
+    assert agent.counts() == (340, 80, 40, 30)
+    # Hermes builds a completed turn's result from its counters, which now hold every call.
+    result = {"prompt_tokens": 340, "completion_tokens": 80}
+    assert observer.add_uncounted_usage(result) == result
+    assert agent.counts() == (340, 80, 40, 30)
+
+
+@pytest.mark.parametrize("result_has_counts", [False, True])
+def test_usage_counts_the_discarded_reply_a_turn_ends_on(result_has_counts):
+    agent = _CountingAgent(_reply("r1", 100, 10), _reply("r2", 120, 50, cached=40, reasoning=30))
+    observer = SandboxHermesObserver().instrument(agent)
+    agent.accept(agent._interruptible_api_call({}))
+    agent._interruptible_api_call({})
+    result = {"completed": False, **({"prompt_tokens": 100, "completion_tokens": 10} if result_has_counts else {})}
+
+    exported = observer.add_uncounted_usage(result)
+
+    # The worker fills a count the result lacks from the counters, and a count it has is raised with them.
+    assert agent.counts() == (220, 60, 40, 30)
+    assert exported == {
+        "completed": False,
+        **({"prompt_tokens": 220, "completion_tokens": 60} if result_has_counts else {}),
+    }
+    # Reading the usage again adds nothing.
+    assert observer.add_uncounted_usage(exported) == exported
+    assert agent.counts() == (220, 60, 40, 30)
+
+
+@pytest.mark.parametrize("counted_by_hermes", [False, True])
+def test_usage_counts_a_reply_once_when_a_compaction_follows_it(counted_by_hermes):
+    from openai.types.chat import ChatCompletion
+
+    from responses_api_agents.hermes_agent.sandbox_observer import _install_summary_capture
+
+    summary = ChatCompletion.model_validate(
+        {
+            "id": "summary-response",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "policy",
+            "choices": [
+                {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "Summary."}}
+            ],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 11, "total_tokens": 511},
+        }
+    )
+    compressor = SimpleNamespace(call_llm=lambda **kwargs: summary)
+    _install_summary_capture(compressor)
+
+    class SummarizingAgent(_CountingAgent):
+        def _compress_context(self, *args, **kwargs):
+            compressor.call_llm(task="compression", messages=[])
+            return super()._compress_context(*args, **kwargs)
+
+    agent = SummarizingAgent(_reply("r1", 100, 10), _reply("r2", 120, 20))
+    observer = SandboxHermesObserver().instrument(agent)
+    reply = agent._interruptible_api_call({})
+    if counted_by_hermes:
+        agent.accept(reply)
+    # The summary call's usage, which the observer adds itself, must not pass for Hermes counting the reply.
+    agent._compress_context([], "system")
+    agent.accept(agent._interruptible_api_call({}))
+    observer.add_uncounted_usage({})
+
+    assert agent.counts()[:2] == (720, 41)
+
+
+def test_usage_counts_the_discarded_reply_of_a_delegated_agent():
+    agent = _CountingAgent()
+    observer = SandboxHermesObserver().instrument(agent)
+    child = _CountingAgent(_reply("c1", 4000, 300))
+    agent._active_children.append(child)
+    child._interruptible_api_call({})
+
+    result = observer.add_uncounted_usage({"prompt_tokens": 100, "completion_tokens": 7})
+
+    # The delegated agent's reply is counted on that agent, where the sum over delegated agents reads it.
+    assert result == {"prompt_tokens": 100, "completion_tokens": 7}
+    assert observer.add_delegated_usage(result) == {"prompt_tokens": 4100, "completion_tokens": 307}
+
+
 def test_worker_attributes_child_and_executor_interval_to_hermes_tool_call_id():
     agent = _Agent()
     agent._invoke_tool = lambda *_: agent._active_children.append(_Agent())

@@ -319,7 +319,8 @@ def configure_model_calls(
         finally:
             summary_responses = None
             # Hermes adds a reply's usage to the agent's session counters in its turn loop, and requests the
-            # summary outside it. Count every attempt here, unless Hermes counted them.
+            # summary outside it. Count every attempt here, unless the counters moved: then Hermes counted them,
+            # or the sandbox observer counted the earlier attempts and counts the last one when the run ends.
             if _session_counts(agent) == counts_before:
                 for usage in summary_usages:
                     _count_usage(agent, usage)

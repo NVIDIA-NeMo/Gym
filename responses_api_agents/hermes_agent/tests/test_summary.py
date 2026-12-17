@@ -54,6 +54,8 @@ summary = agent._handle_max_iterations(messages, 1)
 rows = observer.finish({'messages': [], 'completed': True}, None)['invocations']
 fields = {'prompt_tokens': 'session_prompt_tokens', 'completion_tokens': 'session_completion_tokens',
     'cache_read_tokens': 'session_cache_read_tokens', 'reasoning_tokens': 'session_reasoning_tokens'}
+# As sandbox_runner.py does: settle the model calls no one counted, then read the counters.
+observer.add_uncounted_usage({})
 usage = observer.add_delegated_usage({field: getattr(parent, counter) for field, counter in fields.items()})
 pathlib.Path(sys.argv[4]).write_text(json.dumps([summary, rows, messages[0], usage,
     retained_terminal_response_id(agent, {'messages': messages})]))

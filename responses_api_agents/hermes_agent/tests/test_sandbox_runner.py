@@ -1074,6 +1074,32 @@ def test_continuation_ceiling_keeps_every_sampled_fragment_for_training(tmp_path
     assert not any("_length_continuation" in key for row in result["messages"] for key in row)
 
 
+@pytest.mark.parametrize("continuation_answers", [True, False])
+def test_usage_counts_the_model_calls_whose_reply_was_cut_at_the_output_limit(tmp_path, continuation_answers) -> None:
+    """Hermes leaves a reply cut at the output limit out of its session counters, whether it then gets a complete
+    continuation or ends the turn at its continuation ceiling. The reported usage counts every call served."""
+    answers = [_length_cut(index, content=f"part-{index} ") for index in range(1 if continuation_answers else 6)]
+    if continuation_answers:
+        answers.append(_completion({"content": "done"}))
+    for index, answer in enumerate(answers):
+        answer["usage"] = {
+            "prompt_tokens": 100 + index,
+            "completion_tokens": 64,
+            "total_tokens": 164 + index,
+            "prompt_tokens_details": {"cached_tokens": 40},
+            "completion_tokens_details": {"reasoning_tokens": 3},
+        }
+    with _ModelServer(answers) as model:
+        result = _run(_payload(model.base_url, max_turns=8, max_tokens=64), tmp_path)["result"]
+
+    served = len(model.requests)
+    assert served == (2 if continuation_answers else 4)
+    assert result["prompt_tokens"] == sum(100 + index for index in range(served))
+    assert result["completion_tokens"] == 64 * served
+    assert result["cache_read_tokens"] == 40 * served
+    assert result["reasoning_tokens"] == 3 * served
+
+
 def test_truncation_retries_stay_within_configured_max_tokens(tmp_path) -> None:
     """Hermes doubles the output cap on each continuation; Gym's max_tokens stays the per-call budget."""
     with _ModelServer([_length_cut(i, content=f"part-{i} ") for i in range(6)]) as model:
