@@ -22,6 +22,10 @@ them back on the assistant message that carries one of those IDs in a later requ
 
 One append-only file per session, on local disk, shared by the worker processes of a model server. Only tool turns
 are kept: the provider reads reasoning only from the turns after the last user message.
+
+The items are whatever the reply's message carries under ``reasoning_items``. A model server that asks the endpoint
+on /v1/responses (``nemo_gym.models.chat_via_responses``) puts the reply's message items there too, so their order
+and ``phase`` are kept with the reasoning.
 """
 
 import fcntl
