@@ -23278,6 +23278,8 @@ Source: https://github.com/UniPat-AI/SaaS-Bench at `48c22deb18b98c0ed78f81e7f3be
 - Runtime: Apache-2.0; tasks/graders: CC-BY-4.0, with upstream notices retained.
 - Adaptations and per-file pins: [v1.1 vendoring notes](responses_api_agents/saas_bench_agent/benchmark_v11/VENDORING.md).
 
+## Additional Python Dependency License Texts
+
 ### func-timeout
 
 - **Version:** 4.3.5
