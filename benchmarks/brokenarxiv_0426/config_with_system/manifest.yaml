@@ -43,7 +43,7 @@ agent_server: simple_agent
 datasets:
 - name: brokenarxiv_0426
   type: benchmark
-  jsonl_fpath: benchmarks/brokenarxiv_0426/data/brokenarxiv_0426_withsys.jsonl
+  jsonl_fpath: benchmarks/brokenarxiv_0426/data/brokenarxiv_0426_benchmark.jsonl
   prepare_script: benchmarks/brokenarxiv_0426/prepare.py
   prompt_config: benchmarks/brokenarxiv_0426/prompts/with_system.yaml
   num_repeats: 1
