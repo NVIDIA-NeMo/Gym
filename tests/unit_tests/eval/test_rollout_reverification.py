@@ -3273,7 +3273,7 @@ class TestRolloutReverificationRunFromConfig:
         pairs = [(self._make_row("agent_a", task=0), {"reward": 1.0})]
         captured_semaphore: list = []
 
-        def capturing_run_verification(payloads, semaphore, timeout_s=None):
+        def capturing_run_verification(payloads, semaphore, timeout_s=None, **kwargs):
             captured_semaphore.append(semaphore)
             return []
 
@@ -3296,7 +3296,7 @@ class TestRolloutReverificationRunFromConfig:
         pairs = [(self._make_row("agent_a", task=0), {"reward": 1.0})]
         captured_semaphore: list = []
 
-        def capturing_run_verification(payloads, semaphore, timeout_s=None):
+        def capturing_run_verification(payloads, semaphore, timeout_s=None, **kwargs):
             captured_semaphore.append(semaphore)
             return []
 
@@ -3338,7 +3338,7 @@ class TestRolloutReverificationRunFromConfig:
         verify_inner = sys.modules["nemo_gym.eval.rollout_reverification"]._run_verification_payloads
         seen: dict = {}
 
-        def spy(payloads, semaphore=None, timeout_s=None):
+        def spy(payloads, semaphore=None, timeout_s=None, **kwargs):
             seen["verify"] = timeout_s
             return verify_inner(payloads, semaphore)
 
@@ -3543,7 +3543,7 @@ class TestRunFromConfigResumeFromCache:
         )
         monkeypatch.setattr("nemo_gym.eval.rollout_reverification._resolve_under_cwd_or_install", lambda p: Path(p))
 
-        def fake_run(payloads, semaphore=None, timeout_s=None):
+        def fake_run(payloads, semaphore=None, timeout_s=None, **kwargs):
             dispatched.extend(payloads)
 
             async def fut(p: dict) -> tuple[dict, dict]:
@@ -3800,7 +3800,7 @@ class TestResumeOfOutputCachedWithoutIdentityStamps:
         monkeypatch.setattr("nemo_gym.eval.rollout_reverification._guard_reverify_mode", AsyncMock(return_value=None))
         monkeypatch.setattr("nemo_gym.eval.rollout_reverification.get_exporters", list)
 
-        def fake_run(payloads, semaphore=None, timeout_s=None):
+        def fake_run(payloads, semaphore=None, timeout_s=None, **kwargs):
             dispatched.extend(p[TASK_INDEX_KEY_NAME] for p in payloads)
 
             async def fut(p: dict) -> tuple[dict, dict]:
@@ -4025,7 +4025,7 @@ class TestRunFromConfigJudgeFailedOnly:
         result (so a test can make some rows re-fail on a first pass)."""
         monkeypatch.setattr("nemo_gym.eval.rollout_reverification._resolve_under_cwd_or_install", lambda p: Path(p))
 
-        def fake_run(payloads, semaphore=None, timeout_s=None):
+        def fake_run(payloads, semaphore=None, timeout_s=None, **kwargs):
             dispatched.extend(payloads)
 
             async def fut(p: dict) -> tuple[dict, dict]:

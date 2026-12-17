@@ -107,7 +107,7 @@ from resources_servers.stem_judge.answer_options import (
     parse_json_judgment,
     policy_text,
 )
-from resources_servers.stem_judge.task_data import RubricCriterion, TaskData, reference_of
+from resources_servers.stem_judge.task_data import RubricCriterion, TaskData, is_saved_judge_failure, reference_of
 
 
 logger = logging.getLogger(__name__)
@@ -231,7 +231,7 @@ class StemJudgeVerifyRequest(StemJudgeRunRequest, BaseVerifyRequest):
         # and the replay selector must never become evidence of a new call on that failure.
         extras = self.model_extra or {}
         saved = extras.pop("judge_evaluations", None)
-        previous_judge_failure = extras.get("_ng_failure_class") == "judge_failed" and "reward" in extras
+        previous_judge_failure = is_saved_judge_failure(extras)
         if previous_judge_failure:
             # The original failure stays in the source record. A new success must not be sent
             # to the failures sidecar, and a new outage must report only its own failure.
@@ -239,6 +239,7 @@ class StemJudgeVerifyRequest(StemJudgeRunRequest, BaseVerifyRequest):
                 if key.startswith("_ng_failure") or key in (
                     *FAILURE_FIELDS,
                     "failure_report",
+                    "error",
                     "ng_verifier_invocations",
                 ):
                     extras.pop(key)

@@ -906,6 +906,19 @@ class TestQuestionBankJudging:
         with raises(ValueError, match="Conflicting task field"):
             _request(_split(r"\boxed{2}"), answer_format="boxed", verifier_metadata={"answer_format": "free"})
 
+    @mark.parametrize("key,used,other", [("expected_answer", "2", "3"), ("answer_format", "boxed", "free")])
+    async def test_saved_grade_keeps_resolved_defaults_and_rejects_conflicting_literals(
+        self, question_bank_config, key, used, other
+    ):
+        graded = await _server(question_bank_config, "invalid").verify(_request(_split(r"\boxed{3}"), expected="2"))
+        archived = graded.model_dump(mode="json")
+        assert archived[key] == used
+        assert (
+            getattr(StemJudgeVerifyRequest.model_validate(archived | {"verifier_metadata": {key: None}}), key) == used
+        )
+        with raises(ValueError, match=f"Conflicting task field '{key}'"):
+            StemJudgeVerifyRequest.model_validate(archived | {"verifier_metadata": {key: other}})
+
     @mark.parametrize(
         "prior,expected_mask", [(None, {"mask_sample": True}), ("false", {"mask_sample": False}), ("absent", {})]
     )
@@ -935,7 +948,8 @@ class TestQuestionBankJudging:
                 }
             )
 
-    async def test_old_failsafe_result_with_nested_rubric_can_be_regraded(self, question_bank_config):
+    @mark.parametrize("source", ["verify_response", "sidecar", "sidecar_legacy_class"])
+    async def test_old_failsafe_result_with_nested_rubric_can_be_regraded(self, question_bank_config, source):
         # The old judge_failsafe serialized the original task containers alongside default
         # fields, then added its own instance mask without ever producing a grading_status.
         body = _request(_split(r"\boxed{2}")).model_dump()
@@ -953,6 +967,12 @@ class TestQuestionBankJudging:
             "rubric": None,
             "verifier_metadata": {"rubric": RUBRIC},
         }
+        if source != "verify_response":
+            archived.pop("reward")
+            archived["error"] = "old outage"
+            if source == "sidecar_legacy_class":
+                archived["_ng_failure_legacy_class"] = archived["_ng_failure_class"]
+                archived["_ng_failure_class"] = "judge_transport"
         request = StemJudgeVerifyRequest.model_validate_json(json.dumps(archived))
         server = _server(question_bank_config, '{"r1":true,"r2":true,"r3":false}')
         graded = await server.verify(request)
@@ -961,7 +981,7 @@ class TestQuestionBankJudging:
         assert graded.instance_config == {"source": "dataset", "mask_sample": True}
         assert graded.judge_evaluations[0].shared_call_id is None
         assert not any(key.startswith("_ng_failure") for key in graded.model_dump())
-        assert "failure_report" not in graded.model_dump()
+        assert "failure_report" not in graded.model_dump() and "error" not in graded.model_dump()
 
     @mark.parametrize(
         "change", ["group", "attempt", "candidate", "reference", "sampling", "ungrouped", "observed", "checkpoint"]

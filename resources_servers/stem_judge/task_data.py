@@ -48,6 +48,11 @@ class RubricCriterion(BaseModel):
         return self
 
 
+def is_saved_judge_failure(fields: dict) -> bool:
+    # The collector can replace the producer's routing class and omit its placeholder reward.
+    return "judge_failed" in (fields.get("_ng_failure_class"), fields.get("_ng_failure_legacy_class"))
+
+
 class TaskData(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -98,13 +103,8 @@ class TaskData(BaseModel):
         # Older verifier responses wrote resolved defaults beside the original nested task fields.
         # A transport failure is also a saved verifier result. The failsafe writes the
         # response and placeholder reward, but has no grade or evaluations to serialize.
-        saved_result = (
-            "response" in row
-            and "reward" in row
-            and (
-                ("grading_status" in row and "judge_evaluations" in row)
-                or row.get("_ng_failure_class") == "judge_failed"
-            )
+        saved_result = "response" in row and (
+            is_saved_judge_failure(row) or all(key in row for key in ("reward", "grading_status", "judge_evaluations"))
         )
         for container in ("task_data", "verifier_metadata"):
             nested = row.get(container)
@@ -138,7 +138,10 @@ class TaskData(BaseModel):
                         canonical = [RubricCriterion.model_validate(item).model_dump() for item in field]
                         if row[key] == canonical:
                             continue
-                    if saved_result and (row[key] is None or key in ("answer_format", "expected_answer")):
+                    if saved_result and key in ("answer_format", "expected_answer") and field is None:
+                        # The renderer wrote the reference or format it actually used beside a null default.
+                        continue
+                    if saved_result and row[key] is None:
                         row[key] = field
                         continue
                     raise ValueError(f"Conflicting task field {key!r} inside and outside {container}")

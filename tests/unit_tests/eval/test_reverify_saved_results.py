@@ -619,6 +619,38 @@ async def test_an_unsupported_verifier_is_never_asked_to_reverify(tmp_path, veri
     assert list(_selected(output)[0].values())[0]["mask_sample"] is True
 
 
+async def test_seeded_aggregation_uses_the_resource_that_regraded_the_saved_answer(tmp_path, verifier):
+    import nemo_gym.eval.rollout_reverification as reverify
+
+    masked = verify_transport_masked() | {"_ng_environment_server": "semantic_env", "task_source": "math"}
+    task = {"task_id": {"taskset": "qb", "task_id": "one"}, "task_input": {"task_data": {"task_source": "math"}}}
+    output = _run(tmp_path, [masked], task_fields=task)
+    client = reverify.setup_server_client()
+    client.global_config_dict.update(
+        {
+            "math": {"resources_servers": {"stem_judge": {}}},
+            "semantic": {"resources_servers": {"stem_judge": {}}},
+            "semantic_env": {
+                "environment_servers": {"single_agent_turn_legacy": {"resources_server": {"name": "semantic"}}}
+            },
+        }
+    )
+    assert await rejudge_saved_judge_failures({"output_jsonl_fpath": str(output)}, output) == 1
+    assert verifier["posted"] == [("semantic", "/verify")]
+    seeded = tmp_path / "seeded.jsonl"
+    reverify._seed_output_with_successes(output, seeded)
+    results, rows = reverify._load_reverified_results(seeded)
+    assert results[0]["_ng_rejudged_failure_observations"]["task_source"] == "math"
+
+    async def aggregate(*, server_name, url_path, **kwargs):
+        verifier["posted"].append((server_name, url_path))
+        return MagicMock(verified={"agent_metrics": {}, "key_metrics": {}})
+
+    client.post = aggregate
+    await reverify._call_aggregate_metrics(results, rows, seeded)
+    assert verifier["posted"][-1] == ("semantic", "/aggregate_metrics")
+
+
 @pytest.mark.parametrize("alternate_mode", ["stateless", "unsupported"])
 async def test_manual_settlement_probes_and_dispatches_the_same_input_snapshot(tmp_path, verifier, alternate_mode):
     import nemo_gym.eval.rollout_reverification as reverify

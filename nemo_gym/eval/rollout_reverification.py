@@ -1053,6 +1053,8 @@ def _run_verification_payloads(
     payloads: List[Dict],
     semaphore: Semaphore | nullcontext[None] | None = None,
     timeout_s: Optional[float] = None,
+    *,
+    settle_into_source: bool = False,
 ) -> Iterator[Future]:  # pragma: no cover
     semaphore = semaphore or nullcontext[None]()
     server_client = setup_server_client()
@@ -1125,6 +1127,10 @@ def _run_verification_payloads(
                     f"The /verify call to resources server {rs_name!r} did not finish within {timeout_s} s "
                     f"(task {row.get(TASK_INDEX_KEY_NAME)}, rollout {row.get(ROLLOUT_INDEX_KEY_NAME)})"
                 ) from error
+            if settle_into_source and TASK_SOURCE_KEY_NAME not in row:
+                # The predecessor may echo task-authored routing metadata. Preserve the actual
+                # resource on the new selected grade so future seeded aggregation uses it too.
+                result[TASK_SOURCE_KEY_NAME] = rs_name
             return row, result
 
     return tqdm.as_completed(
@@ -2162,7 +2168,10 @@ class RolloutReverificationHelper(BaseModel):
         sources_dropped = False
         try:
             for future in _run_verification_payloads(
-                payloads_to_reverify, semaphore=semaphore, timeout_s=config.verify_timeout_seconds
+                payloads_to_reverify,
+                semaphore=semaphore,
+                timeout_s=config.verify_timeout_seconds,
+                settle_into_source=config.settle_into_source,
             ):
                 row, result = await future
                 if _SOURCE_RUN_ID_KEY in row:
