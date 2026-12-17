@@ -289,6 +289,28 @@ def test_token_store_put_is_idempotent_and_conflicts_fail_closed(tmp_path):
     assert store.read_entries("r0") == [entry]
 
 
+def test_token_store_replays_pre_responses_mode_rows(tmp_path):
+    store = TokenCaptureStore(tmp_path)
+    entry = TokenEntry(**_entry_fields())
+    legacy = entry.model_dump(mode="json", exclude={"match_responses_reasoning"})
+    line = orjson.dumps(legacy, option=orjson.OPT_SORT_KEYS) + b"\n"
+    store.path_for("r0").write_bytes(line)
+    store.append(store.read_entries("r0")[0])
+    assert not store.is_incomplete("r0")
+    assert store.path_for("r0").read_bytes() == line
+    with pytest.raises(ValueError, match="different payload"):
+        store.append(entry.model_copy(update={"match_responses_reasoning": None}))
+
+
+@pytest.mark.parametrize("mode", [True, None])
+def test_token_store_retains_non_default_responses_modes(tmp_path, mode):
+    store = TokenCaptureStore(tmp_path)
+    entry = TokenEntry(**_entry_fields(match_responses_reasoning=mode))
+    store.append(entry)
+    store.append(entry)
+    assert store.read_entries("r0")[0].match_responses_reasoning is mode
+
+
 def test_token_store_append_uses_the_compact_entry_index(tmp_path, monkeypatch):
     store = TokenCaptureStore(tmp_path)
     entry = TokenEntry(
@@ -2292,6 +2314,20 @@ def test_lineage_misses_on_a_rewritten_history():
         lineage.resolve([{"role": "assistant", "content": "a summary of the above"}]).status
         == ParentResolutionStatus.UNRESOLVED
     )
+
+
+def test_duplicate_inline_tokens_with_different_finish_reasons_are_ambiguous():
+    lineage = RolloutLineage()
+    question = [{"role": "user", "content": "board"}]
+    move = [{"role": "assistant", "content": "move"}]
+    for call_id, reason in (("a", "length"), ("b", "stop")):
+        entry = TokenEntry(**(_entry_fields() | {"model_call_id": call_id}), output_items=move, finish_reason=reason)
+        stamp_lineage(entry, None, parent_resolution=ParentResolutionStatus.ROOT)
+        stamp_continuation(entry, question)
+        lineage.add_entry(entry)
+    parent = lineage.resolve(question + move)
+    assert parent.status == ParentResolutionStatus.UNRESOLVED
+    assert parent.reason == "ambiguous"
 
 
 def test_lineage_refuses_an_ambiguous_parent():

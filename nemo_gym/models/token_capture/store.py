@@ -282,7 +282,12 @@ class TokenCaptureStore:
 
     def append(self, entry: TokenEntry) -> None:
         """Idempotently append one entry and fsync."""
-        canonical = orjson.dumps(entry.model_dump(mode="json"), option=orjson.OPT_SORT_KEYS)
+        payload = entry.model_dump(mode="json")
+        # Keep the pre-opt-in bytes for idempotent retries of existing ledgers.
+        # Explicit null identifies a neutral Chat/Messages call and must survive.
+        if payload.get("match_responses_reasoning") is False:
+            del payload["match_responses_reasoning"]
+        canonical = orjson.dumps(payload, option=orjson.OPT_SORT_KEYS)
         line = canonical + b"\n"
         digest = self._entry_digest(canonical)
         rollout_id = entry.capture_key
@@ -296,6 +301,10 @@ class TokenCaptureStore:
             entry_digests = state["entry_digests"]
             existing_digest = entry_digests.get(entry.model_call_id)
             if existing_digest is not None:
+                # Also accept rows written with an explicit default. No other field may differ.
+                if existing_digest != digest and "match_responses_reasoning" not in payload:
+                    payload["match_responses_reasoning"] = False
+                    digest = self._entry_digest(orjson.dumps(payload, option=orjson.OPT_SORT_KEYS))
                 if existing_digest == digest:
                     if index_changed:
                         self._write_state(rollout_id, state)

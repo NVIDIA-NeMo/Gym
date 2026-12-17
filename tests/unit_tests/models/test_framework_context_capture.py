@@ -43,6 +43,7 @@ async def _serve(
     match_hermes_parallel_tool_ids=False,
     mode="source_history",
     served_message=None,
+    finish_reason="tool_calls",
     served_output=None,
     match_responses_reasoning=False,
     model_ref=None,
@@ -98,7 +99,7 @@ async def _serve(
         if served_output is not None:
             payload["output"] = served_output
         elif served_message is not None:
-            payload["choices"] = [{"message": served_message, "finish_reason": "tool_calls"}]
+            payload["choices"] = [{"message": served_message, "finish_reason": finish_reason}]
         else:
             payload["output"] = [
                 {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "answer"}]}
@@ -1052,16 +1053,80 @@ async def test_chat_and_responses_can_share_a_server(ledger):
     assert more.parent_call_id == "chat"
 
 
+async def test_server_switch_from_messages_after_unrelated_responses_call(ledger):
+    from nemo_gym.models.base_responses_api_model import _ANTHROPIC_CONVERTER, _request_messages
+
+    def messages(items):
+        request = _ANTHROPIC_CONVERTER.anthropic_request_to_responses(dict(model="m", max_tokens=50, messages=items))
+        return _request_messages(request)
+
+    first = dict(model_ref=ModelRef(name="one"), mode="fingerprint")
+    second = dict(model_ref=ModelRef(name="two"), mode="fingerprint", match_responses_reasoning=None)
+    question = [{"role": "user", "content": "board"}]
+    more = [{"role": "user", "content": "again"}]
+    answer = {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "plan", "signature": ""},
+            {"type": "text", "text": "move"},
+        ],
+    }
+    await _serve(ledger, "other", messages(more), **second)
+    await _serve(ledger, "solver", more, match_responses_reasoning=True, **first)
+    output = [
+        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "plan"}]},
+        {"type": "message", "role": "assistant", "content": [{"type": "text", "text": "move"}]},
+    ]
+    await _serve(ledger, "messages", messages(question), served_output=output, match_responses_reasoning=None, **first)
+
+    context, admission = await _serve(ledger, "back", messages(question + [answer] + more), **second)
+    assert context.parent_resolution.reason == "model_server_changed"
+    assert admission.mode == "text" and admission.parent_call_id is None
+
+
+async def test_equal_context_on_other_server_does_not_displace_local_parent(ledger):
+    start = [{"role": "user", "content": "start"}]
+    move = [{"role": "assistant", "content": "move"}]
+    reasoning = [{"type": "reasoning", "id": "r1", "summary": []}]
+    first = dict(model_ref=ModelRef(name="one"), mode="fingerprint")
+    second = dict(model_ref=ModelRef(name="two"), mode="fingerprint", match_responses_reasoning=True)
+    await _serve(ledger, "local", start, served_output=move, **first)
+    for call_id in ("a", "b"):
+        await _serve(ledger, call_id, start, served_output=reasoning + move, cum_hash=call_id * 64, **second)
+    _, admission = await _serve(ledger, "back", start + reasoning + move, splice=True, **first)
+    assert admission.parent_call_id == "local"
+
+
+@pytest.mark.parametrize("reasons", [("length", "stop"), ("stop", "length"), ("length", "length")])
+async def test_duplicate_tokens_require_consistent_finish_reason(ledger, reasons):
+    question = [{"role": "user", "content": "board"}]
+    move = {"role": "assistant", "content": "move"}
+    for call_id, reason in zip(("a", "b"), reasons, strict=True):
+        context, _ = await _serve(
+            ledger, call_id, question, served_message=move, finish_reason=reason, mode="fingerprint"
+        )
+    parent = await ledger.resolve("rollout-1", question + [move], identity=context.identity)
+    if reasons[0] == reasons[1]:
+        assert parent.match.model_call_id == "a"
+    else:
+        assert parent.status == ParentResolutionStatus.UNRESOLVED
+        assert parent.reason == "ambiguous"
+
+
 @pytest.mark.parametrize("enabled", [False, True])
-@pytest.mark.parametrize("with_reasoning", [False, True])
-async def test_server_switch_uses_the_other_servers_lookup_mode(ledger, enabled, with_reasoning):
+@pytest.mark.parametrize("output", ["text", "both", "reasoning", "empty"])
+async def test_server_switch_uses_the_other_servers_lookup_mode(ledger, enabled, output):
     first = dict(model_ref=ModelRef(name="one"), mode="fingerprint", match_responses_reasoning=enabled)
     second = dict(model_ref=ModelRef(name="two"), mode="fingerprint", match_responses_reasoning=not enabled)
     start = [{"role": "user", "content": "start"}]
     one = [{"role": "assistant", "content": "move"}]
-    two = [{"role": "assistant", "content": "reply"}]
-    if with_reasoning:
-        two.insert(0, {"type": "reasoning", "id": "r2", "summary": []})
+    two = []
+    if output in ("both", "reasoning"):
+        two.append({"type": "reasoning", "id": "r2", "summary": []})
+    if output in ("both", "text"):
+        two.append({"role": "assistant", "content": "reply"})
+    if output == "empty":
+        two.append({"type": "message", "role": "assistant", "id": "m2", "content": []})
     await _serve(ledger, "one", start, served_output=one, **first)
     middle = start + one + [{"role": "user", "content": "next"}]
     await _serve(ledger, "two", middle, served_output=two, **second)
