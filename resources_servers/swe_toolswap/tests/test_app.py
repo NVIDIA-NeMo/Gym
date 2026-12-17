@@ -14,7 +14,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
-from nemo_gym.server_runtime import TOOL_ERROR_HEADER, ResourcesSeedRejectedError, ResourcesSessionLostError
+from nemo_gym.sandbox import DirectSandboxConnection, SandboxAccess
+from nemo_gym.server_runtime import (
+    TOOL_ERROR_HEADER,
+    ResourcesSeedRejectedError,
+    ResourcesSeedSessionResponse,
+    ResourcesSessionLostError,
+)
 from resources_servers.r2e_gym import app as r2e_gym_app
 from resources_servers.scale_swe import app as scale_swe_app
 from resources_servers.swe_rebench import app as swe_rebench_app
@@ -452,6 +458,31 @@ def test_entry_verify_route_returns_the_grade_and_the_tool_call_counts(monkeypat
     assert (result["reward"], result["resolved"], result["mask_sample"]) == (float(resolved), resolved, False)
     counted = ("tool_calls_total", "unknown_tool_calls_total", "unknown_argument_calls_total")
     assert tuple(result[key] for key in counted) == (6, 2, 1)
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_entry_seed_reply_lends_the_agent_no_sandbox(monkeypatch, entry):
+    """simple_agent posts every tool call to this server, so an Environment Server's seed reply lends it no sandbox:
+    a lent one would move the agent's loop into the sandbox."""
+    base_module, base_name, entry_module, entry_name, _ = ENTRIES[entry]
+    access = SandboxAccess(
+        connection=DirectSandboxConnection(provider_config_ref="docker", descriptor={"sandbox_id": "sb-1"}),
+        workdir="/workspace/repo",
+    )
+
+    async def lend(self, session_id, record):
+        return ResourcesSeedSessionResponse(resources_session_id=session_id, sandbox_access=access)
+
+    monkeypatch.setattr(getattr(base_module, f"{base_name}ResourcesServer"), "_task_sandbox_response", lend)
+    monkeypatch.setattr(base_module, "get_global_config_dict", dict)
+    config = getattr(entry_module, f"SweToolswap{entry_name}Config")(
+        host="0.0.0.0", port=8080, entrypoint="", name="swe_toolswap", sandbox_provider="docker", sandbox_config={}
+    )
+    server = getattr(entry_module, f"SweToolswap{entry_name}ResourcesServer")(
+        config=config, server_client=MagicMock(spec=ServerClient)
+    )
+    reply = asyncio.run(server._task_sandbox_response("s1", SimpleNamespace()))
+    assert (reply.resources_session_id, reply.sandbox_access) == ("s1", None)
 
 
 class ModeSandbox:

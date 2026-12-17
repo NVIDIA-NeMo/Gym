@@ -4,7 +4,8 @@
 
 A row holds harness A's history (calls of A's tools and their outputs) under harness B's system message and B's
 ``tools``; ``responses_create_params.metadata.toolswap`` (JSON) names ``profile_a`` and ``profile_b``. The agent is
-``simple_agent`` (under ``single_agent_turn_legacy``), which posts each tool call to ``/<tool name>`` of this server.
+``simple_agent`` (under ``single_agent_turn_legacy``), which posts each tool call to ``/<tool name>`` of this server;
+the seed lends it no sandbox, so its loop runs in its own process.
 
 ``SweToolswapMixin`` goes before an SWE resources server class (one entry file per dataset, such as ``r2e_gym.py``):
 
@@ -41,6 +42,7 @@ from nemo_gym.server_runtime import (
     BaseVerifyResponse,
     ResourcesCloseSessionRequest,
     ResourcesSeedRejectedError,
+    ResourcesSeedSessionResponse,
     ResourcesSessionLostError,
 )
 from resources_servers.swe_toolswap.harness_tools import (
@@ -245,6 +247,12 @@ class SweToolswapCore:
         ``task_data``; an agent's ``/run`` seeds with the row itself as ``body``."""
         record = self._task_sessions.get(session_id)
         return toolswap_row_params(record.seed if record is not None and record.seed is not None else body)
+
+    async def _task_sandbox_response(self, session_id: str, record: Any) -> ResourcesSeedSessionResponse:
+        """An Environment Server's seed reply, without the task sandbox. ``simple_agent`` posts every tool call to
+        this server, which runs it in that sandbox; a lent sandbox would move the agent's loop into the sandbox."""
+        response = await super()._task_sandbox_response(session_id, record)
+        return response.model_copy(update={"sandbox_access": None})
 
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)

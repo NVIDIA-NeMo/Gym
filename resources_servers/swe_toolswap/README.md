@@ -19,7 +19,7 @@ server's own. One entry file per dataset:
 ## How an episode runs
 
 The unchanged `simple_agent` runs the episode under `single_agent_turn_legacy` and posts every tool call to this
-server.
+server. The seed lends it no sandbox, so its loop runs in its own process.
 
 1. Seed: the SWE server starts the task sandbox. When the row sets `replay` (A's history ends after edits), A's calls
    that change files run again with A's executors (`replay.py`), so the sandbox matches the history. A commit A made is
