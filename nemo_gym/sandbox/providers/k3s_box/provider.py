@@ -7,7 +7,7 @@ The ``inner`` provider starts one box from ``box_image`` with deny-all egress an
 (``kit/``) runs k3s in the box's own user, mount, network and cgroup namespaces (no privileged flag, no added
 capabilities, no host mounts) and serves the task's images from a per-task bundle on its loopback, so the box needs no
 egress. ``helm install`` starts the chart, then every exec and file transfer goes to the chart's main pod through
-``kubectl exec`` and ``kubectl cp``. Closing the handle closes the box, and the cluster with it.
+``kubectl exec`` (file transfers as the owner of the path). Closing the handle closes the box, and the cluster with it.
 
 The environment server passes a Helm task's settings as ``provider_options["helm"]``. Any other spec is refused.
 
@@ -69,14 +69,23 @@ MODEL_PORT = 18003
 MODEL_URL = f"http://model.k3s-box.svc.cluster.local:{MODEL_PORT}"
 NODE_IP = "10.99.0.2"  # the k3s node's address (kit/netsetup.py)
 _MODEL_SOCK = f"{BOX}/model.sock"
-# kubectl prints this line and exits with the code when the command in the pod exits non-zero. A non-zero exit without
-# it is kubectl's own failure (connection, pod gone), so the command may not have run.
-_REMOTE_EXIT = re.compile(r"\n?command terminated with exit code (\d+)\s*$")
+# kubectl prints this line and exits with the code when the command in the pod exits non-zero (the inner provider may
+# add its own "<Name>Error: <code>" line). A non-zero exit without it is kubectl's own failure (connection, pod gone),
+# so the command may not have run.
+_REMOTE_EXIT = re.compile(r"\n?command terminated with exit code (\d+)\s*(?:\w+Error: \1\s*)?$")
 _TRANSIENT_INSTALL = ("connection refused", "could not get apiserver", "was refused", "i/o timeout")
 _DIAGNOSTICS = (
     "export KUBECONFIG=/etc/rancher/k3s/k3s.yaml; kubectl get pods -A -o wide; "
     "kubectl get events -A --sort-by=.lastTimestamp | tail -40; tail -20 /var/log/k3s.log"
 )
+# Charts may drop CAP_DAC_OVERRIDE from the main container, so its root cannot enter a directory the task's user owns
+# (an agent's session folder). A file transfer runs as the owner of the deepest existing directory on its path.
+# Usage: sh -c AS_OWNER sh <path> <command...>
+AS_OWNER = (
+    'd=$1; until [ -e "$d" ]; do d=$(dirname "$d"); done; u=$(stat -c %U "$d"); shift; '
+    '[ "$u" = root ] && exec "$@"; exec runuser -u "$u" -- "$@"'
+)
+WRITE = 'mkdir -p -- "$(dirname -- "$1")" && cat > "$1" && chmod "$2" "$1"'  # sh -c WRITE sh <target> <mode>, stdin
 
 
 @dataclass(frozen=True)
@@ -364,14 +373,12 @@ class K3sBoxProvider:
     async def upload_file(self, handle: SandboxHandle, source_path: Path, target_path: str) -> None:
         target: _Pod = handle.raw
         staged = f"{BOX}/stage-{uuid.uuid4().hex}"
+        mode = f"{Path(source_path).stat().st_mode & 0o7777:o}"
         await self._inner.upload_file(target.box, Path(source_path), staged)
         try:
-            parent = shlex.quote(str(Path(target_path).parent))
-            await self._box_ok(target.box, f"{self._kubectl_exec(target)} -- mkdir -p {parent}", 120)
+            write = shlex.join(["sh", "-c", WRITE, "sh", target_path, mode])
             await self._box_ok(
-                target.box,
-                f"{KUBE} kubectl cp {staged} {self._pod_path(target, target_path)}{self._container(target)}",
-                600,
+                target.box, f"{self._as_owner(target, Path(target_path).parent)} {write} < {staged}", 600
             )
         finally:
             await self._box(target.box, f"rm -f {staged}", 60)
@@ -380,11 +387,8 @@ class K3sBoxProvider:
         target: _Pod = handle.raw
         staged = f"{BOX}/fetch-{uuid.uuid4().hex}"
         try:
-            await self._box_ok(
-                target.box,
-                f"{KUBE} kubectl cp {self._pod_path(target, source_path)} {staged}{self._container(target)}",
-                600,
-            )
+            read = shlex.join(["cat", "--", source_path])
+            await self._box_ok(target.box, f"{self._as_owner(target, source_path)} {read} > {staged}", 600)
             Path(target_path).parent.mkdir(parents=True, exist_ok=True)
             await self._inner.download_file(target.box, staged, Path(target_path))
         finally:
@@ -420,9 +424,8 @@ class K3sBoxProvider:
     def _container(target: _Pod) -> str:
         return f" -c {shlex.quote(target.container)}" if target.container else ""
 
-    @staticmethod
-    def _pod_path(target: _Pod, path: str) -> str:
-        return shlex.quote(f"{target.namespace}/{target.pod}:{path}")
+    def _as_owner(self, target: _Pod, path: str | Path) -> str:
+        return f"{self._kubectl_exec(target)} -- sh -c {shlex.quote(AS_OWNER)} sh {shlex.quote(str(path))}"
 
     async def _box(self, box: SandboxHandle, command: str, timeout_s: float | None) -> SandboxExecResult:
         return await self._inner.exec(box, command, timeout_s=timeout_s, user="root")

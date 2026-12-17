@@ -3,7 +3,9 @@
 
 import asyncio
 import json
+import os
 import shlex
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -16,7 +18,15 @@ from nemo_gym.sandbox.providers.base import (
     SandboxHandle,
     SandboxSpec,
 )
-from nemo_gym.sandbox.providers.k3s_box.provider import CNI_FILE, KIT_FILES, K3sBoxProvider, _duration_s, _release_name
+from nemo_gym.sandbox.providers.k3s_box.provider import (
+    AS_OWNER,
+    CNI_FILE,
+    KIT_FILES,
+    WRITE,
+    K3sBoxProvider,
+    _duration_s,
+    _release_name,
+)
 from nemo_gym.sandbox.providers.registry import register_provider
 from nemo_gym.sandbox.testing import FakeSandboxProvider
 
@@ -130,11 +140,13 @@ async def test_a_failed_install_closes_the_box(provider, tmp_path):
     assert RecordingBox.last.closed == ["fake-1"]
 
 
-async def test_exec_runs_in_the_pod_as_the_user_and_reads_the_commands_exit(provider, tmp_path):
+# The second stderr is OpenSandbox's: it adds its own error line after kubectl's.
+@pytest.mark.parametrize("tail", ["\n", "\nCommandExecError: 3"])
+async def test_exec_runs_in_the_pod_as_the_user_and_reads_the_commands_exit(provider, tmp_path, tail):
     handle = await provider.create(helm_spec(tmp_path))
     box = RecordingBox.last
     box.replies[" exec -i web-0"] = SandboxExecResult(
-        stdout="out", stderr="boom\ncommand terminated with exit code 3\n", return_code=3
+        stdout="out", stderr=f"boom\ncommand terminated with exit code 3{tail}", return_code=3
     )
     result = await provider.exec(handle, "make test", cwd="/home/agent", env={"A": "1"}, user="agent")
     sent = box.commands[-1]
@@ -197,3 +209,40 @@ async def test_model_route_opens_the_tunnel_service_and_one_egress_allowance(tmp
     )
     await route.close(handle)
     assert route._tunnels == {}
+
+
+def test_transfers_run_as_the_owner_of_the_deepest_existing_directory(tmp_path):
+    # The scripts as the main pod runs them, with a runuser stand-in that records the user and runs the command.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "runuser").write_text('#!/bin/sh\necho "$2" >> "$RUNUSER_LOG"; shift 3; exec "$@"\n')
+    (bin_dir / "runuser").chmod(0o755)
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "RUNUSER_LOG": str(tmp_path / "users")}
+    owned = tmp_path / "session"
+    owned.mkdir()
+    source = tmp_path / "runner.sh"
+    source.write_text("echo hi\n")
+    target = owned / "new" / "runner.sh"
+    write = ["sh", "-c", AS_OWNER, "sh", str(target.parent), "sh", "-c", WRITE, "sh", str(target), "755"]
+    subprocess.run(write, stdin=source.open("rb"), env=env, check=True)
+    read = subprocess.run(
+        ["sh", "-c", AS_OWNER, "sh", str(target), "cat", "--", str(target)], env=env, check=True, capture_output=True
+    )
+    assert read.stdout == b"echo hi\n" and target.stat().st_mode & 0o777 == 0o755
+    # Each transfer ran as the owner of the nearest directory that existed (this test's user, not root).
+    assert (tmp_path / "users").read_text().split() == [owned.owner(), target.owner()]
+
+
+async def test_upload_and_download_go_through_the_owner_script(tmp_path):
+    provider = make_provider(tmp_path)
+    handle = await provider.create(helm_spec(tmp_path))
+    box = RecordingBox.last
+    source = tmp_path / "f.sh"
+    source.write_text("x")
+    source.chmod(0o640)
+    await provider.upload_file(handle, source, "/tmp/s/f.sh")
+    await provider.download_file(handle, "/tmp/s/out.json", tmp_path / "out.json")
+    up = next(c for c in box.commands if "cat >" in c)
+    down = next(c for c in box.commands if " cat -- " in c)
+    assert shlex.quote(AS_OWNER) in up and " sh /tmp/s " in up and "/tmp/s/f.sh 640 < /tmp/sre/stage-" in up
+    assert " sh /tmp/s/out.json cat -- /tmp/s/out.json > /tmp/sre/fetch-" in down
