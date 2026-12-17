@@ -303,6 +303,51 @@ class NOOASession(AgentSessionState):
 
 # Request fields a benchmark's own `responses_create_params` may set; they win over the declared settings.
 _REQUEST_SAMPLING_FIELDS = ("temperature", "top_p", "max_output_tokens", "reasoning")
+_CHAT_TEMPLATE_KWARG_KEYS = frozenset({"reasoning_effort", "enable_thinking"})
+
+
+def _chat_template_reasoning_override(body: NeMoGymResponseCreateParamsNonStreaming) -> dict[str, str] | None:
+    """Translate ``metadata.chat_template_kwargs`` reasoning overrides into a Responses ``reasoning`` dict.
+
+    ``nooa_bench.gym`` accepts only ``_REQUEST_SAMPLING_FIELDS`` on worker model calls, so keys that cannot be
+    represented via ``reasoning`` are rejected with HTTP 422 instead of being dropped silently.
+    """
+    metadata = body.metadata if isinstance(body.metadata, dict) else None
+    raw = metadata.get("chat_template_kwargs") if metadata else None
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise HTTPException(422, "metadata.chat_template_kwargs must be a JSON object string")
+    try:
+        decoded = json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise HTTPException(422, f"metadata.chat_template_kwargs is not valid JSON: {error}") from error
+    if not isinstance(decoded, dict):
+        raise HTTPException(422, "metadata.chat_template_kwargs must encode a JSON object")
+    unsupported = sorted(set(decoded) - _CHAT_TEMPLATE_KWARG_KEYS)
+    if unsupported:
+        raise HTTPException(
+            422,
+            f"metadata.chat_template_kwargs keys {unsupported} are not supported by nooa_agent "
+            "(only reasoning_effort and enable_thinking can be forwarded via sampling.reasoning)",
+        )
+    effort = decoded.get("reasoning_effort")
+    if effort is not None:
+        if not isinstance(effort, str) or not effort.strip():
+            raise HTTPException(422, "metadata.chat_template_kwargs.reasoning_effort must be a non-empty string")
+        effort = effort.strip()
+    enable_thinking = decoded.get("enable_thinking")
+    if enable_thinking is not None and not isinstance(enable_thinking, bool):
+        raise HTTPException(422, "metadata.chat_template_kwargs.enable_thinking must be a boolean")
+    if enable_thinking is False:
+        if effort is not None and effort.lower() != "none":
+            raise HTTPException(422, "metadata.chat_template_kwargs cannot disable thinking with a non-'none' effort")
+        return {"effort": "none"}
+    if enable_thinking is True and (effort is None or effort.lower() == "none"):
+        raise HTTPException(
+            422, "metadata.chat_template_kwargs.enable_thinking=true requires a non-'none' reasoning_effort"
+        )
+    return {"effort": effort} if effort is not None else None
 
 
 def _final_text(value: Any) -> str:
@@ -785,6 +830,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         # A request NOOA cannot run is a terminal 422, never a cached activation.
         task, media = _task(body)
         self._check_media(media)
+        _chat_template_reasoning_override(body)
         route = self.url_path_for_request("/v1/responses", request)
         async with state.lock:
             if state.closing:
@@ -880,6 +926,9 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         if self.config.reasoning_effort != "none":
             declared["reasoning"] = {"effort": self.config.reasoning_effort}
         requested = body.model_dump(include=set(_REQUEST_SAMPLING_FIELDS), exclude_none=True, mode="json")
+        if "reasoning" not in requested:
+            if (reasoning_override := _chat_template_reasoning_override(body)) is not None:
+                declared["reasoning"] = reasoning_override
         return {**declared, **requested}
 
     def _payload(

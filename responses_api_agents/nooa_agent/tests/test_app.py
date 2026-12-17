@@ -827,6 +827,65 @@ def test_declared_sampling_is_sent_unless_the_request_sets_its_own():
     assert agent._sampling(plain)["reasoning"] == {"effort": "high"}
 
 
+def test_metadata_chat_template_kwargs_reasoning_overrides_declared_setting():
+    agent = _agent()
+    agent.config.reasoning_effort = "medium"
+
+    max_body = NeMoGymResponseCreateParamsNonStreaming.model_validate(
+        {"input": "task", "metadata": {"chat_template_kwargs": json.dumps({"reasoning_effort": "max"})}}
+    )
+    assert agent._sampling(max_body)["reasoning"] == {"effort": "max"}
+
+    none_body = NeMoGymResponseCreateParamsNonStreaming.model_validate(
+        {"input": "task", "metadata": {"chat_template_kwargs": json.dumps({"reasoning_effort": "none"})}}
+    )
+    assert agent._sampling(none_body)["reasoning"] == {"effort": "none"}
+
+    no_think_body = NeMoGymResponseCreateParamsNonStreaming.model_validate(
+        {"input": "task", "metadata": {"chat_template_kwargs": json.dumps({"enable_thinking": False})}}
+    )
+    assert agent._sampling(no_think_body)["reasoning"] == {"effort": "none"}
+
+    paired_body = NeMoGymResponseCreateParamsNonStreaming.model_validate(
+        {
+            "input": "task",
+            "metadata": {"chat_template_kwargs": json.dumps({"reasoning_effort": "high", "enable_thinking": True})},
+        }
+    )
+    assert agent._sampling(paired_body)["reasoning"] == {"effort": "high"}
+
+    empty_body = NeMoGymResponseCreateParamsNonStreaming.model_validate(
+        {"input": "task", "metadata": {"chat_template_kwargs": "{}"}}
+    )
+    assert agent._sampling(empty_body)["reasoning"] == {"effort": "medium"}
+
+    explicit_body = NeMoGymResponseCreateParamsNonStreaming.model_validate(
+        {
+            "input": "task",
+            "reasoning": {"effort": "low"},
+            "metadata": {"chat_template_kwargs": json.dumps({"reasoning_effort": "max"})},
+        }
+    )
+    assert agent._sampling(explicit_body)["reasoning"] == {"effort": "low"}
+
+    for bad_value in (
+        "not json",
+        json.dumps(["max"]),
+        json.dumps({"reasoning_effort": 42}),
+        json.dumps({"enable_thinking": "false"}),
+        json.dumps({"enable_thinking": True}),
+        json.dumps({"reasoning_effort": "none", "enable_thinking": True}),
+        json.dumps({"reasoning_effort": "high", "enable_thinking": False}),
+        json.dumps({"truncate_history_thinking": False}),
+    ):
+        bad_body = NeMoGymResponseCreateParamsNonStreaming.model_validate(
+            {"input": "task", "metadata": {"chat_template_kwargs": bad_value}}
+        )
+        with pytest.raises(HTTPException) as exc:
+            agent._sampling(bad_body)
+        assert exc.value.status_code == 422
+
+
 def test_a_timeout_result_the_supervisor_does_not_vouch_for_is_a_failure(monkeypatch):
     """A `timeout_exceeded` result without a timed-out receipt is a stop nobody asked for (or a forged
     file), not a gradable budget stop."""
