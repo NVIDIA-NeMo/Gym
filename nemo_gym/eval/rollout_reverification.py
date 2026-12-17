@@ -689,7 +689,7 @@ def _seed_output_with_successes(
 
 
 def _yield_inputs_and_rollouts_paired(
-    materialized_inputs_jsonl_fpath: Path,
+    materialized_inputs_jsonl_fpath: Path | bytes,
     rollouts_jsonl_fpath: Path,
     limit: Optional[int] = None,
     rollout_predicate: Optional[Callable[[Dict[str, Any]], bool]] = None,
@@ -697,7 +697,11 @@ def _yield_inputs_and_rollouts_paired(
     selected_rollouts: Optional[Iterable[Dict]] = None,
 ) -> "Iterator[InputRolloutPair]":
     inputs_by_key = {}
-    with open(materialized_inputs_jsonl_fpath) as m_f:
+    with (
+        BytesIO(materialized_inputs_jsonl_fpath)
+        if isinstance(materialized_inputs_jsonl_fpath, bytes)
+        else open(materialized_inputs_jsonl_fpath, "rb")
+    ) as m_f:
         for line in m_f:
             r = orjson.loads(line)
             inputs_by_key[(r[TASK_INDEX_KEY_NAME], r[ROLLOUT_INDEX_KEY_NAME])] = r
@@ -957,7 +961,7 @@ def _validate_rescoring_cache(store: RolloutStore, output_fpaths: OutputPaths) -
 
 
 def _prepare_payloads(
-    materialized_inputs_jsonl_fpath: Path,
+    materialized_inputs_jsonl_fpath: Path | bytes,
     rollouts_jsonl_fpath: Path,
     output_fpaths: OutputPaths,
     resume_from_cache: bool,
@@ -1589,7 +1593,7 @@ _COLLECTION_ONLY_KEYS = (
 )
 
 
-async def _drop_unsupported_saved_results(binding: Dict[str, Any]) -> None:
+async def _drop_unsupported_saved_results(binding: Dict[str, Any], materialized: bytes) -> None:
     """Leave out the bound saved results whose verifier is not stateless: only a ``STATELESS`` verifier grades a saved
     answer again. Judge failures stay bound as before."""
     saved = binding["saved_results"]
@@ -1605,7 +1609,7 @@ async def _drop_unsupported_saved_results(binding: Dict[str, Any]) -> None:
         outcome = binding["failures"][identity]
         selected_by_key[outcome[TASK_INDEX_KEY_NAME], outcome[ROLLOUT_INDEX_KEY_NAME]] = identity
     routes = {}
-    for line in BytesIO(binding["materialized"]):
+    for line in BytesIO(materialized):
         row = orjson.loads(line)
         identity = selected_by_key.get((row[TASK_INDEX_KEY_NAME], row[ROLLOUT_INDEX_KEY_NAME]))
         if identity is not None:
@@ -2002,6 +2006,7 @@ class RolloutReverificationHelper(BaseModel):
             assert config.rollouts_jsonl_fpath is not None
             source_path = _resolve_under_cwd_or_install(config.rollouts_jsonl_fpath)
             rollouts_jsonl_fpath = resolve_rollout_path(source_path, read_only=True)
+            native_inputs: Path | bytes = materialized_inputs_jsonl_fpath
             protected_sources = {materialized_inputs_jsonl_fpath}
             owner = resolve_rollout_owner(source_path)
             if manifest_path_for(owner).exists() or journal_path_for(owner).exists():
@@ -2049,7 +2054,15 @@ class RolloutReverificationHelper(BaseModel):
                         skip_spent=config.skip_spent_judge_failures,
                         withdraw_unresolved=config.withdraw_unresolved_admissions,
                     )
-                    await _drop_unsupported_saved_results(settle_binding)
+                    # Manual settlement can supply a different inputs file. Probe and dispatch
+                    # from the same immutable bytes, even if the caller replaces that file.
+                    native_inputs = (
+                        settle_binding["materialized"]
+                        if materialized_inputs_jsonl_fpath.resolve()
+                        == materialized_path_for(rollouts_jsonl_fpath).resolve()
+                        else materialized_inputs_jsonl_fpath.read_bytes()
+                    )
+                    await _drop_unsupported_saved_results(settle_binding, native_inputs)
                 reverify_source_fpath = failures_path_for(rollouts_jsonl_fpath)
                 saved_results = settle_binding["saved_results"] if config.settle_into_source else set()
                 # Seed the successes and dedup so the re-verification doesn't judge successes again. A saved result
@@ -2075,7 +2088,7 @@ class RolloutReverificationHelper(BaseModel):
             identity_sources = (rollouts_jsonl_fpath, reverify_source_fpath)
 
             payloads_to_reverify = _prepare_payloads(
-                materialized_inputs_jsonl_fpath,
+                native_inputs,
                 reverify_source_fpath,
                 output_fpaths,
                 config.resume_from_cache,
@@ -2091,7 +2104,7 @@ class RolloutReverificationHelper(BaseModel):
                     identity: settle_binding["failures"][identity] for identity in settle_binding["saved_results"]
                 }
                 payloads_to_reverify += _prepare_payloads(
-                    materialized_inputs_jsonl_fpath,
+                    native_inputs,
                     rollouts_jsonl_fpath,
                     output_fpaths,
                     config.resume_from_cache,

@@ -231,8 +231,20 @@ class StemJudgeVerifyRequest(StemJudgeRunRequest, BaseVerifyRequest):
         # and the replay selector must never become evidence of a new call on that failure.
         extras = self.model_extra or {}
         saved = extras.pop("judge_evaluations", None)
+        previous_judge_failure = extras.get("_ng_failure_class") == "judge_failed" and "reward" in extras
+        if previous_judge_failure:
+            # The original failure stays in the source record. A new success must not be sent
+            # to the failures sidecar, and a new outage must report only its own failure.
+            for key in list(extras):
+                if key.startswith("_ng_failure") or key in (
+                    *FAILURE_FIELDS,
+                    "failure_report",
+                    "ng_verifier_invocations",
+                ):
+                    extras.pop(key)
         if (
             extras.pop("verification_skipped", False)
+            or previous_judge_failure
             or extras.get("_ng_failure_class")
             or extras.get("_ng_failure_counts_as_zero")
         ):

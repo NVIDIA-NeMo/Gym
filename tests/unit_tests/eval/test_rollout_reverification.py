@@ -1876,7 +1876,7 @@ class TestRunVerificationPayloads:
             "failures": saved.copy(),
             "saved_results": set(saved),
         }
-        await _drop_unsupported_saved_results(binding)
+        await _drop_unsupported_saved_results(binding, binding["materialized"])
         assert binding["unsupported"] == [swe] and binding["saved_results"] == {stem}
         assert {call.kwargs["server_name"] for call in client.get.await_args_list} == {stem, swe}
         payloads = [

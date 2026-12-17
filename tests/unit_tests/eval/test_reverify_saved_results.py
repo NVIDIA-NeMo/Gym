@@ -619,6 +619,42 @@ async def test_an_unsupported_verifier_is_never_asked_to_reverify(tmp_path, veri
     assert list(_selected(output)[0].values())[0]["mask_sample"] is True
 
 
+@pytest.mark.parametrize("alternate_mode", ["stateless", "unsupported"])
+async def test_manual_settlement_probes_and_dispatches_the_same_input_snapshot(tmp_path, verifier, alternate_mode):
+    import nemo_gym.eval.rollout_reverification as reverify
+    from nemo_gym.rollouts.rollout_records import materialized_path_for
+
+    output = _run(tmp_path, [verify_transport_masked()], task_fields={"task_source": "original"})
+    original = orjson.loads(materialized_path_for(output).read_bytes())
+    alternate = tmp_path / "alternate.jsonl"
+    alternate.write_bytes(orjson.dumps(original | {"task_source": "alternate"}) + b"\n")
+    client = reverify.setup_server_client()
+    client.global_config_dict.update({name: {"resources_servers": {"test": {}}} for name in ("alternate", "original")})
+    probed = []
+
+    async def get(*, server_name, url_path, **kwargs):
+        assert url_path == "/reverify_mode"
+        probed.append(server_name)
+        # Replacing the explicit file after the mode check cannot change the pending request.
+        alternate.write_bytes(orjson.dumps(original) + b"\n")
+        return MagicMock(verified=alternate_mode if server_name == "alternate" else "unsupported")
+
+    client.get = get
+    await reverify.RolloutReverificationHelper().run_from_config(
+        reverify.RolloutReverificationConfig(
+            materialized_inputs_jsonl_fpath=str(alternate),
+            rollouts_jsonl_fpath=str(output),
+            output_jsonl_fpath=str(tmp_path / "rejudged.jsonl"),
+            judge_failed_only=True,
+            settle_into_source=True,
+            disable_aggregation=True,
+            upload_rollouts=False,
+        )
+    )
+    assert probed == ["alternate"]
+    assert verifier["posted"] == ([("alternate", "/verify")] if alternate_mode == "stateless" else [])
+
+
 def test_a_settled_grade_that_does_not_bind_the_saved_answer_is_refused(tmp_path) -> None:
     output = _run(tmp_path, [verify_transport_masked()])
     (masked,) = bind_judge_failures(output)["failures"].values()

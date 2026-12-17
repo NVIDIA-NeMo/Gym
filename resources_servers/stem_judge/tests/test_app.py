@@ -941,6 +941,11 @@ class TestQuestionBankJudging:
         body = _request(_split(r"\boxed{2}")).model_dump()
         archived = body | {
             "_ng_failure_class": "judge_failed",
+            "_ng_failure_judge_error": "old outage",
+            "_ng_failure_id": "old-event",
+            "_ng_failure_events": {"old-event": {}},
+            "_ng_failure_events_omitted": True,
+            "failure_report": {"failure_id": "old-event"},
             "reward": 0.0,
             "mask_sample": True,
             "instance_config": {"mask_sample": True},
@@ -955,6 +960,8 @@ class TestQuestionBankJudging:
         assert graded.grading_status == "judged" and graded.rubric_score == 1
         assert graded.instance_config == {"source": "dataset", "mask_sample": True}
         assert graded.judge_evaluations[0].shared_call_id is None
+        assert not any(key.startswith("_ng_failure") for key in graded.model_dump())
+        assert "failure_report" not in graded.model_dump()
 
     @mark.parametrize(
         "change", ["group", "attempt", "candidate", "reference", "sampling", "ungrouped", "observed", "checkpoint"]
