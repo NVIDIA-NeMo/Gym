@@ -28,7 +28,7 @@ from asyncio import Semaphore
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from time import time
-from typing import Any, Callable, ClassVar, Optional
+from typing import Any, Callable, ClassVar, Literal, Optional
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -872,6 +872,7 @@ class OpenClawAgentConfig(BaseResponsesAPIAgentConfig):
     model_timeout_seconds: int = Field(default=600, gt=0)
     extra_args: list[str] = []
     openclaw_config: dict[str, Any] = Field(default_factory=dict)
+    compaction_mode: Literal["default", "safeguard"] | None = None
     context_window: Optional[int] = None
     max_output_tokens: Optional[int] = None
     model_compat: dict[str, Any] = Field(
@@ -1309,6 +1310,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             {
                 "agents": {
                     "defaults": {
+                        **session_config.get("agents", {}).get("defaults", {}),
                         "workspace": state.session.workdir,
                         "skipBootstrap": True,
                         "skills": [],
@@ -1950,6 +1952,10 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         # tool_search/tool_describe/dispatch_action. Keep the tool list 2026.6.11 exposed; 2026.6.11 accepts the key.
         cfg.setdefault("tools", {})["toolSearch"] = False
         self._deep_merge(cfg, copy.deepcopy(self.config.openclaw_config))
+        if self.config.compaction_mode is not None:
+            cfg.setdefault("agents", {}).setdefault("defaults", {}).setdefault("compaction", {})["mode"] = (
+                self.config.compaction_mode
+            )
         if self.config.model_server:
             providers = cfg.setdefault("models", {}).setdefault("providers", {})
             nemo = providers.setdefault("nemo", {})
