@@ -1127,6 +1127,39 @@ def test_a_run_that_broke_is_not_graded(stop_reason):
     assert agent_outcome_policy(response) is not OutcomeAction.VERIFY
 
 
+@pytest.mark.parametrize(
+    "error_text",
+    [
+        "Atom ended without a TaskResult: plain text",
+        "return_result validation failed: missing report",
+        "used all available output tokens",
+    ],
+)
+def test_policy_limit_errors_classify_as_agent_limit_and_verify(error_text):
+    response = _agent()._response(_episode(stop_reason="error", error=error_text), _body(), "r-0")
+    assert response.status == "failed"
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": "agent_limit"}
+    assert agent_outcome_policy(response) is OutcomeAction.VERIFY
+
+
+def test_context_limit_error_reports_incomplete_context_limit_and_verifies():
+    response = _agent()._response(
+        _episode(stop_reason="error", error="maximum context length exceeded (262144 tokens)"), _body(), "r-0"
+    )
+    assert response.status == "incomplete"
+    assert response.error is None
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": "model_context_limit"}
+    assert agent_outcome_policy(response) is OutcomeAction.VERIFY
+
+
+@pytest.mark.parametrize("error_text", ["LLM API error: HTTP 503 Service Unavailable", "boom"])
+def test_infra_and_unknown_errors_remain_unknown(error_text):
+    response = _agent()._response(_episode(stop_reason="error", error=error_text), _body(), "r-0")
+    assert response.status == "failed"
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": "unknown"}
+    assert agent_outcome_policy(response) is not OutcomeAction.VERIFY
+
+
 def test_the_response_model_is_the_requests_or_a_fixed_name():
     assert _agent()._response(_episode(), _body(), "r-0").model == "nooa"
     assert _agent()._response(_episode(), _params(input="task", model="served-policy"), "r-0").model == "served-policy"

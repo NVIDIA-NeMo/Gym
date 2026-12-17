@@ -83,6 +83,7 @@ from nemo_gym.core import (
     split_text_and_media,
 )
 from nemo_gym.core.correlation import TOKEN_CAPTURE_PATH_SEGMENT
+from nemo_gym.core.failure_kinds import AGENT_LIMIT
 from nemo_gym.models.token_capture import TOKEN_FIELDS
 from nemo_gym.sandbox import (
     AsyncSandbox,
@@ -109,6 +110,32 @@ from nemo_gym.trajectory import (
 _COMMIT = r"^[0-9a-f]{40}$"
 # A distribution name as Python packaging defines it.
 _DISTRIBUTION_NAME = re.compile(r"[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?")
+_CONTEXT_LIMIT_RE = re.compile(
+    r"maximum context length|context length|context_length_exceeded|max_model_len|prompt is too long|too many tokens",
+    re.IGNORECASE,
+)
+_AGENT_LIMIT_RE = re.compile(
+    r"IterationLimitExceeded|used all available output tokens|"
+    r"RetryLimitExceeded: Generation failed after|Atom ended without a TaskResult|"
+    r"returned plain text without a tool call|return_result validation failed"
+)
+_INFRA_ERROR_RE = re.compile(
+    r"LLM API error|SandboxConnection|Server disconnected|HTTP 50[0-9]|"
+    r"SandboxTimeout|PydanticSerializationError|UnicodeEncodeError|"
+    r"ConnectionError|TimeoutError"
+)
+
+
+def _is_context_limit_error(error: str | None) -> bool:
+    text = error or ""
+    return bool(_CONTEXT_LIMIT_RE.search(text)) and not _INFRA_ERROR_RE.search(text)
+
+
+def _is_agent_limit_error(error: str | None) -> bool:
+    text = error or ""
+    return bool(_AGENT_LIMIT_RE.search(text)) and not _INFRA_ERROR_RE.search(text)
+
+
 NOOA_REPOSITORY = "https://github.com/NVIDIA-NeMo/labs-OO-Agents"
 
 
@@ -1109,6 +1136,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         # failure from this outcome and the upstream HTTP status, not from the agent's HTTP 200.
         outcome: dict[str, str] = {}
         last_call = episode.model_calls[-1] if episode.model_calls else None
+        context_limit = False
         if status == "failed" and last_call is not None and (last_call.status_code or 0) >= 400:
             upstream = (last_call.response or {}).get("error")
             if isinstance(upstream, dict) and upstream.get("message"):
@@ -1117,6 +1145,16 @@ class NOOAAgent(SimpleResponsesAPIAgent):
                 AGENT_OUTCOME_METADATA_KEY: AgentOutcome(
                     failure_kind=MODEL_REQUEST_ERROR, status_code=last_call.status_code
                 ).model_dump_json(exclude_none=True)
+            }
+        elif status == "failed" and _is_context_limit_error(episode.error):
+            # BaseResponsesAPIAgent.report_context_limit() marks a context-window stop as incomplete without an
+            # error so the Environment Server verifies the agent's partial work.
+            status, error, context_limit = "incomplete", None, True
+        elif status == "failed" and _is_agent_limit_error(episode.error):
+            # Policy-budget or model-output-format stops (e.g. plain text without a tool call, return_result
+            # validation failure, output/iteration/retry limits) should be verified rather than retried as crashes.
+            outcome = {
+                AGENT_OUTCOME_METADATA_KEY: AgentOutcome(failure_kind=AGENT_LIMIT).model_dump_json(exclude_none=True)
             }
         elif status == "failed":
             # The agent or its worker broke: a worker that was killed without warning, an error the agent
@@ -1127,7 +1165,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             outcome = {
                 AGENT_OUTCOME_METADATA_KEY: AgentOutcome(failure_kind="unknown").model_dump_json(exclude_none=True)
             }
-        return NeMoGymResponse.model_validate(
+        response = NeMoGymResponse.model_validate(
             {
                 # The root agent's last model response: Gym attributes the rollout's final answer to the
                 # tokens of that call, which training needs.
@@ -1149,6 +1187,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
                 },
             }
         )
+        return self.report_context_limit(response) if context_limit else response
 
     def _evidence(self, state: NOOASession) -> AgentObservationBundle:
         """Observations only. Gym joins the model server's capture to these invocations by
