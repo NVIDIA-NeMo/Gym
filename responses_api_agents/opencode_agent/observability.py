@@ -95,8 +95,10 @@ def _steps_cut_by_time_limit(message_rows: list[Row], session_ids: set[str]) -> 
     """Return the assistant message that was still open in each session when the time limit ended OpenCode.
 
     The time limit ends OpenCode inside a step, so the last assistant message of a session can lack its step-finish
-    part, or every part. Only a message that OpenCode had neither completed nor failed is such a step; an earlier
-    unfinished message, or one that ended in an error, is still missing evidence.
+    part, or every part. Only a message that says when it started and records no completion, finish reason or error
+    is such a step; an earlier unfinished message, or one whose own record is missing or says it ended, is still
+    missing evidence. So is a message that ``untranslatedContent`` marks: the OpenCode 2 store held content for it
+    that the translation did not carry over.
     """
     last = {}
     for row in message_rows:
@@ -106,7 +108,13 @@ def _steps_cut_by_time_limit(message_rows: list[Row], session_ids: set[str]) -> 
     cut = set()
     for message_id, message in last.values():
         opencode_time = message.get("time") if isinstance(message.get("time"), dict) else {}
-        if not message.get("error") and opencode_time.get("completed") is None:
+        if (
+            opencode_time.get("created") is not None
+            and opencode_time.get("completed") is None
+            and message.get("finish") is None
+            and not message.get("error")
+            and not message.get("untranslatedContent")
+        ):
             cut.add(message_id)
     return cut
 
@@ -187,6 +195,7 @@ def append_opencode_turns(
         if timestamp is None:
             unavailable.add(message_id)
             continue
+        cut_step = message_id in cut_by_time_limit and "step-finish" not in types
         answer, reasoning, text_parts = [], [], []
         for part_id, part in message_parts:
             kind = part.get("type")
@@ -196,6 +205,11 @@ def append_opencode_turns(
             if kind in ("text", "reasoning") and part.get("synthetic") is not True and part.get("ignored") is not True:
                 if not isinstance(part.get("text"), str):
                     unavailable.add(message_id)
+                    continue
+                part_time = part.get("time") if isinstance(part.get("time"), dict) else {}
+                if cut_step and not part["text"] and part_time.get("end") is None:
+                    # OpenCode saves a part with empty text when its stream starts. The time limit cut this one
+                    # before any of its content was saved, so it holds nothing the model wrote.
                     continue
                 if kind == "text":
                     reply_reasoning, text = (
@@ -224,7 +238,7 @@ def append_opencode_turns(
             elif kind not in {"step-start", "step-finish", "snapshot", "patch", "retry", "text", "reasoning"}:
                 unavailable.add(message_id)
         if "step-finish" not in types:
-            if message_id not in cut_by_time_limit:
+            if not cut_step:
                 unavailable.add(message_id)
             if not answer and not reasoning and not text_parts:
                 continue
