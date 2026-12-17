@@ -6,8 +6,9 @@
 The ``inner`` provider starts one box from ``box_image`` with deny-all egress and at least ``min_disk_gib``. The kit
 (``kit/``) runs k3s in the box's own user, mount, network and cgroup namespaces (no privileged flag, no added
 capabilities, no host mounts) and serves the task's images from a per-task bundle on its loopback, so the box needs no
-egress. ``helm install`` starts the chart, then every exec and file transfer goes to the chart's main pod through
-``kubectl exec`` (file transfers as the owner of the path). Closing the handle closes the box, and the cluster with it.
+egress. ``helm install`` starts the chart, then every exec goes to the chart's main pod through ``kubectl exec`` and
+every file transfer through the main container's ``/proc/<pid>/root`` as the box's root. Closing the handle closes the
+box, and the cluster with it.
 
 The environment server passes a Helm task's settings as ``provider_options["helm"]``. Any other spec is refused.
 
@@ -78,14 +79,22 @@ _DIAGNOSTICS = (
     "export KUBECONFIG=/etc/rancher/k3s/k3s.yaml; kubectl get pods -A -o wide; "
     "kubectl get events -A --sort-by=.lastTimestamp | tail -40; tail -20 /var/log/k3s.log"
 )
-# Charts may drop CAP_DAC_OVERRIDE from the main container, so its root cannot enter a directory the task's user owns
-# (an agent's session folder). A file transfer runs as the owner of the deepest existing directory on its path.
-# Usage: sh -c AS_OWNER sh <path> <command...>
-AS_OWNER = (
-    'd=$1; until [ -e "$d" ]; do d=$(dirname "$d"); done; u=$(stat -c %U "$d"); shift; '
-    '[ "$u" = root ] && exec "$@"; exec runuser -u "$u" -- "$@"'
+# Files move as the box's root through /proc/<pid>/root of the main container, not by a process in the pod: charts may
+# drop CAP_DAC_OVERRIDE from that container's root (so it cannot enter a folder the task's user keeps private) and may
+# reap every process of the task's user once the agent is done (a freezer). Absolute symlinks on a path resolve from
+# the box. A written file and new folders get the owner of the deepest folder that existed.
+# Usage, in the kit's namespaces: sh -c INSPECT sh <namespace> <pod> [<container>], prints the container's CRI record
+INSPECT = (
+    'c=${3:-$(kubectl -n "$1" get pod "$2" -o "jsonpath={.spec.containers[0].name}")}; '
+    'id=$(kubectl -n "$1" get pod "$2" -o "jsonpath={.status.containerStatuses[?(@.name==\\"$c\\")].containerID}") && '
+    'k3s crictl inspect "${id#*://}"'
 )
-WRITE = 'mkdir -p -- "$(dirname -- "$1")" && cat > "$1" && chmod "$2" "$1"'  # sh -c WRITE sh <target> <mode>, stdin
+# Usage: sh -c WRITE sh <container root> <path> <mode>, the content on stdin
+WRITE = (
+    'f=$1$2; e=$(dirname "$f"); until [ -e "$e" ]; do e=$(dirname "$e"); done; o=$(stat -c %u:%g "$e"); '
+    'mkdir -p "$(dirname "$f")" && cat > "$f" && chmod "$3" "$f" || exit; '
+    'd=$f; while [ "$d" != "$e" ]; do chown "$o" "$d" || exit; d=$(dirname "$d"); done'
+)
 
 
 @dataclass(frozen=True)
@@ -376,10 +385,8 @@ class K3sBoxProvider:
         mode = f"{Path(source_path).stat().st_mode & 0o7777:o}"
         await self._inner.upload_file(target.box, Path(source_path), staged)
         try:
-            write = shlex.join(["sh", "-c", WRITE, "sh", target_path, mode])
-            await self._box_ok(
-                target.box, f"{self._as_owner(target, Path(target_path).parent)} {write} < {staged}", 600
-            )
+            write = shlex.join(["sh", "-c", WRITE, "sh", await self._main_root(target), target_path, mode])
+            await self._box_ok(target.box, f"{write} < {staged}", 600)
         finally:
             await self._box(target.box, f"rm -f {staged}", 60)
 
@@ -387,8 +394,8 @@ class K3sBoxProvider:
         target: _Pod = handle.raw
         staged = f"{BOX}/fetch-{uuid.uuid4().hex}"
         try:
-            read = shlex.join(["cat", "--", source_path])
-            await self._box_ok(target.box, f"{self._as_owner(target, source_path)} {read} > {staged}", 600)
+            read = shlex.join(["cat", "--", await self._main_root(target) + source_path])
+            await self._box_ok(target.box, f"{read} > {staged}", 600)
             Path(target_path).parent.mkdir(parents=True, exist_ok=True)
             await self._inner.download_file(target.box, staged, Path(target_path))
         finally:
@@ -424,8 +431,11 @@ class K3sBoxProvider:
     def _container(target: _Pod) -> str:
         return f" -c {shlex.quote(target.container)}" if target.container else ""
 
-    def _as_owner(self, target: _Pod, path: str | Path) -> str:
-        return f"{self._kubectl_exec(target)} -- sh -c {shlex.quote(AS_OWNER)} sh {shlex.quote(str(path))}"
+    async def _main_root(self, target: _Pod) -> str:
+        """``/proc/<pid>/root`` of the main container as the box sees it, looked up for each transfer."""
+        args = [target.namespace, target.pod, *([target.container] if target.container else [])]
+        record = await self._box_ok(target.box, f"{KUBE} {shlex.join(['sh', '-c', INSPECT, 'sh', *args])}", 60)
+        return f"/proc/{int(json.loads(record)['info']['pid'])}/root"
 
     async def _box(self, box: SandboxHandle, command: str, timeout_s: float | None) -> SandboxExecResult:
         return await self._inner.exec(box, command, timeout_s=timeout_s, user="root")

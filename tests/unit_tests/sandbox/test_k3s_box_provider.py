@@ -3,7 +3,6 @@
 
 import asyncio
 import json
-import os
 import shlex
 import subprocess
 from pathlib import Path
@@ -19,7 +18,6 @@ from nemo_gym.sandbox.providers.base import (
     SandboxSpec,
 )
 from nemo_gym.sandbox.providers.k3s_box.provider import (
-    AS_OWNER,
     CNI_FILE,
     KIT_FILES,
     WRITE,
@@ -211,38 +209,34 @@ async def test_model_route_opens_the_tunnel_service_and_one_egress_allowance(tmp
     assert route._tunnels == {}
 
 
-def test_transfers_run_as_the_owner_of_the_deepest_existing_directory(tmp_path):
-    # The scripts as the main pod runs them, with a runuser stand-in that records the user and runs the command.
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    (bin_dir / "runuser").write_text('#!/bin/sh\necho "$2" >> "$RUNUSER_LOG"; shift 3; exec "$@"\n')
-    (bin_dir / "runuser").chmod(0o755)
-    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "RUNUSER_LOG": str(tmp_path / "users")}
-    owned = tmp_path / "session"
-    owned.mkdir()
+def test_write_makes_the_folders_and_gives_them_the_owner_of_the_deepest_existing_folder(tmp_path):
+    # The script as the box runs it, with this test's folder standing in for /proc/<pid>/root.
+    root = tmp_path / "root"
+    (root / "session").mkdir(parents=True)
     source = tmp_path / "runner.sh"
     source.write_text("echo hi\n")
-    target = owned / "new" / "runner.sh"
-    write = ["sh", "-c", AS_OWNER, "sh", str(target.parent), "sh", "-c", WRITE, "sh", str(target), "755"]
-    subprocess.run(write, stdin=source.open("rb"), env=env, check=True)
-    read = subprocess.run(
-        ["sh", "-c", AS_OWNER, "sh", str(target), "cat", "--", str(target)], env=env, check=True, capture_output=True
-    )
-    assert read.stdout == b"echo hi\n" and target.stat().st_mode & 0o777 == 0o755
-    # Each transfer ran as the owner of the nearest directory that existed (this test's user, not root).
-    assert (tmp_path / "users").read_text().split() == [owned.owner(), target.owner()]
+    write = ["sh", "-c", WRITE, "sh", str(root), "/session/new/runner.sh", "755"]
+    subprocess.run(write, stdin=source.open("rb"), check=True)
+    target = root / "session" / "new" / "runner.sh"
+    assert target.read_text() == "echo hi\n" and target.stat().st_mode & 0o777 == 0o755
+    assert target.owner() == target.parent.owner() == (root / "session").owner()
 
 
-async def test_upload_and_download_go_through_the_owner_script(tmp_path):
+async def test_transfers_go_through_the_main_containers_proc_root(tmp_path):
     provider = make_provider(tmp_path)
     handle = await provider.create(helm_spec(tmp_path))
     box = RecordingBox.last
+    box.replies["crictl inspect"] = SandboxExecResult(
+        stdout=json.dumps({"info": {"pid": 4242}}), stderr="", return_code=0
+    )
     source = tmp_path / "f.sh"
     source.write_text("x")
     source.chmod(0o640)
     await provider.upload_file(handle, source, "/tmp/s/f.sh")
     await provider.download_file(handle, "/tmp/s/out.json", tmp_path / "out.json")
+    inspect = [c for c in box.commands if "crictl inspect" in c]
     up = next(c for c in box.commands if "cat >" in c)
-    down = next(c for c in box.commands if " cat -- " in c)
-    assert shlex.quote(AS_OWNER) in up and " sh /tmp/s " in up and "/tmp/s/f.sh 640 < /tmp/sre/stage-" in up
-    assert " sh /tmp/s/out.json cat -- /tmp/s/out.json > /tmp/sre/fetch-" in down
+    down = next(c for c in box.commands if c.startswith("cat -- "))
+    assert len(inspect) == 2 and all(c.endswith(" sh default web-0 main") for c in inspect)
+    assert " sh /proc/4242/root /tmp/s/f.sh 640 < /tmp/sre/stage-" in up
+    assert down.startswith("cat -- /proc/4242/root/tmp/s/out.json > /tmp/sre/fetch-")
