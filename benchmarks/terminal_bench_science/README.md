@@ -13,7 +13,7 @@ artifacts.
 [`environment_servers/harbor`](../../environment_servers/harbor/README.md) environment server,
 through the committed entry
 [`environments/harbor/terminal_bench_science`](../../environments/harbor/terminal_bench_science/README.md),
-as Terminal-Bench 4's mini-SWE preset does. `terminal_bench_science/resources_server`
+as Terminal-Bench 4's mini-SWE preset does. `terminal_bench_science/all_tasks`
 (`codex.yaml`), its other Codex preset and its deprecated `/run` preset
 (`miniswe_legacy_agent`) reuse the pinned Harbor-package runtime in
 [`resources_servers/terminal_bench_4`](../../resources_servers/terminal_bench_4/README.md); only
@@ -32,7 +32,7 @@ working directory is `/`. These skips and failures have no reward and are exclud
 default `mean/reward`: at most 65 tasks can return rewards, even if every other task succeeds
 in setup. This is an upper bound, not validated coverage; the two remaining Compose tasks
 are untested. The unadjusted mean is not a full 70-task leaderboard score. For full task
-coverage, use `terminal_bench_science/resources_server`, which runs every task on the resources
+coverage, use `terminal_bench_science/all_tasks`, which runs every task on the resources
 server. Harbor-path and resources-server scores are separate measurements, so each route has its
 own catalog entry: they differ in coverage and in how a verifier timeout is scored, and the
 `/run` relay preset also scores a killed runner as zero without verification
@@ -392,13 +392,13 @@ How the profile runs:
   contains its session directory under `/tmp`, so these two tasks are refused at seed. Each is
   recorded once in `rollouts_failures.jsonl` as a terminal failure with no reward, so it is left
   out of `mean/reward`; their reference solutions pass on this path. Count them as fails when you
-  compare with the leaderboard, or run them on `terminal_bench_science/resources_server` (Codex
+  compare with the leaderboard, or run them on `terminal_bench_science/all_tasks` (Codex
   or the `/run` profile).
 
 ### `/run` profile
 
 `terminal_bench_science/miniswe_legacy_agent` (`miniswe_legacy_agent.yaml`), a run preset of
-`terminal_bench_science/resources_server`, is deprecated. It keeps
+`terminal_bench_science/all_tasks`, is deprecated. It keeps
 the previous profile unchanged: [`miniswe_sandboxed_agent`](../../responses_api_agents/miniswe_sandboxed_agent/README.md)
 over the `legacy_agent` `/run` relay of the resources server, on identity rows (`prepare.py`,
 `data/benchmark.jsonl`), with the instruction delivered by the resources seed. It installs
@@ -412,7 +412,7 @@ compare their scores as the same measurement. `data/example.jsonl` and
 
 ### Codex in the task sandbox
 
-`terminal_bench_science/resources_server` (`codex.yaml`) runs the Codex CLI inside each task sandbox
+`terminal_bench_science/all_tasks` (`codex.yaml`) runs the Codex CLI inside each task sandbox
 through [`codex_agent`](../../responses_api_agents/codex_agent/README.md), composed with the
 resources server and `single_agent_turn_legacy`, which seeds both, closes Codex before grading,
 then closes the resources session. The resources server lends the task sandbox through
@@ -447,7 +447,7 @@ needs `pathspec`, which Gym's own environment leaves out, so the script runs its
 resources server's environment, setting that up first as `gym env start` would:
 
 ```sh
-gym eval prepare --benchmark terminal_bench_science/resources_server \
+gym eval prepare --benchmark terminal_bench_science/all_tasks \
   '+prepare_script_args.task_names=[mri-harmonization,eeg-erp-recovery]'
 ```
 
@@ -576,7 +576,7 @@ gym eval run --benchmark terminal_bench_science/miniswe_legacy_agent --split ben
 ```
 
 `gym eval prepare` writes the `/run` profile's identity rows with `prepare.py`. For Codex, the
-entry's default config, use `--benchmark terminal_bench_science/resources_server` in both
+entry's default config, use `--benchmark terminal_bench_science/all_tasks` in both
 commands; its rows come from
 `prepare_codex.py`, which runs itself in the resources server's environment when Gym's lacks
 `pathspec` (see [Codex in the task sandbox](#codex-in-the-task-sandbox)).

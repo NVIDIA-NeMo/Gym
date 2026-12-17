@@ -2183,11 +2183,11 @@ def test_each_harness_recipe_binds_its_own_deepswe_instances(harness: str, agent
     assert environment["resources_server"]["name"] == resources_name
     assert environment["agent_server"]["name"] == agent_name
     # deepswe/opencode keeps the dataset on its resources server and routes the rows by taskset. A preset on
-    # single_agent_turn_legacy binds the same dataset to its agent, which routes the rows to its Environment Server.
+    # single_agent_turn_legacy binds the same dataset, taskset included, to its agent. It has no route for the
+    # taskset, so the taskset only names the tasks and the rows go to the agent's Environment Server as flat rows.
     opencode_datasets = opencode["deepswe_opencode_resources_server"]["resources_servers"]["deepswe"]["datasets"]
-    assert agent["datasets"] == [
-        {key: value for key, value in dataset.items() if key != "taskset"} for dataset in opencode_datasets
-    ]
+    assert agent["datasets"] == opencode_datasets
+    assert "environment_server_routes" not in recipe
     # One runtime, staged at the fixed path the harness runs it from.
     assert resources["agent_runtime_path"] == f'${{oc.env:DEEPSWE_{harness.upper()}_RUNTIME,""}}'
     assert agent["sandbox_runtime_dir"] == app_module.AGENT_RUNTIME

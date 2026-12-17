@@ -28,6 +28,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import psutil
 import pytest
 import yaml
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
@@ -113,6 +116,28 @@ class TestSanity:
     def test_semaphore_initialized(self) -> None:
         agent = _make_agent(concurrency=4)
         assert agent.sem._value == 4
+
+
+@pytest.mark.parametrize("version", ["2026.7.1", "latest"])
+def test_local_run_rejects_unsupported_compaction_before_seed(monkeypatch: pytest.MonkeyPatch, version: str) -> None:
+    agent = _make_agent(openclaw_version="2026.11.5", compaction_enabled=False)
+    monkeypatch.setenv("OPENCLAW_VERSION", version)
+    with TestClient(agent.setup_webserver()) as client:
+        response = client.post(
+            "/run", json={"responses_create_params": {"input": "task"}, "_ng_task_index": 1, "_ng_rollout_index": 2}
+        )
+    assert response.status_code == 422
+    assert "OpenClaw" in response.json()["detail"]
+    agent.server_client.post.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_local_compaction_checks_installer_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    agent = _make_agent(openclaw_version="2026.11.5", compaction_enabled=True)
+    monkeypatch.setenv("OPENCLAW_VERSION", "2026.6.11")
+    with pytest.raises(HTTPException, match="2026.8.1") as error:
+        await agent._run_openclaw("task", None)
+    assert error.value.status_code == 422
 
 
 @pytest.mark.asyncio
@@ -371,6 +396,21 @@ class TestParseOpenclawSession:
 
 
 class TestBuildOpenclawConfig:
+    @pytest.mark.parametrize(("enabled", "expected"), [(None, False), (True, True)])
+    def test_local_compaction_enabled_precedence(self, enabled, expected) -> None:
+        local = {"agents": {"defaults": {"compaction": {"enabled": False, "mode": "default"}}}}
+        agent = _make_agent(openclaw_version="2026.11.5", openclaw_config=local, compaction_enabled=enabled)
+        cfg = agent._build_openclaw_config({})
+        assert cfg["agents"]["defaults"]["compaction"] == {"enabled": expected, "mode": "default"}
+
+    def test_compaction_mode_still_works_on_2026_6_11(self) -> None:
+        cfg = _make_agent(openclaw_version="2026.6.11", compaction_mode="safeguard")._build_openclaw_config({})
+        assert cfg["agents"]["defaults"]["compaction"] == {"mode": "safeguard"}
+
+    def test_invalid_compaction_enabled_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="compaction_enabled"):
+            _config(openclaw_version="2026.11.5", compaction_enabled="no")
+
     def test_headless_message_tool_denied(self) -> None:
         agent = _make_agent()
         cfg = agent._build_openclaw_config({})

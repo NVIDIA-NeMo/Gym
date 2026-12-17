@@ -21,14 +21,17 @@ wordle_gymnasium_agent:
       datasets:
         - name: train
           type: train
+          taskset: wordle:train
           jsonl_fpath: environments/wordle/data/train.jsonl
           license: Apache 2.0
         - name: validation
           type: validation
+          taskset: wordle:validation
           jsonl_fpath: environments/wordle/data/validation.jsonl
           license: Apache 2.0
         - name: example
           type: example
+          taskset: wordle:example
           jsonl_fpath: environments/wordle/data/example.jsonl
           license: Apache 2.0
       # Lookup tools also use steps, so leave room for all 6 guesses.
