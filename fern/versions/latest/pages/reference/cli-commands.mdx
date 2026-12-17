@@ -296,7 +296,7 @@ The JSON output includes three path fields:
 - `manifest_path`: the entry's `manifest.yaml`, or `null` when the entry has no manifest.
 
 All non-null paths are absolute with symlinks resolved. A path reached through a symlink therefore uses its target's location in the output.
-For example, the config for `aalcr/config_v1_1` is `benchmarks/aalcr/config_v1_1.yaml`, beside its entry directory `benchmarks/aalcr/config_v1_1/`.
+For example, the config for `aalcr/v1_1` is `benchmarks/aalcr/config_v1_1.yaml`, beside its entry directory `benchmarks/aalcr/v1_1/`.
 
 The inspect view and `--json` report server **implementation names**, such as `simple_agent`, rather than config instance names, such as `demo_agent`. This differs from `agent_name` in `gym list benchmarks --json`, which identifies an instance.
 
@@ -415,7 +415,7 @@ a second pull of an unchanged dataset downloads nothing and says so. Refer to
 
 ```bash
 gym dataset pull terminal_bench_4                                  # the entry's source, into environments/harbor/terminal_bench_4/
-gym dataset pull harbor:terminal-bench/terminal-bench@4.0.0        # the same folder: the entry declares this reference
+gym dataset pull harbor:terminal-bench/terminal-bench@4.1.0        # the same folder: the entry declares this reference
 gym dataset pull harbor:terminal-bench/terminal-bench-2-1          # no entry declares `latest`: environments/harbor/terminal-bench-2-1/
 ```
 
@@ -886,8 +886,8 @@ Each task's id comes from its row's `task_id`, `problem_id` or `instance_id`, an
 | `--schema` | Print the plan file's JSON Schema and exit. |
 
 ```bash
-gym eval plan --benchmark swebench/verified/opencode --out plan.json
-gym eval plan --benchmark swebench/verified/opencode --task-ids astropy__astropy-12907 --out plan.json
+gym eval plan --benchmark swebench/verified --out plan.json
+gym eval plan --benchmark swebench/verified --task-ids astropy__astropy-12907 --out plan.json
 gym eval plan --schema
 ```
 
@@ -1138,6 +1138,7 @@ row's `agent_ref.name`; `--agent-version` records the version of that agent impl
 | `--output-dir DIR` | New directory for the ATIF files and manifest. |
 | `--session-id ID` | Stable identifier for the source evaluation run. |
 | `--agent-version VERSION` | Version of the agent implementation that produced the rollouts. |
+| `+model_call_capture_dir=DIR` | Where rows written with `row_media: reference` keep their images: the run's model-call capture directory. Defaults to the one in the run's saved config next to the rollouts file (or the run's, for its failures sidecar). |
 
 ```bash
 gym eval export atif \
@@ -1513,7 +1514,7 @@ Compare two rollout JSONL files task by task. A temporary migration aid: before 
 gym dev compare old/rollouts.jsonl new/rollouts.jsonl --logs-root environment_servers/harbor --json compare.json
 ```
 
-Rows are joined by task id (`_ng_task_id` on the Harbor path; `task_name` or a `verifier_metadata` id on legacy servers; override with `--key FIELD`). When both sides span several tasksets, tasks are keyed and listed as `taskset/task_id`. When only one side does, the other side keeps its plain task ids and each is matched to the task id that appears in exactly one taskset (or in that side's own taskset); an id that recurs across tasksets is reported as ambiguous and listed as missing. A masked-failures sidecar (`<name>_failures.jsonl`) is folded back in, keeping only the last record per rollout and none for a rollout that was later scored; a record that names no task is listed as masked under `unknown (<side>) #<n>`. Each task is classified as identical, flipped (split into old-win and new-win), masked, or missing (only one side has it). A task is masked when either side has `mask_sample` true, a `reward` that is absent or null, or a NaN or infinite reward (reported with the raw value). A `failure_kind` on a row with `mask_sample` false (such as the Harbor server's scored zero for a verifier timeout) does not mask: the reward counts, and a flip it causes is listed as a flip with the `failure_kind` printed beside the side that carries it. A flip where one side also reports an agent error is listed separately as a rerun candidate. A string or boolean `reward` is an input error that names the file, line and task. When a side has several rows for a task, the mean reward is compared. For every flip the report prints both rewards and the last `--tail` lines (default 15) of the losing side's verifier output, read from `verifier_logs_dir` (resolved against the losing side's own file directory, then the current directory, then `--logs-root`) or from the row's embedded `test_output`; a log that cannot be read is reported as unavailable with the reason. `gym --json dev compare OLD NEW` prints the JSON summary on stdout instead of the report (the same object `--json PATH` writes). The exit code is 0 for a report and 1 when an input cannot be read or the `--json PATH` file cannot be written.
+Rows are joined by task id (`_ng_task_id` on the Harbor path; `task_name` or a `verifier_metadata` id on legacy servers; override with `--key FIELD`). When both sides span several tasksets, tasks are keyed and listed as `taskset/task_id`; a taskset such as `swebench/verified` contains `/` itself. When only one side does, the other side keeps its plain task ids and each is matched to the task id that appears in exactly one taskset (or in that side's own taskset); an id that recurs across tasksets is reported as ambiguous and listed as missing. A masked-failures sidecar (`<name>_failures.jsonl`) is folded back in, keeping only the last record per rollout and none for a rollout that was later scored; a record that names no task is listed as masked under `unknown (<side>) #<n>`. Each task is classified as identical, flipped (split into old-win and new-win), masked, or missing (only one side has it). A task is masked when either side has `mask_sample` true, a `reward` that is absent or null, or a NaN or infinite reward (reported with the raw value). A `failure_kind` on a row with `mask_sample` false (such as the Harbor server's scored zero for a verifier timeout) does not mask: the reward counts, and a flip it causes is listed as a flip with the `failure_kind` printed beside the side that carries it. A flip where one side also reports an agent error is listed separately as a rerun candidate. A string or boolean `reward` is an input error that names the file, line and task. When a side has several rows for a task, the mean reward is compared. For every flip the report prints both rewards and the last `--tail` lines (default 15) of the losing side's verifier output, read from `verifier_logs_dir` (resolved against the losing side's own file directory, then the current directory, then `--logs-root`) or from the row's embedded `test_output`; a log that cannot be read is reported as unavailable with the reason. `gym --json dev compare OLD NEW` prints the JSON summary on stdout instead of the report (the same object `--json PATH` writes). The exit code is 0 for a report and 1 when an input cannot be read or the `--json PATH` file cannot be written.
 
 ---
 
@@ -1586,7 +1587,7 @@ The most common Hydra overrides now have dedicated flags:
 | `+create_pr=true` | `--create-pr` |
 | `+outdated=true` | `--outdated` |
 
-For standalone rollout collection, `num_samples_in_parallel` limits active requests, while `max_resident_rollout_tasks` limits how many rollout tasks the driver creates at once. When both are set, active requests cannot exceed the lower limit. Both settings are optional; leaving the task window unset preserves the previous admission behavior. Set `retain_results_in_memory=false` for artifact-oriented runs: results are appended and flushed as they complete, and `run_from_config()` returns `[]` instead of the ordered full result list. Aggregation and upload may still load the persisted results into memory. These settings are available through the collection config or Hydra overrides such as `+max_resident_rollout_tasks=64` and `+retain_results_in_memory=false`.
+For standalone rollout collection, `num_samples_in_parallel` limits active requests, while `max_resident_rollout_tasks` limits how many rollout tasks the driver creates at once. When both are set, active requests cannot exceed the lower limit. Both settings are optional; leaving the task window unset preserves the previous admission behavior. With `retain_results_in_memory=false`, the driver writes each row once and drops it, and `run_from_config()` returns `[]` instead of the ordered full result list. Aggregation reads the saved rows back one at a time and keeps only what `/aggregate_metrics` receives, so memory follows the largest in-flight rows rather than the run. `gym eval run` and `ng_collect_rollouts` discard the returned list, so set `+retain_results_in_memory=false` for long runs. Rollout upload to an exporter, the end-of-run health check's reads of failed rows, and the aggregation repeated after a re-judgment settles a judge failure still load every row they read. These settings are available through the collection config or Hydra overrides such as `+max_resident_rollout_tasks=64` and `+retain_results_in_memory=false`.
 
 ### Common workflows, before and after
 

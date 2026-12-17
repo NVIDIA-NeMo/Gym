@@ -31,6 +31,7 @@ from nemo_gym.artifacts.run_files import (
     QUALITY_SUMMARY_SOURCES_KEY,
     ROLLOUT_VERDICTS_FILENAME,
 )
+from nemo_gym.core.failure_kinds import AGENT_LIMIT, AGENT_TIMEOUT, MODEL_CONTEXT_LIMIT, MODEL_OUTPUT_LIMIT
 from nemo_gym.rollouts.health.checks import (
     _INCOMPLETE_MODEL_CALL_GAPS,
     _LENGTH_LIMIT_FINISH_REASONS,
@@ -38,9 +39,13 @@ from nemo_gym.rollouts.health.checks import (
     _ROLLOUT_SPECS,
     _TASK_SPECS,
     CHECK_REGISTRY,
+    REFERENCED_CONVERSATION_HEADS,
+    PayloadUnavailable,
+    _agent_outcome_kind,
     _bind_policy_call_views,
     _canonical_trajectory,
     _ended_on_failed_call,
+    _is_budget_exhausted,
     _is_failed,
     _is_failed_attempt,
     _is_length_refusal,
@@ -144,7 +149,53 @@ def _read_record(line: _LineSlice) -> tuple[dict[str, Any], str | None]:
 
 def _worker(payload: _WorkerInput) -> RolloutDigest:
     record, parse_error = _read_record(payload.line)
-    return evaluate_record(record, payload.ignored_checks, line=payload.line, parse_error=parse_error)
+    return evaluate_record(
+        record, payload.ignored_checks, line=payload.line, parse_error=parse_error, capture_dirs=payload.capture_dirs
+    )
+
+
+def _referenced_conversation_heads(capture_dirs: Sequence[Path]) -> Any:
+    """Read the opening keys (`_conversation_head`) of the requests ``payload_ref`` entries name.
+
+    Only opening keys are read (``CaptureStore.iter_openings``): no history is rebuilt, no blob is read, and each
+    line keeps only its key. Each capture file is read once, on the first reference into it, in each capture dir
+    that holds it until the line holds the named call.
+    """
+    # Lazy: the capture store pulls in the model-server stack, which health workers do not need otherwise.
+    from nemo_gym.models.capture_format import OPENING_KEY
+    from nemo_gym.rollouts.model_calls import capture_file_stores, iter_capture_requests
+
+    stores: dict[str, list[Any]] = {}
+    # Per capture file and position in ``stores``: each line's model call id and opening key; None when unreadable.
+    heads: dict[tuple[str, int], dict[int, tuple[str | None, str | None]] | None] = {}
+
+    def heads_in(capture_file: str, position: int) -> dict[int, tuple[str | None, str | None]] | None:
+        if (capture_file, position) not in heads:
+            store, rollout_id = stores[capture_file][position]
+            try:
+                heads[capture_file, position] = {
+                    index: (model_call_id, request.get(OPENING_KEY) if isinstance(request, dict) else None)
+                    for index, model_call_id, request in iter_capture_requests(store, rollout_id, openings=True)
+                }
+            except OSError as error:
+                # As for any capture read here: an unreadable capture leaves the check unobserved, not the report.
+                logger.debug("Could not read capture %s in %s: %s", capture_file, store.root, error)
+                heads[capture_file, position] = None
+        return heads[capture_file, position]
+
+    def read(ref: dict[str, Any]) -> Any:
+        capture_file, call_index = ref.get("capture_file"), ref.get("call_index")
+        if not isinstance(capture_file, str) or type(call_index) is not int:
+            raise PayloadUnavailable("malformed payload_ref")
+        if capture_file not in stores:
+            stores[capture_file] = list(capture_file_stores(capture_dirs, capture_file))
+        for position in range(len(stores[capture_file])):
+            found = (heads_in(capture_file, position) or {}).get(call_index)
+            if found is not None and ref.get("model_call_id") in (None, found[0]):
+                return found[1]
+        raise PayloadUnavailable(f"capture line {capture_file}:{call_index} is not readable")
+
+    return read
 
 
 def evaluate_record(
@@ -153,12 +204,29 @@ def evaluate_record(
     *,
     line: _LineSlice | None = None,
     parse_error: str | None = None,
+    capture_dirs: Sequence[Path] = (),
 ) -> RolloutDigest:
     """Evaluate every rollout-level check on one rollout record.
 
     The one code path behind both the post-run report (which reads ``record`` from a JSONL ``line``)
-    and live emission (which passes the in-memory result, so ``line`` is ``None``).
+    and live emission (which passes the in-memory result, so ``line`` is ``None``). ``capture_dirs`` lets the
+    checks read requests a row only references (``model_call_payloads: reference``); without them, a check that
+    needs such a request is unobserved.
     """
+    token = REFERENCED_CONVERSATION_HEADS.set(_referenced_conversation_heads(capture_dirs) if capture_dirs else None)
+    try:
+        return _evaluate_record(record, ignored_checks, line=line, parse_error=parse_error)
+    finally:
+        REFERENCED_CONVERSATION_HEADS.reset(token)
+
+
+def _evaluate_record(
+    record: dict[str, Any],
+    ignored_checks: frozenset[str],
+    *,
+    line: _LineSlice | None,
+    parse_error: str | None,
+) -> RolloutDigest:
     unreadable_identity = (
         f"__unreadable_record__:input-{line.source_index}:line-{line.line_number}" if line is not None else None
     )
@@ -237,18 +305,24 @@ def evaluate_record(
             if not has_required_bindings:
                 unobserved.append(spec.id)
                 continue
-        if spec.id == "rollout_token_count_mismatch" and (
-            not turn_call_scope_complete
-            or not bindings.complete
-            or not bindings.matched_calls
-            or not _transcript_tokens(record)[2]
-            or any(
-                not _is_failed_attempt(call) and (call.get("tokens_in") is None or call.get("tokens_out") is None)
-                for call in bindings.matched_calls
-            )
-        ):
-            unobserved.append(spec.id)
-            continue
+        if spec.id == "rollout_token_count_mismatch":
+            _, _, states_usage_total = _transcript_tokens(record)
+            if not states_usage_total and _agent_outcome_kind(record) in _LIMIT_OUTCOME_KINDS:
+                # A limit can end a run inside a step whose usage was never stored, so the agent states no usage
+                # total. The check has no total to compare, and the rollout is not left unobserved for it.
+                continue
+            if (
+                not turn_call_scope_complete
+                or not bindings.complete
+                or not bindings.matched_calls
+                or not states_usage_total
+                or any(
+                    not _is_failed_attempt(call) and (call.get("tokens_in") is None or call.get("tokens_out") is None)
+                    for call in bindings.matched_calls
+                )
+            ):
+                unobserved.append(spec.id)
+                continue
         if spec.id == "model_call_runaway_generation" and any(
             not _is_length_refusal(call)
             and call.get("finish_reason") in _LENGTH_LIMIT_FINISH_REASONS
@@ -258,6 +332,11 @@ def evaluate_record(
             unobserved.append(spec.id)
         try:
             findings.extend(_ROLLOUT_CHECKS[spec.id](record, trajectory, bindings, subject))
+        except PayloadUnavailable as error:
+            # The check needs a request the row only references and no capture provides: what it concluded without
+            # it stands, and the check is not fully observed.
+            findings.extend(error.findings)
+            unobserved.append(spec.id)
         except Exception as exc:
             unobserved.append(spec.id)
             if "check_execution_error" not in ignored_checks:
@@ -281,6 +360,9 @@ def evaluate_record(
     identities = [identity for call in calls if (identity := _replay_identity(call)) is not None]
     duplicated = sum(count - 1 for count in Counter(identities).values() if count > 1)
     transcript_prompt, transcript_completion, _ = _transcript_tokens(record)
+    # Counted only where `rollout_ended_on_failed_model_call` could judge: a model whose conversations cannot be
+    # compared leaves that check unobserved, and the count leaves it out (`_ended_on_failed_call`).
+    ended_on_error = model_calls_observed and _ended_on_failed_call(record, calls)
 
     return RolloutDigest(
         task_index=task_index,
@@ -309,8 +391,9 @@ def evaluate_record(
             for call in failed
         ),
         errors_by_status=dict(errors_by_status),
-        ended_on_error=model_calls_observed and _ended_on_failed_call(calls),
+        ended_on_error=ended_on_error,
         context_window_exceeded=_context_window_exceeded(record),
+        agent_outcome_kind=_agent_outcome_kind(record),
         verification_skipped=(
             record.get("verification_skipped") if isinstance(record.get("verification_skipped"), bool) else None
         ),
@@ -526,9 +609,9 @@ def _response_population(scope_complete: bool, bindings: Any) -> dict[str, list[
 
     Selected means bound to an agent turn of a complete call scope. A bound call that failed is a trial matter and
     is left out. Every other bound call must carry an explicit 2xx/3xx status, a raw response and a call id, or the
-    population is unknown. A fault is judged from the raw output itself: a length-limited finish that is not a
-    length refusal (truncated), an explicit provider repetition stop, or an output with nothing usable
-    (`_response_has_usable_output`: empty, reasoning only or malformed). Token counts alone are never a fault.
+    population is unknown. Explicit provider repetition is a fault even with retained output. Otherwise empty,
+    reasoning-only or malformed output is a fault unless the successful response exhausted its generation budget.
+    Budget exhaustion alone is a model outcome; token counts alone are never a fault.
     """
     if not scope_complete or not bindings.complete:
         return None
@@ -536,26 +619,41 @@ def _response_population(scope_complete: bool, bindings: Any) -> dict[str, list[
     faulted: list[str] = []
     for call in bindings.matched_calls:
         status = call.get("status_code")
-        # The SSE capture marks a stream that stopped on its output budget as failed; the model still answered.
-        length_incomplete = (
-            type(status) is int
-            and 200 <= status < 400
-            and isinstance(call.get("response"), dict)
-            and call.get("response_status") == "incomplete"
-            and call.get("error_category") == "incomplete"
-            and call.get("finish_reason") in _LENGTH_LIMIT_FINISH_REASONS
-            and not _is_length_refusal(call)
-        )
-        if _is_failed(call) and not length_incomplete:
+        if _is_failed(call):
             continue
         identity = str(call.get("model_call_id") or call.get("response_id") or "")
         if type(status) is not int or not 200 <= status < 400 or call.get("response") is None or not identity:
             return None
         selected.append(identity)
-        truncated = call.get("finish_reason") in _LENGTH_LIMIT_FINISH_REASONS and not _is_length_refusal(call)
-        if truncated or _is_repetition_stop(call) or not _response_has_usable_output(call["response"]):
+        if _is_repetition_stop(call) or (
+            not _is_budget_exhausted(call) and not _response_has_usable_output(call["response"])
+        ):
             faulted.append(identity)
     return {"selected": sorted(selected), "faulted": sorted(faulted)}
+
+
+# The agent outcomes that name the limit which ended a run: the run's time limit, the harness's own cap on steps, a
+# model reply that stopped at its output-token limit, and a full context window. Each is the model's own result: the
+# shared failure classification, which recovery applies, puts every one of them in the `model` class.
+_LIMIT_OUTCOME_KINDS = (AGENT_TIMEOUT, AGENT_LIMIT, MODEL_OUTPUT_LIMIT, MODEL_CONTEXT_LIMIT)
+
+
+def _agent_outcome_stats(digests: list[RolloutDigest]) -> dict[str, Any]:
+    """``run.stats.agent_outcomes``: the rollouts by the failure kind in their agent outcome.
+
+    The agent outcome is the only evidence read: the response's status never counts. Each reported rollout is
+    counted once, under its kind. ``ended_on_limit`` holds the rollouts a limit ended: their total, and one count
+    for each kind that names a limit, zero included, so the section itself says which kinds the total is made of.
+    ``other_failure_kinds`` holds every other kind that a rollout reported.
+    """
+    by_kind = Counter(digest.agent_outcome_kind for digest in digests if digest.agent_outcome_kind is not None)
+    limits = {kind: by_kind[kind] for kind in sorted(_LIMIT_OUTCOME_KINDS)}
+    return {
+        "rollouts": len(digests),
+        "reported": by_kind.total(),
+        "ended_on_limit": {"total": sum(limits.values()), **limits},
+        "other_failure_kinds": {kind: count for kind, count in sorted(by_kind.items()) if kind not in limits},
+    }
 
 
 def _reduce(digests: list[RolloutDigest], ignored_checks: frozenset[str]) -> dict[str, Any]:
@@ -645,6 +743,7 @@ def _reduce(digests: list[RolloutDigest], ignored_checks: frozenset[str]) -> dic
                     # and any tokens the server spent on them are counted nowhere else.
                     "usage_unknown": sum(digest.model_call_errors_usage_unknown for digest in digests),
                 },
+                "agent_outcomes": _agent_outcome_stats(digests),
                 # Counted by call id across the whole run, so a response selected twice is a duplicate, never two.
                 "responses": {
                     "rollouts": len(digests),
@@ -1007,7 +1106,7 @@ def _with_captured_calls(rows: Iterable[dict[str, Any]], capture_dirs: Sequence[
                     ):
                         break
                     if store.path_for(rollout_id).name in names:
-                        records, unreadable = read_available_model_call_records(store, rollout_id)
+                        records, unreadable = read_available_model_call_records(store, rollout_id, payloads=False)
                         if not unreadable:
                             calls = [
                                 record.model_dump(exclude={"request", "response", "request_raw", "response_raw"})
@@ -1083,6 +1182,7 @@ def run_health_checks(
         _WorkerInput(
             line=line,
             ignored_checks=ignored,
+            capture_dirs=tuple(model_call_capture_dirs),
         )
         for line in lines
     ]
@@ -1177,11 +1277,13 @@ def run_health_checks(
                     for key in (
                         "status_code",
                         "response_status",
+                        "finish_reason",
                         "error_category",
                         "failure_report",
                         "model_operations",
                     )
                 }
+                | {"has_response": isinstance(call.get("response"), dict)}
                 for call in _normalized_trajectory_calls(trajectory)
             )
             for invocation in trajectory.get("invocations") or []:

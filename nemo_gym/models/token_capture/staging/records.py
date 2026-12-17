@@ -679,6 +679,8 @@ class CaptureLedgerCommit(_RolloutIdAlias, _WireModel):
     staging_chain: tuple[Identifier, ...] = ()
     request_items: list[dict]
     response_items: list[dict]
+    alias_lookup_fingerprint: DigestHex | None = None
+    alias_lookup_context_digest: DigestHex | None = None
 
 
 class ManifestFailure(_WireModel, OmitsAbsentIdentity):

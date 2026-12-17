@@ -30,6 +30,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from nemo_gym.client import PermanentEndpointError, ServerClient
 from nemo_gym.core import (
+    FailureHeader,
     NeMoGymChatCompletionCreateParamsNonStreaming,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
@@ -103,6 +104,96 @@ class TestApp:
 
     async def test_sanity(self) -> None:
         self._setup_server()
+
+    @pytest.mark.parametrize("namespace", [None, "functions"])
+    @pytest.mark.parametrize(
+        "tool_output",
+        [
+            "42",
+            [
+                {"type": "input_text", "text": "Image result"},
+                {
+                    "type": "input_image",
+                    "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jvLkAAAAASUVORK5CYII=",
+                },
+            ],
+        ],
+        ids=["text", "image-without-detail"],
+    )
+    def test_code_mode_custom_tool_and_continuation(
+        self,
+        namespace: str | None,
+        tool_output: str | list[dict[str, str]],
+    ) -> None:
+        server = self._setup_server()
+        grammar = {"type": "grammar", "syntax": "lark", "definition": "start: SOURCE\nSOURCE: /[\\s\\S]+/"}
+        tool = {"type": "custom", "name": "exec", "format": grammar}
+        flat_name = f"{namespace}__exec" if namespace else "exec"
+        tool_input = (
+            "text(42)"
+            if isinstance(tool_output, str)
+            else "image(await tools.view_image({path: '/default/image.png'}));"
+        )
+        call = {
+            "type": "custom_tool_call",
+            "id": "ctc_1",
+            "call_id": "call_1",
+            "name": flat_name,
+            "input": tool_input,
+        }
+        server._client = MagicMock(spec=NeMoGymAsyncOpenAI)
+        server._client.create_response = AsyncMock(return_value={**_response_data(), "output": [call]})
+        carried = {"type": "namespace", "name": namespace, "tools": [tool]} if namespace else tool
+        body = {
+            "stream": True,
+            "input": [
+                {"type": "additional_tools", "tools": [carried]},
+                {"type": "message", "role": "user", "content": "Use the tool."},
+            ],
+        }
+        with TestClient(server.setup_webserver()) as client:
+            response = client.post("/v1/responses", json=body)
+            assert response.status_code == 200
+            events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+            returned = events[-1]["response"]["output"][0]
+            assert (returned.get("namespace"), returned["name"], returned["input"]) == (namespace, "exec", tool_input)
+            assert server._client.create_response.call_args.kwargs["tools"] == [{**tool, "name": flat_name}]
+            body["input"].extend(
+                [
+                    returned,
+                    {"type": "custom_tool_call_output", "call_id": "call_1", "output": tool_output},
+                ]
+            )
+            assert client.post("/v1/responses", json=body).status_code == 200
+        replay = server._client.create_response.call_args.kwargs["input"]
+        assert replay[-2]["name"] == flat_name and replay[-2].get("namespace") is None
+        assert replay[-1]["type"] == "custom_tool_call_output"
+        assert replay[-1]["call_id"] == "call_1" and replay[-1]["output"] == tool_output
+
+    @pytest.mark.parametrize("drop_custom,drop_hosted", [(False, False), (True, False), (False, True), (True, True)])
+    def test_code_mode_respects_explicit_tool_drop_policy(self, drop_custom: bool, drop_hosted: bool) -> None:
+        server = self._setup_server(drop_custom_tools=drop_custom, drop_hosted_tools=drop_hosted)
+        server._client = MagicMock(spec=NeMoGymAsyncOpenAI)
+        server._client.create_response = AsyncMock(return_value=_response_data())
+        custom = {"type": "custom", "name": "exec", "format": {"type": "text"}}
+        hosted = {"type": "web_search"}
+        with TestClient(server.setup_webserver()) as client:
+            response = client.post(
+                "/v1/responses",
+                json={
+                    "stream": True,
+                    "tools": [hosted],
+                    "input": [
+                        {"type": "additional_tools", "tools": [custom]},
+                        {"role": "user", "content": "Answer the question."},
+                    ],
+                },
+            )
+        assert response.status_code == 200
+        forwarded = server._client.create_response.call_args.kwargs
+        assert forwarded.get("tools", []) == ([hosted] if not drop_hosted else []) + (
+            [custom] if not drop_custom else []
+        )
 
     async def test_session_key_headers_reach_the_upstream_client(self):
         assert self._setup_server(session_key_headers=["X-Session"])._client.session_key_headers == ["X-Session"]
@@ -1048,6 +1139,43 @@ class TestApp:
 
         transport.assert_awaited_once()
         assert backoff_sleeps == []
+
+    def test_spent_keys_reach_the_caller_as_exhausted_quota_with_the_provider_reason(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        budget = b'{"error":{"message":"Budget has been exceeded!","type":"budget_exceeded","code":"422"}}'
+        sent = []
+
+        async def transport(**kwargs):
+            sent.append(kwargs["headers"]["Authorization"])
+            return SimpleNamespace(status=422, content=SimpleNamespace(read=AsyncMock(return_value=budget)))
+
+        monkeypatch.setattr("nemo_gym.client.openai_client.request", transport)
+        monkeypatch.setattr("nemo_gym.client.openai_client.sleep", AsyncMock())
+        config = SimpleModelServerConfig(
+            host="0.0.0.0",
+            port=8081,
+            openai_base_url="https://api.openai.com/v1",
+            openai_api_key=["k0", "k1"],  # pragma: allowlist secret
+            openai_model="dummy_model",
+            entrypoint="",
+            name="test_model_server",
+        )
+        server = SimpleModelServer(config=config, server_client=MagicMock(spec=ServerClient, global_config_dict={}))
+        app = server.setup_webserver()
+        server.setup_exception_middleware(app)
+        with TestClient(app) as client:
+            replies = [client.post("/v1/responses", json={"input": "hello"}) for _ in range(2)]
+
+        # Each key is tried once; after the last one the client answers without calling the provider. The caller
+        # gets a 429, not a 500 it would retry or a 422 an agent would grade, with the provider's reason.
+        assert sent == ["Bearer k0", "Bearer k1"]
+        assert [reply.status_code for reply in replies] == [429, 429]
+        assert [reply.json()["error"]["type"] for reply in replies] == ["budget_exceeded", "budget_exceeded"]
+        # The forwarded failure states 429 too, with the provider's 422 attempt as its cause.
+        report = FailureHeader.decode(replies[0].headers)
+        stated = report.events[report.failure_id]
+        assert stated.http_status == 429 and report.events[stated.cause_id].http_status == 422
 
     @pytest.mark.parametrize("endpoint", ["responses", "chat_completions"])
     async def test_propagated_spent_key_stops_an_internal_receiving_client(

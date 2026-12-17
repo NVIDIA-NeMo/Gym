@@ -21,6 +21,7 @@ import re
 import shlex
 import socket
 import sys
+from collections.abc import Callable
 from math import isfinite
 from pathlib import Path
 from signal import SIGINT, SIGKILL
@@ -36,7 +37,7 @@ from devtools import pprint
 from omegaconf import DictConfig, ListConfig, OmegaConf
 
 from nemo_gym import PARENT_DIR
-from nemo_gym.client.server_client import ServerClient, ServerStatus
+from nemo_gym.client.server_client import ServerClient, ServerStatus, _connectable_client_host
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.config.global_config import (
     DEFAULT_SERVER_SPINUP_TIMEOUT_SECONDS,
@@ -62,8 +63,16 @@ from nemo_gym.config.global_config import (
 )
 from nemo_gym.config.global_config import resolve_server_dir as _resolve_server_dir
 from nemo_gym.core.failure_kinds import SERVER_SPINUP_TIMEOUT, SERVER_START_FAILED
+from nemo_gym.core.run_token import (
+    RUN_TOKEN_ENV,
+    mint_run_token,
+    remove_run_token_file,
+    run_token,
+    write_run_token_file,
+)
 from nemo_gym.server_runtime.ray_support import entrypoint_ray_enabled, initialize_ray, ray_is_installed
 from nemo_gym.server_runtime.registry_server import HeadServer, ServerInstanceDisplayConfig
+from nemo_gym.server_runtime.request_handling.run_token import RunTokenConfig
 from nemo_gym.server_runtime.supervisor.h2_ping_sidecar.launcher import H2PingSidecarManager, start_h2_ping_sidecar
 from nemo_gym.server_runtime.supervisor.harness_version import resolve_harness_version
 from nemo_gym.server_runtime.supervisor.server_venv import (
@@ -412,6 +421,11 @@ def _configured_servers(global_config_dict: DictConfig) -> Iterator[_ConfiguredS
         if "entrypoint" not in server_config_dict:
             continue
 
+        # Started outside this run (e.g. in a trusted container that mounts data the other servers
+        # must not see); clients reach it at its configured host and port.
+        if server_config_dict.get("external", False):
+            continue
+
         # TODO: This currently only handles relative entrypoints. Later on we can resolve the absolute path.
         entrypoint_fpath = Path(server_config_dict.entrypoint)
         assert not entrypoint_fpath.is_absolute()
@@ -481,10 +495,41 @@ def _project_root(dir_path: Path) -> Path | None:
 def _reads_config_dict_file(server: _ConfiguredServer, global_config_dict: DictConfig) -> bool:
     """Whether the Gym a server imports reads the config from the file `NEMO_GYM_CONFIG_DICT_FILE` names.
 
-    A venv set up in this run holds this process's Gym, which does. A complete venv that `skip_venv_if_present`
-    reuses is not set up again and can hold a Gym that reads only `NEMO_GYM_CONFIG_DICT`, so its own interpreter is
-    asked, from the directory and with the import path the server starts with. Nothing is installed or written in
-    the venv. An interpreter that cannot answer counts as one whose Gym does not read the file.
+    The name of the file's variable arrived in Gym together with the code that reads the file.
+    """
+    return _server_gym_imports(
+        server, global_config_dict, "from nemo_gym.config.global_config import NEMO_GYM_CONFIG_DICT_FILE_ENV_VAR_NAME"
+    )
+
+
+def _sends_the_run_token(server: _ConfiguredServer, global_config_dict: DictConfig) -> bool:
+    """Whether the Gym a server imports sends the run's token with its calls (`nemo_gym.core.run_token`)."""
+    return _server_gym_imports(server, global_config_dict, "from nemo_gym.core.run_token import RUN_TOKEN_HEADER")
+
+
+def _refuse_servers_that_cannot_send_the_run_token(
+    configured_servers: list[_ConfiguredServer], global_config_dict: DictConfig
+) -> None:
+    """With `require_run_token`, refuse a run in which a server's Gym does not send the run's token: the other
+    servers would refuse its calls to their orchestration routes."""
+    unable = [
+        server.top_level_path for server in configured_servers if not _sends_the_run_token(server, global_config_dict)
+    ]
+    if unable:
+        raise ConfigError(
+            f"require_run_token is set, but the reused venv of these servers holds a Gym that does not send the run's "
+            f"token: {', '.join(unable)}. Upgrade nemo-gym in those venvs, or have them set up again with "
+            f"`++{SKIP_VENV_IF_PRESENT_KEY_NAME}=false`."
+        )
+
+
+def _server_gym_imports(server: _ConfiguredServer, global_config_dict: DictConfig, statement: str) -> bool:
+    """Whether the Gym a server imports runs ``statement``, an import that only a Gym with a feature can run.
+
+    A venv set up in this run holds this process's Gym, which can. A complete venv that `skip_venv_if_present`
+    reuses is not set up again and can hold an older Gym, so its own interpreter is asked, from the directory and
+    with the import path the server starts with. Nothing is installed or written in the venv. An interpreter that
+    cannot answer counts as one whose Gym cannot.
 
     A server inside this checkout is not asked: its launch puts the checkout before the venv's packages on the
     import path, so it imports this process's Gym whatever Gym its venv holds.
@@ -501,13 +546,11 @@ def _reads_config_dict_file(server: _ConfiguredServer, global_config_dict: DictC
     # `PARENT_DIR` keeps the path Gym was imported from, which can go through a symlink.
     if not reused or (project_root is not None and project_root.resolve() == PARENT_DIR.resolve()):
         return True
-    # The name of the file's variable arrived in Gym together with the code that reads the file.
-    import_file_variable = "from nemo_gym.config.global_config import NEMO_GYM_CONFIG_DICT_FILE_ENV_VAR_NAME"
     # From the server's directory, like its launch: `python -c` imports from the working directory first.
     # `-B` writes no bytecode beside the modules it imports.
     asked = run_command(
         f"cd {shlex.quote(str(server.dir_path))} && {shlex.quote(str(venv_path / 'bin' / 'python'))} "
-        f"-B -c {shlex.quote(import_file_variable)} > /dev/null 2>&1",
+        f"-B -c {shlex.quote(statement)} > /dev/null 2>&1",
         server.dir_path,
         server_name=server.top_level_path,
         project_root=project_root,
@@ -525,6 +568,12 @@ def _process_starts_with(env: dict[str, str]) -> bool:
             raise
         return False
     return True
+
+
+class ServerStartupStopped(RuntimeError):
+    """A requested startup stop, with the resulting cleanup status."""
+
+    clean: bool = False
 
 
 class ServerSpinupTimeoutError(RuntimeError):
@@ -656,6 +705,63 @@ def _startup_outcome(error: BaseException) -> str:
     return "failed"
 
 
+def _port_was_taken(error: BaseException) -> bool:
+    """Whether a start failed because a server's port was in use: the one failure a start on a fresh port fixes."""
+    return isinstance(error, ServerStartFailedError) and error.errno == errno.EADDRINUSE
+
+
+class _RunToken(NamedTuple):
+    """The run's token, and, when the run requires it, the file that holds it for the other processes of this user on
+    this host."""
+
+    token: str
+    # Whether this run made the token, rather than finding one set for it.
+    minted: bool
+    # Whether the run requires the token (`require_run_token`): only then is its file written.
+    required: bool = False
+    # The address clients reach the head server at, which names the token's file; None until `publish` wrote it.
+    head_server_address: tuple[str, int] | None = None
+
+    @classmethod
+    def start(cls, required: bool = False) -> "_RunToken":
+        """Give this process the run's token unless it has one (`mint_run_token`), so every server it starts inherits
+        it."""
+        minted = mint_run_token()
+        return cls(run_token(), minted, required)
+
+    def publish(self, head_server_config: DictConfig | None) -> "_RunToken":
+        """When the run requires the token, write its file for the address clients reach the head server at, and
+        return the token with it.
+
+        A run that does not require the token writes no file: its servers do not check the token unless their class
+        requires it, and a client in another process of such a server sets `NEMO_GYM_RUN_TOKEN`. The file is written
+        only once this run's head server holds that address: a launcher whose head server cannot bind it, because
+        another run holds it, would otherwise replace that run's file, and remove it when its own start fails.
+        """
+        host, port = (head_server_config or {}).get("host"), (head_server_config or {}).get("port")
+        if not self.required or host is None or port is None:
+            return self
+        address = (_connectable_client_host(str(host)), int(port))
+        try:
+            write_run_token_file(*address, self.token)
+        except OSError as error:
+            # The file only spares clients on this host from setting the token; the run's servers do not need it.
+            print(
+                f"Could not write the run's token file ({error}). A client that this launcher does not start, "
+                f"such as `gym eval` in another shell, needs {RUN_TOKEN_ENV} set to the run's token."
+            )
+            return self
+        return self._replace(head_server_address=address)
+
+    def end(self) -> None:
+        """Remove the token's file, and the token when this run made it, so that the next run in this process makes
+        its own."""
+        if self.head_server_address is not None:
+            remove_run_token_file(*self.head_server_address, self.token)
+        if self.minted and os.environ.get(RUN_TOKEN_ENV) == self.token:
+            del os.environ[RUN_TOKEN_ENV]
+
+
 class ServerSupervisor:  # pragma: no cover
     _head_server: uvicorn.Server
     _head_server_thread: Thread
@@ -675,6 +781,16 @@ class ServerSupervisor:  # pragma: no cover
     _server_shutdown_timeout_seconds: float = _GRACEFUL_SHUTDOWN_TIMEOUT_SEC
     # The file that holds a config too long for an environment variable, until shutdown.
     _config_dict_file: Path | None = None
+    # The run's token and its file, from the start of the servers until shutdown.
+    _run_token: Optional["_RunToken"] = None
+
+    def __init__(
+        self, *, use_current_environment: bool = False, stop_requested: Callable[[], bool] | None = None
+    ) -> None:
+        self._use_current_environment = use_current_environment
+        self._stop_requested = stop_requested
+        self._head_server = None
+        self._processes = {}
 
     def start(self, global_config_dict_parser_config: GlobalConfigDictParserConfig) -> None:
         """Start the head server and every configured server, and wait until all of them are ready.
@@ -699,9 +815,26 @@ class ServerSupervisor:  # pragma: no cover
                     self._startup.abort(_startup_outcome(error), error)
                 # The sidecar rewrote the model URLs in the config; a second start would point them at a stopped one.
                 sidecar_started = self._h2_ping_sidecar is not None
-                self.shutdown()
-                if attempt == 2 or sidecar_started or not self._move_to_a_fresh_port(error):
+                may_retry = (
+                    attempt == 1
+                    and not sidecar_started
+                    and not self._use_current_environment
+                    and _port_was_taken(error)
+                )
+                # A process sets up its telemetry only once, so the second start must find it still running.
+                clean = self.shutdown(keep_telemetry=True) if may_retry else self.shutdown()
+                if isinstance(error, ServerStartupStopped):
+                    error.clean = clean
                     raise
+                # A head server that outlived the shutdown still holds its port.
+                if not may_retry or self._head_server is not None or not self._move_to_a_fresh_port(error):
+                    if may_retry:
+                        shutdown_telemetry()
+                    raise
+
+    def _check_startup_stop(self) -> None:
+        if self._stop_requested is not None and self._stop_requested():
+            raise ServerStartupStopped("Gym server startup was stopped")
 
     def _move_to_a_fresh_port(self, error: BaseException) -> bool:
         """After a server found its port in use, give it a fresh one in the config every server is started from.
@@ -710,7 +843,7 @@ class ServerSupervisor:  # pragma: no cover
         again. Only a bind that failed with EADDRINUSE qualifies. The head server moves the same way: every server and
         the collection client read its port from that config.
         """
-        if not isinstance(error, ServerStartFailedError) or error.errno != errno.EADDRINUSE:
+        if not _port_was_taken(error):
             return False
         global_config_dict = get_global_config_dict()
         if error.server_name == HEAD_SERVER_KEY_NAME:
@@ -738,6 +871,7 @@ class ServerSupervisor:  # pragma: no cover
         # Each started server's node in the config it is started from, for a retry on a fresh port.
         self._server_configs: Dict[str, DictConfig] = {}
         self._startup = SupervisorStartup()
+        self._check_startup_stop()
         global_config_dict = get_global_config_dict(global_config_dict_parser_config=global_config_dict_parser_config)
 
         # Fail fast before starting Ray if nothing is configured to run (covers env run and the
@@ -790,6 +924,14 @@ class ServerSupervisor:  # pragma: no cover
             OmegaConf.to_yaml(global_config_dict), configured_servers, global_config_dict
         )
 
+        # Before the head server and the servers start, so that each server inherits the run's token. When the run
+        # requires the token, its file is written once the head server holds its address (below).
+        run_token_required = RunTokenConfig.model_validate(global_config_dict).require_run_token
+        self._run_token = _RunToken.start(required=run_token_required)
+        if run_token_required:
+            _refuse_servers_that_cannot_send_the_run_token(configured_servers, global_config_dict)
+
+        self._check_startup_stop()
         # We always run the head server in this `run` command.
         self._head_server, self._head_server_thread, self._head_server_instance = HeadServer.run_webserver()
         self._startup.mark("start_head_server")
@@ -807,9 +949,13 @@ class ServerSupervisor:  # pragma: no cover
             dir_path,
         ) in configured_servers:
             self._server_configs[top_level_path] = server_config_dict
-            # Name the venv in the logs: the server runs that venv's interpreter (see _server_launch_command).
-            print(f"Starting `{top_level_path}` from venv {get_venv_path(dir_path, global_config_dict)}")
-            command = _server_launch_command(dir_path, global_config_dict, top_level_path, entrypoint_fpath)
+            command: str | list[str]
+            if self._use_current_environment:
+                print(f"Starting `{top_level_path}` with {sys.executable}")
+                command = [sys.executable, str(entrypoint_fpath)]
+            else:
+                print(f"Starting `{top_level_path}` from venv {get_venv_path(dir_path, global_config_dict)}")
+                command = _server_launch_command(dir_path, global_config_dict, top_level_path, entrypoint_fpath)
 
             extra_env = config_dict_env | {NEMO_GYM_CONFIG_PATH_ENV_VAR_NAME: top_level_path}
             if hermes_source := harness_sources.get(top_level_path):
@@ -827,6 +973,7 @@ class ServerSupervisor:  # pragma: no cover
                 extra_env=extra_env,
                 start_new_session=True,
             )
+            self._check_startup_stop()
             # In dry run mode, wait for each setup command to finish before starting the next.
             # This installs uv virtual environments serially, which significantly reduces uv
             # cache size. For Nemotron's set of environments, parallel installation can produce
@@ -871,6 +1018,8 @@ class ServerSupervisor:  # pragma: no cover
 
         self._wait_for_head_server()
         self._startup.mark("wait_for_head_server")
+        # Only now that this run's head server holds its address (`_RunToken.publish`).
+        self._run_token = self._run_token.publish(global_config_dict.get(HEAD_SERVER_KEY_NAME))
 
         print("Waiting for servers to spin up")
         if global_config_dict[DRY_RUN_KEY_NAME]:
@@ -900,7 +1049,7 @@ class ServerSupervisor:  # pragma: no cover
         variable_only = [
             server.top_level_path
             for server in configured_servers
-            if not _reads_config_dict_file(server, global_config_dict)
+            if not self._use_current_environment and not _reads_config_dict_file(server, global_config_dict)
         ]
         if variable_only:
             if _process_starts_with(in_variable):
@@ -922,7 +1071,7 @@ class ServerSupervisor:  # pragma: no cover
     def _spawn_server(
         self,
         server_name: str,
-        command: str,
+        command: str | list[str],
         dir_path: Path,
         *,
         project_root: Path | None,
@@ -934,7 +1083,7 @@ class ServerSupervisor:  # pragma: no cover
         if global_config_dict is None:
             global_config_dict = get_global_config_dict()
         # With a log dir the launch command merges stderr into stdout before `tee`, so the errors are on stdout.
-        merged = bool(global_config_dict.get(NEMO_GYM_LOG_DIR_KEY_NAME))
+        merged = isinstance(command, str) and bool(global_config_dict.get(NEMO_GYM_LOG_DIR_KEY_NAME))
         process = run_command(
             command,
             dir_path,
@@ -967,6 +1116,7 @@ class ServerSupervisor:  # pragma: no cover
         deadline = monotonic() + timeout_seconds if timeout_seconds > 0 else None
         poll_count = 0
         while True:
+            self._check_startup_stop()
             # Checked before trusting an answer: a dead thread means our head server never bound its port.
             thread_alive = self._head_server_thread.is_alive()
             status = self._server_client.poll_for_status(HEAD_SERVER_KEY_NAME)
@@ -1136,6 +1286,7 @@ Process `{process_name}` stderr:
 
         # Until we spin up or error out.
         while True:
+            self._check_startup_stop()
             self.poll()
             statuses = self.check_http_server_statuses(successful_servers, deadline=deadline)
             if self._startup is not None:
@@ -1175,7 +1326,9 @@ Process `{process_name}` stderr:
             else:
                 sleep(max(0.0, min(sleep_interval, deadline - monotonic())))
 
-    def shutdown(self) -> None:
+    def shutdown(self, *, keep_telemetry: bool = False) -> bool:
+        """Stop every server, end this process's telemetry unless `keep_telemetry` keeps it for a second start, and
+        report whether all servers exited cleanly."""
         # First, so that a shutdown cut short while it waits for the servers leaves no file. The config holds API
         # keys, and nothing that reads the file starts from here on.
         if self._config_dict_file is not None:
@@ -1190,9 +1343,11 @@ Process `{process_name}` stderr:
         # Before the servers go, the gauge should read zero once the fleet is torn down.
         # The metric provider also needs an explicit flush or the last interval is lost.
         record_active_servers(0)
-        shutdown_telemetry()
+        if not keep_telemetry:
+            shutdown_telemetry()
 
         deadline = monotonic() + self._server_shutdown_timeout_seconds
+        already_exited = any(process.poll() is not None for process in self._processes.values())
         print("Sending interrupt signals to servers...")
         for process in self._processes.values():
             _signal_server_group(process, SIGINT)
@@ -1239,6 +1394,11 @@ rpc_client.h:203: Failed to connect to GCS within 60 seconds. GCS may have been 
                 f"within {_FORCE_KILL_REAP_TIMEOUT_SEC}s after SIGKILL; "
                 "they may remain as zombies until this process exits."
             )
+        clean = (
+            not already_exited
+            and not killed_process_names
+            and all(process.returncode in (0, -SIGINT) for process in self._processes.values())
+        )
         self._processes = dict()
 
         # After the servers, so requests they were still finishing can drain through it. It gets its
@@ -1252,12 +1412,24 @@ rpc_client.h:203: Failed to connect to GCS within 60 seconds. GCS may have been 
         # None before the head server starts and after an earlier shutdown.
         if self._head_server is not None:
             self._head_server.should_exit = True
-            self._head_server_thread.join()
+            if self._use_current_environment:
+                self._head_server_thread.join(timeout=self._server_shutdown_timeout_seconds)
+                if self._head_server_thread.is_alive():
+                    print("WARNING: the head server did not exit within its shutdown timeout.")
+                    return False
+            else:
+                self._head_server_thread.join()
 
         self._head_server = None
         self._head_server_thread = None
 
+        # Last, once no server is left to call: a call this process still makes until then carries the token.
+        if self._run_token is not None:
+            self._run_token.end()
+            self._run_token = None
+
         print("NeMo Gym finished!")
+        return clean
 
     def run_forever(self) -> None:
         if self._server_client.global_config_dict[DRY_RUN_KEY_NAME]:

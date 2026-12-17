@@ -349,7 +349,7 @@ def _bounded_error_body(body: bytes) -> bytes:
 
 
 def _error_body_is_permanent_quota(content: bytes | str) -> bool:
-    """True when a 429 body is a spent key, not a transient rate limit."""
+    """True when an error body names a spent key, not a transient rate limit."""
     codes = {token.lower() for token in _parsed_error_codes(content)}
     return any(code in codes for code in PERMANENT_QUOTA_CODES)
 
@@ -468,8 +468,8 @@ class NeMoGymAsyncOpenAI(BaseModel):  # pragma: no cover
         repr=False,
         description=(
             "API key, or a list of keys used in order: the next key replaces the current one once it is spent "
-            "(a budget_exceeded or insufficient_quota 429) or rejected (an invalid-key 401/403), and the failed "
-            "request is resent at once. The client trips only after the last key fails the same way."
+            "(a 422 or 429 with a budget_exceeded or insufficient_quota code) or rejected (an invalid-key 401/403), "
+            "and the failed request is resent at once. The client trips only after the last key fails the same way."
         ),
     )
 
@@ -627,6 +627,18 @@ class NeMoGymAsyncOpenAI(BaseModel):  # pragma: no cover
                     final_attempt_id=cause.attempt_id,
                     failure_id=cause.event_id,
                 )
+            if cause.http_status not in (None, status):
+                # The selected failure must state the status the caller gets; the provider's own reply is its cause.
+                stated = NgFailureEvent(
+                    boundary=FailureBoundary.MODEL,
+                    failure_kind=MODEL_REQUEST_ERROR,
+                    failure_reason=f"HTTP {status}: the key is spent (the provider answered HTTP {cause.http_status})",
+                    operation="model_request",
+                    operation_id=cause.operation_id,
+                    http_status=status,
+                )
+                stated.__cause__ = cause
+                cause = stated
             raise error from cause
         raise error
 
@@ -634,7 +646,8 @@ class NeMoGymAsyncOpenAI(BaseModel):  # pragma: no cover
         self, status: int, content: bytes | str, url: Any, cause: Optional[NgFailureEvent] = None
     ) -> None:
         body = content if isinstance(content, bytes) else content.encode("utf-8", errors="replace")
-        self._permanent_trip = (status, body, str(url))
+        # A spent key is raised as 429, which callers treat as exhausted quota; a 422 would be graded as the model's.
+        self._permanent_trip = (429 if _error_body_is_permanent_quota(body) else status, body, str(url))
         print(
             f"[model_retry_stop url={url} status={status} error_msg={body.decode('utf-8', errors='replace')[:200]}]",
             flush=True,
@@ -824,18 +837,31 @@ class NeMoGymAsyncOpenAI(BaseModel):  # pragma: no cover
                 return failure
 
             response._ng_observe_body_failure = observe_body_failure
-            if response.status in (401, 403):
+            if response.status in (401, 403, 422):
                 failure = observe_http_failure(response)
-                body = await _read_error_body(response, failure)
-                permanent_auth = _error_body_is_permanent_auth(body)
+                try:
+                    body = await _read_error_body(response, failure)
+                except Exception:
+                    observe_terminal(
+                        operation_id=operation_id,
+                        outcome="failed",
+                        final_attempt_id=f"{operation_id}-{tries}",
+                        failure_id=failure.event_id if failure is not None else None,
+                    )
+                    raise
+                # A LiteLLM proxy reports a spent key as 422. A 400 budget_exceeded can be a short pause that resets,
+                # so it stays a per-call error.
+                permanent = _error_body_is_permanent_quota(body) or (
+                    response.status != 422 and _error_body_is_permanent_auth(body)
+                )
                 content = _bounded_error_body(body)
                 del body
-                if permanent_auth and self._switch_to_next_api_key(sent_authorization):
+                if permanent and self._switch_to_next_api_key(sent_authorization):
                     # The provider never ran the request, so it is resent with the next key at once.
                     key_switches += 1
                     max_num_tries += 1
                     continue
-                if permanent_auth:
+                if permanent:
                     observe_terminal(
                         operation_id=operation_id,
                         outcome="failed",
@@ -849,6 +875,8 @@ class NeMoGymAsyncOpenAI(BaseModel):  # pragma: no cover
                     final_attempt_id=f"{operation_id}-{tries}",
                     failure_id=failure.event_id if failure is not None else None,
                 )
+                # The body is read once; the caller's error takes it from here.
+                response._ng_error_body = content
                 return response
 
             if response.status not in RETRY_ERROR_CODES:
@@ -945,7 +973,9 @@ class NeMoGymAsyncOpenAI(BaseModel):  # pragma: no cover
         if not response.ok and is_global_aiohttp_client_request_debug_enabled():
             print(f"Request kwargs: {json.dumps(request_kwargs)}")
 
-        await _raise_exhausted(response, None, getattr(response, "_ng_attempt_failure", None))
+        await _raise_exhausted(
+            response, getattr(response, "_ng_error_body", None), getattr(response, "_ng_attempt_failure", None)
+        )
 
     async def _read_response_json(self, response: ClientResponse) -> Dict[str, Any]:
         try:

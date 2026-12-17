@@ -111,6 +111,20 @@ class TrajectoryResponseMetadata(ObservationModel):
     output_budget_refit: Optional[OutputBudgetRefit] = None
 
 
+class ModelCallPayloadRef(ObservationModel):
+    """The model-call capture line that holds a request a rollout row does not copy.
+
+    Rows collected with ``model_call_payloads: reference`` carry this in place of ``TrajectoryModelCall.request``
+    and ``TrajectoryTurn.question``. ``capture_file`` is relative to the run's ``model_call_capture_dir`` and
+    ``call_index`` is the line's position in it, as on ``ModelCallRecord``. ``nemo_gym.rollouts.
+    resolve_model_call_payloads`` restores the omitted fields.
+    """
+
+    capture_file: str = Field(min_length=1)
+    call_index: int = Field(ge=0)
+    model_call_id: Optional[str] = None
+
+
 class TrajectoryModelCall(ObservationModel):
     model_call_id: Optional[str] = None
     agent_instance: Optional[str] = Field(default=None, min_length=1)
@@ -125,6 +139,17 @@ class TrajectoryModelCall(ObservationModel):
     response: Optional[Any] = None
     response_metadata: TrajectoryResponseMetadata = Field(default_factory=TrajectoryResponseMetadata)
     token_stats: TrajectoryTokenStats = Field(default_factory=TrajectoryTokenStats)
+    payload_ref: Optional[ModelCallPayloadRef] = Field(
+        default=None, description="Set when the row omits the request: the capture line that holds it."
+    )
+
+    # Keep the model schema; a serializer return annotation would replace it.
+    @model_serializer(mode="wrap")
+    def _serialize_optional_reference(self, handler: SerializerFunctionWrapHandler):
+        result = handler(self)
+        if self.payload_ref is None:
+            result.pop("payload_ref", None)
+        return result
 
 
 class TrajectoryTurn(ObservationModel):
@@ -151,6 +176,9 @@ class TrajectoryTurn(ObservationModel):
     resolved: Optional[bool] = None
     step_count: int = Field(ge=0, description="Producer-reported cumulative step count within this invocation.")
     model_calls: list[ModelCallRef] = Field(default_factory=list)
+    payload_ref: Optional[ModelCallPayloadRef] = Field(
+        default=None, description="Set when the turn omits its question: the capture line whose request holds it."
+    )
 
     # Keep the model schema; a serializer return annotation would replace it.
     @model_serializer(mode="wrap")
@@ -158,6 +186,8 @@ class TrajectoryTurn(ObservationModel):
         result = handler(self)
         if self.activation_id is None:
             result.pop("activation_id", None)
+        if self.payload_ref is None:
+            result.pop("payload_ref", None)
         return result
 
 
@@ -220,7 +250,8 @@ class GradingOperationObservation(ObservationModel):
     """A source-reviewed grading calculation actually executed inside a verifier invocation.
 
     ``llm_judge`` grades from judge calls made through ``call_judge``; its dependencies are those calls' model and
-    response ids, and it completes only when the reviewed call site marked an explicitly parsed verdict.
+    response ids, and it completes only when the reviewed call site marked an explicitly parsed verdict. A reply the
+    verifier rejected and asked again stays a dependency, and ``rejected_dependencies`` lists its position in them.
     """
 
     operation_id: str = Field(min_length=1)
@@ -228,6 +259,11 @@ class GradingOperationObservation(ObservationModel):
     outcome: Literal["completed", "failed", "unknown"] = "unknown"
     result_binding_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     dependencies: list[ModelCallRef] | None = None
+    # Strict, so a bool, string or float position is refused rather than saved as a valid one.
+    rejected_dependencies: list[Annotated[int, Field(ge=0, strict=True)]] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
 
 
 class VerifierGradingRecord(ObservationModel):

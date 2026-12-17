@@ -4,12 +4,16 @@
 Terminal-Bench 4.1 keeps the 66 tasks of
 [Terminal-Bench 4.0](https://www.tbench.ai/news/terminal-bench-4-0) and replaces their verifiers.
 
+The directory and profile names retain `terminal_bench_4` for compatibility with existing commands and
+configuration paths. These profiles run TB4.1 and declare the dataset name `terminal_bench_4_1`; Harbor
+rollouts also emit `terminal_bench_4_1` as their `task_source`. The retained path does not select TB4.0.
+
 Terminal-Bench 4.1 scores and `partial_credit` are not comparable with 4.0: the new
 verifiers use harbor-rewardkit criteria, which changes the meaning of test counts.
 
 ## Profiles
 
-- `terminal_bench_4/miniswe`: mini-SWE **2.4.6** `DefaultAgent`, with upstream
+- `terminal_bench_4` (`miniswe.yaml`): mini-SWE **2.4.6** `DefaultAgent`, with upstream
   `mini.yaml` prompts, native bash tool calls through Gym's Responses model
   adapter, and task-local MCP CLI, in
   [`mini_swe_agent`](../../responses_api_agents/mini_swe_agent/README.md#agent-sessions)
@@ -18,7 +22,7 @@ verifiers use harbor-rewardkit criteria, which changes the meaning of test count
   through the Harbor environment server (`harbor_target` in `miniswe.yaml`).
 - `terminal_bench_4/openclaw`: OpenClaw in
   [`openclaw_agent`](../../responses_api_agents/openclaw_agent/README.md) agent sessions, on the same task folders
-  and Harbor environment server, with the episode bound and setup allowance of `terminal_bench_4/miniswe` and
+  and Harbor environment server, with the episode bound and setup allowance of `terminal_bench_4` and
   OpenClaw's run limit raised to the tasks' 8-hour agent budget. The Agent Server uploads OpenClaw's runtime to
   each task sandbox (`sandbox_runtime_upload`). A task's own MCP servers and skills directory reach OpenClaw
   through its configuration.
@@ -58,7 +62,7 @@ benchmark supplies 30 seconds. Task-specific overall deadlines remain separate.
 
 ```sh
 gym dataset pull terminal_bench_4
-gym eval run --benchmark terminal_bench_4/miniswe --sandbox opensandbox \
+gym eval run --benchmark terminal_bench_4 --sandbox opensandbox \
   --config environments/harbor/terminal_bench_4/harbor_sandbox.yaml \
   --config DEPLOYMENT_OVERLAY.yaml \
   --model-type vllm_model --model-url http://MODEL_HOST:8000/v1 \
@@ -110,7 +114,7 @@ sandbox, and an episode that runs past its bound (`harbor:task_deadline`).
 
 ### From the `/run` commands
 
-`terminal_bench_4/miniswe` keeps its name but no longer reads the `/run`
+`terminal_bench_4` no longer reads the `/run`
 profile's keys, and `++` keys merge without an error, so map them:
 
 - `++tb4_split_sandbox_endpoints=true`: a `sandbox_gpu` provider block named by
@@ -222,11 +226,12 @@ traffic. Dynamic allowlists and offline Compose are not supported by this adapte
 
 ### Sandbox startup
 
-Each OpenSandbox creation or reconnect attempt has a five-minute client budget
-(`environment.sandbox_provider.opensandbox.create.timeout_s` and
-`connect_attempt_timeout_s`). The task package's overall environment build
+Each OpenSandbox creation attempt has a 1,530-second client budget
+(`environment.sandbox_provider.opensandbox.create.timeout_s`): 300 seconds for
+the creation request, 1,200 seconds for readiness, and 30 seconds for endpoint
+lookups. Reconnect attempts retain their five-minute budget
+(`connect_attempt_timeout_s`). The task package's overall environment build
 budget still bounds provisioning, including retries and Compose services.
-The 1,200-second readiness setting is an upper bound within those outer budgets.
 
 ### Infra validation
 

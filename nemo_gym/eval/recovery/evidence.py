@@ -128,7 +128,7 @@ KEEP = ("_ng_task_index", "_ng_rollout_index", "_ng_rollout_id", "_ng_attempt_in
         "_ng_failure_legacy_class", "failure_kind",
         "_ng_failure_terminal", "_ng_failure_counts_as_zero", "_ng_failure_max_attempts", "_ng_failure_id", "_ng_failure_stage",
         "stage_index", "_ng_failure_events", "_ng_failure_events_omitted", "_ng_omitted_rollout", "_ng_unrouted_run_error", "_ng_dispatch_drained", "_line", "reward",
-        "mask_sample", "evaluation_completed", "_ng_failure_http_status", "accepted_stage_omission", "_ng_elapsed_s",
+        "mask_sample", "evaluation_completed", "evaluation_exclusion", "judge_failure_cause", "_ng_failure_http_status", "accepted_stage_omission", "_ng_elapsed_s",
         "ng_policy_model_server", "_ng_rejudge_operation_id", "failure_outcome_action", "failure_outcome_attribution")
 # Only structural response facts leave the run host; response contents stay local.
 # A rollout store's attempt manifest, its attempt journal, or a run-tagged row: only the store can select those
@@ -449,7 +449,8 @@ def session_reward(r):
 def trial_grading(value):
     if not isinstance(value, list):
         return None
-    return [({k: item.get(k) for k in ("operation_id", "kind", "outcome", "result_binding_sha256")}
+    return [({k: item.get(k) for k in ("operation_id", "kind", "outcome", "result_binding_sha256",
+                                        "rejected_dependencies")}
              | {"dependencies": trial_refs(item.get("dependencies"))}) if isinstance(item, dict) else None
             for item in value]
 def trial_items(value, key, fields):
@@ -866,8 +867,12 @@ def rows(name, skip=0):
                     "verifier_invocations": [({k: item.get(k) for k in ("invocation_id", "status", "failure_kind")} | {"model_calls": trial_refs(item.get("model_calls")), "grading_operations": trial_grading(item.get("grading_operations")), "grading_record": {k: item["grading_record"].get(k) for k in ("verifier", "score", "verdict", "result_binding_sha256")} if isinstance(item.get("grading_record"), dict) else None, "sandbox_observations": [{k: fact.get(k) for k in ("role", "provider", "sandbox_id", "outcome", "exit_code", "teardown_confirmed", "error_type")} if isinstance(fact, dict) else None for fact in item["sandbox_observations"]] if isinstance(item.get("sandbox_observations"), list) else item.get("sandbox_observations")})
                                             if isinstance(item, dict) else None for item in trajectory.get("verifier_invocations")] if isinstance(trajectory.get("verifier_invocations"), list) else None,
                     "model_calls": [{"model_call_id": item.get("model_call_id"), "started_at": finite(item.get("started_at")), "response_metadata": trial_metadata(item.get("response_metadata")), "repetition_stop": repetition_stop(item),
+                                     "has_response": isinstance(item.get("response"), dict),
                                      "output_items": trial_items(item.get("response"), "output", ("type", "role", "status", "call_id", "name")),
-                                     "input_items": trial_items(item.get("request"), "input", ("type", "call_id"))}
+                                     "input_items": trial_items(item.get("request"), "input", ("type", "call_id")),
+                                     # A request the row only names (model_call_payloads reference or none) stays in
+                                     # the capture: its input items are unknown here, not missing.
+                                     "request_referenced": item.get("request") is None and isinstance(item.get("payload_ref"), dict)}
                                     if isinstance(item, dict) else None for item in trajectory.get("model_calls")] if isinstance(trajectory.get("model_calls"), list) else None,
                     "turns": [({k: item.get(k) for k in ("invocation_id", "task_id", "rollout_id", "turn_no", "step_count")} | {"model_calls": trial_refs(item.get("model_calls"))}) if isinstance(item, dict) else None for item in trajectory.get("turns")] if isinstance(trajectory.get("turns"), list) else None,
                     "tool_calls": [{k: item.get(k) for k in ("invocation_id", "tool_call_id", "tool_name", "status", "error_type")}

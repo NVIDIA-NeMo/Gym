@@ -13,9 +13,9 @@
 #
 # The agent keeps the reference preset's name (hle_diamond_opencode_reference_agent): the agent IS the reference
 # agent, the tool server is what differs, and sandbox_docker_local.yaml therefore refuses to compose with this
-# preset unless HLE_DIAMOND_ACK_UNRESTRICTED_EGRESS=egress-not-restricted is exported (see that file). Not a
-# benchmark of its own (no dataset redeclared), exactly like opencode_search.yaml: selectable with --benchmark,
-# not listed.
+# preset unless HLE_DIAMOND_ACK_UNRESTRICTED_EGRESS=egress-not-restricted is exported (see that file). It restates
+# the dataset only to file its results under its own taskset, hle_diamond/text/with_tools, whose manifest
+# (text/with_tools/manifest.yaml) points here.
 config_paths:
 - benchmarks/hle_diamond/opencode_reference.yaml
 # The Tavily tool server of opencode_search.yaml is not started: web_tools is the only tool server.
@@ -32,6 +32,15 @@ web_tools:
 hle_diamond_opencode_reference_agent:
   responses_api_agents:
     opencode_agent:
+      # The taskset lives on the dataset entry, so this preset restates the dataset it inherits with its own taskset.
+      datasets:
+      - name: hle_diamond_text
+        type: benchmark
+        taskset: hle_diamond/text/with_tools
+        jsonl_fpath: benchmarks/hle_diamond/data/hle_diamond_benchmark_text.jsonl
+        prompt_config: benchmarks/hle_diamond/prompts/opencode.yaml
+        prepare_script: benchmarks/hle_diamond/prepare_text.py
+        num_repeats: 1
       tool_servers:
       - type: resources_servers
         name: web_tools
@@ -41,15 +50,16 @@ hle_diamond_opencode_reference_agent:
       system_prompt: |
         Direct internet access is disabled on this machine: no downloads and no package installation. External information is available only through the web_search and web_fetch tools of the web_tools server (web_tools_web_search and web_tools_web_fetch).
         Python 3.11 is installed with a shell and these packages: numpy, scipy, sympy, mpmath, networkx, pandas, matplotlib, pillow, scikit-learn, statsmodels, requests, pyyaml. Nothing else is installed.
-# The judge, on this preset only, as upstream's hle_eval/run_judge_results.py runs it on every point Gym controls:
+# The judge as upstream's hle_eval/run_judge_results.py runs it on every point Gym controls (the same block is in
+# opencode_hle_tools_full and in the other *_hle_tools presets, and in no other hle_diamond preset):
 # - the judge's [question] is the bare dataset question. prompts/opencode.yaml folds the answer-format instruction
 #   after the question in the one user message, so the regex cuts it off (first capture group; no match leaves
 #   the text whole, so a bare question passes through unchanged);
-# - the judge call is capped at 4096 output tokens (upstream: max_completion_tokens=4096). A reply cut off by
-#   the cap is not retried: with no label it scores 0 (truncated_judge_output, plus no_verdict, or
-#   unparseable_judge_output when the cut falls in the reasoning), and a label written before the cut counts.
-#   Upstream's structured parse raises on a length finish, so the row stays unjudged (wrong in that pass)
-#   until the judge is rerun.
+# - the judge call is capped at 4096 output tokens (upstream: max_completion_tokens=4096), reasoning tokens
+#   included. A reply cut off by the cap gives no grade, with or without a label before the cut: the row is
+#   masked (failure_kind judge_unparseable), left out of mean/reward and judged again from the saved answer;
+#   only a cut with zero output tokens scores 0. Upstream's structured parse raises on a length finish, so
+#   the row stays unjudged (wrong in that pass) until the judge is rerun.
 # The judge server itself stays on loopback on every preset (config.yaml pins its host, judge_openai.yaml its
 # judge model's): absolute_ip_server_types moves every Resources server to the routable address so the sandbox
 # can reach web_tools, and a server's own host wins over that.

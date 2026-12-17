@@ -26,6 +26,9 @@ permissions:
 
 jobs:
   lint-check:
+    if: >-
+      !(github.event.action == 'labeled' || github.event.action == 'unlabeled')
+      || github.event.label.name != 'community-request'
     name: Lint check
     runs-on: ubuntu-latest
     steps:
@@ -34,6 +37,8 @@ jobs:
         with:
           submodules: 'recursive'
           persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
 
       - name: Check lint
         run: ./scripts/ci/lint.sh

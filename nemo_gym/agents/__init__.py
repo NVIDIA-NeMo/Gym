@@ -35,6 +35,7 @@ if TYPE_CHECKING:
         failure_outcome_policy,
         queued_policy_response_timeout,
         report_rejected_request,
+        reported_agent_outcome,
     )
     from nemo_gym.agents.agent_tools import (
         restricted_network_policy,
@@ -70,6 +71,7 @@ if TYPE_CHECKING:
     from nemo_gym.agents.testing.checkpoint_conformance import HarnessFixture, check_harness_checkpointing
     from nemo_gym.agents.testing.failure_assertions import raises_agent_failure
     from nemo_gym.agents.utils.agent_context import resolve_agent_context_artifact
+    from nemo_gym.agents.utils.model_sidecar import ModelSidecarConfig, start_model_sidecar
     from nemo_gym.agents.utils.ordered_operations import ActivationConflictError, OrderedOperationLedger
     from nemo_gym.agents.utils.run_with_checkpoint_pauses import (
         LaunchFinished,
@@ -77,6 +79,8 @@ if TYPE_CHECKING:
         ParkingActivation,
         run_with_checkpoint_pauses,
     )
+    from nemo_gym.agents.utils.sandbox_env import check_sandbox_access_env
+    from nemo_gym.agents.utils.sandbox_logs import SandboxLogsDir, copy_sandbox_directory
     from nemo_gym.agents.utils.sandbox_network import SandboxNetworkAccess, restrict_sandbox_network
     from nemo_gym.agents.utils.sandbox_observation import lifecycle_observation
     from nemo_gym.agents.utils.sandbox_python import SandboxPlatform, SandboxPythonRuntime, probe_sandbox_platform
@@ -154,6 +158,7 @@ _PUBLIC_API = {
     "HarnessPauseResult": "utils.sandbox_session",
     "LaunchFinished": "utils.run_with_checkpoint_pauses",
     "LaunchStopped": "utils.run_with_checkpoint_pauses",
+    "ModelSidecarConfig": "utils.model_sidecar",
     "NothingCapturedError": "utils.sandbox_session",
     "NotResumable": "utils.supervisor_client",
     "OUTPUT_LOG_FILE": "utils.supervisor_client",
@@ -170,6 +175,7 @@ _PUBLIC_API = {
     "SUPERVISOR_FILE": "utils.supervisor_client",
     "SUPERVISOR_SCRIPT": "utils.supervisor_client",
     "SandboxCommand": "utils.sandbox_session",
+    "SandboxLogsDir": "utils.sandbox_logs",
     "SandboxNetworkAccess": "utils.sandbox_network",
     "SandboxPlatform": "utils.sandbox_python",
     "SandboxPythonRuntime": "utils.sandbox_python",
@@ -183,9 +189,12 @@ _PUBLIC_API = {
     "check_agent_seed_rejected": "testing.agent_session_conformance",
     "check_harness_checkpointing": "testing.checkpoint_conformance",
     "check_restored": "utils.supervisor_client",
+    "check_sandbox_access_env": "utils.sandbox_env",
     "confirmed_policy_response_timeout": "agent_outcome",
+    "copy_sandbox_directory": "utils.sandbox_logs",
     "queued_policy_response_timeout": "agent_outcome",
     "report_rejected_request": "agent_outcome",
+    "reported_agent_outcome": "agent_outcome",
     "exec_idempotent": "utils.setup_retry",
     "exec_timeout": "utils.supervisor_client",
     "failure_outcome_policy": "agent_outcome",
@@ -206,6 +215,7 @@ _PUBLIC_API = {
     "seed_mcp_servers": "agent_tools",
     "shell_assignments": "utils.sandbox_session",
     "stage_skills": "skills",
+    "start_model_sidecar": "utils.model_sidecar",
     "stop_and_confirm_cleanup": "utils.supervisor_client",
     "verification_failure_fields": "agent_tools",
     "verify_agent_response": "agent_tools",
