@@ -1,0 +1,324 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Assertion tests are split on the server, run in the sandbox, and judged on the server as Python would."""
+
+import json
+import math
+import sys
+from collections import Counter, OrderedDict, namedtuple
+from decimal import Decimal
+from fractions import Fraction
+from pathlib import Path
+
+import pytest
+from assertion_harness.check import _plain
+from assertion_harness.grading import decode_value
+from pydantic import ValidationError
+from sandbox_execution import check_assertions_in_sandbox
+from task_data import AssertionCheck, AssertionTests, InvalidAssertionTests, TaskData, split_assertion_test
+
+from nemo_gym.verification import SandboxVerificationConfig
+
+
+_SOLUTION = (
+    "class Solution:\n"
+    "    def __init__(self):\n"
+    "        self.calls = 0\n"
+    "    def add(self, a, b=0):\n"
+    "        self.calls += 1\n"
+    "        return a + b\n"
+)
+_PRIME = "def is_prime(n):\n    return n > 1 and all(n % d for d in range(2, n))"
+_FAILED = "Assertion Failed"
+_RUNTIME = "Runtime Error"
+
+
+# Each expected result is what the harness that ran the tests as written in the candidate's process returned.
+@pytest.mark.parametrize(
+    "generation, tests, expected, message",
+    [
+        (_SOLUTION, ["s = Solution()", "assert s.add(1, b=2) == 3", "assert s.calls == 1"], [True] * 3, None),
+        (_SOLUTION, ["s = Solution()", "s.add(1)", "assert s.calls == 1"], [True] * 3, None),
+        ("def f(x):\n    return x + 1", ["assert f(1) == 2", "assert f(2) == 5"], [True, -2], _FAILED),
+        ("x = 1", ["assert 0.1 + 0.2 == 0.3"], [-2], _FAILED),
+        ("import sys\nsys.exit(0)", ["assert True"], [-4], _RUNTIME),
+        ("import os\nos._exit(0)", ["assert True"], [-4], "Exited before its assertions completed"),
+        ("while True:\n    pass", ["assert True"], [-3], "Time Limit Exceeded"),
+        ("def f(:", ["assert True"], [-1], "Compilation Error"),
+        ("x = 1 / 0", ["assert True"], [-4], _RUNTIME),
+        ("answer = 42", ["table = [1, 2, 3]", "assert len(table) == 3", "assert answer == 42"], [True] * 3, None),
+        (
+            "def similar(a, b):\n    return tuple(set(a) & set(b))",
+            ["assert set(similar((3, 4, 5, 6), (5, 7, 4, 10))) == set((4, 5))"],
+            [True],
+            None,
+        ),
+        (
+            "import math\ndef vol(r):\n    return 4 / 3 * math.pi * r ** 3",
+            ["assert math.isclose(vol(10), 4188.790204786391, rel_tol=0.001)"],
+            [True],
+            None,
+        ),
+        (
+            "import math\ndef vol(r):\n    return 4 * math.pi * r ** 3",
+            ["assert math.isclose(vol(10), 4188.790204786391, rel_tol=0.001)"],
+            [-2],
+            _FAILED,
+        ),
+        ("def f():\n    return 2.0", ["import math", "assert math.isclose(f(), 2.0)"], [True, True], None),
+        (_PRIME, ["assert is_prime(7)", "assert not is_prime(4)", "assert is_prime(4) == False"], [True] * 3, None),
+        ("def f(x):\n    return (x, x + 1)", ["assert f(1) == (1, 2)"], [True], None),
+        ("def f(x):\n    return [x, x + 1]", ["assert f(1) == (1, 2)"], [-2], _FAILED),
+        (
+            "def rev(s):\n    return s[::-1]",
+            ["assert rev('héllo') == 'olléh'", "assert rev('') == ''"],
+            [True] * 2,
+            None,
+        ),
+        (
+            "def count(s):\n    from collections import Counter\n    return Counter(s)",
+            ["assert count('aab') == {'a': 2, 'b': 1}"],
+            [True],
+            None,
+        ),
+        (
+            "from collections import namedtuple\nP = namedtuple('P', 'x y')\ndef f():\n    return P(1, 2)",
+            ["assert f() == (1, 2)"],
+            [True],
+            None,
+        ),
+        (
+            "from enum import IntEnum\nclass C(IntEnum):\n    A = 3\ndef f():\n    return C.A",
+            ["assert f() == 3"],
+            [True],
+            None,
+        ),
+        ("import numpy as np\ndef f():\n    return np.int64(3)", ["assert f() == 3"], [True], None),
+        ("import numpy as np\ndef f():\n    return np.float64(0.5)", ["assert f() == 0.5"], [True], None),
+        (
+            "import numpy as np\ndef f():\n    return np.array([1, 2]).tolist()",
+            ["assert f() == [1, 2]"],
+            [True],
+            None,
+        ),
+        ("def f():\n    pass", ["assert f() is None", "assert f() == None"], [True] * 2, None),
+        ("def f():\n    return 1", ["assert f() is True"], [-2], _FAILED),
+        ("def f():\n    return True", ["assert f() == 1"], [True], None),
+        ("def f():\n    return 2", ["assert f() == 2.0"], [True], None),
+        ("def f():\n    return float('nan')", ["assert f() == float('nan')"], [-2], _FAILED),
+        ("def f():\n    return float('inf')", ["assert f() == float('inf')"], [True], None),
+        ("def f():\n    return 7 ** 4000", [f"assert f() == {7**4000}"], [True], None),
+        ("def f(b):\n    return b[::-1]", ["assert f(b'ab') == b'ba'"], [True], None),
+        ("def f(b):\n    return bytearray(b)", ["assert f(b'ab') == b'ab'"], [True], None),
+        ("def f():\n    return 1 + 2j", ["assert f() == 1+2j"], [True], None),
+        (
+            "def f():\n    return {'a': [(1, {2, 3})], 'b': None}",
+            ["assert f() == {'a': [(1, {3, 2})], 'b': None}"],
+            [True],
+            None,
+        ),
+        ("def f():\n    return {(1, 2), (3, 4)}", ["assert f() == {(3, 4), (1, 2)}"], [True], None),
+        ("def f():\n    return frozenset([1])", ["assert f() == {1}"], [True], None),
+        (
+            "from collections import defaultdict\n"
+            "def f():\n    d = defaultdict(list)\n    d[1].append(2)\n    return d",
+            ["assert f() == {1: [2]}"],
+            [True],
+            None,
+        ),
+        (
+            "from enum import Enum\nclass C(str, Enum):\n    A = 'a'\ndef f():\n    return C.A",
+            ["assert f() == 'a'"],
+            [True],
+            None,
+        ),
+        ("from decimal import Decimal\ndef f():\n    return Decimal('1.5')", ["assert f() == 1.5"], [True], None),
+        ("from fractions import Fraction\ndef f():\n    return Fraction(1, 2)", ["assert f() == 0.5"], [True], None),
+        ("def f():\n    return [3, 1, 2]", ["assert sorted(f()) == [1, 2, 3]"], [True], None),
+        ("def f(n):\n    yield from range(n)", ["assert list(f(3)) == [0, 1, 2]"], [True], None),
+        # A generator or map object is not the list it yields.
+        ("def f(n):\n    yield from range(n)", ["assert f(3) == [0, 1, 2]"], [-2], _FAILED),
+        ("def f():\n    return map(int, '12')", ["assert f() == [1, 2]"], [-2], _FAILED),
+        ("def f():\n    return 2", ["assert f() in (1, 2)", "assert f() not in [3]"], [True] * 2, None),
+        ("def f():\n    return 5", ["assert f() > 3", "assert f() <= 5"], [True] * 2, None),
+        # The comparison raises, as it did in the candidate's process.
+        ("def f():\n    return 'a'", ["assert f() > 3"], [-4], _RUNTIME),
+        ("def f():\n    return 0.30000000000000004", ["assert abs(f() - 0.3) < 1e-9"], [True], None),
+        ("def f():\n    return 0.31", ["assert abs(f() - 0.3) < 1e-9"], [-2], _FAILED),
+        ("def f(x):\n    return 1 // x", ["assert f(1) == 1", "assert f(0) == 0"], [True, -4], _RUNTIME),
+        ("def f():\n    while True:\n        pass", ["assert f() == 1"], [-3], "Time Limit Exceeded"),
+        ("def f():\n    raise ValueError('x')", ["assert f() is None"], [-4], _RUNTIME),
+        ("def f():\n    return [1, 2, 3]", ["assert f()[1:] == [2, 3]", "assert f()[0] == 1"], [True] * 2, None),
+        ("class S:\n    def g(self, x):\n        return x * 2", ["assert S().g(4) == 8"], [True], None),
+        (
+            "def f(a, b):\n    return a + b",
+            ["x = [1, 2]", "assert f(*x) == 3", "assert f(b=1, a=2) == 3"],
+            [True] * 3,
+            None,
+        ),
+        # The message is never evaluated on the server.
+        ("def f():\n    return 1", ["assert f() == 2, 'expected 2'"], [-2], _FAILED),
+        ("def f():\n    print('hi')\n    return 1", ["assert f() == 1"], [True], None),
+        ("def f():\n    return input()", ["assert f() == ''"], [-4], _RUNTIME),
+        (
+            "import sys\nsys.setrecursionlimit(10000)\ndef f(n):\n    return 0 if n == 0 else 1 + f(n - 1)",
+            ["assert f(3000) == 3000"],
+            [True],
+            None,
+        ),
+    ],
+)
+async def test_honest_candidates_grade_as_before(tmp_path: Path, generation, tests, expected, message) -> None:
+    result, metadata = await check_assertions_in_sandbox(
+        generation,
+        AssertionTests(type="assertions", tests=tests).checks,
+        time_limit_s=1,
+        memory_limit_mb=None,
+        provider={"local": {}},
+        config=SandboxVerificationConfig(python=sys.executable),
+        metadata={},
+        work_dir=str(tmp_path / "work"),
+    )
+    assert result == expected, metadata
+    assert (metadata or {}).get("error_message") == message
+
+
+async def test_an_array_is_not_plain_data(tmp_path: Path) -> None:
+    # Comparing an array with == raised in the candidate's process; it is now a failed assertion. Both score 0.
+    result, metadata = await check_assertions_in_sandbox(
+        "import numpy as np\ndef f():\n    return np.array([1, 2])",
+        AssertionTests(type="assertions", tests=["assert f() == [1, 2]"]).checks,
+        time_limit_s=1,
+        memory_limit_mb=None,
+        provider={"local": {}},
+        config=SandboxVerificationConfig(python=sys.executable),
+        metadata={},
+        work_dir=str(tmp_path / "work"),
+    )
+    assert result == [-2]
+    assert metadata["error"] == "ndarray is not plain data"
+
+
+@pytest.mark.parametrize(
+    "test, check",
+    [
+        ("assert f(1) == 'kiwi'", AssertionCheck("eval", "f(1)", "compare", op="==", expected="kiwi")),
+        (
+            "assert 'kiwi' == f(1)",
+            AssertionCheck("eval", "f(1)", "compare", op="==", expected="kiwi", expected_first=True),
+        ),
+        ("assert f(1) != -2", AssertionCheck("eval", "f(1)", "compare", op="!=", expected=-2)),
+        ("assert f() in (1, 2)", AssertionCheck("eval", "f()", "compare", op="in", expected=(1, 2))),
+        (
+            "assert sorted(f()) == sorted([3, 1])",
+            AssertionCheck("eval", "sorted(f())", "compare", op="==", expected=[1, 3]),
+        ),
+        ("assert f() == {'a': {1, 2}}", AssertionCheck("eval", "f()", "compare", op="==", expected={"a": {1, 2}})),
+        ("assert f() == float('inf')", AssertionCheck("eval", "f()", "compare", op="==", expected=math.inf)),
+        ("assert f() is None", AssertionCheck("eval", "f()", "compare", op="is", expected=None)),
+        ("assert f() is not False", AssertionCheck("eval", "f()", "compare", op="is not", expected=False)),
+        ("assert is_prime(7)", AssertionCheck("eval", "is_prime(7)", "truthy")),
+        ("assert not is_prime(4)", AssertionCheck("eval", "is_prime(4)", "falsy")),
+        ("assert s.calls == 1, 'one call'", AssertionCheck("eval", "s.calls", "compare", op="==", expected=1)),
+        (
+            "assert math.isclose(vol(10), 4188.79, rel_tol=0.001)",
+            AssertionCheck("eval", "vol(10)", "isclose", expected=4188.79, rel_tol=0.001),
+        ),
+        (
+            "assert abs(f() - 0.3) <= 1e-9",
+            AssertionCheck("eval", "f()", "within", op="<=", expected=0.3, abs_tol=1e-9),
+        ),
+        ("assert 0.1 + 0.2 == 0.3", AssertionCheck("none", "", "constant", expected=False)),
+        ("s = Solution()", AssertionCheck("exec", "s = Solution()", "ran")),
+        ("a, b = f(1)", AssertionCheck("exec", "a, b = f(1)", "ran")),
+        ("s.add(1, b=2)", AssertionCheck("exec", "s.add(1, b=2)", "ran")),
+        ("from math import isclose", AssertionCheck("exec", "from math import isclose", "ran")),
+    ],
+)
+def test_supported_forms_keep_the_expected_value_on_the_server(test: str, check: AssertionCheck) -> None:
+    assert split_assertion_test(test) == check
+
+
+@pytest.mark.parametrize(
+    "test, reason",
+    [
+        # Both sides run in the candidate's process.
+        ("assert f(1) == g(1)", "a comparison needs"),
+        ("assert f() != f()", "a comparison needs"),
+        ("assert f(1) == expected", "a comparison needs"),
+        ("assert f(1) - 9 == 0", "a comparison needs"),
+        ("assert f() % 1000 == 1", "a comparison needs"),
+        ("assert [f(1)] == [5]", "a comparison needs"),
+        ("assert 1 < f() < 3", "is not a supported form"),
+        ("assert f(1) == 1 and f(2) == 2", "is not a supported form"),
+        ("assert f() is 5", "`is` and `is not`"),
+        ("assert math.isclose(f(), g())", "`isclose` needs"),
+        ("assert math.isclose(f(), 1.0, rel_tol=tol)", "`isclose` needs"),
+        ("assert f(lambda x: x) == 1", "a comparison needs"),
+        ("assert f() == [0] * 5", "a comparison needs"),
+        ("assert f() == set([[1]])", "cannot be built"),
+        ("x = 1 + y", "only asserts"),
+        ("def g():\n    return 1", "only asserts"),
+        ("for i in range(3):\n    assert f(i) == i", "only asserts"),
+        ("assert f(1) == 1; assert f(2) == 2", "exactly one statement"),
+        ("assert f(1) ==", "does not parse"),
+    ],
+)
+def test_unsupported_forms_are_rejected(test: str, reason: str) -> None:
+    with pytest.raises(InvalidAssertionTests, match=reason):
+        split_assertion_test(test)
+
+
+def test_a_row_with_an_unsupported_test_fails_to_load() -> None:
+    row = {"unit_tests": {"type": "assertions", "tests": ["assert f(1) == 1", "assert f(2) == g(2)"]}}
+    with pytest.raises(ValidationError, match="Invalid assertion test at index 1: a comparison needs"):
+        TaskData.model_validate(row)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        True,
+        -3,
+        7**4000,
+        0.5,
+        math.inf,
+        "héllo",
+        b"\x00\xff",
+        1 + 2j,
+        Decimal("1.50"),
+        Fraction(1, 3),
+        [1, (2, 3)],
+        {(1, 2), (3, 4)},
+        frozenset({1}),
+        {(1, 2): {"a": [None]}},
+    ],
+)
+def test_plain_values_arrive_as_themselves(value) -> None:
+    decoded = decode_value(json.dumps(_plain(value)))
+    assert decoded == value
+    assert type(decoded) is type(value)
+
+
+@pytest.mark.parametrize(
+    "value, plain",
+    [
+        (Counter("aab"), {"a": 2, "b": 1}),
+        (OrderedDict(a=1), {"a": 1}),
+        (namedtuple("P", "x y")(1, 2), (1, 2)),
+        (bytearray(b"ab"), b"ab"),
+    ],
+)
+def test_subclasses_arrive_as_their_base_type(value, plain) -> None:
+    decoded = decode_value(json.dumps(_plain(value)))
+    assert decoded == plain
+    assert type(decoded) is type(plain)
+
+
+@pytest.mark.parametrize(
+    "text", ['{"tuple": 1}', '{"pickle": "x"}', '{"a": 1, "b": 2}', "[1,", '{"fraction": [1, 0]}']
+)
+def test_anything_else_is_not_a_value(text: str) -> None:
+    with pytest.raises(ValueError):
+        decode_value(text)

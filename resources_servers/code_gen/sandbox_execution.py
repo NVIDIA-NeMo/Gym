@@ -19,9 +19,11 @@ This module runs in the Gym server. Each verification uploads ``sandbox/sandbox_
 runs only in the sandbox, and the harness files it runs (``_HARNESS_FILES``), the same code for every candidate;
 nothing else from this server is uploaded. For unit tests the request carries the candidate and the test inputs
 but no expected outputs: the sandbox returns each test's output, and ``lcb_integration/grading.py`` grades it here,
-out of the candidate's reach. The upload and run go through ``run_verification_in_sandbox`` for a lent sandbox and
-``run_verification_sandbox`` for a fresh one; both raise ``SandboxVerificationError`` on a sandbox or runner failure
-so the caller can mask the sample. Candidate failures (wrong answer, timeout, crash) come back as normal results.
+out of the candidate's reach. Assertion tests are split the same way: the request carries the candidate's side of
+each ``assert``, and ``assertion_harness/grading.py`` judges the reported values here. The upload and run go through
+``run_verification_in_sandbox`` for a lent sandbox and ``run_verification_sandbox`` for a fresh one; both raise
+``SandboxVerificationError`` on a sandbox or runner failure so the caller can mask the sample. Candidate failures
+(wrong answer, timeout, crash) come back as normal results.
 """
 
 import asyncio
@@ -32,8 +34,9 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, TypeVar
 
+from assertion_harness.grading import grade_assertion_run, parse_assertion_run
 from lcb_integration.grading import grade_outcomes, parse_unit_test_run
-from pydantic import BaseModel, StrictBool, StrictInt
+from task_data import AssertionCheck
 
 from nemo_gym.sandbox import AsyncSandbox, SandboxProvider, cpu_cap_env
 from nemo_gym.verification import (
@@ -46,8 +49,8 @@ from nemo_gym.verification import (
 
 _CODE_GEN_DIR = Path(__file__).parent
 _RUNNER = _CODE_GEN_DIR / "sandbox" / RUNNER_FILE
-# The harnesses, uploaded under the same relative paths so the runner can import them. lcb_integration/grading.py,
-# which compares outputs with the expected ones, stays on the server.
+# The harnesses, uploaded under the same relative paths so the runner can import them. lcb_integration/grading.py and
+# assertion_harness/grading.py, which compare the candidate's outputs with the expected ones, stay on the server.
 _HARNESS_FILES = (
     "lcb_integration/__init__.py",
     "lcb_integration/correctness.py",
@@ -63,11 +66,6 @@ _T = TypeVar("_T")
 _EXEC_OVERHEAD_S = 60
 # Sandbox memory on top of a task's own limit, for the runner, the harness and the tests.
 _SANDBOX_MEMORY_HEADROOM_MIB = 2048
-
-
-class _AssertionResult(BaseModel):
-    result: list[StrictBool | StrictInt]
-    metadata: dict[str, Any] | None = None
 
 
 def exec_timeout_s(timeout: float, num_tests: int, *, deadline_s: float | None = None) -> float:
@@ -153,40 +151,46 @@ async def check_correctness_in_sandbox(
 
 async def check_assertions_in_sandbox(
     generation: str,
-    tests: list[str],
+    checks: tuple[AssertionCheck, ...],
     *,
     time_limit_s: float,
-    memory_limit_mb: int,
+    memory_limit_mb: int | None,
     config: SandboxVerificationConfig,
     sandbox: AsyncSandbox | None = None,
     provider: Mapping[str, Any] | SandboxProvider | None = None,
     metadata: Mapping[str, str] | None = None,
     work_dir: str = DEFAULT_WORK_DIR,
 ) -> tuple[list[bool | int], dict[str, Any] | None]:
-    """Sandboxed equivalent of ``check_assertions``; raises ``SandboxVerificationError`` on infra failure.
+    """Run *generation* and the sandbox side of the assertion *checks* in a sandbox, and judge the values here.
 
-    ``sandbox``, ``provider`` and ``metadata`` are as for ``check_correctness_in_sandbox``.
+    *checks* are the split tests (``AssertionTests.checks``): only each test's step reaches the sandbox, and the
+    expected values stay in this process. Returns the result list and metadata of
+    ``assertion_harness.grading.grade_assertion_run``; raises ``SandboxVerificationError`` on infra failure.
+    ``sandbox``, ``provider`` and ``metadata`` are as for ``check_correctness_in_sandbox``; *memory_limit_mb* None
+    applies no address-space cap.
     """
     # One time limit covers the candidate and all its tests; the 5 s slack matches run_tests's.
     deadline_s = time_limit_s + 5
-    parsed = await _run(
-        {
-            "format": "assertions",
-            "generation": generation,
-            "tests": tests,
-            "time_limit_s": time_limit_s,
-            "memory_limit_mb": memory_limit_mb,
-            "deadline_s": deadline_s,
-        },
-        parse_result=_AssertionResult.model_validate_json,
-        exec_timeout=exec_timeout_s(time_limit_s, len(tests), deadline_s=deadline_s),
+    request: dict[str, Any] = {
+        "format": "assertions",
+        "generation": generation,
+        "steps": [[check.step, check.source] for check in checks],
+        "time_limit_s": time_limit_s,
+        "deadline_s": deadline_s,
+    }
+    if memory_limit_mb is not None:
+        request["memory_limit_mb"] = memory_limit_mb
+    run = await _run(
+        request,
+        parse_result=functools.partial(parse_assertion_run, checks=checks),
+        exec_timeout=exec_timeout_s(time_limit_s, len(checks), deadline_s=deadline_s),
         config=config,
         sandbox=sandbox,
         provider=provider,
         metadata=metadata,
         work_dir=work_dir,
     )
-    return parsed.result, parsed.metadata
+    return await asyncio.to_thread(grade_assertion_run, checks, run)
 
 
 async def _run(

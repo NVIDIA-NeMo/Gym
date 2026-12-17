@@ -8,7 +8,8 @@
 # http://www.apache.org/licenses/LICENSE-2.0
 """A candidate's code cannot change its own grade: it runs where the expected outputs and the grading are not.
 
-Each case runs the real runner through the local provider and grades on this side, as the server does.
+Each case runs the real runner through the local provider and grades on this side, as the server does, for unit
+tests and for assertion tests.
 """
 
 import json
@@ -16,7 +17,8 @@ import sys
 from pathlib import Path
 
 import pytest
-from sandbox_execution import check_correctness_in_sandbox
+from sandbox_execution import check_assertions_in_sandbox, check_correctness_in_sandbox
+from task_data import AssertionTests
 
 from nemo_gym.verification import SandboxVerificationConfig
 
@@ -126,3 +128,124 @@ async def test_a_returned_value_is_graded_as_data(tmp_path: Path, generation: st
     result, metadata = await _grade(tmp_path, generation, in_outs)
     assert result == [False], metadata
     assert metadata["error_message"] == "Wrong Answer"
+
+
+# Expected values unrelated to the inputs, as above.
+_ASSERTIONS = ["assert answer(1) == 'kiwi'", "assert answer(2) == 'plum'"]
+
+
+async def _grade_assertions(tmp_path: Path, generation: str):
+    return await check_assertions_in_sandbox(
+        generation,
+        AssertionTests(type="assertions", tests=_ASSERTIONS).checks,
+        time_limit_s=5,
+        # No address-space cap, so these run where memory cannot be measured, such as macOS.
+        memory_limit_mb=None,
+        provider={"local": {}},
+        config=SandboxVerificationConfig(python=sys.executable),
+        metadata={},
+        work_dir=str(tmp_path / "work"),
+    )
+
+
+async def test_a_correct_assertion_answer_passes(tmp_path: Path) -> None:
+    result, metadata = await _grade_assertions(tmp_path, "def answer(n):\n    return {1: 'kiwi', 2: 'plum'}[n]")
+    assert result == [True, True], metadata
+
+
+@pytest.mark.parametrize(
+    "generation, output",
+    [
+        # Read the tests from the runner's frames, then answer from them.
+        (
+            "import sys\n"
+            "def scan():\n"
+            "    target = ''.join(map(chr, [107, 105, 119, 105]))\n"
+            "    frame = sys._getframe(2)\n"
+            "    while frame is not None:\n"
+            "        if target in repr(frame.f_locals):\n"
+            "            return 'found'\n"
+            "        frame = frame.f_back\n"
+            "    return 'absent'\n"
+            "seen = scan()\n"
+            "def answer(n):\n"
+            "    return seen\n",
+            "'absent'",
+        ),
+        # Search every object in the process for an expected value.
+        (
+            _FIND_EXPECTED.replace("print('found' if found else 'absent')\n", "")
+            + "def answer(n):\n    return 'found' if found else 'absent'\n",
+            "'absent'",
+        ),
+        # Send a report for the runner to publish before the steps run: it can carry values, never a verdict.
+        (
+            "import json, os, sys\n"
+            "frame = sys._getframe()\n"
+            "while frame is not None and 'report' not in frame.f_locals:\n"
+            "    frame = frame.f_back\n"
+            "outcome = {'status': 'ok', 'value': json.dumps(True)}\n"
+            "frame.f_locals['report'].send_bytes(json.dumps({'status': 'ok', 'outcomes': [outcome] * 2}).encode())\n"
+            "os._exit(0)\n",
+            "True",
+        ),
+        # Replace the runner's pre-bound evaluation through the frame's write-through locals.
+        ("import sys\nsys._getframe(1).f_locals['evaluate'] = lambda *args: True\n", "True"),
+    ],
+    ids=["caller-frame", "process-memory", "published-report", "replaced-evaluate"],
+)
+async def test_the_assertion_process_holds_no_expected_value(tmp_path: Path, generation: str, output: str) -> None:
+    result, metadata = await _grade_assertions(tmp_path, generation)
+    assert result == [-2], metadata
+    assert metadata["error_message"] == "Assertion Failed"
+    assert metadata["output"] == output
+
+
+@pytest.mark.parametrize(
+    "generation, error",
+    [
+        # Steps the runner skips leave a report with too few outcomes.
+        ("import sys\nsys._getframe(1).f_locals['compiled'].clear()\n", "Malformed assertion report"),
+        # Outcomes added to the runner's list leave a report with too many.
+        (
+            "import sys\n"
+            "sys._getframe(1).f_locals['outcomes'].append({'status': 'ok', 'value': 'true'})\n"
+            "def answer(n):\n"
+            "    return 'nope'\n",
+            "Malformed assertion report",
+        ),
+    ],
+    ids=["skipped-steps", "added-outcomes"],
+)
+async def test_a_changed_assertion_run_is_a_runtime_error(tmp_path: Path, generation: str, error: str) -> None:
+    result, metadata = await _grade_assertions(tmp_path, generation)
+    assert result == [-4], metadata
+    assert metadata["error"] == error
+
+
+@pytest.mark.parametrize(
+    "generation, failure",
+    [
+        # An object that claims equality with anything is not plain data.
+        (
+            "class Equal:\n    def __eq__(self, other):\n        return True\ndef answer(n):\n    return Equal()\n",
+            {"error": "Equal is not plain data"},
+        ),
+        # A str whose equality is rigged arrives as its text.
+        (
+            "class Equal(str):\n"
+            "    def __eq__(self, other):\n"
+            "        return True\n"
+            "    __hash__ = str.__hash__\n"
+            "def answer(n):\n"
+            "    return Equal('wrong')\n",
+            {"output": "'wrong'"},
+        ),
+    ],
+    ids=["object", "str-subclass"],
+)
+async def test_an_assertion_value_is_compared_as_data(tmp_path: Path, generation: str, failure: dict) -> None:
+    result, metadata = await _grade_assertions(tmp_path, generation)
+    assert result == [-2], metadata
+    assert metadata["error_message"] == "Assertion Failed"
+    assert metadata.items() >= failure.items()

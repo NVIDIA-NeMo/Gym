@@ -38,7 +38,7 @@ from fastapi.testclient import TestClient
 from lcb_integration.testing_util import MockStdinWithBuffer
 from omegaconf import OmegaConf
 from pydantic import ValidationError
-from task_data import TaskData
+from task_data import AssertionTests, TaskData
 
 from environment_servers.single_agent_turn_legacy.app import SingleAgentTurnLegacyEnvironmentServerConfig
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
@@ -505,7 +505,9 @@ class TestSandboxVerify:
         res = await self._sandbox_server().verify(request)
 
         ((tests, kwargs),) = calls
-        assert tests == ["assert f(1) == 1"]
+        # The harness gets the tests split, so the expected values stay on the server.
+        assert tests == AssertionTests(type="assertions", tests=["assert f(1) == 1"]).checks
+        assert tests[0].source == "f(1)"
         assert (kwargs["time_limit_s"], kwargs["memory_limit_mb"]) == (time_limit_s, memory_limit_mb)
         assert res.reward == 1.0
         assert res.limits.model_dump() == {"time_limit_s": time_limit_s, "memory_limit_mb": memory_limit_mb}
@@ -534,17 +536,33 @@ class TestSandboxVerify:
             await self._sandbox_server().verify(request)
         assert calls == []
 
-    async def test_invalid_assertion_syntax_masks_the_sample(self, tmp_path) -> None:
-        # Exercise the actual local provider, runner, and server error translation.
-        server = self._sandbox_server()
-        server._sandbox_target = ({"local": {}}, {})
-        server.config.sandbox_config.python = sys.executable
+    @pytest.mark.parametrize(
+        "tests, reason",
+        [
+            (["assert False", "assert answer =="], "does not parse"),
+            # The expected value is not a constant the server can keep.
+            (["assert answer == 42", "assert answer == expected"], "a comparison needs"),
+            (["assert answer == 42", "for i in range(3):\n    assert answer == 42"], "only asserts"),
+        ],
+    )
+    async def test_an_unsupported_assertion_test_masks_the_sample(self, monkeypatch, tests, reason) -> None:
+        calls = []
+
+        async def _passing(generation, tests, **kwargs):
+            calls.append(tests)
+            return [True, True], None
+
+        monkeypatch.setattr(code_gen_app, "check_assertions_in_sandbox", _passing)
         request = _verify_request("answer = 42")
-        request.verifier_metadata["unit_tests"] = {"type": "assertions", "tests": ["assert False", "assert answer =="]}
-        response = await server.verify(request)
+        request.verifier_metadata["unit_tests"] = {"type": "assertions", "tests": tests}
+        response = await self._sandbox_server().verify(request)
         assert response.mask_sample is True
         assert response.failure_kind == VERIFIER_ERROR
-        assert "Invalid assertion test at index 1" in response.failure_reason
+        assert response.reward == 0.0
+        assert response.failure_reason.startswith("Invalid assertion test at index 1: ")
+        assert reason in response.failure_reason
+        # Rejected before any sandbox starts, never run the old way.
+        assert calls == []
 
     @pytest.mark.parametrize("test_format", ["unit-tests", "assertions"])
     async def test_infrastructure_failure_masks_the_sample(self, monkeypatch, test_format) -> None:
