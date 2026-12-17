@@ -286,6 +286,10 @@ evidence. CI requires a higher `HEALTH_CHECK_VERSION` for Python changes under `
 `nemo_gym/rollouts/rollout_health.py`. For a refactor that preserves results, a maintainer can apply the
 `health-version-skip` PR label to keep the current version. A decrease or malformed version always fails.
 
+CI watches only those paths. A change elsewhere can also change a verdict, for example a change to the trajectory
+schema the checks read. Increment the version by hand in that case. The `health-version-skip` label applies to the
+whole PR, so check after each push that it still holds.
+
 This abridged example omits the other check-coverage entries and zero-valued issue entries:
 
 ```json
