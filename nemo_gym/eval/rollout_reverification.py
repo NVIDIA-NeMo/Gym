@@ -929,6 +929,29 @@ def _validate_rescoring_cache(store: RolloutStore, output_fpaths: OutputPaths) -
                     raise ConfigError(message)
 
 
+def _stem_replay_shares_group(pair: InputRolloutPair, payload: dict, client: ServerClient) -> bool:
+    """Whether the single-agent verifier received this collector group at collection."""
+    if (
+        is_materialized_task_row(pair.input)
+        or pair.rollout.get("ng_verifier_invocations")
+        or client.checkpoint_enabled()
+    ):
+        return False
+    if "grading_status" in pair.rollout:
+        # STEM echoes the group it received. The outer materialized row also carries the collector's
+        # group when the adapter withheld it, so it alone cannot establish that the judge saw the group.
+        return pair.rollout.get("_ng_group_id") == payload["_ng_group_id"] and pair.rollout.get(
+            "_ng_group_attempt", 0
+        ) == payload.get("_ng_group_attempt", 0)
+    # A transport failure may contain only the saved answer. Use the collected adapter's setting.
+    name = payload.get(ENVIRONMENT_SERVER_STAMP_KEY_NAME)
+    environment = client.global_config_dict.get(name, {}) if isinstance(name, str) else {}
+    if not isinstance(environment, (dict, DictConfig)):
+        return False
+    legacy = (environment.get("environment_servers") or {}).get("single_agent_turn_legacy") or {}
+    return _CONFIG_BOOL_ADAPTER.validate_python(legacy.get("forward_verifier_group", False))
+
+
 def _prepare_payloads(
     materialized_inputs_jsonl_fpath: Path,
     rollouts_jsonl_fpath: Path,
@@ -943,7 +966,7 @@ def _prepare_payloads(
 ) -> List[Dict]:
     # Forwarded evidence of a row_media: reference row reads its images from the directories its run wrote them to.
     media_dirs = row_media_dirs(rollouts_jsonl_fpath) if forward_agent_evidence else None
-    config = None
+    client = None
     all_payloads = []
     for pair in _yield_inputs_and_rollouts_paired(
         materialized_inputs_jsonl_fpath,
@@ -953,18 +976,20 @@ def _prepare_payloads(
         **({"selected_rollouts": selected_rollouts} if selected_rollouts is not None else {}),
     ):
         payload = _build_verify_payload(pair, forward_agent_evidence=forward_agent_evidence, media_dirs=media_dirs)
-        # A typed single-agent episode receives no collector group at /run. Its STEM verdict was sampled
-        # independently. Other verifiers (e.g. GenRM) use the outer coordinates to reconstruct their cohorts.
-        if (
-            "_ng_group_id" in payload
-            and is_materialized_task_row(pair.input)
-            and payload.get(NG_RESULT_TYPE_KEY) in (None, "single_agent_turn", "single_agent_turn_legacy")
+        # GenRM uses the collector coordinates to reconstruct a cohort. STEM only uses them to share judge calls.
+        if "_ng_group_id" in payload and payload.get(NG_RESULT_TYPE_KEY) in (
+            None,
+            "single_agent_turn",
+            "single_agent_turn_legacy",
         ):
-            if config is None:
-                config = setup_server_client().global_config_dict
+            if client is None:
+                client = setup_server_client()
+                config = client.global_config_dict
                 agents = _build_agent_to_resources_server_mapping(config)
             destination = _rs_for_row(payload, agents, config)
-            if "stem_judge" in config[destination].get("resources_servers", {}):
+            if "stem_judge" in config[destination].get("resources_servers", {}) and not _stem_replay_shares_group(
+                pair, payload, client
+            ):
                 payload.pop("_ng_group_id")
                 payload.pop("_ng_group_attempt", None)
         all_payloads.append(payload)

@@ -206,8 +206,8 @@ async def test_training_routes(source, agent_prefix, expected_answer, judge_verd
         assert params.reasoning["effort"] == "high" and params.text["format"]["type"] == "json_object"
 
 
-@pytest.mark.parametrize("rubric", [True, False], ids=["boxed-proof-with-rubric", "authored-question"])
-async def test_nested_grading_fields_match_collection_on_replay(rubric):
+@pytest.mark.parametrize("rubric,container", [(True, "task_data"), (True, "verifier_metadata"), (False, "task_data")])
+async def test_nested_grading_fields_match_collection_on_replay(rubric, container):
     config = OmegaConf.load(SERVER_DIR / "configs/question_bank_training.yaml")
     source = "question_bank_math" if rubric else "question_bank_semantic"
     prefix = "math_with_judge" if rubric else "stem_judge"
@@ -221,7 +221,7 @@ async def test_nested_grading_fields_match_collection_on_replay(rubric):
         "Prove the claim.\n\nSolve the problem step by step. "
         + r"Put your final answer, and only your final answer, in \boxed{}."
     )
-    nested = {"verifier_metadata": {"question": question}}
+    nested = {"verifier_metadata": {"question": question}} if container == "task_data" else {"question": question}
     if rubric:
         nested["rubric"] = [{"id": "proof", "points": 1, "criterion": "shows a proof"}]
     row = {
@@ -230,7 +230,7 @@ async def test_nested_grading_fields_match_collection_on_replay(rubric):
         "task_source": source,
         "expected_answer": "2",
         "responses_create_params": {"input": question},
-        "task_data": nested,
+        container: nested,
     }
     original = deepcopy(row)
     answer = _split(r"\boxed{2}")

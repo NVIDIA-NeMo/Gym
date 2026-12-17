@@ -220,27 +220,37 @@ class StemJudgeConfig(BaseResourcesServerConfig):
 class StemJudgeRunRequest(TaskData, BaseRunRequest):
     """The row contract is ``TaskData`` (task_data.py), shared with dataset tooling."""
 
-
-class StemJudgeVerifyRequest(StemJudgeRunRequest, BaseVerifyRequest):
     @model_validator(mode="before")
     @classmethod
     def accept_nested_grading_fields(cls, value: object) -> object:
-        # Flat saved inputs may still wrap the grading fields that the live single-agent adapter unpacked.
-        if not isinstance(value, dict) or not isinstance(nested := value.get("task_data"), dict):
+        # The single-agent adapter unwraps task_data. Both collection and file replay may still
+        # carry the legacy verifier_metadata container. Only task-owned grading fields move up.
+        if not isinstance(value, dict) or not ("task_data" in value or "verifier_metadata" in value):
             return value
-        fields = {
-            k: v
-            for k, v in nested.items()
-            if k in TaskData.model_fields or k in ("verifier_metadata", "instance_config")
-        }
-        for key in fields.keys() & value.keys():
-            if fields[key] != value[key]:
-                raise ValueError(f"Conflicting task field {key!r} inside and outside task_data")
         row = dict(value)
-        row.pop("task_data")
-        if remaining := {k: v for k, v in nested.items() if k not in fields}:
-            row["task_data"] = remaining
-        return fields | row
+        for container in ("task_data", "verifier_metadata"):
+            nested = row.get(container)
+            if not isinstance(nested, dict):
+                continue
+            fields = {
+                k: v
+                for k, v in nested.items()
+                if k in TaskData.model_fields
+                or (container == "task_data" and k in ("verifier_metadata", "instance_config"))
+            }
+            for key, field in fields.items():
+                if key in row and row[key] != field:
+                    raise ValueError(f"Conflicting task field {key!r} inside and outside {container}")
+                row[key] = field
+            if container == "task_data":
+                row.pop(container)
+                if remaining := {k: v for k, v in nested.items() if k not in fields}:
+                    row[container] = remaining
+        return row
+
+
+class StemJudgeVerifyRequest(StemJudgeRunRequest, BaseVerifyRequest):
+    pass
 
 
 class JudgeEvaluation(BaseModel):
@@ -544,12 +554,7 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
             # Only the instruction at the end of the *original message* can be template-added.
             suffix = BOXED_ANSWER_SUFFIX.search(text, start)
             if suffix:
-                original = body.question
-                if "question" not in body.model_fields_set:
-                    metadata = (body.model_extra or {}).get("verifier_metadata")
-                    if isinstance(metadata, dict):
-                        original = metadata.get("question")
-                raw = original.strip().replace("\r\n", "\n") if isinstance(original, str) else ""
+                raw = body.question.strip().replace("\r\n", "\n") if isinstance(body.question, str) else ""
                 instruction = suffix.group().strip()
                 before = text[: suffix.start()].rstrip().replace("\r\n", "\n")
                 if not raw.endswith(instruction) or before.endswith(raw):
