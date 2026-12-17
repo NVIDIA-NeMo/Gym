@@ -122,6 +122,7 @@ def test_committed_entry_metadata_and_resolved_overlay_load_without_judge_key(mo
     )
     assert harbor_dict["separate_verifier_for_artifacts"] is True
     assert "task_mcp_grants" not in harbor_dict
+    assert harbor_dict["export_tool_outcomes_for_grading"] is True
     assert harbor_dict["secrets"]["CLAW_EVAL_JUDGE_API_KEY"] == ""
 
     agent_dict = merged["opencode_agent"]["responses_api_agents"]["opencode_agent"]

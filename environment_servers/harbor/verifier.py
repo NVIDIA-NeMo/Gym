@@ -72,7 +72,13 @@ from nemo_gym.sandbox import (
     upload_dir,
     upload_path,
 )
-from nemo_gym.trajectory import encode_atif_trajectory, transcript_to_atif
+from nemo_gym.trajectory import (
+    AgentObservationBundle,
+    AtifExportError,
+    TrajectoryRecord,
+    encode_atif_trajectory,
+    transcript_to_atif,
+)
 from nemo_gym.verification import unreachable_host_before_tests
 
 
@@ -1439,7 +1445,13 @@ class HarborVerificationMixin:
             raise RuntimeError(f"Could not make {target} readable: {readable.stderr or readable.stdout}")
 
     def _export_trajectory(
-        self, request: BaseEpisodeRequest[Any], agent_response: NeMoGymResponse, responses_create_params: Any = None
+        self,
+        request: BaseEpisodeRequest[Any],
+        agent_response: NeMoGymResponse,
+        responses_create_params: Any = None,
+        *,
+        tool_evidence: AgentObservationBundle | None = None,
+        agent_trajectory: TrajectoryRecord | None = None,
     ) -> bytes:
         """The agent's transcript as ATIF v1.7 JSON, for ``/logs/agent/trajectory.json``.
 
@@ -1462,6 +1474,40 @@ class HarborVerificationMixin:
             model_name=agent_response.model,
             usage=usage,
         )
+        if self.config.export_tool_outcomes_for_grading:
+            if agent_trajectory is None and tool_evidence is None:
+                has_tool_results = any(
+                    result.source_call_id is not None
+                    for step in trajectory.steps
+                    if step.observation is not None
+                    for result in step.observation.results
+                )
+                if has_tool_results:
+                    raise AtifExportError(
+                        "export_tool_outcomes_for_grading requires agent trajectory or observation evidence"
+                    )
+            records = list(agent_trajectory.tool_calls) if agent_trajectory is not None else []
+            seen_call_ids = {
+                cid for record in records for cid in (record.native_tool_call_id, record.tool_call_id) if cid
+            }
+            if tool_evidence is not None:
+                for record in tool_evidence.records:
+                    if record.kind != "tool_call":
+                        continue
+                    call_ids = [cid for cid in (record.native_tool_call_id, record.tool_call_id) if cid]
+                    if any(cid in seen_call_ids for cid in call_ids):
+                        continue
+                    records.append(record)
+                    seen_call_ids.update(call_ids)
+            trajectory.extra["nemo_gym"]["tool_outcomes"] = [
+                {
+                    "call_ids": list(dict.fromkeys(filter(None, (record.native_tool_call_id, record.tool_call_id)))),
+                    "status": record.status,
+                    "error_type": record.error_type,
+                    "duration_ms": record.duration_ms,
+                }
+                for record in records
+            ]
         return encode_atif_trajectory(trajectory)
 
     @staticmethod

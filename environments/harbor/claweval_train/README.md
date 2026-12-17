@@ -61,9 +61,9 @@ Each prepared task writes a single `solve` step with:
   and verifier exit 75 (`EX_TEMPFAIL`, emitted on `[mask:<code>]` / `GradingUnavailable`, infrastructure disk-full, or
   unexpected verifier errors) masks the rollout cleanly as `harbor:verifier_unavailable`. Note that a verifier timeout
   remains a measured 0.0 under Harbor's scoring contract.
-- **Grading trace fallback:** when `extra.nemo_gym.tool_outcomes` is absent from `/logs/agent/trajectory.json`,
-  `judge_claweval.py` treats every tool result as settled-OK and records `tool_outcomes_source: "absent"` in
-  `grade_meta.json` (vs `"harness"` when `tool_outcomes` is present).
+- **Grading evidence (`export_tool_outcomes_for_grading: true`):** populates `extra.nemo_gym.tool_outcomes` in
+  `/logs/agent/trajectory.json` (recording `tool_outcomes_source: "harness"` in `grade_meta.json`; if disabled,
+  `judge_claweval.py` falls back to treating tool results as settled-OK and records `tool_outcomes_source: "absent"`).
 - **OpenCode 1.19.6 turn, image-cap, and permission config:** `opencode_config.agent.build.steps: 30` (OpenCode's soft
   step limit), `compaction: { auto: false }`, multimodal image attachment caps (`max_width: 1280`, `max_height: 1280`,
   `max_base64_bytes: 300000`, overridable via `claweval_image_max_width` / `claweval_image_max_height` /

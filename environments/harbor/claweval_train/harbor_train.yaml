@@ -10,6 +10,7 @@ harbor_environment_server:
   environment_servers:
     harbor:
       separate_verifier_for_artifacts: true
+      export_tool_outcomes_for_grading: true
       agent_outcome_policy:
         default_action: retry
       image_pull_retries: 2

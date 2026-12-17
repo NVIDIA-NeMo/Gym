@@ -4393,6 +4393,7 @@ def test_server_config_holds_only_deployment_settings():
     own = set(HarborEnvironmentServerConfig.model_fields) - set(BaseEnvironmentServerConfig.model_fields)
     assert own == {
         "agent_server",
+        "export_tool_outcomes_for_grading",
         "agent_outcome_policy",
         "tasksets",
         "sandbox_provider",
@@ -6127,3 +6128,71 @@ def test_an_episode_that_skips_token_capture_activates_the_agent_without_the_tra
     request = episode(task).model_copy(update={"skip_token_capture": skip_token_capture})
 
     assert server._agent_responses_path(request) == agent_path
+
+
+def test_export_trajectory_records_tool_outcomes_when_enabled(tmp_path, monkeypatch):
+    from nemo_gym.core import NeMoGymResponse
+    from nemo_gym.trajectory import AtifExportError, TrajectoryRecord, TrajectoryToolCall
+
+    default_server, task, _, _ = make_server(tmp_path, monkeypatch)
+    assert default_server.config.export_tool_outcomes_for_grading is False
+
+    server, _, _, _ = make_server(tmp_path, monkeypatch, export_tool_outcomes_for_grading=True)
+    request = episode(task)
+    response = NeMoGymResponse(
+        id="resp_1",
+        created_at=0.0,
+        model="test-model",
+        object="response",
+        output=[
+            {
+                "type": "function_call",
+                "id": "fc_1",
+                "call_id": "call_1",
+                "name": "claw_ReadMedia",
+                "arguments": '{"path": "fixtures/video.mp4"}',
+            },
+            {
+                "type": "function_call_output",
+                "id": "fco_1",
+                "call_id": "call_1",
+                "output": "Returned 1 frame.",
+            },
+            {
+                "type": "message",
+                "id": "msg_1",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "Done.", "annotations": []}],
+            },
+        ],
+        parallel_tool_calls=True,
+        tool_choice="auto",
+        tools=[],
+        status="completed",
+    )
+    agent_trajectory = TrajectoryRecord(
+        task_id=task.task_id,
+        rollout_id=request.episode_id.capture_key,
+        tool_calls=[
+            TrajectoryToolCall(
+                invocation_id="inv_1",
+                tool_call_id="call_1",
+                native_tool_call_id="call_1",
+                tool_name="claw_ReadMedia",
+                status="completed",
+                duration_ms=42.0,
+            )
+        ],
+    )
+    default_exported = json.loads(default_server._export_trajectory(request, response))
+    assert "tool_outcomes" not in default_exported["extra"]["nemo_gym"]
+
+    exported = json.loads(server._export_trajectory(request, response, agent_trajectory=agent_trajectory))
+    assert exported["extra"]["nemo_gym"]["tool_outcomes"] == [
+        {"call_ids": ["call_1"], "status": "completed", "error_type": None, "duration_ms": 42.0}
+    ]
+    assert exported["steps"][1]["observation"]["results"][0]["content"] == "Returned 1 frame."
+
+    with pytest.raises(AtifExportError, match="requires agent trajectory or observation evidence"):
+        server._export_trajectory(request, response)
