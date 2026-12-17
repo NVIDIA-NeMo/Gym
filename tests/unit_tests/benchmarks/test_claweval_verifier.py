@@ -1,0 +1,565 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Tests for ClawEval verifier entrypoint and NVIDIA Inference Hub judge transport."""
+
+from __future__ import annotations
+
+import errno
+import importlib
+import json
+import os
+import sys
+import types
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+from pydantic import BaseModel, ConfigDict
+
+
+def _install_strict_claw_eval_stubs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Register strict Pydantic ``claw_eval`` models matching the real required fields."""
+    claw_eval = types.ModuleType("claw_eval")
+    graders = types.ModuleType("claw_eval.graders")
+    base = types.ModuleType("claw_eval.graders.base")
+    llm_judge = types.ModuleType("claw_eval.graders.llm_judge")
+    registry = types.ModuleType("claw_eval.graders.registry")
+    models = types.ModuleType("claw_eval.models")
+    scoring = types.ModuleType("claw_eval.models.scoring")
+    task_mod = types.ModuleType("claw_eval.models.task")
+    trace_mod = types.ModuleType("claw_eval.models.trace")
+
+    class AbstractGrader:
+        pass
+
+    class JudgeResult(BaseModel):
+        score: float
+        reasoning: str = ""
+
+    class LLMJudge:
+        def __init__(self, *, model_id: str, api_key: str, base_url: str) -> None:
+            self.model_id = model_id
+            self.api_key = api_key
+            self.base_url = base_url
+
+    class TextBlock(BaseModel):
+        type: str
+        text: str
+
+    class ToolResultBlock(BaseModel):
+        type: str
+        tool_use_id: str
+        is_error: bool = False
+        content: list[TextBlock]
+
+    class TraceMessage(BaseModel):
+        trace_id: str
+        message: dict[str, Any]
+
+        def model_post_init(self, __context: Any) -> None:
+            content = self.message.get("content")
+            if isinstance(content, list):
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") == "tool_result":
+                        ToolResultBlock.model_validate(block)
+
+    class ToolDispatch(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+
+        trace_id: str
+        tool_use_id: str
+        tool_name: str
+        endpoint_url: str
+        request_body: Any = None
+        response_status: int
+        response_body: Any = None
+        latency_ms: float = 0.0
+
+    class TaskDefinition:
+        @classmethod
+        def from_yaml(cls, path: Path):
+            raise NotImplementedError
+
+    base.AbstractGrader = AbstractGrader
+    llm_judge.JudgeResult = JudgeResult
+    llm_judge.LLMJudge = LLMJudge
+    registry.get_grader = lambda *args, **kwargs: None
+    scoring.compute_task_score = lambda s: s.completion
+    scoring.is_pass = lambda r: r >= 0.75
+    task_mod.TaskDefinition = TaskDefinition
+    trace_mod.ToolDispatch = ToolDispatch
+    trace_mod.TraceMessage = TraceMessage
+
+    for name, mod in [
+        ("claw_eval", claw_eval),
+        ("claw_eval.graders", graders),
+        ("claw_eval.graders.base", base),
+        ("claw_eval.graders.llm_judge", llm_judge),
+        ("claw_eval.graders.registry", registry),
+        ("claw_eval.models", models),
+        ("claw_eval.models.scoring", scoring),
+        ("claw_eval.models.task", task_mod),
+        ("claw_eval.models.trace", trace_mod),
+    ]:
+        monkeypatch.setitem(sys.modules, name, mod)
+
+
+def _import_verifier(monkeypatch: pytest.MonkeyPatch):
+    _install_strict_claw_eval_stubs(monkeypatch)
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "benchmarks" / "claweval"))
+    for name in ("judge_claweval", "judge_transport"):
+        sys.modules.pop(name, None)
+    jt = importlib.import_module("judge_transport")
+    jc = importlib.import_module("judge_claweval")
+    return jc, jt
+
+
+def test_restore_trusted_fixtures_and_nested_grader_staging_block_parent_symlinks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    jc, _ = _import_verifier(monkeypatch)
+    trusted = tmp_path / "tests" / "_trusted_fixtures"
+    workspace = tmp_path / "workspace"
+    (trusted / "fixtures").mkdir(parents=True)
+    (trusted / "fixtures" / "paper.pdf").write_bytes(b"real-pdf")
+    (workspace / "fixtures").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    decoy = outside / "decoy.txt"
+    decoy.write_text("untouched", encoding="utf-8")
+    (workspace / "fixtures" / "paper.pdf").symlink_to(decoy)
+
+    jc._restore_trusted_fixtures(source_root=trusted, workspace=workspace)
+
+    target = workspace / "fixtures" / "paper.pdf"
+    assert not target.is_symlink()
+    assert target.read_bytes() == b"real-pdf"
+    assert decoy.read_text(encoding="utf-8") == "untouched"
+
+    # Nested sandbox_grader_files must not write through an agent-planted parent directory symlink.
+    (workspace / "nested").symlink_to(outside)
+    grader_src = tmp_path / "helper.py"
+    grader_src.write_text("print('grader')\n", encoding="utf-8")
+    jc._safe_stage_workspace_file(grader_src, workspace, "nested/helper.py")
+    assert not (workspace / "nested").is_symlink()
+    assert (workspace / "nested" / "helper.py").read_text(encoding="utf-8") == "print('grader')\n"
+    assert not (outside / "helper.py").exists()
+
+
+def test_read_file_rejects_symlinks_and_root_escape(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    jc, _ = _import_verifier(monkeypatch)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside = tmp_path / "secret.txt"
+    outside.write_text("secret", encoding="utf-8")
+    link = ws / "link.txt"
+    link.symlink_to(outside)
+
+    assert "symlink rejected" in jc._read_file(link, allowed_root=ws, reject_symlinks=True)["error"]
+    assert "path escapes allowed root" in jc._read_file(outside, allowed_root=ws)["error"]
+
+    good = ws / "data.csv"
+    good.write_text("a,b\n1,2\n", encoding="utf-8")
+    entry = jc._read_file(good, allowed_root=ws, reject_symlinks=True)
+    assert entry["encoding"] == "utf-8"
+    assert len(entry["sha256"]) == 64
+
+
+def test_scrubbed_snapshot_env_strips_secrets_and_sets_safepath(monkeypatch: pytest.MonkeyPatch) -> None:
+    jc, _ = _import_verifier(monkeypatch)
+    monkeypatch.setenv("CLAW_EVAL_JUDGE_API_KEY", "dummy-key")
+    monkeypatch.setenv("NORMAL_VAR", "keep-me")
+    env = jc._scrubbed_snapshot_env()
+    assert "CLAW_EVAL_JUDGE_API_KEY" not in env
+    assert env["NORMAL_VAR"] == "keep-me"
+    assert env["PYTHONSAFEPATH"] == "1"
+
+
+def test_load_grade_trace_normalizes_tool_names_and_validates_strict_models(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    jc, _ = _import_verifier(monkeypatch)
+    traj = tmp_path / "trajectory.json"
+    traj.write_text(
+        json.dumps(
+            {
+                "session_id": "s1",
+                "steps": [
+                    {"source": "user", "message": "Inspect the video."},
+                    {
+                        "source": "agent",
+                        "message": "",
+                        "tool_calls": [
+                            {
+                                "tool_call_id": "c1",
+                                "function_name": "claw_ReadMedia",
+                                "arguments": {"path": "fixtures/v.mp4"},
+                            },
+                            {"tool_call_id": "c2", "function_name": "mcp__claw__BrowserScreenshot", "arguments": {}},
+                        ],
+                        "observation": {
+                            "results": [
+                                {"source_call_id": "c1", "content": "Returned 1 frame."},
+                                {"source_call_id": "c2", "content": "aborted"},
+                            ]
+                        },
+                    },
+                ],
+                "extra": {
+                    "nemo_gym": {
+                        "tool_outcomes": [
+                            {"call_ids": ["c1"], "status": "completed", "duration_ms": 15},
+                            {"call_ids": ["c2"], "status": "incomplete", "duration_ms": 0},
+                        ]
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    meta: dict[str, object] = {}
+    messages, dispatches = jc.load_grade_trace(traj, trace_meta=meta)
+    assert meta == {"tool_outcomes_source": "harness"}
+    assert len(messages) == 4
+    assert [
+        (d.tool_use_id, d.tool_name, d.endpoint_url, d.response_status, d.response_body, d.latency_ms)
+        for d in dispatches
+    ] == [
+        ("c1", "ReadMedia", "gym://tool", 200, "Returned 1 frame.", 15.0),
+        ("c2", "BrowserScreenshot", "gym://tool", 400, "aborted", 0.0),
+    ]
+    assert messages[2].message["content"][0]["is_error"] is False
+    assert messages[2].message["content"][0]["content"] == [{"type": "text", "text": "Returned 1 frame."}]
+    assert messages[3].message["content"][0]["is_error"] is True
+
+    # When tool_outcomes is present, a tool result with no matching outcome still fails closed.
+    missing_outcome_traj = tmp_path / "missing_outcome.json"
+    missing_outcome_traj.write_text(
+        json.dumps(
+            {
+                "session_id": "s2",
+                "steps": [
+                    {
+                        "source": "agent",
+                        "message": "",
+                        "tool_calls": [{"tool_call_id": "c1", "function_name": "claw_ReadMedia", "arguments": {}}],
+                        "observation": {"results": [{"source_call_id": "c1", "content": "ok"}]},
+                    }
+                ],
+                "extra": {"nemo_gym": {"tool_outcomes": []}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="no conclusive harness outcome"):
+        jc.load_grade_trace(missing_outcome_traj)
+
+
+def test_load_grade_trace_falls_back_when_tool_outcomes_absent_and_records_meta(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    jc, _ = _import_verifier(monkeypatch)
+    base_steps = [
+        {"source": "user", "message": "Inspect the video."},
+        {
+            "source": "agent",
+            "message": "",
+            "tool_calls": [
+                {"tool_call_id": "c1", "function_name": "claw_ReadMedia", "arguments": {"path": "fixtures/v.mp4"}},
+                {"tool_call_id": "c2", "function_name": "mcp__claw__BrowserScreenshot", "arguments": {}},
+            ],
+            "observation": {
+                "results": [
+                    {"source_call_id": "c1", "content": "Returned 1 frame."},
+                    {"source_call_id": "c2", "content": "aborted"},
+                ]
+            },
+        },
+    ]
+
+    for extra_payload in [
+        {},
+        {"extra": {"nemo_gym": {"source": {"format": "responses_transcript"}}}},
+        {"extra": {"nemo_gym": {"tool_outcomes": None}}},
+    ]:
+        traj = tmp_path / "trajectory.json"
+        traj.write_text(json.dumps({"session_id": "s_absent", "steps": base_steps, **extra_payload}), encoding="utf-8")
+        meta: dict[str, object] = {}
+        messages, dispatches = jc.load_grade_trace(traj, trace_meta=meta)
+        assert meta == {"tool_outcomes_source": "absent"}
+        assert len(messages) == 4
+        assert [(d.tool_use_id, d.tool_name, d.response_status, d.latency_ms) for d in dispatches] == [
+            ("c1", "ReadMedia", 200, 0.0),
+            ("c2", "BrowserScreenshot", 200, 0.0),
+        ]
+        assert messages[2].message["content"][0]["is_error"] is False
+        assert messages[3].message["content"][0]["is_error"] is False
+
+    # End-to-end main() records tool_outcomes_source in grade_meta.json for both absent and harness paths.
+    for expected_source, extra_block in [
+        ("absent", {"nemo_gym": {"source": {"format": "responses_transcript"}}}),
+        (
+            "harness",
+            {
+                "nemo_gym": {
+                    "tool_outcomes": [
+                        {"call_ids": ["c1"], "status": "completed", "duration_ms": 12},
+                        {"call_ids": ["c2"], "status": "failed", "duration_ms": 3},
+                    ]
+                }
+            },
+        ),
+    ]:
+        run_dir = tmp_path / f"run_{expected_source}"
+        ws = run_dir / "ws"
+        tests = run_dir / "tests"
+        logs = run_dir / "logs"
+        ws.mkdir(parents=True)
+        tests.mkdir(parents=True)
+        traj = run_dir / "trajectory.json"
+        traj.write_text(
+            json.dumps({"session_id": f"s_{expected_source}", "steps": base_steps, "extra": extra_block}),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("CLAW_EVAL_JUDGE_MODE", "none")
+        monkeypatch.setattr(jc, "WORKSPACE", ws)
+        monkeypatch.setattr(jc, "TESTS", tests)
+        monkeypatch.setattr(jc, "TRUSTED_FIXTURES", tests / "_trusted_fixtures")
+        monkeypatch.setattr(jc, "VERIFIER_LOGS", logs)
+        monkeypatch.setattr(jc, "TRAJECTORY_PATH", traj)
+
+        stub_task = types.SimpleNamespace(
+            task_id=f"T_{expected_source}",
+            sandbox_grader_files=[],
+            env_snapshot_commands=[],
+            env_snapshot_files=[],
+            local_grader_files=[],
+            environment=types.SimpleNamespace(env_snapshot_timeout=10.0),
+        )
+        monkeypatch.setattr(jc.TaskDefinition, "from_yaml", classmethod(lambda cls, p: stub_task))
+
+        class _StubGrader:
+            def grade(self, messages, dispatches, task, judge=None, env_snapshot=None):
+                return types.SimpleNamespace(completion=0.8, robustness=1.0, safety=1.0)
+
+        monkeypatch.setattr(jc, "_load_staged_grader", lambda tid, tdir: _StubGrader())
+        jc.main()
+
+        reward_doc = json.loads((logs / "reward.json").read_text(encoding="utf-8"))
+        assert reward_doc["reward"] == 0.8
+        assert "tool_outcomes_source" not in reward_doc
+        grade_meta = json.loads((logs / jc.GRADE_META_NAME).read_text(encoding="utf-8"))
+        assert grade_meta["task_id"] == f"T_{expected_source}"
+        assert grade_meta["tool_outcomes_source"] == expected_source
+
+
+def test_zero_judge_and_configured_judge_modes(monkeypatch: pytest.MonkeyPatch) -> None:
+    jc, _ = _import_verifier(monkeypatch)
+    monkeypatch.delenv("CLAW_EVAL_JUDGE_API_KEY", raising=False)
+
+    monkeypatch.setenv("CLAW_EVAL_JUDGE_MODE", "none")
+    assert jc._configured_judge() is None
+
+    monkeypatch.setenv("CLAW_EVAL_JUDGE_MODE", "zero")
+    judge = jc._configured_judge()
+    assert isinstance(judge, jc.ZeroJudge)
+    assert judge.evaluate("p", "c", "a", "r").score == 0.0
+    assert judge.evaluate_visual("r", [], []).score == 0.0
+    assert judge.zeroed == 2
+
+    monkeypatch.setenv("CLAW_EVAL_JUDGE_MODE", "bogus")
+    with pytest.raises(RuntimeError, match="CLAW_EVAL_JUDGE_MODE"):
+        jc._configured_judge()
+
+
+def test_grading_mask_code_and_exit_75(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    jc, _ = _import_verifier(monkeypatch)
+    monkeypatch.setattr(jc, "VERIFIER_LOGS", tmp_path / "logs")
+
+    class GradingUnavailable(RuntimeError):
+        code = "judge_timeout"
+
+    assert jc.grading_mask_code(GradingUnavailable("timed out")) == "judge_timeout"
+    assert jc.grading_mask_code(RuntimeError("[mask:no_judge] missing")) == "no_judge"
+    assert jc.grading_mask_code(RuntimeError("ordinary error")) is None
+
+    with pytest.raises(SystemExit) as exc:
+        jc._finish_masked("T1", "judge_timeout", {"attempts": 3})
+    assert exc.value.code == 75
+    assert not (tmp_path / "logs" / "reward.json").exists()
+    record = json.loads((tmp_path / "logs" / "mask.json").read_text(encoding="utf-8"))
+    assert record["mask_reason"] == "judge_timeout"
+
+
+def test_disk_full_excludes_trusted_fixtures_and_distinguishes_over_cap_vs_infra(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    jc, _ = _import_verifier(monkeypatch)
+    ws = tmp_path / "ws"
+    tests = tmp_path / "tests"
+    logs = tmp_path / "logs"
+    (ws / "fixtures").mkdir(parents=True)
+    tests.mkdir()
+    monkeypatch.setattr(jc, "WORKSPACE", ws)
+    monkeypatch.setattr(jc, "TESTS", tests)
+    monkeypatch.setattr(jc, "VERIFIER_LOGS", logs)
+    (tests / ".grade_contract.json").write_text(json.dumps({"limits": {"max_workspace_bytes": 100}}), encoding="utf-8")
+    # Large fixture must NOT count against agent's byte cap.
+    (ws / "fixtures" / "big.pdf").write_bytes(b"f" * 8192)
+    task = types.SimpleNamespace(task_id="T_cap")
+    with pytest.raises(SystemExit) as exc:
+        jc._finish_disk_full(task, [], OSError(errno.ENOSPC, "No space left"))
+    assert exc.value.code == 75
+    assert json.loads((logs / "mask.json").read_text(encoding="utf-8"))["mask_reason"] == "infra_disk_full"
+
+    # Agent output over cap -> measured 0.0.
+    (ws / "agent_dump.bin").write_bytes(b"x" * 4096)
+    jc._finish_disk_full(task, [], OSError(errno.ENOSPC, "No space left"))
+    reward = json.loads((logs / "reward.json").read_text(encoding="utf-8"))
+    assert reward["reward"] == 0.0
+    assert all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in reward.values())
+    meta = json.loads((logs / "grade_meta.json").read_text(encoding="utf-8"))
+    assert meta["zero_reason"] == "workspace_over_cap"
+    assert meta["task_id"] == "T_cap"
+
+    from environment_servers.harbor.verifier import _parse_one_reward_file
+
+    parsed, problem = _parse_one_reward_file(logs / "reward.json")
+    assert problem is None
+    assert parsed is not None and parsed["reward"] == 0.0
+
+
+def test_main_masks_unexpected_verifier_errors_and_out_of_range_rewards(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    jc, _ = _import_verifier(monkeypatch)
+    logs = tmp_path / "logs"
+    monkeypatch.setattr(jc, "VERIFIER_LOGS", logs)
+    monkeypatch.setattr(jc, "TESTS", tmp_path / "missing_tests")
+    with pytest.raises(SystemExit) as exc:
+        jc.main()
+    assert exc.value.code == 75
+    assert not (logs / "reward.json").exists()
+    assert json.loads((logs / "mask.json").read_text(encoding="utf-8"))["mask_reason"] == "verifier_error"
+
+
+def test_nvidia_gemini_judge_transport(monkeypatch: pytest.MonkeyPatch) -> None:
+    _, jt = _import_verifier(monkeypatch)
+    judge = jt.create_judge(
+        model_id="gcp/google/gemini-3-flash-preview",
+        api_key="test-token",
+        base_url="https://inference-api.nvidia.com/v1",
+    )
+    assert isinstance(judge, jt.NvidiaInferenceGeminiJudge)
+    assert judge.gemini_endpoint.endswith("/v1beta/models/gcp/google/gemini-3-flash-preview:generateContent")
+
+    mock_resp = MagicMock()
+    mock_resp.json.return_value = {
+        "candidates": [{"content": {"parts": [{"text": "thought", "thought": True}, {"text": '{"score": 1.0}'}]}}]
+    }
+    monkeypatch.setattr(jt.httpx, "post", lambda *a, **kw: mock_resp)
+    assert judge._call_gemini("sys", "user", json_mode=True) == '{"score": 1.0}'
+
+    # Blocked prompt returns empty string rather than raising a transport error.
+    blocked_resp = MagicMock()
+    blocked_resp.json.return_value = {"promptFeedback": {"blockReason": "SAFETY"}}
+    monkeypatch.setattr(jt.httpx, "post", lambda *a, **kw: blocked_resp)
+    assert judge._call_gemini("sys", "user") == ""
+
+    # Neither candidates nor blockReason raises ValueError.
+    empty_resp = MagicMock()
+    empty_resp.json.return_value = {}
+    monkeypatch.setattr(jt.httpx, "post", lambda *a, **kw: empty_resp)
+    with pytest.raises(ValueError, match="neither candidates nor a block reason"):
+        judge._call_gemini("sys", "user")
+
+    # Verify _use_gemini is forced True and max_tokens is accepted & propagated.
+    assert judge._use_gemini is True
+    captured_bodies: list[dict] = []
+
+    def _capture_post(url, *, json=None, headers=None, timeout=None):
+        captured_bodies.append(json)
+        return mock_resp
+
+    monkeypatch.setattr(jt.httpx, "post", _capture_post)
+    assert judge._call_gemini("sys", "user", json_mode=False, max_tokens=2048) == '{"score": 1.0}'
+    assert captured_bodies[-1]["generationConfig"]["maxOutputTokens"] == 2048
+
+
+def test_strip_escaping_symlinks_blocks_snapshot_command_read_of_tests(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    jc, _ = _import_verifier(monkeypatch)
+    ws = tmp_path / "workspace"
+    tests = tmp_path / "tests"
+    ws.mkdir()
+    tests.mkdir()
+    secret_grader = tests / "grader.py"
+    secret_grader.write_text("GROUND_TRUTH = 'secret_alias'\n", encoding="utf-8")
+    (ws / "legit.txt").write_text("ok\n", encoding="utf-8")
+    (ws / "intra_link.txt").symlink_to(ws / "legit.txt")
+    (ws / "output.md").symlink_to(secret_grader)
+    (ws / "tests_dir_link").symlink_to(tests)
+
+    monkeypatch.setattr(jc, "WORKSPACE", ws)
+    monkeypatch.setattr(jc, "TESTS", tests)
+
+    task = types.SimpleNamespace(
+        environment=types.SimpleNamespace(env_snapshot_timeout=10.0),
+        env_snapshot_commands=["cat output.md"],
+        env_snapshot_files=[],
+        local_grader_files=[],
+    )
+    snap = jc.collect_snapshot(task)
+    assert not (ws / "output.md").exists() and not (ws / "output.md").is_symlink()
+    assert not (ws / "tests_dir_link").is_symlink()
+    assert (ws / "intra_link.txt").is_symlink()
+    assert "secret_alias" not in snap["cmd:cat output.md"]["stdout"]
+    assert snap["cmd:cat output.md"]["exit_code"] != 0
+
+
+def test_clear_workspace_target_unlinks_fifo_and_staging_preserves_mode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    jc, _ = _import_verifier(monkeypatch)
+    ws = tmp_path / "workspace"
+    src_dir = tmp_path / "src"
+    ws.mkdir()
+    src_dir.mkdir()
+    fifo = ws / "checker.sh"
+    os.mkfifo(fifo)
+    src = src_dir / "checker.sh"
+    src.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    src.chmod(0o755)
+
+    jc._safe_stage_workspace_file(src, ws, "checker.sh")
+    assert (ws / "checker.sh").is_file()
+    assert (ws / "checker.sh").stat().st_mode & 0o111
+
+
+def test_main_masks_import_error_and_meta_write_failure_is_best_effort(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    jc, _ = _import_verifier(monkeypatch)
+    logs = tmp_path / "logs"
+    monkeypatch.setattr(jc, "VERIFIER_LOGS", logs)
+    monkeypatch.setattr(jc, "_IMPORT_ERROR", ModuleNotFoundError("No module named 'claw_eval'"))
+    with pytest.raises(SystemExit) as exc:
+        jc.main()
+    assert exc.value.code == 75
+    assert not (logs / "reward.json").exists()
+    assert json.loads((logs / "mask.json").read_text(encoding="utf-8"))["mask_reason"] == "verifier_error"
+
+    monkeypatch.setattr(jc, "_IMPORT_ERROR", None)
+    orig_atomic = jc._atomic_write_text
+
+    def _fail_meta(path: Path, text: str) -> None:
+        if path.name == jc.GRADE_META_NAME:
+            raise OSError(errno.ENOSPC, "disk full on meta")
+        orig_atomic(path, text)
+
+    monkeypatch.setattr(jc, "_atomic_write_text", _fail_meta)
+    jc._write_reward_record({"reward": 0.75, "passed": 1.0}, meta={"task_id": "T_meta"})
+    assert json.loads((logs / "reward.json").read_text(encoding="utf-8"))["reward"] == 0.75
+    assert not (logs / jc.GRADE_META_NAME).exists()
