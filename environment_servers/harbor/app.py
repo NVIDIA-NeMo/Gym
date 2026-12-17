@@ -994,15 +994,20 @@ class HarborEnvironmentServer(
         It is recorded only when ``test.sh`` ran and wrote a valid reward: none for a masked sample or one scored 0
         with a ``failure_kind`` (no or an invalid reward file, a verifier timeout). A grading record says the
         verifier asked no model, which this server cannot observe for a ``test.sh`` handed a host or secret value
-        (a judge's API key goes in through a ``${NAME}`` template in ``[verifier].env``), so such a task records
-        none either, as a resources server that may call an uninstrumented model does not.
+        (a judge's API key goes in through a ``${NAME}`` template), so such a task records none either, as a
+        resources server that may call an uninstrumented model does not. Every table that can reach ``test.sh``
+        counts: ``[verifier].env``, ``[environment.env]`` (the shared verifier runs in the agent's sandbox, and a
+        separate one without its own image inherits it) and ``[verifier.environment].env``.
         """
+        env_tables = [task.config.verifier.env, task.config.environment.env]
+        if task.config.verifier.environment is not None:
+            env_tables.append(task.config.verifier.environment.env)
         if (
             result.mask_sample
             or result.failure_kind is not None
             or not result.verifier_rewards
             or result.verifier_return_code is None
-            or has_env_templates(task.config.verifier.env)
+            or any(has_env_templates(env) for env in env_tables)
         ):
             return []
         binding = grading_result_binding(result)
