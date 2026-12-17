@@ -769,9 +769,11 @@ class CodexAgentConfig(BaseResponsesAPIAgentConfig):
         default=None,
         pattern=r"^/",
         description=(
-            "Directory inside the sandbox that already holds `node/` and `codex/` as `install_codex_runtime.sh` lays "
-            "them out, for sandboxes that cannot download the runtime. Setup checks that it runs `codex_version` "
-            "instead of installing one, in a borrowed sandbox as well as one Codex creates."
+            "Directory inside the sandbox that holds `node/` and `codex/` as `install_codex_runtime.sh` lays them "
+            "out, for sandboxes that cannot download the runtime. Without `sandbox_runtime_archive` the runtime must "
+            "already be there; with it, setup unpacks the archive here, or, when this is unset, into a directory "
+            "under /tmp named after the SHA-256. Setup checks that it runs `codex_version` instead of installing one, "
+            "in a borrowed sandbox as well as one Codex creates."
         ),
     )
     sandbox_runtime_archive: str | None = Field(

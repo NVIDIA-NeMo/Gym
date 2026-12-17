@@ -815,9 +815,10 @@ class PiAgentConfig(BaseResponsesAPIAgentConfig):
         default=None,
         pattern=r"^/",
         description=(
-            "Directory inside the sandbox that already holds `node/` and `pi/` as `install_pi_runtime.sh` lays them "
-            "out, for sandboxes that cannot download the runtime. Setup checks that it runs `pi_version` instead of "
-            "installing one."
+            "Directory inside the sandbox that holds `node/` and `pi/` as `install_pi_runtime.sh` lays them out, for "
+            "sandboxes that cannot download the runtime. Without `sandbox_runtime_archive` the runtime must already "
+            "be there; with it, setup unpacks the archive here, or, when this is unset, into a directory under /tmp "
+            "named after the SHA-256. Setup checks that it runs `pi_version` instead of installing one."
         ),
     )
     sandbox_runtime_archive: str | None = Field(

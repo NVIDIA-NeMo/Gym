@@ -81,7 +81,9 @@ harness on the Gym host. The profile sets the sandbox's lifetime (`ttl_s`), whic
 instance name, `codex_agent.responses_api_agents.codex_agent.sandbox_config`.
 It sets `network_access: model_only`, so the sandbox reaches only the model server; a search preset
 overrides it with `model_and_tools`. A restricted sandbox cannot download Codex, so supply
-`sandbox_runtime_dir`.
+`sandbox_runtime_dir`. A sandbox that can read a shared mount can unpack Codex from an archive instead: set
+`sandbox_runtime_archive` and `sandbox_runtime_archive_sha256` as described below, after the `network_access`
+paragraph. `sandbox_runtime_dir` is then where the archive is unpacked, and `null` picks a directory under `/tmp`.
 
 HLE, HLE Diamond, GPQA and APEX Shortlist need no Environment Server setting: their judges serve no tools, so their
 Environment Servers grant the agent none. This agent rejects a required `direct_http` grant with a 422, so a
