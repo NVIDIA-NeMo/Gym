@@ -705,7 +705,9 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             "when the prompt and that budget together overflow, the call keeps the `context_length_exceeded` refusal "
             "(or empty completion), so a harness that compacts its history still gets the cue; "
             "`refit_output_budget_to_prompt` opts in to lowering that budget too. A prompt that leaves "
-            "no output token keeps the refusal too. Turn it off to keep every length refusal."
+            "no output token keeps the refusal too. Turn it off to keep every length refusal. vLLM 0.33 and later lower "
+            "an oversized budget themselves and do not refuse, so this setting applies only to engines that still "
+            "refuse, such as earlier vLLM releases."
         ),
     )
     refit_output_budget_to_prompt: bool = Field(
@@ -720,7 +722,10 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             "window leaves no output token and keeps the `context_length_exceeded` refusal, as does any refusal that "
             "names no window. Off by default: with it off a prompt and budget that overflow together always keep the "
             "refusal, which is the cue a harness that compacts its history relies on. Enable it for a benchmark whose "
-            "agent does not compact and whose output budget is large against the window."
+            "agent does not compact and whose output budget is large against the window. vLLM 0.33 and later lower the "
+            "budget to what the window leaves themselves, whatever this setting says, and refuse only a prompt that "
+            "fills the window by itself. Against those releases, leaving this setting off does not keep the refusal: "
+            "the call returns a shorter answer, and a harness that compacts on the refusal does not get its cue."
         ),
     )
 
@@ -847,6 +852,16 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
         description=(
             "Translate explicit reasoning_effort='none' to chat_template_kwargs.enable_thinking=false "
             "for model templates that use a separate thinking switch."
+        ),
+    )
+    reasoning_effort_to_chat_template_kwargs: bool = Field(
+        default=False,
+        description=(
+            "Also pass a chat request's `reasoning_effort` (or a Responses `reasoning.effort`) to the chat template "
+            "as `chat_template_kwargs.reasoning_effort`, for model templates that read the effort there, where vLLM "
+            "does not pass a top-level effort. Precedence: configured chat_template_kwargs, then the request's effort, then "
+            "metadata.chat_template_kwargs; sampling_overrides still replace the result. The top-level field is "
+            "kept. Requires `is_responses_native: false` and `use_completions_api: false`."
         ),
     )
     # Whether a request's own top-level ``chat_template_kwargs`` is merged over the
@@ -978,6 +993,7 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
                 "fold_nonleading_system_messages",
                 "forward_unvalidated_reasoning_effort",
                 "translate_none_reasoning_effort",
+                "reasoning_effort_to_chat_template_kwargs",
                 "inline_tool_output_images",
                 "preserve_thinking_blocks",
                 "stream_keepalive_s",
@@ -993,6 +1009,8 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             )
         if self.translate_none_reasoning_effort and self.use_completions_api:
             raise ValueError("translate_none_reasoning_effort requires use_completions_api=false")
+        if self.reasoning_effort_to_chat_template_kwargs and self.use_completions_api:
+            raise ValueError("reasoning_effort_to_chat_template_kwargs requires use_completions_api=false")
         if self.inline_tool_output_images and self.use_completions_api:
             raise ValueError(
                 "inline_tool_output_images requires use_completions_api=false: /v1/completions takes text-only "
@@ -1789,6 +1807,10 @@ class VLLMModel(SimpleResponsesAPIModel):
                 chat_template_kwargs.update(request_chat_template_kwargs)
             else:
                 self._warn_request_chat_template_kwargs_dropped("forward_request_chat_template_kwargs is false")
+
+        # The request's effort, for templates that read it from chat_template_kwargs; metadata below still wins.
+        if self.config.reasoning_effort_to_chat_template_kwargs and body_dict.get("reasoning_effort") is not None:
+            chat_template_kwargs["reasoning_effort"] = body_dict["reasoning_effort"]
 
         metadata = body_dict.get("metadata") or {}
 

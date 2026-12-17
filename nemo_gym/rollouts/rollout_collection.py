@@ -111,6 +111,7 @@ from nemo_gym.core.episode_context import (
     skips_token_capture,
 )
 from nemo_gym.core.episode_types import EpisodeId, TaskId, is_materialized_task_row
+from nemo_gym.core.evaluation_exclusion import accepted_evaluation_exclusion
 from nemo_gym.core.failure_kinds import (
     AGENT_ROUTE_FAILED,
     CANCELLED,
@@ -119,6 +120,7 @@ from nemo_gym.core.failure_kinds import (
     ENVIRONMENT_SERVER_FAILED,
     JUDGE_FAILED,
     JUDGE_FAILURE_KINDS,
+    PROVIDER_CREATE_UNRECORDED,
     PROVIDER_CREDENTIALS_REJECTED,
     PROVIDER_QUOTA_EXHAUSTED,
     TRANSPORT_PEER_DROP,
@@ -162,9 +164,9 @@ from nemo_gym.rollouts.rollout_records import (
     RUN_ID_KEY,
     RolloutRecord,
     coverage_path_for,
+    iter_record_rows,
     journal_path_for,
     logical_rollout_id,
-    read_record_rows,
     read_records,
     resolve_rollout_path,
 )
@@ -795,6 +797,7 @@ def _episode_record(response: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError(
             f"environment server result for task {task_id!r} uses keys reserved for rollout collection: {reserved}"
         )
+    accepted_evaluation_exclusion(result)
     record = dict(result)
     record[NG_TASK_ID_KEY] = task_id
     reply_report = _reply_failure_report(response)
@@ -864,6 +867,8 @@ class _CompletedRollout:
     # A failed `/run` with route_failures_to_sidecar off: the writer keeps evidence of it, then raises this error.
     run_error: Optional[BaseException] = None
     is_looping: bool | None = None
+    # The failure a failed `/run` reply selected in the report it forwarded; Collection's own failure is the saved one.
+    reply_failure_id: str | None = None
 
 
 def _collection_failure_report(exc: BaseException, failure_class: str, headers: Any) -> FailureReport:
@@ -1834,8 +1839,12 @@ class SharedRolloutCollectionConfig(
         default=True,
         description=(
             "Retain completed rollout rows and results in driver memory and return the full ordered result list. "
-            "When false, completed results are not retained during collection, are persisted incrementally, and "
-            "run_from_config returns an empty list. Aggregation and upload may still load all applicable results."
+            "When false, each completed row is written once and dropped, and run_from_config returns an empty list; "
+            "aggregation reads saved rows back one at a time, keeping only what /aggregate_metrics receives, so "
+            "memory follows the largest in-flight rows rather than the run. `gym eval run` and `ng_collect_rollouts` "
+            "discard the returned list, so long runs should set this to false. Rollout upload to an exporter, the "
+            "end-of-run health check's reads of failed rows, and the aggregation repeated after a re-judgment settles "
+            "a judge failure still load every row they read."
         ),
     )
     responses_create_params: Dict[str, Any] = Field(
@@ -2053,7 +2062,7 @@ class SharedRolloutCollectionConfig(
         return None
 
 
-def _credentials_rejected_stop(failures: Sequence[Mapping[str, Any]]) -> IncompleteEvaluationError | None:
+def _credentials_rejected_stop(failures: Iterable[Mapping[str, Any]]) -> IncompleteEvaluationError | None:
     """The end of a run whose provider (sandbox, or the grading API) refused its credentials: no attempt succeeds
     until they are fixed."""
     rejected = sum(row.get("failure_kind") == PROVIDER_CREDENTIALS_REJECTED for row in failures)
@@ -2068,6 +2077,42 @@ def _credentials_rejected_stop(failures: Sequence[Mapping[str, Any]]) -> Incompl
     )
 
 
+def _sandbox_creates_unrecorded(row: Mapping[str, Any], reply_failure_id: str | None = None) -> bool:
+    """Whether this result failed because its sandbox deployment takes no create requests up: an event of that kind on
+    the explicit cause chain of the row's failure, or of the failure a failed `/run` reply selected. Other saved events
+    are observations a later attempt may have recovered from, so they never count."""
+    report = FailureReportRow.report(row)
+    for failure_id in (report.failure_id, reply_failure_id):
+        event = report.events.get(failure_id) if failure_id is not None else None
+        while event is not None:
+            if event.boundary == FailureBoundary.SANDBOX and event.failure_kind == PROVIDER_CREATE_UNRECORDED:
+                return True
+            event = report.events.get(event.cause_id) if event.cause_id is not None else None
+    return False
+
+
+def _sandbox_creates_unrecorded_stop() -> IncompleteEvaluationError:
+    """The end of a run whose sandbox deployment takes no create requests up: every later task would fail to start."""
+    return IncompleteEvaluationError(
+        f"EVAL STOPPED: the sandbox deployment recorded no sandbox for its recent create requests "
+        f"({PROVIDER_CREATE_UNRECORDED}), so every later task would fail to start too. Fix the deployment, then "
+        "continue with gym eval resubmit --recover, which runs those tasks again.",
+        retryable=False,
+        failure_kind=PROVIDER_CREATE_UNRECORDED,
+    )
+
+
+def _holds_outcome(future: Future) -> bool:
+    """Whether a rollout drained at a stop has an outcome to record. One that raised is logged and left out, so the run
+    still ends with its typed stop."""
+    if future.cancelled():
+        return False
+    if (error := future.exception()) is not None:
+        logger.warning("A rollout drained at the run's stop raised; it has no result", exc_info=error)
+        return False
+    return True
+
+
 def _protocol_violation_stop(server: str, answered: int) -> IncompleteEvaluationError:
     """The end of a run whose environment server has answered every request so far with a reply the collector cannot
     use: the producer is wrong, and no attempt can change that."""
@@ -2080,7 +2125,7 @@ def _protocol_violation_stop(server: str, answered: int) -> IncompleteEvaluation
     )
 
 
-def _quota_exhausted_stop(failures: Sequence[Mapping[str, Any]]) -> IncompleteEvaluationError | None:
+def _quota_exhausted_stop(failures: Iterable[Mapping[str, Any]]) -> IncompleteEvaluationError | None:
     """The end of a run whose grading provider's quota is exhausted: nothing can be graded until it resets."""
     exhausted = [row for row in failures if row.get("failure_kind") == PROVIDER_QUOTA_EXHAUSTED]
     if not exhausted:
@@ -3280,7 +3325,7 @@ def _matches_failure_class(row: Mapping[str, Any], failure_classes: Collection[s
     return matches_failure_class(row, failure_classes)
 
 
-def _counted_failure_rows(rows: List[Dict], failure_classes: List[str]) -> List[Dict]:
+def _counted_failure_rows(rows: Iterable[dict], failure_classes: list[str]) -> list[dict]:
     wanted = set(failure_classes)
     return [_counted_failure_row(row) for row in rows if _counts_as_zero(row, wanted)]
 
@@ -3349,6 +3394,38 @@ def _counted_failure_row(row: Dict[str, Any]) -> Dict[str, Any]:
     scored[LOOPING_EXCLUDED_KEY] = True
     scored.setdefault("reward", 0.0)
     return scored
+
+
+# Generated content /aggregate_metrics is never sent. The response's provider metrics are kept: see `_metric_input_row`.
+_AGGREGATION_DROPPED_KEYS = frozenset(
+    {
+        "response",
+        "responses_create_params",
+        NG_AGENT_OBSERVATIONS_KEY,
+        "ng_model_call_capture",
+        NG_TRAJECTORY_KEY,
+        # Lists places inside the evidence keys above.
+        NG_ROW_MEDIA_KEY,
+    }
+)
+
+
+def _metric_input_row(result: Mapping[str, Any]) -> dict[str, Any]:
+    """The part of a result `/aggregate_metrics` receives (its metric input): the result without generated content.
+
+    The response keeps the provider metrics a request-level aggregation reads (e.g. SPEED-Bench), with its usage and
+    truncation status. Applying this to a row it returned gives an equal row, in the same key order.
+    """
+    entry = {k: v for k, v in result.items() if k not in _AGGREGATION_DROPPED_KEYS}
+    response = result.get("response") or {}
+    response_metadata = {}
+    for key in ("usage", "incomplete_details", "metrics"):
+        value = response.get(key)
+        if value is not None:
+            response_metadata[key] = value
+    if response_metadata:
+        entry["response"] = response_metadata
+    return entry
 
 
 def _rollout_order_key(row: Dict[str, Any]) -> tuple:
@@ -4437,9 +4514,16 @@ class RolloutCollectionHelper(BaseModel):
         self,
         config: RolloutCollectionConfig,
         *,
-        retain_results_in_memory: bool = True,
+        retain_results_in_memory: bool | None = None,
         success_keys: Optional[set] = None,
     ) -> Tuple[List[Dict], List[Dict], List[Dict], List[List[bytes]]]:
+        """The rows a resume would still run, then the saved successes with their inputs and serialized lines.
+
+        The saved successes are loaded only when ``retain_results_in_memory`` is true, which defaults to the
+        config's setting: a caller that keeps no results (one counting what is left, say) reads none back.
+        """
+        if retain_results_in_memory is None:
+            retain_results_in_memory = config.retain_results_in_memory
         output = Path(config.output_jsonl_fpath)
         if manifest_path_for(output).exists():
             store = RolloutStore.read(output)
@@ -4780,7 +4864,7 @@ executions → not run again (left to recovery)
                     _batch_status_row(record.read(), batch_agent_refs)
                     for record in store.selected_records("success").values()
                 ]
-                batch_failure_rows = [_batch_status_row(row, batch_agent_refs) for row in store.failures()]
+                batch_failure_rows = [_batch_status_row(row, batch_agent_refs) for row in store.iter_failures()]
                 written = batch_tracker.write_status(batch_completed_rows, batch_failure_rows, force=True)
             except Exception as error:
                 if config.batch_manifest_fpath:
@@ -5119,7 +5203,9 @@ executions → not run again (left to recovery)
                 output_files.push_async_callback(dispatches.aclose)
             elif hasattr(dispatches, "close"):
                 output_files.callback(dispatches.close)
-            for future in dispatches:
+            pending_results = iter(dispatches)
+            unrecorded_stop: IncompleteEvaluationError | None = None
+            while (future := next(pending_results, None)) is not None:
                 completed = await future
                 row, result, rollout_latency_ms = completed.row, completed.result, completed.rollout_latency_ms
                 if _materialized_taskset(row) is not None and _is_episode_response(result):
@@ -5254,6 +5340,10 @@ executions → not run again (left to recovery)
                         f"of {len(input_rows)} dispatched rollouts have no result; saved evidence governs resume admission.",
                         flush=True,
                     )
+                    if unrecorded_stop is not None:
+                        continue
+                    if _sandbox_creates_unrecorded(result, completed.reply_failure_id):
+                        raise _sandbox_creates_unrecorded_stop() from completed.run_error
                     raise completed.run_error
                 if not sources_dropped:
                     # The rows this run adds are not the merged ones an aggregation's shard list names. Every outcome
@@ -5335,11 +5425,17 @@ executions → not run again (left to recovery)
                 server_violations[dispatch_name] += failure_class == ENVIRONMENT_PROTOCOL_VIOLATION
                 stop_after = min(config.environment_protocol_violation_stop_after, server_requests[dispatch_name])
                 if (
-                    stop_after
+                    unrecorded_stop is None
+                    and stop_after
                     and server_answers[dispatch_name] >= stop_after
                     and server_violations[dispatch_name] == server_answers[dispatch_name]
                 ):
                     raise _protocol_violation_stop(dispatch_name, server_answers[dispatch_name])
+                if unrecorded_stop is None and _sandbox_creates_unrecorded(result, completed.reply_failure_id):
+                    unrecorded_stop = _sandbox_creates_unrecorded_stop()
+                    # Stop admission and keep the outcomes already completed, through the same bookkeeping as the rest.
+                    drained = await dispatches.aclose_and_drain() if hasattr(dispatches, "aclose_and_drain") else ()
+                    pending_results = (task for task in drained if _holds_outcome(task))
 
                 if batch_tracker is not None and getattr(batch_tracker, "enabled", True):
                     batch_tracker.write_status(batch_completed_rows, batch_failure_rows)
@@ -5431,6 +5527,9 @@ executions → not run again (left to recovery)
                 if health_metrics_enabled or health_span_context is not None:
                     await asyncio.to_thread(record_tool_telemetry, result, health_span_context)
 
+            if unrecorded_stop is not None:
+                raise unrecorded_stop
+
             # Completion files are written before the run-wide aggregate, which they must not race.
             if agent_complete_tasks:
                 await asyncio.gather(*agent_complete_tasks)
@@ -5468,8 +5567,15 @@ executions → not run again (left to recovery)
         )
         # Explicitly counted failures can provide a score even when no rollout
         # succeeded. Select attempts before applying that scoring policy.
+        # Without retained results, the aggregation is handed only the part of each row it reads, so the saved
+        # failures are read one at a time and only that part of a counted one is kept.
         counted = await asyncio.to_thread(
-            lambda: _counted_failure_rows(store.failures(), config.count_failure_classes_as_zero)
+            lambda: _counted_failure_rows(
+                store.iter_failures()
+                if config.retain_results_in_memory
+                else map(_metric_input_row, store.iter_failures()),
+                config.count_failure_classes_as_zero,
+            )
         )
         missing = (
             await asyncio.to_thread(
@@ -5490,7 +5596,9 @@ executions → not run again (left to recovery)
                 else ""
             )
             stop = await asyncio.to_thread(
-                lambda: _credentials_rejected_stop(store.failures()) or _quota_exhausted_stop(store.failures())
+                lambda: (
+                    _credentials_rejected_stop(store.iter_failures()) or _quota_exhausted_stop(store.iter_failures())
+                )
             )
             if stop is not None:
                 raise stop
@@ -5519,8 +5627,12 @@ executions → not run again (left to recovery)
                     upload_spool_fpath.unlink(missing_ok=True)
 
         if not config.retain_results_in_memory and not config.disable_aggregation:
-            # Aggregation consumes only successful rows from the main artifact.
-            persisted_results = await asyncio.to_thread(store.selected, "success")
+            # Aggregation consumes only successful rows from the main artifact, and only part of each: read them
+            # back one at a time and keep that part, so memory follows the largest row rather than the run.
+            # `_fill_task_fields` reads these entries' keys; a key they drop is never sent to the aggregation.
+            persisted_results = await asyncio.to_thread(
+                lambda: [_metric_input_row(row) for row in store.iter_selected("success")]
+            )
 
         print("Sorting results to ensure consistent ordering")
         rows.sort(key=lambda r: (r[TASK_INDEX_KEY_NAME], r[ROLLOUT_INDEX_KEY_NAME]))
@@ -5538,7 +5650,9 @@ executions → not run again (left to recovery)
         rejection: Optional[BaseException] = None
         if config.require_complete:
             rejection = await asyncio.to_thread(
-                lambda: _credentials_rejected_stop(store.failures()) or _quota_exhausted_stop(store.failures())
+                lambda: (
+                    _credentials_rejected_stop(store.iter_failures()) or _quota_exhausted_stop(store.iter_failures())
+                )
             )
         provider_stop = rejection is not None
         if rejection is None:
@@ -5734,38 +5848,7 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
 
         async def _fetch_agent_metrics(server_name: str, agent_name: str, agent_result_list: List[Dict]) -> Dict:
             nonlocal first_error
-            # Strip generated content, but keep provider metrics for request-level
-            # aggregation (e.g. SPEED-Bench), along with usage and truncation status.
-            stripped = []
-            for r in agent_result_list:
-                entry = {
-                    k: v
-                    for k, v in r.items()
-                    if k
-                    not in (
-                        "response",
-                        "responses_create_params",
-                        NG_AGENT_OBSERVATIONS_KEY,
-                        "ng_model_call_capture",
-                        NG_TRAJECTORY_KEY,
-                        # Lists places inside the evidence keys above.
-                        NG_ROW_MEDIA_KEY,
-                    )
-                }
-                response = r.get("response") or {}
-                response_metadata = {}
-                usage = response.get("usage")
-                if usage is not None:
-                    response_metadata["usage"] = usage
-                incomplete_details = response.get("incomplete_details")
-                if incomplete_details is not None:
-                    response_metadata["incomplete_details"] = incomplete_details
-                metrics = response.get("metrics")
-                if metrics is not None:
-                    response_metadata["metrics"] = metrics
-                if response_metadata:
-                    entry["response"] = response_metadata
-                stripped.append(entry)
+            stripped = [_metric_input_row(r) for r in agent_result_list]
 
             agg_response = None
             try:
@@ -5971,12 +6054,28 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                     if (row[TASK_INDEX_KEY_NAME], row[ROLLOUT_INDEX_KEY_NAME]) in keys
                 ]
 
+            # Rows are read one at a time, and only what the aggregation and the counts below read is kept: of a
+            # scored row, what `/aggregate_metrics` receives; of a failed or omitted one, its identity, and the
+            # metric input of a failure the run counts as zero (as at the end of the run; ``store.failures`` leaves
+            # intentional omissions out). An agent's rows can be most of a run's, and a failure can carry the
+            # agent's whole response.
+            def aggregation_entries(records: list[RolloutRecord]) -> list[dict]:
+                return [_metric_input_row(row) for row in iter_record_rows(records)]
+
+            def failed_keys_and_counted(records: list[RolloutRecord]) -> tuple[set[tuple[int, int]], list[dict]]:
+                failed, counted = set(), []
+                count_as_zero = set(config.count_failure_classes_as_zero)
+                for row in iter_record_rows(records):
+                    failed.add((row[TASK_INDEX_KEY_NAME], row[ROLLOUT_INDEX_KEY_NAME]))
+                    if not row.get("_ng_omitted") and _counts_as_zero(row, count_as_zero):
+                        counted.append(_counted_failure_row(_metric_input_row(row)))
+                return failed, counted
+
             success_records = agent_records("success")
             other_records = agent_records("failure") + agent_records("omitted")
-            results = await asyncio.to_thread(read_record_rows, success_records)
-            others = await asyncio.to_thread(read_record_rows, other_records)
+            results = await asyncio.to_thread(aggregation_entries, success_records)
+            failed_keys, counted = await asyncio.to_thread(failed_keys_and_counted, other_records)
             scored_keys = {(r[TASK_INDEX_KEY_NAME], r[ROLLOUT_INDEX_KEY_NAME]) for r in results}
-            failed_keys = {(r[TASK_INDEX_KEY_NAME], r[ROLLOUT_INDEX_KEY_NAME]) for r in others}
             if scored_keys | failed_keys != keys:
                 raise RuntimeError(
                     f"Agent '{agent_name}' has every expected rollout settled, but the store holds "
@@ -5988,11 +6087,8 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
             if any(type(result.get("reward")) not in (int, float) for result in results):
                 logger.info("Agent '%s' has a rollout without a reward, so it gets no completion file.", agent_name)
                 return None
-            # The failures the run's policy counts as zero enter the score as they do at the end of the run
-            # (``store.failures`` leaves intentional omissions out), with their task's dataset fields.
-            counted = _counted_failure_rows(
-                [row for row in others if not row.get("_ng_omitted")], config.count_failure_classes_as_zero
-            )
+            # The failures the run's policy counts as zero enter the score as they do at the end of the run, with
+            # their task's dataset fields.
             if counted:
                 await asyncio.to_thread(
                     _fill_task_fields, counted, results, [config.materialized_jsonl_fpath], _routing_identity
@@ -6619,6 +6715,10 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                             getattr(e, "headers", None) or getattr(res, "headers", None),
                         ),
                         run_error=None if route_failures_to_sidecar else e,
+                        reply_failure_id=(
+                            FailureHeader.decode(getattr(e, "headers", None) or getattr(res, "headers", None))
+                            or FailureReport()
+                        ).failure_id,
                     )
                 finally:
                     # Failed and timed-out tasks inform the adaptive margin too, but only by

@@ -22,7 +22,7 @@ def install_transport() -> None:
     timeout = float(os.environ.get("SAAS_BENCH_JUDGE_HTTP_TIMEOUT", "120"))
     if not 30 <= timeout <= 120:
         raise ValueError("Judge HTTP timeout must be in 30..120 seconds")
-    bases = [os.environ.get(name, "") for name in ("LLM_BASE_URL", "MINDRA_BASE_URL")]
+    bases = [os.environ.get(name, "") for name in ("LLM_BASE_URL", "MINDRA_BASE_URL", "JUDGE_BASE_URL")]
     targets = [urlsplit(base) for base in bases if base]
     if not targets or any(part.scheme not in {"http", "https"} or not part.netloc for part in targets):
         raise ValueError("Configured judge endpoint is required for verifier transport")

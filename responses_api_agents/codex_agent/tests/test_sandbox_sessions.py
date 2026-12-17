@@ -67,6 +67,7 @@ from nemo_gym.sandbox import (
 from nemo_gym.trajectory import NG_AGENT_SANDBOX_OBSERVATION_KEY, SandboxObservation
 from responses_api_agents.codex_agent.app import (
     _SANDBOX_SESSION_KEY,
+    MODEL_API_KEY_ENV,
     CodexAgent,
     CodexAgentConfig,
     _model_endpoint_error,
@@ -445,9 +446,12 @@ def test_recovered_stream_error_keeps_success_and_available_usage_with_coverage_
 
 def test_sandbox_custom_model_context_budget_reaches_sandbox_config(setup) -> None:
     agent, sandbox = setup
-    agent.config = CodexAgentConfig(
-        **(agent.config.model_dump() | {"model_context_window": 40960, "model_auto_compact_token_limit": 32768})
-    )
+    settings = {
+        "model_context_window": 40960,
+        "model_auto_compact_token_limit": 32768,
+        "tool_output_token_limit": 8192,
+    }
+    agent.config = CodexAgentConfig(**(agent.config.model_dump() | settings))
     with TestClient(agent.setup_webserver()) as client:
         session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
         result = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "Fix multiply"})
@@ -455,6 +459,7 @@ def test_sandbox_custom_model_context_budget_reaches_sandbox_config(setup) -> No
         config = tomllib.loads(sandbox.files[f"{sandbox.directory}/home/.codex/config.toml"])
         assert config["model_context_window"] == 40960
         assert config["model_auto_compact_token_limit"] == 32768
+        assert config["tool_output_token_limit"] == 8192
         assert config["model"] == "test-model"
         assert config["model_providers"]["gym"]["base_url"] == "http://model.example:9000/ng-rollout/codex-smoke-a2/v1"
         assert config["features"] == {"multi_agent": False, "code_mode": False}
@@ -1915,7 +1920,7 @@ def test_instructions_and_text_parts_reach_codex_without_other_provider_credenti
         config = tomllib.loads(sandbox.files[f"{sandbox.directory}/home/.codex/config.toml"])
         assert config["developer_instructions"] == "config instruction\n\nrequest instruction\n\ninput instruction"
         assert payload["prompt"] == "task"
-        assert payload["env"]["OPENAI_API_KEY"] == "gym"
+        assert payload["env"][MODEL_API_KEY_ENV] == "gym"
         assert "must-not-copy" not in json.dumps(sandbox.files)
         closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
         conversation = closed.json()["agent_observations"]["records"][0]["conversation"]
@@ -3769,13 +3774,19 @@ def test_sandbox_environment_inheritance_is_opt_in(setup, inherit) -> None:
         result = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "Fix multiply"})
         assert result.status_code == 200, result.text
         payload = json.loads(sandbox.files[f"{sandbox.directory}/input.json"])
+        config = tomllib.loads(sandbox.files[f"{sandbox.directory}/home/.codex/config.toml"])
         assert client.post("/v1/agent_sessions/close", json=close_body(session_id)).status_code == 200
     assert payload["inherit_env"] is inherit
-    # HOME and the XDG directories come from the sandbox either way; only CODEX_HOME is private.
+    # HOME and the XDG directories come from the sandbox either way; only CODEX_HOME and the provider key are
+    # private. No OPENAI_* variable is set, so a task's own OPENAI_API_KEY reaches Codex's shell commands.
     assert payload["env"] == {
         "CODEX_HOME": f"{sandbox.directory}/home/.codex",
-        "OPENAI_API_KEY": "gym",  # pragma: allowlist secret
+        MODEL_API_KEY_ENV: "gym",  # pragma: allowlist secret
     }
+    # The Gym provider reads its key from that variable and keeps the Gym model server's address.
+    assert config["model_provider"] == "gym"
+    assert config["model_providers"]["gym"]["env_key"] == MODEL_API_KEY_ENV
+    assert config["model_providers"]["gym"]["base_url"].startswith("http://model.example:9000/")
 
 
 def test_sandbox_access_env_reaches_codex(setup) -> None:
@@ -3793,17 +3804,17 @@ def test_sandbox_access_env_reaches_codex(setup) -> None:
     assert payload["env"] == {
         **env,
         "CODEX_HOME": f"{sandbox.directory}/home/.codex",
-        "OPENAI_API_KEY": "gym",  # pragma: allowlist secret
+        MODEL_API_KEY_ENV: "gym",  # pragma: allowlist secret
     }
 
 
 @pytest.mark.parametrize(
     ("env", "rejected"),
     [
-        ({"HOME": "/task-home", "OPENAI_BASE_URL": "http://model.invalid"}, "OPENAI_BASE_URL"),
-        ({"CODEX_HOME": "/codex-home-value"}, "CODEX_HOME"),
-        ({"OPENAI_API_KEY": "openai-key-value"}, "OPENAI_API_KEY"),  # pragma: allowlist secret
-        ({"NEMO_GYM_SUPERVISOR": "supervisor-value"}, "NEMO_GYM_SUPERVISOR"),
+        ({"HOME": "/task-home", "OPENAI_BASE_URL": "http://model.invalid"}, ["OPENAI_BASE_URL"]),
+        ({"CODEX_HOME": "/codex-home-value"}, ["CODEX_HOME"]),
+        ({"OPENAI_API_KEY": "openai-key-value"}, ["OPENAI_API_KEY"]),  # pragma: allowlist secret
+        ({"NEMO_GYM_SUPERVISOR": "supervisor-value"}, ["NEMO_GYM_SUPERVISOR"]),
         (
             {
                 "OPENAI_BASE_URL": "http://model.invalid",
@@ -3811,25 +3822,30 @@ def test_sandbox_access_env_reaches_codex(setup) -> None:
                 "NEMO_GYM_SUPERVISOR": "supervisor-value",
                 "CODEX_OTHER": "codex-other-value",
             },
-            "CODEX_OTHER, NEMO_GYM_SUPERVISOR, OPENAI_BASE_URL",
+            ["CODEX_OTHER", "NEMO_GYM_SUPERVISOR", "OPENAI_BASE_URL"],
         ),
+        ({"HOME": "/task-home", "BAD-NAME": "task-value"}, ["BAD-NAME"]),
+        ({"TASK_TOKEN": "secret\0token"}, ["TASK_TOKEN"]),
     ],
-    ids=["allowed_and_reserved", "codex", "openai", "nemo_gym", "several_sorted"],
+    ids=["allowed_and_reserved", "codex", "openai", "nemo_gym", "several_sorted", "invalid_name", "nul_value"],
 )
-def test_sandbox_access_env_with_reserved_names_is_rejected_before_connecting(setup, env, rejected) -> None:
+def test_sandbox_access_env_that_codex_cannot_take_is_rejected_before_connecting(setup, env, rejected) -> None:
     agent, sandbox = setup
     request = seed()
     request.sandbox_access.env = env
     with (
+        patch("responses_api_agents.codex_agent.app.create_provider") as create_provider,
         patch("responses_api_agents.codex_agent.app.AsyncSandbox") as factory,
         TestClient(agent.setup_webserver()) as client,
     ):
         factory.connect = AsyncMock(return_value=sandbox)
         refused = client.post("/v1/agent_sessions", json=request.model_dump(mode="json"))
     assert refused.status_code == 422, refused.text
-    # The refusal names only the reserved variables, in sorted order, and none of the values.
-    assert refused.json()["detail"].endswith(f": {rejected}")
-    assert not any(value in refused.text for value in env.values())
+    # The refusal names only the rejected entries, in sorted order, and no part of a value.
+    detail = refused.json()["detail"]
+    assert detail.endswith(f": {rejected}")
+    assert not any(part in detail for value in env.values() for part in value.split("\0"))
+    create_provider.assert_not_called()
     factory.connect.assert_not_awaited()
     sandbox.exec.assert_not_awaited()
     assert request.agent_session_id not in agent._session_records

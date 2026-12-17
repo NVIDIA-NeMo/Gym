@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -39,7 +40,9 @@ class HarnessDefinition:
     ci_container: dict[str, str] = field(default_factory=dict)
     ci_packages: tuple[str, ...] = ()
 
-    def settings(self, directory: Path, timeout: float, scenario: Scenario | None = None) -> DictConfig:
+    def settings(
+        self, directory: Path, timeout: float, scenario: Scenario | None = None, *, run: str | None = None
+    ) -> DictConfig:
         """Merge shared defaults, this harness's base, then the selected scenario's overrides."""
         from omegaconf import OmegaConf
 
@@ -67,7 +70,10 @@ class HarnessDefinition:
             self.base_settings(directory, timeout),
         )
         overrides = self.scenario_settings.get(getattr(scenario, "name", None))
-        return OmegaConf.merge(settings, overrides(scenario)) if overrides else settings
+        settings = OmegaConf.merge(settings, overrides(scenario)) if overrides else settings
+        if run is not None:
+            settings = OmegaConf.merge(settings, settings["runs"][run])
+        return settings
 
 
 def _hermes_runtime() -> dict[str, str]:
@@ -80,6 +86,51 @@ def _hermes_runtime() -> dict[str, str]:
         "python_version": HERMES_PYTHON_VERSION,
         "lock_sha256": digest_file(source_checkout() / "uv.lock"),
     }
+
+
+def _prepare_opencode() -> None:
+    """Build the plugin bundle once for the CI job's local sandbox."""
+    import subprocess
+    import tarfile
+    from tempfile import TemporaryDirectory
+
+    from responses_api_agents.opencode_agent.runtime import OPENCODE_VERSION
+
+    archive = os.environ.get("GYM_OPENCODE_PLUGIN_ARCHIVE")
+    if not archive:
+        return
+    with TemporaryDirectory(dir=Path(archive).parent) as temporary:
+        directory = Path(temporary)
+        subprocess.run(
+            [
+                "npm",
+                "install",
+                "--prefix",
+                temporary,
+                "--ignore-scripts",
+                "--no-audit",
+                "--no-fund",
+                "--save-exact",
+                f"@opencode-ai/plugin@{OPENCODE_VERSION}",
+            ],
+            check=True,
+        )
+        bundle = directory / "plugin.tar.gz"
+        with tarfile.open(bundle, "w:gz") as tar:
+            for member in ("package.json", "package-lock.json", "node_modules"):
+                tar.add(directory / member, arcname=member)
+        bundle.replace(archive)
+
+
+def _opencode_plugin_settings() -> dict[str, str]:
+    from nemo_gym.rollouts.harness_capabilities import digest_file
+
+    if archive := os.environ.get("GYM_OPENCODE_PLUGIN_ARCHIVE"):
+        return {
+            "sandbox_plugin_dependencies_path": archive,
+            "sandbox_plugin_dependencies_sha256": digest_file(Path(archive)),
+        }
+    return {}
 
 
 def _prepare_crewai() -> None:
@@ -123,11 +174,12 @@ HARNESSES = {
     ),
     "opencode": HarnessDefinition(
         agent="OpenCodeAgent",
+        prepare_runtime=_prepare_opencode,
         npm_version_key="opencode_version",
         npm_version_default="responses_api_agents.opencode_agent.runtime:OPENCODE_VERSION",
         base_settings=lambda directory, timeout: {
             "harness_overrides": {"timeout": timeout, "opencode_config": {"permission": {"bash": "allow"}}},
-            "session": {"harness_overrides": {"sandbox_ripgrep_download": True}},
+            "session": {"harness_overrides": {"sandbox_ripgrep_download": True, **_opencode_plugin_settings()}},
             "legacy": {
                 "harness_overrides": {
                     "workspace_root": str(directory / "workspace"),
@@ -138,6 +190,7 @@ HARNESSES = {
         },
         scenario_settings={
             "context_compaction": lambda scenario: {
+                "probe": ".probes:OpenCodeCompactionProbe",
                 "harness_overrides": {"context_window": 32768, "max_output_tokens": 8192},
                 "probe_overrides": {
                     "responses": [
@@ -321,7 +374,10 @@ HARNESSES = {
         },
         scenario_settings={
             "context_compaction": lambda scenario: {
-                "harness_overrides": {"context_window": 131072, "max_output_tokens": 8192},
+                "harness_overrides": {
+                    "context_window": 131072,
+                    "max_output_tokens": 8192,
+                },
                 "probe_overrides": {
                     "context_window": 131072,
                     "command_padding_chars": 12000,
@@ -334,6 +390,25 @@ HARNESSES = {
                         {"kind": "summary", "input_tokens": 500, "output_tokens": 11},
                         {"kind": "final", "input_tokens": 100, "output_tokens": 8},
                     ],
+                },
+                "runs": {
+                    "default": {"harness_overrides": {"compaction_mode": "default"}},
+                    "safeguard": {
+                        "harness_overrides": {"compaction_mode": "safeguard"},
+                        "probe": ".probes:OpenClawSafeguardProbe",
+                        "probe_overrides": {
+                            "responses": [
+                                *[
+                                    {"kind": "tool", "input_tokens": 500, "output_tokens": 8}
+                                    for _ in range(scenario.tool_steps)
+                                ],
+                                {"kind": "context_overflow"},
+                                {"kind": "summary", "input_tokens": 500, "output_tokens": 11},
+                                {"kind": "summary", "input_tokens": 500, "output_tokens": 11},
+                                {"kind": "final", "input_tokens": 100, "output_tokens": 8},
+                            ],
+                        },
+                    },
                 },
             }
         },

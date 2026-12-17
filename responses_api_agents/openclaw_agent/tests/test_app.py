@@ -1090,6 +1090,8 @@ def _sqlite_era_transcript(
             "message": {
                 "role": "assistant",
                 "responseId": "resp-2",
+                "api": "openai-completions",
+                "stopReason": "stop",
                 "usage": usage(reasoning[1]),
                 "content": [{"type": "text", "text": answer}],
             },
@@ -1270,6 +1272,26 @@ def test_local_reasoning_only_transcript_keeps_any_envelope_answer(tmp_path: Pat
     assert output[0].summary[0].text == "work"
     if envelope_answer:
         assert output[1].content[0].text == envelope_answer
+
+
+@pytest.mark.parametrize("exit_code", [0, 1, None])
+def test_local_sqlite_terminal_id_requires_successful_run(tmp_path: Path, exit_code):
+    run = _SQLiteHostRun(tmp_path)
+    terminal_ids = []
+    cli_result = (exit_code, "", "") if exit_code is not None else TimeoutError("openclaw timed out")
+    with run.stub(agent_result=cli_result):
+        output, _, _ = run.run(terminal_id_collector=terminal_ids.append)
+    assert output[-1].content[0].text == "42"
+    assert terminal_ids == (["resp-2"] if exit_code == 0 else [])
+
+
+def test_local_session_discovered_by_mtime_cannot_supply_terminal_id(tmp_path: Path):
+    run = _SQLiteHostRun(tmp_path, extra_args=["--session-key", "agent:main:main"])
+    terminal_ids = []
+    with run.stub(agent_result=(0, "", ""), exported_id="root", also_exported=["child"]):
+        output, _, _ = run.run(terminal_id_collector=terminal_ids.append)
+    assert output[-1].content[0].text == "child"
+    assert not terminal_ids
 
 
 def test_timed_out_run_reads_partial_sqlite_history_by_forced_session_id(tmp_path: Path) -> None:

@@ -223,6 +223,27 @@ async def test_task_user_override_is_refused_by_the_base_lifecycle():
         await agent()._seed_agent_session_state(borrowed_seed(user="task-user"))
 
 
+def test_reserved_sandbox_access_env_name_is_refused_before_connecting():
+    instance = agent()
+    env = {"CUSTOM": "task-value", "PRIME_AGENT_KERNEL_PYTHON": "/wrong-python"}
+    # The sandbox would accept the setup, so a seed that is not refused answers HTTP 200.
+    with (
+        patch("responses_api_agents.prime_agent.app.create_provider") as create_provider,
+        patch("responses_api_agents.prime_agent.app.resolve_provider_config", return_value={}),
+        patch(
+            "responses_api_agents.prime_agent.app.AsyncSandbox.connect",
+            AsyncMock(return_value=MagicMock(sandbox_id="task")),
+        ) as connect,
+        patch.object(PrimeSession, "install", AsyncMock()),
+    ):
+        detail = check_agent_seed_rejected(instance.setup_webserver(), borrowed_seed(env=env))
+    # The refusal names the rejected entry and no value.
+    assert detail.endswith(": ['PRIME_AGENT_KERNEL_PYTHON']")
+    assert "/wrong-python" not in detail
+    create_provider.assert_not_called()
+    connect.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_required_external_tool_is_refused():
     instance = agent()
@@ -358,14 +379,7 @@ async def test_child_uploads_only_the_gym_provider_without_host_credentials(tmp_
         sandbox=sandbox, session_dir="/tmp/agent-session", workdir="/workspace/repo", harness="test"
     )
     state = child_state(
-        request=borrowed_seed(
-            env={
-                "CUSTOM": "task-value",
-                "PYTHONPATH": "/task-python",
-                "OPENAI_API_KEY": "dummy-task-key",
-                "PRIME_AGENT_KERNEL_PYTHON": "/wrong-python",
-            }
-        ),
+        request=borrowed_seed(env={"CUSTOM": "task-value", "PYTHONPATH": "/task-python"}),
         runtime="/runtime",
         session=session,
     )
@@ -391,10 +405,11 @@ async def test_child_uploads_only_the_gym_provider_without_host_credentials(tmp_
     assert "--check-runtime /runtime" in preflight.args[0]
     assert preflight.kwargs["env"]["PRIME_AGENT_KERNEL_PYTHON"] == "/runtime/kernel/bin/python3"
     assert preflight.kwargs["env"]["CUSTOM"] == "task-value"
-    assert "OPENAI_API_KEY" not in preflight.kwargs["env"]
     assert preflight.kwargs["env"]["PYTHONPATH"] == (
         "/runtime/lib/node_modules/prime-agent/dist/skills/agent-message/src:/task-python:/workspace/repo"
     )
+    # Staging leaves the entries of the session's request as the seed accepted them.
+    assert state.request.sandbox_access.env == {"CUSTOM": "task-value", "PYTHONPATH": "/task-python"}
     uploaded = uploads["/tmp/agent-session/input.json"]
     assert extra_secret not in uploaded and "dummy-host-nemo-secret" not in uploaded
     models = json.loads(uploaded)["models"]

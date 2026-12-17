@@ -84,3 +84,10 @@ repos:
         additional_dependencies: ["import-linter==2.15"]
         files: ^nemo_gym/.*\.py$|^pyproject\.toml$
         pass_filenames: false
+      - id: check-lineage-marker
+        name: Reject history containing the .lineage marker
+        language: python
+        entry: python scripts/check_lineage_marker.py
+        always_run: true
+        pass_filenames: false
+        stages: [pre-commit, pre-push]

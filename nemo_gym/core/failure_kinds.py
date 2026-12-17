@@ -106,6 +106,9 @@ MODEL_POLICY_RESPONSE_TIMEOUT = "model_policy_response_timeout"
 MODEL_SERVER_QUEUE_TIMEOUT = "model_server_queue_timeout"
 # Explicit evidence that the model's context window was exceeded, not an HTTP status alone.
 MODEL_CONTEXT_LIMIT = "model_context_limit"
+# A model reply stopped at its output-token limit and the harness could not continue from it, for example a reply
+# that spent the whole limit on reasoning.
+MODEL_OUTPUT_LIMIT = "model_output_limit"
 # The model endpoint refused the request because the run's own settings are invalid, such as an output limit above the
 # model's cap or a parameter the model does not accept: the configuration is at fault, so the attempt is not the model's
 # answer. On a task-folder run that sets ``forward_configuration_refusals``, an agent's ``report_outcome`` reports it for
@@ -158,6 +161,8 @@ def is_configuration_refusal(message: str) -> bool:
 
 # --- environment: one episode attempt ------------------------------------------------ #
 ENVIRONMENT_SERVER_FAILED = "environment_server_failed"
+# The environment server observed its own episode deadline expire; currently emitted by the legacy_agent relay.
+ENVIRONMENT_SERVER_TIMEOUT = "environment_server_timeout"
 ENVIRONMENT_PROTOCOL_VIOLATION = "environment_protocol_violation"
 
 # --- verifier and judge --------------------------------------------------------------- #
@@ -178,6 +183,9 @@ JUDGE_SKIPPED = "judge_skipped"
 PROVIDER_CREATE_TIMEOUT = "provider_create_timeout"
 # An attempt-owned sandbox was observed Pending when its create deadline expired.
 PROVIDER_CREATE_PENDING = "provider_create_pending"
+# The deployment recorded no sandbox for its recent timed-out create requests, so a failed create was reported at once
+# instead of retried (OpenSandbox ``create.fail_fast_after_unrecorded_creates``).
+PROVIDER_CREATE_UNRECORDED = "provider_create_unrecorded"
 # A configured readiness probe failed, or the SDK reported the sandbox unhealthy.
 PROVIDER_NOT_READY = "provider_not_ready"
 # Sandbox setup or a required runtime check failed.
@@ -211,6 +219,9 @@ PROVIDER_QUOTA_EXHAUSTED = "provider_quota_exhausted"
 PROVIDER_OOM_KILLED = "provider_oom_killed"
 # The provider answered HTTP 401 or 403: the credentials were refused (a sandbox provider's, or the grading API's).
 PROVIDER_CREDENTIALS_REJECTED = "provider_credentials_rejected"
+# The provider refused the request itself, for example a sandbox spec its policy does not admit, so the same request
+# fails again.
+PROVIDER_REQUEST_REJECTED = "provider_request_rejected"
 
 # --- resources session ------------------------------------------------------------------ #
 SESSION_LOST = "session_lost"
@@ -256,6 +267,7 @@ PROVIDER_FAILURE_KINDS: frozenset[str] = frozenset(
     {
         PROVIDER_CREATE_TIMEOUT,
         PROVIDER_CREATE_PENDING,
+        PROVIDER_CREATE_UNRECORDED,
         PROVIDER_NOT_READY,
         PROVIDER_SETUP_FAILED,
         PROVIDER_INTERNAL_ERROR,
@@ -271,6 +283,7 @@ PROVIDER_FAILURE_KINDS: frozenset[str] = frozenset(
         PROVIDER_QUOTA_EXHAUSTED,
         PROVIDER_OOM_KILLED,
         PROVIDER_CREDENTIALS_REJECTED,
+        PROVIDER_REQUEST_REJECTED,
     }
 )
 """Registered provider observations; membership does not assign responsibility."""
@@ -287,6 +300,7 @@ FAILURE_KINDS: frozenset[str] = frozenset(
         AGENT_TIMEOUT,
         AGENT_COMMAND_NOT_ALLOWED,
         ENVIRONMENT_SERVER_FAILED,
+        ENVIRONMENT_SERVER_TIMEOUT,
         ENVIRONMENT_PROTOCOL_VIOLATION,
         AGENT_LIMIT,
         AGENT_INVALID_OUTPUT,
@@ -297,6 +311,7 @@ FAILURE_KINDS: frozenset[str] = frozenset(
         MODEL_POLICY_RESPONSE_TIMEOUT,
         MODEL_SERVER_QUEUE_TIMEOUT,
         MODEL_CONTEXT_LIMIT,
+        MODEL_OUTPUT_LIMIT,
         MODEL_REQUEST_REJECTED,
         JUDGE_FAILED,
         JUDGE_UNPARSEABLE,
@@ -382,6 +397,7 @@ _DEFAULT_CLASSIFICATION.update(
             MODEL_REQUEST_ERROR,
             MODEL_POLICY_RESPONSE_TIMEOUT,
             MODEL_CONTEXT_LIMIT,
+            MODEL_OUTPUT_LIMIT,
             AGENT_TIMEOUT,
             AGENT_COMMAND_NOT_ALLOWED,
             AGENT_LIMIT,

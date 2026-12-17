@@ -3,6 +3,7 @@
 """Chartography's OpenCode config starts opencode_agent in a sandbox that the resources server lends, behind an
 Environment Server, with the manifest's rows. pi.yaml runs the same rows with pi_agent in that sandbox."""
 
+import hashlib
 import json
 from pathlib import Path, PurePosixPath
 from unittest.mock import MagicMock
@@ -283,3 +284,74 @@ def test_prepared_rows_run_under_pi(tmp_path, monkeypatch):
         assert row["task_source"] == "chartography_pi_agent"
         request = adapter._episode_request_from_row(row | {"_ng_task_index": index, "_ng_rollout_index": 0})
         assert request.task.task_id.taskset == "chartography_pi_agent"
+
+
+TRAINING = (
+    "resources_servers/chartography/configs/chartography_opencode_training.yaml",
+    "resources_servers/chartography/configs/judge_model_openai.yaml",
+)
+# OpenCode 1.17.11's default.txt, the system prompt the OpenCode setting's model sees (its SHA-256 at revision
+# 67aec2212010d67775c35e696d8b8b54902eb338), and the three sentences the training setting removes from it.
+OPENCODE_DEFAULT_PROMPT_SHA256 = (
+    "9346d9789d01249331e56b93d7836f183c7185fa817a4c85e990d695f29d46ca"  # pragma: allowlist secret
+)
+REMOVED = (
+    " You MUST answer concisely with fewer than 4 lines (not including tool use or code generation), unless user asks"
+    " for detail.",
+    " One word answers are best.",
+    "You MUST answer concisely with fewer than 4 lines of text (not including tool use or code generation), unless user"
+    " asks for detail.\n\n",
+)
+LIBRARY_LINE = (
+    "- The Python libraries in this sandbox are Pillow, NumPy, SciPy, OpenCV (cv2) and Matplotlib. No other library is"
+    " installed, and none can be installed.\n"
+)
+CHART_LINE = "- The task's chart is saved at /workspace/chart.png. Open that path in your tools.\n"
+
+
+def test_the_training_setting_grades_as_the_opencode_setting_and_changes_only_agent_controls():
+    _, training = resolve(*TRAINING)
+    _, base = resolve(*JUDGE_PAIRING)
+    resources = dict(training["chartography_opencode"]["resources_servers"]["chartography"])
+    # The one resources setting it adds writes the chart where the prompt says it is.
+    assert resources.pop("sandbox_chart_path") == "/workspace/chart.png"
+    assert resources == base["chartography_opencode"]["resources_servers"]["chartography"]
+    agent = training["chartography_opencode_agent"]["responses_api_agents"]["opencode_agent"]
+    base_agent = base["chartography_opencode_agent"]["responses_api_agents"]["opencode_agent"]
+    assert set(agent.keys()) - set(base_agent.keys()) == {
+        "system_prompt",
+        "system_prompt_mode",
+        "report_agent_sandbox_oom",
+        "raise_oom_score_adj",
+    }
+    for field in base_agent.keys():
+        assert agent[field] == base_agent[field], field
+    assert agent["system_prompt_mode"] == "replace"
+    assert CHART_LINE.strip() in agent["system_prompt"]
+
+
+def test_the_training_prompt_is_opencode_s_default_without_the_length_caps():
+    """Only the answer-length caps are removed and the library and chart lines added, so the prompt stays the one the
+    model saw."""
+    _, training = resolve(*TRAINING)
+    prompt = training["chartography_opencode_agent"]["responses_api_agents"]["opencode_agent"]["system_prompt"]
+    assert all(sentence not in prompt for sentence in REMOVED)
+    restored = prompt.replace(LIBRARY_LINE + CHART_LINE, "", 1)
+    anchor = "Here are some examples to demonstrate appropriate verbosity:"
+    restored = restored.replace(
+        "Answer the user's question directly, without elaboration, explanation, or details. Avoid",
+        "Answer the user's question directly, without elaboration, explanation, or details." + REMOVED[1] + " Avoid",
+        1,
+    ).replace(
+        "command line interface. Answer the user's", "command line interface." + REMOVED[0] + " Answer the user's", 1
+    )
+    restored = restored.replace("IMPORTANT: Before you begin work", REMOVED[2] + "IMPORTANT: Before you begin work", 1)
+    assert anchor in restored
+    assert hashlib.sha256(restored.encode()).hexdigest() == OPENCODE_DEFAULT_PROMPT_SHA256
+
+
+def test_the_training_prompt_names_the_libraries_of_the_sandbox_image():
+    dockerfile = (ROOT / "resources_servers/visual_coding_opencode/sandbox_image/Dockerfile").read_text()
+    for package in ("pillow", "numpy", "scipy", "opencv-python-headless", "matplotlib"):
+        assert f'"{package}==' in dockerfile, package
+    assert dockerfile.count("==") == 5  # no other pinned Python package that the prompt leaves out
