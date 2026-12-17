@@ -410,7 +410,10 @@ fail the group. Each comparison shares one `genrm_parse_retries` budget across m
 answers, HTTP 408, 429, or 5xx responses, and interrupted response bodies, with
 `genrm_parse_retry_sleep_s` between attempts. The default
 budget permits four attempts in total, not four attempts for each failure type. Other HTTP errors fail
-immediately; exhausted HTTP errors remain judge failures and never become default scores.
+immediately; exhausted HTTP errors remain judge failures and never become default scores. A 422 or 429
+reply that names a spent key (`insufficient_quota`, `budget_exceeded`) is not retried: `/verify` masks
+every member as `provider_quota_exhausted`, and the run stops until quota is restored; `/compare`
+returns 503.
 
 NaN and infinity scores are malformed output and use the same parsing retries. If a completed, nonempty
 answer cannot be parsed and the last attempt also has an output-parsing failure, the comparison retains
