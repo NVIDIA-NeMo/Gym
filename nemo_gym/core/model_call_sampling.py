@@ -193,27 +193,33 @@ def model_sampling_path_segment(segment: Optional[str]) -> str:
 
 # The Model Server generation APIs that a sampling segment applies to.
 _GENERATION_API_PATHS = frozenset({"/v1/chat/completions", "/v1/responses", "/v1/messages"})
+# Measurement renders the same prompt, but must not be attributed as a generation.
+_SAMPLING_API_PATHS = _GENERATION_API_PATHS | {"/context/measure"}
 
 
-def parse_generation_path(path: str) -> tuple[CorrelationContext, str] | None:
-    """Return the correlation context and API route of a valid model generation path."""
+def _parse_model_path(path: str, routes: frozenset[str]) -> tuple[CorrelationContext, str] | None:
     try:
         parsed = parse_path(path)
     except CorrelationPathError:
         return None
     context, api_path = parsed if parsed is not None else (CorrelationContext(), path)
-    return (context, api_path) if api_path in _GENERATION_API_PATHS else None
+    return (context, api_path) if api_path in routes else None
+
+
+def parse_generation_path(path: str) -> tuple[CorrelationContext, str] | None:
+    """Return the correlation context and API route of a valid model generation path."""
+    return _parse_model_path(path, _GENERATION_API_PATHS)
 
 
 def with_model_sampling_segment(url_path: str, segment: Optional[str]) -> str:
-    """Insert ``/ng-sampling/<segment>`` into a Model Server generation path, where its correlation prefix puts it.
+    """Insert ``/ng-sampling/<segment>`` into a generation or context measurement path.
 
     Other paths, and paths that already carry a segment or a malformed prefix, are returned unchanged.
     """
     if segment is None:
         return url_path
     path, separator, query = url_path.partition("?")
-    parsed = parse_generation_path(path)
+    parsed = _parse_model_path(path, _SAMPLING_API_PATHS)
     if parsed is None:
         return url_path
     context, api_path = parsed

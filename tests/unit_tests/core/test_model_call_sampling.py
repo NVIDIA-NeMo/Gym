@@ -18,7 +18,6 @@ import json
 import pytest
 from pydantic import ConfigDict, ValidationError
 
-from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming, task_model_call_sampling
 from nemo_gym.core.model_call_sampling import (
     MODEL_SAMPLING_NULL,
     ModelCallSampling,
@@ -28,8 +27,11 @@ from nemo_gym.core.model_call_sampling import (
     encode_model_sampling,
     model_sampling_context,
     model_sampling_from_run_body,
+    parse_generation_path,
+    task_model_call_sampling,
     with_model_sampling_segment,
 )
+from nemo_gym.core.responses_api_types import NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.server_runtime.base_resources_server import BaseRunRequest
 
 
@@ -178,7 +180,7 @@ def test_run_bodies_carry_values_under_the_row_key() -> None:
             "/ng-rollout/4-2/ng-agent-instance/judge/training-token-capture/v1/messages",
             "/ng-rollout/4-2/ng-agent-instance/judge/training-token-capture/ng-sampling/SEG/v1/messages",
         ),
-        # Already carries a segment, is not a generation call, or has a malformed prefix: unchanged.
+        # Already carries a segment, is an unrelated route, or has a malformed prefix: unchanged.
         ("/ng-rollout/4-2/training-token-capture/ng-agent-instance/judge/v1/responses",) * 2,
         ("/ng-rollout/4-2/ng-sampling/OTHER/v1/responses", "/ng-rollout/4-2/ng-sampling/OTHER/v1/responses"),
         ("/v1/embeddings", "/v1/embeddings"),
@@ -186,9 +188,16 @@ def test_run_bodies_carry_values_under_the_row_key() -> None:
         ("/ng-control/v1/checkpoint/prepare", "/ng-control/v1/checkpoint/prepare"),
     ],
 )
-def test_the_segment_goes_after_the_rollout_prefix_of_generation_calls_only(url_path: str, expected: str) -> None:
+def test_the_segment_goes_after_the_rollout_prefix_of_generation_calls(url_path: str, expected: str) -> None:
     assert with_model_sampling_segment(url_path, "SEG") == expected
     assert with_model_sampling_segment(url_path, None) == url_path
+
+
+def test_measurement_inherits_the_prompt_settings_without_becoming_a_generation() -> None:
+    prefix = "/ng-rollout/4-2/training-token-capture"
+    measure = with_model_sampling_segment(f"{prefix}/context/measure", "SEG")
+    assert measure == f"{prefix}/ng-sampling/SEG/context/measure"
+    assert parse_generation_path(measure) is None
 
 
 def test_the_context_scopes_a_segment_to_its_block() -> None:

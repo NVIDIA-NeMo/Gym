@@ -19,7 +19,14 @@ import nemo_gym.models.base_responses_api_model
 import nemo_gym.server_runtime.base_server
 import responses_api_models.vllm_model.app
 from nemo_gym.client import NeMoGymAsyncOpenAI, ServerClient
-from nemo_gym.core import SSE_KEEPALIVE, NeMoGymResponseCreateParamsNonStreaming, current_rollout_id
+from nemo_gym.core import (
+    SSE_KEEPALIVE,
+    ModelCallSampling,
+    NeMoGymResponseCreateParamsNonStreaming,
+    current_rollout_id,
+    encode_model_sampling,
+    model_sampling_path_segment,
+)
 from nemo_gym.models import (
     DYNAMO_GYM_EXTRAS_ANNOTATION_PREFIX,
     DYNAMO_SESSION_ID_HEADER,
@@ -556,8 +563,8 @@ def test_measurement_matches_generation_prompt_and_options(monkeypatch, tmp_path
     assert len(harness.worker_calls) == int(with_parent) + 1
 
 
-@pytest.mark.parametrize("effort", ["max", "high"])
-def test_measurement_renders_the_reasoning_effort_generation_forwards(monkeypatch, tmp_path, effort):
+@pytest.mark.parametrize(("effort", "row_effort"), [("max", None), ("high", None), (None, "max"), ("medium", "max")])
+def test_measurement_renders_the_reasoning_effort_generation_forwards(monkeypatch, tmp_path, effort, row_effort):
     # Codex sends effort `max`, which the SDK does not list. Measuring must accept it and render the
     # prompt with the same reasoning_effort generation sends, since chat templates can depend on it.
     harness = make_capture_harness(monkeypatch, tmp_path)
@@ -565,9 +572,14 @@ def test_measurement_renders_the_reasoning_effort_generation_forwards(monkeypatc
     harness.model.config.drop_unrepresentable_request_fields = True
     body = {
         "input": [{"role": "user", "content": "question"}],
-        "reasoning": {"effort": effort, "context": "all_turns"},
         "include": ["reasoning.encrypted_content"],
     }
+    if effort:
+        body["reasoning"] = {"effort": effort, "context": "all_turns"}
+    prefix = "/ng-rollout/attempt/training-token-capture"
+    if row_effort:
+        harness.model.config.chat_template_kwargs = {"reasoning_effort": "high"}
+        prefix += model_sampling_path_segment(encode_model_sampling(ModelCallSampling(reasoning_effort=row_effort)))
     measured, generated = [], []
 
     async def tokenize(client, **body):
@@ -582,12 +594,16 @@ def test_measurement_renders_the_reasoning_effort_generation_forwards(monkeypatc
 
     monkeypatch.setattr(NeMoGymAsyncOpenAI, "create_tokenize", tokenize)
     monkeypatch.setattr(NeMoGymAsyncOpenAI, "create_chat_completion", generate)
-    assert_clean(harness.client.post("/ng-rollout/attempt/training-token-capture/context/measure", json=body))
-    assert_clean(harness.client.post("/ng-rollout/attempt/training-token-capture/v1/responses", json=body))
+    assert_clean(harness.client.post(f"{prefix}/context/measure", json=body))
+    assert not generated and not harness.worker_calls
+    assert_clean(harness.client.post(f"{prefix}/v1/responses", json=body))
     measured[0].pop(NG_CAPTURE_FIELD)
     generated_prompt = harness.model._get_tokenize_chat_body(generated[0])
     generated_prompt.pop(NG_CAPTURE_FIELD)
-    assert generated_prompt["reasoning_effort"] == effort
+    if row_effort:
+        assert generated_prompt["chat_template_kwargs"]["reasoning_effort"] == (effort or row_effort)
+    else:
+        assert generated_prompt["reasoning_effort"] == effort
     assert measured[0] == generated_prompt
 
 
