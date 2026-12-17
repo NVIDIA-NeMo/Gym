@@ -42,6 +42,8 @@ async def _serve(
     match_hermes_parallel_tool_ids=False,
     mode="source_history",
     served_message=None,
+    served_output=None,
+    match_responses_reasoning=False,
     cum_hash=None,
 ):
     context = CaptureContext(
@@ -52,6 +54,7 @@ async def _serve(
         external_staging=True,
         parent_resolution_mode=mode,
         match_chat_tool_reasoning=match_chat_tool_reasoning,
+        match_responses_reasoning=match_responses_reasoning,
         match_hermes_parallel_tool_ids=match_hermes_parallel_tool_ids,
     )
     token = set_token_sink(context)
@@ -89,7 +92,9 @@ async def _serve(
             )
         handler.prepare_response({"ng_commit_coords": _staged_coords(**coords)})
         payload = {"id": f"response-{call_id}"}
-        if served_message is not None:
+        if served_output is not None:
+            payload["output"] = served_output
+        elif served_message is not None:
             payload["choices"] = [{"message": served_message, "finish_reason": "tool_calls"}]
         else:
             payload["output"] = [
@@ -978,3 +983,29 @@ def test_system_suffix_opt_in_requires_verified_worker(backend: str, allow_syste
         config = TokenCaptureConfig(token_id_capture=settings)
         assert config.token_id_capture.allow_system_suffix is allow_system_suffix
         assert config.token_id_capture.external_staging_backend == backend
+
+
+@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_responses_retry_parent(ledger, empty, enabled):
+    options = dict(mode="fingerprint", match_responses_reasoning=enabled)
+    question = [{"role": "user", "content": "board"}]
+    answer = [{"role": "assistant", "type": "message", "content": [{"type": "output_text", "text": "move"}]}]
+    await _serve(ledger, "first", question, served_output=answer, **options)
+    following = question + answer + [{"role": "user", "content": "next board"}]
+    output = [{"type": "reasoning", "id": "r2", "summary": [{"type": "summary_text", "text": "partial"}]}]
+    if empty:
+        output.append({"type": "message", "role": "assistant", "id": "m2", "content": []})
+    await _serve(ledger, "retry", following, served_output=output, splice=True, **options)
+    history = following + output + [{"role": "user", "content": "retry"}]
+    context, admission = await _serve(ledger, "last", history, splice=True, **options)
+    if not enabled:
+        assert admission is None and context.parent_resolution.reason == "ambiguous"
+        return
+    assert admission.mode == "token_in" and admission.parent_call_id == "retry"
+    assert admission.prev_len == 6
+    for field, value in (("id", "other"), ("summary", [])):
+        edited = deepcopy(history)
+        edited[len(following)][field] = value
+        context, admission = await _serve(ledger, "edited-" + field, edited, **options)
+        assert admission is None and context.parent_resolution.reason == "no_match"

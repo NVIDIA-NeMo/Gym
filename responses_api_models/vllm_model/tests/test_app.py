@@ -8691,6 +8691,31 @@ class TestPrefixSupply:
         finally:
             reset_token_sink(token)
 
+    @mark.parametrize(
+        ("enabled", "dialect", "mode", "expected"),
+        [
+            (True, "responses", "fingerprint", True),
+            (False, "responses", "fingerprint", False),
+            (True, "chat", "fingerprint", False),
+            (True, "responses", "source_history", False),
+        ],
+    )
+    def test_responses_lineage_scope(self, monkeypatch, tmp_path, enabled, dialect, mode, expected):
+        server = self._server(monkeypatch, enabled=True, match_responses_reasoning=enabled)
+        context = self._armed("reasoning", tmp_path)
+        context.parent_resolution_mode = mode
+        token = set_token_sink(context)
+        try:
+            if dialect == "responses":
+                server._validate_capture_request(NeMoGymResponseCreateParamsNonStreaming(input="board"))
+            else:
+                server._validate_capture_request(
+                    NeMoGymChatCompletionCreateParamsNonStreaming(messages=[{"role": "user", "content": "board"}])
+                )
+            assert context.match_responses_reasoning is expected
+        finally:
+            reset_token_sink(token)
+
     def test_reasoning_equivalence_rejects_message_replacement_by_sampling_overrides(self, monkeypatch):
         with raises(ValueError, match="no messages override"):
             self._server(

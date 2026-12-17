@@ -130,6 +130,13 @@ When `return_token_id_information: true`, generation token IDs are read from
 the native `logprobs.tokens` (`"token_id:<int>"`) entries and prompt token IDs
 from `prompt_logprobs` — no separate `/tokenize` round-trip is needed.
 
+### Matching retries in captured Responses turns
+
+Set `match_responses_reasoning: true` only for Responses agents that echo every output item, including reasoning IDs, summaries and empty messages.
+With fingerprint parent resolution, a reasoning-only retry then identifies its own parent even when the visible answer is empty.
+Use a fresh capture ledger and the same setting across workers. Leave it off for clients that drop or rewrite reasoning.
+Chat Completions, source-history matching and the served response are unchanged.
+
 ### Comparing reasoning in captured Chat tool turns
 
 `match_chat_tool_reasoning: true` lets the capture matcher compare an

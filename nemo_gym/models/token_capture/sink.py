@@ -48,7 +48,7 @@ from nemo_gym.models.token_capture.protocols import (
     TokenCaptureFrozenError,
     TokenSink,
 )
-from nemo_gym.models.token_capture.reasoning import capture_chat_tool_turns
+from nemo_gym.models.token_capture.reasoning import capture_chat_tool_turns, capture_responses_turns
 from nemo_gym.models.token_capture.records import (
     ENGINE_REFUSED_CALL_REASON,
     UNRESOLVED_PARENT_REASON,
@@ -137,6 +137,7 @@ class CaptureContext:
     parent_resolution_mode: ParentResolutionMode = "fingerprint"
     allow_system_suffix: bool = False
     match_chat_tool_reasoning: bool = False
+    match_responses_reasoning: bool = False
     match_hermes_parallel_tool_ids: bool = False
     # Stamped once when the middleware admits the call. The ledger row reuses
     # this value on every commit retry so idempotent re-records stay
@@ -278,7 +279,9 @@ async def resolve_parent(request_messages: list | None) -> None:
     if context is None or request_messages is None:
         return
     context.request_items = list(request_messages)
-    if context.match_chat_tool_reasoning:
+    if context.match_responses_reasoning:
+        request_messages = capture_responses_turns(request_messages)
+    elif context.match_chat_tool_reasoning:
         request_messages = capture_chat_tool_turns(request_messages)
     if context.parent_resolution_mode == "source_history":
         await _admit_candidate(context, request_messages)
@@ -736,6 +739,7 @@ async def capture_tokens(
                 entry,
                 list(request_messages),
                 match_chat_tool_reasoning=context.match_chat_tool_reasoning,
+                match_responses_reasoning=context.match_responses_reasoning,
                 match_hermes_parallel_tool_ids=context.match_hermes_parallel_tool_ids,
             )
     except Exception:

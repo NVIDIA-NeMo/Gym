@@ -79,7 +79,11 @@ from nemo_gym.models.token_capture.protocols import (
     RolloutRemovalPayload,
     RolloutRetiredError,
 )
-from nemo_gym.models.token_capture.reasoning import capture_chat_tool_turns, hermes_alias_lookup
+from nemo_gym.models.token_capture.reasoning import (
+    capture_chat_tool_turns,
+    capture_responses_turns,
+    hermes_alias_lookup,
+)
 from nemo_gym.models.token_capture.records import CallIdentity, ParentResolutionStatus, TokenEntry, cumulative_tokens
 
 
@@ -320,6 +324,7 @@ def stamp_continuation(
     request_items: list[dict],
     *,
     match_chat_tool_reasoning: bool = False,
+    match_responses_reasoning: bool = False,
     match_hermes_parallel_tool_ids: bool = False,
 ) -> TokenEntry:
     """Add compact lookup metadata before the token entry is committed."""
@@ -328,7 +333,10 @@ def stamp_continuation(
     entry.parent_lookup_fingerprint = ""
     entry.alias_lookup_fingerprint = ""
     entry.alias_lookup_context_digest = ""
-    if match_chat_tool_reasoning:
+    if match_responses_reasoning:
+        request_items = capture_responses_turns(request_items)
+        entry.parent_lookup_fingerprint = assistant_fingerprint(request_items + capture_responses_turns(output_items))
+    elif match_chat_tool_reasoning:
         raw_request, raw_output = request_items, output_items
         request_items = capture_chat_tool_turns(request_items)
         output_items = capture_chat_tool_turns(output_items)

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Reasoning equivalence for capture on the vLLM Chat tool path."""
+"""Reasoning representations used only for capture lookup."""
 
 import hashlib
 import json
@@ -10,6 +10,41 @@ from collections import Counter
 from itertools import takewhile
 
 from nemo_gym.models.token_capture.fingerprint import assistant_fingerprint, conversation_digest
+
+
+def capture_responses_turns(items: list[dict]) -> list[dict]:
+    """Bind echoed reasoning and empty assistant replies without changing the served message."""
+    turns = []
+    for item in items:
+        if item.get("type") == "reasoning":
+            block = {
+                "type": "responses_reasoning",
+                "id": item.get("id"),
+                "summary": item.get("summary") or [],
+                "content": item.get("content") or [],
+                "encrypted_content": item.get("encrypted_content"),
+            }
+        elif (
+            item.get("role") == "assistant"
+            and item.get("type", "message") == "message"
+            and (
+                item.get("content") in (None, "", [])
+                or (
+                    isinstance(item.get("content"), list)
+                    and all(
+                        isinstance(part, dict) and part.get("type") == "output_text" and part.get("text") == ""
+                        for part in item["content"]
+                    )
+                )
+            )
+            and not item.get("tool_calls")
+        ):
+            block = {"type": "responses_empty_message", "id": item.get("id")}
+        else:
+            turns.append(item)
+            continue
+        turns.append({"role": "assistant", "content": [block]})
+    return turns
 
 
 def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:

@@ -61,6 +61,7 @@ from nemo_gym.models.token_capture.external_capture import TOKEN_FIELDS
 from nemo_gym.models.token_capture.fingerprint import assistant_fingerprint, conversation_digest
 from nemo_gym.models.token_capture.lineage import (
     FileLineageStore,
+    InMemoryLineageStore,
     LineageIndex,
     RolloutLineage,
     stamp_continuation,
@@ -3597,3 +3598,38 @@ def test_lineage_add_entry_indexes_responses_function_call_ids():
     ]
     resolved = lineage.resolve(echoed)
     assert resolved.status == ParentResolutionStatus.RESOLVED and resolved.match.model_call_id == "c-fc"
+
+
+async def test_responses_retry_keeps_terminal_evidence_and_rejects_conflicting_parents():
+    ledger = InMemoryLineageStore()
+    prompt = [{"role": "user", "content": "board"}]
+    reply = [{"type": "reasoning", "id": "r1", "summary": []}]
+    for i in (1, 2):
+        entry = TokenEntry(
+            capture_key="r",
+            model_call_id=str(i),
+            prompt_token_ids=[10],
+            generation_token_ids=[i],
+            generation_log_probs=[-0.1],
+            output_items=reply,
+        )
+        stamp_lineage(entry, None, parent_resolution=ParentResolutionStatus.ROOT)
+        await ledger.put(stamp_continuation(entry, prompt, match_responses_reasoning=True))
+        assert entry.output_items == reply and not entry.continuation_fingerprint
+        assert entry.parent_lookup_fingerprint
+        context = CaptureContext(
+            capture_key="r",
+            model_call_id="child",
+            token_sink=None,
+            lineage_store=ledger,
+            match_responses_reasoning=True,
+        )
+        token = set_token_sink(context)
+        try:
+            await resolve_parent(prompt + reply + [{"role": "user", "content": "retry"}])
+        finally:
+            reset_token_sink(token)
+        if i == 1:
+            assert context.parent_resolution.match.model_call_id == "1"
+        else:
+            assert context.parent_resolution.reason == "ambiguous"
