@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from shlex import quote
 from time import monotonic, time
-from typing import Any, ClassVar, Literal, Optional, Self
+from typing import Annotated, Any, ClassVar, Literal, Optional, Self
 from uuid import uuid4
 
 from fastapi import HTTPException, Request
@@ -82,6 +82,7 @@ from nemo_gym.agents import (
 )
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
 from nemo_gym.core import (
+    AGENT_LIMIT,
     AGENT_ROUTE_FAILED,
     AGENT_TIMEOUT,
     MODEL_CONTEXT_LIMIT,
@@ -114,6 +115,7 @@ from nemo_gym.sandbox import (
     create_provider,
     provider_capabilities,
     resolve_provider_config,
+    upload_text,
 )
 from nemo_gym.server_runtime import Activation, BaseRunRequest, BaseVerifyResponse, MCPToolAccess, RestoredAgentSession
 from nemo_gym.trajectory import (
@@ -185,6 +187,15 @@ from responses_api_agents.opencode_agent.sandbox import (
 )
 from responses_api_agents.opencode_agent.setup_opencode import ensure_opencode, ensure_opencode2
 from responses_api_agents.opencode_agent.snapshot import stored_message_ids, stored_sessions
+from responses_api_agents.opencode_agent.turn_limit import (
+    TURN_LIMIT_ERROR,
+    TURN_LIMIT_PLUGIN_FILE,
+    TURN_LIMIT_PLUGIN_SOURCE,
+    TURN_LIMIT_SETTINGS_FILE,
+    answered_policy_calls,
+    is_turn_limit_refusal,
+    turn_limit_settings,
+)
 
 
 LOG = logging.getLogger(__name__)
@@ -1058,6 +1069,26 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     # still runs and answers a command. A model error OpenCode reported itself keeps its classified cause for
     # the outcome policy instead. Anything else stays an execution error.
     verify_after_agent_error: bool = False
+    # Sandbox sessions on OpenCode 1: how many policy model calls the main session may have answered. The call after
+    # them is refused before it reaches the model server (turn_limit.mjs) and the run ends there, after the tools of
+    # the last answered call ran. The reply is graded as an agent limit: status incomplete and failure kind agent_limit
+    # in ng_agent_outcome. OpenCode's compaction and title calls, and the calls of subagents, which run inside
+    # one of the main session's calls, are neither counted nor refused. It replaces agent.build.steps, which only asks
+    # for a final answer. A seed that continues the session over several activations refuses it. Unset, a session has
+    # no turn limit.
+    max_policy_turns: int | None = Field(default=None, ge=1)
+    # Sandbox sessions: max_policy_turns of each task named here by its seed's task ID, in place of the default above.
+    task_max_policy_turns: dict[str, Annotated[int, Field(ge=1)]] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_turn_limit(self) -> Self:
+        if self.max_policy_turns is None and not self.task_max_policy_turns:
+            return self
+        if _is_opencode2(self.opencode_version):
+            raise ValueError("max_policy_turns applies only to OpenCode 1")
+        if _build_step_limit(self.opencode_config) is not None:
+            raise ValueError("max_policy_turns replaces agent.build.steps: remove agent.build.steps")
+        return self
 
     @model_validator(mode="after")
     def _validate_compaction_buffer_name(self) -> Self:
@@ -1148,6 +1179,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         if native_result.get("incomplete_reason") == "max_output_tokens":
             return AgentOutcome(failure_kind=MODEL_OUTPUT_LIMIT)
         error = native_result.get("error") or {}
+        if error == TURN_LIMIT_ERROR:
+            # The turn limit refused the call (max_policy_turns): the agent's limit, not the model's failure.
+            return AgentOutcome(failure_kind=AGENT_LIMIT)
         if error.get("name") == CONTEXT_OVERFLOW_ERROR:
             return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
         status = _model_request_status(error)
@@ -1178,6 +1212,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
     def _opencode2(self) -> bool:
         """Whether ``opencode_version`` selects OpenCode 2, whose interfaces the ``opencode2`` package covers."""
         return _is_opencode2(self.config.opencode_version)
+
+    def _max_policy_turns(self, request: AgentSeedSessionRequest) -> int | None:
+        """The turn limit of the session ``request`` seeds: its task's own, else ``max_policy_turns``."""
+        return self.config.task_max_policy_turns.get(request.task_id.task_id, self.config.max_policy_turns)
 
     async def _ensure_local_runtime(self) -> str | None:
         """Install the local runtime once; for OpenCode 2, return the pinned release binary to run."""
@@ -1480,6 +1518,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             raise HTTPException(
                 422, "OpenCode requires an agent session for gzip. Set gzip_requests_enabled=false to run locally."
             )
+        if self.config.max_policy_turns is not None or self.config.task_max_policy_turns:
+            # Only a sandbox session loads the plugin that keeps the limit.
+            raise HTTPException(422, "max_policy_turns applies only to sandbox sessions")
         body = body.model_copy(deep=True)
         if isinstance(body.input, str):
             body.input = [NeMoGymEasyInputMessage(role="user", content=body.input)]
@@ -1747,6 +1788,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 model_ref=self.config.model_server,
                 observations=AgentObservationBundle.model_validate(observations) if observations else None,
                 harness_session_id=saved.get("harness_session_id"),
+                max_policy_turns=self._max_policy_turns(request),
                 checkpointed=True,
                 launch_count=int(saved["launch_count"]),
                 reprompted_conversation=bool(saved.get("reprompted_conversation", False)),
@@ -2139,6 +2181,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         buffer_name_error = _compaction_buffer_name_error(self.config.opencode_version, self.config.opencode_config)
         if buffer_name_error is not None:
             raise AgentSeedRejectedError(f"OpenCode sandbox config: {buffer_name_error}")
+        if self._max_policy_turns(body) is not None and body.continuation is not None:
+            raise AgentSeedRejectedError(
+                "max_policy_turns limits a session of one activation; this seed continues it over several"
+            )
         compaction = self.config.opencode_config.get("compaction", {})
         key = "buffer" if self._opencode2 else "reserved"
         # The allowlist made a set buffer a positive integer. OpenCode compacts once a call comes within the buffer of
@@ -2232,6 +2278,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             ),
             opencode2=self._opencode2,
             model_call_labels=self._opencode2 and self._model_call_capture_enabled(),
+            max_policy_turns=self._max_policy_turns(body),
             checkpointed=checkpointed,
             keeps_processes=keeps_processes,
             relay_gen=1 if keeps_processes else 0,
@@ -2660,6 +2707,14 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 )
             if self._model_call_capture_enabled():
                 await sandbox.upload(ASSISTANT_MESSAGE_PLUGIN_SOURCE, f"{directory}/{ASSISTANT_MESSAGE_PLUGIN_FILE}")
+            if state.max_policy_turns is not None:
+                # In the session root, which every launch shares.
+                await sandbox.upload(TURN_LIMIT_PLUGIN_SOURCE, f"{directory}/{TURN_LIMIT_PLUGIN_FILE}")
+                await upload_text(
+                    sandbox,
+                    path=f"{directory}/{TURN_LIMIT_SETTINGS_FILE}",
+                    text=turn_limit_settings(state.max_policy_turns),
+                )
         if checkpointed:
             await sandbox.upload(REPROMPT_SCRIPT, f"{directory}/{REPROMPT_SCRIPT.name}")
         if model_relay:
@@ -3650,6 +3705,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             config["plugin"].append((Path(state.persistent_directory) / _CACHED_DATE_PLUGIN).as_uri())
         if self.config.output_token_policy == "remaining_context":
             config["plugin"].append((Path(state.persistent_directory) / _REMAINING_CONTEXT_PLUGIN).as_uri())
+        if state.max_policy_turns is not None:
+            config["plugin"].append((Path(state.persistent_directory) / TURN_LIMIT_PLUGIN_FILE).as_uri())
         # Owner-staged plugins load after Gym's; a plugin that matters must fail closed through its own receipt.
         config["plugin"].extend(PurePosixPath(path).as_uri() for path in self.config.plugins)
         command = [f"{state.runtime}/opencode", "run", "--format", "json", "--title", "NeMo Gym"]
@@ -3844,6 +3901,47 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             except (ValueError, TypeError) as exc:
                 error = error or f"OpenCode output parse failed: {exc}"
                 output_captured = False
+        result = state.session.cleanup
+        # Whether the turn limit (max_policy_turns) ended the run: OpenCode saved the call after the limit unanswered,
+        # with the refusal as its error, as the run's last message, and stopped.
+        turn_limited = False
+        limit_error = None
+        refused: Mapping[str, Any] = {}
+        if state.max_policy_turns is not None and export.get("messages"):
+            *kept, last = export["messages"]
+            refused = last["info"] if is_turn_limit_refusal(last["info"]) else {}
+            answered = answered_policy_calls(message["info"] for message in (kept if refused else export["messages"]))
+            if refused and answered != state.max_policy_turns:
+                limit_error = (
+                    f"OpenCode refused a policy model call after {answered} answered ones, "
+                    f"not after max_policy_turns ({state.max_policy_turns})"
+                )
+            elif not refused and answered > state.max_policy_turns:
+                limit_error = (
+                    f"OpenCode answered {answered} policy model calls, "
+                    f"more than max_policy_turns allows ({state.max_policy_turns})"
+                )
+            elif refused:
+                turn_limited = (
+                    result is not None
+                    and not result["error"]
+                    # `opencode run` exits 1 after the refusal, and a launch that reprompted the conversation 0. A
+                    # deadline that passed while OpenCode stopped leaves no exit code.
+                    and (result["timed_out"] or result["return_code"] == (0 if state.reprompted_conversation else 1))
+                    and not any(message["info"].get("error") for message in kept)
+                )
+            if turn_limited:
+                # The refused call never reached the model: it is left out of the output, the usage and the
+                # classification below. Saved message data carries no ID, and the refused call's equals no other's.
+                export = {**export, "messages": kept}
+                if "usage_messages" in export:
+                    usage_pairs = self._usage_infos(export)
+                    kept_pairs = [(mid, info) for mid, info in usage_pairs if info != refused]
+                    export["usage_messages"] = [info for _, info in kept_pairs]
+                    if isinstance(export.get("activation_message_ids"), list) and len(
+                        export["activation_message_ids"]
+                    ) == len(usage_pairs):
+                        export["activation_message_ids"] = [mid for mid, _ in kept_pairs]
         output = []
         usage = None
         if export.get("messages"):
@@ -3874,7 +3972,6 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             except Exception as exc:
                 error = error or f"OpenCode output parse failed: {exc}"
                 output_captured = False
-        result = state.session.cleanup
         assistants = [m["info"] for m in export.get("messages", []) if m["info"].get("role") == "assistant"]
         native_result = assistants[-1] if assistants else {}
         reported_error = (
@@ -3897,6 +3994,11 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             continuation=state.is_continuation,
             rollout_stopped=state.session.expired,
         )
+        if turn_limited:
+            # The policy's outcome, not the failure the refusal's exit makes of the run.
+            outcome = OpenCodeRunOutcome(status="incomplete")
+        elif limit_error is not None:
+            outcome = OpenCodeRunOutcome(status="failed", error_type="server_error", error=limit_error)
         error = error or outcome.error
         # Without a recorded status, work the model did cannot count: the required tools were never confirmed.
         # A run that failed for another reason, or made no model call and ended early (timeout), keeps its cause.
@@ -3911,6 +4013,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             and (model_called or outcome.status == "completed")
         ):
             error, mcp_failed = mcp_unconfirmed, True
+        # The turn limit's stop is the agent's outcome only when nothing else failed the run.
+        turn_limited = turn_limited and not error and failure is None
         if context_limit:
             outcome = OpenCodeRunOutcome(status="incomplete")
         graded_error = None
@@ -3960,6 +4064,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                     record.error_type = "server_error"
                 elif graded_error is not None:
                     record.error_type = "timeout" if result["timed_out"] else "agent_error"
+                elif turn_limited:
+                    record.stop_reason = "max_iterations"
         cancelled = isinstance(failure, asyncio.CancelledError)
         timed_out = result is not None and result["timed_out"]
         # The enclosing process deadline does not establish a tool's own terminal outcome.
@@ -4045,6 +4151,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         response = self.report_rollout_stop(response, state.session)
         # A run a rollout stop ended states the stop (above), not a limit or a failure kind.
         if response.status == "incomplete" and not context_limit and not state.session.expired:
+            if turn_limited:
+                return self.report_outcome(response, refused)
             # The limit that ended the run: the whole-run deadline, or a reply that stopped at its output-token limit.
             # A context-limit stop is reported below. A checkpoint pause that expired also ends the run as at its
             # time limit, but the run did not spend its time budget, so it states no time limit.

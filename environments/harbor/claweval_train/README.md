@@ -49,9 +49,9 @@ Each prepared task writes a single `solve` step with:
   `${CLAW_EVAL_JUDGE_API_KEY}`, `${CLAW_EVAL_JUDGE_BASE_URL}`, `${CLAW_EVAL_JUDGE_MODEL}`, and
   `${CLAW_EVAL_JUDGE_MODE:-}` from the server's `secrets`; judge-free tasks (`judge_mode` of `"zero"` or `"none"`)
   write `CLAW_EVAL_JUDGE_MODE` literally and never receive judge credentials.
-- `task_data.json` typed by [`task_data.py`](task_data.py). On the unmodified base, all tasks share the uniform
-  `opencode_config.agent.build.steps: 30` soft turn limit; if any task's `task.yaml` sets `environment.max_turns`
-  different from 30, the preparer fails closed rather than silently dropping custom turn budgets.
+- `task_data.json` typed by [`task_data.py`](task_data.py). If any task's `task.yaml` sets `environment.max_turns`
+  different from 30, pass `--turn-limits-overlay <path>` to emit an `opencode_agent.task_max_policy_turns` override
+  (the preparer fails closed otherwise so custom turn budgets are never silently dropped).
 
 ## Training
 
@@ -64,12 +64,11 @@ Each prepared task writes a single `solve` step with:
 - **Grading evidence (`export_tool_outcomes_for_grading: true`):** populates `extra.nemo_gym.tool_outcomes` in
   `/logs/agent/trajectory.json` (recording `tool_outcomes_source: "harness"` in `grade_meta.json`; if disabled,
   `judge_claweval.py` falls back to treating tool results as settled-OK and records `tool_outcomes_source: "absent"`).
-- **OpenCode 1.19.6 turn, image-cap, and permission config:** `opencode_config.agent.build.steps: 30` (OpenCode's soft
-  step limit), `compaction: { auto: false, prune: false }`, multimodal image attachment caps (`max_width: 1280`,
+- **OpenCode 1.19.6 turn, image-cap, and permission config:** `max_policy_turns: 30` (hard refusal via
+  `turn_limit.mjs`), `compaction: { auto: false, prune: false }`, multimodal image attachment caps (`max_width: 1280`,
   `max_height: 1280`, `max_base64_bytes: 300000`, overridable via `claweval_image_max_width` /
   `claweval_image_max_height` / `claweval_image_max_base64_bytes`), explicit permission overrides replacing the default
-  bash/skill restriction
-  profile, and shared `claweval_concurrency` scaling both Harbor and OpenCode together.
+  bash/skill restriction profile, and shared `claweval_concurrency` scaling both Harbor and OpenCode together.
 
 Materialize the Harbor rows and run config once, restore manifest order (or apply an upsampling order spec such as
 `upsample_spec.json` via `--order-json`) if training with `data.shuffle: false`, and list the configs in NeMo RL:
@@ -101,6 +100,7 @@ env:
       - results/harbor/claweval_train/run_config_opencode_agent.yaml
       - environments/harbor/claweval_train/harbor_train.yaml
       # optional: sandbox provider overlay (e.g. OpenSandbox connection, egress policy, claweval_concurrency=128)
+      # optional: generated task_max_policy_turns overlay when tasks vary max_turns
 ```
 
 ### Deployment notes

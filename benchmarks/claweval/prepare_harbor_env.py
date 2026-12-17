@@ -729,6 +729,7 @@ def write_entry(
     verifier_fixtures: Literal["judged", "all", "none"] = "judged",
     network_mode: Literal["public", "no-network"] = "public",
     default_max_turns: int = DEFAULT_AGENT_BUDGET["max_turns"],
+    turn_limits_overlay: Path | None = None,
     allow_duplicate_rows: bool = False,
 ) -> Path:
     """Write ``packages`` into ``entry`` atomically beside ``entry.parent``, preserving committed entry files."""
@@ -774,11 +775,11 @@ def write_entry(
             judge_modes[pkg.get("judge_mode") or "configured"] += 1
             images_used[image or "dockerfile"] += 1
 
-        if task_max_turns:
+        if task_max_turns and turn_limits_overlay is None:
             raise ValueError(
                 f"{len(task_max_turns)} task(s) declare environment.max_turns != {default_max_turns} "
-                f"(e.g. {sorted(task_max_turns.items())[:3]}); per-task turn limits require "
-                "opencode_agent.task_max_policy_turns, which is unavailable on the unmodified base"
+                f"(e.g. {sorted(task_max_turns.items())[:3]}); pass --turn-limits-overlay PATH so those "
+                "per-task turn limits are not silently dropped"
             )
 
         (staging / TASK_ORDER_FILE).write_text(json.dumps(names, indent=2) + "\n", encoding="utf-8")
@@ -826,6 +827,20 @@ def write_entry(
     finally:
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
+
+    if turn_limits_overlay is not None:
+        turn_limits_overlay.parent.mkdir(parents=True, exist_ok=True)
+        overlay = {
+            "opencode_agent": {
+                "responses_api_agents": {
+                    "opencode_agent": {
+                        "max_policy_turns": default_max_turns,
+                        "task_max_policy_turns": dict(sorted(task_max_turns.items())),
+                    }
+                }
+            }
+        }
+        turn_limits_overlay.write_text(yaml.safe_dump(overlay, sort_keys=False), encoding="utf-8")
 
     return entry
 
@@ -904,6 +919,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         help=f"Target Harbor dataset entry directory (default: {ENTRY_DIR}).",
     )
     parser.add_argument(
+        "--turn-limits-overlay",
+        type=Path,
+        help="YAML file written with opencode_agent.task_max_policy_turns (required if any task sets max_turns != 30).",
+    )
+    parser.add_argument(
         "--allow-duplicate-rows",
         action="store_true",
         help=(
@@ -978,6 +998,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         image_map=image_map,
         verifier_fixtures=args.verifier_fixtures,
         network_mode=args.network_mode,
+        turn_limits_overlay=args.turn_limits_overlay,
         allow_duplicate_rows=args.allow_duplicate_rows,
     )
     print(output)

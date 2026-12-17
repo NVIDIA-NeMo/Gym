@@ -48,12 +48,9 @@ opencode_agent:
       context_window: ${oc.select:claweval_context_tokens,131072}
       max_output_tokens: ${oc.select:claweval_output_tokens,8192}
       opencode_version: 1.19.6
+      # Hard policy turn cap matching ClawEval's 30-turn budget (replaces agent.build.steps).
+      max_policy_turns: ${oc.select:claweval_max_turns,30}
       opencode_config:
-        # OpenCode's soft turn limit: on the step limit OpenCode appends MAX_STEPS_PROMPT asking for a final
-        # text response while still offering tools (not a hard refusal at the turn boundary).
-        agent:
-          build:
-            steps: ${oc.select:claweval_max_turns,30}
         # Cap multimodal image attachments (1280px longest side, 300 KB base64) so oversized screenshots
         # and PDF renders cannot exhaust the policy context window or blow up token capture payloads.
         attachment:

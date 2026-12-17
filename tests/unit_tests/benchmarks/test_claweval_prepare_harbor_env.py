@@ -128,7 +128,8 @@ def test_committed_entry_metadata_and_resolved_overlay_load_without_judge_key(mo
     agent_dict = merged["opencode_agent"]["responses_api_agents"]["opencode_agent"]
     assert _session_opencode_config_error(agent_dict["opencode_config"]) is None
     assert "tools" not in agent_dict["opencode_config"]
-    assert agent_dict["opencode_config"]["agent"] == {"build": {"steps": 30}}
+    assert "agent" not in agent_dict["opencode_config"]
+    assert agent_dict["max_policy_turns"] == 30
     assert agent_dict["opencode_config"]["compaction"] == {"auto": False, "prune": False}
     assert agent_dict["opencode_config"]["permission"] == {
         "*": "allow",
@@ -176,7 +177,7 @@ def test_prepare_from_rows_jsonl_preserves_order_images_and_separate_verifier(tm
         "W_web_1",
         category="multimodal_webpage",
         prompt="Recreate /workspace/fixtures/ref.png.",
-        max_turns=30,
+        max_turns=40,
         fixture_name="fixtures/ref.png",
     )
     vid_dir = _make_package(
@@ -249,6 +250,7 @@ def test_prepare_from_rows_jsonl_preserves_order_images_and_separate_verifier(tm
     )
 
     entry = tmp_path / "entry"
+    overlay_path = tmp_path / "turn_limits.yaml"
     main(
         [
             "--variant-root",
@@ -263,6 +265,8 @@ def test_prepare_from_rows_jsonl_preserves_order_images_and_separate_verifier(tm
             str(image_map_path),
             "--entry",
             str(entry),
+            "--turn-limits-overlay",
+            str(overlay_path),
         ]
     )
 
@@ -337,20 +341,21 @@ def test_prepare_from_rows_jsonl_preserves_order_images_and_separate_verifier(tm
             if f.is_file():
                 assert f.stat().st_nlink == 1
 
+    turn_overlay = yaml.safe_load(overlay_path.read_text(encoding="utf-8"))
+    assert turn_overlay["opencode_agent"]["responses_api_agents"]["opencode_agent"]["task_max_policy_turns"] == {
+        "W_web_1": 40
+    }
     assert web_dir.is_dir() and vid_dir.is_dir()
 
 
 def test_strict_row_validation_and_safety_guards(tmp_path: Path) -> None:
     claw_src = _make_claw_source(tmp_path)
-    pkg_dir_40 = _make_package(tmp_path / "root/v1", "T1", max_turns=40)
-    pkg_40 = read_package(pkg_dir_40, task_variant="v1")
+    pkg_dir = _make_package(tmp_path / "root/v1", "T1", max_turns=40)
+    pkg = read_package(pkg_dir, task_variant="v1")
 
-    # On unmodified base without task_max_policy_turns, custom max_turns != 30 fails closed.
-    with pytest.raises(ValueError, match="task_max_policy_turns"):
-        write_entry([pkg_40], tmp_path / "entry_fail", claw_eval_source=claw_src, default_image=IMG_DOC)
-
-    pkg_dir_30 = _make_package(tmp_path / "root/v1", "T2", max_turns=30)
-    pkg_30 = read_package(pkg_dir_30, task_variant="v1")
+    # Missing --turn-limits-overlay when a task has max_turns != 30 fails closed.
+    with pytest.raises(ValueError, match="--turn-limits-overlay"):
+        write_entry([pkg], tmp_path / "entry_fail", claw_eval_source=claw_src, default_image=IMG_DOC)
 
     # Refuses to wipe an unrelated non-empty directory.
     unrelated = tmp_path / "unrelated"
@@ -358,10 +363,11 @@ def test_strict_row_validation_and_safety_guards(tmp_path: Path) -> None:
     (unrelated / "keep.txt").write_text("important", encoding="utf-8")
     with pytest.raises(ValueError, match="Refusing to replace non-empty directory"):
         write_entry(
-            [pkg_30],
+            [pkg],
             unrelated,
             claw_eval_source=claw_src,
             default_image=IMG_DOC,
+            turn_limits_overlay=tmp_path / "turns.yaml",
         )
     assert (unrelated / "keep.txt").read_text(encoding="utf-8") == "important"
 
@@ -370,12 +376,12 @@ def test_strict_row_validation_and_safety_guards(tmp_path: Path) -> None:
     bad_rows.write_text(
         json.dumps(
             {
-                "responses_create_params": {"input": [{"role": "user", "content": pkg_40["prompt"]}]},
+                "responses_create_params": {"input": [{"role": "user", "content": pkg["prompt"]}]},
                 "verifier_metadata": {
                     "task_id": "T1",
                     "task_variant": "wrong_variant",
                     "family": "doc_extraction",
-                    "prompt_sha256": pkg_40["prompt_sha256"],
+                    "prompt_sha256": pkg["prompt_sha256"],
                 },
             }
         )
