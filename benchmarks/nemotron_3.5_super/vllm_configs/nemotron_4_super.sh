@@ -35,6 +35,11 @@ GYM_MODEL_PARAMS=(
 
 # Quantize experts on load; DWDP needs layerwise loading to select resident shards.
 # Keep prefix-checkpoint retention at 0.
+
+# TODO @bxyu-nvidia: Support
+# --mm-processor-kwargs '{"size":{"longest_edge":2048}}'
+# --hf-overrides '{"vision_config":{"image_size":2072}}'
+
 VLLM_COMMON_ARGS=(
     --trust-remote-code
     --dtype bfloat16
@@ -47,8 +52,6 @@ VLLM_COMMON_ARGS=(
     --reasoning-parser nemotron4
     --limit-mm-per-prompt "{\"image\":${VLLM_MAX_IMAGES_PER_PROMPT}}"
     # Match EFB's image resolution; 2072 covers 2048 rounded to the 28-pixel grid.
-    --mm-processor-kwargs '{"size":{"longest_edge":2048}}'
-    --hf-overrides '{"vision_config":{"image_size":2072}}'
     --no-disable-hybrid-kv-cache-manager
     --mamba-backend flashinfer
     --use-replayssm
