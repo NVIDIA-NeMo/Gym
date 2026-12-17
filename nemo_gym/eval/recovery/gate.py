@@ -36,8 +36,10 @@ from nemo_gym.core.failure_kinds import (
     JUDGE_FAILED,
     JUDGE_FAILURE_KINDS,
     JUDGE_UNPARSEABLE,
+    PROVIDER_CREATE_UNRECORDED,
     PROVIDER_CREDENTIALS_REJECTED,
     PROVIDER_QUOTA_EXHAUSTED,
+    PROVIDER_REQUEST_REJECTED,
     ROLLOUT_ALLOCATION_ENDED,
     SERVER_SPINUP_TIMEOUT,
     SERVER_START_FAILED,
@@ -80,6 +82,7 @@ from nemo_gym.eval.recovery.rows import (
     omission_summary,
 )
 from nemo_gym.eval.recovery.trials import (
+    CUTOFF_REASONS,
     UNVERIFIED_NOTE,
     _answer_fault,
     _count,
@@ -149,10 +152,19 @@ def gate_task_summary(
         # Deliberately unverified: there is no score to read, and that is no failure.
         score = None
         warnings.append(decision.reason)
+    elif decision.complete and states.get(IdentityState.EXCLUDED, 0) == decision.expected and decision.expected:
+        score = None
+        warnings.append("no accuracy metric: every retained rollout was excluded by benchmark policy")
     elif score is None or not math.isfinite(score):
         # An incomplete run has no score to read yet, whatever score options were passed: say that, not the options.
         settled = sum(
-            states.get(state, 0) for state in (IdentityState.SCORED, IdentityState.MODEL_FINAL, IdentityState.OMITTED)
+            states.get(state, 0)
+            for state in (
+                IdentityState.SCORED,
+                IdentityState.MODEL_FINAL,
+                IdentityState.OMITTED,
+                IdentityState.EXCLUDED,
+            )
         )
         errors.append(
             "score unavailable: no requested metric was read (pass --score-key, and --score-agent or "
@@ -191,6 +203,8 @@ def gate_task_summary(
     if states.get(IdentityState.OMITTED):
         # Complete by the stage's own policy: stated, never folded into the scored or failed counts.
         warnings.append(omission_summary(decision.evidence))
+    if states.get(IdentityState.EXCLUDED):
+        warnings.append(f"{states[IdentityState.EXCLUDED]} retained rollouts excluded by benchmark policy")
     if decision.scheduler_live:
         status = "RUNNING"
     elif decision.action in (RecoveryAction.RESUBMIT, RecoveryAction.REVERIFY, RecoveryAction.FRESH_RESTART):
@@ -207,6 +221,7 @@ def gate_task_summary(
         + states.get(IdentityState.MODEL_FINAL, 0)
         - len(unscored),
         "omitted_samples": states.get(IdentityState.OMITTED, 0),
+        "excluded_samples": states.get(IdentityState.EXCLUDED, 0),
         "score": score,
         "errors": errors,
         "warnings": warnings,
@@ -575,13 +590,28 @@ def trial_verdict(
     without a valid verdict is an evaluation-side fault. Otherwise the run is UNVERIFIED: a judge, verifier or harness
     error scored as a zero in the main output carries no failure record and cannot be ruled out, so the known count is
     a lower bound. That withholds a pass, never fails health. The denominator is the full materialized inventory less
-    accepted omissions. A run that is not complete has unaccounted trials, so the gate is not evaluated.
+    accepted omissions and benchmark exclusions. A run that is not complete has unaccounted trials, so the gate is not evaluated.
 
     The report is ``status`` (PASS, FAIL or UNVERIFIED), the evaluation-side rate, ``exact`` and the fault counts.
     """
     decision = _health_view(decision)
     # A row an accepted partial stage omitted is no trial: it is neither in the numerator nor the denominator.
     trials = trial_population(decision)
+    if decision.complete and decision.expected and decision.counts.get(IdentityState.EXCLUDED, 0) == decision.expected:
+        empty = {"count": 0, "fraction": 0.0, "kinds": {}}
+        return (
+            True,
+            "trial: all retained results explicitly excluded by benchmark policy; no grading required",
+            {
+                "status": "PASS",
+                "evaluation_failure_rate": 0.0,
+                "exact": True,
+                "trials": 0,
+                "evaluation": empty | {"server": 0, "server_kinds": {}},
+                "model": dict(empty),
+                "unknown": dict(empty),
+            },
+        )
     if not decision.complete or trials <= 0:
         return None, f"trial: not evaluated, the run is not complete ({dict(decision.counts)})", None
     classification = _health_classification(
@@ -865,11 +895,13 @@ def failure_facts(decision: RecoveryDecision, collected: CollectedEvidence | Non
     return {
         "expected": population,
         "omitted": decision.counts.get(IdentityState.OMITTED, 0),
+        "excluded": decision.counts.get(IdentityState.EXCLUDED, 0),
         "response_failures": family(responses, RESPONSE_FAILURE_CAUSES),
         "trial_failures": family(causes, TRIAL_FAILURE_CAUSES),
         "metric_coverage": metric_coverage(decision, collected),
         "output_budget_refits": output_budget_refits(decision, collected),
         "repetition_stops": repetition_stops(decision, collected),
+        "length_cutoffs": length_cutoffs(decision, collected),
         "agent_adaptations": agent_adaptations(decision, collected),
     }
 
@@ -954,6 +986,33 @@ def repetition_stops(decision: RecoveryDecision, collected: CollectedEvidence | 
     return {"count": count, "rows": rows}
 
 
+def length_cutoffs(decision: RecoveryDecision, collected: CollectedEvidence | None) -> dict[str, int]:
+    """How many of the policy's model calls in the rows that decide the scored trials ended on a length cutoff, and in
+    how many of those rows: a ``length`` finish reason, or its ``max_output_tokens`` and ``max_tokens`` spellings, as
+    the evidence collector records each call.
+
+    A fact, never a failure: the model server returned the shortened answer and the rollout carried on from it, so
+    a run that lost output to the context window or the output budget does not read as clean. The finish reason does
+    not tell the two limits apart. A call a verifier owns (a judge's, also when it shares the policy's server) or
+    another model's call is not counted, nor is an attempt a later one superseded.
+    """
+    count = rows = 0
+    for row in _deciding_rows(decision, collected):
+        observed = row.get("ng_trial_observations")
+        calls = observed.get("model_calls") if isinstance(observed, dict) else None
+        cuts = sum(
+            isinstance(call, dict)
+            and isinstance(call.get("response_metadata"), dict)
+            and call["response_metadata"].get("finish_reason") in CUTOFF_REASONS
+            and _policy_call(row, call)
+            and not _verifier_owned(row, call)
+            for call in calls or []
+        )
+        count += cuts
+        rows += cuts > 0
+    return {"count": count, "rows": rows}
+
+
 def agent_adaptations(decision: RecoveryDecision, collected: CollectedEvidence | None) -> dict[str, dict[str, int]]:
     """The scored rollouts' own ``agent_adaptations`` counts, summed by name: ``{name: {"count": total, "rows": N}}``,
     ``rows`` being the rollouts with a nonzero count. An agent records what it adapted on its own before a result,
@@ -984,7 +1043,7 @@ def metric_coverage(decision: RecoveryDecision, collected: CollectedEvidence | N
     read from the saved rows (``saved_rows``): the scored results and the failures their producer marked as counted
     zeros, which is what collection hands the metrics unless it counts more by configuration. A failure the benchmark
     leaves out of its metric, such as an agent deadline that kept its answer, is a trial the metric did not cover.
-    The denominator is the trial gate's: every expected trial, less the rows an accepted partial stage omitted.
+    The denominator is the trial gate's: every expected trial, less accepted omissions and benchmark exclusions.
     """
     decision = _health_view(decision)
     from nemo_gym.rollouts.rollout_collection import is_non_superseding_rollout_row
@@ -1036,6 +1095,9 @@ def health_verdict(evaluation: dict[str, Any] | None, facts: dict[str, Any] | No
         text += (
             f"; repetition stops: {stops['count']} policy calls in {stops['rows']} trials (model, scored as answered)"
         )
+    cuts = facts.get("length_cutoffs")
+    if cuts and cuts["count"]:
+        text += f"; length cutoffs: {cuts['count']} policy calls in {cuts['rows']} trials"
     coverage = facts.get("metric_coverage")
     if coverage is not None:
         text += f"; {coverage.get('name') or 'metric'} over {coverage['trials']} of {coverage['expected']} trials"
@@ -1379,6 +1441,7 @@ _NO_KNOWN_COMMAND = "read the stop reason; no recovery command is known for it"
 # The fix each typed stop needs before the recovery, as Gym's own stop texts give it, and the options it adds to it.
 _TYPED_REMEDIES: dict[str, tuple[str, tuple[str, ...]]] = {
     PROVIDER_CREDENTIALS_REJECTED: ("fix the credentials, then run", ()),
+    PROVIDER_REQUEST_REJECTED: ("fix the sandbox request (for example its network policy), then run", ()),
     DRIVER_INSTALL_FAILED: (
         "fix the driver install (the ref, the network or the image; logs/driver-<job id>.log has the installer's "
         "output), then run",
@@ -1390,11 +1453,18 @@ _TYPED_REMEDIES: dict[str, tuple[str, tuple[str, ...]]] = {
         ("--server-spinup-timeout-seconds N --spinup-timeout-reason TEXT",),
     ),
     PROVIDER_QUOTA_EXHAUSTED: ("wait until the grading provider's quota resets, then run", ()),
+    PROVIDER_CREATE_UNRECORDED: ("fix the sandbox deployment, then run", ()),
 }
 
 
 # The typed stops a fresh restart repeats until their fix is made.
-_RESTART_FIXES = (PROVIDER_CREDENTIALS_REJECTED, DRIVER_INSTALL_FAILED, ENVIRONMENT_PREPARE_FAILED)
+_RESTART_FIXES = (
+    PROVIDER_CREDENTIALS_REJECTED,
+    PROVIDER_REQUEST_REJECTED,
+    DRIVER_INSTALL_FAILED,
+    ENVIRONMENT_PREPARE_FAILED,
+    PROVIDER_CREATE_UNRECORDED,
+)
 
 
 # The typed stops whose own text says a recovery cannot continue the saved run as it is.

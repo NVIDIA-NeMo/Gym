@@ -10,9 +10,10 @@ from itertools import count
 from pathlib import Path
 
 import jsonschema
-from aiohttp import ClientError, ClientTimeout
+from aiohttp import ClientConnectorError, ClientError, ClientTimeout, ConnectionTimeoutError
 
 from nemo_gym.client import request
+from nemo_gym.core import JUDGE_FAILED
 
 from .delivery import POLICIES, PROTOCOL, canonical_bytes, canonical_hash
 from .prepare import private_directory, records, write_private_bytes
@@ -40,6 +41,12 @@ DISABLED_FEATURES = (
     "apps",
     "plugins",
 )
+
+
+class DeferredJudgeError(RuntimeError):
+    """A receipted transport failure can be retried from the saved policy answer."""
+
+    failure_kind = JUDGE_FAILED
 
 
 def judge_settings(profile: str) -> dict[str, str]:
@@ -93,6 +100,19 @@ async def check_judge_access(profile: str) -> None:
         models = json.loads(await response.read())["data"]
     if not any(model.get("id") == HUB_MODEL for model in models):
         raise ValueError("The configured Inference Hub credential cannot access GPT-6.2 Sol")
+
+
+def _spent_quota(status: int | None, attempt: Path) -> bool:
+    if status not in {422, 429}:
+        return False
+    try:
+        body = json.loads((attempt / "hub-response.json").read_bytes())
+    except (ValueError, FileNotFoundError):
+        return False
+    error = body.get("error") if isinstance(body, dict) else None
+    return isinstance(error, dict) and any(
+        error.get(key) in ("budget_exceeded", "insufficient_quota") for key in ("code", "type")
+    )
 
 
 async def _hub_review(prompt: str, schema: dict, attempt: Path) -> dict:
@@ -257,7 +277,7 @@ async def assess(
         status_path = attempt / "http-status"
         recovering = False
         if requests >= MAX_REQUESTS_PER_INVOCATION:
-            raise RuntimeError("Judge request retry budget reached. Resume to grade the saved policy response.")
+            raise DeferredJudgeError("Judge request retry budget reached. Resume to grade the saved policy response.")
         try:
             attempt.mkdir(mode=0o700)
         except FileExistsError:
@@ -267,9 +287,13 @@ async def assess(
             if json.loads(saved.read_bytes()) != binding:
                 raise ValueError("Existing judge attempt has a different input binding")
             status = int(status_path.read_text()) if status_path.is_file() else None
+            if _spent_quota(status, attempt):
+                continue
             if status is not None and 300 <= status < 500 and status not in HUB_RETRYABLE_CLIENT_ERRORS:
                 result = {"binding": binding, "grade": None, "status": "judge_rejected_request", "attempt": number}
                 break
+            if (attempt / "not-dispatched").exists():
+                continue
             if (attempt / "technical-failure").exists() or (status is not None and status != 200):
                 if status is None or 200 <= status < 300:
                     reviews += 1
@@ -288,6 +312,11 @@ async def assess(
             elif profile == INFERENCE_HUB_PROFILE:
                 try:
                     response = await _hub_review(prompt, schema, attempt)
+                except (ClientConnectorError, ConnectionTimeoutError) as error:
+                    (attempt / "not-dispatched").touch()
+                    raise DeferredJudgeError(
+                        "Judge connection failed before dispatch. Resume the saved answer."
+                    ) from error
                 except (ClientError, TimeoutError):
                     return {"binding": binding, "grade": None, "status": "interrupted_assessment"}
                 write_private_bytes(response_path, canonical_bytes(response) + b"\n")
@@ -300,6 +329,8 @@ async def assess(
             (attempt / "technical-failure").touch(exist_ok=False)
             if status_path.is_file():
                 status = int(status_path.read_text())
+                if _spent_quota(status, attempt):
+                    raise RuntimeError("Inference Hub judge quota exhausted. Resume when quota is available.")
                 if status in HUB_ACCESS_ERRORS:
                     raise RuntimeError(
                         "Inference Hub denied judge access. Verify the credential and model access, then resume."
@@ -307,7 +338,9 @@ async def assess(
                 if 300 <= status < 500 and status not in HUB_RETRYABLE_CLIENT_ERRORS:
                     result = {"binding": binding, "grade": None, "status": "judge_rejected_request", "attempt": number}
                     break
-                if status == 429 and requests < MAX_REQUESTS_PER_INVOCATION:
+                if status == 429:
+                    if requests >= MAX_REQUESTS_PER_INVOCATION:
+                        raise RuntimeError("Inference Hub rate limit persisted. Resume when quota is available.")
                     await asyncio.sleep(65)
                 if 200 <= status < 300:
                     reviews += 1

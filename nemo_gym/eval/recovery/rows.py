@@ -50,6 +50,7 @@ from nemo_gym.agents.agent_outcome import (
     OutcomeAction,
 )
 from nemo_gym.artifacts.run_artifacts import ACCEPTED_STAGE_OMISSION, accepted_stage_omission
+from nemo_gym.core.evaluation_exclusion import accepted_evaluation_exclusion
 from nemo_gym.core.failure_kinds import (
     AGENT_TIMEOUT_INFRASTRUCTURE,
     ENVIRONMENT_PROTOCOL_VIOLATION,
@@ -114,6 +115,17 @@ from nemo_gym.eval.recovery.policy import (
     _sidecar_action,
 )
 from nemo_gym.rollouts.rollout_recovery import failure_stage as _policy_stage
+from nemo_gym.rollouts.rollout_recovery import matches_failure_class
+
+
+def _judge_failure_row(row: Mapping[str, Any]) -> bool:
+    """Whether a saved row is a judge failure that recovery re-judges from its saved answer.
+
+    Collection saves a failsafe row whose judge failure names its own kind (``judge_unparseable``, or a provider stop)
+    under that kind and keeps the producer's ``judge_failed`` as its legacy class. ``gym eval reverify
+    --judge-failed-only`` selects both names, so recovery plans for the rows that the re-judge selects.
+    """
+    return matches_failure_class(row, {JUDGE_FAILED})
 
 
 def decide_recovery(
@@ -205,6 +217,9 @@ def decide_recovery(
     # completion pass grades it again.
     saved_results: set[Identity] = set()
     for identity in sorted(expected_set):
+        if identity in result_rows and (exclusion := accepted_evaluation_exclusion(result_rows[identity])):
+            evidence.append(IdentityEvidence(identity=identity, state=IdentityState.EXCLUDED, reason=exclusion.reason))
+            continue
         if identity in result_rows:
             row = result_rows[identity]
             if row.get("_ng_omitted_rollout") is True:
@@ -216,7 +231,7 @@ def decide_recovery(
                     )
                 )
                 continue
-            judge = row.get(FAILURE_CLASS) == JUDGE_FAILED
+            judge = _judge_failure_row(row)
             if (
                 not judge
                 and identity in managed
@@ -472,7 +487,7 @@ def decide_recovery(
         )
         spent = fact.attempts if fact else len(rows)
         quota_wait = False
-        if last.get(FAILURE_CLASS) == JUDGE_FAILED:
+        if _judge_failure_row(last):
             # A judge that failed is re-judged from the saved answer, never by running the policy again.
             state = _judge_state(last, policy)
             quota_wait = state == IdentityState.TERMINAL and last.get("failure_kind") == PROVIDER_QUOTA_EXHAUSTED
@@ -757,6 +772,12 @@ def decide_recovery(
                 f"{counts[IdentityState.SKIPPED]} result(s) not graded by configuration ({JUDGE_SKIPPED}); "
                 f"nothing is re-judged or rerun{': ' + reasons[0] if reasons else ''}",
             )
+        if counts.get(IdentityState.EXCLUDED):
+            return decision(
+                RecoveryAction.NOOP,
+                f"every identity is settled; {counts[IdentityState.EXCLUDED]} retained result(s) "
+                "excluded by benchmark policy, with no automatic re-judgment or rerun",
+            )
         if counts.get(IdentityState.OMITTED):
             return decision(
                 RecoveryAction.NOOP,
@@ -769,7 +790,10 @@ def decide_recovery(
     reverify_first = sorted(by_state.get(IdentityState.JUDGE_RECOVERABLE.value, []))
     if budget.live_job is None or budget.max_infra_retries is None or budget.infra_retries_used is None:
         return decision(RecoveryAction.STOP, UNKNOWN_BUDGET_REASON, accounting_unknown="budget")
-    segment = planned_missing_continuation and bool(managed_selection) and not counts.get(IdentityState.RETRYABLE)
+    # A scheduler cut that left never-started work is a planned segment, whatever else the resumed run retries: the
+    # retryable rows ride along and each spends its own attempt cap. Without untouched work a cut only retries
+    # failed attempts, which still consume an infra retry.
+    segment = planned_missing_continuation and bool(managed_selection) and bool(counts.get(IdentityState.MISSING))
     if not segment and budget.infra_retries_used >= budget.max_infra_retries:
         # A chain stops once less than a minute of its walltime remains, so name that budget too when it is spent.
         walltime_spent = (

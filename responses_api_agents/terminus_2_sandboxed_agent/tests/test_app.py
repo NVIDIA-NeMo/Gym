@@ -12,7 +12,13 @@ import pytest
 from fastapi import HTTPException
 
 import nemo_gym.client.http_client
-from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, AgentCloseSessionRequest, AgentOutcome, AgentSeedSessionRequest
+from nemo_gym.agents import (
+    AGENT_OUTCOME_METADATA_KEY,
+    AgentCloseSessionRequest,
+    AgentOutcome,
+    AgentSeedSessionRequest,
+    check_agent_seed_rejected,
+)
 from nemo_gym.client import GlobalAIOHTTPAsyncClientConfig, ServerClient
 from nemo_gym.config import ModelServerRef, ResourcesServerRef
 from nemo_gym.core import (
@@ -699,12 +705,21 @@ def _native_config() -> Terminus2AgentConfig:
     )
 
 
-def _seed_body(*, session="ag-1", rollout="r1", with_sandbox=True) -> dict:
+def _mcp_grant(name: str, *, required: bool) -> dict:
+    return {
+        "kind": "mcp",
+        "name": name,
+        "required": required,
+        "connection": {"transport": "streamable_http", "url": f"http://{name}:8000/mcp"},
+    }
+
+
+def _seed_body(*, session="ag-1", rollout="r1", with_sandbox=True, tool_accesses=()) -> dict:
     body = {
         "agent_session_id": session,
         "episode_id": {"rollout_id": rollout, "attempt": 0},
         "task_id": {"taskset": "tb", "task_id": "path-tracing"},
-        "tool_accesses": [],
+        "tool_accesses": list(tool_accesses),
     }
     if with_sandbox:
         body["sandbox_access"] = {
@@ -902,6 +917,30 @@ class TestNativeSessions:
         _, client, _, _ = self._client(monkeypatch)
         assert client.post("/v1/agent_sessions", json=_seed_body(with_sandbox=False)).status_code == 422
 
+    def test_seed_refuses_a_required_tool_grant_it_cannot_use(self, monkeypatch, caplog):
+        """Terminus 2 drives only its terminal. The Harbor environment server grants a task's MCP servers as
+        required, so a seed that took them would run the task without its tools: it is refused, terminally, before
+        the sandbox is touched, naming every required grant."""
+        agent, client, _, connect = self._client(monkeypatch)
+        grants = [
+            _mcp_grant("web", required=False),
+            _mcp_grant("b-server", required=True),
+            _mcp_grant("a-server", required=True),
+        ]
+
+        with caplog.at_level(logging.WARNING, logger="nemo_gym.agents.base_responses_api_agent"):
+            response = client.post("/v1/agent_sessions", json=_seed_body(tool_accesses=grants))
+
+        detail = (
+            "Terminus 2 sessions drive only their terminal and cannot use required tool grants: a-server, b-server"
+        )
+        assert response.status_code == 422
+        assert response.json()["detail"] == detail
+        # Logged as an agent seed rejection, which only AgentSeedRejectedError is.
+        assert f"Refused agent session seed ag-1: {detail}" in caplog.text
+        connect.assert_not_awaited()
+        assert "ag-1" not in agent._session_records
+
     def test_responses_uses_the_session_sandbox(self, monkeypatch):
         from unittest.mock import AsyncMock
 
@@ -944,6 +983,30 @@ class TestNativeSessions:
         sandbox.disconnect.assert_awaited_once()
         assert not hasattr(sandbox, "stop") or not getattr(sandbox.stop, "await_count", 0)
         assert client.post("/v1/agent_sessions", json=_seed_body()).status_code == 409
+
+    @pytest.mark.parametrize("required", [True, False])
+    @pytest.mark.parametrize("configured", [True, False])
+    @pytest.mark.parametrize("kind", ["mcp", "direct_http"])
+    def test_required_tool_grants_refused_before_connecting(self, monkeypatch, required, configured, kind):
+        # Terminus 2 drives only its tmux terminal, so a required grant would run the task without its tool.
+        agent, client, sandbox, connect = self._client(monkeypatch)
+        body = _seed_body()
+        access = {"name": "gdpval_finish", "required": required, "kind": kind}
+        if kind == "mcp":
+            access["connection"] = {"transport": "streamable_http", "url": "http://resources/mcp"}
+        else:
+            access["base_url"] = "http://resources"
+        body["tool_accesses"] = [access]
+        if configured:
+            agent.config.tool_accesses = AgentSeedSessionRequest.model_validate(body).tool_accesses
+            body["tool_accesses"] = []
+        if required:
+            detail = check_agent_seed_rejected(client.app, AgentSeedSessionRequest.model_validate(body))
+            assert "gdpval_finish" in detail
+            connect.assert_not_awaited()
+        else:
+            assert client.post("/v1/agent_sessions", json=body).status_code == 200
+            connect.assert_awaited_once()
 
 
 class TestSessionActivation:

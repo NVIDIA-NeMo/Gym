@@ -30,6 +30,8 @@ policy_model:
       model: ${policy_model_name}
       uses_reasoning_parser: true
       uses_interleaved_reasoning: true
+      # Historical assistant text must reach the endpoint byte-for-byte.
+      preserve_reasoning_in_assistant_content: true
       upstream_chat_stream: true
       upstream_chat_capture_dir: ${oc.env:NON_AGENTIC_IF_CAPTURE_DIR,${oc.env:HOME}/.cache/nemo-gym/non_agentic_if/captures}
       return_token_id_information: true

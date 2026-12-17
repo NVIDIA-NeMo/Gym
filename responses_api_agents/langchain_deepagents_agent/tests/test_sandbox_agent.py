@@ -10,7 +10,7 @@ import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from typing import ClassVar
+from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -120,6 +120,27 @@ def test_a_seed_the_agent_cannot_serve_is_refused(seed, reason):
     assert check_agent_seed_rejected(_agent().setup_webserver(), seed) == reason
 
 
+@pytest.mark.parametrize(
+    ("env", "rejected"),
+    [
+        ({"NEMO_GYM_SUPERVISOR": "supervisor-value"}, ["NEMO_GYM_SUPERVISOR"]),
+        ({"TASK_VAR": "from-the-owner", "BAD-NAME": "task-value"}, ["BAD-NAME"]),
+        ({"TASK_TOKEN": "secret\0token"}, ["TASK_TOKEN"]),
+    ],
+    ids=["nemo_gym", "invalid_name", "nul_value"],
+)
+def test_a_sandbox_access_env_entry_that_no_command_can_be_given_is_refused(monkeypatch, env, rejected):
+    # No provider is configured here, so a seed that passes the check of the entries is refused for that reason.
+    monkeypatch.setattr(app, "get_global_config_dict", lambda: {})
+
+    detail = check_agent_seed_rejected(_agent().setup_webserver(), _seed(sandbox_access=_access(env=env)))
+
+    # The refusal names only the rejected entries, and no part of a value.
+    assert detail.startswith("Sandboxed DeepAgents does not accept these SandboxAccess.env entries: ")
+    assert detail.endswith(f": {rejected}")
+    assert not any(part in detail for value in env.values() for part in value.split("\0"))
+
+
 def test_a_loopback_model_url_is_refused_for_a_remote_sandbox(monkeypatch):
     monkeypatch.setattr(app, "get_global_config_dict", lambda: {"lender": {"opensandbox": {}}})
     monkeypatch.setattr(
@@ -227,9 +248,9 @@ async def test_a_failed_runtime_install_releases_the_lent_sandbox(lent_sandbox, 
     monkeypatch.setattr(SandboxPythonRuntime, "install", AsyncMock(side_effect=RuntimeError("no wheel")))
     disconnected, disconnect = [], AsyncSandbox.disconnect
 
-    async def recorded_disconnect(sandbox: AsyncSandbox) -> None:
+    async def recorded_disconnect(sandbox: AsyncSandbox, **kwargs: Any) -> None:
         disconnected.append(sandbox.sandbox_id)
-        await disconnect(sandbox)
+        await disconnect(sandbox, **kwargs)
 
     monkeypatch.setattr(AsyncSandbox, "disconnect", recorded_disconnect)
 

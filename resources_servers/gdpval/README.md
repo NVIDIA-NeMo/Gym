@@ -36,6 +36,23 @@ The server serves the agent's task tools as `POST` routes. `finish` and `abandon
 agent ended the task. `web_search` searches with Tavily and `fetch_web_page` extracts a page as markdown.
 Set `tavily_api_key` (the shipped configs read `TAVILY_API_KEY`).
 
+GDPval's gold deliverables and many models' submissions are public, so an agent with web access can find the
+task and copy its answer (seen with Kimi K2.6 on task `11dcc268`, which found other submissions on Hugging Face).
+`web_search` and `fetch_web_page` therefore refuse queries and URLs that match `blocked_web_patterns`
+(by default the benchmark's name in any spelling and `deliverable_files`) or contain the current task id, and
+drop matching search results. Redirects are checked too.
+
+They also refuse whole sites listed in `search_exclusions.json`, which has the format of
+`benchmarks/hle/search_exclusions.json` (`domain` and `url_substring` rules): by default Hugging Face (`huggingface.co`,
+`hf.co`) and the sites that host GDPval submissions. These domains are also sent to Tavily as `exclude_domains`, so a
+search still returns its full set of results. Set `web_exclusions_fpath` to use another file. The rest of the web stays
+open, because the tasks need it for regulations, statistics and product documentation.
+
+This does not cover the sandbox: commands the agent runs there still reach the open internet, which is how
+that agent downloaded the files once it had found them. GDPVal applies no egress rule of its own (see
+[Sandbox network and sidecars](#sandbox-network-and-sidecars)), so block these hosts at the sandbox's network layer
+where the result must be trusted.
+
 ## Sandbox image
 
 Each task runs in its own sandbox, started from `sandbox_config.image` through the provider named by
@@ -56,6 +73,35 @@ architecture your sandboxes run on; an arm64 build leaves out the pins in
 `containers/gdpval_aa_v2_arm64_exclusions.txt`. For a private registry, also set
 `sandbox_config.provider_options.image_auth: {username: ..., password: ...}`, and select the architecture with
 `sandbox_config.provider_options.platform: {os: linux, arch: arm64}` when it is not the provider's default.
+
+## Sandbox network and sidecars
+
+`sandbox_config.network` is the task sandbox's egress. The shipped config leaves it unset, so the task sandbox keeps
+the provider's default egress or the `network_policy` of `sandbox_config.provider_options`. The agent calls the task
+tools from the sandbox, and the model server too unless a model sidecar serves it. GDPVal starts its sandboxes itself,
+so startup refuses a restricted rule here.
+
+`sandbox_config.sidecars` lists containers started with each task sandbox, as `SandboxSidecarSpec` mappings. An agent
+that borrows the sandbox and serves the model from a sidecar, such as Stirrup with `model_sidecar`, needs it declared
+here with the same name, image and port:
+
+```yaml
+gdpval_resources_server:
+  resources_servers:
+    gdpval:
+      sandbox_config:
+        sidecars:
+          - {name: gym-model, image: <image>, ports: [19001], resources: {cpu: 1, memory_mib: 2048}}
+gdpval_stirrup_agent:
+  responses_api_agents:
+    stirrup_agent:
+      model_sidecar: {image: <image>, upstream_base_url: <model endpoint the task sandbox reaches>}
+```
+
+The [model server sidecar](../../fern/versions/latest/pages/infrastructure/sandbox/index.mdx#model-server-sidecar)
+requirements and the
+[OpenSandbox sidecar requirements](../../fern/versions/latest/pages/infrastructure/sandbox/opensandbox.mdx#sidecars)
+cover the provider and network settings it needs, such as OpenSandbox's `networking.enabled`.
 
 ## Office to PDF conversion
 
@@ -132,6 +178,24 @@ libreoffice_command: [docker, run, --rm, --init, --user, "<uid>:<gid>", -v, /pat
                       libreoffice-image, timeout, -k, "5", "100", libreoffice]
 ```
 
+## Judge transport preflight
+
+Each `judge_panel` member declares its own transport limits (`media_mode`, `max_native_pdf_*`,
+`max_image_base64_bytes`, `max_total_image_base64_bytes`, `max_serialized_request_bytes`,
+`max_video_files`, `raster_dpi_tiers`). Both comparison and visual rubric mode check the request
+against the sampled member's limits before sending it.
+
+- Comparison mode tries each DPI tier and excludes a member when nothing fits.
+- Rubric mode does the same for the sampled member, then cuts pages per file at the lowest tier
+  (the judge sees `[truncated: rendered N of M pages]`), then samples another member that fits,
+  deterministically from the task's seeded RNG. If no member fits, the row fails as a permanent
+  judge error ("fits no judge").
+
+A rubric request that already fits is sent exactly as before. When a rubric request was
+downscaled, cut or moved to another member, the `judge_response` carries a `judge_transport`
+record with the member, DPI, whether pages were cut, the members it was re-sampled from and the
+reasons they were rejected.
+
 ## Judge failure telemetry
 
 Comparison judging can optionally write structured request and failure metadata:
@@ -152,4 +216,38 @@ Summarize one file or a directory of process-local files with:
 
 ```bash
 python -m resources_servers.gdpval.judge_telemetry /path/to/run/judge_telemetry
+```
+
+## Judge token usage and cost
+
+Comparison mode records the token usage of every judge response, including
+invalid responses that are retried and the responses of a matchup that fails
+afterwards, since the API bills them too. Each verify response carries
+`judge_response.judge_usage` with per-judge (`per_judge`) and total (`total`)
+`calls`, `input_tokens`, `cached_input_tokens`, `output_tokens` and
+`reasoning_tokens`. `token_usage_calls` counts the responses that reported
+both their input and their output tokens: when it is below `calls`, the token
+totals are incomplete. The aggregate metrics sum them over the evaluation as
+`comparison/judge_usage/per_judge/<judge>/<field>` and
+`comparison/judge_usage/total/<field>`.
+
+Cost is recorded two ways:
+
+- `reported_cost_usd`: the cost the endpoint reports per response, from
+  `usage.cost` in the body (e.g. OpenRouter) or the `x-litellm-response-cost`
+  header (LiteLLM proxies; a Gym model server in between copies the header
+  into `usage.cost`). `reported_cost_calls` counts the responses that reported
+  one, so compare it with `calls` before trusting the sum.
+- `estimated_cost_usd`: tokens priced at the rates set on a panel member. It is
+  present only when the member sets both an input and an output price and
+  every one of its responses reported its tokens; the total and the aggregate
+  metrics include it only when that holds for every judge involved.
+
+```yaml
+judge_panel:
+  - name: gpt-5.5
+    model: openai/gpt-5.5
+    input_usd_per_mtok: 5.0
+    cached_input_usd_per_mtok: 0.5  # defaults to the input price
+    output_usd_per_mtok: 30.0
 ```

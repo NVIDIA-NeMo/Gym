@@ -5,6 +5,7 @@
 import ast
 import asyncio
 import json
+import math
 import os
 import signal
 import subprocess
@@ -20,9 +21,25 @@ from stirrup.clients.utils import to_openai_tools
 from responses_api_agents.stirrup_agent import nemo_agent as runner_agent
 from responses_api_agents.stirrup_agent import sandbox_runner
 from responses_api_agents.stirrup_agent.nemo_agent import NeMoAgent
-from responses_api_agents.stirrup_agent.sandbox import HARNESS_FILES
-from responses_api_agents.stirrup_agent.sandbox_runner import LocalShell, Observer, main, remote_tool, run
-from responses_api_agents.stirrup_agent.tests.fakes import _TOOLS, _call, _ModelServer, _Resources, _resources_app
+from responses_api_agents.stirrup_agent.sandbox import HARNESS_FILES, _stopped_without_output
+from responses_api_agents.stirrup_agent.sandbox_runner import (
+    InvocationStatus,
+    LocalShell,
+    Observer,
+    main,
+    remote_tool,
+    run,
+)
+from responses_api_agents.stirrup_agent.tests.fakes import (
+    _TOOLS,
+    _call,
+    _exa_app,
+    _malformed_exa_app,
+    _ModelServer,
+    _Resources,
+    _resources_app,
+)
+from responses_api_agents.stirrup_agent.web_tools import WebToolsSettings
 
 
 @pytest.fixture(autouse=True)
@@ -126,6 +143,53 @@ def test_the_run_reports_its_model_calls_and_tool_executions(tmp_path, resources
     assert counts == [(10, 5, 15)] * 4
 
 
+@pytest.mark.parametrize("cutoff", [0.7, None])
+def test_the_summarization_cutoff_reaches_stirrup(tmp_path, resources, monkeypatch, cutoff):
+    """Training keeps one unbroken history: a cutoff of None never summarizes."""
+    seen = {}
+    init = NeMoAgent.__init__
+
+    def record(self, **kwargs):
+        seen.update(kwargs)
+        init(self, **kwargs)
+
+    monkeypatch.setattr(NeMoAgent, "__init__", record)
+    workdir = tmp_path / "root"
+    workdir.mkdir()
+    model = _ModelServer([_call("finish", json.dumps({"reason": "done", "paths": []}))])
+    payload = _payload(model.base_url, resources.base_url, workdir)
+    payload["context_summarization_cutoff"] = cutoff
+    try:
+        asyncio.run(run(payload, tmp_path, Observer()))
+    finally:
+        model.close()
+
+    assert seen["context_summarization_cutoff"] == (math.inf if cutoff is None else cutoff)
+
+
+@pytest.mark.parametrize("strip", [True, False])
+def test_an_assistant_turn_goes_back_to_the_model_as_written_unless_stripping_is_on(tmp_path, resources, strip):
+    """Training on recorded tokens needs each call to continue the previous one as the model wrote it; by default an
+    unparsed tool-call block is removed from the history sent back."""
+    workdir = tmp_path / "root"
+    workdir.mkdir()
+    reply = 'Checking first.\n<tool_call>{"name": "code_exec", "arguments": {"cmd": "true"}}</tool_call>'
+    model = _ModelServer(
+        [{"role": "assistant", "content": reply}, _call("finish", json.dumps({"reason": "done", "paths": []}))]
+    )
+    payload = _payload(model.base_url, resources.base_url, workdir)
+    payload["client"]["strip_unparsed_tool_blocks"] = strip
+    try:
+        asyncio.run(run(payload, tmp_path, Observer()))
+    finally:
+        model.close()
+    assert len(model.requests) == 2
+    (assistant,) = [m for m in model.requests[1]["messages"] if m["role"] == "assistant"]
+    content = assistant["content"]
+    text = content if isinstance(content, str) else "".join(part["text"] for part in content)
+    assert ("<tool_call>" in text) is (not strip)
+
+
 async def _cancelled_after_the_model_hangs(payload: dict, tmp_path: Path, model: _ModelServer) -> dict:
     task = asyncio.ensure_future(run(payload, tmp_path, Observer()))
     assert await asyncio.to_thread(model.blocked.wait, 30), "the model was never called"
@@ -152,6 +216,137 @@ def test_a_cancelled_run_reports_the_turns_it_completed(tmp_path, resources, mar
     assert [item["type"] for item in output["output_items"]].count("function_call") == 1
     assert [t["tool_name"] for t in output["observations"]["tool_calls"]] == ["code_exec"]
     assert (workdir / "report.txt").read_text() == "draft\n"
+
+
+async def _cancelled_while_a_tool_call_runs(payload: dict, tmp_path: Path, started: Path) -> dict:
+    task = asyncio.ensure_future(run(payload, tmp_path, Observer()))
+    deadline = time.monotonic() + 30
+    while not started.exists():
+        assert time.monotonic() < deadline, "the second tool call never started"
+        await asyncio.sleep(0.05)
+    task.cancel()
+    return await task
+
+
+@pytest.mark.parametrize(("marker_exists", "stop_reason"), [(False, "wall_time"), (True, "cancelled")])
+def test_a_stopped_run_ends_with_the_turn_whose_tool_call_was_running(tmp_path, resources, marker_exists, stop_reason):
+    """The supervisor ends the run while a turn's tool call waits for its answer, as the call that ended the task
+    waits until the run is over: the run ends with that turn's reply, whose call has no answer."""
+    workdir = tmp_path / "root"
+    workdir.mkdir()
+    marker = tmp_path / "stop-requested"
+    if marker_exists:
+        marker.touch()
+    model = _ModelServer(
+        [
+            _call("code_exec", json.dumps({"cmd": "echo draft > report.txt"})),
+            _call("code_exec", json.dumps({"cmd": "touch started && sleep 10"})),
+            None,
+        ]
+    )
+    payload = {**_payload(model.base_url, resources.base_url, workdir), "stop_request_path": str(marker)}
+    try:
+        output = asyncio.run(_cancelled_while_a_tool_call_runs(payload, tmp_path, workdir / "started"))
+    finally:
+        model.close()
+
+    calls = [item for item in output["output_items"] if item["type"] == "function_call"]
+    answers = [item for item in output["output_items"] if item["type"] == "function_call_output"]
+    assert output["stop_reason"] == stop_reason
+    assert output["observations"]["status"] == "incomplete"
+    assert output["observations"]["model_response_ids"] == ["chatcmpl-1", "chatcmpl-2"]
+    assert len(answers) == 1
+    assert len(calls) == 2
+    assert "sleep 10" in calls[-1]["arguments"]
+    assert output["output_items"][-1]["type"] == "function_call"
+    assert [t["tool_name"] for t in output["observations"]["tool_calls"]] == ["code_exec"]
+
+
+@pytest.mark.parametrize(
+    "after_turn",
+    [
+        [{**_call("code_exec", json.dumps({"cmd": "echo from-the-summary"})), "content": "Wrote report.txt."}, None],
+        [_call("code_exec", json.dumps({"cmd": "echo from-the-summary"})), None],
+        [None],
+    ],
+    ids=["after-the-summary", "second-summary-attempt", "first-summary-attempt"],
+)
+def test_a_run_stopped_around_a_compaction_ends_with_its_completed_turn(tmp_path, resources, after_turn):
+    """A summary is not a turn: a run stopped during or after a compaction ends with the turn that ran, answered."""
+    workdir = tmp_path / "root"
+    workdir.mkdir()
+    model = _ModelServer([_call("code_exec", json.dumps({"cmd": "echo draft > report.txt"})), *after_turn])
+    payload = {**_payload(model.base_url, resources.base_url, workdir), "context_summarization_cutoff": 1e-6}
+    try:
+        output = asyncio.run(_cancelled_after_the_model_hangs(payload, tmp_path, model))
+    finally:
+        model.close()
+
+    assert [item["type"] for item in output["output_items"]] == ["function_call", "function_call_output"]
+
+
+def test_the_report_of_a_run_stopped_without_output_has_the_runners_shape(tmp_path, resources):
+    """The agent server reads the report it makes for a run that a stop ended before any output as it reads the
+    runner's."""
+    workdir = tmp_path / "root"
+    workdir.mkdir()
+    model = _ModelServer([_call("finish", json.dumps({"reason": "done", "paths": []}))])
+    try:
+        output = asyncio.run(run(_payload(model.base_url, resources.base_url, workdir), tmp_path, Observer()))
+    finally:
+        model.close()
+
+    report = _stopped_without_output({"session": "seeded"})
+    assert set(report) == set(output)
+    assert {key: report[key] for key in ("observations", "usages")} == Observer().report(InvocationStatus.INCOMPLETE)
+    assert (report["stop_reason"], report["resources_cookies"]) == ("wall_time", {"session": "seeded"})
+
+
+def test_a_stop_after_an_accepted_finish_reports_that_the_answer_was_lost(tmp_path, calls, resources):
+    # The finishing response also runs a slow command; the stop lands after the finish tool accepted the answer.
+    workdir = tmp_path / "root"
+    workdir.mkdir()
+    finish = _call("finish", json.dumps({"reason": "done", "paths": []}))["tool_calls"][0]
+    slow = _call("code_exec", json.dumps({"cmd": "sleep 600"}))["tool_calls"][0]
+    model = _ModelServer([{"role": "assistant", "content": None, "tool_calls": [finish, slow]}])
+
+    async def stopped_after_the_finish() -> dict:
+        task = asyncio.ensure_future(run(_payload(model.base_url, resources.base_url, workdir), tmp_path, Observer()))
+        for _ in range(600):
+            if any(name == "finish" for name, *_ in calls):
+                break
+            await asyncio.sleep(0.05)
+        else:
+            pytest.fail("the finish tool was never called")
+        await asyncio.sleep(0.5)
+        task.cancel()
+        return await task
+
+    try:
+        output = asyncio.run(stopped_after_the_finish())
+    finally:
+        model.close()
+
+    assert output["stop_reason"] == "wall_time" and output["finish_accepted"] is True
+    # The reported history ends with the finishing turn's reply, but not with the finish tool's answer, so the output
+    # holds no acknowledged finish.
+    (finish_call,) = [item for item in output["output_items"] if item.get("name") == "finish"]
+    answered = {item["call_id"] for item in output["output_items"] if item["type"] == "function_call_output"}
+    assert finish_call["call_id"] not in answered
+
+
+def test_a_stop_without_an_accepted_finish_reports_none(tmp_path, resources):
+    workdir = tmp_path / "root"
+    workdir.mkdir()
+    model = _ModelServer([_call("code_exec", json.dumps({"cmd": "echo draft > report.txt"})), None])
+    try:
+        output = asyncio.run(
+            _cancelled_after_the_model_hangs(_payload(model.base_url, resources.base_url, workdir), tmp_path, model)
+        )
+    finally:
+        model.close()
+
+    assert output["stop_reason"] == "wall_time" and output["finish_accepted"] is False
 
 
 def test_sigterm_makes_the_runner_write_its_partial_report(tmp_path, resources):
@@ -186,6 +381,82 @@ def _run_main(tmp_path: Path, payload: dict) -> dict:
     input_path.write_text(json.dumps(payload))
     main(str(input_path), str(output_path))
     return json.loads(output_path.read_text())
+
+
+def test_web_tools_are_answered_by_the_runner_and_not_the_resources_server(tmp_path, calls, resources):
+    seen = []
+    exa = _Resources(_exa_app(seen))
+    model = _ModelServer(
+        [
+            _call("web_search", json.dumps({"query": "gdp"})),
+            _call("fetch_web_page", json.dumps({"url": "https://stats.test/gdp"})),
+            _call("web_search", json.dumps({"q": "gdp"})),
+            _call("finish", json.dumps({"reason": "done", "paths": []})),
+        ]
+    )
+    payload = _payload(model.base_url, resources.base_url, tmp_path)
+    payload["web_tools"] = WebToolsSettings(base_url=exa.base_url).model_dump()
+    try:
+        output = asyncio.run(run(payload, tmp_path, Observer()))
+    finally:
+        model.close()
+        exa.close()
+
+    results = [item["output"] for item in output["output_items"] if item["type"] == "function_call_output"]
+    assert results[0] == (
+        "<results>\n<result>\n<title>GDP</title>\n<url>https://stats.test/gdp</url>\n<content>GDP grew.</content>"
+        "\n</result>\n</results>"
+    )
+    assert results[1] == "<web_fetch><url>https://stats.test/gdp</url><body>GDP grew.</body></web_fetch>"
+    # A call the tool's arguments reject reaches the model as the resources server's 422 would.
+    assert results[2] == (
+        "Tool arguments are not valid: query: Field required (type=missing). "
+        'Submitted arguments (first 500 chars): \'{"q": "gdp"}\''
+    )
+    # Only the finish call reaches the resources server, and the API gets neither its cookies nor a key.
+    assert [name for name, *_ in calls] == ["finish"]
+    assert seen == [("/search", None, None), ("/contents", None, None)]
+
+
+def test_the_model_continues_after_a_malformed_web_reply(tmp_path, calls, resources):
+    exa = _Resources(_malformed_exa_app())
+    model = _ModelServer(
+        [
+            _call("web_search", json.dumps({"query": "gdp"})),
+            _call("finish", json.dumps({"reason": "done", "paths": []})),
+        ]
+    )
+    payload = _payload(model.base_url, resources.base_url, tmp_path)
+    payload["web_tools"] = WebToolsSettings(base_url=exa.base_url).model_dump()
+    try:
+        output = asyncio.run(run(payload, tmp_path, Observer()))
+    finally:
+        model.close()
+        exa.close()
+
+    results = [item["output"] for item in output["output_items"] if item["type"] == "function_call_output"]
+    assert results[0] == "<error>search failed: a reply whose results are not a list</error>"
+    assert len(model.requests) == 2
+    assert [name for name, *_ in calls] == ["finish"]
+
+
+def test_the_model_sees_the_web_tools_description_from_the_settings(tmp_path, resources):
+    model = _ModelServer([_call("finish", json.dumps({"reason": "done"}))])
+    payload = _payload(model.base_url, resources.base_url, tmp_path)
+    payload["web_tools"] = WebToolsSettings(
+        base_url="http://search.test", search_description="Look things up."
+    ).model_dump()
+    try:
+        asyncio.run(run(payload, tmp_path, Observer()))
+    finally:
+        model.close()
+
+    tools = {t["function"]["name"]: t["function"] for t in model.requests[0]["tools"]}
+    rows = {t["name"]: t for t in _TOOLS}
+    assert tools["web_search"]["description"] == "Look things up."
+    assert tools["fetch_web_page"]["description"] == WebToolsSettings(base_url="").fetch_description
+    assert tools["web_search"]["parameters"] == rows["web_search"]["parameters"]
+    assert tools["finish"]["description"] == rows["finish"]["description"]
 
 
 def test_task_tool_calls_retry_the_connection_before_the_request_is_sent(tmp_path, resources, monkeypatch):

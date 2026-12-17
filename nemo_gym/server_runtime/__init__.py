@@ -50,6 +50,7 @@ if TYPE_CHECKING:
         CHECKPOINT_CLOSE_FOLLOWS_HEADER,
         StepType,
         seed_rebinds_tool_accesses,
+        seed_resources_session_id,
         seed_restarts,
         seed_verify_step_type,
     )
@@ -59,7 +60,19 @@ if TYPE_CHECKING:
         AgentContext,
         AgentContextArtifact,
     )
+    from nemo_gym.server_runtime.attempt_sandbox import (
+        PREPARE_SANDBOX_PATH,
+        AttemptSandbox,
+        AttemptSandboxConfig,
+        ResourcesPrepareSandboxRequest,
+        ResourcesPrepareSandboxResponse,
+        SandboxGroupSidecar,
+        SandboxGroupSpec,
+        VerifierMode,
+    )
     from nemo_gym.server_runtime.base_environment_server import (
+        ATTEMPT_SANDBOX_BLOCKS,
+        AttemptSandboxEnvironmentServerConfig,
         BaseEnvironmentServer,
         BaseEnvironmentServerConfig,
         BaseEnvironmentServerWithTools,
@@ -76,6 +89,9 @@ if TYPE_CHECKING:
     from nemo_gym.server_runtime.base_resources_server import (
         NEMO_GYM_MCP_METADATA_KEY,
         NEMO_GYM_MCP_SESSION_TOKEN_HEADER,
+        NG_SANDBOX_ACCESS_KEY,
+        RESOURCES_TASK_STATE_PATH,
+        RESOURCES_TASK_STATE_RELEASE_PATH,
         BaseMultiRewardVerifyResponse,
         BaseResourcesServerConfig,
         BaseRunRequest,
@@ -92,6 +108,8 @@ if TYPE_CHECKING:
         ResourcesSessionFences,
         ResourcesSessionLocks,
         ResourcesSessionLostError,
+        ResourcesTaskState,
+        ResourcesTaskStateRelease,
         ResourcesVerification,
         ResourcesVerifyRequest,
         ReverifyMode,
@@ -121,12 +139,19 @@ if TYPE_CHECKING:
         install_auto_exposure,
         maybe_auto_expose,
     )
+    from nemo_gym.server_runtime.owned_sandboxes import (
+        OwnedSandboxes,
+        SandboxCheckpointConfig,
+        SandboxCheckpointError,
+        checkpoint_state_dir,
+    )
     from nemo_gym.server_runtime.ray_support import entrypoint_ray_enabled
     from nemo_gym.server_runtime.request_handling.disconnect import ClientDisconnectCancellationMiddleware
     from nemo_gym.server_runtime.request_handling.model_sampling import ModelSamplingMiddleware
     from nemo_gym.server_runtime.request_handling.rollout_context import RolloutContextMiddleware
     from nemo_gym.server_runtime.request_handling.session_routing import SESSION_OWNER_HEADER, install_session_routing
-    from nemo_gym.server_runtime.sandbox_lending import LentSandboxes
+    from nemo_gym.server_runtime.sandbox_borrow import BorrowedSandbox, BorrowedSandboxError, borrow
+    from nemo_gym.server_runtime.sandbox_lending import SHUTDOWN_STOP_CONCURRENCY, STOP_TIMEOUT_S, LentSandboxes
     from nemo_gym.server_runtime.single_agent_turn_types import (
         SingleAgentTurnAgentContext,
         SingleAgentTurnFailure,
@@ -137,12 +162,23 @@ if TYPE_CHECKING:
     )
     from nemo_gym.server_runtime.testing.session_conformance import check_resources_session_contract
     from nemo_gym.server_runtime.tool_access import (
+        END_ACTIVATION_HEADER,
         TOOL_CALL_ID_HEADER,
         TOOL_ERROR_HEADER,
         DirectHTTPToolAccess,
         MCPStreamableHTTPConnection,
         MCPToolAccess,
         ToolAccess,
+    )
+    from nemo_gym.server_runtime.tool_sidecar import (
+        TOOL_SIDECAR_IMPORT_STATE_PATH,
+        TOOL_STATE_IMPORTED_HEADER,
+        ToolSidecarConfig,
+        ToolSidecarGrantError,
+        ToolSidecarImportStateRequest,
+        ToolSidecarImportStateResponse,
+        tool_sidecar_address,
+        tool_sidecar_config_of,
     )
     from nemo_gym.server_runtime.verifier_observability import (
         observe_llm_judge_grading,
@@ -165,6 +201,16 @@ _PUBLIC_API = {
     "AgentContextArtifact": "agent_context",
     "AgentSessionParticipant": "_checkpoint.agent",
     "AgentSessionRecord": "_checkpoint.agent",
+    "ATTEMPT_SANDBOX_BLOCKS": "base_environment_server",
+    "AttemptSandbox": "attempt_sandbox",
+    "AttemptSandboxConfig": "attempt_sandbox",
+    "AttemptSandboxEnvironmentServerConfig": "base_environment_server",
+    "PREPARE_SANDBOX_PATH": "attempt_sandbox",
+    "ResourcesPrepareSandboxRequest": "attempt_sandbox",
+    "ResourcesPrepareSandboxResponse": "attempt_sandbox",
+    "SandboxGroupSidecar": "attempt_sandbox",
+    "SandboxGroupSpec": "attempt_sandbox",
+    "VerifierMode": "attempt_sandbox",
     "BaseEnvironmentServer": "base_environment_server",
     "BaseEnvironmentServerConfig": "base_environment_server",
     "BaseEnvironmentServerWithTools": "base_environment_server",
@@ -195,9 +241,16 @@ _PUBLIC_API = {
     "MCPTool": "mcp_auto_exposure",
     "LentSandboxes": "sandbox_lending",
     "MCPToolAccess": "tool_access",
+    "OwnedSandboxes": "owned_sandboxes",
+    "BorrowedSandbox": "sandbox_borrow",
+    "BorrowedSandboxError": "sandbox_borrow",
+    "borrow": "sandbox_borrow",
     "ModelSamplingMiddleware": "request_handling.model_sampling",
     "NEMO_GYM_MCP_METADATA_KEY": "base_resources_server",
+    "NG_SANDBOX_ACCESS_KEY": "base_resources_server",
     "NEMO_GYM_MCP_SESSION_TOKEN_HEADER": "base_resources_server",
+    "RESOURCES_TASK_STATE_PATH": "base_resources_server",
+    "RESOURCES_TASK_STATE_RELEASE_PATH": "base_resources_server",
     "ParticipantControlPlane": "_checkpoint.control",
     "ResourcesCloseSessionRequest": "base_resources_server",
     "ResourcesCloseSessionResponse": "base_resources_server",
@@ -209,6 +262,8 @@ _PUBLIC_API = {
     "ResourcesSessionFences": "base_resources_server",
     "ResourcesSessionLocks": "base_resources_server",
     "ResourcesSessionLostError": "base_resources_server",
+    "ResourcesTaskState": "base_resources_server",
+    "ResourcesTaskStateRelease": "base_resources_server",
     "ResourcesVerification": "base_resources_server",
     "ResourcesVerifyRequest": "base_resources_server",
     "RestoreRequest": "_checkpoint.control",
@@ -217,6 +272,10 @@ _PUBLIC_API = {
     "RolloutContextMiddleware": "request_handling.rollout_context",
     "RolloutIdRequiredError": "_checkpoint.errors",
     "SESSION_OWNER_HEADER": "request_handling.session_routing",
+    "SHUTDOWN_STOP_CONCURRENCY": "sandbox_lending",
+    "STOP_TIMEOUT_S": "sandbox_lending",
+    "SandboxCheckpointConfig": "owned_sandboxes",
+    "SandboxCheckpointError": "owned_sandboxes",
     "ServedTools": "base_environment_server",
     "SimpleResourcesServer": "base_resources_server",
     "SimpleServer": "base_server",
@@ -229,6 +288,7 @@ _PUBLIC_API = {
     "StaleAttemptError": "_checkpoint.errors",
     "StepType": "_checkpoint.steps",
     "TOKEN_HEADER": "mcp_auto_exposure",
+    "END_ACTIVATION_HEADER": "tool_access",
     "TOOL_CALL_ID_HEADER": "tool_access",
     "TOOL_ERROR_HEADER": "tool_access",
     "ToolAccess": "tool_access",
@@ -236,8 +296,17 @@ _PUBLIC_API = {
     "ToolCallRecord": "episode_tools",
     "ToolResult": "episode_tools",
     "ToolSpec": "episode_tools",
+    "TOOL_SIDECAR_IMPORT_STATE_PATH": "tool_sidecar",
+    "TOOL_STATE_IMPORTED_HEADER": "tool_sidecar",
+    "ToolSidecarImportStateRequest": "tool_sidecar",
+    "ToolSidecarImportStateResponse": "tool_sidecar",
+    "ToolSidecarConfig": "tool_sidecar",
+    "ToolSidecarGrantError": "tool_sidecar",
+    "tool_sidecar_address": "tool_sidecar",
+    "tool_sidecar_config_of": "tool_sidecar",
     "TypedToolset": "episode_tools",
     "check_resources_session_contract": "testing.session_conformance",
+    "checkpoint_state_dir": "owned_sandboxes",
     "dependency_failure": "base_environment_server",
     "entrypoint_ray_enabled": "ray_support",
     "episode_tool": "episode_tools",
@@ -259,6 +328,7 @@ _PUBLIC_API = {
     "require_rollout": "_checkpoint.agent",
     "seed_rebinds_tool_accesses": "_checkpoint.steps",
     "seed_restarts": "_checkpoint.steps",
+    "seed_resources_session_id": "_checkpoint.steps",
     "seed_verify_step_type": "_checkpoint.steps",
     "task_digest": "_checkpoint.environment",
     "write_participant_state": "_checkpoint.store",

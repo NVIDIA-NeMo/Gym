@@ -220,7 +220,7 @@ class TestLocalRuntimeSetup:
         ):
 
             async def launch(*args, **kwargs):
-                install.assert_called_once_with("0.80.2")
+                install.assert_called_once_with("0.80.2", command=["pi"], env={})
                 return processes.pop()
 
             spawn.side_effect = launch
@@ -236,7 +236,7 @@ class TestLocalRuntimeSetup:
                     NeMoGymResponseCreateParamsNonStreaming(input="second"),
                 ),
             )
-            install.assert_called_once_with("0.80.2")
+            install.assert_called_once_with("0.80.2", command=["pi"], env={})
             assert spawn.await_count == 2
             assert all(response.output[0].content[0].text == "done" for response in responses)
 
@@ -260,7 +260,7 @@ class TestLocalRuntimeSetup:
         started = asyncio.Event()
         release = asyncio.Event()
 
-        async def install(*args):
+        async def install(*args, **kwargs):
             started.set()
             await release.wait()
 
@@ -352,6 +352,24 @@ class TestParsePiEvents:
         )
         # Pi writes cacheRead=0 when the backend reported no cache details, so zero is not a measurement.
         assert parse_pi_events(lines)[1]["cached_tokens"] == expected
+
+    def test_compaction_summary_call_usage_is_counted(self) -> None:
+        """Pi reports a compaction's summary call in ``compaction_end``, not in an assistant message."""
+        reply = _msg_end(
+            "assistant", [{"type": "text", "text": "ok"}], usage={"input": 10, "output": 1, "cacheRead": 5}
+        )
+        summary = {"summary": "s", "usage": {"input": 100, "output": 20, "cacheRead": 0, "totalTokens": 120}}
+        lines = [
+            reply,
+            json.dumps({"type": "compaction_end", "reason": "threshold", "result": summary, "aborted": False}),
+            # A compaction that failed or was aborted made no call Pi reports.
+            json.dumps({"type": "compaction_end", "reason": "overflow", "errorMessage": "503", "aborted": False}),
+            json.dumps({"type": "compaction_end", "reason": "threshold", "result": {"summary": "s"}}),
+            reply,
+        ]
+        _, usage = parse_pi_events("\n".join(lines))
+        # The summary call's zero cacheRead leaves the cached tokens of the other calls as they are.
+        assert usage == {"input_tokens": 130, "output_tokens": 22, "cached_tokens": 10}
 
     def test_user_messages_ignored(self) -> None:
         line = _msg_end("user", [{"type": "text", "text": "hi"}])
@@ -536,7 +554,8 @@ class TestRolloutObservability:
         assert stdout.encode() == payload
         assert events[0][1] == event
 
-    def test_exact_model_calls_parallel_tools_and_compaction(self) -> None:
+    @pytest.mark.parametrize("end_reason", ["threshold", {"unexpected": "object"}])
+    def test_exact_model_calls_parallel_tools_and_compaction(self, end_reason) -> None:
         assistant = {
             "type": "message_end",
             "message": {
@@ -567,7 +586,7 @@ class TestRolloutObservability:
                 7.0,
                 {
                     "type": "compaction_end",
-                    "reason": "threshold",
+                    "reason": end_reason,
                     "result": {
                         "summary": "condensed history",
                         "firstKeptEntryId": "entry-7",
@@ -599,7 +618,7 @@ class TestRolloutObservability:
         assert timings["b"].status == "failed"
         assert timings["b"].error_type is None
         [compaction] = _records(bundle, ContextCompactionObservation)
-        assert compaction.trigger == "threshold"
+        assert compaction.trigger == "automatic"
         assert compaction.tokens_before == 150_000
         assert compaction.tokens_after == 32_000
         assert compaction.outcome == "completed"
@@ -840,7 +859,7 @@ class TestConfigYaml:
         assert config.resources_server is None
         assert config.model_server == ModelServerRef(type="responses_api_models", name="policy_model")
         assert config.num_workers == 1
-        assert config.pi_version == "0.80.2"
+        assert config.pi_version == "1.5.2"
 
 
 @pytest.mark.parametrize(
@@ -918,3 +937,60 @@ async def test_task_timeout_reaches_local_subprocess_wait(tmp_path: Path, budget
     assert wait.await_args.kwargs["timeout"] == expected
     assert episode.response.metadata == {"agent_timeout_sec": str(float(expected))}
     assert agent.config.timeout == 1800
+
+
+@pytest.mark.parametrize("mismatch", [None, "other_session", "partial_summary", "duplicate", "policy_reply"])
+def test_compaction_capture_join_requires_unique_session_summary(mismatch):
+    from nemo_gym.trajectory import AgentObservationBundle, ModelCallRecord
+    from responses_api_agents.pi_agent.app import _associate_pi_compaction_calls
+
+    event = ContextCompactionObservation(
+        invocation_id="session", outcome="completed", summary="Turn Context\n\nfull summary"
+    )
+    bundle = AgentObservationBundle(source="pi", records=[AgentInvocation(invocation_id="session"), event])
+    helper = ModelCallRecord(
+        model_call_id="helper",
+        client_session_id="session",
+        call_index=0,
+        model_ref=ModelServerRef(type="responses_api_models", name="model"),
+        response_id="summary",
+        status_code=200,
+        request={"messages": []},
+        response={"choices": [{"message": {"content": "full summary"}}]},
+        tokens_in=7,
+        tokens_out=2,
+        tokens_total=9,
+    )
+    error = helper.model_copy(
+        update={
+            "model_call_id": "overflow",
+            "call_index": 1,
+            "status_code": 400,
+            "response_id": None,
+            "response": {"error": {}},
+            "tokens_in": None,
+            "tokens_out": None,
+            "tokens_total": None,
+        }
+    )
+    calls = [helper, error]
+    if mismatch == "other_session":
+        helper.client_session_id = "other"
+    elif mismatch == "partial_summary":
+        helper.response["choices"][0]["message"]["content"] = "summary"
+    elif mismatch == "duplicate":
+        calls.append(helper.model_copy(update={"model_call_id": "another", "call_index": 2}))
+    elif mismatch == "policy_reply":
+        bundle = _build_pi_observations(
+            [(1.0, {"type": "message_end", "message": {"role": "assistant", "responseId": "summary"}})],
+            "session",
+            helper.model_ref,
+            [],
+        )
+        bundle.records.append(event)
+    _associate_pi_compaction_calls(bundle, calls)
+    assert bool(event.model_calls) is (mismatch is None)
+    if mismatch is None:
+        assert event.model_calls[0].model_call_id == "helper"
+    assert any(gap.code == "model_call_usage_unavailable" for gap in bundle.gaps)
+    assert error.tokens_in is None and error.tokens_out is None

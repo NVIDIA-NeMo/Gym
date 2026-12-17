@@ -104,7 +104,7 @@ apt-get clean
 rm -rf /var/lib/apt/lists/*
 EOF
 
-ARG UV_VERSION=0.13.4
+ARG UV_VERSION=0.13.8
 ARG PYTHON_VERSION=3.13.14
 ARG TARGETARCH
 ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python
@@ -113,12 +113,12 @@ RUN case "${TARGETARCH}" in \
         amd64) \
             uv_arch="x86_64"; \
 # pragma: allowlist nextline secret
-            uv_sha256="2b428396f12572d4429cf210ca234dd599a33b3af0958a4d5ed569d63e3f344f"; \
+            uv_sha256="5acfd9177cfecf0bf87578f059728215ccc884388988f55f7a65041b57387d91"; \
             ;; \
         arm64) \
             uv_arch="aarch64"; \
 # pragma: allowlist nextline secret
-            uv_sha256="1ae72b4718729e2ccc4f1ae2c6d1e531ca8467800e0546e9130b3886023a60ab"; \
+            uv_sha256="74f2f5c6024d397481db228db8fc25eed420db192243f88438c118e7e013e585"; \
             ;; \
         *) \
             echo "Unsupported TARGETARCH for uv: ${TARGETARCH}" >&2; \
@@ -195,6 +195,7 @@ ENV NVIDIA_BUILD_ID=${NVIDIA_BUILD_ID:-<unknown>}
 ENV NVIDIA_BUILD_REF=${NVIDIA_BUILD_REF:-<unknown>}
 LABEL com.nvidia.build.id="${NVIDIA_BUILD_ID}"
 LABEL com.nvidia.build.ref="${NVIDIA_BUILD_REF}"
+LABEL org.opencontainers.image.description="NeMo Gym is an open-source library for evaluating and improving AI agents: run agents on tasks, score every attempt, and use the results to optimize the agent or train the model."
 
 # Copy full source while the package build introspects the preserved Git
 # checkout. Exclude pyproject.toml and uv.lock since they are already present
@@ -212,6 +213,8 @@ COPY --from=nemo-gym --chown=${RUNTIME_UID}:${RUNTIME_GID} \
 # Install the nemo-gym project itself along with the vllm and telemetry extras. The
 # worktree was created for the runtime UID in the base stage, so restore build ownership
 # before setuptools invokes Git.
+# pyproject.toml selects editable_mode=compat for nemo-gym in both this environment
+# and the seed below, so a checkout earlier on sys.path takes precedence.
 RUN chown root:root /opt/nemo-gym && \
     UV_LINK_MODE=symlink uv sync --locked --extra vllm --extra telemetry --extra dev --extra ray
 
@@ -330,6 +333,7 @@ RUN export HOME=/home/nemo-runtime \
         /opt/nemo-gym/results/.nonroot-write-probe \
         "${venv_site_packages}/.nonroot-write-probe" && \
     gym --help >/dev/null && \
+    python docker/check_import_precedence.py && \
     uv venv /opt/nemo-gym/cache/container-smoke && \
     /opt/nemo-gym/cache/container-smoke/bin/python -c \
         "import sys; assert sys.version_info[:2] == (3, 13)" && \

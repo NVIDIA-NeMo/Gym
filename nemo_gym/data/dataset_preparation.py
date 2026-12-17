@@ -16,7 +16,7 @@ import json
 import warnings
 from abc import abstractmethod
 from collections import Counter, defaultdict
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from itertools import chain, count
 from math import sqrt
 from pathlib import Path
@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Literal, Optional, Self, Tuple, Union
 
 from devtools import pprint
 from omegaconf import DictConfig, OmegaConf
+from omegaconf.errors import InterpolationResolutionError
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
 from tqdm.auto import tqdm
 
@@ -47,7 +48,9 @@ from nemo_gym.config.global_config import (
     SKIP_TOKEN_CAPTURE_KEY_NAME,
     TASK_INDEX_KEY_NAME,
     TASK_SOURCE_KEY_NAME,
+    TASKSET_STAMP_KEY_NAME,
     GlobalConfigDictParser,
+    get_first_server_config_dict,
     get_global_config_dict,
     resolve_dataset_agent,
 )
@@ -64,12 +67,13 @@ from nemo_gym.data.hf_utils import (
 )
 from nemo_gym.data.prompt import apply_prompt_to_row, load_prompt_config, validate_prompt_compatibility
 from nemo_gym.data.task_data import (
+    SERVER_DIR_MARKERS,
     TaskDataSchemaError,
     TaskDataValidator,
     find_server_dir,
     load_task_data_schema,
 )
-from nemo_gym.data.task_materialization import materialize_task
+from nemo_gym.data.task_materialization import materialize_task, require_row_in_taskset
 from nemo_gym.server_runtime.base_resources_server import BaseRunRequest
 
 
@@ -121,6 +125,14 @@ class TrainDataProcessorConfig(BaseNeMoGymCLIConfig):
             "example_validation mode (the repo's PR gate, where all committed data is known "
             "clean) and 'warn' in train_preparation mode (user datasets must not break "
             "mid-pipeline). Servers without a task_data.py are always skipped."
+        ),
+    )
+    environment_server_routes: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Environment Server per taskset, as rollout collection reads it. A dataset whose taskset is listed here is "
+            "collated into episode requests (`task_id` and `task_input`); any other dataset's rows stay flat, and "
+            "each flat row of a dataset that declares a taskset records it in `_ng_taskset`."
         ),
     )
 
@@ -537,23 +549,42 @@ class DatasetValidatorState(BaseModel):
     other_metrics: Dict[str, Any] = Field(default_factory=dict)
 
 
-def _declares_prepared_dataset(value: object, dataset: DatasetConfig) -> bool:
+def _declares_prepared_dataset(value: object, dataset: DatasetConfig, *, context: DictConfig) -> bool:
     if isinstance(value, Mapping):
-        if str(value.get("jsonl_fpath", "")) == str(dataset.jsonl_fpath) and value.get("prepare_script") is not None:
-            return True
-        return any(_declares_prepared_dataset(item, dataset) for item in value.values())
+        if value.get("prepare_script") is not None and "jsonl_fpath" in value:
+            try:
+                candidate = OmegaConf.merge(context, {"_prepared_dataset_path": value["jsonl_fpath"]})
+                if str(candidate._prepared_dataset_path) == str(dataset.jsonl_fpath):
+                    return True
+            except InterpolationResolutionError:
+                pass  # An unrelated dataset must not prevent a useful preparation hint.
+        return any(_declares_prepared_dataset(item, dataset, context=context) for item in value.values())
     if isinstance(value, list):
-        return any(_declares_prepared_dataset(item, dataset) for item in value)
+        return any(_declares_prepared_dataset(item, dataset, context=context) for item in value)
     return False
 
 
 def _prepare_command(global_config: DictConfig, dataset: DatasetConfig) -> str:
     for raw_config_path in global_config.get("config_paths") or []:
         config_path = _resolve_under_cwd_or_install(raw_config_path)
-        config = OmegaConf.to_container(OmegaConf.load(config_path), resolve=False)
-        if _declares_prepared_dataset(config, dataset):
+        config = OmegaConf.load(config_path)
+        context = OmegaConf.merge(config, global_config)
+        if _declares_prepared_dataset(OmegaConf.to_container(config, resolve=False), dataset, context=context):
             return f"gym eval prepare --config {raw_config_path}"
     return "gym eval prepare --config <config path>"
+
+
+def _missing_server_dir_hint(impl_key: str, base_folder: str, instance_name: str) -> str:
+    """Why a schema home resolved to no server directory, and what to do about it.
+
+    A dangling ``resources_server`` reference never reaches this point (``_schema_home_for`` returns None for
+    it), so the directory that is missing is the implementation's own.
+    """
+    return (
+        f"no {base_folder}/{impl_key} directory holding one of {', '.join(SERVER_DIR_MARKERS)} under the "
+        f"component search roots. Check that `{impl_key}`, the implementation {instance_name} resolves to, has a "
+        "server directory, or add its root to the search roots (NEMO_GYM_EXTRA_ROOTS / --search-dir)."
+    )
 
 
 class TrainDataProcessor(BaseModel):
@@ -586,7 +617,9 @@ class TrainDataProcessor(BaseModel):
 
         self._print_title("Validate samples and aggregate metrics")
         dataset_type_to_aggregate_metrics = self.validate_samples_and_aggregate_metrics(
-            server_instance_configs, config.overwrite_metrics_conflicts
+            server_instance_configs,
+            config.overwrite_metrics_conflicts,
+            routed_tasksets=config.environment_server_routes.keys(),
         )
 
         self._print_title("Collate samples and aggregate metrics")
@@ -609,17 +642,6 @@ class TrainDataProcessor(BaseModel):
     ) -> List[ServerInstanceConfig]:
         parser = GlobalConfigDictParser()
         server_instance_configs = parser.filter_for_server_instance_configs(global_config_dict)
-        for instance in server_instance_configs:
-            inner = instance.get_inner_run_server_config()
-            if inner.datasets is not None:
-                declared = instance.get_inner_run_server_config_dict().datasets
-                # An unused dataset may reference unavailable input paths; resolve only selected types.
-                inner.datasets = [
-                    type(dataset).model_validate(OmegaConf.to_container(raw, resolve=True))
-                    if dataset.type in config.in_scope_dataset_types
-                    else dataset
-                    for dataset, raw in zip(inner.datasets, declared, strict=True)
-                ]
         self._all_server_instance_configs = list(server_instance_configs)
 
         # Datasets may be declared by resources servers (the normal, decoupled home: the RS owns
@@ -678,7 +700,30 @@ class TrainDataProcessor(BaseModel):
         in_scope_dataset_types = config.in_scope_dataset_types
         agent_configs_with_in_scope_datasets: List[ServerInstanceConfig] = []
         for agent_config in agent_configs_with_data:
-            in_scope_datasets = [d for d in agent_config.datasets if d.type in in_scope_dataset_types]
+            raw_datasets = (
+                get_first_server_config_dict(global_config_dict, agent_config.name).get("datasets", [])
+                if agent_config.name in global_config_dict
+                else []
+            )
+            in_scope_datasets = []
+            for index, dataset in enumerate(agent_config.datasets):
+                if dataset.type not in in_scope_dataset_types:
+                    continue
+                if index < len(raw_datasets):
+                    raw = raw_datasets[index]
+                    values = dataset.model_dump()
+                    if isinstance(dataset, DatasetConfig) and dataset.source is not None:
+                        # Revalidation restores these aliases from source; passing both would be ambiguous.
+                        values.pop("gitlab_identifier", None)
+                        values.pop("huggingface_identifier", None)
+                    try:
+                        for field in ("jsonl_fpath", "prepare_script", "prepare_project", "prompt_config"):
+                            if field in type(dataset).model_fields and field in raw:
+                                values[field] = raw[field]
+                    except InterpolationResolutionError as error:
+                        raise ValueError(f"Could not resolve paths for dataset {dataset.name!r}: {error}") from error
+                    dataset = type(dataset).model_validate(values)
+                in_scope_datasets.append(dataset)
             if not in_scope_datasets:
                 continue
 
@@ -860,6 +905,8 @@ class TrainDataProcessor(BaseModel):
         self,
         dataset_config: DatasetConfig,
         dataset_metrics_hook: DatasetMetricHook | None = None,
+        *,
+        routed_tasksets: Collection[str] = (),
     ) -> DatasetValidatorState:
         state = DatasetValidatorState()
 
@@ -871,7 +918,8 @@ class TrainDataProcessor(BaseModel):
                 sample_dict_str,
                 # Benchmark prompt templates create the input during collation;
                 # count the original task rows before validating rendered inputs.
-                require_responses=dataset_config.taskset is None
+                # Rows of a routed taskset become episode requests, whose Environment Server owns their input.
+                require_responses=dataset_config.taskset not in routed_tasksets
                 and not (dataset_config.type == "benchmark" and dataset_config.prompt_config),
                 dataset_metrics_hook=dataset_metrics_hook,
             )
@@ -980,7 +1028,11 @@ class TrainDataProcessor(BaseModel):
             return conflicting_metrics_fpath
 
     def validate_samples_and_aggregate_metrics(
-        self, server_instance_configs: List[ServerInstanceConfig], overwrite_metrics_conflicts: bool
+        self,
+        server_instance_configs: List[ServerInstanceConfig],
+        overwrite_metrics_conflicts: bool,
+        *,
+        routed_tasksets: Collection[str] = (),
     ) -> Dict[str, DatasetMetrics]:
         conflicting_fpaths: List[str] = []
         dataset_type_to_aggregate_metrics: Dict[str, DatasetMetrics] = defaultdict(DatasetMetrics)
@@ -989,7 +1041,9 @@ class TrainDataProcessor(BaseModel):
                 dataset_metrics_hook = self._dataset_metrics_hook_for(
                     c, self._schema_lookup_configs(server_instance_configs)
                 )
-                state = self._validate_samples_and_aggregate_metrics_single_dataset(d, dataset_metrics_hook)
+                state = self._validate_samples_and_aggregate_metrics_single_dataset(
+                    d, dataset_metrics_hook, routed_tasksets=routed_tasksets
+                )
 
                 dataset_type_to_aggregate_metrics[d.type].add(state.metrics)
 
@@ -1186,6 +1240,12 @@ This could be due to a change in how metrics are calculated, leading to outdated
         impl_key, base_folder = home
         server_dir = find_server_dir(impl_key, base_folder=base_folder)
         if server_dir is None:
+            # Say so: a schema home that resolves to no server directory used to switch the gate off silently.
+            warnings.warn(
+                f"Skipping task_data validation for {d.jsonl_fpath}: "
+                + _missing_server_dir_hint(impl_key, base_folder, c.name),
+                stacklevel=2,
+            )
             return None
         try:
             adapter = load_task_data_schema(server_dir)
@@ -1230,6 +1290,11 @@ This could be due to a change in how metrics are calculated, leading to outdated
         impl_key, base_folder = home
         server_dir = find_server_dir(impl_key, base_folder=base_folder)
         if server_dir is None:
+            warnings.warn(
+                f"Skipping the dataset metrics hook lookup for {c.name}: "
+                + _missing_server_dir_hint(impl_key, base_folder, c.name),
+                stacklevel=2,
+            )
             return None
         try:
             return load_dataset_metrics_hook(server_dir)
@@ -1244,6 +1309,7 @@ This could be due to a change in how metrics are calculated, leading to outdated
         num_repeats: Optional[Union[int, Dict[str, int]]] = None,
         *,
         output_dir: Path,
+        routed_tasksets: Collection[str] = (),
     ) -> List[Path]:
         paths_to_collate = []
         used_prepare_paths: set[Path] = set()
@@ -1317,12 +1383,11 @@ This could be due to a change in how metrics are calculated, leading to outdated
                             validator.validate_row(row_index // d.num_repeats, row)
                         if d.taskset is not None and is_materialized_task_row(row):
                             # A prepared task row already names its taskset; it must be this dataset's.
-                            if row["task_id"].get("taskset") != d.taskset:
-                                raise ValueError(
-                                    f"{d.jsonl_fpath} row {row_index}: task_id.taskset "
-                                    f"{row['task_id'].get('taskset')!r} differs from the dataset taskset {d.taskset!r}"
-                                )
-                        elif d.taskset is not None:
+                            try:
+                                require_row_in_taskset(row, d.taskset)
+                            except ValueError as error:
+                                raise ValueError(f"{d.jsonl_fpath} row {row_index}: {error}") from error
+                        elif d.taskset is not None and d.taskset in routed_tasksets:
                             # Keep collector identity outside task_data so shards and retries
                             # retain their capture keys after materialization, and keep a row's
                             # request to skip token capture.
@@ -1339,6 +1404,10 @@ This could be due to a change in how metrics are calculated, leading to outdated
                             }
                             row = materialize_task(row, taskset=d.taskset, task_index=source_task_index)
                             row.update(identity)
+                        elif d.taskset is not None:
+                            # Without a route the taskset only names the tasks: the row stays flat and runs as one,
+                            # and rollout collection copies this stamp onto its result.
+                            row[TASKSET_STAMP_KEY_NAME] = d.taskset
                         target.write(f"{json.dumps(row)}\n")
 
                 if validator is not None and (not validator.report.clean or validator.report.unknown_keys):
@@ -1410,6 +1479,7 @@ This could be due to a change in how metrics are calculated, leading to outdated
                 task_data_validation=config.effective_task_data_validation,
                 num_repeats=config.num_repeats,
                 output_dir=parent / "prepared" / type,
+                routed_tasksets=config.environment_server_routes.keys(),
             )
             collated_fpath = parent / f"{type}.jsonl"
             with open(collated_fpath, "wb") as outfile:

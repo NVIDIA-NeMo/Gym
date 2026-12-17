@@ -3,10 +3,13 @@
 """Exercise the Node launcher's 429 forwarder and native-session snapshot against real HTTP servers."""
 
 import base64
+import gzip
 import json
+import os
 import shutil
 import socket
 import subprocess
+import sys
 import time
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,6 +20,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
+from nemo_gym.agents import REQUEST_GZIP_SCRIPT
 from responses_api_agents.codex_agent.sandbox import LAUNCHER_FILE
 
 
@@ -92,7 +96,7 @@ def test_forwarder_retries_only_429_and_retains_every_attempt(tmp_path, statuses
             assert response.status == statuses[-1]
             assert response.headers["Content-Type"] == "text/event-stream"
             assert response.read() == b"data: first\n\ndata: last\n\n"
-    assert requests == [("/v1/responses", "invocation", b'{"input":"task"}')] * len(statuses)
+    assert requests == [("/v1/responses", "invocation.unattributed", b'{"input":"task"}')] * len(statuses)
     assert [json.loads(line)["status"] for line in attempts_path.read_text().splitlines()] == statuses
 
 
@@ -244,15 +248,24 @@ def test_connection_error_answers_502_and_records_the_error(tmp_path):
     assert "ECONNREFUSED" in records[-1]["error"]
 
 
-def test_launcher_starts_codex_behind_the_forwarder(tmp_path):
+@pytest.mark.parametrize("gzip_enabled", [False, True], ids=["plain", "gzip"])
+def test_launcher_starts_codex_behind_the_forwarder(tmp_path, gzip_enabled):
     requests = []
+    body = json.dumps(
+        {"client_metadata": {"session_id": "root", "thread_id": "child"}, "input": "task " * 1024}
+    ).encode()
+    launcher = shutil.copyfile(LAUNCHER, tmp_path / LAUNCHER.name)
+    shutil.copyfile(REQUEST_GZIP_SCRIPT, tmp_path / REQUEST_GZIP_SCRIPT.name)
 
     class Upstream(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
 
         def do_POST(self):
-            requests.append((self.headers.get("x-session-id"), self.rfile.read(int(self.headers["Content-Length"]))))
+            request_body = self.rfile.read(int(self.headers["Content-Length"]))
+            requests.append(
+                (self.path, self.headers.get("x-session-id"), self.headers.get("Content-Encoding"), request_body)
+            )
             self.send_response(429 if len(requests) == 1 else 200)
             self.send_header("Retry-After", "0")
             self.end_headers()
@@ -263,7 +276,8 @@ def test_launcher_starts_codex_behind_the_forwarder(tmp_path):
         "const [flag, setting] = process.argv.slice(2);\n"
         "if (flag !== '-c') process.exit(2);\n"
         "const url = JSON.parse(setting.split('=').slice(1).join('='));\n"
-        "const response = await fetch(`${url}/responses`, { method: 'POST', body: '{}' });\n"
+        f"const body = Buffer.from({json.dumps(body.decode())});\n"
+        "const response = await fetch(`${url}/responses`, { method: 'POST', body });\n"
         "console.log(JSON.stringify({ type: 'turn.completed', result: await response.text() }));\n"
     )
     with upstream_server(Upstream) as upstream:
@@ -273,20 +287,153 @@ def test_launcher_starts_codex_behind_the_forwarder(tmp_path):
             "env": {},
             "command": [shutil.which("node"), str(fake)],
             "timeout": 5,
-            "model_base_url": upstream,
+            "model_base_url": f"{upstream}/v1",
             "invocation_id": "launcher-invocation",
+            "gzip_requests_enabled": gzip_enabled,
         }
         (tmp_path / "input.json").write_text(json.dumps(params))
         launched = subprocess.run(
-            ["node", str(LAUNCHER), str(tmp_path / "input.json")], capture_output=True, text=True, timeout=15
+            ["node", str(launcher), str(tmp_path / "input.json")], capture_output=True, text=True, timeout=15
         )
     assert launched.returncode == 0, launched.stderr
-    assert requests == [("launcher-invocation", b"{}")] * 2
+    assert len(requests) == 2
+    for path, invocation_id, encoding, request_body in requests:
+        assert path == "/v1/responses"
+        assert invocation_id == "launcher-invocation.child"
+        assert encoding == ("gzip" if gzip_enabled else None)
+        assert (gzip.decompress(request_body) if gzip_enabled else request_body) == body
     assert [json.loads(line)["status"] for line in (tmp_path / "model_attempts.jsonl").read_text().splitlines()] == [
         429,
         200,
     ]
     assert json.loads(launched.stdout) == {"type": "turn.completed", "result": "done"}
+
+
+def launch_codex(tmp_path, command, *, env, sandbox_env=None, inherit_env=False, model_base_url):
+    """Run the launcher on ``command`` with the adapter's ``env``, in a sandbox whose own variables are
+    ``sandbox_env``."""
+    params = {
+        "directory": str(tmp_path),
+        "cwd": str(tmp_path),
+        "env": env,
+        "inherit_env": inherit_env,
+        "command": command,
+        "timeout": 5,
+        "model_base_url": model_base_url,
+        "invocation_id": "launcher-invocation",
+    }
+    (tmp_path / "input.json").write_text(json.dumps(params))
+    return subprocess.run(
+        ["node", str(LAUNCHER), str(tmp_path / "input.json")],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        env={"PATH": os.environ["PATH"], **(sandbox_env or {})},
+    )
+
+
+# Stands in for Codex's HTTP client: urllib also takes its proxy and the hosts it calls directly from the environment.
+_PROXY_AWARE_CLIENT = """
+import json
+import sys
+import urllib.request
+
+url = json.loads(sys.argv[2].split("=", 1)[1])
+request = urllib.request.Request(f"{url}/responses", data=b'{"input": "task"}', method="POST")
+with urllib.request.urlopen(request, timeout=10) as response:
+    print(response.read().decode())
+"""
+
+
+@pytest.mark.parametrize("inherit_env", [False, True])
+def test_a_task_proxy_does_not_carry_calls_to_the_forwarder(tmp_path, inherit_env):
+    requests = []
+
+    class Upstream(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            requests.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"done")
+
+    client = tmp_path / "client.py"
+    client.write_text(_PROXY_AWARE_CLIENT)
+    with socket.socket() as unused:
+        unused.bind(("127.0.0.1", 0))
+        # Nothing listens here once the socket closes, so a call sent to this proxy fails.
+        proxy = {"http_proxy": f"http://127.0.0.1:{unused.getsockname()[1]}", "no_proxy": "internal.example"}
+    with upstream_server(Upstream) as upstream:
+        launched = launch_codex(
+            tmp_path,
+            [sys.executable, str(client)],
+            # The proxy is the sandbox's own, which Codex gets with inherit_env, or one that SandboxAccess.env states.
+            env={} if inherit_env else proxy,
+            sandbox_env=proxy if inherit_env else None,
+            inherit_env=inherit_env,
+            model_base_url=f"{upstream}/v1",
+        )
+    assert launched.returncode == 0, launched.stderr
+    assert launched.stdout.strip() == "done"
+    assert requests == ["/v1/responses"]
+
+
+TASK_PROXY = "http://proxy.example:3128"
+MODEL_SERVER = "http://model.example:9000/v1"
+
+
+@pytest.mark.parametrize(
+    ("model_base_url", "env", "expected"),
+    [
+        # Neither spelling is set: both name the forwarder's address.
+        (MODEL_SERVER, {"HTTP_PROXY": TASK_PROXY}, ("127.0.0.1", "127.0.0.1")),
+        (MODEL_SERVER, {"all_proxy": "socks5://proxy.example:1080"}, ("127.0.0.1", "127.0.0.1")),
+        # Each spelling keeps its own entries.
+        (
+            MODEL_SERVER,
+            {"HTTP_PROXY": TASK_PROXY, "NO_PROXY": "a.example", "no_proxy": "b.example"},
+            ("a.example,127.0.0.1", "b.example,127.0.0.1"),
+        ),
+        # A spelling without entries takes the other one's, as a tool that reads both does. Codex reads NO_PROXY
+        # first even when it is empty.
+        (MODEL_SERVER, {"https_proxy": TASK_PROXY, "NO_PROXY": "a.example"}, ("a.example,127.0.0.1",) * 2),
+        (MODEL_SERVER, {"HTTP_PROXY": TASK_PROXY, "no_proxy": "b.example"}, ("b.example,127.0.0.1",) * 2),
+        (
+            MODEL_SERVER,
+            {"HTTP_PROXY": TASK_PROXY, "NO_PROXY": "", "no_proxy": "b.example"},
+            ("b.example,127.0.0.1",) * 2,
+        ),
+        # Codex does not apply "*" to an IP address, so NO_PROXY gains the address. curl and Python read no_proxy
+        # first and take "*" for every host only as the whole value, so no_proxy keeps it.
+        (MODEL_SERVER, {"HTTP_PROXY": TASK_PROXY, "NO_PROXY": "*"}, ("*,127.0.0.1", "*")),
+        (MODEL_SERVER, {"HTTP_PROXY": TASK_PROXY, "no_proxy": "*"}, ("*,127.0.0.1", "*")),
+        (
+            MODEL_SERVER,
+            {"HTTP_PROXY": TASK_PROXY, "NO_PROXY": "*", "no_proxy": "b.example"},
+            ("*,127.0.0.1", "b.example,127.0.0.1"),
+        ),
+        # Without a proxy, or without the forwarder, Codex gets the variables as they are.
+        (MODEL_SERVER, {"NO_PROXY": "a.example"}, ("a.example", None)),
+        (MODEL_SERVER, {}, (None, None)),
+        (None, {"HTTP_PROXY": TASK_PROXY, "NO_PROXY": "a.example"}, ("a.example", None)),
+    ],
+)
+def test_no_proxy_gains_the_forwarder_address_only_beside_a_proxy(tmp_path, model_base_url, env, expected):
+    fake = tmp_path / "fake_codex.mjs"
+    fake.write_text(
+        "const seen = Object.entries(process.env).filter(([name]) => /_proxy$/i.test(name));\n"
+        "console.log(JSON.stringify(Object.fromEntries(seen)));\n"
+    )
+    # The forwarder listens without calling the model server until Codex calls it.
+    launched = launch_codex(tmp_path, [shutil.which("node"), str(fake)], env=env, model_base_url=model_base_url)
+    assert launched.returncode == 0, launched.stderr
+    # Codex and its tools still get the task's proxies, for every other address.
+    proxies = {name: value for name, value in env.items() if name.lower() != "no_proxy"}
+    no_proxy = {name: value for name, value in zip(("NO_PROXY", "no_proxy"), expected) if value is not None}
+    assert json.loads(launched.stdout) == proxies | no_proxy
 
 
 @pytest.mark.parametrize("fault", ["timeout", "truncated_chunk", "truncated_length"])
@@ -465,3 +612,69 @@ def test_snapshot_keeps_every_line_of_a_long_rollout_file(tmp_path):
 def test_snapshot_without_native_sessions_writes_nothing(tmp_path):
     subprocess.run(["node", str(LAUNCHER), "--snapshot", str(tmp_path)], check=True, capture_output=True, timeout=10)
     assert not (tmp_path / "native_session.jsonl").exists()
+
+
+def test_child_requests_keep_the_capture_route_but_have_separate_owners(tmp_path):
+    from nemo_gym.trajectory import AgentInvocation, AgentObservationBundle, ModelCallRecord, join_agent_model_calls
+    from responses_api_agents.codex_agent.transport import _invocation_for_request
+
+    requests = []
+
+    class Upstream(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            requests.append(
+                (self.path, self.headers["x-session-id"], self.rfile.read(int(self.headers["Content-Length"])))
+            )
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"data: done\n\n")
+
+    bodies = [
+        json.dumps({"client_metadata": {"session_id": "root", "thread_id": thread}, "input": "Exact\n α"}).encode()
+        for thread in ["root", "child", "grandchild", "child"]
+    ]
+    bodies += [b"{}", *(json.dumps({"client_metadata": value}).encode() for value in [None, [], "child", 42])]
+    with (
+        upstream_server(Upstream) as upstream,
+        rate_limit_proxy(f"{upstream}/ng-rollout/0-0/v1", tmp_path / "attempts", timeout=10) as proxy,
+    ):
+        for body in bodies:
+            with urlopen(Request(f"{proxy}/responses", data=body)) as response:
+                assert response.read() == b"data: done\n\n"
+    expected = ["invocation", "invocation.child", "invocation.grandchild", "invocation.child"] + [
+        "invocation.unattributed"
+    ] * 5
+    assert [r[1] for r in requests] == expected
+    assert [_invocation_for_request(body, "invocation") for body in bodies] == expected
+    assert all(r[0] == "/ng-rollout/0-0/v1/responses" for r in requests)
+    assert [r[2] for r in requests] == bodies
+
+    # Both forwarders must leave unsupported metadata unowned in the actual join,
+    # even when the native transcript has a complete parent/child hierarchy.
+    for owners in ([r[1] for r in requests], [_invocation_for_request(body, "invocation") for body in bodies]):
+        bundle = AgentObservationBundle(
+            source="codex",
+            records=[
+                AgentInvocation(invocation_id="invocation"),
+                AgentInvocation(invocation_id="invocation.child", parent_invocation_id="invocation"),
+                AgentInvocation(invocation_id="invocation.grandchild", parent_invocation_id="invocation.child"),
+            ],
+        )
+        calls = [
+            ModelCallRecord(model_call_id=f"call-{index}", client_session_id=owner, call_index=index)
+            for index, owner in enumerate(owners)
+        ]
+        joined = join_agent_model_calls(bundle, calls)
+        assert {
+            record.invocation_id: [call.model_call_id for call in record.model_calls] for record in joined.records
+        } == {
+            "invocation": ["call-0"],
+            "invocation.child": ["call-1", "call-3"],
+            "invocation.grandchild": ["call-2"],
+        }
+        assert {gap.detail for gap in joined.gaps if gap.code == "model_call_ownership_unavailable"} == {
+            f"capture:call-{index}:call_index={index}" for index in range(4, 9)
+        }

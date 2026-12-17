@@ -40,3 +40,15 @@ plus the lifecycle review and delivery checks in
 | Token retention and judge projection | An end-to-end synthetic CLI run retained reasoning, token IDs, and log probabilities. The judge received the separate visible projection. |
 | Provider repetition | Tests cover `native_finish_reason=repetition` and `stop_reason=repetition_detected`, including a marker on an earlier stream chunk. |
 | External-contributor CI gate | Hosted Gym CI requires maintainer authorization of the submitted head. The EFB configuration has its own CI and deployed smoke. |
+
+## Later Agentic IF changes
+
+| Review or change | Non-Agentic IF behavior |
+|---|---|
+| [Judge outages #6473](https://github.com/NVIDIA-NeMo/Gym/pull/6473) | A task with exhausted, receipted server errors waits for resume while other tasks finish. Denied access and ambiguous dispatch stop admissions. Settled results are published before the error is raised. Resume validates published rows against saved evidence. |
+| [Large evidence indexes #6581](https://github.com/NVIDIA-NeMo/Gym/pull/6581) | The frozen rubrics already use visible quotes. No evidence span index is constructed. A rejected request has no binary grade. |
+| [Manifest selection #6234](https://github.com/NVIDIA-NeMo/Gym/pull/6234) | The manifest declares text input, instruction following, context preservation, requirements, maintainer and the complete-cohort metric. |
+| [Delivery and output permissions #7156](https://github.com/NVIDIA-NeMo/Gym/pull/7156) | Only verified stop, length and eligible inert function calls reach the frozen rubrics. Cancellation and filtering cannot lower accuracy. Verified empty responses use their own rubrics. Slurm staging directories require an owner-only enclosing run root. |
+| [Effort, limits and endpoint outages #7279](https://github.com/NVIDIA-NeMo/Gym/pull/7279) | The release owns reasoning settings, seed and context-bounded caps. The driver rejects extra template and sampling settings. Ambiguous policy HTTP failures halt admissions without spending another cap. No hosted-provider or alternate-effort profile is declared. |
+| [Cached verification #7504](https://github.com/NVIDIA-NeMo/Gym/pull/7504) | Cached verification reads local receipts. A judge connection known to have failed before dispatch can resume. An ambiguous disconnect keeps its receipt for reconciliation. |
+| [Model-call tracking #6216](https://github.com/NVIDIA-NeMo/Gym/pull/6216) | Each cap has a separate Gym attempt ID. With observability enabled, the single-turn driver records the selected policy response ID and joins it to Gym's model-call capture and trajectory. The synthetic CLI run reports one healthy turn and no missing checks. |

@@ -1036,15 +1036,62 @@ class TestNeMoGymChatCompletionSchemas:
 
         assert params.model_dump(exclude_unset=True)["messages"][2] == tool_message
 
+    @pytest.mark.parametrize("url", ["file:///clips/segment.mp4", "data:video/mp4;base64,YWJj"])
+    def test_tool_video_urls_survive_request_and_trajectory_validation(self, url: str) -> None:
+        part = {"type": "video_url", "video_url": {"url": url}}
+        tool = {"role": "tool", "tool_call_id": "clip", "content": [part]}
+        assert NeMoGymChatCompletionCreateParamsNonStreaming(messages=[tool]).messages == [tool]
+
+        image = {"type": "image_url", "image_url": {"url": "file:///frames/one.jpg", "detail": "high"}}
+        result = {"call_id": "clip", "type": "function_call_output", "output": [part, image]}
+        canonical = [
+            {"type": "input_video", "video_url": url},
+            {"type": "input_image", "image_url": "file:///frames/one.jpg", "detail": "high"},
+        ]
+        assert NeMoGymResponseCreateParamsNonStreaming(input=[result]).input[0].output == canonical
+        for extra in ({}, {"id": "result", "status": "completed"}):
+            response = NeMoGymResponse.model_validate(_response_with_output([{**result, **extra}]))
+            assert response.model_dump(mode="json", exclude_unset=True)["output"][0]["output"] == canonical
+
+    @pytest.mark.parametrize("source", [None, "", "  ", {}, {"url": ""}, {"url": 5}])
+    def test_tool_video_requires_a_url_in_both_apis(self, source: object) -> None:
+        with pytest.raises(ValidationError, match="non-empty URL"):
+            NeMoGymChatCompletionCreateParamsNonStreaming(
+                messages=[
+                    {"role": "tool", "tool_call_id": "clip", "content": [{"type": "video_url", "video_url": source}]}
+                ]
+            )
+        part = {"type": "input_video", "video_url": source}
+        result = {"type": "function_call_output", "call_id": "clip", "output": [part]}
+        with pytest.raises(ValidationError, match="non-empty URL"):
+            NeMoGymResponseCreateParamsNonStreaming(input=[result])
+        with pytest.raises(ValidationError, match="non-empty URL"):
+            NeMoGymResponse.model_validate(_response_with_output([{**result, "id": "result", "status": "completed"}]))
+
+    @pytest.mark.parametrize("sources", [{}, {"video": "file:///a.mp4", "video_url": "file:///b.mp4"}])
+    def test_tool_video_requires_exactly_one_source(self, sources: dict) -> None:
+        part = {"type": "input_video", **sources}
+        with pytest.raises(ValidationError, match="exactly one"):
+            NeMoGymResponseCreateParamsNonStreaming(
+                input=[{"type": "function_call_output", "call_id": "a", "output": [part]}]
+            )
+
     @pytest.mark.parametrize(
-        "part",
-        [
-            {"type": "input_audio", "input_audio": {"data": "YWJj", "format": "wav"}},
-            {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,YWJj"}},
-        ],
-        ids=["audio", "video"],
+        "url",
+        ["data:video/mp4;base64,", "data:image/png;base64,YWJj", "data:video/mp4,YWJj", "file://clip.mp4", "file:///"],
     )
-    def test_tool_message_refuses_other_media_parts(self, part: dict) -> None:
+    def test_tool_video_rejects_malformed_data_and_file_urls(self, url: str) -> None:
+        with pytest.raises(ValidationError, match="tool video"):
+            NeMoGymChatCompletionCreateParamsNonStreaming(
+                messages=[
+                    {"role": "tool", "tool_call_id": "clip", "content": [{"type": "video_url", "video_url": url}]}
+                ]
+            )
+        with pytest.raises(ValidationError, match="tool video"):
+            NeMoGymFunctionCallOutput(call_id="clip", output=[{"type": "input_video", "video_url": url}])
+
+    def test_tool_message_refuses_audio_parts(self) -> None:
+        part = {"type": "input_audio", "input_audio": {"data": "YWJj", "format": "wav"}}
         tool_message = {"role": "tool", "tool_call_id": "c1", "content": [{"type": "text", "text": "x"}, part]}
 
         with pytest.raises(ValidationError):
@@ -1155,11 +1202,49 @@ class TestNeMoGymChatCompletionSchemas:
     @pytest.mark.parametrize(
         "tool_call",
         [
+            {"id": "call_1", "type": "function", "index": 0, "function": {"name": "bash", "arguments": "{}"}},
+            {"id": "call_1", "type": "custom", "index": 0, "custom": {"name": "bash", "input": "ls"}},
+            {
+                "id": "call_1",
+                "type": "function",
+                "index": 1,
+                "name": "bash",
+                "function": {"name": "bash", "arguments": "{}"},
+            },
+        ],
+    )
+    def test_tool_call_strips_the_outer_index_without_mutating_input(self, tool_call: dict[str, Any]) -> None:
+        # Some providers return index on non-streaming tool calls, and agents replay the assistant message unchanged.
+        payload = {
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "ok"},
+            ],
+            "model": "m",
+        }
+        original = deepcopy(payload)
+
+        params = NeMoGymChatCompletionCreateParamsNonStreaming.model_validate(payload)
+
+        expected = {key: value for key, value in tool_call.items() if key not in ("index", "name")}
+        assert params.messages[1]["tool_calls"][0] == expected
+        assert params.model_dump(exclude_unset=True)["messages"][1]["tool_calls"][0] == expected
+        assert payload == original
+
+    @pytest.mark.parametrize(
+        "tool_call",
+        [
             {
                 "id": "call-1",
                 "type": "function",
                 "function": {"name": "f", "arguments": "{}"},
                 "not_a_real_field": 1,
+            },
+            {
+                "id": "call-1",
+                "type": "function",
+                "function": {"name": "f", "arguments": "{}", "index": 0},
             },
             {
                 "id": "call-1",
@@ -2468,6 +2553,25 @@ def test_response_accepts_provider_specific_service_tier() -> None:
     assert response.service_tier == "on-demand"
 
 
+def test_chat_request_drops_cache_control_from_messages_and_content_parts() -> None:
+    from nemo_gym.core.responses_api_types import NeMoGymChatCompletionCreateParamsNonStreaming
+
+    params = NeMoGymChatCompletionCreateParamsNonStreaming.model_validate(
+        {
+            "messages": [
+                {"role": "system", "content": "be brief", "cache_control": {"type": "ephemeral"}},
+                {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}],
+                },
+            ]
+        }
+    )
+
+    assert params.messages[0] == {"role": "system", "content": "be brief"}
+    assert params.messages[1]["content"] == [{"type": "text", "text": "hi"}]
+
+
 def test_chat_request_drops_litellm_provider_specific_fields_from_history() -> None:
     from nemo_gym.core.responses_api_types import NeMoGymChatCompletionCreateParamsNonStreaming
 
@@ -2516,6 +2620,30 @@ def test_cache_write_usage_omission_is_unknown() -> None:
     details = NeMoGymResponseInputTokensDetails(cached_tokens=None)
     assert details.cache_write_tokens is None
     assert "cache_write_tokens" not in details.model_dump(exclude_unset=True)
+
+
+@pytest.mark.parametrize(("reported", "expected"), [(True, None), ("60", None), (60.0, None), (0, 0), (60, 60)])
+def test_chat_completion_keeps_a_malformed_cache_write_count_unknown(reported: object, expected: int | None) -> None:
+    payload = {
+        "id": "c1",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "m",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+        "usage": {
+            "prompt_tokens": 10,
+            "completion_tokens": 2,
+            "total_tokens": 12,
+            "prompt_tokens_details": {"cache_write_tokens": reported, "cache_creation_tokens": 7},
+        },
+    }
+    before = deepcopy(payload)
+
+    details = NeMoGymChatCompletion.model_validate(payload).usage.prompt_tokens_details
+
+    assert details.cache_write_tokens == expected
+    assert details.model_extra == {"cache_creation_tokens": 7}
+    assert payload == before
 
 
 class TestUntypedInputItems:

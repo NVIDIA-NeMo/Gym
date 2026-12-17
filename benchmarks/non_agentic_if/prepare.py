@@ -23,14 +23,21 @@ def digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def private_directory(path: Path) -> Path:
+def private_directory(path: Path, *, allow_private_ancestor: bool = False) -> Path:
     path = path.expanduser().resolve()
     if any((parent / ".git").is_file() or (parent / ".git/HEAD").is_file() for parent in (path, *path.parents)):
         raise ValueError("Keep private benchmark artifacts outside Git")
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077:
-        raise ValueError("The benchmark cache must be owner-only")
-    return path
+    # Slurm stages artifacts at 0755. A private run root can protect those subdirectories.
+    for parent in (path, *path.parents):
+        info = parent.stat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o022:
+            break
+        if not info.st_mode & 0o077:
+            return path
+        if not allow_private_ancestor:
+            break
+    raise ValueError("The benchmark directory must be owner-only")
 
 
 def write_private_bytes(path: Path, data: bytes) -> None:
