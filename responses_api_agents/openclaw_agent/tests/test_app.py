@@ -28,6 +28,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import psutil
 import pytest
 import yaml
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
 
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
@@ -1346,16 +1348,51 @@ def test_failed_sqlite_export_keeps_the_envelope_answer(tmp_path: Path, export_r
     assert not run.work_dir.exists()
 
 
-@pytest.mark.parametrize("effort", ["max", None])
+@pytest.mark.parametrize("version", ["2026.6.11", "2026.9.5-beta.1", "latest"])
+def test_local_max_checks_the_installer_override_before_seeding(monkeypatch, version):
+    agent = _make_agent(openclaw_version="2026.11.5")
+    monkeypatch.setenv("OPENCLAW_VERSION", version)
+    with TestClient(agent.setup_webserver()) as client:
+        response = client.post(
+            "/run",
+            json={
+                "responses_create_params": {"input": "task"},
+                "_ng_task_index": 1,
+                "_ng_rollout_index": 2,
+                "_ng_model_sampling": {"reasoning_effort": "max"},
+            },
+        )
+    assert response.status_code == 422
+    assert "max" in response.json()["detail"]
+    agent.server_client.post.assert_not_called()
+
+
+@pytest.mark.parametrize("override", [{"command": "/other/openclaw"}, {"env": {"PATH": "/other"}}])
+def test_max_checks_the_actual_launcher_before_onboarding(tmp_path, override, monkeypatch):
+    monkeypatch.delenv("OPENCLAW_VERSION", raising=False)
+    run = _SQLiteHostRun(tmp_path, openclaw_version="2026.11.5", **override)
+    execute = AsyncMock(return_value=(0, "OpenClaw 2026.9.4 (3a9d69d)", ""))
+    with (
+        model_sampling_context(encode_model_sampling(ModelCallSampling(reasoning_effort="max"))),
+        patch.object(run.agent, "_run_exec", execute),
+        pytest.raises(HTTPException, match="2026.9.4") as error,
+    ):
+        run.run()
+    assert error.value.status_code == 422
+    execute.assert_awaited_once()
+    assert execute.await_args.args[0] == [*run.agent.config.command_parts, "--version"]
+
+
+@pytest.mark.parametrize("effort", ["low", "none", "max", None])
 @pytest.mark.parametrize("flag", [["--thinking", "medium"], ["--thinking=medium"]])
 def test_host_solver_effort_respects_positional_separator(tmp_path, effort, flag):
     extra_args = [*flag, "--", "--thinking", "low"]
-    run = _SQLiteHostRun(tmp_path, thinking="high", extra_args=extra_args)
+    run = _SQLiteHostRun(tmp_path, openclaw_version="2026.11.5", thinking="high", extra_args=extra_args)
     sampling = encode_model_sampling(ModelCallSampling(reasoning_effort=effort)) if effort else None
     with model_sampling_context(sampling), run.stub(agent_result=(0, '{"payloads":[{"text":"42"}]}', "")):
         run.run()
     options = run.agent_cmd[: run.agent_cmd.index("--")]
-    expected = ["--thinking", "max"] if effort else flag
+    expected = ["--thinking", "off" if effort == "none" else effort] if effort else flag
     assert options[-len(expected) :] == expected
     assert run.agent_cmd[run.agent_cmd.index("--") :] == ["--", "--thinking", "low"]
     assert run.agent.config.extra_args == extra_args

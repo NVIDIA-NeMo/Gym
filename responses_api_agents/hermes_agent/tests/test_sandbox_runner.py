@@ -918,6 +918,13 @@ def _hermes(**overrides) -> HermesAgent:
     )
 
 
+@pytest.mark.parametrize("effort", ["low", "none"])
+def test_row_effort_on_the_hermes_provider_request(tmp_path, effort):
+    with _ModelServer([_completion({"content": "solved"})]) as model:
+        _run(_payload(model.base_url, reasoning_effort=effort), tmp_path)
+    assert model.requests[0].get("reasoning_effort") == effort
+
+
 def test_row_effort_reaches_solver_but_hermes_can_disable_thinking_for_one_continuation(tmp_path):
     agent = _hermes()
     sampling = encode_model_sampling(ModelCallSampling(reasoning_effort="max"))

@@ -55,6 +55,7 @@ from nemo_gym.core import (
     StageOutcomePolicyConfig,
     agent_route_failure,
     choose_stage_outcome,
+    current_model_call_reasoning_effort,
     failure_report_for,
     observe_failure,
     sdk_error_details,
@@ -79,6 +80,7 @@ from responses_api_agents.pi_agent.app import (
     PiAgentConfig,
     PiAgentRunRequest,
     PiAgentVerifyResponse,
+    _require_pi_max_effort,
     parse_pi_events,
 )
 
@@ -230,11 +232,11 @@ class PiSandboxedAgent(PiAgent):
             files[remote + "/" + extension] = (Path(__file__).parent.parent / "pi_agent" / extension).read_text()
             cmd.extend(["--extension", remote + "/" + extension])
         cmd += ["--provider", "nemo", "--model", self.config.model]
-        if self.config.thinking:
+        if self.config.thinking and current_model_call_reasoning_effort() is None:
             cmd += ["--thinking", self.config.thinking]
         if system_prompt:
             cmd += ["--append-system-prompt", system_prompt]
-        cmd += self.config.extra_args + [instruction]
+        cmd += self._pi_extra_args() + [instruction]
         with TemporaryDirectory() as directory:
             for i, (target, contents) in enumerate(files.items()):
                 local = Path(directory) / str(i)
@@ -247,7 +249,7 @@ class PiSandboxedAgent(PiAgent):
             raise RuntimeError("Unable to protect Pi session configuration")
         if self.config.pi_version:
             version = await sandbox.exec(
-                command=join([*self.config.command_parts, "--version"]), timeout_s=self.config.timeout
+                command=join([*self.config.command_parts, "--version"]), env=env, timeout_s=self.config.timeout
             )
             if version.return_code != 0 or (version.stdout or "").strip() != self.config.pi_version:
                 raise RuntimeError("Preinstalled Pi version does not match pi_version")
@@ -415,6 +417,8 @@ class PiSandboxedAgent(PiAgent):
         raise ValueError("PiSandboxedAgent requires /run to seed tools and allocate its sandbox")
 
     async def run(self, request: Request, body: PiAgentRunRequest) -> PiSandboxedAgentVerifyResponse:
+        if current_model_call_reasoning_effort() == "max":
+            _require_pi_max_effort(self.config.pi_version or "")
         async with self.sem:
             seeded = await self.server_client.post(
                 server_name=self.config.resources_server.name,

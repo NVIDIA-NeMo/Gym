@@ -267,6 +267,10 @@ def _merge_settings(base: dict[str, Any], override: Mapping[str, Any]) -> dict[s
     return merged
 
 
+def _pi_thinking(effort: str) -> str:
+    return "off" if effort == "none" else effort
+
+
 def _require_pi_max_effort(version: str) -> None:
     # Pi is an npm package: build metadata has no precedence and prereleases precede the matching release.
     match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", version)
@@ -1291,7 +1295,8 @@ class PiAgent(SimpleResponsesAPIAgent):
         command += ["--no-skills", "--no-prompt-templates", "--no-themes"]
         if not self.config.enable_tools:
             command.append("--no-builtin-tools")
-        thinking = current_model_call_reasoning_effort() or self.config.thinking
+        row_effort = current_model_call_reasoning_effort()
+        thinking = _pi_thinking(row_effort) if row_effort else self.config.thinking
         if thinking:
             command += ["--thinking", thinking]
         if system:
@@ -1760,12 +1765,17 @@ class PiAgent(SimpleResponsesAPIAgent):
         compat = {**_DEFAULT_PROVIDER_COMPAT, **self.config.provider_compat}
         level_map = dict(self.config.thinking_level_map)
         sampling = current_model_call_sampling()
-        if self.config.output_token_policy == "fixed" and sampling and sampling.max_output_tokens is not None:
-            model["maxTokens"] = min(model["maxTokens"], sampling.max_output_tokens)
+        if sampling and sampling.max_output_tokens is not None:
+            # Pi uses maxTokens to decide whether a length stop warrants compaction and retry,
+            # even when remaining-context.mjs strips the limit from the outgoing request.
+            cap = sampling.max_output_tokens
+            model["maxTokens"] = (
+                min(self.config.max_output_tokens, cap) if self.config.output_token_policy == "fixed" else cap
+            )
         row_effort = sampling.reasoning_effort if sampling else None
         if row_effort:
             # Pi downgrades unsupported levels (including max) before constructing the model call.
-            level_map[row_effort] = row_effort
+            level_map[_pi_thinking(row_effort)] = row_effort
             compat["supportsReasoningEffort"] = True
         if level_map:
             model["thinkingLevelMap"] = level_map
@@ -1781,6 +1791,15 @@ class PiAgent(SimpleResponsesAPIAgent):
             # with the same invocation used by _build_pi_observations.
             providers["nemo"]["headers"] = {"x-session-id": rollout_id}
         return config
+
+    def _pi_extra_args(self) -> list[str]:
+        args = list(self.config.extra_args)
+        effort = current_model_call_reasoning_effort()
+        if effort is not None:
+            # Pi uses the last --thinking option before the positional separator.
+            end = args.index("--") if "--" in args else len(args)
+            args[end:end] = ["--thinking", _pi_thinking(effort)]
+        return args
 
     async def _run_pi(
         self,
@@ -1864,12 +1883,7 @@ class PiAgent(SimpleResponsesAPIAgent):
         if system_prompt:
             flag = "--system-prompt" if self.config.system_prompt_mode == "replace" else "--append-system-prompt"
             cmd += [flag, system_prompt]
-        extra_args = list(self.config.extra_args)
-        if row_effort is not None:
-            # Pi uses the last --thinking option, and treats all tokens following -- as positional.
-            end = extra_args.index("--") if "--" in extra_args else len(extra_args)
-            extra_args[end:end] = ["--thinking", row_effort]
-        cmd += extra_args
+        cmd += self._pi_extra_args()
         cmd.append(instruction)
 
         try:

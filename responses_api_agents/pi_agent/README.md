@@ -343,9 +343,10 @@ Responses retain thinking text, tool calls/results, and Pi-reported usage, inclu
 input tokens and the summary call of each compaction, which Pi reports when the compaction ends. Model limits and
 timeouts preserve gradable partial work after successful agent close. Such a run is returned `incomplete` with the
 limit as its cause in `metadata.ng_agent_outcome`: `agent_timeout` when `timeout` stopped a run that was still
-working, `model_context_limit` when the context window ended it (a model request above the window, or a last reply
-cut below `max_output_tokens`, since Pi asks for fewer output tokens when the window leaves less room), and
-`model_output_limit` when the last reply stopped at `max_output_tokens`.
+working, `model_output_limit` when a length stop reaches the effective output cap, or `model_context_limit` for
+a context overflow or a shorter length stop. Under `fixed`, the effective cap is the smaller of `max_output_tokens`
+and any rollout cap. Under `remaining_context`, only the rollout cap applies. Without one, Gym classifies a
+length stop under that policy as `model_context_limit`.
 Reported provider errors retain partial output and a classified cause for the Environment Server to decide grading and episode retries; independent runtime failures remain execution errors;
 they must not be reported as incorrect solutions. When Pi's overflow recovery, including its recovery of a `length`
 reply cut below the output cap, fails on its compaction call, the run is reported as a provider error with an
@@ -377,8 +378,9 @@ evidence or failed release retains the handle for retry. Cleanup is cooperative,
 
 `auto_compaction` and `output_token_policy` apply to local runs and sandbox sessions alike. Under
 `output_token_policy`, `fixed` caps each request at `max_output_tokens`, and `remaining_context` drops the cap
-so the model server sizes the output from the context the request leaves. Both act on the Gym `model_server`
-provider. With an explicit Pi provider in `models_config`, Pi sends that model's `maxTokens` (16384 when unset) as the
+so the model server sizes the output from the context the request leaves. With either policy, Pi uses
+the effective rollout cap to distinguish an output-limit stop from a shorter reply that may need context
+recovery. Both policies act on the Gym `model_server` provider. With an explicit Pi provider in `models_config`, Pi sends that model's `maxTokens` (16384 when unset) as the
 cap, fitted to its `contextWindow` (128000 when unset). The optional per-call `bash_timeout`
 is local only; sandbox sessions use `sandbox_bash_timeout_seconds`. The dedicated
 `pi_sandboxed_agent` also uses this local adapter inside its sandbox and supplies

@@ -2591,7 +2591,7 @@ async def test_pinned_pi_reports_a_context_overflow_after_a_long_turn(
         assert json.loads(response.metadata["ng_agent_outcome"]) == {"failure_kind": "unknown"}
 
 
-def _tool_turns_then_cut_off(requests, summary_status=200):
+def _tool_turns_then_cut_off(requests, summary_status=200, *, output_tokens=5):
     """A streaming chat model that reasons at length and calls `bash` three times, then replies with text cut at
     `length` well below the output cap, and finally answers. Pi's compaction requests, which carry no tools, get a
     summary, or `summary_status` with no body.
@@ -2622,13 +2622,37 @@ def _tool_turns_then_cut_off(requests, summary_status=200):
             "model": body.get("model"),
         }
         chunks = [{**data, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}]
+        output = output_tokens if finish == "length" else 5
         chunks.append(
-            {**data, "choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}
+            {
+                **data,
+                "choices": [],
+                "usage": {"prompt_tokens": 10, "completion_tokens": output, "total_tokens": 10 + output},
+            }
         )
         stream = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
         return 200, "text/event-stream", f"{stream}data: [DONE]\n\n".encode()
 
     return handle
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux sandbox contract")
+async def test_pinned_pi_does_not_retry_a_remaining_context_rollout_cap(setup, tmp_path, monkeypatch):
+    agent, _ = setup
+    agent.config.output_token_policy = "remaining_context"
+    agent.config.auto_compaction = True
+    agent.config.max_output_tokens = 131072
+    model = functools.partial(_tool_turns_then_cut_off, output_tokens=32768)
+    with model_sampling_context(encode_model_sampling(ModelCallSampling(max_output_tokens=32768))):
+        async with _pinned_pi_activation(setup, tmp_path, monkeypatch, grants=lambda up, down: [], model=model) as run:
+            response = await run.activation
+    assert response.status == "incomplete"
+    assert json.loads(response.metadata["ng_agent_outcome"])["failure_kind"] == "model_output_limit"
+    assert len(run.requests) == 4
+    assert all(
+        "tools" in request and "max_tokens" not in request and "max_completion_tokens" not in request
+        for request in run.requests
+    )
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux sandbox contract")
@@ -3770,9 +3794,11 @@ def test_thinking_level_map_keeps_the_gym_model_server_route(setup):
     assert provider["models"][0]["thinkingLevelMap"] == {"max": "max"}
 
 
-@pytest.mark.parametrize("effort", ["medium", "max"])
-async def test_rollout_effort_reaches_pi_cli_and_model(setup, effort):
+@pytest.mark.parametrize("effort", ["none", "low", "medium", "max"])
+@pytest.mark.parametrize("policy", ["fixed", "remaining_context"])
+async def test_rollout_effort_reaches_pi_cli_and_model(setup, effort, policy):
     agent, sandbox = setup
+    agent.config.output_token_policy = policy
     if effort == "max":
         agent.config.pi_version = "0.80.6"
     agent.config.thinking = "high"
@@ -3781,11 +3807,12 @@ async def test_rollout_effort_reaches_pi_cli_and_model(setup, effort):
         request, session_id, task = await activate(agent, sandbox)
         await task
         command = staged(sandbox)["command"]
-        assert command[command.index("--thinking") + 1] == effort
+        thinking = "off" if effort == "none" else effort
+        assert command[command.index("--thinking") + 1] == thinking
         provider = json.loads(sandbox.files[f"{sandbox.directory}/home/.pi/agent/models.json"])["providers"]["nemo"]
         assert provider["compat"]["supportsReasoningEffort"] is True
         assert provider["models"][0]["maxTokens"] == 128
-        assert provider["models"][0]["thinkingLevelMap"][effort] == effort
+        assert provider["models"][0]["thinkingLevelMap"][thinking] == effort
         await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
     assert agent.config.thinking == "high"
     default_provider = agent._build_models_config()["providers"]["nemo"]

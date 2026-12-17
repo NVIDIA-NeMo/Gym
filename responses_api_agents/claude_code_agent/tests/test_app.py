@@ -1842,11 +1842,18 @@ async def test_unseeded_responses_do_not_pick_up_configured_skills(monkeypatch):
     )
 
 
-def test_row_effort_overrides_the_configured_solver_effort():
-    agent = _make_agent(reasoning_effort="high")
-    sampling = encode_model_sampling(ModelCallSampling(reasoning_effort="max"))
+@pytest.mark.parametrize("effort", ["low", "max", "none"])
+@pytest.mark.parametrize("thinking", ["enabled", "disabled"])
+def test_row_effort_overrides_the_configured_solver_effort(effort, thinking):
+    agent = _make_agent(reasoning_effort="high", thinking=thinking, max_thinking_tokens=4096)
+    sampling = encode_model_sampling(ModelCallSampling(reasoning_effort=effort))
     with model_sampling_context(sampling):
         command = agent._build_command("model", "solve the problem")
-    assert command[command.index("--effort") + 1] == "max"
+    if effort == "none":
+        assert "--effort" not in command and "--max-thinking-tokens" not in command
+        assert command[command.index("--thinking") + 1] == "disabled"
+    else:
+        assert command[command.index("--effort") + 1] == effort
+        assert "disabled" not in command
     command = agent._build_command("model", "solve the problem")
     assert command[command.index("--effort") + 1] == "high"

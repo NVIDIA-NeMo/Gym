@@ -309,7 +309,7 @@ class TestLocalRuntimeSetup:
                 spawn.assert_not_awaited()
         assert (len(log.read_text().splitlines()) if log.exists() else 0) == probe_count
 
-    @pytest.mark.parametrize("effort", ["max", None])
+    @pytest.mark.parametrize("effort", ["low", "none", "max", None])
     @pytest.mark.parametrize("positional", [[], ["--", "--thinking", "low"]])
     async def test_host_row_effort_wins_over_extra_options(self, tmp_path, effort, positional):
         extra_args = ["--thinking", "medium", *positional]
@@ -325,7 +325,8 @@ class TestLocalRuntimeSetup:
         args = spawn.await_args.args
         options = args[: args.index("--")] if "--" in args else args
         values = [options[index + 1] for index, value in enumerate(options) if value == "--thinking"]
-        assert values == (["medium", "max"] if effort else ["high", "medium"])
+        expected = "off" if effort == "none" else effort
+        assert values == (["medium", expected] if effort else ["high", "medium"])
         if positional:
             assert args[args.index("--") :] == (*positional, "task")
         assert agent.config.extra_args == extra_args

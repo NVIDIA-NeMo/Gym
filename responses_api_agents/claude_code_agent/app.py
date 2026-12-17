@@ -474,8 +474,9 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         if self.config.bare and not skills_active:
             cmd.append("--bare")
         cmd += ["--model", model]
-        effort = current_model_call_reasoning_effort() or self.config.reasoning_effort
-        if effort:
+        row_effort = current_model_call_reasoning_effort()
+        effort = row_effort or self.config.reasoning_effort
+        if effort and row_effort != "none":
             cmd += ["--effort", effort]
         effective_mcp_config = mcp_config if mcp_config is not None else self.config.mcp_config
         if effective_mcp_config:
@@ -490,9 +491,11 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
             cmd += ["--tools", self.config.tools]
         if self.config.session_name:
             cmd += ["--name", self.config.session_name]
-        if self.config.thinking:
+        if row_effort == "none":
+            cmd += ["--thinking", "disabled"]
+        elif self.config.thinking and not (row_effort and self.config.thinking == "disabled"):
             cmd += ["--thinking", self.config.thinking]
-        if self.config.max_thinking_tokens is not None:
+        if row_effort != "none" and self.config.max_thinking_tokens is not None:
             cmd += ["--max-thinking-tokens", str(self.config.max_thinking_tokens)]
         if self.config.max_turns is not None:
             cmd += ["--max-turns", str(self.config.max_turns)]

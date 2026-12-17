@@ -88,8 +88,8 @@ def _api_path(route_path: str) -> str:
     return parsed[1] if parsed is not None else route_path
 
 
-async def _reject(scope: Scope, receive: Receive, send: Send, detail: str) -> None:
-    await JSONResponse({"detail": detail}, status_code=422)(scope, receive, send)
+async def _reject(scope: Scope, receive: Receive, send: Send, detail: str, *, status_code: int = 422) -> None:
+    await JSONResponse({"detail": detail}, status_code=status_code)(scope, receive, send)
 
 
 class ModelSamplingMiddleware:
@@ -146,6 +146,8 @@ class ModelSamplingMiddleware:
                     receive,
                     send,
                     f"This model server does not apply the rollout's chat-template reasoning effort on {parsed.api_path}",
+                    # A serving configuration conflict must fail the episode. The default policy grades HTTP 422.
+                    status_code=409,
                 )
                 return
             await self._apply(scope, receive, send, parsed.sampling, limit_fields)

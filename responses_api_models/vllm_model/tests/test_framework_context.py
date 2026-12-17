@@ -565,8 +565,7 @@ def test_measurement_matches_generation_prompt_and_options(monkeypatch, tmp_path
 
 @pytest.mark.parametrize(("effort", "row_effort"), [("max", None), ("high", None), (None, "max"), ("medium", "max")])
 def test_measurement_renders_the_reasoning_effort_generation_forwards(monkeypatch, tmp_path, effort, row_effort):
-    # Codex sends effort `max`, which the SDK does not list. Measuring must accept it and render the
-    # prompt with the same reasoning_effort generation sends, since chat templates can depend on it.
+    # Measure with the same effort generation sends, since chat templates can depend on it.
     harness = make_capture_harness(monkeypatch, tmp_path)
     harness.model.config.forward_unvalidated_reasoning_effort = True
     harness.model.config.drop_unrepresentable_request_fields = True

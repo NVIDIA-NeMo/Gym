@@ -59,6 +59,16 @@ def test_task_sampling_is_reusable_across_activations() -> None:
         assert sampling.max_output_tokens == cap and sampling.reasoning_effort is None
 
 
+@pytest.mark.parametrize("effort", ["low", "none"])
+def test_explicit_task_effort_survives_the_sampling_url(effort: str) -> None:
+    params = NeMoGymResponseCreateParamsNonStreaming(
+        input=[], metadata={"chat_template_kwargs": json.dumps({"reasoning_effort": effort})}
+    )
+    activation, sampling = task_model_call_sampling(params, ModelCallSampling(reasoning_effort="high"))
+    assert not activation.metadata
+    assert decode_model_sampling(encode_model_sampling(sampling)).reasoning_effort == effort
+
+
 def test_null_task_effort_preserves_the_framework_default() -> None:
     params = NeMoGymResponseCreateParamsNonStreaming(
         input=[], metadata={"chat_template_kwargs": '{"reasoning_effort":null}'}

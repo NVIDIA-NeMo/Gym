@@ -372,11 +372,30 @@ def merge_chat_extra_body(body_dict: Dict[str, Any], *, extra_body: Dict[str, An
     return extra_body | body_dict
 
 
-def _template_overrides(values: dict[str, Any], row_effort: str | None) -> dict[str, Any]:
-    """A null effort leaves the current task or helper default in place."""
-    if row_effort is not None and "reasoning_effort" in values and values["reasoning_effort"] is None:
-        return {key: value for key, value in values.items() if key != "reasoning_effort"}
-    return values
+def _template_effort(
+    row_effort: str,
+    body: dict[str, Any],
+    metadata_kwargs: dict[str, Any],
+    extra_body: dict[str, Any],
+    forwarded: dict[str, Any] | None = None,
+) -> str:
+    """Apply per-call overrides to the row effort without importing unrelated template settings."""
+    if not isinstance(extra_body, dict):
+        raise HTTPException(422, "metadata.extra_body must encode an object")
+    nested = extra_body.get("chat_template_kwargs")
+    if nested is not None and not isinstance(nested, dict):
+        raise HTTPException(422, "extra_body.chat_template_kwargs must be an object")
+    # A helper explicitly disabling thinking must still win over a template effort.
+    if body.get("reasoning_effort", extra_body.get("reasoning_effort")) == "none":
+        return "none"
+    return (
+        metadata_kwargs.get("reasoning_effort")
+        or body.get("reasoning_effort")
+        or (forwarded or {}).get("reasoning_effort")
+        or (nested or {}).get("reasoning_effort")
+        or extra_body.get("reasoning_effort")
+        or row_effort
+    )
 
 
 def _stated_prompt_tokens(message: str) -> int | None:
@@ -1784,23 +1803,6 @@ class VLLMModel(SimpleResponsesAPIModel):
             if tool_dict.get("type") == "function":
                 (tool_dict.get("function") or {}).pop("strict", None)
 
-    def _row_template_defaults(self, row_effort: str, request_extra_body: dict[str, Any]) -> dict[str, Any]:
-        """Merge template defaults before processing the native call's effort and template arguments."""
-        if not isinstance(request_extra_body, dict):
-            raise HTTPException(422, "metadata.extra_body must encode an object")
-        server_kwargs = (self.config.extra_body or {}).get("chat_template_kwargs")
-        call_kwargs = request_extra_body.get("chat_template_kwargs")
-        if any(value is not None and not isinstance(value, dict) for value in (server_kwargs, call_kwargs)):
-            raise HTTPException(422, "extra_body.chat_template_kwargs must be an object")
-        return deepcopy(
-            {
-                **(server_kwargs or {}),
-                **(self.config.chat_template_kwargs or {}),
-                "reasoning_effort": request_extra_body.get("reasoning_effort") or row_effort,
-                **_template_overrides(call_kwargs or {}, row_effort),
-            }
-        )
-
     def _preprocess_chat_completion_create_params(self, request: Request, body_dict: Dict[str, Any]) -> Dict[str, Any]:
         """Preprocess the body dict before issuing a chat completion request.
 
@@ -1834,33 +1836,32 @@ class VLLMModel(SimpleResponsesAPIModel):
         # Apply the trained agent's row after server defaults, leaving explicit per-call effort in charge.
         # A helper (or a recovery that asks for no reasoning) may call the same model with its own effort.
         row_effort = current_model_call_reasoning_effort()
-        if row_effort is not None:
-            chat_template_kwargs = self._row_template_defaults(row_effort, request_extra_body)
-            extra_body.pop("reasoning_effort", None)
-        else:
-            chat_template_kwargs = deepcopy(self.config.chat_template_kwargs or {})
-        extra_body.update(request_extra_body)
-
+        chat_template_kwargs = deepcopy(self.config.chat_template_kwargs or {})
         # Precedence: config baseline -> direct request field -> metadata override.
         # The request field is always popped so it never reaches the engine
         # unmerged; it is applied only when forwarding is enabled.
         request_chat_template_kwargs = body_dict.pop("chat_template_kwargs", None)
         if request_chat_template_kwargs:
             if self.config.forward_request_chat_template_kwargs:
-                chat_template_kwargs.update(_template_overrides(request_chat_template_kwargs, row_effort))
+                chat_template_kwargs.update(request_chat_template_kwargs)
             else:
                 self._warn_request_chat_template_kwargs_dropped("forward_request_chat_template_kwargs is false")
 
-        # The request's effort, for templates that read it from chat_template_kwargs; metadata below still wins.
-        if (row_effort is not None or self.config.reasoning_effort_to_chat_template_kwargs) and body_dict.get(
-            "reasoning_effort"
-        ) is not None:
+        if self.config.reasoning_effort_to_chat_template_kwargs and body_dict.get("reasoning_effort") is not None:
             chat_template_kwargs["reasoning_effort"] = body_dict["reasoning_effort"]
 
-        # Merge global config chat_template_kwargs with per-request overrides in metadata (e.g. per-sample reasoning on/off)
-        metadata_chat_template_kwargs_str = metadata.get("chat_template_kwargs") or "{}"
-        chat_template_kwargs.update(_template_overrides(json.loads(metadata_chat_template_kwargs_str), row_effort))
-
+        metadata_kwargs = json.loads(metadata.get("chat_template_kwargs") or "{}")
+        chat_template_kwargs.update(metadata_kwargs)
+        if row_effort is not None:
+            extra_body.pop("reasoning_effort", None)
+            row_effort = _template_effort(
+                row_effort,
+                body_dict,
+                metadata_kwargs,
+                request_extra_body,
+                request_chat_template_kwargs if self.config.forward_request_chat_template_kwargs else None,
+            )
+        extra_body.update(request_extra_body)
         if chat_template_kwargs:
             body_dict["chat_template_kwargs"] = chat_template_kwargs
 
@@ -1937,6 +1938,12 @@ class VLLMModel(SimpleResponsesAPIModel):
 
         if extra_body:
             body_dict = merge_chat_extra_body(body_dict, extra_body=extra_body)
+        if row_effort is not None:
+            # Only overlay effort after merge_chat_extra_body has selected the same defaults as an untagged call.
+            template = body_dict.get("chat_template_kwargs")
+            if template is not None and not isinstance(template, dict):
+                raise HTTPException(422, "extra_body.chat_template_kwargs must be an object")
+            body_dict["chat_template_kwargs"] = {**(template or {}), "reasoning_effort": row_effort}
         if self.config.priority_by_turn:
             body_dict.setdefault("priority", turn_priority(body_dict["messages"]))
 
@@ -2897,22 +2904,18 @@ class VLLMModel(SimpleResponsesAPIModel):
         # chat path, a request's top-level chat_template_kwargs is never merged here.
         metadata = body_dict.get("metadata") or {}
         row_effort = current_model_call_reasoning_effort()
+        chat_template_kwargs = deepcopy(self.config.chat_template_kwargs or {})
+        metadata_kwargs = json.loads(metadata.get("chat_template_kwargs") or "{}")
+        chat_template_kwargs.update(metadata_kwargs)
         if row_effort is not None:
-            chat_template_kwargs = self._row_template_defaults(
-                row_effort, json.loads(metadata.get("extra_body") or "{}")
+            effort = _template_effort(
+                row_effort, body_dict, metadata_kwargs, json.loads(metadata.get("extra_body") or "{}")
             )
-            if body_dict.get("reasoning_effort") is not None:
-                chat_template_kwargs["reasoning_effort"] = body_dict["reasoning_effort"]
-        else:
-            chat_template_kwargs = deepcopy(self.config.chat_template_kwargs or {})
-        metadata_kwargs_str = metadata.get("chat_template_kwargs") or "{}"
-        chat_template_kwargs.update(_template_overrides(json.loads(metadata_kwargs_str), row_effort))
-
-        if row_effort is not None and (
-            body_dict.get("reasoning_effort") == "none" or chat_template_kwargs.get("reasoning_effort") == "none"
-        ):
-            chat_template_kwargs.pop("reasoning_effort", None)
-            chat_template_kwargs["enable_thinking"] = False
+            if effort == "none":
+                chat_template_kwargs.pop("reasoning_effort", None)
+                chat_template_kwargs["enable_thinking"] = False
+            else:
+                chat_template_kwargs["reasoning_effort"] = effort
 
         return self._chat_template_tokenizer.apply_chat_template(
             messages,
@@ -2980,7 +2983,7 @@ class VLLMModel(SimpleResponsesAPIModel):
         if self.config.extra_body:
             extra_body = deepcopy(self.config.extra_body)
             if self.config.render_chat_template and current_model_call_reasoning_effort() is not None:
-                # The local tokenizer has already consumed these options; the raw completion API receives text.
+                # The raw completion API receives rendered text and cannot apply chat-template options.
                 extra_body.pop("chat_template_kwargs", None)
                 extra_body.pop("reasoning_effort", None)
             # /v1/completions reads only max_tokens and ignores max_completion_tokens, falling back to

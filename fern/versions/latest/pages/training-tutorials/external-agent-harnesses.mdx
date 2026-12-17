@@ -464,7 +464,9 @@ row["_ng_model_sampling"] = {"temperature": 1.0, "top_p": 1.0, "max_output_token
 
 `temperature` and `top_p` replace the values of every model call the rollout's agent makes. `max_output_tokens` caps each call's output limit. Gym leaves a field you omit to the call. The task itself is unchanged.
 
-With a vLLM model server using a chat template, the values can also include `reasoning_effort` (`medium`, `high`, or `max`). This sets the trained agent's per-call template effort. A helper or recovery call can request its own effort. A judge reached through the caller-sampling marker keeps its own settings.
+With a vLLM model server using a chat template, set `reasoning_effort` to `low`, `medium`, `high`, or `max` for the trained agent's model calls. The string `"none"` disables thinking on templates that honor `enable_thinking: false`. An omitted or null task effort preserves the framework default. A helper or recovery call can request its own effort. A judge reached through the caller-sampling marker keeps its own settings.
+
+Use a model and harness that support the requested level. A `max` row requires Pi 0.80.6 or later on Pi and OpenClaw 2026.9.5 or later on OpenClaw. Older versions can reject the setting or silently lower the effort. A harness that sends a fixed solver effort on every call overrides the row just as an explicit helper request does. Check the actual solver request when integrating another harness.
 
 On a `single_agent_turn` environment server, including its flat-row `single_agent_turn_legacy` entrypoint, set `use_task_model_call_sampling: true` to take the effort from the task's `responses_create_params.metadata.chat_template_kwargs` (for example, the JSON string `{"reasoning_effort":"medium"}`) and use its `max_output_tokens` as a per-call cap. This applies when the episode carries framework sampling values. Each model call uses the smallest of the task cap, the framework cap and its own output limit. The verifier still receives the original task.
 

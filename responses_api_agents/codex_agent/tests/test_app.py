@@ -231,11 +231,12 @@ class TestBuildCommand:
 
 
 class TestBuildConfig:
-    def test_rollout_effort_overrides_only_this_sessions_default(self) -> None:
+    @pytest.mark.parametrize("effort", ["low", "none", "max"])
+    def test_rollout_effort_overrides_only_this_sessions_default(self, effort: str) -> None:
         agent = _make_agent(reasoning_effort="high", extra_config={"model_reasoning_effort": "medium"})
-        segment = encode_model_sampling(ModelCallSampling(reasoning_effort="max"))
+        segment = encode_model_sampling(ModelCallSampling(reasoning_effort=effort))
         with model_sampling_context(segment):
-            assert agent._build_config("http://x/v1")["model_reasoning_effort"] == "max"
+            assert agent._build_config("http://x/v1")["model_reasoning_effort"] == effort
         assert agent._build_config("http://x/v1")["model_reasoning_effort"] == "medium"
 
     def test_base_config_isolated_and_pinned_to_gym_provider(self) -> None:

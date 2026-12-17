@@ -339,9 +339,9 @@ class BaseResponsesAPIModelConfig(BaseRunServerInstanceConfig):
         default=False,
         description=(
             "Forward the effort of an Anthropic Messages request (`output_config.effort`) to the backend as the "
-            "Responses `reasoning.effort`, as a /v1/responses request states it. Off by default, which drops the "
-            "effort: the Claude Code CLI states one in every request, `high` unless configured, and a backend can "
-            "refuse a level that it does not serve. Servers that do not send their backend the reasoning effort of "
+            "Responses `reasoning.effort`. Off by default. Calls with a training row effort always forward the "
+            "request's explicit effort so helpers can override the solver default. Servers that do not send "
+            "their backend the reasoning effort of "
             "a request refuse the setting at startup. A request whose `output_config` is neither null nor an object, "
             "or whose effort the pinned OpenAI SDK does not list, is refused with 422."
         ),

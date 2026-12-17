@@ -104,12 +104,13 @@ def _effort_request(kwargs):
     return {"input": "Fix the code", "metadata": {"chat_template_kwargs": json.dumps(kwargs)}}
 
 
-def test_row_effort_overrides_the_opencode_1_solver_default(setup):
+@pytest.mark.parametrize("effort", ["low", "none", "max"])
+def test_row_effort_overrides_the_opencode_1_solver_default(setup, effort):
     agent, sandbox = setup
     configure_task_container(agent, reasoning_effort="high")
-    sampling = encode_model_sampling(ModelCallSampling(reasoning_effort="max"))
+    sampling = encode_model_sampling(ModelCallSampling(reasoning_effort=effort))
     with model_sampling_context(sampling):
-        assert _model_options(agent, sandbox, {"input": "Fix the code"}) == {"reasoningEffort": "max"}
+        assert _model_options(agent, sandbox, {"input": "Fix the code"}) == {"reasoningEffort": effort}
     assert agent.config.reasoning_effort == "high"
 
 

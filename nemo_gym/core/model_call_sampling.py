@@ -59,7 +59,7 @@ class ModelCallSampling(BaseModel):
     # vLLM requires 0 < top_p <= 1.
     top_p: Optional[float] = Field(default=None, gt=0, le=1, allow_inf_nan=False)
     # The trained model's chat-template effort when the call does not select one of its own.
-    reasoning_effort: Literal["medium", "high", "max"] | None = None
+    reasoning_effort: Literal["none", "low", "medium", "high", "max"] | None = None
     # The largest integer that JSON readers using doubles represent exactly.
     max_output_tokens: Optional[int] = Field(default=None, gt=0, le=2**53 - 1)
 

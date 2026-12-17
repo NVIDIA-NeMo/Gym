@@ -27,12 +27,15 @@ from omegaconf import OmegaConf
 from nemo_gym.client import ServerClient
 from nemo_gym.config import GlobalConfigDictParser, ModelServerRef, ResourcesServerRef
 from nemo_gym.core import (
+    ModelCallSampling,
     NeMoGymChatCompletionCreateParamsNonStreaming,
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseFunctionToolCall,
     NeMoGymResponseOutputMessage,
+    encode_model_sampling,
+    model_sampling_context,
 )
 from nemo_gym.models.token_capture import ParentResolutionStatus, TokenEntry, resolve_terminal, stamp_lineage
 from nemo_gym.models.token_capture.consumer import _assemble
@@ -814,6 +817,22 @@ class TestEnv:
         assert env["XDG_DATA_HOME"] == "/tmp/data"
         assert env["FOO"] == "bar"
         assert "EMPTY" not in env
+
+    @pytest.mark.parametrize("effort", ["low", "none"])
+    def test_local_row_effort_overrides_only_the_opencode_1_solver_option(self, effort: str) -> None:
+        options = {"reasoningEffort": "high", "keep": True}
+        agent = _make_agent(
+            model="solver",
+            opencode_version="1.19.6",
+            model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
+            opencode_config={"provider": {"nemo": {"models": {"solver": {"options": options}}}}},
+        )
+        with patch.object(agent, "_resolve_model_base_url", return_value="http://model/v1"):
+            with model_sampling_context(encode_model_sampling(ModelCallSampling(reasoning_effort=effort))):
+                tagged = agent._build_opencode_config()
+            original = agent._build_opencode_config()
+        assert tagged["provider"]["nemo"]["models"]["solver"]["options"] == {"reasoningEffort": effort, "keep": True}
+        assert original["provider"]["nemo"]["models"]["solver"]["options"] == {"reasoningEffort": "high", "keep": True}
 
     def test_model_server_builds_local_provider(self) -> None:
         agent = _make_agent(

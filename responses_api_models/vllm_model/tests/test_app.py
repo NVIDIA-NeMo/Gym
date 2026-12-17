@@ -8103,9 +8103,9 @@ _SAMPLING_BODIES = {
     ("dialect", "mode", "expected_status"),
     [
         ("chat/completions", {"is_responses_native": True}, 200),
-        ("responses", {"is_responses_native": True}, 422),
-        ("messages", {"is_responses_native": True}, 422),
-        ("chat/completions", {"use_completions_api": True, "render_chat_template": False}, 422),
+        ("responses", {"is_responses_native": True}, 409),
+        ("messages", {"is_responses_native": True}, 409),
+        ("chat/completions", {"use_completions_api": True, "render_chat_template": False}, 409),
     ],
 )
 def test_effort_support_follows_the_serving_route(tmp_path, dialect, mode, expected_status):
@@ -8123,6 +8123,37 @@ def test_effort_support_follows_the_serving_route(tmp_path, dialect, mode, expec
         assert not provider.mock_calls
 
 
+@mark.parametrize("configured", [None, {"enable_thinking": True}])
+@mark.parametrize("overrides", [{}, {"reasoning_effort": None}])
+def test_row_effort_does_not_change_other_template_settings(tmp_path, configured, overrides):
+    server = _sampling_model_server(
+        tmp_path,
+        chat_template_kwargs=configured,
+        extra_body={"chat_template_kwargs": {"truncate_history_thinking": True}},
+    )
+    provider = _sampling_provider()
+    server._clients = [provider]
+    client = TestClient(server.setup_webserver())
+    local, tokenizer = _make_chat_template_model(chat_template_kwargs=configured)
+    local.config.extra_body = deepcopy(server.config.extra_body)
+    body = {
+        "messages": [{"role": "user", "content": "task"}],
+        "metadata": {"chat_template_kwargs": json.dumps(overrides)},
+    }
+    for effort in (None, "high"):
+        segment = encode_model_sampling(ModelCallSampling(reasoning_effort=effort))
+        response = client.post(f"/ng-sampling/{segment}/v1/chat/completions", json=body)
+        assert response.status_code == 200, response.text
+        added = {"reasoning_effort": effort} if effort else {}
+        expected = (configured or {}) | overrides or {"truncate_history_thinking": True}
+        assert provider.create_chat_completion.await_args.kwargs["chat_template_kwargs"] == expected | added
+        with model_sampling_context(segment):
+            local._render_messages_via_chat_template(body)
+        assert "truncate_history_thinking" not in tokenizer.last_call
+        assert tokenizer.last_call.get("enable_thinking") == (configured or {}).get("enable_thinking")
+        assert tokenizer.last_call.get("reasoning_effort") == effort
+
+
 @mark.parametrize("helper_effort", [None, "medium"])
 def test_row_preserves_extra_body_template_settings(tmp_path, helper_effort):
     defaults = {"truncate_history_thinking": True, "reasoning_effort": "high"}
@@ -8138,7 +8169,6 @@ def test_row_preserves_extra_body_template_settings(tmp_path, helper_effort):
     response = client.post(f"/ng-sampling/{segment}/v1/chat/completions", json=body)
     assert response.status_code == 200, response.text
     assert provider.create_chat_completion.await_args.kwargs["chat_template_kwargs"] == {
-        "truncate_history_thinking": True,
         "reasoning_effort": helper_effort or "max",
         "keep_tool_details": True,
     }
@@ -8149,13 +8179,16 @@ def test_row_preserves_extra_body_template_settings(tmp_path, helper_effort):
 
 
 @mark.parametrize("direct, nested", [("none", "high"), ("high", "none")])
-def test_helper_can_disable_thinking_during_local_rendering(tmp_path, direct, nested):
+@mark.parametrize("via_extra_body", [False, True])
+def test_helper_can_disable_thinking_during_local_rendering(tmp_path, direct, nested, via_extra_body):
     model, tokenizer = _make_chat_template_model()
     body = {
         "messages": [{"role": "user", "content": "summarize"}],
         "reasoning_effort": direct,
         "metadata": {"chat_template_kwargs": json.dumps({"reasoning_effort": nested})},
     }
+    if via_extra_body:
+        body["metadata"]["extra_body"] = json.dumps({"reasoning_effort": body.pop("reasoning_effort")})
     with model_sampling_context(encode_model_sampling(ModelCallSampling(reasoning_effort="max"))):
         model._render_messages_via_chat_template(body)
     assert tokenizer.last_call["enable_thinking"] is False
@@ -8183,7 +8216,7 @@ def test_row_preserves_defaults_when_the_tokenizer_renders_locally():
     with model_sampling_context(encode_model_sampling(ModelCallSampling(reasoning_effort="max"))):
         prompt = model._render_messages_via_chat_template(body)
         completion = model._build_completion_body_from_chat_body(body, prompt)
-    assert tokenizer.last_call["truncate_history_thinking"] is True
+    assert "truncate_history_thinking" not in tokenizer.last_call
     assert tokenizer.last_call["tool_use_mode"] == "tool_calls"
     assert tokenizer.last_call["reasoning_effort"] == "medium"
     assert "chat_template_kwargs" not in completion
@@ -8223,6 +8256,25 @@ def test_trained_calls_render_the_row_effort_and_keep_a_helpers_explicit_effort(
         sent = provider.create_chat_completion.await_args.kwargs
         assert sent["chat_template_kwargs"] == {"reasoning_effort": expected, "keep": True}
         assert sent.get("max_completion_tokens", sent.get("max_tokens")) == min(limit, 73)
+
+
+@mark.parametrize("dialect", list(_SAMPLING_BODIES))
+@mark.parametrize("effort", ["low", "none"])
+def test_explicit_low_and_disabled_row_effort(tmp_path, dialect, effort):
+    server = _sampling_model_server(
+        tmp_path, chat_template_kwargs={"enable_thinking": True, "reasoning_effort": "high"}
+    )
+    provider = _sampling_provider()
+    server._clients = [provider]
+    segment = encode_model_sampling(ModelCallSampling(reasoning_effort=effort))
+    response = TestClient(server.setup_webserver()).post(
+        f"/ng-sampling/{segment}/v1/{dialect}", json=_SAMPLING_BODIES[dialect][0]
+    )
+    assert response.status_code == 200, response.text
+    sent = provider.create_chat_completion.await_args.kwargs
+    expected = {"enable_thinking": False} if effort == "none" else {"enable_thinking": True, "reasoning_effort": "low"}
+    assert sent["chat_template_kwargs"] == expected
+    assert "reasoning_effort" not in sent
 
 
 def test_tool_result_gets_another_turn_with_the_same_effort_and_cap(tmp_path):

@@ -1260,6 +1260,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                     "limit": {"context": self.config.context_window, "output": self.config.max_output_tokens},
                 },
             )
+            effort = current_model_call_reasoning_effort()
+            if effort and not self._opencode2:
+                model.setdefault("options", {})["reasoningEffort"] = effort
             nemo["models"] = {self.config.model: model}
         if self._model_call_capture_enabled() and not self._opencode2:
             apply_observability_patch(config)
