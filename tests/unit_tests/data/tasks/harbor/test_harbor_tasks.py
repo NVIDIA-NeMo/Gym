@@ -631,6 +631,21 @@ class TestLoadTask:
         with pytest.raises(HarborTaskError, match=f"the .dockerignore line {re.escape(repr(pattern))} excludes more"):
             load_task(folder)
 
+    def test_a_copy_the_overlay_cannot_reproduce_runs_the_recorded_build(self, tmp_path):
+        """Prepare plans such a context as a build (`needs_build` asks the same check); its record then wins."""
+        from nemo_gym.data.tasks.harbor.digest import context_digest
+
+        (tmp_path / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
+        folder = self.write_copy_task(tmp_path, dockerignore="docs/secret.txt\n")
+        with pytest.raises(HarborTaskError, match=r"needs a build \(the .dockerignore line 'docs/secret.txt'"):
+            load_task(folder)
+        built = "registry.example/ds-t:abc"
+        (tmp_path / BUILT_IMAGES_FILE).write_text(
+            json.dumps({context_digest(folder / "environment"): {"image": built}})
+        )
+        task = load_task(folder)
+        assert task.image == built and task.overlay == ()
+
     def test_overlay_dockerfile_records_the_run_lines(self, tmp_path):
         toml = HELLO_TOML + '\n[environment.env]\nDEBIAN_FRONTEND = "teletype"\n'
         folder = write_task(tmp_path / "t", dockerfile=TB21_DEBIAN_DOCKERFILE, toml=toml)

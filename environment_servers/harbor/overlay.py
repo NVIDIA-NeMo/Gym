@@ -16,6 +16,7 @@ import posixpath
 import shlex
 import stat
 from collections.abc import Mapping
+from pathlib import Path
 
 from environment_servers.harbor.users import (
     _exec_as_root_user,
@@ -190,26 +191,37 @@ class HarborOverlayMixin:
         async def copy(step: OverlayCopy, label: str) -> None:
             """Upload each source of the line from the build context, as root: a directory's contents into the
             destination, a file where Docker would put it, with its mode. The upload skips what the task digest
-            skips."""
+            skips. The remaining build budget bounds each source whole (packing, upload, extraction), as it bounds
+            a RUN line. A transfer command that fails in the sandbox is the task's fault, as a failing RUN line is;
+            a provider that cannot run it raises its own error, and the seed is retried."""
             context = task.path / "environment"
             for source in step.sources:
                 local = context / source
                 remaining = deadline - loop.time()
                 if remaining <= 0:
                     raise HarborOverlayError(f"{label} not run: [environment].build_timeout_sec={budget} is used up")
+                bound = asyncio.timeout(remaining)
                 try:
-                    if local.is_dir():
-                        await upload_dir(sandbox, local, step.destination, timeout_s=remaining, ignore=is_ignored)
-                    else:
-                        target = await as_root(overlay_copy_target_command(step, source), label, "destination")
-                        path = (target.stdout or "").strip().splitlines()[-1]
-                        await sandbox.upload(local, path)
-                        # A single-file upload does not keep the mode on every provider (Apptainer writes 0664),
-                        # and Docker's COPY keeps it: an executable script must stay executable.
-                        mode = stat.S_IMODE(local.stat().st_mode)
-                        await as_root(f"chmod {mode:o} {shlex.quote(path)}", label, "file mode")
+                    async with bound:
+                        await copy_source(step, source, local, label, remaining)
+                except TimeoutError as exc:
+                    if not bound.expired():
+                        raise  # the provider's own timeout, not the build budget
+                    raise HarborOverlayError(f"{label} exceeded [environment].build_timeout_sec={budget}") from exc
                 except SandboxTransferError as exc:
-                    raise HarborOverlayUnavailable(f"{label}: {exc}") from exc
+                    raise HarborOverlayError(f"{label}: {exc}") from exc
+
+        async def copy_source(step: OverlayCopy, source: str, local: Path, label: str, remaining: float) -> None:
+            if local.is_dir():
+                await upload_dir(sandbox, local, step.destination, timeout_s=remaining, ignore=is_ignored)
+                return
+            target = await as_root(overlay_copy_target_command(step, source), label, "destination")
+            path = (target.stdout or "").strip().splitlines()[-1]
+            await sandbox.upload(local, path)
+            # A single-file upload does not keep the mode on every provider (Apptainer writes 0664),
+            # and Docker's COPY keeps it: an executable script must stay executable.
+            mode = stat.S_IMODE(local.stat().st_mode)
+            await as_root(f"chmod {mode:o} {shlex.quote(path)}", label, "file mode")
 
         workdirs = list(task.overlay_workdirs)
         for index, step in enumerate(task.overlay, 1):

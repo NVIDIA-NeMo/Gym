@@ -37,7 +37,14 @@ from nemo_gym.data.tasks.harbor.dockerfile import (
 from nemo_gym.data.tasks.harbor.models import HarborEnvironment
 from nemo_gym.data.tasks.harbor.records import MAIN_SERVICE, VERIFIER_SERVICE, read_image_configs
 from nemo_gym.data.tasks.harbor.registry import PLATFORM
-from nemo_gym.data.tasks.harbor.task import DOCKERFILE, TASK_FILE, HarborTaskConfig, is_task_folder, iter_task_folders
+from nemo_gym.data.tasks.harbor.task import (
+    DOCKERFILE,
+    TASK_FILE,
+    HarborTaskConfig,
+    copy_sources_need_build,
+    is_task_folder,
+    iter_task_folders,
+)
 from nemo_gym.data.tasks.harbor.verifier_env import verifier_build_context, verifier_build_environment
 
 
@@ -94,34 +101,37 @@ def detect_tool(repository: str | None = None) -> str | None:
 
 
 def needs_build(
-    dockerfile_text: str, image_configs: dict[str, Any] | None = None, *, allow_copy: bool = False
+    dockerfile_text: str,
+    image_configs: dict[str, Any] | None = None,
+    *,
+    allow_copy: bool = False,
+    context: Path | None = None,
 ) -> bool:
     """Whether a Dockerfile is outside what pull and overlay mode can run.
 
     A file whose instructions can only be resolved against its base image's configuration is
     resolved against the record in ``image_configs`` (``compose-images.json``, as prepare records
     it before planning builds). Without a record the file is classed as a build, so a context is
-    never left unbuilt because the base image was unknown.
+    never left unbuilt because the base image was unknown. With ``context`` (the Dockerfile's folder), a
+    ``COPY`` the overlay cannot reproduce (:func:`copy_sources_need_build`) is a build too, as the loader sees it.
     """
     try:
         parsed = parse_dockerfile(dockerfile_text, allow_copy=allow_copy)
     except DockerfileNeedsBuild:
         return True
     try:
-        resolve_dockerfile(parsed, None)
-        return False
+        resolved = resolve_dockerfile(parsed, None)
     except DockerfileNeedsBuild:
         return True
     except ImageConfigRequired:
-        pass
-    record = (image_configs or {}).get(parsed.image)
-    if record is None:
-        return True
-    try:
-        resolve_dockerfile(parsed, BaseImageConfig.from_record(record))
-    except (DockerfileNeedsBuild, ImageConfigRequired):
-        return True
-    return False
+        record = (image_configs or {}).get(parsed.image)
+        if record is None:
+            return True
+        try:
+            resolved = resolve_dockerfile(parsed, BaseImageConfig.from_record(record))
+        except (DockerfileNeedsBuild, ImageConfigRequired):
+            return True
+    return context is not None and copy_sources_need_build(context, resolved.runs) is not None
 
 
 @dataclass(frozen=True)
@@ -311,7 +321,7 @@ def plan_builds(
             (force and config.environment.docker_image)
             or (
                 not config.environment.docker_image
-                and needs_build(text, image_configs, allow_copy=dataset.overlay_copy)
+                and needs_build(text, image_configs, allow_copy=dataset.overlay_copy, context=context)
             )
         ):
             planned.append(MAIN_SERVICE)

@@ -39,7 +39,13 @@ from environment_servers.harbor.tests.conftest import (
 )
 from environment_servers.harbor.verifier import _verifier_image
 from nemo_gym.data.tasks.harbor import HarborTaskError, OverlayCopy, OverlayRun, load_task
-from nemo_gym.sandbox import SandboxExecResult, SandboxSpec, cpu_cap_env
+from nemo_gym.sandbox import (
+    SandboxExecResult,
+    SandboxSpec,
+    SandboxTransferError,
+    SandboxUnavailableError,
+    cpu_cap_env,
+)
 
 
 # The CPU-count hints every sandbox of a `cpus = 1` task (TASK_TOML) is created with, under the task's own variables.
@@ -253,23 +259,81 @@ class TestOverlay:
         assert sandbox.execs[chmod]["ran_as"] == "root"
         assert chmod < next(i for i, c in enumerate(commands) if "/app/setup.sh" in c and "exec /bin/sh" in c)
 
-    async def test_a_failing_copy_upload_is_retriable_and_names_the_line(self, tmp_path, monkeypatch):
+    def copy_task_server(self, tmp_path, monkeypatch, dockerfile, sandbox, toml=TASK_TOML):
         folder = tmp_path / "datasets" / "ds"
-        (folder / "hello" / "environment").mkdir(parents=True)
+        (folder / "hello" / "environment" / "docs").mkdir(parents=True)
+        (folder / "hello" / "environment" / "docs" / "a.txt").write_text("a\n")
         (folder / "hello" / "environment" / "note.txt").write_text("note\n")
         (folder / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
-        server, task, sandbox, _ = self.overlay_server(
+        return self.overlay_server(tmp_path, monkeypatch, dockerfile=dockerfile, toml=toml, sandbox=sandbox)
+
+    async def test_a_copy_the_sandbox_cannot_write_is_a_terminal_seed_failure_naming_the_line(
+        self, tmp_path, monkeypatch
+    ):
+        """A transfer command that fails inside the sandbox fails the same way on every retry: the task's fault."""
+        server, task, sandbox, _ = self.copy_task_server(
             tmp_path,
             monkeypatch,
-            dockerfile="FROM debian:bookworm-slim\nCOPY note.txt /notes/n.txt\nENTRYPOINT []\n",
-            sandbox=CopySandbox(fail_upload=True),
+            "FROM debian:bookworm-slim\nCOPY note.txt /notes/n.txt\nENTRYPOINT []\n",
+            CopySandbox(upload_error=SandboxTransferError("tar: cannot write")),
         )
 
         response = await run_episode(server, task)
 
         failure = response.failure
-        assert failure.stage == "seed" and not failure.terminal
+        assert failure.stage == "seed" and failure.terminal
         assert "COPY line 1/1 'COPY note.txt /notes/n.txt': tar: cannot write" in failure.failure_reason
+        assert sandbox.stopped and server.server_client.calls == []
+
+    async def test_a_directory_copy_onto_an_existing_file_is_a_terminal_seed_failure(self, tmp_path, monkeypatch):
+        """tar cannot make the destination directory where a regular file stands (exit 1, `File exists`)."""
+        server, task, sandbox, _ = self.copy_task_server(
+            tmp_path,
+            monkeypatch,
+            "FROM debian:bookworm-slim\nCOPY docs /etc/hostname\nENTRYPOINT []\n",
+            CopySandbox(unpack_exists=True),
+        )
+
+        response = await run_episode(server, task)
+
+        failure = response.failure
+        assert failure.stage == "seed" and failure.terminal
+        assert "COPY line 1/1 'COPY docs /etc/hostname'" in failure.failure_reason
+        assert "File exists" in failure.failure_reason
+        assert sandbox.stopped and server.server_client.calls == []
+
+    async def test_a_provider_that_cannot_take_the_copy_leaves_the_seed_retryable(self, tmp_path, monkeypatch):
+        server, task, sandbox, _ = self.copy_task_server(
+            tmp_path,
+            monkeypatch,
+            "FROM debian:bookworm-slim\nCOPY note.txt /notes/n.txt\nENTRYPOINT []\n",
+            CopySandbox(upload_error=SandboxUnavailableError("the sandbox is gone")),
+        )
+
+        response = await run_episode(server, task)
+
+        assert response.failure.stage == "seed" and not response.failure.terminal
+        assert sandbox.stopped and server.server_client.calls == []
+
+    @pytest.mark.parametrize("line", ["COPY note.txt /notes/n.txt", "COPY docs /w/docs"])
+    async def test_a_copy_slower_than_the_build_budget_fails_as_a_build_timeout(self, tmp_path, monkeypatch, line):
+        """The budget bounds packing and uploading too, not only the extraction: a file and a directory alike."""
+        toml = TASK_TOML.replace("cpus = 1", "build_timeout_sec = 0.3\ncpus = 1")
+        server, task, sandbox, _ = self.copy_task_server(
+            tmp_path,
+            monkeypatch,
+            f"FROM debian:bookworm-slim\n{line}\nENTRYPOINT []\n",
+            CopySandbox(upload_delay=30),
+            toml=toml,
+        )
+
+        started = asyncio.get_running_loop().time()
+        response = await run_episode(server, task)
+
+        assert asyncio.get_running_loop().time() - started < 10
+        failure = response.failure
+        assert failure.stage == "seed" and failure.terminal
+        assert f"COPY line 1/1 {line!r} exceeded [environment].build_timeout_sec=0.3" in failure.failure_reason
         assert sandbox.stopped and server.server_client.calls == []
 
     async def test_root_image_without_user_keeps_the_plain_exec_path(self, tmp_path, monkeypatch):
