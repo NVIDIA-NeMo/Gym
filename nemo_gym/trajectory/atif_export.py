@@ -1181,15 +1181,21 @@ def export_rollouts_to_atif(config: ExportAtifConfig) -> AtifExportResult:
 
 TRANSCRIPT_EXPORT_PROFILE = "ng-transcript-to-atif-v1"
 _TEXT_PART_TYPES = frozenset({"input_text", "output_text", "text"})
+# The media parts of a message or tool output, by the kind their placeholder names.
+_MEDIA_PART_KINDS = {"input_image": "image", "input_file": "file", "input_audio": "audio", "input_video": "video"}
 
 
-def _transcript_text(value: Any, *, path: str, reasons: set[str] | None = None) -> AtifContent:
-    """Text content of a message or tool output; images and other parts are not representable.
+def _transcript_text(value: Any, *, path: str, reasons: set[str], model_output: bool = False) -> AtifContent:
+    """Text content of a message or tool output.
 
-    With ``reasons`` (the model's own output), a ``refusal`` part exports as its text and is noted there:
-    the model refused, the harness went on, and the episode is still graded, as Harbor grades a refused
-    Terminus turn (Harbor keeps an empty step; the text is kept here). Without it, a refusal is rejected
-    like any other non-text part.
+    A media part (image, file, audio, video) exports as a text placeholder that names its kind, such as
+    ``[image]``, and is noted in ``reasons`` as ``media_dropped``: the transcript has no file to reference
+    the media by, and the rest of the step is still what the agent saw, so the episode is still graded.
+
+    With ``model_output`` (the model's own message), a ``refusal`` part exports as its text and is noted in
+    ``reasons``: the model refused, the harness went on, and the episode is still graded, as Harbor grades a
+    refused Terminus turn (Harbor keeps an empty step; the text is kept here). Without it, a refusal is
+    rejected like any other part that is neither text nor media.
     """
     if isinstance(value, str):
         return value
@@ -1200,7 +1206,11 @@ def _transcript_text(value: Any, *, path: str, reasons: set[str] | None = None) 
         raw = _json_value(part)
         if not isinstance(raw, dict):
             raise _path_error(f"{path}[{index}]", "only text content parts are supported")
-        if raw.get("type") == "refusal" and reasons is not None:
+        if raw.get("type") in _MEDIA_PART_KINDS:
+            reasons.add("media_dropped")
+            parts.append(AtifContentPart(type="text", text=f"[{_MEDIA_PART_KINDS[raw['type']]}]"))
+            continue
+        if raw.get("type") == "refusal" and model_output:
             field = "refusal"
             reasons.add("refusal")
         elif raw.get("type") in _TEXT_PART_TYPES:
@@ -1228,9 +1238,9 @@ def _transcript_items(items: Any, *, path: str) -> list[Any]:
         raise _path_error(path, f"not a Responses API conversation: {exc.errors()[0].get('msg', exc)}") from exc
 
 
-def _attach_user_observation(step: AtifStep, item: Any, *, path: str) -> None:
+def _attach_user_observation(step: AtifStep, item: Any, *, path: str, reasons: set[str]) -> None:
     """The Terminus extension: a user turn after agent output is what that step observed."""
-    result = AtifObservationResult(content=_transcript_text(item.content, path=f"{path}.content"))
+    result = AtifObservationResult(content=_transcript_text(item.content, path=f"{path}.content", reasons=reasons))
     results = list(step.observation.results) if step.observation is not None else []
     results.append(result)
     step.observation = AtifObservation(results=results)
@@ -1255,7 +1265,8 @@ def transcript_to_atif(
     ``input_items`` is the task's ``responses_create_params.input`` (a string or item list) and
     ``output_items`` the agent's ``response.output``. Shapes a model causes (reasoning without an answer
     when it ran out of tokens, several reasoning segments, empty or encrypted reasoning, arguments that are
-    not a JSON object) export with the departure named under ``extra.nemo_gym.conversion`` (``status:
+    not a JSON object) and media parts of a message or tool output (exported as a placeholder such as
+    ``[image]``) export with the departure named under ``extra.nemo_gym.conversion`` (``status:
     partial``, ``reasons``); raises :class:`AtifExportError` only for what the mapping cannot represent at
     all (a copied assistant turn, a later system turn, a result for no call or a second
     ``function_call_output`` for the same ``call_id``, item types ATIF has no place for).
@@ -1308,14 +1319,14 @@ def transcript_to_atif(
                 if item.role != "user":
                     raise _path_error(path, "later system or developer turns are not supported")
                 flush_reasoning(path)
-                _attach_user_observation(agent_steps[-1], item, path=path)
+                _attach_user_observation(agent_steps[-1], item, path=path, reasons=reasons)
             else:
                 # ATIF has no developer source; developer instructions are system instructions to the model.
                 steps.append(
                     AtifStep(
                         step_id=len(steps) + 1,
                         source="system" if item.role == "developer" else item.role,
-                        message=_transcript_text(item.content, path=f"{path}.content"),
+                        message=_transcript_text(item.content, path=f"{path}.content", reasons=reasons),
                         extra={"nemo_gym": {"role": "developer"}} if item.role == "developer" else None,
                     )
                 )
@@ -1370,7 +1381,7 @@ def transcript_to_atif(
             results.append(
                 AtifObservationResult(
                     source_call_id=item.call_id,
-                    content=_transcript_text(item.output, path=f"{path}.output"),
+                    content=_transcript_text(item.output, path=f"{path}.output", reasons=reasons),
                     extra={"nemo_gym": {"source_item_id": item.id}} if item.id is not None else None,
                 )
             )
@@ -1379,7 +1390,9 @@ def transcript_to_atif(
             continue
         if isinstance(item, NeMoGymResponseOutputMessage):
             message_reasons: set[str] = set()
-            message = _transcript_text(item.content, path=f"{path}.content", reasons=message_reasons)
+            message = _transcript_text(
+                item.content, path=f"{path}.content", reasons=message_reasons, model_output=True
+            )
             reasons |= message_reasons
             step_extra = {"source_item_id": item.id} if item.id else {}
             if "refusal" in message_reasons:

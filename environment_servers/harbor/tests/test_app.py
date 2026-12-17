@@ -5097,6 +5097,44 @@ class TestGeneralization:
         assert steps[2]["message"] == "echo hello > hello.txt"
         assert trajectory["extra"]["nemo_gym"]["conversion"]["reasons"] == ["refusal"]
 
+    async def test_a_tool_output_with_an_image_exports_a_placeholder_and_the_episode_is_still_graded(
+        self, tmp_path, monkeypatch
+    ):
+        """A tool that returns a picture is agent behaviour, not a converter defect: the episode reaches test.sh
+        with the picture named in the transcript instead of being masked."""
+        server, task, sandbox, _ = make_server(tmp_path, monkeypatch)
+        turn = agent_response().model_dump(mode="json")
+        turn["output"] = [
+            {"type": "function_call", "call_id": "c1", "name": "read", "arguments": '{"path": "plot.png"}'},
+            {
+                "type": "function_call_output",
+                "call_id": "c1",
+                "output": [
+                    {"type": "input_text", "text": "plot.png, 1 KB"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,AA==", "detail": "auto"},
+                ],
+            },
+            turn["output"][0],
+        ]
+        server.server_client.turn_response = turn
+
+        response = await run_episode(server, task)
+
+        result = response.result
+        assert result is not None, response.failure
+        assert result.mask_sample is False and result.failure_kind is None
+        assert result.reward == 1.0 and result.verifier_rewards == {"reward": 1.0}
+        assert any("test.sh" in call["command"] for call in sandbox.execs)
+        trajectory = json.loads((Path(result.verifier_logs_dir) / "trajectory.json").read_text())
+        steps = trajectory["steps"]
+        assert [step["source"] for step in steps] == ["user", "agent", "agent"]
+        assert steps[1]["observation"]["results"][0]["content"] == [
+            {"type": "text", "text": "plot.png, 1 KB"},
+            {"type": "text", "text": "[image]"},
+        ]
+        assert steps[2]["message"] == "echo hello > hello.txt"
+        assert trajectory["extra"]["nemo_gym"]["conversion"]["reasons"] == ["media_dropped"]
+
     async def test_terminus_shaped_transcript_exports_user_turns_as_observations(self, tmp_path, monkeypatch):
         server, task, sandbox, _ = make_server(tmp_path, monkeypatch)
         turn = agent_response().model_dump(mode="json")

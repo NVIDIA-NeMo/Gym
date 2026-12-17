@@ -1987,6 +1987,38 @@ def test_transcript_to_atif_accepts_a_refusal_only_in_the_models_own_message(
         _transcript([{"role": "user", "content": "go"}], output_items)
 
 
+def test_transcript_to_atif_exports_a_media_part_as_a_placeholder_and_keeps_the_text() -> None:
+    """A tool that returns a picture is agent behaviour the verifier can still grade: the picture becomes a
+    placeholder that names its kind, the text beside it is kept, and the conversion record says so."""
+    image = {"type": "input_image", "image_url": "data:image/png;base64,AA==", "detail": "auto"}
+    trajectory = _transcript(
+        [{"role": "user", "content": [{"type": "input_text", "text": "Describe plot.png"}, image]}],
+        [
+            _function_call("c1", "read", {"path": "plot.png"}),
+            _function_call("c2", "read", {"path": "notes.pdf"}),
+            {**_function_output("c1", ""), "output": [{"type": "input_text", "text": "plot.png, 1 KB"}, image]},
+            {**_function_output("c2", ""), "output": [{"type": "input_file", "file_id": "file-1"}]},
+            _assistant_message("m", "A rising line."),
+        ],
+    )
+
+    assert [part.model_dump(exclude_none=True) for part in trajectory.steps[0].message] == [
+        {"type": "text", "text": "Describe plot.png"},
+        {"type": "text", "text": "[image]"},
+    ]
+    picture, document = trajectory.steps[1].observation.results
+    assert picture.source_call_id == "c1"
+    assert [part.model_dump(exclude_none=True) for part in picture.content] == [
+        {"type": "text", "text": "plot.png, 1 KB"},
+        {"type": "text", "text": "[image]"},
+    ]
+    assert document.source_call_id == "c2" and document.content == "[file]"
+    assert trajectory.steps[2].message == "A rising line."
+    conversion = trajectory.extra["nemo_gym"]["conversion"]
+    assert conversion["status"] == "partial" and conversion["reasons"] == ["media_dropped"]
+    assert b"base64" not in encode_atif_trajectory(trajectory)
+
+
 def _bad_arguments_call(call_id: str, arguments: str) -> dict[str, Any]:
     return {**_function_call(call_id, "terminal", {}), "arguments": arguments}
 
