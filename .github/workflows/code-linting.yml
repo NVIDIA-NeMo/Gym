@@ -36,10 +36,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          # Include the parent of the tested merge for the health version comparison.
-          fetch-depth: 2
           submodules: 'recursive'
           persist-credentials: false
+          # Full history: the health version comparison reads the parent of the tested merge.
           fetch-depth: 0
           filter: blob:none
 
