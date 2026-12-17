@@ -1,0 +1,6 @@
+mcp_universe_resources_server:
+  resources_servers:
+    mcp_universe:
+      entrypoint: app.py
+      domain: other
+      verified: false
