@@ -11,7 +11,14 @@ import json
 
 import pytest
 
-from environment_servers.harbor.tests.conftest import TASK_TOML, FakeSandbox, make_server, run_episode
+from environment_servers.harbor.tests.conftest import (
+    SEPARATE_IN_TASK_IMAGE_TOML,
+    TASK_TOML,
+    AgentSandbox,
+    FakeSandbox,
+    make_server,
+    run_episode,
+)
 from nemo_gym.sandbox import SandboxExecResult
 from nemo_gym.trajectory import grading_result_binding
 
@@ -85,9 +92,11 @@ async def test_an_episode_test_sh_did_not_grade_records_no_grade(tmp_path, monke
     assert "ng_verifier_invocations" not in response.model_dump(mode="json")["result"]
 
 
-async def test_a_verifier_handed_a_host_or_secret_value_records_no_grade(tmp_path, monkeypatch):
-    # A judge's API key reaches test.sh through a template: the server cannot see whether it asked a model.
-    toml = TASK_TOML + '\n[verifier.env]\nJUDGE_API_KEY = "${JUDGE_API_KEY:-unset}"\n'
+@pytest.mark.parametrize("table", ["verifier.env", "environment.env"])
+async def test_a_verifier_handed_a_host_or_secret_value_records_no_grade(tmp_path, monkeypatch, table):
+    # A judge's API key reaches test.sh through a template, in its own table or one its sandbox inherits: the
+    # server cannot see whether it asked a model.
+    toml = TASK_TOML + f'\n[{table}]\nJUDGE_API_KEY = "${{JUDGE_API_KEY:-unset}}"\n'
     _, response = await _graded(tmp_path, monkeypatch, FakeSandbox(), toml=toml)
     assert response.result.reward == 1.0 and response.result.ng_verifier_invocations == []
     # A literal value is the task's own and hands the verifier nothing from outside.
@@ -95,3 +104,21 @@ async def test_a_verifier_handed_a_host_or_secret_value_records_no_grade(tmp_pat
     _, response = await _graded(tmp_path / "literal", monkeypatch, FakeSandbox(), toml=toml)
     (invocation,) = response.result.ng_verifier_invocations
     assert invocation.grading_record.score == 1.0
+
+
+@pytest.mark.parametrize(("value", "recorded"), [("${JUDGE_API_KEY:-unset}", False), ("strict", True)])
+async def test_a_separate_verifier_records_no_grade_for_a_template_in_its_environment(
+    tmp_path, monkeypatch, value, recorded
+):
+    toml = SEPARATE_IN_TASK_IMAGE_TOML + '\n[verifier.environment]\ndocker_image = "org/verifier:1"\n'
+    toml += f'\n[verifier.environment.env]\nJUDGE_API_KEY = "{value}"\n'
+    server, task, _, _ = make_server(tmp_path, monkeypatch, AgentSandbox(), toml=toml)
+
+    async def create_verifier(task, *, episode_key=None):
+        server._sandboxes[f"{episode_key}/verifier"] = verifier = FakeSandbox()
+        return verifier
+
+    monkeypatch.setattr(server, "_create_verifier_sandbox", create_verifier)
+    result = (await run_episode(server, task)).result
+    assert result.verifier_mode == "separate" and result.reward == 1.0
+    assert len(result.ng_verifier_invocations) == int(recorded)
