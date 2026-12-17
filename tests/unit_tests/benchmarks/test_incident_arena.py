@@ -44,7 +44,11 @@ PUBLISHED = {
 def _row(task: str, reward: float | None = None, return_code: int = 0, masked: bool = False) -> dict:
     """A rollout row as the `harbor` environment server writes it: a verifier that left no reward file has no
     `verifier_rewards` and is measured 0, a Gym-side failure is masked."""
-    row = {"_ng_task_id": {"taskset": "incident_arena", "task_id": task}, "reward": reward or 0.0, "mask_sample": masked}
+    row = {
+        "_ng_task_id": {"taskset": "incident_arena", "task_id": task},
+        "reward": reward or 0.0,
+        "mask_sample": masked,
+    }
     if reward is not None and not masked:
         row |= {"verifier_rewards": {"reward": reward}, "verifier_return_code": return_code}
     return row

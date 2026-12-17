@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Inner network namespace: lo up, dummy0 10.99.0.2/24 as the k3s node interface, default route on it (no egress)."""
 
 import sys

@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Read-only OCI registry over a pull_images.py store, for k3s's containerd mirror config inside the box (no egress).
 Serves GET/HEAD /v2/, /v2/<repo>/manifests/<tag|digest>, /v2/<repo>/blobs/<digest>. The upstream registry comes from
 containerd's ?ns= query. Every miss is printed, so a missing image shows in the log instead of as a silent pull error.

@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Rewrite an OCI bundle config.json in place: /proc and /sys become recursive binds of this namespace's /proc and /sys.
 A fresh proc or sysfs mount is refused in a nested user namespace while the box's /proc and /sys carry masked paths,
 a bind of them is allowed. Called by runc-wrap before every runc call that has a bundle."""

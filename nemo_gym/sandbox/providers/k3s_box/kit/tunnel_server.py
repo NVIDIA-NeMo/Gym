@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Model tunnel, box side (standard library only): the box has no egress, so the Gym host opens a WebSocket to port 9000
 through the OpenSandbox proxy and every connection to the unix socket argv[1] is relayed over it to the host's model
 target. Only a WebSocket whose first message is the HELLO frame with the box's token (K3S_BOX_TUNNEL_TOKEN) is used; a

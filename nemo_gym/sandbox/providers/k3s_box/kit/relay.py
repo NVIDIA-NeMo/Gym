@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Byte relay between a TCP port and a unix socket in /tmp, to cross from the k3s network namespace to the box's
 (the model tunnel listens on the box's 127.0.0.1, which pods cannot reach).
 usage: relay.py tcp2unix <listen host> <port> <unix path> | relay.py unix2tcp <unix path> <host> <port>"""
