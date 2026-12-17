@@ -605,6 +605,14 @@ class TestLoadTask:
         with pytest.raises(HarborTaskError, match="'nope' is missing from .*environment or a link"):
             load_task(folder)
 
+    def test_overlay_copy_refuses_a_source_the_task_digest_skips(self, tmp_path):
+        """Docker would copy `x.pyc`, but the digest skips it, so editing it would not change the task."""
+        folder = self.write_copy_task(tmp_path, "FROM ubuntu:24.04\nWORKDIR /w\nCOPY x.pyc /w/\n")
+        (folder / "environment" / "x.pyc").write_bytes(b"\x00")
+        (tmp_path / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
+        with pytest.raises(HarborTaskError, match="'x.pyc' is a name the task digest skips"):
+            load_task(folder)
+
     def test_overlay_copy_takes_a_dockerignore_that_names_only_what_the_upload_skips(self, tmp_path):
         (tmp_path / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
         folder = self.write_copy_task(tmp_path, dockerignore="Dockerfile\n.dockerignore\n__pycache__/\n*.pyc\n# c\n\n")

@@ -14,6 +14,7 @@ result check, the two overlay errors and the mixin method that drives the replay
 import asyncio
 import posixpath
 import shlex
+import stat
 from collections.abc import Mapping
 
 from environment_servers.harbor.users import (
@@ -188,7 +189,8 @@ class HarborOverlayMixin:
 
         async def copy(step: OverlayCopy, label: str) -> None:
             """Upload each source of the line from the build context, as root: a directory's contents into the
-            destination, a file where Docker would put it. The upload skips what the task digest skips."""
+            destination, a file where Docker would put it, with its mode. The upload skips what the task digest
+            skips."""
             context = task.path / "environment"
             for source in step.sources:
                 local = context / source
@@ -200,7 +202,12 @@ class HarborOverlayMixin:
                         await upload_dir(sandbox, local, step.destination, timeout_s=remaining, ignore=is_ignored)
                     else:
                         target = await as_root(overlay_copy_target_command(step, source), label, "destination")
-                        await sandbox.upload(local, (target.stdout or "").strip().splitlines()[-1])
+                        path = (target.stdout or "").strip().splitlines()[-1]
+                        await sandbox.upload(local, path)
+                        # A single-file upload does not keep the mode on every provider (Apptainer writes 0664),
+                        # and Docker's COPY keeps it: an executable script must stay executable.
+                        mode = stat.S_IMODE(local.stat().st_mode)
+                        await as_root(f"chmod {mode:o} {shlex.quote(path)}", label, "file mode")
                 except SandboxTransferError as exc:
                     raise HarborOverlayUnavailable(f"{label}: {exc}") from exc
 

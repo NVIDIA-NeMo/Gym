@@ -229,6 +229,30 @@ class TestOverlay:
         assert extract < run < target
         assert sandbox.execs[target]["ran_as"] == "root"
 
+    async def test_a_copied_script_keeps_its_mode_so_a_later_run_line_can_execute_it(self, tmp_path, monkeypatch):
+        """A single-file upload can drop the mode (Apptainer writes 0664); Docker's COPY keeps it."""
+        folder = tmp_path / "datasets" / "ds"
+        (folder / "hello" / "environment").mkdir(parents=True)
+        script = folder / "hello" / "environment" / "setup.sh"
+        script.write_text("#!/bin/sh\ntrue\n")
+        script.chmod(0o755)
+        (folder / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
+        server, task, sandbox, _ = self.overlay_server(
+            tmp_path,
+            monkeypatch,
+            dockerfile="FROM debian:bookworm-slim\nCOPY setup.sh /app/\nRUN /app/setup.sh\nENTRYPOINT []\n",
+            sandbox=CopySandbox(),
+        )
+
+        response = await run_episode(server, task)
+
+        assert response.failure is None, response.failure
+        assert sandbox.uploads[0][1] == "/app/setup.sh"
+        commands = [c["command"] for c in sandbox.execs]
+        chmod = commands.index("chmod 755 /app/setup.sh")
+        assert sandbox.execs[chmod]["ran_as"] == "root"
+        assert chmod < next(i for i, c in enumerate(commands) if "/app/setup.sh" in c and "exec /bin/sh" in c)
+
     async def test_a_failing_copy_upload_is_retriable_and_names_the_line(self, tmp_path, monkeypatch):
         folder = tmp_path / "datasets" / "ds"
         (folder / "hello" / "environment").mkdir(parents=True)

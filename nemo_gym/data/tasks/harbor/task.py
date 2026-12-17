@@ -377,8 +377,9 @@ def _dockerignore_excess(context: Path, copies: list[OverlayCopy]) -> str | None
 
 
 def _check_copy_sources(dockerfile: Path, overlay: tuple[OverlayRun | OverlayCopy, ...]) -> None:
-    """Refuse an overlay ``COPY`` the server could not reproduce: a missing source, a link, or one that a
-    ``.dockerignore`` would filter (see :func:`_dockerignore_excess`)."""
+    """Refuse an overlay ``COPY`` the server could not reproduce: a missing source, a link, a source the task
+    digest skips (:func:`nemo_gym.data.tasks.harbor.digest.is_ignored`), or one that a ``.dockerignore`` would
+    filter (see :func:`_dockerignore_excess`)."""
     copies = [step for step in overlay if isinstance(step, OverlayCopy)]
     if not copies:
         return
@@ -388,6 +389,12 @@ def _check_copy_sources(dockerfile: Path, overlay: tuple[OverlayRun | OverlayCop
             path = context / source
             if path.is_symlink() or not path.exists():
                 raise HarborTaskError(f"{dockerfile}: {step.command}: {source!r} is missing from {context} or a link")
+            if is_ignored(source):
+                # Docker would copy it, but the task digest skips it: changing it would not change the task.
+                raise HarborTaskError(
+                    f"{dockerfile}: {step.command}: {source!r} is a name the task digest skips, so the overlay "
+                    "would not track changes to it; the Dockerfile needs a build"
+                )
     excess = _dockerignore_excess(context, copies) if (context / ".dockerignore").is_file() else None
     if excess is not None:
         raise HarborTaskError(
