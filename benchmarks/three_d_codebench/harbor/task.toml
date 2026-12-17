@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+version = "1.0"
+artifacts = [{script}]
+
+[environment]
+docker_image = {image}
+workdir = "/workspace"
+cpus = 4
+memory_mb = 8192
+
+[verifier]
+environment_mode = "separate"
+network_mode = "no-network"
+
+[verifier.environment]
+docker_image = {image}
+workdir = "/workspace"
+cpus = 4
+memory_mb = 8192
+
+[[steps]]
+name = "model"
+[steps.agent]
+timeout_sec = {budget}
+[steps.verifier]
+timeout_sec = 600
