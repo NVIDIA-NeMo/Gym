@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Root-call identity and verifier-only text through the actual episode result."""
 
-from types import SimpleNamespace
+from contextlib import asynccontextmanager
+from types import MethodType, SimpleNamespace
 from unittest.mock import AsyncMock
 
 from environment_servers.single_agent_turn.app import SingleAgentTurnEnvironmentServer
@@ -88,12 +89,17 @@ async def test_verifier_and_saved_result_keep_the_captured_response():
         received.append(body["response"])
         return _Response(body | {"reward": 1.0})
 
+    @asynccontextmanager
+    async def lend_no_verifier(*args, **kwargs):
+        yield None, None
+
     environment = SimpleNamespace(
         server_client=SimpleNamespace(post=AsyncMock(side_effect=verify)),
         config=SimpleNamespace(resources_server=SimpleNamespace(name="resources"), forward_agent_evidence=False),
         _verify_body=SingleAgentTurnEnvironmentServer._verify_body,
-        verifier_sandbox_access=AsyncMock(return_value=None),
+        verifier_checkout=lend_no_verifier,
     )
+    environment._post_verify = MethodType(SingleAgentTurnEnvironmentServer._post_verify, environment)
     result = await SingleAgentTurnEnvironmentServer._verify(
         environment,
         _request(),

@@ -932,7 +932,7 @@ class TestRolloutObservability:
         assert "agent_transcript_unavailable" in {gap.code for gap in episode.observations.gaps}
         assert "model_call_ownership_unavailable" in {gap.code for gap in episode.observations.gaps}
 
-    @pytest.mark.parametrize("recipe", [None, "opencode_math", "opencode_reasoning_gym"])
+    @pytest.mark.parametrize("recipe", [None, "opencode_reasoning_gym"])
     def test_legacy_run_attaches_artifact_observations_when_enabled(
         self, tmp_path: Path, recipe: str | None, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1067,18 +1067,17 @@ async def test_local_run_reports_how_opencode_ended(
     assert (root.status, root.error_type) == (status or "completed", error_type)
 
 
-@pytest.mark.parametrize("recipe", ["opencode_math", "opencode_reasoning_gym"])
 @pytest.mark.parametrize(
     ("last_assistant", "graded"),
     [(_ENDPOINT_OUTAGE, False), ("assistant", False), (_REJECTED_REQUEST, True), (_CONTEXT_OVERFLOW, True)],
     ids=["endpoint_outage", "unexplained_exit", "rejected_request", "context_overflow"],
 )
 def test_legacy_recipe_scores_only_runs_the_outcome_policy_grades(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recipe: str, last_assistant: dict | str, graded: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, last_assistant: dict | str, graded: bool
 ) -> None:
     """A run that ends on an endpoint outage or an unexplained exit is not the model's 0: it is never verified."""
     monkeypatch.chdir(Path(__file__).resolve().parents[3])
-    agent = _local_recipe_agent(recipe, MagicMock(spec=ServerClient))
+    agent = _local_recipe_agent("opencode_reasoning_gym", MagicMock(spec=ServerClient))
     agent.config.workspace_root = str(tmp_path / "work")
     agent._ensure_local_runtime = AsyncMock()
     agent.server_client.global_config_dict = {"observability_enabled": True}

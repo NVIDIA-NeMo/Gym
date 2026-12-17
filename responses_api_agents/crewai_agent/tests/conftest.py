@@ -8,8 +8,14 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from nemo_gym.agents import SandboxPythonRuntime
-from nemo_gym.sandbox import AsyncSandbox, DirectSandboxConnection, SandboxAccess, SandboxSpec, register_provider
+from nemo_gym.sandbox import (
+    AsyncSandbox,
+    DirectSandboxConnection,
+    SandboxAccess,
+    SandboxPythonRuntime,
+    SandboxSpec,
+    register_provider,
+)
 from responses_api_agents.crewai_agent import app, sandbox
 from responses_api_agents.crewai_agent.app import CrewAIAgent
 from responses_api_agents.crewai_agent.tests.fakes import LendableLocalProvider

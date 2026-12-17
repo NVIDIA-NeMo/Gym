@@ -114,7 +114,7 @@ requirements and an owner and agent example.
 ### Installation
 
 The runtime is installed at seed, before the activation, with
-[`SandboxPythonRuntime`](../../nemo_gym/agents/utils/sandbox_python.py):
+[`SandboxPythonRuntime`](../../nemo_gym/sandbox/python_runtime.py):
 
 - The agent server builds it from [`runtime/requirements.in`](runtime/requirements.in) (mini-SWE 2.4.6, LiteLLM
   1.106.0 with its MCP extra, MCP 2.2.0), constrained to the full lock in

@@ -17,11 +17,16 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from nemo_gym.agents.utils import sandbox_python
-from nemo_gym.agents.utils.sandbox_python import SandboxPlatform, SandboxPythonRuntime, probe_sandbox_platform
+from nemo_gym.sandbox import python_runtime
 from nemo_gym.sandbox.api import AsyncSandbox
 from nemo_gym.sandbox.providers.base import SandboxExecResult, SandboxSpec
 from nemo_gym.sandbox.providers.local import LocalProvider
+from nemo_gym.sandbox.python_runtime import (
+    SandboxPlatform,
+    SandboxPythonRuntime,
+    SandboxRuntimeInstallError,
+    probe_sandbox_platform,
+)
 
 
 _SITE_PACKAGES = "python/lib/python3.13/site-packages"
@@ -111,8 +116,10 @@ async def test_probe_prefers_glibc_over_an_optional_musl_loader(getconf, ldd, mu
 async def test_the_probe_rejects_platforms_without_a_runtime(stdout: str, return_code: int, match: str) -> None:
     sandbox = _ProbedSandbox(SandboxExecResult(stdout=stdout, stderr="", return_code=return_code))
 
-    with pytest.raises(RuntimeError, match=match):
+    with pytest.raises(SandboxRuntimeInstallError, match=match) as error:
         await probe_sandbox_platform(sandbox)
+    # A platform without a runtime reports no exit status; a probe that failed reports its own.
+    assert (error.value.return_code, error.value.error_type) == (return_code or None, None)
 
 
 @pytest.mark.parametrize(
@@ -131,7 +138,7 @@ def test_wheels_never_need_a_newer_glibc_than_the_sandbox_has(platform: SandboxP
 
 
 def test_a_glibc_older_than_the_python_build_needs_is_rejected() -> None:
-    with pytest.raises(RuntimeError, match="glibc 2.12"):
+    with pytest.raises(SandboxRuntimeInstallError, match="glibc 2.12"):
         SandboxPlatform("x86_64", "gnu", 12).wheel_platform
 
 
@@ -140,7 +147,7 @@ def test_pins_cover_packages_installed_from_an_index(monkeypatch) -> None:
         return SimpleNamespace(metadata={"Name": name}, version=version, read_text=lambda _name: direct_url)
 
     monkeypatch.setattr(
-        sandbox_python.importlib.metadata,
+        python_runtime.importlib.metadata,
         "distributions",
         lambda: [
             distribution("Pillow", "12.3.0"),
@@ -150,11 +157,11 @@ def test_pins_cover_packages_installed_from_an_index(monkeypatch) -> None:
             distribution("pillow", "11.0.0"),
         ],
     )
-    sandbox_python._agent_environment_pins.cache_clear()
+    python_runtime._agent_environment_pins.cache_clear()
     try:
-        assert sandbox_python._agent_environment_pins() == ("Pillow==12.3.0",)
+        assert python_runtime._agent_environment_pins() == ("Pillow==12.3.0",)
     finally:
-        sandbox_python._agent_environment_pins.cache_clear()
+        python_runtime._agent_environment_pins.cache_clear()
 
 
 def test_the_runtime_directory_is_keyed_by_its_inputs(monkeypatch) -> None:
@@ -170,7 +177,7 @@ def test_the_runtime_directory_is_keyed_by_its_inputs(monkeypatch) -> None:
         runtime.directory
         != SandboxPythonRuntime(harness="hermes", requirements=("hermes-agent==2",), import_check="import x").directory
     )
-    monkeypatch.setattr(sandbox_python, "_agent_environment_pins", lambda: ("openai==9.9.9",))
+    monkeypatch.setattr(python_runtime, "_agent_environment_pins", lambda: ("openai==9.9.9",))
     assert (
         runtime.directory
         != SandboxPythonRuntime(harness="hermes", requirements=("hermes-agent==1",), import_check="import x").directory
@@ -186,21 +193,21 @@ def test_an_adapter_lock_replaces_the_agent_environment_pins_and_keys_the_runtim
             constraints=constraints,
         )
 
-    monkeypatch.setattr(sandbox_python, "_agent_environment_pins", lambda: ("litellm==1.74.15",))
+    monkeypatch.setattr(python_runtime, "_agent_environment_pins", lambda: ("litellm==1.74.15",))
     locked = runtime(("litellm==1.106.0", "mcp==2.2.0"))
     assert locked.pins == ("litellm==1.106.0", "mcp==2.2.0")
     assert locked.directory != runtime(("litellm==1.106.1", "mcp==2.2.0")).directory
     # The server's own environment no longer shapes a runtime that brings its own lock.
-    monkeypatch.setattr(sandbox_python, "_agent_environment_pins", lambda: ("litellm==9.9.9",))
+    monkeypatch.setattr(python_runtime, "_agent_environment_pins", lambda: ("litellm==9.9.9",))
     assert runtime(("litellm==1.106.0", "mcp==2.2.0")).directory == locked.directory
 
 
 @pytest.fixture
 def host(monkeypatch, tmp_path):
     """A host whose uv records each install and writes a module into the target."""
-    monkeypatch.setattr(sandbox_python, "_cache_dir", lambda: tmp_path / "cache")
-    monkeypatch.setattr(sandbox_python.shutil, "which", lambda name: "/host/uv")
-    monkeypatch.setattr(sandbox_python, "_agent_environment_pins", lambda: ("openai==1.2.3", "pillow==12.3.0"))
+    monkeypatch.setattr(python_runtime, "_cache_dir", lambda: tmp_path / "cache")
+    monkeypatch.setattr(python_runtime.shutil, "which", lambda name: "/host/uv")
+    monkeypatch.setattr(python_runtime, "_agent_environment_pins", lambda: ("openai==1.2.3", "pillow==12.3.0"))
     host = SimpleNamespace(installs=[], fail=0)
 
     async def run(argv: list[str], *, cwd: Path) -> None:
@@ -215,7 +222,7 @@ def host(monkeypatch, tmp_path):
         target.mkdir(parents=True)
         (target / "run_agent.py").write_text("")
 
-    monkeypatch.setattr(sandbox_python, "_run_uv_install", run)
+    monkeypatch.setattr(python_runtime, "_run_uv_install", run)
     return host
 
 
@@ -231,7 +238,7 @@ async def test_the_host_installs_wheels_for_the_sandbox_platform(host, tmp_path)
     assert "--no-config" in argv
     assert install.cwd.parent == tmp_path / "cache"
     assert argv[argv.index("--python-platform") + 1] == "aarch64-manylinux_2_31"
-    assert argv[argv.index("--python-version") + 1] == sandbox_python.PYTHON_VERSION
+    assert argv[argv.index("--python-version") + 1] == python_runtime.PYTHON_VERSION
     # Only the commit-pinned harness is built from source; every dependency must be a published wheel.
     assert argv[argv.index("--only-binary") + 1] == ":all:"
     # Files, not links into the host's uv cache, which the sandbox does not have.
@@ -251,6 +258,22 @@ async def test_the_host_installs_wheels_for_the_sandbox_platform(host, tmp_path)
         "aarch64-manylinux_2_31",
         "aarch64-unknown-linux-musl",
     ]
+
+
+async def test_a_named_source_build_comes_from_the_index(host) -> None:
+    # A mirror in UV_DEFAULT_INDEX serves it, where a direct URL would still need the internet.
+    runtime = SandboxPythonRuntime(
+        harness="grader", requirements=("lib", "sdist-only"), import_check="import lib", source_built=("sdist-only",)
+    )
+
+    await runtime._site_packages_archive(SandboxPlatform("x86_64", "gnu", 40))
+
+    argv = host.installs[-1].argv
+    assert [argv[i + 1] for i, arg in enumerate(argv) if arg == "--no-binary"] == ["sdist-only"]
+    assert argv[argv.index("--only-binary") + 1] == ":all:"
+    assert argv[-2:] == ["lib", "sdist-only"]
+    unnamed = SandboxPythonRuntime(harness="grader", requirements=("lib", "sdist-only"), import_check="import lib")
+    assert runtime.directory != unnamed.directory
 
 
 async def test_concurrent_cold_seeds_share_one_build_and_a_failed_build_is_retried(host) -> None:
@@ -297,10 +320,10 @@ async def test_the_adapter_lock_reaches_the_host_install_as_its_constraints(host
 
 
 async def test_the_host_build_requires_uv(host, monkeypatch) -> None:
-    monkeypatch.setattr(sandbox_python.shutil, "which", lambda name: None)
+    monkeypatch.setattr(python_runtime.shutil, "which", lambda name: None)
     runtime = SandboxPythonRuntime(harness="stirrup", requirements=("stirrup==0.1.12",), import_check="import x")
 
-    with pytest.raises(RuntimeError, match="requires uv on the Agent Server host"):
+    with pytest.raises(RuntimeError, match="requires uv on the host of the server that builds it"):
         await runtime._site_packages_archive(SandboxPlatform("x86_64", "gnu", 35))
 
 
@@ -339,7 +362,7 @@ async def test_the_host_cache_is_rebuilt_when_the_runtime_inputs_change(host, mo
     assert await runtime()._site_packages_archive(platform) == first
     upgraded = await runtime("stirrup==0.1.13")._site_packages_archive(platform)
     overridden = await runtime(overrides=("pillow==12.3.0",))._site_packages_archive(platform)
-    monkeypatch.setattr(sandbox_python, "_agent_environment_pins", lambda: ("openai==9.9.9",))
+    monkeypatch.setattr(python_runtime, "_agent_environment_pins", lambda: ("openai==9.9.9",))
     repinned = await runtime()._site_packages_archive(platform)
 
     assert len({first, upgraded, overridden, repinned}) == 4
@@ -348,11 +371,11 @@ async def test_the_host_cache_is_rebuilt_when_the_runtime_inputs_change(host, mo
 
 
 def test_the_host_cache_lives_in_gyms_cache_dir(monkeypatch, tmp_path) -> None:
-    monkeypatch.setattr(sandbox_python, "maybe_get_global_config_dict", lambda: {"cache_dir": str(tmp_path)})
-    assert sandbox_python._cache_dir() == tmp_path / "sandbox_python"
+    monkeypatch.setattr(python_runtime, "maybe_get_global_config_dict", lambda: {"cache_dir": str(tmp_path)})
+    assert python_runtime._cache_dir() == tmp_path / "sandbox_python"
 
-    monkeypatch.setattr(sandbox_python, "maybe_get_global_config_dict", lambda: None)
-    assert sandbox_python._cache_dir() == sandbox_python.CACHE_DIR / "sandbox_python"
+    monkeypatch.setattr(python_runtime, "maybe_get_global_config_dict", lambda: None)
+    assert python_runtime._cache_dir() == python_runtime.CACHE_DIR / "sandbox_python"
 
 
 class _Content:
@@ -383,7 +406,7 @@ def python_build(monkeypatch, tmp_path):
     build = SimpleNamespace(
         body=b"python build", status=200, pinned=hashlib.sha256(b"python build").hexdigest(), urls=[], requests=[]
     )
-    monkeypatch.setattr(sandbox_python, "_cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(python_runtime, "_cache_dir", lambda: tmp_path)
     monkeypatch.delenv("UV_PYTHON_INSTALL_MIRROR", raising=False)
 
     async def request(method: str, url: str, **kwargs) -> _Response:
@@ -391,34 +414,33 @@ def python_build(monkeypatch, tmp_path):
         build.requests.append(kwargs)
         return _Response(build.body, build.status)
 
-    monkeypatch.setattr(sandbox_python, "request", request)
-    monkeypatch.setattr(sandbox_python, "_PYTHON_SHA256", {"x86_64/gnu": build.pinned})
+    monkeypatch.setattr(python_runtime, "request", request)
+    monkeypatch.setattr(python_runtime, "_PYTHON_SHA256", {"x86_64/gnu": build.pinned})
     return build
 
 
-async def test_the_python_build_is_downloaded_once_and_checked_on_every_use(python_build) -> None:
+async def test_the_python_build_is_downloaded_once_and_checked_before_reuse(python_build, monkeypatch) -> None:
     platform = SandboxPlatform("x86_64", "gnu", 35)
-
-    path = await sandbox_python._python_archive(platform)
+    path = await python_runtime._python_archive(platform)
 
     assert path.read_bytes() == python_build.body
-    assert await sandbox_python._python_archive(platform) == path
+    assert await python_runtime._python_archive(platform) == path
     assert python_build.urls == [
         "https://github.com/astral-sh/python-build-standalone/releases/download/20260805/"
         "cpython-3.13.14%2B20260805-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
     ]
-    path.write_bytes(b"replaced")
+    monkeypatch.setattr(python_runtime, "_sha256", lambda _: "unexpected-digest")
     with pytest.raises(RuntimeError, match="does not match its pinned checksum"):
-        await sandbox_python._python_archive(platform)
+        await python_runtime._python_archive(platform)
 
 
 async def test_a_python_build_that_does_not_match_its_pin_is_not_cached(python_build, tmp_path) -> None:
     python_build.body = b"something else"
 
     with pytest.raises(RuntimeError, match="Checksum mismatch"):
-        await sandbox_python._python_archive(SandboxPlatform("x86_64", "gnu", 35))
+        await python_runtime._python_archive(SandboxPlatform("x86_64", "gnu", 35))
     with pytest.raises(RuntimeError, match="No pinned Python build for x86_64/musl"):
-        await sandbox_python._python_archive(SandboxPlatform("x86_64", "musl"))
+        await python_runtime._python_archive(SandboxPlatform("x86_64", "musl"))
 
     assert list(tmp_path.iterdir()) == []
 
@@ -429,11 +451,11 @@ async def test_a_failed_download_is_not_cached_and_the_next_seed_retries(python_
 
     # An HTTP error carries no response_content, so it must not reach the server's middleware as one.
     with pytest.raises(RuntimeError, match="failed with HTTP 404"):
-        await sandbox_python._python_archive(platform)
+        await python_runtime._python_archive(platform)
     assert list(tmp_path.iterdir()) == []
 
     python_build.status = 200
-    assert (await sandbox_python._python_archive(platform)).read_bytes() == python_build.body
+    assert (await python_runtime._python_archive(platform)).read_bytes() == python_build.body
     # Connection failures end after a few attempts instead of retrying until the seed times out.
     assert [request["_max_num_tries"] for request in python_build.requests] == [3, 3]
 
@@ -444,7 +466,7 @@ async def test_the_python_build_comes_through_the_hosts_proxy_and_mirror(python_
     monkeypatch.setenv("HTTPS_PROXY", "http://proxy.internal:3128")
     monkeypatch.setenv("UV_PYTHON_INSTALL_MIRROR", "https://mirror.internal/python-build-standalone/")
 
-    await sandbox_python._python_archive(SandboxPlatform("x86_64", "gnu", 35))
+    await python_runtime._python_archive(SandboxPlatform("x86_64", "gnu", 35))
 
     assert python_build.urls == [
         "https://mirror.internal/python-build-standalone/20260805/"
@@ -460,7 +482,7 @@ async def test_the_python_build_bypasses_the_proxy_for_no_proxy_hosts(python_bui
     monkeypatch.setenv("NO_PROXY", "mirror.internal")
     monkeypatch.setenv("UV_PYTHON_INSTALL_MIRROR", "https://mirror.internal/python-build-standalone/")
 
-    await sandbox_python._python_archive(SandboxPlatform("x86_64", "gnu", 35))
+    await python_runtime._python_archive(SandboxPlatform("x86_64", "gnu", 35))
 
     assert python_build.requests[0]["proxy"] is None
 
@@ -521,9 +543,9 @@ async def task(monkeypatch, tmp_path):
     (bin_dir / "uv").chmod(0o755)
     python_archive, site_packages_archive = _archives(tmp_path / "archives")
     monkeypatch.setattr(
-        sandbox_python, "probe_sandbox_platform", AsyncMock(return_value=SandboxPlatform("x86_64", "gnu"))
+        python_runtime, "probe_sandbox_platform", AsyncMock(return_value=SandboxPlatform("x86_64", "gnu"))
     )
-    monkeypatch.setattr(sandbox_python, "_python_archive", AsyncMock(return_value=python_archive))
+    monkeypatch.setattr(python_runtime, "_python_archive", AsyncMock(return_value=python_archive))
     monkeypatch.setattr(SandboxPythonRuntime, "_site_packages_archive", AsyncMock(return_value=site_packages_archive))
     sandbox = AsyncSandbox(LocalProvider())
     await sandbox.start(
@@ -537,6 +559,29 @@ def _runtime(task, import_check: str = "import fake_harness") -> _Runtime:
     return _Runtime(
         harness="fake", requirements=("fake-harness==1",), import_check=import_check, root=str(task.root / "rt")
     )
+
+
+@pytest.mark.sandbox
+async def test_a_platform_the_caller_probed_is_not_probed_again(task) -> None:
+    runtime = _runtime(task)
+
+    await runtime.install(task.sandbox, timeout_s=60, platform=SandboxPlatform("x86_64", "gnu"))
+
+    python_runtime.probe_sandbox_platform.assert_not_awaited()
+    assert await runtime.is_installed(task.sandbox)
+
+
+@pytest.mark.sandbox
+async def test_a_fresh_install_imports_the_harness_once(task) -> None:
+    # Each check imports the whole harness stack, which for Math-Verify is about a second.
+    checks = task.root / "checks"
+    runtime = _runtime(
+        task, import_check=f"import fake_harness, pathlib; pathlib.Path({str(checks)!r}).open('a').write('x')"
+    )
+
+    await runtime.install(task.sandbox, timeout_s=60)
+
+    assert checks.read_text() == "x"
 
 
 @pytest.mark.sandbox
@@ -623,9 +668,13 @@ async def test_a_runtime_that_fails_its_check_is_replaced(task) -> None:
 async def test_a_runtime_that_fails_its_check_is_never_published(task) -> None:
     runtime = _runtime(task, import_check="import fake_harness, missing_dependency")
 
-    with pytest.raises(sandbox_python.SandboxPythonRequirementsError, match="No module named 'missing_dependency'"):
+    with pytest.raises(
+        python_runtime.SandboxPythonRequirementsError, match="No module named 'missing_dependency'"
+    ) as exc:
         await runtime.install(task.sandbox, timeout_s=60)
 
+    assert isinstance(exc.value, python_runtime.SandboxRuntimeInstallError)
+    assert exc.value.return_code == 1 and exc.value.error_type is None
     assert os.listdir(runtime.directory) == ["home"]
 
 
@@ -801,8 +850,11 @@ async def test_a_failed_remote_installer_removes_setup_and_preserves_the_runtime
 
     with monkeypatch.context() as patch:
         patch.setattr(task.sandbox, "exec", failed)
-        with pytest.raises(RuntimeError, match=f"failed with {return_code}: installer did not start"):
+        with pytest.raises(
+            SandboxRuntimeInstallError, match=f"failed with {return_code}: installer did not start"
+        ) as error:
             await runtime.install(task.sandbox, timeout_s=60)
+        assert (error.value.return_code, error.value.error_type) == (return_code, None)
 
     assert sorted(os.listdir(runtime.directory)) == ["home", "python"]
     assert accepted.exists()
@@ -849,8 +901,9 @@ async def test_a_remote_installer_keeps_its_setup_when_exec_outcome_is_unknown(t
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(install, timeout=0.1)
         else:
-            with pytest.raises(RuntimeError, match=f"failed with {error_type}"):
+            with pytest.raises(SandboxRuntimeInstallError, match=f"failed with {error_type}") as error:
                 await install
+            assert error.value.error_type == error_type
         assert checking.exists()
         assert remote is not None and not remote.done()
         (setup,) = Path(runtime.directory).glob(".setup-*")

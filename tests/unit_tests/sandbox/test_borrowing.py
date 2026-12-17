@@ -10,13 +10,13 @@ import anyio
 import pytest
 
 from nemo_gym.agents.utils.sandbox_session import SandboxSession
+from nemo_gym.sandbox import borrowing as borrow_module
 from nemo_gym.sandbox.access import DirectSandboxConnection, SandboxAccess
 from nemo_gym.sandbox.api import SandboxPty
+from nemo_gym.sandbox.borrowing import BorrowedSandbox, BorrowedSandboxError, borrow
 from nemo_gym.sandbox.config import resolve_provider_config
 from nemo_gym.sandbox.providers.base import SandboxSpec
-from nemo_gym.server_runtime import sandbox_borrow as borrow_module
 from nemo_gym.server_runtime.owned_sandboxes import OwnedSandboxes
-from nemo_gym.server_runtime.sandbox_borrow import BorrowedSandbox, BorrowedSandboxError, borrow
 from tests.unit_tests.server_runtime.test_checkpoint_sandbox import FakeSnapshotProvider
 
 

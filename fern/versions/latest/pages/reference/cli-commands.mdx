@@ -208,6 +208,7 @@ When a command needs overrides for keys that have no dedicated flag, you can kee
 gym eval run \
     --benchmark aime24 \
     --model-type openai_model \
+    --config nemo_gym/sandbox/providers/docker/configs/docker.yaml \
     ++responses_create_params.reasoning.effort=low \
     +wandb_project=gym-dev
 ```
@@ -941,6 +942,7 @@ In place of `--benchmark`, a positional `TARGET` runs a dataset in the Harbor ta
 # End-to-end: spin up servers, then collect rollouts for a benchmark
 gym eval run --benchmark aime24 \
     --model-type openai_model \
+    --config nemo_gym/sandbox/providers/docker/configs/docker.yaml \
     --output results/aime24.jsonl \
     --split validation \
     --concurrency 10
@@ -952,6 +954,7 @@ gym eval run --benchmark aime24 \
 # Terminal 1 — start servers with the model endpoint configured:
 gym env start \
     --resources-server math_with_judge \
+    --config nemo_gym/sandbox/providers/docker/configs/docker.yaml \
     --model-type openai_model \
     --model openai/gpt-oss-120b \
     --model-url http://127.0.0.1:10240/v1 \
@@ -1602,7 +1605,7 @@ gym env start \
 
 # End-to-end rollout collection
 # Before:
-config_paths="responses_api_models/openai_model/configs/openai_model.yaml,resources_servers/math_with_judge/configs/math_with_judge.yaml"
+config_paths="responses_api_models/openai_model/configs/openai_model.yaml,nemo_gym/sandbox/providers/docker/configs/docker.yaml,resources_servers/math_with_judge/configs/math_with_judge.yaml"
 ng_e2e_collect_rollouts "+config_paths=[${config_paths}]" \
     ++output_jsonl_fpath=results/aime24.jsonl \
     ++split=validation
@@ -1610,6 +1613,7 @@ ng_e2e_collect_rollouts "+config_paths=[${config_paths}]" \
 gym eval run \
     --model-type openai_model \
     --resources-server math_with_judge \
+    --config nemo_gym/sandbox/providers/docker/configs/docker.yaml \
     --output results/aime24.jsonl \
     --split validation
 

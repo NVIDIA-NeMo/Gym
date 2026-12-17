@@ -2667,3 +2667,53 @@ async def test_a_checkpoint_does_not_wait_for_a_replacement_s_re_seed() -> None:
     assert record.boundary["next"] == "invoke_agent"
     assert episode.result is not None and episode.result.reward == 1.0
     assert [path for _, path, _ in client.calls][:2] == ["/seed_session", "/v1/agent_sessions"]
+
+
+@pytest.mark.parametrize("kind", ["provider_request_rejected", "provider_create_unrecorded"])
+async def test_a_refused_resources_owned_verifier_sandbox_fails_the_attempt_as_this_servers_own_would(kind) -> None:
+    from fastapi.testclient import TestClient
+
+    from nemo_gym.sandbox import sandbox_failure
+    from nemo_gym.server_runtime import BaseResourcesServerConfig, BaseVerifyResponse, SimpleResourcesServer
+
+    class Resources(SimpleResourcesServer):
+        async def verify(self, body: BaseVerifyRequest) -> BaseVerifyResponse:
+            # As aga_visual_tasks does when the provider refuses its delegated verifier sandbox.
+            raise sandbox_failure(operation="create", failure_kind=kind, provider="fake", reason="refused")
+
+    environment, client = _environment_server()
+    resources = Resources(
+        config=BaseResourcesServerConfig(name="resources", host="resources", port=8000, entrypoint="app.py"),
+        server_client=MagicMock(spec=ServerClient),
+    )
+    app = resources.setup_webserver()
+    resources.setup_exception_middleware(app)
+    http_response = TestClient(app).post(
+        "/verify",
+        json={"responses_create_params": {"input": "task"}, "response": _agent_response().model_dump(mode="json")},
+    )
+    assert http_response.status_code == 500
+
+    class VerifyResponse(_Response):
+        ok = False
+        status = 500
+        content = SimpleNamespace(read=AsyncMock(return_value=http_response.content))
+
+        def raise_for_status(self):
+            raise ClientResponseError(
+                request_info=SimpleNamespace(
+                    url="http://resources/verify", real_url="http://resources/verify", method="POST", headers={}
+                ),
+                history=(),
+                status=500,
+                message="Internal Server Error",
+                headers=dict(http_response.headers),
+            )
+
+    client.responses[4] = VerifyResponse(http_response.json(), dict(http_response.headers))
+    episode = await environment.run_request(_request())
+
+    assert episode.failure is not None and episode.failure.stage == "verification"
+    # A refusal is final, as start_attempt_sandbox decides it; any other provider failure stays retryable.
+    assert episode.failure.terminal is (kind == "provider_request_rejected")
+    assert episode.failure.failure_kind == (kind if kind == "provider_request_rejected" else None)

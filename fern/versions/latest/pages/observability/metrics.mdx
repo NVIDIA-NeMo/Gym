@@ -221,7 +221,7 @@ async with resources_operation(self._semaphore, operation="verify", executor="su
 | `gym.resources.operation.queued` | Up/down counter | count | Operations waiting for their limit. |
 | `gym.resources.operation.active` | Up/down counter | count | Operations running inside their limit. |
 
-Every metric carries `nemo.gym.resources.operation` (`verify`, `tool`, `judge`, or `other`) and `nemo.gym.resources.executor` (`inline`, `thread`, `process`, `subprocess`, or `other`). They are recorded only while metrics are exported. `math_with_judge` uses this contract for its SymPy verifier subprocesses.
+Every metric carries `nemo.gym.resources.operation` (`verify`, `tool`, `judge`, or `other`) and `nemo.gym.resources.executor` (`inline`, `thread`, `process`, `subprocess`, or `other`). They are recorded only while metrics are exported. `math_with_judge` uses this contract for its Math-Verify checks (`verify`, executor `other`), each of which runs in a verifier sandbox its caller lends it, such as the Environment Server.
 
 ### Concurrency Limit Metrics
 
@@ -244,6 +244,7 @@ Every point carries `nemo.gym.concurrency.component`, `nemo.gym.concurrency.limi
 | `model_server` (`openai_model` and servers built on it) | `upstream_requests` | `max_concurrent_requests` | `upstream_pool_timeout_seconds` |
 | `environment_server` | `episodes` | `max_concurrent_episodes` | `queue_timeout_seconds` |
 | `resources_server` (`math_with_judge`) | `library_verifier` | `library_verifier_max_concurrency` | None |
+| `resources_server` (`math_with_judge`, with its judge on) | `judge_requests` | `judge_endpoint_max_concurrency` | None |
 
 A component without a configured limit reports no series at all, not a limit of zero. Agent servers, the other model and resources servers, and sandbox providers keep their own limits, which these metrics do not report yet. No Gym limit rejects work when it is full, so there is no rejection count.
 
