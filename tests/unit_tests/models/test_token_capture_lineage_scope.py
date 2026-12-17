@@ -270,6 +270,47 @@ async def test_a_file_store_roots_the_first_request_of_a_rollout_that_carries_mo
     assert (resolution.status, resolution.reason) == (ParentResolutionStatus.ROOT, FIRST_CALL_REASON)
 
 
+async def test_chat_entry_does_not_change_responses_lookup_mode(lineage):
+    store, commit = lineage
+    solver = _assistant_call()
+    reasoning = {"type": "reasoning", "id": "r1", "summary": []}
+    solver.output_items = [reasoning]
+    await commit(stamp_continuation(solver, [USER], match_responses_reasoning=True))
+    title = _entry("title", ASSISTANT, [JUDGE_PROMPT], "summary", prompt=[3], generation=[4])
+    await commit(stamp_continuation(title, [JUDGE_PROMPT], match_responses_reasoning=None))
+
+    history = [USER, reasoning, JUDGE_PROMPT]
+    retry = await store.resolve(ROLLOUT, history, identity=ASSISTANT, match_responses_reasoning=True)
+    assert retry.match.model_call_id == "a1"
+    incompatible = await store.resolve(ROLLOUT, history, identity=ASSISTANT, match_responses_reasoning=False)
+    assert incompatible.reason == "responses_mode_mismatch"
+    chat = await store.resolve(
+        ROLLOUT, [JUDGE_PROMPT, *title.output_items, USER], identity=ASSISTANT, match_responses_reasoning=None
+    )
+    assert chat.match.model_call_id == "title"
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_server_switch_checks_the_originating_servers_echo(lineage, enabled):
+    store, commit = lineage
+    other = CallIdentity(agent_instance="assistant", model_ref=MODEL_SERVER_B)
+    await commit(stamp_continuation(_assistant_call(), [USER], match_responses_reasoning=enabled))
+    reply = _entry("b1", other, REPLAYED, "second", prompt=[4], generation=[5])
+    reply.output_items.insert(0, {"type": "reasoning", "id": "r2", "summary": []})
+    await commit(stamp_continuation(reply, REPLAYED, match_responses_reasoning=not enabled))
+
+    history = [*REPLAYED, *reply.output_items, USER]
+    moved = await store.resolve(ROLLOUT, history, identity=ASSISTANT, match_responses_reasoning=enabled)
+    assert (moved.status, moved.reason, moved.match) == (
+        ParentResolutionStatus.ROOT,
+        MODEL_SERVER_CHANGED_REASON,
+        None,
+    )
+    history[0] = {"role": "user", "content": "different question"}
+    changed = await store.resolve(ROLLOUT, history, identity=ASSISTANT, match_responses_reasoning=enabled)
+    assert (changed.status, changed.reason) == (ParentResolutionStatus.UNRESOLVED, "no_match")
+
+
 async def test_a_continuation_on_another_model_server_is_a_root(lineage):
     store, commit = lineage
     await commit(_assistant_call())

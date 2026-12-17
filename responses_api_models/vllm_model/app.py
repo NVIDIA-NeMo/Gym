@@ -1200,12 +1200,13 @@ class VLLMModel(SimpleResponsesAPIModel):
         context = current_capture_context()
         if context is None:
             return
-        context.match_responses_reasoning = (
-            self.config.match_responses_reasoning
-            and not context.from_anthropic_messages
-            and context.parent_resolution_mode == "fingerprint"
-            and isinstance(body, NeMoGymResponseCreateParamsNonStreaming)
-        )
+        context.match_responses_reasoning = False
+        if self.config.match_responses_reasoning and context.parent_resolution_mode == "fingerprint":
+            # Chat and converted Messages calls can share this server with a Responses agent.
+            is_responses = (
+                isinstance(body, NeMoGymResponseCreateParamsNonStreaming) and not context.from_anthropic_messages
+            )
+            context.match_responses_reasoning = True if is_responses else None
         context.match_chat_tool_reasoning = self.config.match_chat_tool_reasoning and isinstance(
             body, NeMoGymChatCompletionCreateParamsNonStreaming
         )

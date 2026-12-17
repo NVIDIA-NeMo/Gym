@@ -11,6 +11,7 @@ import pytest
 from nemo_gym.core.responses_api_types import NeMoGymChatCompletionCreateParamsNonStreaming
 from nemo_gym.models.token_capture.external_capture import VLLMWorkerCaptureHandler
 from nemo_gym.models.token_capture.lineage import FileLineageStore, InMemoryLineageStore
+from nemo_gym.models.token_capture.records import ModelRef, ParentResolutionStatus
 from nemo_gym.models.token_capture.replay import replay_context, summarize_replay
 from nemo_gym.models.token_capture.sink import (
     CaptureContext,
@@ -44,6 +45,7 @@ async def _serve(
     served_message=None,
     served_output=None,
     match_responses_reasoning=False,
+    model_ref=None,
     cum_hash=None,
 ):
     context = CaptureContext(
@@ -55,6 +57,7 @@ async def _serve(
         parent_resolution_mode=mode,
         match_chat_tool_reasoning=match_chat_tool_reasoning,
         match_responses_reasoning=match_responses_reasoning,
+        model_ref=model_ref,
         match_hermes_parallel_tool_ids=match_hermes_parallel_tool_ids,
     )
     token = set_token_sink(context)
@@ -1031,6 +1034,42 @@ async def test_responses_reject_mixed_ledger_modes(ledger, enabled, first_retry)
     )
     assert admission is None
     assert context.parent_resolution.reason == "responses_mode_mismatch"
+
+
+async def test_chat_and_responses_can_share_a_server(ledger):
+    question = [{"role": "user", "content": "board"}]
+    reasoning = [{"type": "reasoning", "id": "r1", "summary": []}]
+    chat = [{"role": "user", "content": "title"}]
+    title = {"role": "assistant", "content": "A game"}
+    responses_options = dict(mode="fingerprint", match_responses_reasoning=True)
+    chat_options = dict(mode="fingerprint", match_responses_reasoning=None)
+    await _serve(ledger, "solver", question, served_output=reasoning, **responses_options)
+    await _serve(ledger, "chat", chat, served_message=title, **chat_options)
+
+    _, retry = await _serve(ledger, "retry", question + reasoning + chat, splice=True, **responses_options)
+    assert retry.parent_call_id == "solver"
+    _, more = await _serve(ledger, "more", chat + [title] + question, splice=True, **chat_options)
+    assert more.parent_call_id == "chat"
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("with_reasoning", [False, True])
+async def test_server_switch_uses_the_other_servers_lookup_mode(ledger, enabled, with_reasoning):
+    first = dict(model_ref=ModelRef(name="one"), mode="fingerprint", match_responses_reasoning=enabled)
+    second = dict(model_ref=ModelRef(name="two"), mode="fingerprint", match_responses_reasoning=not enabled)
+    start = [{"role": "user", "content": "start"}]
+    one = [{"role": "assistant", "content": "move"}]
+    two = [{"role": "assistant", "content": "reply"}]
+    if with_reasoning:
+        two.insert(0, {"type": "reasoning", "id": "r2", "summary": []})
+    await _serve(ledger, "one", start, served_output=one, **first)
+    middle = start + one + [{"role": "user", "content": "next"}]
+    await _serve(ledger, "two", middle, served_output=two, **second)
+    history = middle + two + [{"role": "user", "content": "continue"}]
+    context, admission = await _serve(ledger, "back", history, **first)
+    assert context.parent_resolution.status == ParentResolutionStatus.ROOT
+    assert context.parent_resolution.reason == "model_server_changed"
+    assert admission.mode == "text" and admission.parent_call_id is None
 
 
 async def test_responses_tool_fallback_requires_reasoning(ledger):

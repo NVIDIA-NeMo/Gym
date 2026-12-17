@@ -48,7 +48,7 @@ from nemo_gym.models.token_capture.protocols import (
     TokenCaptureFrozenError,
     TokenSink,
 )
-from nemo_gym.models.token_capture.reasoning import capture_chat_tool_turns, capture_responses_turns
+from nemo_gym.models.token_capture.reasoning import capture_chat_tool_turns
 from nemo_gym.models.token_capture.records import (
     ENGINE_REFUSED_CALL_REASON,
     UNRESOLVED_PARENT_REASON,
@@ -137,7 +137,8 @@ class CaptureContext:
     parent_resolution_mode: ParentResolutionMode = "fingerprint"
     allow_system_suffix: bool = False
     match_chat_tool_reasoning: bool = False
-    match_responses_reasoning: bool = False
+    # None marks a non-Responses call that cannot establish or contradict a Responses lookup mode.
+    match_responses_reasoning: bool | None = False
     from_anthropic_messages: bool = False
     match_hermes_parallel_tool_ids: bool = False
     # Stamped once when the middleware admits the call. The ledger row reuses
@@ -280,9 +281,7 @@ async def resolve_parent(request_messages: list | None) -> None:
     if context is None or request_messages is None:
         return
     context.request_items = list(request_messages)
-    if context.match_responses_reasoning:
-        request_messages = capture_responses_turns(request_messages)
-    elif context.match_chat_tool_reasoning:
+    if context.match_chat_tool_reasoning:
         request_messages = capture_chat_tool_turns(request_messages)
     if context.parent_resolution_mode == "source_history":
         await _admit_candidate(context, request_messages)
@@ -290,7 +289,8 @@ async def resolve_parent(request_messages: list | None) -> None:
     try:
         # A reasoning-only echo can look like a root to a worker using the default matcher.
         if not assistant_fingerprint(request_messages) and not (
-            context.lineage_store is not None and any(item.get("type") == "reasoning" for item in request_messages)
+            (context.lineage_store is not None or context.match_responses_reasoning)
+            and any(item.get("type") == "reasoning" for item in request_messages)
         ):
             context.parent_resolution = LineageResolution(ParentResolutionStatus.ROOT)
         elif context.lineage_store is None:
@@ -309,17 +309,17 @@ async def resolve_parent(request_messages: list | None) -> None:
                     "and multi-call rollouts will be masked (allow_unresolved_continuations is set)."
                 )
         else:
+            # Older resolvers need no additional keyword when the feature is disabled.
+            mode = context.match_responses_reasoning
+            lookup = {"match_responses_reasoning": mode} if mode is not False else {}
             context.parent_resolution = await context.lineage_store.resolve(
-                context.capture_key,
-                request_messages,
-                identity=context.identity,
-                **({"match_responses_reasoning": True} if context.match_responses_reasoning else {}),
+                context.capture_key, request_messages, identity=context.identity, **lookup
             )
             if context.match_hermes_parallel_tool_ids and context.parent_resolution.reason == "no_match":
                 alias_messages = capture_chat_tool_turns(context.request_items, match_hermes_parallel_tool_ids=True)
                 if alias_messages != request_messages:
                     context.parent_resolution = await context.lineage_store.resolve(
-                        context.capture_key, alias_messages, identity=context.identity
+                        context.capture_key, alias_messages, identity=context.identity, **lookup
                     )
         _count_resolution(context.parent_resolution.status.value)
     except Exception as error:

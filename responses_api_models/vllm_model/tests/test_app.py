@@ -8696,7 +8696,8 @@ class TestPrefixSupply:
         [
             (True, "responses", "fingerprint", True),
             (False, "responses", "fingerprint", False),
-            (True, "chat", "fingerprint", False),
+            (True, "chat", "fingerprint", None),
+            (False, "chat", "fingerprint", False),
             (True, "responses", "source_history", False),
         ],
     )
@@ -8741,7 +8742,7 @@ class TestPrefixSupply:
             with raises(RuntimeError, match="model boundary"):
                 await server.messages(MagicMock(), body)
             assert context.request_items and any(i.get("type") == "reasoning" for i in context.request_items)
-            assert not context.match_responses_reasoning
+            assert context.match_responses_reasoning is None
         finally:
             reset_token_sink(token)
 

@@ -200,11 +200,12 @@ class LineageResolver(Protocol):
         request_items: list[dict],
         *,
         identity: CallIdentity,
-        match_responses_reasoning: bool = False,
+        match_responses_reasoning: bool | None = False,
     ) -> LineageResolution:
         """Return whether the request is a root, resolved, or unresolved.
 
-        ``request_items`` are the unmodified harness items.
+        Responses callers pass the original ``request_items`` so each server can apply its own lookup mode.
+        ``match_responses_reasoning=None`` excludes a different dialect from the Responses mode check.
         ``identity`` names the caller: only calls of the request's own lineage scope (its agent instance and model
         server) can be its parent. An unnamed agent passes an identity that carries its model server.
         A request whose only match was served by another model server for the same agent instance is a root

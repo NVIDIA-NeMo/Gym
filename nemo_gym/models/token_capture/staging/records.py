@@ -679,7 +679,7 @@ class CaptureLedgerCommit(_RolloutIdAlias, _WireModel):
     staging_chain: tuple[Identifier, ...] = ()
     request_items: list[dict]
     response_items: list[dict]
-    match_responses_reasoning: bool = False
+    match_responses_reasoning: bool | None = False
     alias_lookup_fingerprint: DigestHex | None = None
     alias_lookup_context_digest: DigestHex | None = None
 
