@@ -206,23 +206,25 @@ async def rate_limit_proxy(
                 try:
                     async for chunk in upstream.content.iter_any():
                         reader.feed(chunk)
+                        await response.write(chunk)
+                        # Only an event Codex was sent can name the call Codex used.
                         if served is not None:
                             served.feed(chunk)
-                        await response.write(chunk)
                     await response.write_eof()
                 finally:
                     # A disconnect mid-stream still keeps what the stream reported so far.
                     reader.observe()
-                if attempts is not None:
-                    served_response = served.result() if served is not None else None
-                    attempts.append(
-                        {
-                            "status": upstream.status,
-                            "invocation_id": headers["x-session-id"],
-                            **({"request_kind": kind} if kind is not None else {}),
-                            **({"served_response": served_response} if served_response is not None else {}),
-                        }
-                    )
+                    # Codex hangs up once it reads the terminal event, so a later write can fail: record the attempt.
+                    if attempts is not None:
+                        served_response = served.result() if served is not None else None
+                        attempts.append(
+                            {
+                                "status": upstream.status,
+                                "invocation_id": headers["x-session-id"],
+                                **({"request_kind": kind} if kind is not None else {}),
+                                **({"served_response": served_response} if served_response is not None else {}),
+                            }
+                        )
                 return response
             finally:
                 upstream.release()

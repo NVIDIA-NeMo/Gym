@@ -129,7 +129,7 @@ async def test_proxy_records_each_relayed_response_when_asked(record, monkeypatc
             await web.SockSite(runner, sock).start()
             base_url = f"http://127.0.0.1:{sock.getsockname()[1]}"
             async with rate_limit_proxy(base_url, "owner", attempts=attempts) as url:
-                for payload in (body, b"not json"):
+                for payload in (body, b"not json", body.replace(b'\\"turn\\"', b'\\"compaction\\"')):
                     response = await request("POST", f"{url}/responses", data=payload)
                     try:
                         assert await response.read() == stream
@@ -143,10 +143,72 @@ async def test_proxy_records_each_relayed_response_when_asked(record, monkeypatc
         assert attempts == [
             {"status": 200, "invocation_id": "owner", "request_kind": "turn", "served_response": served},
             {"status": 200, "invocation_id": "owner.unattributed", "served_response": served},
+            {"status": 200, "invocation_id": "owner", "request_kind": "compaction", "served_response": served},
         ]
         assert served_terminal_response_id(attempts, "owner") == "resp_1"
     else:
         assert attempts is None
+
+
+@pytest.mark.parametrize(
+    ("hang_up_after", "served"),
+    [(COMPLETED, {"served_response": {"response_id": "resp_1", "status": "completed"}}), (CREATED, {})],
+)
+async def test_codex_hanging_up_keeps_the_attempt_and_only_what_codex_received(
+    hang_up_after, served, monkeypatch
+) -> None:
+    # Codex closes the connection once it parses response.completed, and a timeout can cut a stream before it.
+    monkeypatch.setattr("nemo_gym.client.http_client.get_global_config_dict", lambda **kwargs: {})
+    monkeypatch.setattr("nemo_gym.client.http_client._GLOBAL_AIOHTTP_CLIENT", None)
+    hung_up = asyncio.Event()
+
+    async def upstream(incoming):
+        await incoming.read()
+        response = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream"})
+        await response.prepare(incoming)
+        for event in (CREATED, COMPLETED):
+            await response.write(event)
+            if event == hang_up_after:
+                await hung_up.wait()
+                await asyncio.sleep(0.1)
+        await response.write_eof()
+        return response
+
+    body = json.dumps(
+        {
+            "client_metadata": {
+                "session_id": "root",
+                "thread_id": "root",
+                "x-codex-turn-metadata": json.dumps({"request_kind": "turn"}),
+            }
+        }
+    ).encode()
+    attempts = []
+    app = web.Application()
+    app.router.add_post("/responses", upstream)
+    runner = web.AppRunner(app)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        await runner.setup()
+        try:
+            await web.SockSite(runner, sock).start()
+            async with rate_limit_proxy(
+                f"http://127.0.0.1:{sock.getsockname()[1]}", "owner", attempts=attempts
+            ) as url:
+                reader, writer = await asyncio.open_connection("127.0.0.1", int(url.rsplit(":", 1)[1]))
+                writer.write(
+                    b"POST /responses HTTP/1.1\r\nHost: codex\r\nContent-Length: %d\r\n\r\n" % len(body) + body
+                )
+                received = b""
+                while hang_up_after not in received:
+                    received += await reader.read(65536)
+                writer.close()
+                hung_up.set()
+                await asyncio.sleep(0.5)
+        finally:
+            await runner.cleanup()
+            await get_global_aiohttp_client().close()
+    assert attempts == [{"status": 200, "invocation_id": "owner", "request_kind": "turn", **served}]
 
 
 async def _relay_once(monkeypatch, upstream, payload: bytes, **proxy_kwargs) -> int:

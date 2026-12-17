@@ -192,8 +192,9 @@ console.log(JSON.stringify(results));
         assert results[name] == [expected] * len(chunkings(stream)), name
 
 
+@pytest.mark.parametrize("kind", ["turn", "compaction"])
 @pytest.mark.parametrize("thread", ["root", "child"])
-def test_forwarder_records_the_served_response_with_its_thread_and_request_kind(tmp_path, thread):
+def test_forwarder_records_the_served_response_with_its_thread_and_request_kind(tmp_path, thread, kind):
     stream = CREATED + COMPLETED
 
     class Upstream(BaseHTTPRequestHandler):
@@ -214,7 +215,7 @@ def test_forwarder_records_the_served_response_with_its_thread_and_request_kind(
             "client_metadata": {
                 "session_id": "root",
                 "thread_id": thread,
-                "x-codex-turn-metadata": json.dumps({"request_kind": "turn"}),
+                "x-codex-turn-metadata": json.dumps({"request_kind": kind}),
             }
         }
     ).encode()
@@ -226,7 +227,7 @@ def test_forwarder_records_the_served_response_with_its_thread_and_request_kind(
         {
             "status": 200,
             "invocation_id": "invocation" if thread == "root" else "invocation.child",
-            "request_kind": "turn",
+            "request_kind": kind,
             "served_response": {"response_id": "resp_1", "status": "completed"},
         }
     ]
