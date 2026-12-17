@@ -15,6 +15,10 @@ config_paths:
 
 bird_interact_release: full
 
+# The Lite config it includes routes Lite's taskset; the Full tasks route under their own, as in full.yaml.
+environment_server_routes:
+  bird_interact/full/c_interact: bird_interact_c_interact
+
 auto_ontology_agent:
   responses_api_agents:
     auto_ontology_agent:
@@ -22,7 +26,7 @@ auto_ontology_agent:
         - name: bird_interact_full_c_interact
           type: benchmark
           jsonl_fpath: benchmarks/bird_interact/data/full/c_interact.jsonl
-          taskset: bird_interact:c_interact
+          taskset: bird_interact/full/c_interact
           prepare_script: benchmarks/bird_interact/prepare.py
           num_repeats: 1
           license: CC BY-SA 4.0

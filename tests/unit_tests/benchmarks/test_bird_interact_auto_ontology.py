@@ -47,7 +47,7 @@ def test_each_release_runs_its_prepared_rows_on_its_own_image(config: str, relea
 
     # prepare.py writes data/<release>/<mode>.jsonl.
     assert dataset["jsonl_fpath"] == f"benchmarks/bird_interact/data/{release}/c_interact.jsonl"
-    assert dataset["taskset"] == "bird_interact:c_interact"
+    assert dataset["taskset"] == f"bird_interact/{release}/c_interact"
     assert loaded.get("bird_interact_release", "lite") == release
     # build_image.sh tags the image for the release, as the Lite config names it.
     lite = yaml.safe_load((BENCHMARK_DIR / "auto_ontology_agent.yaml").read_text())
@@ -148,7 +148,7 @@ def test_the_a_interact_pairing_runs_the_full_tasks_on_the_auto_ontology_agent_a
 
     assert (dataset["jsonl_fpath"], dataset["taskset"]) == (
         "benchmarks/bird_interact/data/full/a_interact.jsonl",
-        "bird_interact:a_interact",
+        "bird_interact/full/a_interact",
     )
     assert loaded["bird_interact_agent"] is None and loaded["bird_interact_c_interact"] is None
     server = loaded["bird_interact_a_interact"]["environment_servers"]["bird_interact"]

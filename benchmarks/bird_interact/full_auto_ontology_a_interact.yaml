@@ -31,7 +31,7 @@ auto_ontology_agent:
         - name: bird_interact_full_a_interact
           type: benchmark
           jsonl_fpath: benchmarks/bird_interact/data/full/a_interact.jsonl
-          taskset: bird_interact:a_interact
+          taskset: bird_interact/full/a_interact
           prepare_script: benchmarks/bird_interact/prepare.py
           num_repeats: 1
           license: CC BY-SA 4.0
