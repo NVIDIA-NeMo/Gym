@@ -24,7 +24,7 @@ import sys
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator, NoReturn
+from typing import Iterator, NoReturn, TextIO
 
 
 TESTS = Path("/tests")
@@ -41,6 +41,7 @@ MASK_EXIT_CODE = 75
 MASK_RECORD_NAME = "mask.json"
 _MASK_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _MASK_TAG = re.compile(r"\s*\[mask:([a-z][a-z0-9_]{0,63})\]")
+_ERROR_CLASS_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 DISK_FULL_ERRNOS = frozenset({errno.ENOSPC, errno.EDQUOT})
 GRADE_CONTRACT_NAME = ".grade_contract.json"
 DEFAULT_MAX_WORKSPACE_BYTES = 2 * 1024**3
@@ -502,6 +503,79 @@ def grading_mask_code(error: BaseException) -> str | None:
 
 GRADE_META_NAME = "grade_meta.json"
 
+# Where this script's own lines go while `_foreign_output_discarded` is active; None outside it.
+_OWN_OUTPUT: TextIO | None = None
+
+
+def _emit(line: str) -> None:
+    """Print one of this script's own lines: a fixed message or a record built from codes, numbers and task metadata."""
+    print(line, file=_OWN_OUTPUT if _OWN_OUTPUT is not None else sys.stdout, flush=True)
+
+
+def _error_class(error: BaseException) -> str:
+    """The class name of ``error`` and nothing else.
+
+    The message, arguments, ``repr`` and traceback of an unclassified error are never recorded: the grader and the
+    judge client run with the judge key in the environment, and their errors can quote it, whole or in part.
+    """
+    name = type(error).__name__
+    return name if _ERROR_CLASS_NAME.fullmatch(name) else "Exception"
+
+
+def _errno_name(error: OSError) -> str:
+    return errno.errorcode.get(error.errno or 0, "unknown")
+
+
+@contextmanager
+def _foreign_output_discarded(*, restore: bool = True) -> Iterator[None]:
+    """Discard all output of the process and its children except this script's own lines (`_emit`).
+
+    ``test.sh``'s combined stdout and stderr is saved as the verifier's output, and the environment server quotes its
+    tail in failure reasons, which reach result rows and console logs. The grader, the judge client, their libraries
+    and the snapshot commands write there too, and the first three hold the judge key: a warning, a retry log or an
+    error they print can quote it, whole or in part. So file descriptors 1 and 2 and Python's ``sys.stdout`` and
+    ``sys.stderr`` point at the null device while grading runs, and only `_emit` reaches the original stdout.
+
+    ``restore=False`` leaves them there for the rest of the process, so text still buffered when grading ends is
+    discarded too. The script's entry point uses it; a caller that goes on writing (a test) keeps the default.
+    """
+    global _OWN_OUTPUT
+    sys.stdout.flush()
+    sys.stderr.flush()
+    python_streams = (sys.stdout, sys.stderr)
+    try:
+        stdout_is_fd_1 = python_streams[0].fileno() == 1
+    except (AttributeError, OSError, ValueError):
+        stdout_is_fd_1 = False
+    saved_fds = [(fd, os.dup(fd)) for fd in (1, 2)]
+    # A stream that is not file descriptor 1 (a test's capture, an embedding caller's buffer) keeps receiving the
+    # script's own lines directly; otherwise they go to a private copy of the original descriptor.
+    own = open(os.dup(saved_fds[0][1]), "w", encoding="utf-8") if stdout_is_fd_1 else python_streams[0]
+    sink = open(os.devnull, "w", encoding="utf-8")
+    try:
+        for fd, _ in saved_fds:
+            os.dup2(sink.fileno(), fd)
+        sys.stdout = sys.stderr = sink
+        _OWN_OUTPUT = own
+        yield
+    finally:
+        _OWN_OUTPUT = None
+        # Text buffered in the original streams (a handler created before this ran) must drain into the null device.
+        for stream in (*python_streams, sys.__stdout__, sys.__stderr__):
+            try:
+                stream.flush()
+            except (AttributeError, OSError, ValueError):
+                pass
+        if stdout_is_fd_1:
+            own.close()
+        for fd, saved in saved_fds:
+            if restore:
+                os.dup2(saved, fd)
+            os.close(saved)
+        if restore:
+            sys.stdout, sys.stderr = python_streams
+            sink.close()
+
 
 def _atomic_write_text(path: Path, text: str) -> None:
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
@@ -529,10 +603,10 @@ def _write_reward_record(record: dict, *, meta: dict | None = None) -> None:
         try:
             _atomic_write_text(VERIFIER_LOGS / GRADE_META_NAME, json.dumps(full, indent=2) + "\n")
         except OSError as error:
-            print(f"[claweval-meta] could not write {GRADE_META_NAME}: {error}", file=sys.stderr, flush=True)
+            _emit(f"[claweval-meta] could not write {GRADE_META_NAME}: {_errno_name(error)}")
     _atomic_write_text(VERIFIER_LOGS / "reward.txt", f"{numeric['reward']}\n")
     _atomic_write_text(VERIFIER_LOGS / "reward.json", json.dumps(numeric, indent=2) + "\n")
-    print(json.dumps(full, sort_keys=True), flush=True)
+    _emit(json.dumps(full, sort_keys=True))
 
 
 def _finish_masked(task_id: str, code: str, detail: dict | None = None) -> NoReturn:
@@ -544,8 +618,8 @@ def _finish_masked(task_id: str, code: str, detail: dict | None = None) -> NoRet
         VERIFIER_LOGS.mkdir(parents=True, exist_ok=True)
         (VERIFIER_LOGS / MASK_RECORD_NAME).write_text(json.dumps(record, indent=2) + "\n")
     except OSError as error:
-        print(f"[claweval-mask] could not write {MASK_RECORD_NAME}: {error}", file=sys.stderr, flush=True)
-    print(json.dumps(record, sort_keys=True), flush=True)
+        _emit(f"[claweval-mask] could not write {MASK_RECORD_NAME}: {_errno_name(error)}")
+    _emit(json.dumps(record, sort_keys=True))
     raise SystemExit(MASK_EXIT_CODE)
 
 
@@ -679,10 +753,10 @@ def _configured_judge() -> object | None:
     the environment configures."""
     mode = os.environ.get(JUDGE_MODE_ENV, "")
     if mode == JUDGE_MODE_NONE:
-        print(f"[claweval-judge] {JUDGE_MODE_ENV}={JUDGE_MODE_NONE}: grading with no judge", flush=True)
+        _emit(f"[claweval-judge] {JUDGE_MODE_ENV}={JUDGE_MODE_NONE}: grading with no judge")
         return None
     if mode == JUDGE_MODE_ZERO:
-        print(f"[claweval-judge] {JUDGE_MODE_ENV}={JUDGE_MODE_ZERO}: every judge request scores 0", flush=True)
+        _emit(f"[claweval-judge] {JUDGE_MODE_ENV}={JUDGE_MODE_ZERO}: every judge request scores 0")
         return ZeroJudge()
     if mode:
         raise RuntimeError(f"{JUDGE_MODE_ENV} must be unset, empty, {JUDGE_MODE_NONE!r} or {JUDGE_MODE_ZERO!r}")
@@ -700,7 +774,12 @@ def _configured_judge() -> object | None:
     )
 
 
-def main() -> None:
+def main(*, restore_output: bool = True) -> None:
+    with _foreign_output_discarded(restore=restore_output):
+        _grade()
+
+
+def _grade() -> None:
     task_id = "unknown"
     try:
         if _IMPORT_ERROR is not None:
@@ -757,14 +836,18 @@ def main() -> None:
         if isinstance(judge, ZeroJudge):
             record[JUDGE_ZEROED_KEY] = judge.zeroed
         _write_reward_record(record, meta={"task_id": task.task_id, **trace_meta})
-    except SystemExit:
-        raise
+    except SystemExit as stop:
+        if stop.code is None or isinstance(stop.code, int):
+            raise
+        # The interpreter prints a non-integer exit code on its way out. Keep the status it implies, drop the text.
+        raise SystemExit(1) from None
     except Exception as error:
         code = grading_mask_code(error)
         if code is not None:
             _finish_masked(task_id, code)
-        _finish_masked(task_id, "verifier_error", {"error": f"{type(error).__name__}: {error}"})
+        # Class name only: see `_error_class`.
+        _finish_masked(task_id, "verifier_error", {"error": _error_class(error)})
 
 
 if __name__ == "__main__":
-    main()
+    main(restore_output=False)

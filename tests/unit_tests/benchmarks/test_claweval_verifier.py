@@ -8,9 +8,11 @@ import errno
 import importlib
 import json
 import os
+import subprocess
 import sys
 import types
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -563,3 +565,165 @@ def test_main_masks_import_error_and_meta_write_failure_is_best_effort(
     jc._write_reward_record({"reward": 0.75, "passed": 1.0}, meta={"task_id": "T_meta"})
     assert json.loads((logs / "reward.json").read_text(encoding="utf-8"))["reward"] == 0.75
     assert not (logs / jc.GRADE_META_NAME).exists()
+
+
+_DUMMY_JUDGE_KEY = "nvdummy-9f3KqZ7hT2xWb8LmVc4RdYp6"  # pragma: allowlist secret
+# What an echo of the key can look like: the whole value, and the two ends a "masked" quote keeps.
+_DUMMY_KEY_FRAGMENTS = (_DUMMY_JUDGE_KEY, _DUMMY_JUDGE_KEY[:8], _DUMMY_JUDGE_KEY[-6:])
+
+
+def _prepare_judged_main(jc: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, create_judge: Any) -> Path:
+    logs = tmp_path / "logs"
+    monkeypatch.setattr(jc, "VERIFIER_LOGS", logs)
+    monkeypatch.setattr(jc.TaskDefinition, "from_yaml", classmethod(lambda cls, path: SimpleNamespace(task_id="T1")))
+    monkeypatch.setattr(jc, "_load_staged_grader", lambda task_id, tests: object())
+    monkeypatch.setattr(jc, "create_judge", create_judge)
+    monkeypatch.delenv("CLAW_EVAL_JUDGE_MODE", raising=False)
+    monkeypatch.setenv("CLAW_EVAL_JUDGE_API_KEY", _DUMMY_JUDGE_KEY)
+    monkeypatch.setenv("CLAW_EVAL_JUDGE_BASE_URL", "https://judge.invalid/v1")
+    monkeypatch.setenv("CLAW_EVAL_JUDGE_MODEL", "dummy-model")
+    return logs
+
+
+@pytest.mark.parametrize("echo", ["whole", "partial"])
+def test_main_never_records_or_prints_judge_error_text(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capfd: pytest.CaptureFixture[str], echo: str
+) -> None:
+    jc, _ = _import_verifier(monkeypatch)
+
+    def reflecting_judge(*, model_id: str, api_key: str, base_url: str) -> None:
+        quoted = api_key if echo == "whole" else f"{api_key[:8]}...{api_key[-6:]}"
+        # Everything a client and its libraries can do with the text besides raising it.
+        print(f"judge client: bad key {quoted}")
+        print(f"judge client: bad key {quoted}", file=sys.stderr)
+        os.write(2, f"low-level: {quoted}\n".encode())
+        subprocess.run(["/bin/sh", "-c", 'echo "child: $1"; echo "child: $1" >&2', "sh", quoted], check=True)
+        error = ValueError(f"Incorrect API key provided: {quoted}")
+        error.add_note(f"request used {quoted}")
+        raise error from RuntimeError(f"inner {quoted}")
+
+    logs = _prepare_judged_main(jc, monkeypatch, tmp_path, reflecting_judge)
+    with pytest.raises(SystemExit) as exc:
+        jc.main()
+    assert exc.value.code == 75
+    assert not (logs / "reward.json").exists()
+
+    mask_text = (logs / "mask.json").read_text(encoding="utf-8")
+    assert json.loads(mask_text) == {
+        "mask_reason": "verifier_error",
+        "task_id": "T1",
+        "detail": {"error": "ValueError"},
+    }
+    out, err = capfd.readouterr()
+    for fragment in _DUMMY_KEY_FRAGMENTS:
+        assert fragment not in mask_text
+        assert fragment not in out
+        assert fragment not in err
+    # The script's own record still reaches stdout, and nothing else does.
+    assert [json.loads(line) for line in out.splitlines()] == [json.loads(mask_text)]
+    assert err == ""
+    # Output is back for the caller afterwards.
+    print("after")
+    assert capfd.readouterr().out == "after\n"
+
+
+def test_main_drops_text_exit_codes_and_odd_error_class_names(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    jc, _ = _import_verifier(monkeypatch)
+
+    def exiting_judge(*, model_id: str, api_key: str, base_url: str) -> None:
+        raise SystemExit(f"authentication failed for {api_key}")
+
+    logs = _prepare_judged_main(jc, monkeypatch, tmp_path, exiting_judge)
+    with pytest.raises(SystemExit) as exc:
+        jc.main()
+    assert exc.value.code == 1
+    assert not (logs / "mask.json").exists() and not (logs / "reward.json").exists()
+
+    def odd_class_judge(*, model_id: str, api_key: str, base_url: str) -> None:
+        raise type(f"Rejected {api_key}", (RuntimeError,), {})(api_key)
+
+    monkeypatch.setattr(jc, "create_judge", odd_class_judge)
+    with pytest.raises(SystemExit) as exc:
+        jc.main()
+    assert exc.value.code == 75
+    assert json.loads((logs / "mask.json").read_text(encoding="utf-8"))["detail"] == {"error": "Exception"}
+    out, err = capfd.readouterr()
+    assert _DUMMY_JUDGE_KEY not in out and _DUMMY_JUDGE_KEY not in err
+
+    # A grader's own mask code still passes through unchanged, without its message.
+    def masking_judge(*, model_id: str, api_key: str, base_url: str) -> None:
+        raise RuntimeError(f"[mask:judge_unreachable] proxy said {api_key}")
+
+    monkeypatch.setattr(jc, "create_judge", masking_judge)
+    with pytest.raises(SystemExit) as exc:
+        jc.main()
+    assert exc.value.code == 75
+    assert json.loads((logs / "mask.json").read_text(encoding="utf-8")) == {
+        "mask_reason": "judge_unreachable",
+        "task_id": "T1",
+    }
+    out, err = capfd.readouterr()
+    assert _DUMMY_JUDGE_KEY not in out and _DUMMY_JUDGE_KEY not in err
+
+
+def test_script_entry_point_discards_foreign_and_late_output(tmp_path: Path) -> None:
+    """The real entry point on real file descriptors: a separate process whose stdout and stderr are files."""
+    source = Path(__file__).resolve().parents[3] / "benchmarks" / "claweval" / "judge_claweval.py"
+    logs = tmp_path / "logs"
+    runner = tmp_path / "runner.py"
+    runner.write_text(
+        f"""
+import atexit, importlib.util, logging, os, sys, types
+from pathlib import Path
+
+early = logging.StreamHandler(sys.stderr)  # holds the original stream object, as an imported library would
+logging.getLogger().addHandler(early)
+saved_stdout = sys.stdout
+
+spec = importlib.util.spec_from_file_location("judge_claweval", {str(source)!r})
+jc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(jc)
+jc._IMPORT_ERROR = None
+jc.VERIFIER_LOGS = Path({str(logs)!r})
+jc.TaskDefinition = types.SimpleNamespace(from_yaml=lambda path: types.SimpleNamespace(task_id="T1"))
+jc._load_staged_grader = lambda task_id, tests: object()
+
+def create_judge(*, model_id, api_key, base_url):
+    quoted = api_key[:8] + "..." + api_key[-6:]
+    saved_stdout.write("buffered, never flushed: " + quoted + "\\n")
+    logging.getLogger().warning("retrying with %s", api_key)
+    os.write(1, ("fd 1: " + quoted + "\\n").encode())
+    os.system('echo "child: ' + quoted + '"; echo "child: ' + quoted + '" >&2')
+    atexit.register(lambda: print("at exit: " + api_key))
+    raise ValueError("Incorrect API key provided: " + quoted)
+
+jc.create_judge = create_judge
+jc.main(restore_output=False)
+""",
+        encoding="utf-8",
+    )
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "CLAW_EVAL_JUDGE_API_KEY": _DUMMY_JUDGE_KEY,
+        "CLAW_EVAL_JUDGE_BASE_URL": "https://judge.invalid/v1",
+        "CLAW_EVAL_JUDGE_MODEL": "dummy-model",
+    }
+    stdout_path, stderr_path = tmp_path / "stdout.txt", tmp_path / "stderr.txt"
+    with stdout_path.open("wb") as out, stderr_path.open("wb") as err:
+        completed = subprocess.run(
+            [sys.executable, "-I", "-B", str(runner)], stdout=out, stderr=err, env=env, check=False
+        )
+    assert completed.returncode == 75
+    mask_text = (logs / "mask.json").read_text(encoding="utf-8")
+    stdout, stderr = stdout_path.read_text(encoding="utf-8"), stderr_path.read_text(encoding="utf-8")
+    assert json.loads(mask_text) == {
+        "mask_reason": "verifier_error",
+        "task_id": "T1",
+        "detail": {"error": "ValueError"},
+    }
+    assert [json.loads(line) for line in stdout.splitlines()] == [json.loads(mask_text)]
+    assert stderr == ""
+    for fragment in _DUMMY_KEY_FRAGMENTS:
+        assert fragment not in mask_text and fragment not in stdout and fragment not in stderr
