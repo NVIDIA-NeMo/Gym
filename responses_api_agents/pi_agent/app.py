@@ -452,11 +452,14 @@ async def _read_pi_stdout(stream: asyncio.StreamReader) -> tuple[str, list[tuple
 
 
 def _served_terminal_response_id(events: Sequence[tuple[float, Mapping[str, Any]]]) -> str | None:
-    """The served response ID of Pi's last answered model call, or ``None`` when its assistant message names none.
+    """The served response ID of Pi's last reply that produced output, or ``None`` when that reply names none.
 
-    Pi reports each model call's ``responseId`` on the assistant message's ``message_end`` event. A failed or aborted
-    attempt is skipped: no completion of it was delivered. Pi's compaction summary call emits no assistant message, so
-    after a compaction the last call after the summary is named.
+    Pi reports each model call's ``responseId`` on the assistant message's ``message_end`` event. A reply produced
+    output when ``parse_pi_events`` makes an item of it (text, reasoning split from ``<think>`` text, or a tool call),
+    failed and aborted replies included, or when it has a thinking part. The sandbox path keeps that part as
+    reasoning; the local path drops it but still names the call, such as one cut off by ``length``. A reply with none
+    of these, such as a failed attempt that received nothing or an empty reply, is skipped. Pi's compaction summary
+    call emits no assistant message, so it is never named.
     """
     for _, event in reversed(events):
         message = event.get("message")
@@ -464,7 +467,13 @@ def _served_terminal_response_id(events: Sequence[tuple[float, Mapping[str, Any]
             event.get("type") == "message_end"
             and isinstance(message, Mapping)
             and message.get("role") == "assistant"
-            and message.get("stopReason") not in ("error", "aborted")
+            and (
+                parse_pi_events(json.dumps(event))[0]
+                or any(
+                    isinstance(part, Mapping) and part.get("type") == "thinking" and part.get("thinking")
+                    for part in message.get("content") or []
+                )
+            )
         ):
             response_id = message.get("responseId")
             return response_id if isinstance(response_id, str) and response_id else None

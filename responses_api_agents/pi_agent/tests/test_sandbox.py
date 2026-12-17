@@ -787,7 +787,7 @@ def test_cookie_identity_and_single_activation(setup):
 
 @pytest.mark.parametrize(
     ("capture", "stop_reason", "expected"),
-    [(True, "stop", "call-2"), (True, "aborted", "call-1"), (False, "stop", None)],
+    [(True, "stop", "call-2"), (True, "aborted", "call-2"), (False, "stop", None)],
     ids=["capture", "capture-aborted-last-call", "capture-off"],
 )
 def test_capture_names_the_response_by_pis_last_served_call(setup, capture, stop_reason, expected):

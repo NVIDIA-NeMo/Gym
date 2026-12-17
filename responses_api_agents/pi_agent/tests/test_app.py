@@ -940,13 +940,14 @@ async def test_task_timeout_reaches_local_subprocess_wait(tmp_path: Path, budget
     assert agent.config.timeout == 1800
 
 
-def _assistant_end(response_id, stop_reason="stop"):
-    message = {"role": "assistant", "stopReason": stop_reason, "content": [{"type": "text", "text": "done"}]}
+def _assistant_end(response_id, stop_reason="stop", content=({"type": "text", "text": "done"},)):
+    message = {"role": "assistant", "stopReason": stop_reason, "content": list(content)}
     if response_id is not None:
         message["responseId"] = response_id
     return (1.0, {"type": "message_end", "message": message})
 
 
+_THINKING = {"type": "thinking", "thinking": "Let me think"}
 _TOOL_RESULT = (1.0, {"type": "message_end", "message": {"role": "toolResult", "toolCallId": "t1", "content": []}})
 
 
@@ -967,8 +968,44 @@ class TestServedTerminalResponseId:
                 "resp-2",
             ),
             ([_assistant_end("resp-1", "toolUse"), _TOOL_RESULT], "resp-1"),
-            ([_assistant_end("resp-1", "toolUse"), _assistant_end(None, "error")], "resp-1"),
-            ([_assistant_end("resp-1", "toolUse"), _assistant_end("resp-2", "aborted")], "resp-1"),
+            # Only `message_end` reports a served call: a call still streaming when Pi stopped is not named.
+            (
+                [
+                    _assistant_end("resp-1", "toolUse"),
+                    _TOOL_RESULT,
+                    (
+                        2.0,
+                        {
+                            "type": "message_update",
+                            "message": _assistant_end("resp-2", "pending", content=[_THINKING])[1]["message"],
+                        },
+                    ),
+                ],
+                "resp-1",
+            ),
+            # A reply that put nothing in the output is skipped: a failed attempt that got nothing, or an empty reply.
+            ([_assistant_end("resp-1", "toolUse"), _assistant_end(None, "error", content=())], "resp-1"),
+            ([_assistant_end("resp-1", "toolUse"), _assistant_end("resp-2", "aborted", content=())], "resp-1"),
+            ([_assistant_end("resp-1", "toolUse"), _assistant_end("resp-2", content=())], "resp-1"),
+            (
+                [
+                    _assistant_end("resp-1", "toolUse"),
+                    _assistant_end("resp-2", content=[{"type": "text", "text": "\n"}]),
+                ],
+                "resp-1",
+            ),
+            # A failed or aborted reply that kept text ends the output, and so does a reply with only thinking,
+            # as a thinking part or as `<think>` text.
+            ([_assistant_end("resp-1", "toolUse"), _assistant_end("resp-2", "error")], "resp-2"),
+            ([_assistant_end("resp-1", "toolUse"), _assistant_end("resp-2", "aborted")], "resp-2"),
+            ([_assistant_end("resp-1", "toolUse"), _assistant_end("resp-2", "length", content=[_THINKING])], "resp-2"),
+            (
+                [
+                    _assistant_end("resp-1", "toolUse"),
+                    _assistant_end("resp-2", "length", content=[{"type": "text", "text": "<think>Let me</think>"}]),
+                ],
+                "resp-2",
+            ),
             ([_assistant_end("resp-1", "toolUse"), _assistant_end("resp-2", "length")], "resp-2"),
             # The last answered call names no response: an earlier call is not the scored one.
             ([_assistant_end("resp-1", "toolUse"), _assistant_end(None)], None),
