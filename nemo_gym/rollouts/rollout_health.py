@@ -99,7 +99,7 @@ logger = logging.getLogger(__name__)
 
 # Bump the minor version for fixes and additions, the major for incompatible changes to health results.
 # 1.0: First versioned suite, including agent outcome counts.
-HEALTH_CHECK_VERSION = "1.1"
+HEALTH_CHECK_VERSION = "1.2"
 
 _PROCESS_POOL_CHUNKS_PER_WORKER = 4
 _PROCESS_POOL_MAX_CHUNKSIZE = 128
