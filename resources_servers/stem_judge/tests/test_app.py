@@ -919,6 +919,18 @@ class TestQuestionBankJudging:
         with raises(ValueError, match=f"Conflicting task field '{key}'"):
             StemJudgeVerifyRequest.model_validate(archived | {"verifier_metadata": {key: other}})
 
+    @mark.parametrize("reference", ["2", 2])
+    def test_archived_failure_cannot_replace_the_reference_from_metadata(self, reference):
+        body = _request(_split(r"\boxed{3}"), expected=None, metadata={"expected_answer": reference}).model_dump()
+        archived = body | {"_ng_failure_class": "judge_failed"}
+        conflicting = {"verifier_metadata": {"expected_answer": "3"}}
+        with raises(ValueError, match="Conflicting task field 'expected_answer'"):
+            StemJudgeVerifyRequest.model_validate(archived | conflicting)
+        agreed = StemJudgeVerifyRequest.model_validate(archived | {"verifier_metadata": {"expected_answer": "2"}})
+        assert agreed.expected_answer == "2"
+        body.pop("expected_answer")  # A fresh nested reference takes precedence over the fallback.
+        assert StemJudgeVerifyRequest.model_validate(body | conflicting).expected_answer == "3"
+
     @mark.parametrize(
         "prior,expected_mask", [(None, {"mask_sample": True}), ("false", {"mask_sample": False}), ("absent", {})]
     )

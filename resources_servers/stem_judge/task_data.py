@@ -106,6 +106,9 @@ class TaskData(BaseModel):
         saved_result = "response" in row and (
             is_saved_judge_failure(row) or all(key in row for key in ("reward", "grading_status", "judge_evaluations"))
         )
+        original_reference = (
+            _reference_from_fields(row.get("expected_answer"), row.get("metadata")) if saved_result else None
+        )
         for container in ("task_data", "verifier_metadata"):
             nested = row.get(container)
             if not isinstance(nested, dict):
@@ -149,6 +152,14 @@ class TaskData(BaseModel):
             row.pop(container)
             if remaining := {k: v for k, v in nested.items() if k not in fields}:
                 row[container] = remaining
+        # A failed judge call serialized its request before the renderer could write its
+        # effective reference on the response. A scalar metadata fallback is still evidence
+        # of what the old grader saw, even when the top-level expected_answer was null.
+        if (
+            original_reference is not None
+            and _reference_from_fields(row.get("expected_answer"), row.get("metadata")) != original_reference
+        ):
+            raise ValueError("Conflicting task field 'expected_answer' in a saved verifier result")
         return row
 
     @model_serializer(mode="wrap")
@@ -181,7 +192,11 @@ def reference_of(row: TaskData) -> str:
     Only an absent or null ``expected_answer`` falls back to metadata; a list or other container
     there counts as no reference.
     """
-    if row.expected_answer is not None:
-        return row.expected_answer
-    value = (row.metadata or {}).get("expected_answer")
-    return str(value) if isinstance(value, (str, int, float)) else ""
+    return _reference_from_fields(row.expected_answer, row.metadata) or ""
+
+
+def _reference_from_fields(expected_answer: str | None, metadata: Any) -> str | None:
+    if expected_answer is not None:
+        return expected_answer
+    value = metadata.get("expected_answer") if isinstance(metadata, dict) else None
+    return str(value) if isinstance(value, (str, int, float)) else None
