@@ -866,7 +866,7 @@ class _CompletedRollout:
     failure_report: Optional[FailureReport] = None
     # A failed `/run` with route_failures_to_sidecar off: the writer keeps evidence of it, then raises this error.
     run_error: Optional[BaseException] = None
-    looping_fields: dict[str, object] | None = None
+    is_looping: bool | None = None
     # The failure a failed `/run` reply selected in the report it forwarded; Collection's own failure is the saved one.
     reply_failure_id: str | None = None
 
@@ -3400,7 +3400,6 @@ def _counted_failure_row(row: Dict[str, Any]) -> Dict[str, Any]:
 _AGGREGATION_DROPPED_KEYS = frozenset(
     {
         "response",
-        "cutoff_diagnostic_response",
         "responses_create_params",
         NG_AGENT_OBSERVATIONS_KEY,
         "ng_model_call_capture",
@@ -5254,8 +5253,8 @@ executions → not run again (left to recovery)
 
                 _record_policy_model_server(result, global_config, self._agent_name_for_row(row, global_config))
 
-                if completed.looping_fields is not None:
-                    result.update(completed.looping_fields)
+                if looping_assessor is not None:
+                    result["is_looping"] = completed.is_looping
 
                 # Fold this rollout's captured model calls into its record (uniform across agents; no-op
                 # when capture is off), project ng_trajectory and assemble ng_perf. Never alters the
@@ -6735,9 +6734,13 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
             result = completed.result
             if isinstance(result, dict) and result.get(NG_DISPATCH_DRAINED_KEY):
                 return completed
+            response = None
+            if isinstance(result, dict):
+                response = result.get("response")
+            else:
+                response = completed.verification_response
             if looping_assessor is not None:
-                record = result if isinstance(result, dict) else {"response": completed.verification_response}
-                completed = replace(completed, looping_fields=await looping_assessor.assess_record(record))
+                completed = replace(completed, is_looping=await looping_assessor.assess(response))
             return completed
 
         post = assessed_post if looping_assessor is not None else _post_subroutine
@@ -6762,6 +6765,7 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
         run_id: str | None = None,
         max_num_tries: Optional[int] = None,
         connect_grace_s: Optional[float] = None,
+        looping_assessor: LoopingAssessor | None = None,
     ) -> _RowResultIterator:
         """Yield ``(row, completed_dict | RolloutFailureRecord)`` in completion order.
 
@@ -6778,6 +6782,9 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
         ``/run`` whose every connection was refused (so it was never delivered) keeps being resent; ``gym eval run``
         uses 2 and ``dispatch_connect_grace_s``. With a bound, the failure record's ``delivery`` can say ``not_sent``.
 
+        With a caller-owned ``looping_assessor``, the returned row carries ``is_looping``. This keeps the
+        assessment of a saved response available even when the result is a judge failure record.
+
         On early stopping, await the iterator's ``aclose()`` to cancel and join unfinished
         client tasks, or ``aclose_and_drain()`` to also retrieve settled, unconsumed outcomes.
         Both have the same server/agent cleanup limitations documented by ``run_examples``.
@@ -6789,6 +6796,9 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                 raise ValueError("run_outcomes requires rollout ids; call preprocess_examples first.")
             logical_rollout_id(row)  # Enforce the shared EpisodeId rules before any HTTP dispatch.
 
+        async def keep_assessment(completed: _CompletedRollout) -> None:
+            completed.row["is_looping"] = completed.is_looping
+
         return _RowResultIterator(
             self._run_examples_with_metadata(
                 examples,
@@ -6797,7 +6807,9 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                 typed_outcomes=True,
                 _max_num_tries=max_num_tries,
                 _connect_grace_s=connect_grace_s,
+                looping_assessor=looping_assessor,
             ),
+            enrich=keep_assessment if looping_assessor is not None else None,
         )
 
     def run_examples(

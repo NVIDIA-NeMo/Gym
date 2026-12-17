@@ -29,7 +29,6 @@ from nemo_gym.environment.in_process import (
 )
 from nemo_gym.environment.in_process import overrides as override_checks
 from nemo_gym.eval.eval_plan import PlanBenchmark, PlanGym, build_eval_plan
-from nemo_gym.metrics.looping import LOOPING_EXCLUDED_KEY, LOOPING_STOP_KEY, looping_metrics
 from nemo_gym.rollouts import rollout_collection
 from nemo_gym.rollouts.rollout_collection import RolloutCollectionHelper
 from nemo_gym.rollouts.rollout_outcomes import RolloutFailureRecord
@@ -458,113 +457,78 @@ class TestTaskRunner:
         assert [row["task_id"] for row in runs.sent[0]] == ["b"]
         assert [row["_ng_rollout_id"] for row in runs.sent[0]] == ["trial-7"]
 
-    async def test_looping_assessment_labels_the_raw_result_and_preserves_the_verifier_score(
+    @staticmethod
+    def _serve_replies(registry: ServerClient, monkeypatch: pytest.MonkeyPatch, *replies: dict) -> None:
+        registry.global_config_dict.update(
+            {
+                "agent": {"responses_api_agents": {"impl": {}}},
+                "env": {"environment_servers": {"legacy_agent": {"agent_server": {"name": "agent"}}}},
+            }
+        )
+        responses = [
+            Mock(ok=True, status=200, headers={}, read=AsyncMock(return_value=json.dumps(reply).encode()))
+            for reply in replies
+        ]
+        monkeypatch.setattr(ServerClient, "post", AsyncMock(side_effect=responses))
+
+    async def test_looping_assesses_retained_generations_before_failure_normalization_discards_them(
         self, registry: ServerClient, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         registry.global_config_dict.update({"assess_looping": True, "looping_workers": 1})
-        raw = {
-            "reward": 0.75,
-            "mask_sample": True,
-            "response": {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}, "output": []},
-            "cutoff_diagnostic_response": {"output": [{"content": "loop " * 600}]},
-        }
-        monkeypatch.setattr(RolloutCollectionHelper, "run_outcomes", _FakeResults(raw))
-        runner = TaskRunner([_row("a")], registry_server=HEAD)
-
-        outcome = await runner.run_task("a")
-
-        assert outcome.raw["is_looping"] is True
-        assert outcome.raw[LOOPING_STOP_KEY] == "output_limit"
-        assert "is_looping" not in raw
-        assert outcome.reward == outcome.raw["reward"] == 0.75
-        assert outcome.masked
-        assert outcome.output == json.dumps(raw["response"]["output"])
-
-    async def test_looping_counts_masked_generations_but_excludes_policy_zeros(
-        self, registry: ServerClient, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        registry.global_config_dict.assess_looping = True
-        runner = TaskRunner([_row("a")], registry_server=HEAD)
-        records = []
-        for raw in (
-            {"reward": 1.0, "response": {"output": [{"content": "answer"}]}},
-            {
-                "reward": 0,
-                "failure_kind": "judge_failed",
-                "mask_sample": True,
-                "response": {"output": [{"content": "loop " * 600}]},
-            },
-            {"reward": 0, "failure_kind": "model_policy_response_timeout", "failure_outcome_action": "count_as_zero"},
-        ):
-            monkeypatch.setattr(RolloutCollectionHelper, "run_outcomes", _FakeResults(raw))
-            records.append((await runner.run_task("a")).raw)
-        metrics = looping_metrics(records)
-        assert metrics["looping/completed_total"] == 2
-        assert metrics["looping/rate"] == 0.5
-        assert metrics["looping/coverage"] == 1
-
-    async def test_preserves_looping_exclusion_on_a_materialized_task(
-        self, registry: ServerClient, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        registry.global_config_dict.update(
-            {"assess_looping": True, "environment_server_routes": {"bench": "bench_env"}}
+        repeated = {"output": [{"content": "loop " * 600}], "status": "incomplete"}
+        self._serve_replies(
+            registry,
+            monkeypatch,
+            {"reward": 0.75, "mask_sample": True, "response": repeated},
+            {"reward": 0, "response": {"output": [{"content": "answer"}]}},
+            {"_ng_failure_class": "judge_failed", "_ng_failure_kind": "judge_unparseable", "response": repeated},
+            {"_ng_failure_class": "environment_server_failed", "response": repeated},
         )
-        raw = {"reward": 0.0, "response": {"metadata": {"ng_no_generation": "true"}, "output": []}}
-        monkeypatch.setattr(RolloutCollectionHelper, "run_outcomes", _FakeResults(raw))
-        runner = TaskRunner([self._typed_row("a")], registry_server=HEAD)
+        runner = TaskRunner([_row("a")], registry_server=HEAD)
+        masked, incorrect, judge_failed, failed = [await runner.run_task("a") for _ in range(4)]
+        assert masked.masked and masked.reward == 0.75 and masked.raw["is_looping"] is True
+        assert incorrect.reward == 0 and incorrect.raw["is_looping"] is False
+        assert judge_failed.failure is not None and judge_failed.reward is None
+        assert judge_failed.raw["is_looping"] is True
+        assert failed.failure is not None and failed.raw["is_looping"] is None
 
-        outcome = await runner.run_task("a")
-
-        assert outcome.raw == {**raw, "is_looping": None, LOOPING_EXCLUDED_KEY: True}
-
-    @pytest.mark.parametrize(
-        "options, raw",
-        [
-            ({}, {"reward": 1.0, "response": {"output": []}}),
-            ({"assess_looping": "false", "looping_workers": 0}, {"reward": 1.0}),
-            ({"assess_looping": True}, _record()),
-            ({"assess_looping": True}, {"reward": 1.0, "is_looping": False}),
-            ({"assess_looping": True}, {"reward": 1.0, "is_looping": None}),
-        ],
-    )
-    async def test_skips_disabled_failed_and_already_assessed_rollouts(
-        self, registry: ServerClient, monkeypatch: pytest.MonkeyPatch, options: dict, raw: dict | RolloutFailureRecord
+    @pytest.mark.parametrize("options", [{}, {"assess_looping": "false", "looping_workers": 0}])
+    async def test_disabled_assessment_leaves_the_result_unchanged(
+        self, registry: ServerClient, monkeypatch: pytest.MonkeyPatch, options: dict
     ) -> None:
         registry.global_config_dict.update(options)
+        self._serve_replies(registry, monkeypatch, {"reward": 1.0, "response": {"output": []}})
         factory = Mock()
         monkeypatch.setattr(task_runner, "LoopingAssessor", factory)
-        monkeypatch.setattr(RolloutCollectionHelper, "run_outcomes", _FakeResults(raw))
-
-        outcome = await TaskRunner([_row("a")], registry_server=HEAD).run_task("a")
-
+        result = await TaskRunner([_row("a")], registry_server=HEAD).run_task("a")
         factory.assert_not_called()
-        assert outcome.raw == (raw.model_dump(mode="json") if isinstance(raw, RolloutFailureRecord) else raw)
+        assert "is_looping" not in result.raw
 
     def test_looping_workers_are_shared_only_within_a_registry_and_event_loop(
         self, registry: ServerClient, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         registry.global_config_dict.update({"assess_looping": True, "looping_workers": 2})
-        assessors = [Mock(assess_record=AsyncMock(return_value={"is_looping": False})) for _ in range(3)]
+        assessors = [Mock(assess=AsyncMock(return_value=False)) for _ in range(3)]
         factory = Mock(side_effect=assessors)
         monkeypatch.setattr(task_runner, "LoopingAssessor", factory)
-        monkeypatch.setattr(RolloutCollectionHelper, "run_outcomes", _FakeResults({"reward": 1.0}))
+        self._serve_replies(registry, monkeypatch, *[{"reward": 1.0, "response": {"output": []}}] * 4)
 
         async def run_together() -> TaskRunner:
             first = TaskRunner([_row("a")], registry_server=HEAD)
             second = TaskRunner([_row("b")], registry_server=HEAD)
             await asyncio.gather(first.run_task("a"), second.run_task("b"))
             factory.assert_called_once_with(max_workers=2)
-            assert assessors[0].assess_record.await_count == 2
+            assert assessors[0].assess.await_count == 2
             other = TaskRunner([_row("a")], registry_server=HEAD.model_copy())
             await other.run_task("a")
-            assessors[1].assess_record.assert_awaited_once()
+            assessors[1].assess.assert_awaited_once()
             return second
 
         second = asyncio.run(run_together())
         assessors[0].close.assert_not_called()
         assessors[1].close.assert_called_once()
         asyncio.run(second.run_task("b"))
-        assessors[2].assess_record.assert_awaited_once()
+        assessors[2].assess.assert_awaited_once()
         assessors[0].close.assert_called_once()
         del second
         assessors[2].close.assert_called_once()
@@ -584,7 +548,7 @@ class TestTaskRunner:
 
         await runner.run_task("a")
 
-        assert runs.bounds == {"max_num_tries": 2, "connect_grace_s": 60.0}
+        assert runs.bounds == {"max_num_tries": 2, "connect_grace_s": 60.0, "looping_assessor": None}
 
     async def test_calls_without_a_rollout_id_get_different_ones(self, monkeypatch: pytest.MonkeyPatch) -> None:
         runner = TaskRunner([_row("a"), _row("b")], registry_server=HEAD)

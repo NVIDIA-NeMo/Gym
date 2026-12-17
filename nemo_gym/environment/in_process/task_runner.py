@@ -106,7 +106,8 @@ class TaskRunner:
         if task_id not in self._row_of_task:
             raise ConfigError(f"No input rows for task ids {[task_id]}")
         task_row = self._row_of_task[task_id]
-        looping_workers = self._looping_workers
+        if (workers := self._looping_workers) is not None:
+            self._looping_pool = _looping_pool(self._registry_server, workers)
         global_config_dict = (
             self._helper.setup_server_client(self._registry_server).global_config_dict
             if is_materialized_task_row(task_row)
@@ -122,6 +123,7 @@ class TaskRunner:
             head_server_config=self._registry_server,
             max_num_tries=_MAX_RUN_TRIES,
             connect_grace_s=_CONNECT_GRACE_S,
+            looping_assessor=self._looping_pool.assessor if self._looping_pool else None,
         )
         try:
             (completion,) = completions
@@ -129,10 +131,8 @@ class TaskRunner:
         finally:
             await completions.aclose()
         outcome = _outcome(result)
-        # A completed response can carry a verifier failure and still have assessable model text.
-        if looping_workers is not None and isinstance(result, dict) and "is_looping" not in outcome.raw:
-            self._looping_pool = _looping_pool(self._registry_server, looping_workers)
-            outcome.raw.update(await self._looping_pool.assessor.assess_record(outcome.raw))
+        if self._looping_pool is not None:
+            outcome.raw["is_looping"] = resolved_row["is_looping"]
         _record_outcome(outcome, _dispatch_label(self._helper, resolved_row))
         return outcome
 

@@ -1801,8 +1801,6 @@ class TestRunVerificationPayloads:
             "_ng_run_id": "source-run",
             "_ng_attempt_index": 2,
             "is_looping": None,
-            "_ng_looping_stop": "other",
-            "_ng_looping_excluded": True,
         }
         mock_client = MagicMock()
         mock_client.global_config_dict = {}
@@ -1814,8 +1812,6 @@ class TestRunVerificationPayloads:
         sent = mock_client.post.await_args.kwargs["json"]
         assert "_ng_environment_server" not in sent and "_ng_result_type" not in sent
         assert "_ng_run_id" not in sent and "_ng_attempt_index" not in sent
-        assert "_ng_looping_stop" not in sent and "_ng_looping_excluded" not in sent
-        assert returned["_ng_looping_stop"] == "other" and returned["_ng_looping_excluded"]
         assert "is_looping" not in sent
         assert returned["is_looping"] is None
         assert returned["_ng_environment_server"] == "env_a"

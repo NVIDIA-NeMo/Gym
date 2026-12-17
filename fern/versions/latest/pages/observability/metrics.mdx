@@ -113,21 +113,18 @@ looping_workers: 4
 ```
 
 Enable this option in the collection config, or pass `++assess_looping=true` on the command line, to check assistant and reasoning text for severe repetition. It is off by default.
-For individual tasks, set `assess_looping` in the overrides passed to `serve_benchmark`. Each `TaskRunner` reads the served settings and returns the assessment in `outcome.raw`. Runners sharing the same registry configuration object on one event loop share a pool.
+
+For individual tasks, set `assess_looping: true` in the overrides passed to `serve_benchmark`. The `TaskRunner` reads these settings and saves `is_looping` in `outcome.raw`. Runners using the same registry configuration object on one event loop share a pool.
 
 `looping_workers` sets the number of CPU processes used for these checks and defaults to four. Finished rollouts share a persistent pool, and checks run concurrently with HTTP requests. The 30-second assessment deadline includes waiting for a worker.
 
 Collection checks a sizing limit of 256 nominal responses per worker before dispatch. It uses `max_resident_rollout_tasks` when set, since that caps tasks through assessment, and otherwise uses the resolved `num_samples_in_parallel`. Request concurrency is only a sizing heuristic: completed requests can accumulate while assessment continues. If neither limit is set, collection warns and leaves concurrency unchanged. Increase `looping_workers` or lower the applicable limit if the check fails.
 
-Each saved row gets `is_looping`: `true` means severe repetition was detected, `false` means the checks finished without detecting it, and `null` means missing, blank or unreadable text, a resource limit, or an assessment failure prevented a result. Verifier scores are unchanged.
+Each saved row gets `is_looping`: `true` means severe repetition was detected, `false` means the checks finished without detecting it, and `null` means unreadable text, a resource limit, or an assessment failure prevented a result. Verifier scores are unchanged.
 
 `looping/rate` is the fraction of checked outputs with severe repetition. `looping/coverage` is the fraction of completed outputs that were checked. The counts are saved as `looping/flagged_total`, `looping/assessed_total`, and `looping/completed_total`. A completed output with `null` or no saved assessment is unchecked. Completed outputs excluded from quality scores by a mask still count. Failed attempts and missing outputs assigned a zero score are excluded.
 
-Provider refusals, context-window rejections and placeholders with no generation are excluded. The check ignores harness-generated items. If the output token limit stopped a response, the check uses the retained diagnostic response when provided. An explicit null diagnostic means no text is available for assessment.
-
-`looping/unknown_total` counts eligible outputs without a label. The same counts and ratios are available under `looping/completed/`, `looping/output_limit/` and `looping/other/` for records with stop information. An incomplete response without a specific token-limit reason belongs to `other`.
-
-Collection logs a worker summary and saves its diagnostics in `<output_stem>_looping_assessment.json`. The report includes assessment attempts, assessed responses, queue and execution timeouts, unavailable input, exhausted search budgets, worker errors, and an upper bound on p95 queue wait. Its `looping/coverage` is the assessed fraction of attempts in the current invocation, which can differ from completed saved outputs after retries or resume. These diagnostics stay in logs and the separate JSON report; configured metric exporters receive the rate and coverage ratios from the saved-output metrics above. A timeout rate above 1% marks assessment as degraded. Collection still saves rollout results and computes scores.
+Collection logs a worker summary and saves its diagnostics in `<output_stem>_looping_assessment.json`. The report includes assessment attempts, assessed responses, queue and execution timeouts, unavailable input, exhausted search budgets, worker errors, and an upper bound on p95 queue wait. Its `looping/coverage` is the assessed fraction of attempts in the current invocation, which can differ from completed saved outputs after retries or resume. These diagnostics stay in logs and the separate JSON report; configured metric exporters receive only `looping/rate` and `looping/coverage` from the saved-output metrics above. A timeout rate above 1% marks assessment as degraded. Collection still saves rollout results and computes scores.
 
 Combined reports add the counts before computing these fractions. Rate is omitted when no outputs were checked; coverage is omitted when none completed.
 

@@ -21,10 +21,7 @@ from typing import Any, Iterable
 
 
 _PRIMITIVE_TYPES = (bool, int, float, str, type(None))
-
-
-def _looping_count(name: str) -> bool:
-    return name.startswith("looping/") and name.endswith("_total")
+_LOOPING_COUNT_METRICS = frozenset({"looping/completed_total", "looping/assessed_total", "looping/flagged_total"})
 
 
 # MLflow's metric, parameter and tag key limit; checked against the optional SDK in its exporter tests.
@@ -150,14 +147,14 @@ def flatten_aggregate_metrics(
             {
                 f"{agent_name}/{k}": v
                 for k, v in entry.get("agent_metrics", {}).items()
-                if isinstance(v, _PRIMITIVE_TYPES) and not _looping_count(k)
+                if isinstance(v, _PRIMITIVE_TYPES) and k not in _LOOPING_COUNT_METRICS
             }
         )
         metrics.update(
             {
                 f"key_metrics/{agent_name}/{k}": v
                 for k, v in entry.get("key_metrics", {}).items()
-                if isinstance(v, _PRIMITIVE_TYPES) and not _looping_count(k)
+                if isinstance(v, _PRIMITIVE_TYPES) and k not in _LOOPING_COUNT_METRICS
             }
         )
     if {_canonical_mlflow_key(key) for key in health_metrics} & {_canonical_mlflow_key(key) for key in metrics}:

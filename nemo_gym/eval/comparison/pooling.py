@@ -29,7 +29,6 @@ from nemo_gym.config.global_config import (
     TASK_INDEX_KEY_NAME,
 )
 from nemo_gym.eval.comparison.loading import LoadedRun, is_token_accounting_only
-from nemo_gym.metrics.looping import LOOPING_STOPS, looping_summary
 from nemo_gym.metrics.metrics_config import COMPLETION_TOKEN_METRIC_NAMES, Stat, is_primary_metric
 
 
@@ -225,17 +224,13 @@ def pool_loaded_runs(runs: Sequence[LoadedRun], *, source_labels: Sequence[str])
                 )
 
     metrics: Dict[str, float] = {}
-    for prefix in ("looping", *(f"looping/{stop}" for stop in LOOPING_STOPS)):
-        names = [f"{prefix}/{kind}_total" for kind in ("completed", "assessed", "flagged")]
-        # A run with no eligible outputs contributes zero to every stop category.
-        sources = [
-            run.agent_metrics
-            for run in runs
-            if prefix == "looping" or run.agent_metrics.get("looping/completed_total") != 0
-        ]
-        if sources and all(all(name in source for name in names) for source in sources):
-            completed, assessed, flagged = (sum(source[name] for source in sources) for name in names)
-            metrics.update(looping_summary(prefix, completed, assessed, flagged))
+    looping_counts = ("looping/completed_total", "looping/assessed_total", "looping/flagged_total")
+    if all(all(name in run.agent_metrics for name in looping_counts) for run in runs):
+        metrics.update({name: sum(run.agent_metrics[name] for run in runs) for name in looping_counts})
+        if metrics["looping/completed_total"]:
+            metrics["looping/coverage"] = metrics["looping/assessed_total"] / metrics["looping/completed_total"]
+        if metrics["looping/assessed_total"]:
+            metrics["looping/rate"] = metrics["looping/flagged_total"] / metrics["looping/assessed_total"]
     accounting_notes = []
     for name in repeat_metric_names:
         observations = rows_by_source if name in token_names else quality_rows
