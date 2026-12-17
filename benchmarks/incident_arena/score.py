@@ -36,7 +36,7 @@ def task_ci(values: list[float]) -> tuple[float, float]:
 def score(rows: list[dict]) -> dict:
     rewards, missing, aborted = defaultdict(list), defaultdict(int), defaultdict(int)
     for row in rows:
-        task = row["task_id"]["task_id"]
+        task = row["_ng_task_id"]["task_id"]
         if row.get("mask_sample") or row.get("verifier_rewards") is None:
             missing[task] += 1
             continue
