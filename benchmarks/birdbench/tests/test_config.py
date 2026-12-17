@@ -76,10 +76,14 @@ def test_every_dialect_has_its_own_prompt_named_by_dialect():
             birdbench_prepare.prompt_config_fpath_for(dialect) == BENCHMARK_DIR / "prompts" / f"default_{dialect}.yaml"
         )
         prompt = yaml.safe_load(birdbench_prepare.prompt_config_fpath_for(dialect).read_text())
-        assert prompt["user"].split("### Output Format:\n")[-1] == (
-            "Return exactly one SQL query in a single fenced SQL code block in your final answer. "
-            "Keep drafts and alternative queries in your reasoning or past turns. "
-            "Multiple SQL blocks in your final answer will receive zero reward."
+        assert prompt["user"].partition("### Output Format:\n")[2] == (
+            "In your answer, please enclose the generated SQL query in a code block:\n"
+            "```sql\n-- Your SQL query\n```\n\n"
+            "Only put a single SQL query inside a code block. You can, however, generate many SQL code "
+            "during your reasoning. However, the final answer after reasoning must contain only one code block. "
+            "We will use this code block in the final answer to evaluate your response. "
+            "A response with more than one code block outside the reasoning, will be considered invalid.\n\n"
+            "Take a deep breath and think step by step to find the correct SQL query."
         )
 
 
