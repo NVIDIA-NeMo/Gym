@@ -50,9 +50,9 @@ ATOM_SCRIPT = [
     [
         _call(
             "python_cell",
-            code="return_result(Done(explanation='wrote hello.txt', result=TaskResult("
+            code="return_result(TaskResult("
             "solution_description='Created hello.txt', evidence='print ok', how_to_verify='cat hello.txt', "
-            "report='hello.txt written')))",
+            "report='hello.txt written'))",
         )
     ],
 ]
@@ -212,8 +212,7 @@ IMAGE_SCRIPT = [
     [
         _call(
             "python_cell",
-            code="return_result(Done(explanation='saw it', result=TaskResult("
-            "solution_description='x', evidence='x', how_to_verify='x', report='x')))",
+            code="return_result(TaskResult(solution_description='x', evidence='x', how_to_verify='x', report='x'))",
         )
     ],
 ]

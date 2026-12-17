@@ -13,7 +13,7 @@ from .probes import ANSWER, Probe
 
 @dataclass
 class AtomProbe(Probe):
-    """Atom runs shell commands in its own ``Shell()`` and ends a task with ``return_result(Done(...))``."""
+    """Atom runs shell commands in its own ``Shell()`` and ends a task with ``return_result(TaskResult(...))``."""
 
     native_tool_calls: list[dict] = field(default_factory=list, init=False)
 
@@ -29,8 +29,8 @@ class AtomProbe(Probe):
             return finish
         name, _, namespaces = finish
         code = (
-            f"return_result(Done(explanation={ANSWER!r}, result=TaskResult(solution_description={ANSWER!r}, "
-            f"evidence={ANSWER!r}, how_to_verify={ANSWER!r}, report={ANSWER!r})))"
+            f"return_result(TaskResult(solution_description={ANSWER!r}, "
+            f"evidence={ANSWER!r}, how_to_verify={ANSWER!r}, report={ANSWER!r}))"
         )
         return name, {"code": code}, namespaces
 
