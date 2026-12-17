@@ -45,6 +45,49 @@ _USAGE_DETAIL_FIELDS = (
 _SUMMARY_CAPTURE: ContextVar[Any] = ContextVar("gym_hermes_summary_capture", default=None)
 
 
+def _message_key(message: Any) -> tuple[Any, ...]:
+    """The fields that tell one conversation message from another: role, content and tool call IDs."""
+    if not isinstance(message, dict):
+        return (None, message, None, ())
+    calls = message.get("tool_calls") or []
+    return (
+        message.get("role"),
+        message.get("content"),
+        message.get("tool_call_id"),
+        tuple(call.get("id") if isinstance(call, dict) else None for call in calls),
+    )
+
+
+def _continuation_start(compacted: list[tuple[Any, tuple[Any, ...]]], messages: list[Any]) -> tuple[int, bool]:
+    """Index of the first message added after a compaction, and whether the compacted list's end was found.
+
+    `compacted` holds each message of the compacted list with the key it had then. Hermes later merges the summary
+    message into the assistant message after it, so the conversation can be shorter than the compacted list was,
+    and it adds fields to messages it keeps. So the compacted list's last message is looked up as the same object,
+    then by key, and never by position alone.
+
+    When that message is no longer there, the boundary is unknown and no length is assumed. The index then follows
+    the last message that is still the same object as, or has the key of, a message of the compacted list, and is
+    0 when there is none. Messages from before the compaction may then appear twice; a message added after it is
+    kept unless it has the key of a compacted one.
+    """
+    if not compacted:
+        return 0, True
+    last, last_key = compacted[-1]
+    for index in range(len(messages) - 1, -1, -1):
+        if messages[index] is last:
+            return index + 1, True
+    limit = min(len(compacted), len(messages))
+    keys = [_message_key(message) for message in messages[:limit]]
+    for index in range(limit - 1, -1, -1):
+        if keys[index] == last_key:
+            return index + 1, True
+    for index in range(limit - 1, -1, -1):
+        if any(messages[index] is row or keys[index] == key for row, key in compacted):
+            return index + 1, False
+    return 0, False
+
+
 def _install_summary_capture(compressor: Any) -> None:
     # The pinned compressor calls this module-level function, including for
     # delegated agents. ContextVar keeps overlapping invocations separate.
@@ -103,9 +146,9 @@ class SandboxHermesObserver:
             }
         }
         self._compactions: list[dict[str, Any]] = []
-        # Per invocation: the history compactions removed from model context, then the length and last message of
-        # the latest compacted list, which locate where the turns added after it begin.
-        self._history: dict[str, tuple[list[dict[str, Any]], int, dict[str, Any] | None]] = {}
+        # Per invocation: the history compactions removed from model context, then each message of the latest
+        # compacted list with its key at that time, which locate where the turns added after it begin.
+        self._history: dict[str, tuple[list[dict[str, Any]], list[tuple[Any, tuple[Any, ...]]]]] = {}
         self._summary_usage_unknown = False
         self._summary_details_unknown = False
         self._gaps: list[dict[str, Any]] = []
@@ -327,7 +370,14 @@ class SandboxHermesObserver:
 
             token = _SUMMARY_CAPTURE.set(capture)
             failed = False
-            before = deepcopy(args[0] if args else kwargs.get(_COMPACTION_MESSAGES_ARG, []))
+            current = args[0] if args else kwargs.get(_COMPACTION_MESSAGES_ARG, [])
+            before = deepcopy(current)
+            # Located on the list Hermes passes in, whose messages are still the objects the last compaction kept.
+            start, found = (
+                _continuation_start(self._history[invocation_id][1], current)
+                if invocation_id in self._history and isinstance(current, list)
+                else (0, True)
+            )
             result = None
             try:
                 result = original(*args, **kwargs)
@@ -342,13 +392,13 @@ class SandboxHermesObserver:
                 # That no-op is not a completed compaction.
                 changed = count_before is not None and count_after != count_before
                 if changed and isinstance(result, tuple) and isinstance(result[0], list):
-                    retained, start = (
-                        (self._history[invocation_id][0], self._continuation_start(invocation_id, before))
-                        if invocation_id in self._history
-                        else ([], 0)
+                    if not found:
+                        self._gap("compaction_boundary_unavailable", invocation_id)
+                    retained = self._history[invocation_id][0] if invocation_id in self._history else []
+                    self._history[invocation_id] = (
+                        retained + before[start:],
+                        [(message, deepcopy(_message_key(message))) for message in result[0]],
                     )
-                    last = deepcopy(result[0][-1]) if result[0] else None
-                    self._history[invocation_id] = (retained + before[start:], len(result[0]), last)
                 if failed or changed or response_ids:
                     after = getattr(compressor, _COMPRESSED_TOKENS_ATTR, None)
                     with self._lock:
@@ -477,21 +527,12 @@ class SandboxHermesObserver:
             result.update(dict.fromkeys(field for _, _, field in _USAGE_DETAIL_FIELDS))
         if invocation_id in self._history:
             messages = result.get("messages") or []
-            start = self._continuation_start(invocation_id, messages)
-            result["messages"] = [*self._history[invocation_id][0], *messages[start:]]
+            retained, compacted = self._history[invocation_id]
+            start, found = _continuation_start(compacted, messages)
+            if not found:
+                self._gap("compaction_boundary_unavailable", invocation_id)
+            result["messages"] = [*retained, *messages[start:]]
         return result
-
-    def _continuation_start(self, invocation_id: str, messages: list[dict[str, Any]]) -> int:
-        """Index of the first message added after the invocation's latest compaction.
-
-        Hermes later merges the summary message into the assistant message after it, so the conversation can be
-        shorter than the compacted list was. Find the compacted list's last message instead of trusting its length.
-        """
-        _, length, last = self._history[invocation_id]
-        for index in range(min(length, len(messages)) - 1, -1, -1):
-            if messages[index] == last:
-                return index + 1
-        return length
 
     def _record_conversation(
         self,

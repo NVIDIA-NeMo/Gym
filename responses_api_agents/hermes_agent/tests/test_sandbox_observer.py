@@ -222,6 +222,101 @@ def test_export_keeps_turns_after_hermes_merges_the_summary_into_the_next_messag
     assert observer.restore_messages(result)["messages"] == original + added
 
 
+class _ScriptedAgent(_Agent):
+    """Returns the compacted lists a test hands it, one per compaction."""
+
+    def __init__(self, *compacted) -> None:
+        super().__init__()
+        self.compacted = list(compacted)
+
+    def _compress_context(self, messages, *args, **kwargs):
+        self.context_compressor.compression_count += 1
+        return self.compacted.pop(0), "system"
+
+
+def _call(call_id: str) -> dict:
+    return {"role": "assistant", "content": "", "tool_calls": [{"id": call_id}]}
+
+
+def _output(call_id: str) -> dict:
+    return {"role": "tool", "tool_call_id": call_id, "content": f"output of {call_id}"}
+
+
+_BOUNDARY_GAP = {"code": "compaction_boundary_unavailable", "invocation_id": "root", "detail": None}
+
+
+@pytest.mark.parametrize("in_place", [True, False], ids=["same message object", "copy of the message"])
+def test_export_keeps_turns_when_hermes_adds_a_field_to_the_last_compacted_message(in_place):
+    original = [{"role": "user", "content": "request"}, _call("call-1"), _output("call-1"), _call("call-2")]
+    original.append(_output("call-2"))
+    summary = {"role": "assistant", "content": "[CONTEXT COMPACTION] summary"}
+    restated = {"role": "user", "content": "[STILL IN PROGRESS] request"}
+    agent = _ScriptedAgent([original[0], summary, original[3], original[4], restated])
+    observer = SandboxHermesObserver().instrument(agent)
+    agent._compress_context(original, "system")
+    # Hermes merges the summary into the next assistant message and adds a field to the messages it keeps.
+    if in_place:
+        restated["message_uid"] = "uid-1"
+        kept_last = restated
+    else:
+        kept_last = {**restated, "message_uid": "uid-1"}
+    added = [_call("call-3"), _output("call-3"), {"role": "assistant", "content": "done"}]
+    merged = [original[0], {**original[3], "content": summary["content"]}, original[4], kept_last, *added]
+    result = {"messages": merged, "completed": True}
+
+    # The assistant message of call-3 directly follows the compacted list and must not be dropped.
+    assert observer.restore_messages(result)["messages"] == original + added
+    assert observer.finish(result, None)["gaps"] == []
+
+
+def test_export_keeps_turns_across_a_second_compaction_after_hermes_changed_the_first_compacted_list():
+    original = [{"role": "user", "content": "request"}, _call("call-1"), _output("call-1"), _call("call-2")]
+    original.append(_output("call-2"))
+    summaries = [{"role": "assistant", "content": f"[CONTEXT COMPACTION] summary {n}"} for n in (1, 2)]
+    restated = [{"role": "user", "content": "[STILL IN PROGRESS] request"} for _ in (1, 2)]
+    between = [_call("call-3"), _output("call-3")]
+    expected_between = [dict(message) for message in between]
+    agent = _ScriptedAgent(
+        [original[0], summaries[0], original[3], original[4], restated[0]],
+        [original[0], summaries[1], *between, restated[1]],
+    )
+    observer = SandboxHermesObserver().instrument(agent)
+    agent._compress_context(original, "system")
+    restated[0]["message_uid"] = "uid-1"
+    merged = [original[0], {**original[3], "content": summaries[0]["content"]}, original[4], restated[0], *between]
+    agent._compress_context(merged, "system")
+    restated[1]["message_uid"] = "uid-2"
+    final = {"role": "assistant", "content": "done"}
+    merged_again = [original[0], {**between[0], "content": summaries[1]["content"]}, between[1], restated[1], final]
+    result = {"messages": merged_again, "completed": True}
+
+    assert observer.restore_messages(result)["messages"] == original + expected_between + [final]
+    assert observer.finish(result, None)["gaps"] == []
+
+
+@pytest.mark.parametrize("recognizable", [True, False], ids=["earlier messages kept", "every message rewritten"])
+def test_export_drops_no_turn_and_reports_a_gap_when_the_compacted_list_end_is_not_found(recognizable):
+    original = [{"role": "user", "content": "request"}, _call("call-1"), _output("call-1"), _call("call-2")]
+    original.append(_output("call-2"))
+    summary = {"role": "assistant", "content": "[CONTEXT COMPACTION] summary"}
+    restated = {"role": "user", "content": "[STILL IN PROGRESS] request"}
+    agent = _ScriptedAgent([original[0], summary, original[3], original[4], restated])
+    observer = SandboxHermesObserver().instrument(agent)
+    agent._compress_context(original, "system")
+    # The compacted list's last message comes back with other content, so nothing marks where that list ended.
+    rewritten = {"role": "user", "content": "request, restated differently"}
+    kept = [original[0], {**original[3], "content": summary["content"]}, original[4]]
+    if not recognizable:
+        kept = [{**message, "content": f"rewritten {index}"} for index, message in enumerate(kept)]
+    added = [_call("call-3"), _output("call-3"), {"role": "assistant", "content": "done"}]
+    result = {"messages": [*kept, rewritten, *added], "completed": True}
+
+    restored = observer.restore_messages(result)["messages"]
+    # Everything after the last message still known from the compacted list is kept; with none known, all of it.
+    assert restored == original + ([rewritten, *added] if recognizable else [*kept, rewritten, *added])
+    assert observer.finish(result, None)["gaps"] == [_BOUNDARY_GAP]
+
+
 @pytest.mark.parametrize("usage", [True, False])
 def test_summary_calls_keep_invocation_identity_and_usage(monkeypatch, usage):
     from types import SimpleNamespace
