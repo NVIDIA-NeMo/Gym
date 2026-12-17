@@ -68,8 +68,8 @@ from resources_servers.gym_v.verifier_fixture import create_server, invoke
 
 logger = logging.getLogger(__name__)
 
-# Only these pinned wrappers pay a single final score and expose a completion
-# fraction. Other games may accumulate step rewards or use different objectives.
+# These pinned wrappers were audited for cutoff credit. Each pays a single
+# final score and exposes a completion fraction.
 _COMPLETION_GAMES = frozenset(
     {
         "Games/Minesweeper-v0",
@@ -346,7 +346,7 @@ class GymVResourcesServer(SimpleResourcesServer):
                     detail=f"Unknown env_id={body.env_id}; was the session closed?",
                 )
             if operation.completion_finalized:
-                raise HTTPException(status_code=409, detail="Episode has already finished.")
+                raise ResourcesSessionConflictError("Episode has already finished.")
             if body.env_id not in self.env_id_to_failure:
                 try:
                     return await self._step_session(body)

@@ -489,7 +489,7 @@ class GymVAgent(SimpleResponsesAPIAgent):
             )
             while True:
                 if effective_max_steps is not None and step >= effective_max_steps:
-                    # Recovery turns can exhaust the budget without a final /step.
+                    # The last model call can be a move or a recovery turn.
                     horizon_terminated = True
                     break
                 step += 1

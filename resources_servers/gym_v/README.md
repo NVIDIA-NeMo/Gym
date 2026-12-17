@@ -36,9 +36,9 @@ identical retry gets the same grade; a changed request is masked as
 Abort close (`discard_reward=true`) discards reward and invalidates retry evidence.
 
 If the action horizon ends a live game, the resources server records its
-completion fraction once for these pinned games. If recovery calls exhaust the
-model-call budget first, the agent reports `horizon_terminated=true` on
-`/close` for the same scoring. Ordinary early close grants no extra reward.
+completion fraction once for these pinned games. If the model-call budget runs out first,
+the agent reports `horizon_terminated=true` on `/close` for the same scoring,
+whether the last call made a move or requested recovery. Ordinary early close grants no extra reward.
 Partial credit does not count as a terminal win for binary task success.
 
 | Game | Fraction used at cutoff |
