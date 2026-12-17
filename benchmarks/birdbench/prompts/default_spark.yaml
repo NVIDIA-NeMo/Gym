@@ -45,11 +45,4 @@ user: |-
   - Before generating the final SQL query, please think through the steps of how to write the query.
 
   ### Output Format:
-  In your answer, please enclose the generated SQL query in a code block:
-  ```sql
-  -- Your SQL query
-  ```
-
-  Only put a single SQL query inside a code block. You can, however, generate many SQL code during your reasoning. We will only use the final one.
-
-  Take a deep breath and think step by step to find the correct SQL query.
+  In your final answer, provide exactly one SQL query enclosed in a single SQL code block.

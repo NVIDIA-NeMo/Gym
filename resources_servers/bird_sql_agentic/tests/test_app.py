@@ -323,6 +323,7 @@ def _tool_turn(call_id: str, sql: str, result: dict) -> list:
 class TestVerify:
     async def test_correct_after_fixing_an_error(self, server) -> None:
         output = [
+            _message("```sql\nSELECT COUNT(*) FROM student\n```"),
             *_tool_turn("c1", "SELECT COUNT(*) FROM student", {"error": "SQL error: no such table: student"}),
             *_tool_turn("c2", "SELECT COUNT(*) FROM students", {"rows": [[3]], "error": None}),
             _message("```sql\nSELECT COUNT(*) FROM students\n```"),
@@ -331,6 +332,23 @@ class TestVerify:
         assert result.reward == 1.0
         assert result.num_tool_calls == 2
         assert result.num_sql_errors == 1
+
+    async def test_repeated_final_query_after_tool_use(self, server) -> None:
+        sql = "SELECT COUNT(*) FROM students"
+        result = await server.verify(
+            _verify_request(
+                [
+                    *_tool_turn("c1", sql, {"rows": [[3]], "error": None}),
+                    _message(f"```sql\n{sql}\n```\n```sql\n{sql}\n```"),
+                ]
+            )
+        )
+        assert result.num_tool_calls == 1
+        assert (result.reward, result.mask_sample, result.failure_reason) == (
+            0.0,
+            False,
+            FailureCode.MULTIPLE_SQL_BLOCKS,
+        )
 
     async def test_wrong_answer(self, server) -> None:
         result = await server.verify(_verify_request([_message("```sql\nSELECT 99\n```")]))

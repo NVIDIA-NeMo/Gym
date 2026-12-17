@@ -75,7 +75,10 @@ def test_every_dialect_has_its_own_prompt_named_by_dialect():
         assert (
             birdbench_prepare.prompt_config_fpath_for(dialect) == BENCHMARK_DIR / "prompts" / f"default_{dialect}.yaml"
         )
-        assert birdbench_prepare.prompt_config_fpath_for(dialect).is_file()
+        prompt = yaml.safe_load(birdbench_prepare.prompt_config_fpath_for(dialect).read_text())
+        assert prompt["user"].split("### Output Format:\n")[-1] == (
+            "In your final answer, provide exactly one SQL query enclosed in a single SQL code block."
+        )
 
 
 def test_default_prepare_script_args_are_dev_sqlite():
