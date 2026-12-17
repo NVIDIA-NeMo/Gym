@@ -28,7 +28,8 @@ conversion read, so every reader is shared between the two versions:
 
 Anything else (another message type, content item type, tool or compaction status, or a user message's skill text)
 is not translated, and ``translate_store`` returns a description of it so the adapter can report an observation gap
-instead of losing a turn without a trace. The list matches the 2.2.7 and 2.3.2 schema
+instead of losing a turn without a trace. An assistant message that held content the translation did not carry over
+is marked ``untranslatedContent: true``, so a reader does not take it for a reply without content. The list matches the 2.2.7 and 2.3.2 schema
 (``packages/schema/src/session-message.ts``; 2.3.2 adds only the optional ``time.firstToken``).
 """
 
@@ -283,11 +284,13 @@ def translate_store(source: Path, target: Path, *, labels: Mapping[tuple[str, st
                 }
                 content = data.get("content") or part_rows.get(message_id) or []
                 parts = [{"type": "step-start"}]
-                parts.extend(
-                    part
-                    for item in content
-                    if isinstance(item, Mapping) and (part := _content_part(item, untranslated)) is not None
-                )
+                for item in content:
+                    part = _content_part(item, untranslated) if isinstance(item, Mapping) else None
+                    if part is None:
+                        # The reply held content the tables below do not; readers must not take it for an empty one.
+                        info["untranslatedContent"] = True
+                    else:
+                        parts.append(part)
                 if finish is not None and finish != "error":
                     parts.append({"type": "step-finish", "reason": finish, **_usage(data)})
                 writer.message(
