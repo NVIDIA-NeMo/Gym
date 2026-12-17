@@ -32,7 +32,9 @@ def capture_responses_turns(items: list[dict]) -> list[dict]:
                 or (
                     isinstance(item.get("content"), list)
                     and all(
-                        isinstance(part, dict) and part.get("type") == "output_text" and part.get("text") == ""
+                        isinstance(part, dict)
+                        and (part.get("type") or "") in {"", "text", "input_text", "output_text"}
+                        and part.get("text") == ""
                         for part in item["content"]
                     )
                 )

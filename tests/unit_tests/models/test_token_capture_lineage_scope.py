@@ -283,7 +283,7 @@ async def test_chat_entry_does_not_change_responses_lookup_mode(lineage):
     retry = await store.resolve(ROLLOUT, history, identity=ASSISTANT, match_responses_reasoning=True)
     assert retry.match.model_call_id == "a1"
     incompatible = await store.resolve(ROLLOUT, history, identity=ASSISTANT, match_responses_reasoning=False)
-    assert incompatible.reason == "responses_mode_mismatch"
+    assert incompatible.reason == "match_responses_reasoning_mismatch"
     chat = await store.resolve(
         ROLLOUT, [JUDGE_PROMPT, *title.output_items, USER], identity=ASSISTANT, match_responses_reasoning=None
     )
@@ -888,3 +888,46 @@ async def test_a_failure_naming_only_its_model_server_inherits_the_intent_s_agen
     [failure] = RolloutManifest.model_validate(await ledger.manifest("r1")).failures
 
     assert failure.agent_instance == "judge" and failure.model_ref == MODEL_SERVER_A
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_a_reasoning_echo_on_another_model_server_is_a_root(lineage, enabled):
+    store, commit = lineage
+    reasoning = {"type": "reasoning", "id": "r1", "summary": []}
+    call = _assistant_call()
+    call.output_items.insert(0, reasoning)
+    await commit(stamp_continuation(call, [USER], match_responses_reasoning=enabled))
+    moved = CallIdentity(agent_instance="assistant", model_ref=MODEL_SERVER_B)
+
+    history = [USER, reasoning, call.output_items[1], {"role": "user", "content": "continue"}]
+    resolution = await store.resolve(ROLLOUT, history, identity=moved, match_responses_reasoning=enabled)
+
+    assert (resolution.status, resolution.reason) == (ParentResolutionStatus.ROOT, MODEL_SERVER_CHANGED_REASON)
+
+
+@pytest.mark.parametrize("first_matching", [True, None])
+@pytest.mark.parametrize(
+    "echo",
+    [
+        {"type": "reasoning", "id": "r1", "summary": []},
+        {"role": "assistant", "content": "", "reasoning_content": "t"},
+        {"role": "assistant", "content": None, "reasoning_content": "t"},
+        {"role": "assistant", "content": [{"type": "text", "text": ""}], "reasoning_content": "t"},
+        {"role": "assistant", "content": [{"type": "input_text", "text": ""}], "reasoning_content": "t"},
+        {"role": "assistant", "content": [{"type": "", "text": ""}]},
+    ],
+    ids=["reasoning", "empty", "none", "text", "input_text", "untyped"],
+)
+async def test_another_dialect_never_skips_a_reasoning_only_reply(lineage, first_matching, echo):
+    store, commit = lineage
+    await commit(stamp_continuation(_assistant_call(), [USER], match_responses_reasoning=first_matching))
+    retry = _entry("a2", ASSISTANT, REPLAYED, "", prompt=[1, 2, 3, 10, 11, 4], generation=[5], parent="a1")
+    retry.output_items = [{"type": "reasoning", "id": "r1", "summary": []}]
+    await commit(stamp_continuation(retry, REPLAYED, match_responses_reasoning=True))
+
+    history = [*REPLAYED, echo, {"role": "user", "content": "retry"}]
+    resolution = await store.resolve(ROLLOUT, history, identity=ASSISTANT, match_responses_reasoning=None)
+    assert (resolution.status, resolution.reason) == (
+        ParentResolutionStatus.UNRESOLVED,
+        "match_responses_reasoning_mismatch",
+    )

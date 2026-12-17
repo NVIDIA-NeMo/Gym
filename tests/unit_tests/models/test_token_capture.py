@@ -303,7 +303,7 @@ def test_token_store_replays_pre_responses_mode_rows(tmp_path):
 
 
 @pytest.mark.parametrize("mode", [True, None])
-def test_token_store_retains_non_default_responses_modes(tmp_path, mode):
+def test_token_store_retains_non_default_match_responses_reasoning_values(tmp_path, mode):
     store = TokenCaptureStore(tmp_path)
     entry = TokenEntry(**_entry_fields(match_responses_reasoning=mode))
     store.append(entry)
@@ -3716,5 +3716,53 @@ async def test_responses_inline_tool_lookup_and_mixed_workers(tmp_path, file_bac
     assert (await lookup(first)).match.model_call_id == "0"
     assert (await lookup(first[:-1] + [dict(call, arguments='{"x":1}')])).reason == "tool_call_turn"
     assert (await lookup([first[0], call])).reason == "no_match"
-    assert (await lookup(question + [reasoning], False)).reason == "responses_mode_mismatch"
+    assert (await lookup(question + [reasoning], False)).reason == "match_responses_reasoning_mismatch"
     assert (await lookup(question + [reasoning])).match.model_call_id == "1"
+
+
+async def test_responses_reasoning_capture_links_an_inline_retry(tmp_path):
+    store = TokenCaptureStore(tmp_path)
+    question = [{"role": "user", "content": "board"}]
+    reasoning = {"type": "reasoning", "id": "r1", "summary": [{"type": "summary_text", "text": "partial"}]}
+
+    async def call(call_id, request, output=None):
+        context = CaptureContext(
+            capture_key="r",
+            model_call_id=call_id,
+            token_sink=store,
+            lineage_store=FileLineageStore(tmp_path),
+            match_responses_reasoning=True,
+        )
+        token = set_token_sink(context)
+        try:
+            await resolve_parent(request)
+            if output is not None:
+                await capture_tokens({"output": output}, request_messages=request)
+            return context.parent_resolution
+        finally:
+            reset_token_sink(token)
+
+    tokens = dict(prompt_token_ids=PTOKS, generation_token_ids=GTOKS, generation_log_probs=LPS)
+    await call("first", question, [dict(reasoning, **tokens)])
+    assert store.read_entries("r")[0].output_items == [reasoning]
+    resolution = await call("retry", question + [reasoning, {"role": "user", "content": "retry"}])
+    assert resolution.match.model_call_id == "first"
+
+
+async def test_a_resolver_without_the_responses_keyword_works_with_the_setting_off():
+    class EarlierResolver(InMemoryLineageStore):
+        async def resolve(self, rollout_id, request_items, *, identity):
+            return await super().resolve(rollout_id, request_items, identity=identity)
+
+    history = [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "move"},
+        {"role": "user", "content": "next"},
+    ]
+    context = CaptureContext(capture_key="r", model_call_id="c", token_sink=None, lineage_store=EarlierResolver())
+    token = set_token_sink(context)
+    try:
+        await resolve_parent(history)
+    finally:
+        reset_token_sink(token)
+    assert context.parent_resolution.reason == "no_match"

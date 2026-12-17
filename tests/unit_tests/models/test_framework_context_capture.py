@@ -1008,7 +1008,11 @@ async def test_responses_retry_parent(ledger, empty, enabled):
         return
     assert admission.mode == "token_in" and admission.parent_call_id == "retry"
     assert admission.prev_len == 6
-    for field, value in (("id", "other"), ("summary", [])):
+    for field, value in (
+        ("id", "other"),
+        ("summary", []),
+        ("content", [{"type": "reasoning_text", "text": "edited"}]),
+    ):
         edited = deepcopy(history)
         edited[len(following)][field] = value
         context, admission = await _serve(ledger, "edited-" + field, edited, **options)
@@ -1034,7 +1038,7 @@ async def test_responses_reject_mixed_ledger_modes(ledger, enabled, first_retry)
         match_responses_reasoning=not enabled,
     )
     assert admission is None
-    assert context.parent_resolution.reason == "responses_mode_mismatch"
+    assert context.parent_resolution.reason == "match_responses_reasoning_mismatch"
 
 
 async def test_chat_and_responses_can_share_a_server(ledger):
@@ -1148,3 +1152,60 @@ async def test_responses_tool_fallback_requires_reasoning(ledger):
     assert admission.parent_call_id == "first" and context.parent_resolution.reason == "tool_call_turn"
     context, admission = await _serve(ledger, "missing", question + [call], **options)
     assert admission is None and context.parent_resolution.reason == "no_match"
+
+
+@pytest.mark.parametrize(
+    "content", [[], "", [{"type": "output_text", "text": "", "annotations": [], "logprobs": None}]]
+)
+async def test_responses_empty_reply_identifies_its_retry_parent(ledger, content):
+    options = dict(mode="fingerprint", match_responses_reasoning=True)
+    question = [{"role": "user", "content": "board"}]
+    answer = [{"role": "assistant", "type": "message", "content": [{"type": "output_text", "text": "move"}]}]
+    await _serve(ledger, "first", question, served_output=answer, **options)
+    following = question + answer + [{"role": "user", "content": "next board"}]
+    empty = {"type": "message", "role": "assistant", "id": "m2", "content": content}
+    await _serve(ledger, "retry", following, served_output=[empty], splice=True, **options)
+    history = following + [empty, {"role": "user", "content": "retry"}]
+    context, admission = await _serve(ledger, "last", history, splice=True, **options)
+    assert admission.parent_call_id == "retry"
+    edited = deepcopy(history)
+    edited[len(following)]["id"] = "other"
+    context, admission = await _serve(ledger, "edited", edited, **options)
+    assert admission is None and context.parent_resolution.reason == "no_match"
+
+
+async def test_ambiguous_reasoning_reply_on_another_server_blocks_the_older_local_parent(ledger):
+    start = [{"role": "user", "content": "start"}]
+    move = [{"role": "assistant", "content": "move"}]
+    first = dict(model_ref=ModelRef(name="one"), mode="fingerprint")
+    second = dict(model_ref=ModelRef(name="two"), mode="fingerprint", match_responses_reasoning=True)
+    await _serve(ledger, "local", start, served_output=move, **first)
+    middle = start + move + [{"role": "user", "content": "next"}]
+    reasoning = [{"type": "reasoning", "id": "r2", "summary": []}]
+    for call_id, digit in (("a", "4"), ("b", "5")):
+        await _serve(ledger, call_id, middle, served_output=reasoning, cum_hash=digit * 64, **second)
+    history = middle + reasoning + [{"role": "user", "content": "continue"}]
+    context, admission = await _serve(ledger, "back", history, **first)
+    assert admission is None
+    assert (context.parent_resolution.status, context.parent_resolution.reason) == (
+        ParentResolutionStatus.UNRESOLVED,
+        "ambiguous",
+    )
+
+
+@pytest.mark.parametrize("content", [None, [{"type": "text", "text": ""}]])
+async def test_chat_cannot_skip_a_reasoning_turn_on_a_shared_server(ledger, content):
+    question = [{"role": "user", "content": "board"}]
+    answer = [{"role": "assistant", "content": "move"}]
+    options = dict(mode="fingerprint", match_responses_reasoning=True)
+    await _serve(ledger, "first", question, served_output=answer, **options)
+    following = question + answer + [{"role": "user", "content": "next"}]
+    reasoning = [{"type": "reasoning", "id": "r2", "summary": []}]
+    await _serve(ledger, "retry", following, served_output=reasoning, splice=True, **options)
+    history = following + [{"role": "assistant", "content": content}, {"role": "user", "content": "retry"}]
+    context, admission = await _serve(ledger, "chat", history, mode="fingerprint", match_responses_reasoning=None)
+    assert admission is None
+    assert (context.parent_resolution.status, context.parent_resolution.reason) == (
+        ParentResolutionStatus.UNRESOLVED,
+        "match_responses_reasoning_mismatch",
+    )

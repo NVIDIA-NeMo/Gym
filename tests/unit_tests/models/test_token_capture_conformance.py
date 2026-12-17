@@ -136,14 +136,34 @@ class _MemoryLineage:
     def __init__(self, backend):
         self.backend = backend
 
-    async def resolve(self, rollout_id: str, request_items: list[dict], *, identity=None):
-        return await self.backend.lineage.resolve(rollout_id, request_items, identity=identity)
+    async def resolve(
+        self, rollout_id: str, request_items: list[dict], *, identity=None, match_responses_reasoning=False
+    ):
+        return await self.backend.lineage.resolve(
+            rollout_id, request_items, identity=identity, match_responses_reasoning=match_responses_reasoning
+        )
 
     def is_process_shared(self) -> bool:
         return False
 
     async def close(self) -> None:
         pass
+
+
+def test_resolver_without_responses_keyword_warns_once():
+    class IdentityOnlyResolver(_MemoryLineage):
+        async def resolve(self, rollout_id: str, request_items: list[dict], *, identity=None):
+            return await super().resolve(rollout_id, request_items, identity=identity)
+
+    backend = _MemoryBackend()
+    with pytest.warns(ConformanceWarning, match="match_responses_reasoning") as warnings_seen:
+        passed = asyncio.run(
+            run_conformance(
+                lambda: _MemorySink(backend), lambda: _MemorySource(backend), lambda: IdentityOnlyResolver(backend)
+            )
+        )
+    assert len(warnings_seen) == 1
+    assert "lineage_visibility" in passed
 
 
 def test_memory_backend_passes_applicable_checks():

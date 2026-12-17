@@ -132,11 +132,19 @@ from `prompt_logprobs` — no separate `/tokenize` round-trip is needed.
 
 ### Matching retries in captured Responses turns
 
-Set `match_responses_reasoning: true` only for Responses agents that echo every output item, including reasoning IDs, summaries and empty messages.
-With fingerprint parent resolution, a reasoning-only retry then identifies its own parent even when the visible answer is empty.
-Use a fresh capture ledger and the same setting across workers of each model server. Leave it off for clients that drop or rewrite reasoning.
-A worker that sees an incompatible stored setting rejects the lookup with `responses_mode_mismatch`.
-Chat Completions and Anthropic Messages can share the server without changing the Responses lookup mode.
+With fingerprint parent resolution, `match_responses_reasoning: true` lets a retry match its previous
+Responses call even if that call returned only reasoning or an empty message. The setting applies to
+every Responses agent on the model server. Enable it only if all agents echo every output item, including
+reasoning IDs, summaries, content and empty messages. Clients that drop or rewrite them lose parent links.
+
+Start a fresh capture ledger and keep the same setting and Gym version on every worker. Older workers
+ignore the stored setting and can select the wrong parent. Restore only checkpoints created with the same
+setting because a restore keeps existing ledger rows. A conflicting setting in the same agent instance
+and model server causes `match_responses_reasoning_mismatch`.
+
+Chat Completions and converted Messages calls normally use their own matching rules. If their history
+contains reasoning or an empty assistant reply in a scope with reasoning matching enabled for Responses,
+capture rejects the lookup with the same reason. This prevents linking to an older turn by mistake.
 When an agent switches model servers, each server checks the echoed history using its own setting. A match on another server starts a fresh prompt with `model_server_changed`. It never reuses the other server's tokens.
 Source-history matching and the served response are unchanged.
 

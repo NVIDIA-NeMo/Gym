@@ -367,7 +367,7 @@ class RolloutLineage:
     total_tokens: int = 0
 
     # A changed projection can otherwise turn a retry into a unique match for its grandparent.
-    responses_modes: set[bool] = field(default_factory=set)
+    match_responses_reasoning_values: set[bool] = field(default_factory=set)
 
     def resolve_node(
         self, messages: list[dict], *, match_responses_reasoning: bool | None = False
@@ -377,8 +377,18 @@ class RolloutLineage:
         Matching needs only fingerprints, digests, and lengths.
         The caller materializes tokens for the single winner.
         """
-        if match_responses_reasoning is not None and self.responses_modes - {match_responses_reasoning}:
-            return ParentResolutionStatus.UNRESOLVED, None, "responses_mode_mismatch"
+        # Chat and Messages use raw fingerprints. In a shared scope those can skip
+        # an intervening Responses turn whose only output was reasoning or an empty reply.
+        if (
+            match_responses_reasoning is None
+            and True in self.match_responses_reasoning_values
+            and capture_responses_turns(messages) != messages
+        ):
+            return ParentResolutionStatus.UNRESOLVED, None, "match_responses_reasoning_mismatch"
+        if match_responses_reasoning is not None and self.match_responses_reasoning_values - {
+            match_responses_reasoning
+        }:
+            return ParentResolutionStatus.UNRESOLVED, None, "match_responses_reasoning_mismatch"
         return self._resolve_projected(capture_responses_turns(messages) if match_responses_reasoning else messages)
 
     def _resolve_projected(
@@ -500,7 +510,7 @@ class RolloutLineage:
             # A different algorithm produced this fingerprint; matching it would be luck.
             return
         if entry.fingerprint_version is not None and entry.match_responses_reasoning is not None:
-            self.responses_modes.add(entry.match_responses_reasoning)
+            self.match_responses_reasoning_values.add(entry.match_responses_reasoning)
         if not lookup_fingerprint:
             return
         if getattr(entry, "prompt_is_delta", False) and store_tokens:
@@ -585,7 +595,7 @@ class RolloutLineage:
         self.total_tokens += node.cum_len
         self.by_call_id[call_id] = node
         if match_responses_reasoning is not None:
-            self.responses_modes.add(match_responses_reasoning)
+            self.match_responses_reasoning_values.add(match_responses_reasoning)
         self._index_fingerprints(node, assistant_fingerprint(messages))
         self._index_tool_call_turn(call_id, list((messages or [])[node.context_len :]))
 
@@ -619,9 +629,9 @@ def resolve_within_lineage_scope(
         return status, node, reason
     projected = None
     for other, other_lineage in lineages.items():
-        if not same_agent_other_server(scope, other) or len(other_lineage.responses_modes) > 1:
+        if not same_agent_other_server(scope, other) or len(other_lineage.match_responses_reasoning_values) > 1:
             continue
-        if True in other_lineage.responses_modes:
+        if True in other_lineage.match_responses_reasoning_values:
             if projected is None:
                 projected = capture_responses_turns(request_items)
             if local_miss or projected != request_items:
@@ -1324,7 +1334,7 @@ class FileLineageStore(IncrementalLineageStore):
         resolution, scope_has_entries = self._resolve_entries(
             rollout_id, request_items, scope, match_responses_reasoning=match_responses_reasoning
         )
-        if resolution.status == ParentResolutionStatus.ROOT and not scope_has_entries:
+        if resolution.status == ParentResolutionStatus.ROOT and not resolution.reason and not scope_has_entries:
             # Check for a different matcher on an external reasoning-only parent.
             if any(item.get("type") == "reasoning" for item in request_items):
                 return self._resolve_row(
@@ -1379,7 +1389,7 @@ class FileLineageStore(IncrementalLineageStore):
         for call_id, record in records.items():
             lineage = lineages.setdefault(row_lineage_scope(record), RolloutLineage())
             if (mode := record.get("match_responses_reasoning", False)) is not None:
-                lineage.responses_modes.add(mode)
+                lineage.match_responses_reasoning_values.add(mode)
             if not record.get("fingerprint"):
                 continue
             node = LineageNode(
