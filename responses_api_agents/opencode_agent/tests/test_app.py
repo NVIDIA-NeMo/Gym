@@ -1121,6 +1121,34 @@ def test_legacy_recipe_scores_only_runs_the_outcome_policy_grades(
         )
 
 
+@pytest.mark.parametrize("agent_type", [OpenCodeAgent, OpenCodeLegacyAgent])
+def test_direct_endpoint_cannot_silently_drop_row_effort(agent_type):
+    from fastapi.testclient import TestClient
+
+    agent = agent_type(config=_config(openai_base_url="http://model/v1"), server_client=MagicMock(spec=ServerClient))
+    segment = encode_model_sampling(ModelCallSampling(reasoning_effort="low"))
+    with patch.object(agent, "_ensure_local_runtime", AsyncMock()) as install:
+        with TestClient(agent.setup_webserver()) as client:
+            response = client.post(f"/ng-sampling/{segment}/v1/responses", json={"input": "task"})
+    assert response.status_code == 409, response.text
+    assert "model_server" in response.json()["detail"]
+    install.assert_not_awaited()
+
+
+def test_legacy_direct_endpoint_rejects_row_effort_before_seed():
+    from fastapi.testclient import TestClient
+
+    agent = OpenCodeLegacyAgent(
+        config=_config(openai_base_url="http://model/v1"), server_client=MagicMock(spec=ServerClient)
+    )
+    body = _LEGACY_RUN_BODY.model_dump(mode="json") | {"_ng_model_sampling": {"reasoning_effort": "low"}}
+    with TestClient(agent.setup_webserver()) as client:
+        response = client.post("/run", json=body)
+    assert response.status_code == 409, response.text
+    assert "model_server" in response.json()["detail"]
+    agent.server_client.post.assert_not_called()
+
+
 class TestRepoDir:
     def test_creates_configured_repo_dir(self, tmp_path: Path) -> None:
         repo_dir = tmp_path / "nested" / "repo"
