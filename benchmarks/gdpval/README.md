@@ -410,6 +410,10 @@ calibration decision.
 Stirrup agent and time limit, and sets:
 
 - `reward_mode: comparison` against 17 `reference_models`, each with its leaderboard Elo as the anchor.
+- `strict_comparison_trials: true`: a row counts only when every matchup it asks for returned all
+  `num_comparison_trials` (4) valid votes. `/verify` fails a row with fewer, the multi-stage driver judges its saved
+  deliverable again, and a row that stays incomplete is left out under its stage's `partial_completion` floors
+  instead of entering the Elo fit on fewer votes (see [How sampling works](#how-sampling-works)).
 - Multi-stage Elo: 45 tasks against all references, then all 220 against the 4 closest, with `retry_inprocess` and
   a `partial_completion` policy on both stages (overall floors 0.9 and 0.95, per reference 0.5,
   `tolerate_unresolved: true`).

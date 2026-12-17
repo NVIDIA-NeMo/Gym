@@ -44,7 +44,11 @@ gdpval_resources_server:
   resources_servers:
     gdpval:
       reward_mode: comparison
-      # num_comparison_trials stays at config.yaml's 4.
+      # num_comparison_trials stays at config.yaml's 4, and a comparison counts only with all of its votes: /verify
+      # fails a row whose matchups returned fewer valid votes, so it never enters the Elo fit as a complete row. The
+      # multi-stage driver judges the saved deliverable again, and a row that stays incomplete is left out under its
+      # stage's partial_completion floors above.
+      strict_comparison_trials: true
       judge_sampling_seed: 42
       # config.yaml's panel, except that Claude thinks with `thinking: {type: enabled}` in place of adaptive thinking
       # at high effort. A list replaces config.yaml's whole list, so every member is repeated here.
