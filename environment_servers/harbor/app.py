@@ -153,9 +153,9 @@ from nemo_gym.data.tasks.harbor import (
     TaskDataError,
     TaskDataSchema,
     check_row_matches_folder,
+    compose_environment_from_host,
     load_task,
     load_task_data_schema,
-    main_environment_from_host,
     wrap_first_instruction,
 )
 from nemo_gym.metrics import AggregateMetricsMixin, compute_aggregate_metrics
@@ -1016,8 +1016,9 @@ class HarborEnvironmentServer(
         resources server that may call an uninstrumented model does not. Every table that can reach ``test.sh``
         counts: ``[verifier].env`` and the sandbox's own table, ``[environment.env]`` for a shared verifier (it runs in
         the agent's sandbox) or a separate one without a ``[verifier.environment]`` (it inherits it), else
-        ``[verifier.environment].env`` (:meth:`_create_verifier_sandbox`), and, for a shared verifier, the Compose
-        ``main`` service's ``environment`` when it reads a host value (:func:`main_environment_from_host`).
+        ``[verifier.environment].env`` (:meth:`_create_verifier_sandbox`), and, for a shared verifier, any Compose
+        service's ``environment`` that reads a host value, ``main``'s it inherits and a sidecar's it can call
+        (:func:`compose_environment_from_host`).
         """
         sandbox_env = task.config.environment.env
         if result.verifier_mode == "separate" and task.config.verifier.environment is not None:
@@ -1029,7 +1030,7 @@ class HarborEnvironmentServer(
             or not result.verifier_rewards
             or result.verifier_return_code is None
             or any(has_env_templates(env) for env in env_tables)
-            or (result.verifier_mode == "shared" and main_environment_from_host(task, self.config.compose_overlay))
+            or (result.verifier_mode == "shared" and compose_environment_from_host(task, self.config.compose_overlay))
         ):
             return []
         binding = grading_result_binding(result)
