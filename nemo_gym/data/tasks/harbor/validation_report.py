@@ -160,6 +160,11 @@ def summarize_validation(
     return ValidationReport(text="\n".join(lines), ok=ok)
 
 
+def _task_digests(rows: list[dict[str, object]], key: Any) -> dict[Any, object]:
+    """``key(row) -> task digest`` for callers of the former Harbor CLI module."""
+    return {key(row): _dig(row, "task_input", "task_data", DIGEST_KEY) for row in rows}
+
+
 def resume_differences(cached: list[dict[str, object]], current: list[dict[str, object]], *, validation: bool) -> str:
     """Compare selected tasks and explicit versions. Validation also checks the repeat schedule."""
 

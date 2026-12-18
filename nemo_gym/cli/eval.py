@@ -78,9 +78,6 @@ from nemo_gym.data.tasks.harbor.hub import (
 from nemo_gym.data.tasks.harbor.manifest import (
     ManifestError,
 )
-from nemo_gym.data.tasks.harbor.materialize import (
-    write_rows,
-)
 from nemo_gym.data.tasks.harbor.prepare import (
     HARBOR_TARGET_KEY,
     ORACLE_AGENT,
@@ -1542,7 +1539,7 @@ def run_target(args: argparse.Namespace, overrides: list[str], *, benchmark: Har
         # live under results/harbor/validation/ where no model run, resumed or not, can pick them up as its own.
         validate_target(args, overrides, agent=agent, preparation_overrides=preparation_overrides)
         return
-    prepared = _prepare_for_agent(args, preparation_overrides or overrides, agent, sandbox)
+    prepared = _prepare_for_agent(args, preparation_overrides or overrides, agent, sandbox, defer_rows=True)
     if prepared.skipped and not getattr(args, "skip_unloadable", False):
         args._parser.error(
             f"{len(prepared.skipped)} task(s) could not load (see {prepared.output_dir / 'skipped.json'}):"
@@ -1561,9 +1558,8 @@ def run_target(args: argparse.Namespace, overrides: list[str], *, benchmark: Har
     before_dispatch = None
     cache = _resumable_cache(collection)
     if cache is not None:
-        # The collector resumes its saved inputs, not the rows just prepared: a selection or digest that
-        # changed since would run (or 404 on) tasks the server no longer maps. Refuse before startup.
-        expected = helper._preprocess_rows_from_config(collection)
+        # Check the selection and digests before replacing the saved run's rows and metrics.
+        expected = _resume_candidates(prepared, collection)
         conflict = _resume_conflict(cache, expected)
         if conflict:
             args._parser.error(conflict)
@@ -1577,7 +1573,8 @@ def run_target(args: argparse.Namespace, overrides: list[str], *, benchmark: Har
             build_run(resumed, agent, sandbox=sandbox, overrides=overrides, benchmark_run=benchmark is not None)
             _resolved_collection(tokens, resumed)
         prepared = resumed
-    else:
+    prepared.materialize_rows()
+    if cache is None:
         # A fresh start clears its output files only once the servers are up: what sits under those names now
         # is an earlier run's, and the summary must not report it as this run's if the collector never gets there.
         before_dispatch = output_signatures(Path(collection.output_jsonl_fpath))
@@ -1610,6 +1607,19 @@ def _collector_split() -> str | None:
     return str(split) if split else None
 
 
+def _resume_candidates(prepared: PreparedTaskset, collection: "RolloutCollectionConfig") -> list[dict[str, Any]]:
+    """Apply the collector's selection and repeats without replacing saved rows or deleting their metrics."""
+    from tempfile import TemporaryDirectory
+
+    from nemo_gym.rollouts.rollout_collection import RolloutCollectionHelper
+
+    with TemporaryDirectory(dir=prepared.output_dir) as scratch:
+        path = Path(scratch) / prepared.rows_path.name
+        prepared.materialize_rows(path=path)
+        candidate = collection.model_copy(update={"input_jsonl_fpath": str(path.resolve())})
+        return RolloutCollectionHelper()._preprocess_rows_from_config(candidate)
+
+
 def _resume_metadata(prepared: PreparedTaskset, cached: list[dict[str, object]], rollouts: Path) -> PreparedTaskset:
     """Keep the saved run's provenance once the selected tasks and their digests match."""
     from nemo_gym.data.tasks.harbor.digest import DATASET_DIGEST_KEY, TASKSET_VERSION_KEY
@@ -1639,16 +1649,7 @@ def _resume_metadata(prepared: PreparedTaskset, cached: list[dict[str, object]],
                 toml_digest = mapping.get("dataset_toml_digest")
         except (KeyError, OSError, TypeError, ValueError):
             pass  # The collector handles missing or unreadable recovery records.
-    # Regenerate from the current tasks, preserving only the saved version and dataset metadata. Never
-    # substitute cached instructions or task digests, or opt out of the collector's input checks.
-    write_rows(
-        prepared.tasks,
-        prepared.taskset,
-        prepared.rows_path,
-        dataset_digest=digest,
-        task_source=prepared.task_source,
-        taskset_version=version,
-    )
+    # Keep the current instructions and task digests for the collector's own input checks.
     return replace(prepared, taskset_version=version, dataset_digest=digest, dataset_toml_digest=toml_digest)
 
 
@@ -1738,7 +1739,12 @@ def _output_limit_hint(summary: Mapping[str, Any], agent: AgentSelection) -> str
 
 
 def _prepare_for_agent(
-    args: argparse.Namespace, overrides: list[str], agent: AgentSelection, sandbox: str | None
+    args: argparse.Namespace,
+    overrides: list[str],
+    agent: AgentSelection,
+    sandbox: str | None,
+    *,
+    defer_rows: bool = False,
 ) -> PreparedTaskset:
     """Fetch (for hub references) and load ``args.target`` and write its rows for ``agent``, as a run prepares them."""
     try:
@@ -1750,6 +1756,7 @@ def _prepare_for_agent(
             only=_patterns(args, "only_tasks"),
             output_root=output_root_from_overrides(overrides),
             rows_name=_rows_name(agent),
+            defer_rows=defer_rows,
             agent=agent.impl_name,
             allow_unsupported_pairing=pairing_override_from_overrides(overrides),
             **preparation_settings(command_line_source(overrides, sandbox)),
@@ -2000,6 +2007,7 @@ def validate_target(
             exclude=_patterns(args, "exclude_tasks"),
             only=_patterns(args, "only_tasks"),
             rows_name=_rows_name(agent),
+            defer_rows=True,
             **preparation_settings(command_line_source(preparation, sandbox)),
         )
     except (
@@ -2017,14 +2025,6 @@ def validate_target(
     # Left out of the run, not failed: the summary names them with the reason so the result folder explains itself.
     left_out = dict.fromkeys(unvalidated, NO_REFERENCE_SOLUTION)
     prepared = replace(prepared, tasks=[task for task in prepared.tasks if task.has_solution])
-    write_rows(
-        prepared.tasks,
-        prepared.taskset,
-        prepared.rows_path,
-        dataset_digest=prepared.dataset_digest,
-        task_source=prepared.task_source,
-        taskset_version=prepared.taskset_version,
-    )
     rollouts = prepared.output_dir / "rollouts.jsonl"
     expected = []
     if prepared.tasks:
@@ -2038,15 +2038,14 @@ def validate_target(
         tokens = _merge_config_paths(tokens)
         # Resolve through the same parser and cache used by dispatch, including file overlays.
         collection = _resolved_collection(tokens, prepared)
-        expected = RolloutCollectionHelper()._preprocess_rows_from_config(collection)
         rollouts = Path(collection.output_jsonl_fpath)
         before_dispatch = None
         cache = _resumable_cache(collection)
         if cache is not None:
-            # The collector resumes its saved inputs, not the just-prepared task rows. Reject a stale
-            # selection or digest before startup so an old reward cannot validate a changed solution.
+            # Reject a stale selection or digest so a saved reward cannot validate a changed solution.
             cached_rows = _validation_rows(cache)
-            detail = resume_differences(cached_rows, expected, validation=True)
+            candidates = _resume_candidates(prepared, collection)
+            detail = resume_differences(cached_rows, candidates, validation=True)
             if detail:
                 raise ConfigError(
                     f"Cannot resume Harbor validation from {cache}: "
@@ -2075,7 +2074,9 @@ def validate_target(
                 build_run(resumed, agent, sandbox=sandbox, overrides=overrides)
                 _resolved_collection(tokens, resumed)
             prepared = resumed
-        else:
+        prepared.materialize_rows()
+        if cache is None:
+            expected = RolloutCollectionHelper()._preprocess_rows_from_config(collection)
             # See run_target: a fresh start's files under the output names are an earlier run's until the
             # collector clears them, which happens only once the servers are up; the collated metrics of an
             # earlier selection would make the data processor refuse this one, so they go now.
@@ -2098,6 +2099,7 @@ def validate_target(
                 unvalidated=left_out,
             )
     else:
+        prepared.materialize_rows()
         # Nothing to dispatch (no selected task has a solution/): the summary still says what was selected,
         # beside the rollouts file the command line asked for (there is no run config to resolve it from).
         rollouts = _requested_output(_merge_config_paths(list(overrides)), rollouts)

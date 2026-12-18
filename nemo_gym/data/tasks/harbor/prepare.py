@@ -184,6 +184,20 @@ class PreparedTaskset:
     dataset_source: str | None = None
     taskset_version: str | None = None
 
+    def materialize_rows(self, *, path: Path | None = None) -> None:
+        """Write the selected tasks and provenance to the run or to a temporary file for resume checks."""
+        write_rows(
+            self.tasks,
+            self.taskset,
+            self.rows_path if path is None else path,
+            dataset_digest=self.dataset_digest,
+            task_source=self.task_source,
+            taskset_version=self.taskset_version,
+        )
+        if path is None:
+            skipped_note = f", skipped {len(self.skipped)}" if self.skipped else ""
+            print(f"Materialized {len(self.tasks)} task(s) from {self.folder} into {self.rows_path}{skipped_note}")
+
 
 @dataclass(frozen=True)
 class AgentSelection:
@@ -225,11 +239,15 @@ def prepare_target(
     gpu_shared_storage: bool | None = None,
     compose_overlay: HarborComposeOverlay | None = None,
     rows_name: str = "tasks.jsonl",
+    defer_rows: bool = False,
     registry_credentials: Mapping[str, tuple[str, str]] | None = None,
     agent: str | None = None,
     allow_unsupported_pairing: bool = False,
 ) -> PreparedTaskset:
     """Fetch (for hub references) and load the tasks, then write the rows file.
+
+    When defer_rows is true, the caller runs PreparedTaskset.materialize_rows after checking the
+    selected inputs against a saved run. Until then the previous rows and their metrics stay intact.
 
     A task folder that does not load is skipped with a warning (and listed in
     ``PreparedTaskset.skipped``) so the rest of the dataset still prepares; so is a task whose
@@ -459,11 +477,6 @@ def prepare_target(
         taskset if metadata is not None or template is not None else _dataset_label(folder, dataset_root)
     )
     version = metadata.version if metadata is not None else None
-    write_rows(
-        tasks, taskset, rows_path, dataset_digest=identity.digest, task_source=task_source, taskset_version=version
-    )
-    skipped_note = f", skipped {len(errors)}" if errors else ""
-    print(f"Materialized {len(tasks)} task(s) from {folder} into {rows_path}{skipped_note}")
     print(f"Dataset digest {identity.digest} ({identity.source})")
     # Every distinct image a run starts, for pre-pulling onto the sandbox hosts before it: the task images, the
     # Compose sidecars' (as recorded, the pinned reference the sandbox gets) and the separate verifiers'.
@@ -473,7 +486,7 @@ def prepare_target(
         print(f"Images: {len(distinct)} distinct, listed in {output_dir / IMAGES_FILE}")
         for image in distinct:
             print(f"  {image}")
-    return PreparedTaskset(
+    prepared = PreparedTaskset(
         taskset=taskset,
         folder=folder,
         tasks=tasks,
@@ -488,6 +501,9 @@ def prepare_target(
         dataset_source=identity.source,
         taskset_version=version,
     )
+    if not defer_rows:
+        prepared.materialize_rows()
+    return prepared
 
 
 def entry_folder(entry: DatasetEntry, *, refresh: bool = True) -> Path:

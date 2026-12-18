@@ -459,6 +459,10 @@ def oracle_collection(monkeypatch, validation_cli):
     return collection
 
 
+def _saved_results(folder: Path) -> dict[str, bytes]:
+    return {str(path.relative_to(folder)): path.read_bytes() for path in folder.rglob("*") if path.is_file()}
+
+
 def test_validate_preserves_version_and_refuses_to_resume_another_version(tmp_path, capsys, oracle_collection):
     write_task(tmp_path / "ds" / "a")
     write_taskset(tmp_path / "ds", name="ds", version="v1")
@@ -468,11 +472,15 @@ def test_validate_preserves_version_and_refuses_to_resume_another_version(tmp_pa
     assert result["_ng_taskset"] == "ds" and result["_ng_taskset_version"] == "v1"
     oracle_collection.invoke()
     assert len(oracle_collection.dispatched) == 1
+    saved = _saved_results(rollouts.parent)
+    assert "tasks_harbor_oracle_agent_metrics.json" in saved
     write_taskset(tmp_path / "ds", name="ds", version="v2")
     with pytest.raises(SystemExit, match="1"):
         oracle_collection.invoke()
     assert "changed taskset version: v1 -> v2" in " ".join(capsys.readouterr().out.split())
     assert json.loads(rollouts.read_text()) == result
+    assert len(oracle_collection.dispatched) == 1
+    assert _saved_results(rollouts.parent) == saved
 
 
 def test_validate_resume_rejects_changed_digest_and_preserves_unchanged_retries(
@@ -761,8 +769,9 @@ def test_validation_can_resume_after_an_unselected_task_changes(tmp_path, oracle
     assert after["taskset_version"] == "v1"
 
 
-def test_eval_resumes_cached_inputs_without_relabeling_results(tmp_path, monkeypatch, oracle_collection):
-    """Go through the collector's own input and configuration checks as well as the CLI's checks."""
+@pytest.fixture
+def eval_resume(tmp_path, monkeypatch, oracle_collection):
+    """Run a model evaluation through the real CLI and collector with simulated server responses."""
     folder = tmp_path / "ds"
     write_task(folder / "a")
     write_task(folder / "b")
@@ -782,12 +791,32 @@ def test_eval_resumes_cached_inputs_without_relabeling_results(tmp_path, monkeyp
         monkeypatch.setattr(sys, "argv", command)
         main_module.main()
 
-    invoke()
+    return invoke
+
+
+def test_eval_rejected_version_leaves_run_files_unchanged(tmp_path, capsys, oracle_collection, eval_resume):
+    folder = tmp_path / "ds"
+    write_taskset(folder, name="ds", version="v1")
+    eval_resume()
+    output = tmp_path / "results/harbor/ds"
+    before = _saved_results(output)
+    assert "tasks_hermes_agent_metrics.json" in before
+    write_taskset(folder, name="ds", version="v2")
+    with pytest.raises(SystemExit) as exc:
+        eval_resume()
+    assert exc.value.code == 2 and "changed taskset version: v1 -> v2" in capsys.readouterr().err
+    assert len(oracle_collection.dispatched) == 1
+    assert _saved_results(output) == before
+
+
+def test_eval_resumes_cached_inputs_without_relabeling_results(tmp_path, oracle_collection, eval_resume):
+    folder = tmp_path / "ds"
+    eval_resume()
     output = tmp_path / "results/harbor/ds/rollouts.jsonl"
     saved = json.loads(output.read_text())
     write_taskset(folder, name="ds", version="v1")
     (folder / "b/instruction.md").write_text("Edited outside the selection")
-    invoke()
+    eval_resume()
     assert len(oracle_collection.dispatched) == 1
     assert json.loads(output.read_text()) == saved
     summary = json.loads((output.parent / "rollouts_run_summary.json").read_text())
