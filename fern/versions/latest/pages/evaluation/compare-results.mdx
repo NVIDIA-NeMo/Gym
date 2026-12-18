@@ -126,7 +126,8 @@ Supply every checkpoint you considered, including any you dropped after an earli
 ```bash
 gym eval compare \
     --baseline '[base1/rollouts.jsonl,base2/rollouts.jsonl]' \
-    --candidates '[a/rollouts.jsonl,b/rollouts.jsonl,[c1/rollouts.jsonl,c2/rollouts.jsonl],d/rollouts.jsonl,e/rollouts.jsonl]'
+    --candidates '[a/rollouts.jsonl,b/rollouts.jsonl,[c1/rollouts.jsonl,c2/rollouts.jsonl],d/rollouts.jsonl,e/rollouts.jsonl]' \
+    --output-dir screening
 ```
 
 Gym ranks the supplied checkpoints by their unrounded scores, picks the first in an exact tie, and lists ties and exclusions. If every supplied checkpoint lacks a finite reward score, choosing one requires a metric with scores. For example, use `--minimize mean/output_tokens` to select the shortest answers on average. A file with one aggregate entry uses it automatically, even if names differ across files. For other files, see the [agent selection options](/main/reference/cli-commands#gym-eval-compare).
@@ -150,6 +151,26 @@ The calculation models each checkpoint’s measurement error as an independent n
 | Two competitors from a screen of eight | `6` | Compare the best supplied checkpoint, or both with `--all-candidates`. Use both supplied SEs and their median for each of the six missing checkpoints. |
 
 A positive count starts a screen even with a single supplied checkpoint. The default metric is `mean/reward`. In the JSON report, `selection.competed` counts supplied checkpoints with eligible scores. Add the number passed to `--candidates-without-runs` to get the screen size used for the bias estimate. If the screen includes multiple checkpoints and a supplied checkpoint with a score lacks an SE, Gym names it and marks the bias unavailable.
+
+### Confirm the selected checkpoint
+
+How much of C’s observed gain repeats? Keep C fixed and collect fresh repeats for both C and the same baseline. Pass those runs and the screening JSON to `compare`. The report reads the selection metric from the JSON. If a fresh run contains several agents, choose that run’s agent name with `--baseline-agent` or `--candidate-agents`.
+
+```bash
+gym eval compare \
+    --baseline fresh/base/rollouts.jsonl \
+    --candidates fresh/c/rollouts.jsonl \
+    --screening-report screening/compare_report.json \
+    --output-dir confirmation
+```
+
+Both deltas are candidate minus baseline. **Drop** is screening delta minus confirmation delta. If C’s reward gain falls from **+2.9** to **+1.0 points**, the drop is **+1.9 points**. For a metric you minimize, a smaller advantage gives a negative drop. For example, a reduction of 12 tokens at screening and 5 tokens at confirmation gives **−12 − (−5) = −7 tokens**.
+
+Beside the drop, **Worst-case expected bias** shows the signed estimate from the screening report for the selected checkpoint and metric. The drop comes from one confirmation run. It can differ in size and sign from the expected screening bias.
+
+The JSON stores these values in `confirmation.screening_delta`, `confirmation.confirmation_delta`, `confirmation.drop` and `confirmation.expected_selection_bias`. If the screening report has no estimate, the table shows a dash (—) and the JSON bias field is `null`.
+
+Screening records the rollout and aggregate paths after following symlinks. If you move a symlink such as `latest` from the screened runs to fresh runs, confirmation accepts the fresh runs and protects the screened files from reuse or overwrite. If the screening JSON lacks `resolved_input_paths`, point the symlink back to the screened runs and supply the fresh runs by their own paths. Otherwise, confirmation can reject the fresh runs and miss reuse or overwrite of the original files. A copy at a different path can also pass the check while reusing the same repeats.
 
 ## Read the Report
 
