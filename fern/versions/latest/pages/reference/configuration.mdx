@@ -367,6 +367,25 @@ Checkpointing is off unless the top-level `checkpoint` block sets `enabled: true
 See [Make a Resources Server Checkpointable](/main/environment-tutorials/checkpointable-resources-server) and
 [Make a Harness Checkpointable](/main/agent-server/checkpointable-harness).
 
+### Keys Gym Reads from a Server Block
+
+Gym reads some keys of a server's block itself, whether or not the server's own config class declares them:
+
+- in every block, the keys Gym validates there, such as `entrypoint`, `host` and `port`
+- in the block of a resources server or an agent server, `datasets` and the catalog metadata, such as `description`,
+  `value` and `verified`
+- in the block of an agent server, the bindings `resources_server` and `model_server`
+- in the block of a resources server, the pairing declarations `allowed_agents` and `allowed_model_types`, and
+  `grading_mode`, which an environment manifest mirrors
+
+`nemo_gym.config` exports the key names `allowed_agents` and `allowed_model_types` as `ALLOWED_AGENTS_KEY_NAME` and
+`ALLOWED_MODEL_TYPES_KEY_NAME`.
+
+The config class of a resources server, an agent server or a model server ignores a key that it does not declare,
+unless the class forbids extra keys, so a misspelled setting keeps its default. A class that forbids extra keys
+refuses the keys that Gym reads too, unless it declares them.
+The config class of an environment server forbids extra keys, so its block holds only the fields of that class.
+
 ### Model Server Fields
 
 ```yaml
