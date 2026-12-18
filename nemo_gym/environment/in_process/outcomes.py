@@ -74,7 +74,8 @@ class RolloutOutcome:
     computes scores must leave masked rollouts out. A failed `/run` has no sample, so its `masked` is False and its
     `reward` is None. `prompt` and `output` are `responses_create_params.input` and `response.output` as JSON text, for
     display and debugging, or None when the result has no such shape (for example a native episode result). `raw` is
-    Gym's own `/run` response (the failure record for a failed `/run`), whose keys can change: use it for debugging only.
+    Gym's own `/run` response (the failure record for a failed `/run`), with producer evidence under `diagnostics`
+    and a saved answer under `verification_response` when present. Its keys can change: use it for debugging only.
     """
 
     reward: Optional[float]
@@ -89,9 +90,19 @@ def _raw(result: Mapping[str, Any] | RolloutFailureRecord) -> dict[str, Any]:
     return result.model_dump(mode="json") if isinstance(result, RolloutFailureRecord) else dict(result)
 
 
-def _outcome(result: Mapping[str, Any] | RolloutFailureRecord) -> RolloutOutcome:
+def _outcome(
+    result: Mapping[str, Any] | RolloutFailureRecord,
+    *,
+    diagnostics: Optional[Mapping[str, Any]] = None,
+    verification_response: Optional[Mapping[str, Any]] = None,
+) -> RolloutOutcome:
+    raw = _raw(result)
+    if diagnostics:
+        raw["diagnostics"] = dict(diagnostics)
+    if verification_response is not None:
+        raw["verification_response"] = dict(verification_response)
     if isinstance(result, RolloutFailureRecord):
-        return RolloutOutcome(reward=None, failure=_failure_of_record(result), raw=_raw(result))
+        return RolloutOutcome(reward=None, failure=_failure_of_record(result), raw=raw)
     kind, reason = result.get("failure_kind"), result.get("failure_reason")
     failure = None
     if kind:
@@ -109,7 +120,7 @@ def _outcome(result: Mapping[str, Any] | RolloutFailureRecord) -> RolloutOutcome
         masked=bool(result.get("mask_sample")),
         prompt=None if prompt is None else json.dumps(prompt, default=str),
         output=None if output is None else json.dumps(output, default=str),
-        raw=_raw(result),
+        raw=raw,
     )
 
 

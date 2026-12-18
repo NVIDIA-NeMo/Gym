@@ -83,12 +83,16 @@ class TaskRunner:
             connect_grace_s=_CONNECT_GRACE_S,
         )
         try:
-            (completion,) = completions
-            resolved_row, result = await completion
+            (completion,) = completions.with_metadata()
+            completed = await completion
         finally:
             await completions.aclose()
-        outcome = _outcome(result)
-        _record_outcome(outcome, _dispatch_label(self._helper, resolved_row))
+        outcome = _outcome(
+            completed.result,
+            diagnostics=completed.diagnostics,
+            verification_response=completed.verification_response,
+        )
+        _record_outcome(outcome, _dispatch_label(self._helper, completed.row))
         return outcome
 
 
