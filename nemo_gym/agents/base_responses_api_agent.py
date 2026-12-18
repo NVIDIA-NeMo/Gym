@@ -92,6 +92,7 @@ from nemo_gym.core.failure_kinds import (
 from nemo_gym.core.failure_records import FailureBoundary, FailureReport
 from nemo_gym.core.model_call_sampling import (
     MODEL_SAMPLING_NULL,
+    current_model_call_reasoning_effort,
     current_model_sampling_segment,
     encode_model_sampling,
     model_sampling_context,
@@ -442,6 +443,8 @@ class BaseResponsesAPIAgent(BaseServer):
 
     config: BaseResponsesAPIAgentConfig
     calls_model_from_sandbox: ClassVar[bool] = False
+    # Declare on each concrete agent: a subclass may replace the solver loop or its CLI defaults.
+    supports_row_reasoning_effort: ClassVar[bool] = False
     # The agent_context keys this agent accepts, as a model of them; None accepts none.
     agent_context_model: ClassVar[type[BaseModel] | None] = None
 
@@ -1007,8 +1010,14 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
 
         agent_attributes = {"nemo.gym.server.name": self.config.name}
         responses = self._with_sandbox_oom_report(self.responses)
+
+        @wraps(responses)
+        async def checked_responses(*args: Any, **kwargs: Any) -> NeMoGymResponse:
+            self._check_row_reasoning_effort(current_model_call_reasoning_effort())
+            return await responses(*args, **kwargs)
+
         traced_responses = _agent_boundary(
-            traced_endpoint(GymSpanGroup.AGENT, "gym.agent.responses", responses, agent_attributes),
+            traced_endpoint(GymSpanGroup.AGENT, "gym.agent.responses", checked_responses, agent_attributes),
             app=app,
             operation="agent.responses",
         )
@@ -1605,6 +1614,14 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
             return None
         return maybe_rollout_id_from_run_body(body)
 
+    def _check_row_reasoning_effort(self, effort: str | None) -> None:
+        if effort is not None and not type(self).__dict__.get("supports_row_reasoning_effort", False):
+            raise HTTPException(
+                409,
+                f"{type(self).__name__} does not support per-row reasoning_effort. "
+                "Omit the row effort or use an agent that supports it.",
+            )
+
     def model_sampling_segment_for_run(self, body: Any, *, trained: bool = True) -> Optional[str]:
         """Return the sampling segment for a run's model calls: the run's own values, else the current request's.
 
@@ -1613,6 +1630,10 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         judge, gets ``null`` wherever the run carries a segment, so it keeps its own sampling.
         """
         sampling = model_sampling_from_run_body(body)
+        if trained:
+            self._check_row_reasoning_effort(
+                sampling.reasoning_effort if sampling is not None else current_model_call_reasoning_effort()
+            )
         segment = encode_model_sampling(sampling) if sampling is not None else current_model_sampling_segment()
         return segment if trained or segment is None else MODEL_SAMPLING_NULL
 

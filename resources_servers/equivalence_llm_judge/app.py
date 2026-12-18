@@ -38,6 +38,7 @@ from nemo_gym.core import (
     NeMoGymEasyInputMessage,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
+    NeMoGymResponseOutputMessage,
 )
 from nemo_gym.metrics import compute_aggregate_metrics
 from nemo_gym.server_runtime import (
@@ -113,6 +114,26 @@ def _match_verdict_labels(
     return matches
 
 
+def _completed_judge_text(response: NeMoGymResponse) -> str | None:
+    """Read the final answer across text blocks, excluding commentary and reasoning."""
+    if response.error or response.status not in (None, "completed") or response.incomplete_details is not None:
+        return None
+    outputs = [item for item in response.output if item.type != "compaction"]
+    if not outputs or not isinstance(outputs[-1], NeMoGymResponseOutputMessage):
+        return None
+    *prefix, final = outputs
+    if final.status != "completed" or final.phase == "commentary":
+        return None
+    for item in prefix:
+        if item.type == "message" and getattr(item, "phase", None) != "commentary":
+            return None
+        if getattr(item, "status", None) not in (None, "completed"):
+            return None
+    if any(part.type != "output_text" for part in final.content):
+        return None
+    return "".join(part.text for part in final.content)
+
+
 def _parse_judge_verdict(
     text: Optional[str],
     equal_label: str,
@@ -176,6 +197,8 @@ class LLMJudgeResourcesServerConfig(BaseResourcesServerConfig):
     # configs turn it on: upstream's judge reads a structured `correct: yes|no` field whose form cannot
     # vary, whereas here such replies would otherwise yield no_verdict and a reward of 0.
     judge_labels_case_insensitive: bool = False
+    # Require a finished reply with one unambiguous verdict on every judge pass used for grading.
+    mask_unresolved_judgments: bool = False
     # Optional regex to extract the question from the last user message.
     # If provided and a match is found, the first non-empty capture group is used;
     # otherwise the full match is used.
@@ -279,9 +302,9 @@ class JudgeEvaluation(BaseModel):
 
     @model_serializer(mode="wrap")
     def _drop_empty_judgement_parsing_issues(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        """Omit empty parsing issues; older rollouts may also lack this field."""
+        """Keep omitted diagnostics on legacy rows distinct from an explicitly clean parse."""
         data = handler(self)
-        if not data.get("judgement_parsing_issues"):
+        if not data.get("judgement_parsing_issues") and "judgement_parsing_issues" not in self.model_fields_set:
             data.pop("judgement_parsing_issues", None)
         return data
 
@@ -659,6 +682,12 @@ class LLMJudgeResourcesServer(SimpleResourcesServer):
                 f"{(text if isinstance(text, str) else '')[-500:]!r}",
                 failure_kind=JUDGE_UNPARSEABLE,
             )
+        if self.config.mask_unresolved_judgments and "conflicting_verdicts" in evaluation.judgement_parsing_issues:
+            raise JudgeError(
+                f"Unresolved equivalence judge verdict (status={getattr(response, 'status', None)!r}, "
+                f"parsing issues={evaluation.judgement_parsing_issues})",
+                failure_kind=JUDGE_UNPARSEABLE,
+            )
         return equal, evaluation
 
     async def _generate_judge_evaluation(
@@ -699,29 +728,35 @@ class LLMJudgeResourcesServer(SimpleResourcesServer):
             verdict_label=None,
         )
 
-        # Parse the last output; fall back to not-equal if unexpected.
-        try:
-            last_output = judge_response.output[-1]
-            is_message = getattr(last_output, "type", None) == "message"
-            text = getattr(last_output.content[-1], "text", "") if is_message else None
-        except Exception:
-            text = None
+        def parse(text: str | None) -> tuple[str | None, list[str]]:
+            return _parse_judge_verdict(
+                text,
+                equal_label,
+                not_equal_label,
+                truncated=judge_response.status == "incomplete",
+                case_insensitive=cfg.judge_labels_case_insensitive,
+            )
 
-        eval_record.verdict_label, eval_record.judgement_parsing_issues = _parse_judge_verdict(
-            text,
-            equal_label,
-            not_equal_label,
-            truncated=judge_response.status == "incomplete",
-            case_insensitive=cfg.judge_labels_case_insensitive,
-        )
-        if (
-            equal_label != not_equal_label
-            and eval_record.verdict_label is not None
-            and judge_response.status != "incomplete"
-            and not {"conflicting_verdicts", "truncated_judge_output"} & set(eval_record.judgement_parsing_issues)
-        ):
-            # Only an unambiguous, complete verdict is a parsed grade; the not-equal fallback stays unknown.
+        complete_text = _completed_judge_text(judge_response)
+        complete_label, complete_issues = parse(complete_text)
+        label, issues = complete_label, complete_issues
+
+        if not cfg.mask_unresolved_judgments:
+            # Existing configurations grade only the closing content block.
+            last = judge_response.output[-1] if judge_response.output else None
+            text = (
+                getattr(last.content[-1], "text", "")
+                if getattr(last, "type", None) == "message" and last.content
+                else None
+            )
+            if text != complete_text:
+                label, issues = parse(text)
+        if label is not None and label == complete_label and "conflicting_verdicts" not in complete_issues:
             record_parsed_judge_verdict()
+        eval_record.verdict_label = label
+        if issues or cfg.mask_unresolved_judgments:
+            # A missing field tells aggregation to reconstruct the legacy last-block parse.
+            eval_record.judgement_parsing_issues = issues
         return equal_label != not_equal_label and eval_record.verdict_label == equal_label, eval_record
 
     async def aggregate_metrics(self, body: AggregateMetricsRequest) -> AggregateMetrics:
