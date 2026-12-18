@@ -47,6 +47,7 @@ from nemo_gym.data.tasks.harbor.compose_overlay import (
     synthesized_group,
 )
 from nemo_gym.data.tasks.harbor.compose_variables import (
+    HARBOR_ENV_TEMPLATE,
     _warn_unset,
     compose_variables,
     infrastructure_variables,
@@ -84,6 +85,7 @@ from nemo_gym.sandbox.compose_fields import (
     DEFAULT_PLATFORM,
     ComposeFieldError,
     ComposeSubstitutionError,
+    _environment_mapping,
     check_compose_fields,
 )
 from nemo_gym.sandbox.compose_volumes import ComposeVolumeError
@@ -362,54 +364,58 @@ def load_compose_document(
 
 
 class _ReadNames(dict):
-    """Variables for :func:`substitute_compose` that record each name a value reads, every name read as set."""
+    """Variables for :func:`substitute_compose` and :func:`_environment_mapping` that record every name looked up:
+    a known value is returned as it is, any other name as set."""
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, known: Mapping[str, str]) -> None:
+        super().__init__(known)
         self.names: set[str] = set()
 
     def get(self, name: str, default: object = None) -> str:
         self.names.add(name)
-        return "set"
+        return super().get(name, "set")
 
 
-def _environment_reads(environment: object) -> set[str]:
-    """The variables a Compose service's ``environment`` reads: each name a value interpolates and each bare
-    pass-through (the list form's ``NAME``, the mapping form's ``NAME:`` with no value)."""
-    if isinstance(environment, Mapping):
-        entries = [str(key) if value is None else f"{key}={value}" for key, value in environment.items()]
-    else:
-        entries = [str(entry) for entry in environment] if isinstance(environment, list) else []
-    reads = _ReadNames()
-    for entry in entries:
-        key, separator, value = entry.partition("=")
-        if separator:
-            substitute_compose(value, reads)
-        else:
-            reads.names.add(key.strip())
-    return reads.names
+def _environment_reads(service_name: str, environment: object, known: Mapping[str, str]) -> set[str]:
+    """The variables outside ``known`` that a Compose service's ``environment`` reads, interpolated as Compose
+    interpolates it with the ``known`` values: each name a value reads (a default's names only where its variable is
+    unset or empty) and each pass-through left after interpolation (the list form's ``NAME``, the mapping form's
+    ``NAME:`` with no value), so an entry whose name comes out of a variable (``${PAIR:-KEY=literal}``) is split
+    where Compose splits it."""
+    if environment is None or environment is RESET:
+        return set()
+    reads = _ReadNames(known)
+    _environment_mapping(service_name, substitute_compose(environment, reads), reads)
+    return reads.names - set(known)
 
 
-def main_environment_from_host(task: HarborTask, overlay: HarborComposeOverlay | None = None) -> bool:
-    """Whether the Compose ``main`` service's ``environment``, which a shared verifier's ``test.sh`` inherits, may
-    hold a value from outside the task's files: ``main`` in the task's Compose file or a job-level overlay file reads
-    a variable other than Gym's infrastructure set (in the task's file, also a name its ``[environment].env`` sets),
-    or an overlay file gives ``main`` an ``env_file``. A literal value and the task's own ``env_file`` (read
-    literally) are the task's. A file that does not read counts as host-derived."""
-    infrastructure = set(infrastructure_variables(task))
+def compose_environment_from_host(task: HarborTask, overlay: HarborComposeOverlay | None = None) -> bool:
+    """Whether a Compose service's ``environment`` may hold a value from outside the task's files: ``main``'s, which
+    a shared verifier's ``test.sh`` inherits, or a sidecar's, which ``test.sh`` can reach by service name (a judge
+    handed a key). It may when a service in the task's Compose file or a job-level overlay file reads a variable other
+    than Gym's infrastructure set, or an overlay file gives a service an ``env_file``. The task's file is read with
+    its literal ``[environment].env`` values under the infrastructure set, as Compose interpolates it, an overlay file
+    with the infrastructure set alone; a service a file drops (``!reset``) reads nothing. A literal value and the
+    task's own ``env_file`` (read literally) are the task's. A file that does not read counts as host-derived."""
+    infrastructure = literal_variables(infrastructure_variables(task)) or {}
+    task_env = {
+        str(key): str(value)
+        for key, value in (task.config.environment.env or {}).items()
+        if HARBOR_ENV_TEMPLATE.fullmatch(str(value)) is None
+    }
     path = compose_file(task)
-    sources = [(path, infrastructure | set(task.config.environment.env or {}))] if path is not None else []
+    sources = [(path, (literal_variables(task_env) or {}) | infrastructure)] if path is not None else []
     sources += [(extra, infrastructure) for extra in overlay_files(overlay)]
-    for source, allowed in sources:
+    for source, known in sources:
         try:
             services = load_overlay_file(source).get("services")
-            main = services.get(MAIN_SERVICE) if isinstance(services, dict) else None
-            if not isinstance(main, dict):
-                continue
-            if source != path and main.get("env_file") not in (None, RESET):
-                return True
-            if _environment_reads(main.get("environment")) - allowed:
-                return True
+            for name, service in services.items() if isinstance(services, dict) else ():
+                if not isinstance(service, dict):
+                    continue
+                if source != path and service.get("env_file") not in (None, RESET):
+                    return True
+                if _environment_reads(str(name), service.get("environment"), known):
+                    return True
         except (ComposeOverlayError, ComposeSubstitutionError):
             return True
     return False

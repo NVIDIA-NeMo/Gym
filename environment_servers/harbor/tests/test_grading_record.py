@@ -169,6 +169,33 @@ async def test_a_shared_verifier_records_no_grade_when_compose_hands_main_a_host
     assert len(result.ng_verifier_invocations) == int(recorded or separate)
 
 
+@pytest.mark.parametrize("separate", [False, True])
+async def test_a_shared_verifier_records_no_grade_when_a_sidecar_it_can_call_holds_a_host_value(
+    tmp_path, monkeypatch, separate
+):
+    # test.sh can call a judge sidecar by service name; main itself stays literal.
+    environment_dir = tmp_path / "datasets" / "ds" / "hello" / "environment"
+    environment_dir.mkdir(parents=True)
+    (environment_dir / "docker-compose.yaml").write_text(
+        "services:\n  main:\n    environment:\n      CHECK: strict\n"
+        "  judge:\n    image: org/judge:1\n    environment:\n      KEY: ${JUDGE_KEY}\n"
+    )
+    separate_toml = SEPARATE_IN_TASK_IMAGE_TOML + '\n[verifier.environment]\ndocker_image = "org/verifier:1"\n'
+    toml = separate_toml if separate else TASK_TOML
+    server, task, _, _ = make_server(tmp_path, monkeypatch, AgentSandbox() if separate else FakeSandbox(), toml=toml)
+    monkeypatch.setattr(server, "_uses_compose", lambda task: False)
+
+    async def create_verifier(task, *, episode_key=None):
+        server._sandboxes[f"{episode_key}/verifier"] = verifier = FakeSandbox()
+        return verifier
+
+    monkeypatch.setattr(server, "_create_verifier_sandbox", create_verifier)
+    result = (await run_episode(server, task)).result
+    assert result.reward == 1.0
+    # A separate verifier stops the group before it runs, so it reaches no sidecar.
+    assert len(result.ng_verifier_invocations) == int(separate)
+
+
 async def test_a_compose_check_that_fails_leaves_the_grade_unrecorded(tmp_path, monkeypatch):
     # Normal substitution skips the unset alternative; the check, reading every name as set, recurses past the limit.
     environment_dir = tmp_path / "datasets" / "ds" / "hello" / "environment"
