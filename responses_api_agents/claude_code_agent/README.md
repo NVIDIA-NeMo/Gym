@@ -459,6 +459,22 @@ HLE, HLE Diamond, GPQA and APEX Shortlist need no Environment Server setting: th
 Environment Servers grant the agent none. This agent rejects a required `direct_http` grant with a 422, so a
 benchmark whose Resources server serves its tools over direct HTTP does not pair with it.
 
+### Task MCP servers
+
+A Harbor task can declare its own tools as `[[environment.mcp_servers]]`. In a borrowed task sandbox, seed reads
+them from `/tmp/.nemo-gym/task.json`, where the Harbor Environment Server leaves them, and the run passes them to
+the CLI with `--mcp-config`, after the servers of a configured `mcp_config`. A server with a URL is reached over
+streamable HTTP, or over SSE when the task says so; a `stdio` server is started by Claude Code in the sandbox. Seed
+refuses a task whose server name is also in `mcp_config`, and a task that declares a `skills_dir`, which Claude
+Code does not load from the task.
+
+The tools reach the model as `mcp__<server>__<tool>`. To give the model only the task's tools, also set
+`tools: ""`, which turns off Claude Code's built-in tools. If Claude Code's `init` event reports a task server
+failed (or does not list it), the run is a harness failure, ungraded and retried, never a zero score.
+
+Keep the Environment Server's `task_mcp_grants` at `off`: this agent takes no tool grants, and refuses a required
+one.
+
 ### Task-container settings
 
 These settings are off by default. They run Claude Code the way a harness started in the task
