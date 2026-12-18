@@ -5,6 +5,7 @@
 import hashlib
 import shutil
 import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -49,6 +50,36 @@ def test_every_row_carries_both_published_baselines():
         for key in ("fleet_tm", "fleet_lddt", "postcasp_tm", "postcasp_lddt"):
             value = row.task_data[key]
             assert isinstance(value, float) and 0.0 <= value <= 1.0, (row.task_id, key, value)
+
+
+def test_committed_verifier_tables_are_the_ones_generated_from_the_rows():
+    rows = read_rows(NUCLEO_DIR)
+    text = (NUCLEO_DIR / "dataset.toml").read_text(encoding="utf-8")
+    tables = tomllib.loads(text)["gym"]["tasks"]
+    assert set(tables) == {row.task_id for row in rows}
+    for row in rows:
+        data = row.task_data
+        assert tables[row.task_id] == {
+            "verifier": {
+                "env": {
+                    "NUCLEO_TARGET": data["target"],
+                    "NUCLEO_REFERENCE_PATH": data["reference_path"],
+                    "NUCLEO_REFERENCE_SHA256": data["reference_sha256"],
+                }
+            }
+        }, row.task_id
+    # The file is exactly what the generator writes, so a hand edit below the marker is caught too.
+    generated = [{"task_id": row.task_id, "task_data": row.task_data} for row in rows]
+    _, marker, below = text.partition(prepare_tasks.GENERATED_MARKER)
+    assert marker
+    assert below == "\n\n" + prepare_tasks.render_verifier_tables(generated)
+
+
+def test_the_hand_written_part_of_dataset_toml_sets_no_per_task_table():
+    text = (NUCLEO_DIR / "dataset.toml").read_text(encoding="utf-8")
+    hand_written, _, _ = text.partition(prepare_tasks.GENERATED_MARKER)
+    assert "gym.tasks" not in tomllib.loads(hand_written).get("gym", {})
+    assert "[gym.tasks" not in hand_written
 
 
 def test_descriptions_cannot_be_mistaken_for_template_placeholders():
@@ -188,3 +219,76 @@ def test_check_commit_accepts_only_the_expected_commit(tmp_path):
         prepare_tasks.check_commit(tmp_path, expected="0" * 40)
     with pytest.raises(prepare_tasks.PrepareError, match="not the pinned"):
         prepare_tasks.check_commit(tmp_path / "missing", expected=head)
+
+
+# --- the verifier tables in dataset.toml ---------------------------------------------------------------------------
+
+
+def _row(task_id: str, target: str, path: str, digest: str) -> dict:
+    return {
+        "task_id": task_id,
+        "task_data": {"target": target, "reference_path": path, "reference_sha256": digest},
+    }
+
+
+def test_verifier_tables_carry_the_target_and_its_pinned_reference():
+    rows = [_row("t1", "T1", "benchmark/data/gt/external/T1.pdb", "a" * 64)]
+    parsed = tomllib.loads(prepare_tasks.render_verifier_tables(rows))
+    assert parsed == {
+        "gym": {
+            "tasks": {
+                "t1": {
+                    "verifier": {
+                        "env": {
+                            "NUCLEO_TARGET": "T1",
+                            "NUCLEO_REFERENCE_PATH": "benchmark/data/gt/external/T1.pdb",
+                            "NUCLEO_REFERENCE_SHA256": "a" * 64,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+
+def test_write_verifier_tables_keeps_the_hand_written_part_and_replaces_the_rest(tmp_path):
+    dataset_toml = tmp_path / "dataset.toml"
+    hand_written = '[dataset]\nname = "x/y"\n\n[gym]\nlicense = "Apache 2.0"\n\n'
+    dataset_toml.write_text(
+        hand_written + prepare_tasks.GENERATED_MARKER + '\n\n[gym.tasks."old".verifier.env]\nA = "1"\n'
+    )
+    rows = [_row("t1", "T1", "benchmark/data/gt/external/T1.pdb", "b" * 64)]
+    prepare_tasks.write_verifier_tables(rows, dataset_toml)
+    text = dataset_toml.read_text()
+    assert text.startswith(hand_written + prepare_tasks.GENERATED_MARKER)
+    parsed = tomllib.loads(text)
+    assert list(parsed["gym"]["tasks"]) == ["t1"]  # the stale table is gone
+    assert parsed["dataset"] == {"name": "x/y"}
+    prepare_tasks.write_verifier_tables(rows, dataset_toml)  # a second run changes nothing
+    assert dataset_toml.read_text() == text
+
+
+def test_write_verifier_tables_needs_the_marker(tmp_path):
+    dataset_toml = tmp_path / "dataset.toml"
+    dataset_toml.write_text('[dataset]\nname = "x/y"\n')
+    with pytest.raises(prepare_tasks.PrepareError, match="no line"):
+        prepare_tasks.write_verifier_tables([], dataset_toml)
+    assert dataset_toml.read_text() == '[dataset]\nname = "x/y"\n'  # refused before anything is written
+
+
+def test_main_writes_the_rows_and_the_tables_together(tmp_path):
+    digests = _make_nucleo(tmp_path / "nucleo")
+    out = tmp_path / "out"
+    out.mkdir()
+    dataset_toml = out / "dataset.toml"
+    dataset_toml.write_text('[dataset]\nname = "x/y"\n\n' + prepare_tasks.GENERATED_MARKER + "\n")
+    code = prepare_tasks.main(
+        [
+            "--nucleo", str(tmp_path / "nucleo"), "--output", str(out / "tasks.jsonl"),
+            "--dataset-toml", str(dataset_toml), "--allow-other-commit",
+        ]
+    )  # fmt: skip
+    assert code == 0
+    tables = tomllib.loads(dataset_toml.read_text())["gym"]["tasks"]
+    assert sorted(tables) == ["t1", "t2"]
+    assert tables["t2"]["verifier"]["env"]["NUCLEO_REFERENCE_SHA256"] == digests["T2"]
