@@ -1789,6 +1789,15 @@ class TestRunVerificationPayloads:
 
         return post
 
+    async def test_a_null_verifier_reply_preserves_the_configuration_error(self, monkeypatch):
+        client = MagicMock(global_config_dict={})
+        client.post = AsyncMock(return_value=MagicMock(headers={}))
+        self._patch(monkeypatch, client, {"agent": "server"})
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.get_response_json", AsyncMock(return_value=None))
+        with pytest.raises(ConfigError, match="The verifier must return a JSON object"):
+            await self._collect(_run_verification_payloads([self._make_row("agent")]))
+        client.post.assert_awaited_once()
+
     async def test_a_verify_that_outlasts_the_time_limit_fails_the_pass_without_a_resend(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2555,6 +2564,36 @@ class TestCallAggregateMetrics:
         with pytest.raises(ConfigError, match="Ambiguous exported metric"):
             await _call_aggregate_metrics([{"reward": 1.0}] * len(rows), rows, tmp_path / "out.jsonl")
         assert not exported
+
+    async def test_mlflow_cannot_collapse_a_split_prefix_onto_an_existing_agent(self, monkeypatch, tmp_path):
+        rows = [
+            {AGENT_REF_KEY_NAME: {"name": name}, TASK_SOURCE_KEY_NAME: server}
+            for name, server in [("agent", "math"), ("agent", "semantic"), ("agent//math", "semantic")]
+        ]
+
+        async def post(*, server_name, url_path, json):
+            [row] = json.model_dump()["verify_responses"]
+            return {"agent_metrics": {"mean": row["reward"]}, "key_metrics": {}}
+
+        client = self._patch(monkeypatch, {}, post)
+        client.global_config_dict = {name: {"resources_servers": {"stem_judge": {}}} for name in ("semantic", "math")}
+        monkeypatch.setattr(
+            "nemo_gym.eval.rollout_reverification.get_response_json", AsyncMock(side_effect=lambda result: result)
+        )
+        exported = []
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.export_metrics", exported.append)
+        backend = MagicMock()
+        backend.name = "mlflow"
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.get_exporters", lambda: [backend])
+        results = [{"reward": score} for score in (1, 0, 0)]
+        with pytest.raises(ConfigError, match="MLflow normalization"):
+            await _call_aggregate_metrics(results, rows, tmp_path / "out.jsonl")
+        assert not exported
+
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.get_exporters", list)
+        await _call_aggregate_metrics(results, rows, tmp_path / "out.jsonl")
+        assert exported[0]["agent/math/mean"] == 1
+        assert exported[0]["agent//math/mean"] == 0
 
     async def test_an_aggregate_call_that_outlasts_the_time_limit_raises(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path

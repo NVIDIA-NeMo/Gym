@@ -198,8 +198,16 @@ Conflicting values are rejected. When recovering failed judgments, the original
 input and collected environment determine the route for retained successes.
 Previously settled answers keep the route that produced their grade. This applies
 to managed runs and plain JSONL recovery, including resumed or appended outputs.
-If you explicitly regrade a subset with a different resources server, each server's
-metrics use the prefix `<agent>/<resources server>`. Single-server labels stay unchanged.
+When supplying alternate inputs for plain JSONL recovery, keep the original
+`<stem>_materialized_inputs.jsonl` beside the source. Otherwise Gym uses the supplied
+inputs for retained successes too. New plain regrades record the serving verifier
+in `_ng_reverification_server`. Regenerate older in-place outputs from the original
+run if they mixed verifiers without recording the route.
+
+If you regrade a subset with a different resources server, keep aggregation enabled
+in `gym eval reverify` to see separate `<agent>/<resources server>` metric prefixes.
+Single-server labels stay unchanged. A later `gym eval aggregate` groups by the
+collected environment.
 
 New grades record a `shared_call_id` in the judge evaluation for answer judgments eligible for sharing.
 File replay can reuse a call among flat siblings carrying the same recorded ID.

@@ -36,7 +36,7 @@ from pydantic import BaseModel, Field, PositiveFloat, TypeAdapter, ValidationErr
 
 from nemo_gym import _resolve_under_cwd_or_install
 from nemo_gym.artifacts.exporters import export_metrics, export_rollouts, get_exporters
-from nemo_gym.artifacts.exporters.metrics import flatten_aggregate_metrics
+from nemo_gym.artifacts.exporters.metrics import _canonical_mlflow_key, flatten_aggregate_metrics
 from nemo_gym.artifacts.rollout_rows import (
     NG_FAILURE_CLASS_KEY,
     NG_NO_PERSIST_KEY,
@@ -1173,6 +1173,8 @@ def _run_verification_payloads(
                             )
                         raise
                     result = await get_response_json(res)
+                    if not isinstance(result, dict):
+                        raise ConfigError("The verifier must return a JSON object.")
                     # As collection saves a dispatch reply's report: failures this /verify observed, such as a judge attempt
                     # a retry recovered from, are kept beside the result; a failed result keeps its own failure_id.
                     report = FailureHeader.decode(getattr(res, "headers", None))
@@ -1402,6 +1404,12 @@ async def _call_aggregate_metrics(
         if metrics_to_log.keys() & exported.keys():
             raise ConfigError("Ambiguous exported metric names across agents and resources servers.")
         metrics_to_log.update(exported)
+    if any(count > 1 for count in counts.values()) and any(exporter.name == "mlflow" for exporter in get_exporters()):
+        # MLflow normalizes paths and shortens long names. A new split prefix can
+        # therefore alias a different metric even when the raw names are distinct.
+        canonical = {_canonical_mlflow_key(key) for key in metrics_to_log}
+        if len(canonical) != len(metrics_to_log):
+            raise ConfigError("Split verifier metrics have ambiguous names after MLflow normalization.")
     export_metrics(metrics_to_log)
 
     # Write single file with all agents
