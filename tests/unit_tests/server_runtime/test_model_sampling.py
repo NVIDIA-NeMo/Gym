@@ -34,6 +34,7 @@ from nemo_gym.config.config_types import TOKEN_CAPTURE_PATH_SEGMENT, BaseServerC
 from nemo_gym.core.model_call_sampling import (
     MODEL_SAMPLING_NULL,
     ModelCallSampling,
+    current_endpoint_key,
     current_model_sampling_segment,
     encode_model_sampling,
     model_sampling_path_segment,
@@ -263,6 +264,30 @@ def test_the_segment_is_read_after_an_agent_instance_name():
     assert response.status_code == 200, response.text
     assert response.json()["path"] == "/ng-rollout/r-a1/ng-agent-instance/judge/v1/responses"
     assert response.json()["body"] == {"temperature": 0.0, "top_p": 0.8, "max_output_tokens": 73}
+
+
+def test_an_endpoint_key_stays_out_of_the_request_and_is_current_for_its_call():
+    app = FastAPI()
+
+    async def echo(request: Request) -> dict:
+        return {"body": await request.json(), "endpoint_key": current_endpoint_key()}
+
+    app.add_api_route("/v1/chat/completions", echo, methods=["POST"])
+    app.add_middleware(ModelSamplingMiddleware)
+    client = TestClient(app)
+    body = {"messages": [], "max_tokens": 5}
+    keyed = ModelCallSampling(temperature=0.0, endpoint_key="prompt-a")
+
+    responses = [
+        client.post(f"{_prefix(sampling)}/v1/chat/completions", json=body)
+        for sampling in (keyed, ModelCallSampling(temperature=0.0), None)
+    ]
+
+    assert [response.json() for response in responses] == [
+        {"body": body | {"temperature": 0.0}, "endpoint_key": "prompt-a"},
+        {"body": body | {"temperature": 0.0}, "endpoint_key": None},
+        {"body": body, "endpoint_key": None},
+    ]
 
 
 @pytest.mark.parametrize("dialect", ["chat/completions", "responses", "messages"])
