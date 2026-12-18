@@ -57,6 +57,7 @@ babyvision_nooa_agent:
       datasets:
       - name: babyvision_opencode_question_only
         type: benchmark
+        taskset: babyvision_opencode_question_only
         jsonl_fpath: benchmarks/babyvision_opencode_question_only/data/babyvision_opencode_question_only_benchmark.jsonl
         prepare_script: benchmarks/babyvision_opencode_question_only/prepare.py
         prepare_dependencies: [pillow]
