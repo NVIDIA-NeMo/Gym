@@ -41,6 +41,10 @@ PAPER_PER_TARGET_TSV = "evals/paper_results/per_target.tsv"
 FLEET_MODEL = "nucleo_casp_fleet"
 POSTCASP_MODEL = "nucleo_post_casp"
 
+# Gym writes its run config with PyYAML, which leaves a bare `9e74:` key unquoted, and OmegaConf reads that back as
+# the float 9e+74. Two targets (9E74, 9E75) look like that, so every task id carries a prefix no number has.
+TASK_ID_PREFIX = "nucleo-"
+
 TASK_FOLDER = Path(__file__).resolve().parents[2] / "environments" / "nucleo"
 DEFAULT_OUTPUT = TASK_FOLDER / "tasks.jsonl"
 DEFAULT_DATASET_TOML = TASK_FOLDER / "dataset.toml"
@@ -92,8 +96,8 @@ def build_rows(nucleo: Path) -> list[dict]:
     rows = []
     for target_row in read_tsv(nucleo / TARGETS_TSV):
         label = target_row["target"]
-        task_id = label.lower()
-        reference = references.get(task_id)
+        key = label.lower()
+        reference = references.get(key)
         if reference is None:
             raise PrepareError(f"{label}: no row in the evaluation target tables")
         if not reference.get("reference"):
@@ -107,13 +111,13 @@ def build_rows(nucleo: Path) -> list[dict]:
                 f"{label}: {reference['reference']} has sha256 {digest}, the target table pins "
                 f"{reference['reference_sha256']}"
             )
-        fleet = paper.get((FLEET_MODEL, task_id))
-        postcasp = paper.get((POSTCASP_MODEL, task_id))
+        fleet = paper.get((FLEET_MODEL, key))
+        postcasp = paper.get((POSTCASP_MODEL, key))
         if fleet is None or postcasp is None:
             raise PrepareError(f"{label}: no published {FLEET_MODEL} / {POSTCASP_MODEL} row in {PAPER_PER_TARGET_TSV}")
         rows.append(
             {
-                "task_id": task_id,
+                "task_id": f"{TASK_ID_PREFIX}{key}",
                 "task_data": {
                     "target": label,
                     "cutoff": target_row["cutoff"],

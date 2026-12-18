@@ -9,6 +9,8 @@ import tomllib
 from pathlib import Path
 
 import pytest
+import yaml
+from omegaconf import OmegaConf
 
 from benchmarks.nucleo import prepare_tasks
 from nemo_gym.data.tasks.harbor.parameterized import read_rows
@@ -37,7 +39,18 @@ def test_table_is_the_32_public_targets():
     assert (cells.count("external"), cells.count("internal")) == (27, 5)
     assert [row.task_id for row in rows] == sorted(row.task_id for row in rows)
     for row in rows:
-        assert row.task_id == row.task_data["target"].lower()
+        assert row.task_id == prepare_tasks.TASK_ID_PREFIX + row.task_data["target"].lower()
+
+
+def test_task_ids_survive_the_yaml_round_trip_gym_puts_its_run_config_through():
+    # Gym writes the run config with PyYAML and the servers read it with OmegaConf. They disagree about a bare key
+    # such as `9e74`, which OmegaConf reads as the float 9e+74, so a plain lowercase PDB id breaks two targets.
+    ids = [row.task_id for row in read_rows(NUCLEO_DIR)]
+    document = yaml.safe_dump({task_id: "digest" for task_id in ids})
+    assert list(OmegaConf.create(document)) == ids
+    assert list(OmegaConf.create(yaml.safe_dump({"9e74": "digest"}))) != ["9e74"], (
+        "the hazard this test guards is gone"
+    )
 
 
 def test_every_row_pins_the_same_nucleo_commit():
@@ -146,7 +159,10 @@ def _make_nucleo(root: Path, *, targets=("T2", "T1")) -> dict[str, str]:
 def test_build_rows_joins_the_tables_and_sorts_by_task_id(tmp_path):
     digests = _make_nucleo(tmp_path)
     rows = prepare_tasks.build_rows(tmp_path)
-    assert [row["task_id"] for row in rows] == ["t1", "t2"]
+    assert [row["task_id"] for row in rows] == [
+        f"{prepare_tasks.TASK_ID_PREFIX}t1",
+        f"{prepare_tasks.TASK_ID_PREFIX}t2",
+    ]
     data = rows[0]["task_data"]
     assert data == {
         "target": "T1",
@@ -302,5 +318,5 @@ def test_main_writes_the_rows_and_the_tables_together(tmp_path):
     )  # fmt: skip
     assert code == 0
     tables = tomllib.loads(dataset_toml.read_text())["gym"]["tasks"]
-    assert sorted(tables) == ["t1", "t2"]
-    assert tables["t2"]["verifier"]["env"]["NUCLEO_REFERENCE_SHA256"] == digests["T2"]
+    assert sorted(tables) == ["nucleo-t1", "nucleo-t2"]
+    assert tables["nucleo-t2"]["verifier"]["env"]["NUCLEO_REFERENCE_SHA256"] == digests["T2"]

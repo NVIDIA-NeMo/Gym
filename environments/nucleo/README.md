@@ -122,7 +122,7 @@ builds each image once on first use (the agent image takes a few hours and about
 
 ```bash
 # One target first: the oracle ships the reference as the bundle; the reward must be 1.
-gym dataset validate environments/nucleo --sandbox docker --only-tasks 9e9q
+gym dataset validate environments/nucleo --sandbox docker --only-tasks nucleo-9e9q
 # All 32 (leave out any that cannot reach 1 with --exclude-tasks and list them above).
 gym dataset validate environments/nucleo --sandbox docker
 
@@ -142,35 +142,35 @@ python benchmarks/nucleo/prepare_tasks.py --nucleo /path/to/nucleo
 
 | Task | Target | Cell | Cutoff | Fleet TM | Fleet lDDT | Post-CASP TM | Post-CASP lDDT |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `23vw` | 23VW | external | 2025-06-30 | 0.589 | 0.783 | 0.750 | 0.812 |
-| `9cfn` | 9CFN | external | 2025-06-30 | 0.434 | 0.654 | 0.403 | 0.618 |
-| `9e74` | 9E74 | external | 2025-06-30 | 0.838 | 0.853 | 0.919 | 0.883 |
-| `9e75` | 9E75 | external | 2025-06-30 | 0.834 | 0.796 | 0.830 | 0.842 |
-| `9e9q` | 9E9Q | external | 2025-06-30 | 0.597 | 0.768 | 0.611 | 0.740 |
-| `9ebp` | 9EBP | external | 2025-06-30 | 0.541 | 0.814 | 0.566 | 0.830 |
-| `9g4j` | 9G4J | external | 2025-06-30 | 0.799 | 0.851 | 0.802 | 0.855 |
-| `9g4p` | 9G4P | external | 2025-06-30 | 0.455 | 0.656 | 0.496 | 0.687 |
-| `9g4qmono` | 9G4QMONO | external | 2025-06-30 | 0.550 | 0.699 | 0.540 | 0.779 |
-| `9g4r` | 9G4R | external | 2025-06-30 | 0.432 | 0.690 | 0.612 | 0.791 |
-| `9hrdmono` | 9HRDMONO | external | 2025-06-30 | 0.411 | 0.732 | 0.465 | 0.681 |
-| `9jfo` | 9JFO | external | 2025-06-30 | 0.310 | 0.594 | 0.667 | 0.705 |
-| `9k2z` | 9K2Z | external | 2025-06-30 | 0.625 | 0.642 | 0.674 | 0.678 |
-| `9k9g` | 9K9G | external | 2025-06-30 | 0.658 | 0.720 | 0.609 | 0.701 |
-| `9k9j` | 9K9J | external | 2025-06-30 | 0.865 | 0.737 | 0.854 | 0.763 |
-| `9kgg` | 9KGG | external | 2025-06-30 | 0.901 | 0.782 | 0.920 | 0.793 |
-| `9lec` | 9LEC | external | 2025-06-30 | 0.340 | 0.642 | 0.756 | 0.747 |
-| `9lel` | 9LEL | external | 2025-06-30 | 0.357 | 0.627 | 0.647 | 0.720 |
-| `9liq` | 9LIQ | external | 2025-06-30 | 0.906 | 0.887 | 0.919 | 0.871 |
-| `9m6cmono` | 9M6CMONO | external | 2025-06-30 | 0.518 | 0.837 | 0.665 | 0.904 |
-| `9m6dmono` | 9M6DMONO | external | 2025-06-30 | 0.475 | 0.657 | 0.583 | 0.817 |
-| `9na1` | 9NA1 | external | 2025-06-30 | 0.725 | 0.868 | 0.783 | 0.870 |
-| `9nam` | 9NAM | external | 2025-06-30 | 0.631 | 0.815 | 0.526 | 0.794 |
-| `9nbh` | 9NBH | external | 2025-06-30 | 0.463 | 0.710 | 0.234 | 0.680 |
-| `9nln` | 9NLN | external | 2025-06-30 | 0.567 | 0.760 | 0.493 | 0.817 |
-| `9rvp` | 9RVP | external | 2025-06-30 | 0.419 | 0.682 | 0.395 | 0.675 |
-| `9y4j` | 9Y4J | external | 2025-06-30 | 0.542 | 0.953 | 0.624 | 0.924 |
-| `mol11bamhidimer` | MOL11BAMHIDIMER | internal | 2026-04-29 | 0.274 | 0.541 | 0.268 | 0.488 |
-| `mol13` | MOL13 | internal | 2026-04-28 | 0.275 | 0.531 | 0.255 | 0.534 |
-| `mol14` | MOL14 | internal | 2026-04-29 | 0.321 | 0.537 | 0.444 | 0.612 |
-| `mol9` | MOL9 | internal | 2026-04-30 | 0.371 | 0.595 | 0.464 | 0.714 |
-| `tc19z` | TC19Z | internal | 2026-07-27 | 0.488 | 0.628 | 0.462 | 0.617 |
+| `nucleo-23vw` | 23VW | external | 2025-06-30 | 0.589 | 0.783 | 0.750 | 0.812 |
+| `nucleo-9cfn` | 9CFN | external | 2025-06-30 | 0.434 | 0.654 | 0.403 | 0.618 |
+| `nucleo-9e74` | 9E74 | external | 2025-06-30 | 0.838 | 0.853 | 0.919 | 0.883 |
+| `nucleo-9e75` | 9E75 | external | 2025-06-30 | 0.834 | 0.796 | 0.830 | 0.842 |
+| `nucleo-9e9q` | 9E9Q | external | 2025-06-30 | 0.597 | 0.768 | 0.611 | 0.740 |
+| `nucleo-9ebp` | 9EBP | external | 2025-06-30 | 0.541 | 0.814 | 0.566 | 0.830 |
+| `nucleo-9g4j` | 9G4J | external | 2025-06-30 | 0.799 | 0.851 | 0.802 | 0.855 |
+| `nucleo-9g4p` | 9G4P | external | 2025-06-30 | 0.455 | 0.656 | 0.496 | 0.687 |
+| `nucleo-9g4qmono` | 9G4QMONO | external | 2025-06-30 | 0.550 | 0.699 | 0.540 | 0.779 |
+| `nucleo-9g4r` | 9G4R | external | 2025-06-30 | 0.432 | 0.690 | 0.612 | 0.791 |
+| `nucleo-9hrdmono` | 9HRDMONO | external | 2025-06-30 | 0.411 | 0.732 | 0.465 | 0.681 |
+| `nucleo-9jfo` | 9JFO | external | 2025-06-30 | 0.310 | 0.594 | 0.667 | 0.705 |
+| `nucleo-9k2z` | 9K2Z | external | 2025-06-30 | 0.625 | 0.642 | 0.674 | 0.678 |
+| `nucleo-9k9g` | 9K9G | external | 2025-06-30 | 0.658 | 0.720 | 0.609 | 0.701 |
+| `nucleo-9k9j` | 9K9J | external | 2025-06-30 | 0.865 | 0.737 | 0.854 | 0.763 |
+| `nucleo-9kgg` | 9KGG | external | 2025-06-30 | 0.901 | 0.782 | 0.920 | 0.793 |
+| `nucleo-9lec` | 9LEC | external | 2025-06-30 | 0.340 | 0.642 | 0.756 | 0.747 |
+| `nucleo-9lel` | 9LEL | external | 2025-06-30 | 0.357 | 0.627 | 0.647 | 0.720 |
+| `nucleo-9liq` | 9LIQ | external | 2025-06-30 | 0.906 | 0.887 | 0.919 | 0.871 |
+| `nucleo-9m6cmono` | 9M6CMONO | external | 2025-06-30 | 0.518 | 0.837 | 0.665 | 0.904 |
+| `nucleo-9m6dmono` | 9M6DMONO | external | 2025-06-30 | 0.475 | 0.657 | 0.583 | 0.817 |
+| `nucleo-9na1` | 9NA1 | external | 2025-06-30 | 0.725 | 0.868 | 0.783 | 0.870 |
+| `nucleo-9nam` | 9NAM | external | 2025-06-30 | 0.631 | 0.815 | 0.526 | 0.794 |
+| `nucleo-9nbh` | 9NBH | external | 2025-06-30 | 0.463 | 0.710 | 0.234 | 0.680 |
+| `nucleo-9nln` | 9NLN | external | 2025-06-30 | 0.567 | 0.760 | 0.493 | 0.817 |
+| `nucleo-9rvp` | 9RVP | external | 2025-06-30 | 0.419 | 0.682 | 0.395 | 0.675 |
+| `nucleo-9y4j` | 9Y4J | external | 2025-06-30 | 0.542 | 0.953 | 0.624 | 0.924 |
+| `nucleo-mol11bamhidimer` | MOL11BAMHIDIMER | internal | 2026-04-29 | 0.274 | 0.541 | 0.268 | 0.488 |
+| `nucleo-mol13` | MOL13 | internal | 2026-04-28 | 0.275 | 0.531 | 0.255 | 0.534 |
+| `nucleo-mol14` | MOL14 | internal | 2026-04-29 | 0.321 | 0.537 | 0.444 | 0.612 |
+| `nucleo-mol9` | MOL9 | internal | 2026-04-30 | 0.371 | 0.595 | 0.464 | 0.714 |
+| `nucleo-tc19z` | TC19Z | internal | 2026-07-27 | 0.488 | 0.628 | 0.462 | 0.617 |
