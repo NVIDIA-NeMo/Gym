@@ -25,6 +25,10 @@ An optional `[gym] name` in `dataset.toml` sets the dataset identity in generate
 `name = "terminal_bench_4_1"` in `environments/harbor/terminal_bench_4/dataset.toml`. It changes no task routing,
 output directory or executable task digest. Without it, catalog entries use their taskset name.
 
+The `harbor_task` sandbox label and some environment server logs use the task folder name.
+For example, in Terminal-Bench 2.1 a log can show `fix-git` while the result records
+`terminal-bench/fix-git` in `_ng_task_id.task_id`.
+
 ## Taskset versions
 
 Record the full taskset after pulling or generating it. This example saves the index beside the
@@ -38,6 +42,11 @@ gym dataset index "$folder" --output "$folder/taskset-index.json"
 gym dataset index "$folder" --output "$folder/taskset-index.json" --check
 ```
 
+The index copies `name` and `version` from `taskset.yaml` into `taskset_id` and `taskset_version`.
+`taskset_id` is the stable catalog name. For example, a run can use `taskset: wordle:train` while
+the index records `wordle`. Use `taskset_id`, `taskset_version` and `task_id` together to look up
+a task because different tasksets can reuse the same task ID.
+
 The index covers every task, including those a run leaves out. You can commit it with an entry when the task
 names and source information are shareable. Keep a retrievable copy of the inputs for rollback.
 
@@ -46,7 +55,7 @@ names and source information are shareable. Keep a retrievable copy of the input
 | The version a result came from | Match `_ng_taskset`, `_ng_taskset_version` and `_ng_dataset_digest` to `taskset_id`, `taskset_version` and `dataset_digest` in the index. |
 | A specific task | Match `_ng_task_id.task_id` in the result to `task_id` in the index. For example, both record `terminal-bench/fix-git`. |
 | A task change | Compare `digest` with the result's `_ng_digest`. It covers applicable dataset settings and shared verifier code. `folder_digest` covers the task files. The index separately lists executable files. |
-| The task folder | `folder` records the folder name when it differs from `task_id`. For a conversion, `original_task_id` records an earlier ID that could not be kept as the folder name. |
+| The task folder | To match a log line, look up `folder` (for example, `fix-git`). If the field is absent, use `task_id`. For a conversion, `original_task_id` records an earlier ID that could not be kept as the folder name. |
 | A Harbor package | `task_id` comes from `[task].name` or the folder name if the table is absent. `task_version` appears only when Harbor declares a version. Use `digest` for content checks. |
 
 Use a new taskset version and regenerate the index when the tasks change. A shared verifier fix can change
