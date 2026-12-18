@@ -6765,6 +6765,7 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
         run_id: str | None = None,
         max_num_tries: Optional[int] = None,
         connect_grace_s: Optional[float] = None,
+        looping_assessor: LoopingAssessor | None = None,
     ) -> _RowResultIterator:
         """Yield ``(row, completed_dict | RolloutFailureRecord)`` in completion order.
 
@@ -6781,6 +6782,9 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
         ``/run`` whose every connection was refused (so it was never delivered) keeps being resent; ``gym eval run``
         uses 2 and ``dispatch_connect_grace_s``. With a bound, the failure record's ``delivery`` can say ``not_sent``.
 
+        With a caller-owned ``looping_assessor``, the returned row carries ``is_looping``. This keeps the
+        assessment of a saved response available even when the result is a judge failure record.
+
         On early stopping, await the iterator's ``aclose()`` to cancel and join unfinished
         client tasks, or ``aclose_and_drain()`` to also retrieve settled, unconsumed outcomes.
         Both have the same server/agent cleanup limitations documented by ``run_examples``.
@@ -6792,6 +6796,9 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                 raise ValueError("run_outcomes requires rollout ids; call preprocess_examples first.")
             logical_rollout_id(row)  # Enforce the shared EpisodeId rules before any HTTP dispatch.
 
+        async def keep_assessment(completed: _CompletedRollout) -> None:
+            completed.row["is_looping"] = completed.is_looping
+
         return _RowResultIterator(
             self._run_examples_with_metadata(
                 examples,
@@ -6800,7 +6807,9 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                 typed_outcomes=True,
                 _max_num_tries=max_num_tries,
                 _connect_grace_s=connect_grace_s,
+                looping_assessor=looping_assessor,
             ),
+            enrich=keep_assessment if looping_assessor is not None else None,
         )
 
     def run_examples(
