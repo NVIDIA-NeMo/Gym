@@ -35,6 +35,7 @@ if TYPE_CHECKING:
         DIGEST_KEY,
         content_hash,
         context_digest,
+        dockerignore,
         is_ignored,
     )
     from nemo_gym.data.tasks.harbor.dockerfile import (
@@ -135,6 +136,7 @@ _PUBLIC_API = {
     "content_hash": "digest",
     "context_digest": "digest",
     "discover_tasks": "task",
+    "dockerignore": "digest",
     "is_ignored": "digest",
     "load_compose_document": "image_configs",
     "load_task": "task",

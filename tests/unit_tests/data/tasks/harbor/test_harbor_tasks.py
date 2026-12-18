@@ -21,7 +21,7 @@ import nemo_gym.data.tasks.harbor.manifest as manifest_module
 import nemo_gym.data.tasks.harbor.materialize as materialize_module
 import nemo_gym.data.tasks.harbor.prepare_builds as prepare_builds
 from nemo_gym.data.task_data import TaskDataValidator, load_task_data_schema
-from nemo_gym.data.tasks.harbor.digest import DIGEST_KEY, content_hash, context_digest
+from nemo_gym.data.tasks.harbor.digest import DIGEST_KEY, content_hash, context_digest, dockerignore
 from nemo_gym.data.tasks.harbor.dockerfile import (
     DEFAULT_PATH,
     RECORD_VERSION,
@@ -613,19 +613,45 @@ class TestLoadTask:
         with pytest.raises(HarborTaskError, match="'x.pyc' is a name the task digest skips"):
             load_task(folder)
 
-    def test_overlay_copy_with_a_dockerignore_needs_a_build(self, tmp_path):
+    @pytest.mark.parametrize(
+        "dockerignore",
+        ["__pycache__/\n*.pyc\n.DS_Store\n", "Dockerfile\n.dockerignore\n", "*\n!Dockerfile\n!docs/\n!docs/**\n"],
+    )
+    def test_overlay_copy_takes_a_dockerignore_that_keeps_the_sources(self, tmp_path, dockerignore):
         (tmp_path / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
-        folder = self.write_copy_task(tmp_path, dockerignore="*.pyc\n")
-        with pytest.raises(HarborTaskError, match=r"needs a build \(COPY with a .dockerignore"):
+        assert load_task(self.write_copy_task(tmp_path, dockerignore=dockerignore)).overlay
+
+    def test_overlay_copy_of_a_source_the_dockerignore_leaves_out_needs_a_build(self, tmp_path):
+        """docker build would not find it, so the overlay must not upload it either."""
+        (tmp_path / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
+        folder = self.write_copy_task(tmp_path, dockerignore="*\n!Dockerfile\n")
+        with pytest.raises(HarborTaskError, match="'docs' is left out by .dockerignore"):
             load_task(folder)
+
+    @pytest.mark.parametrize(
+        ("lines", "left_out", "kept"),
+        [
+            ("*.pyc\n__pycache__/\n", ["m.pyc", "__pycache__/x"], ["a/m.pyc", "a/__pycache__/x"]),
+            ("**/.git\n# note\n\n", [".git/config", "a/.git"], ["a/git"]),
+            ("*\n!input/\n!input/**\n", ["notes.txt", ".dockerignore"], ["input", "input/a/b.csv"]),
+            ("docs\n!docs/keep.txt\n", ["docs/x.txt", "docs"], ["docs/keep.txt", "documents"]),
+            ("/data/?.csv\n", ["data/a.csv"], ["data/ab.csv", "x/data/a.csv"]),
+        ],
+    )
+    def test_dockerignore_reads_patterns_as_docker_does(self, tmp_path, lines, left_out, kept):
+        """Patterns are anchored at the context root, `*` stays in one part, `**` spans parts, a folder's match
+        covers what is under it, and the last matching line wins."""
+        (tmp_path / ".dockerignore").write_text(lines)
+        ignored = dockerignore(tmp_path)
+        assert [ignored(path) for path in left_out + kept] == [True] * len(left_out) + [False] * len(kept)
 
     def test_a_copy_the_overlay_cannot_reproduce_runs_the_recorded_build(self, tmp_path):
         """Prepare plans such a context as a build (`needs_build` asks the same check); its record then wins."""
         from nemo_gym.data.tasks.harbor.digest import context_digest
 
         (tmp_path / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
-        folder = self.write_copy_task(tmp_path, dockerignore="docs/secret.txt\n")
-        with pytest.raises(HarborTaskError, match=r"needs a build \(COPY with a .dockerignore"):
+        folder = self.write_copy_task(tmp_path, dockerignore="docs\n")
+        with pytest.raises(HarborTaskError, match="left out by .dockerignore"):
             load_task(folder)
         built = "registry.example/ds-t:abc"
         (tmp_path / BUILT_IMAGES_FILE).write_text(

@@ -208,6 +208,8 @@ class TestOverlay:
         (environment / "documents" / "__pycache__").mkdir(parents=True)
         (environment / "documents" / "hello.txt").write_text("hello\n")
         (environment / "documents" / "__pycache__" / "x.pyc").write_bytes(b"\x00")
+        (environment / "documents" / "draft.txt").write_text("draft\n")
+        (environment / ".dockerignore").write_text("**/draft.txt\n")
         (environment / "note.txt").write_text("note\n")
         (folder / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
         dockerfile = (
@@ -223,7 +225,7 @@ class TestOverlay:
 
         assert response.failure is None, response.failure
         directory, single = sandbox.uploaded_archives[0], sandbox.uploads[1]
-        # The directory travels as an archive of its contents, without what the task digest skips.
+        # The directory travels as an archive of its contents, without what the task digest or .dockerignore skips.
         with tarfile.open(fileobj=io.BytesIO(directory)) as tar:
             assert sorted(m.name.removeprefix("./") for m in tar.getmembers() if m.isfile()) == ["hello.txt"]
         # The file goes where the line says (it names a directory), and only after the RUN line before it.

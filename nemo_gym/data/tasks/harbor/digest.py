@@ -25,8 +25,10 @@ part, for the task left out of a shared build.
 import fnmatch
 import hashlib
 import os
+import posixpath
+import re
 import stat
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from nemo_gym.data.tasks.harbor.harbor_compat import environment_content_hash
@@ -49,6 +51,60 @@ def is_ignored(relative: str) -> bool:
     editor leftovers and byte-code caches, matched on any path component."""
     parts = relative.split("/")
     return any(fnmatch.fnmatch(part, pattern) for part in parts for pattern in _IGNORED)
+
+
+def _glob_regex(pattern: str) -> str:
+    """A ``.dockerignore`` pattern as a regex, as Docker reads it: ``*`` and ``?`` stay within one path part,
+    ``**`` spans parts, ``[...]`` is a class and ``\\`` escapes the next character."""
+    out, i = "", 0
+    while i < len(pattern):
+        char = pattern[i]
+        if pattern.startswith("**/", i):
+            out, i = out + "(.*/)?", i + 3
+            continue
+        if pattern.startswith("**", i):
+            out, i = out + ".*", i + 2
+            continue
+        if char == "*":
+            out += "[^/]*"
+        elif char == "?":
+            out += "[^/]"
+        elif char == "\\" and i + 1 < len(pattern):
+            i += 1
+            out += re.escape(pattern[i])
+        elif char == "[" and "]" in pattern[i + 1 :]:
+            end = pattern.index("]", i + 1)
+            out, i = out + pattern[i : end + 1], end
+        else:
+            out += re.escape(char)
+        i += 1
+    return out
+
+
+def dockerignore(context: Path) -> Callable[[str], bool]:
+    """Whether ``docker build`` leaves the path (posix, relative to the build context) out of the context, by the
+    context's ``.dockerignore``: the last line that matches the path or a folder above it decides, and a ``!`` line
+    puts it back. Without the file nothing is left out."""
+    rules: list[tuple[bool, re.Pattern[str]]] = []
+    file = context / ".dockerignore"
+    for line in file.read_text().splitlines() if file.is_file() else ():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        keep = line.startswith("!")
+        pattern = posixpath.normpath(line.removeprefix("!").strip()).lstrip("/")
+        rules.append((keep, re.compile(_glob_regex(pattern))))
+
+    def ignored(relative: str) -> bool:
+        parts = posixpath.normpath(relative).split("/")
+        paths = ["/".join(parts[: n + 1]) for n in range(len(parts))]
+        left_out = False
+        for keep, rule in rules:
+            if any(rule.fullmatch(path) for path in paths):
+                left_out = not keep
+        return left_out
+
+    return ignored
 
 
 def is_covered(relative: str) -> bool:

@@ -114,7 +114,7 @@ the host has no build tool that can run the Dockerfile's `RUN` lines for the san
 
 **Fix.** Set `overlay_copy = true` in the dataset's `[gym]` table: the seed uploads each `COPY` source from
 `environment/` at its place among the `RUN` lines, and nothing is built. A flag, wildcard, URL, exec form or heredoc
-in the `COPY`, a source that is missing, a link or a name the task digest skips, or a `.dockerignore` in `environment/`
+in the `COPY`, a source that is missing, a link, a name the task digest skips or one that `.dockerignore` leaves out
 still needs a build. See [Dockerfile modes](/main/data/task-folders/task-folder-format#dockerfile-modes).
 
 ## Builds without a repository

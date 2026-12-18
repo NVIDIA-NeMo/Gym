@@ -98,7 +98,7 @@ class TestPlan:
         (tmp_path / "docs").mkdir()
         (tmp_path / "docs" / "a.txt").write_text("a\n")
         assert not needs_build(text, records, copy_context=tmp_path)
-        (tmp_path / ".dockerignore").write_text("docs/secret.txt\n")
+        (tmp_path / ".dockerignore").write_text("docs\n")
         assert needs_build(text, records, copy_context=tmp_path)
         # Without overlay_copy a COPY is a build whatever the context holds.
         assert needs_build(text, records)

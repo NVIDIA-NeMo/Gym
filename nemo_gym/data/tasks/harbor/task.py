@@ -19,7 +19,7 @@ from nemo_gym.data.tasks.harbor.dataset_config import (
     apply_dataset_config,
     read_dataset_config,
 )
-from nemo_gym.data.tasks.harbor.digest import content_hash, context_digest, is_ignored
+from nemo_gym.data.tasks.harbor.digest import content_hash, context_digest, dockerignore, is_ignored
 from nemo_gym.data.tasks.harbor.dockerfile import (
     BaseImageConfig,
     DockerfileNeedsBuild,
@@ -359,16 +359,16 @@ def _build_required(dockerfile: Path, reason: Exception, root: Path) -> HarborTa
 
 def copy_sources_need_build(context: Path, overlay: tuple[OverlayRun | OverlayCopy, ...]) -> str | None:
     """Why the overlay cannot reproduce the ``COPY`` lines, or ``None``. The loader and the build planner both ask."""
-    copies = [step for step in overlay if isinstance(step, OverlayCopy)]
-    if copies and (context / ".dockerignore").exists():
-        return "COPY with a .dockerignore"
-    for step in copies:
+    ignored = dockerignore(context)
+    for step in (step for step in overlay if isinstance(step, OverlayCopy)):
         for source in step.sources:
             path = context / source
             if path.is_symlink() or not path.exists():
                 return f"{step.command}: {source!r} is missing or a link"
             if is_ignored(source):
                 return f"{step.command}: {source!r} is a name the task digest skips"
+            if source != "." and ignored(source):
+                return f"{step.command}: {source!r} is left out by .dockerignore"
     return None
 
 

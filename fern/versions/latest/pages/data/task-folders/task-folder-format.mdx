@@ -162,9 +162,10 @@ Prepare puts each distinct `environment/Dockerfile` in one of three modes.
 
 With `overlay_copy`, a `COPY` takes literal sources inside `environment/` (no flag, wildcard, URL, exec form or
 heredoc) and the Dockerfile still needs a build when it has other build-only instructions. A source must exist, not
-be a link and not be a name the task digest skips, and `environment/` must have no `.dockerignore`. Otherwise
+be a link, not be a name the task digest skips and not be left out by `environment/.dockerignore`. Otherwise
 prepare plans the Dockerfile as a build, and the task runs the image it records. The seed runs under the task's network policy, as
-every overlay line does. Files arrive owned by root, as in a build, and a single file keeps its mode. The upload
+every overlay line does. Files arrive owned by root, as in a build, a single file keeps its mode, and what `.dockerignore` leaves out of the
+context is not uploaded. The upload
 counts against `build_timeout_sec`, and a `COPY` that fails in the sandbox fails the seed as a failing `RUN` line
 does.
 

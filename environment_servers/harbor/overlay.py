@@ -26,7 +26,7 @@ from environment_servers.harbor.users import (
     _is_root,
     _user_group,
 )
-from nemo_gym.data.tasks.harbor import HarborTask, OverlayCopy, OverlayRun, is_ignored
+from nemo_gym.data.tasks.harbor import HarborTask, OverlayCopy, OverlayRun, dockerignore, is_ignored
 from nemo_gym.sandbox import AsyncSandbox, SandboxExecResult, SandboxTransferError, upload_dir
 
 
@@ -188,6 +188,7 @@ class HarborOverlayMixin:
             """Upload each source within the build budget. A failed transfer is terminal like a failed RUN line;
             a provider outage raises its own (retryable) error."""
             context = task.path / "environment"
+            left_out = dockerignore(context)
             for source in step.sources:
                 local = context / source
                 remaining = deadline - loop.time()
@@ -196,7 +197,7 @@ class HarborOverlayMixin:
                 bound = asyncio.timeout(remaining)
                 try:
                     async with bound:
-                        await copy_source(step, source, local, label, remaining)
+                        await copy_source(step, source, local, label, remaining, left_out)
                 except TimeoutError as exc:
                     if not bound.expired():
                         raise  # the provider's own timeout, not the build budget
@@ -204,9 +205,15 @@ class HarborOverlayMixin:
                 except SandboxTransferError as exc:
                     raise HarborOverlayError(f"{label}: {exc}") from exc
 
-        async def copy_source(step: OverlayCopy, source: str, local: Path, label: str, remaining: float) -> None:
+        async def copy_source(
+            step: OverlayCopy, source: str, local: Path, label: str, remaining: float, left_out
+        ) -> None:
             if local.is_dir():
-                await upload_dir(sandbox, local, step.destination, timeout_s=remaining, ignore=is_ignored)
+                # What docker build would leave out of the context: the .dockerignore and what the digest skips.
+                def ignore(relative: str) -> bool:
+                    return is_ignored(relative) or left_out(posixpath.join(source, relative))
+
+                await upload_dir(sandbox, local, step.destination, timeout_s=remaining, ignore=ignore)
                 return
             target = await as_root(overlay_copy_target_command(step, source), label, "destination")
             path = (target.stdout or "").strip().splitlines()[-1]
