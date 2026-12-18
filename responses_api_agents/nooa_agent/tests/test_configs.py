@@ -197,3 +197,45 @@ async def test_the_worker_starts_a_rollout_with_the_settings_an_atom_config_ship
     violations = episode.runtime.get("benchmark_policy_violations") or ""
     assert "configuration_invalid" not in violations, (episode.stop_reason, episode.error, violations)
     assert log, f"the worker made no model request: {episode.stop_reason}: {episode.error}"
+
+
+async def test_a_model_that_only_replies_in_text_is_graded_as_an_unfinished_attempt(tmp_path, monkeypatch):
+    """Through NOOA's own worker: Atom gives up on a model that keeps replying in plain text without a tool
+    call. That is the model's result on the task, so Gym grades what the sandbox holds, as the earlier agent
+    did. It is not a broken run to be run again."""
+    pytest.importorskip("nooa_atom")
+    import json
+
+    from nooa_bench.gym_worker import run_payload
+
+    from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, OutcomeAction, agent_outcome_policy
+    from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
+    from responses_api_agents.nooa_agent.app import NOOAAgent, NOOASession
+    from responses_api_agents.nooa_agent.tests.test_app import _seed_request
+    from responses_api_agents.nooa_agent.tests.test_budget_stop import QUIET_TRACING, _serve
+
+    path = "responses_api_agents/nooa_agent/configs/nooa_atom_agent.yaml"
+    paths = next(paths for paths in CONFIGS if paths[-1] == path)
+    (block,) = [block for block in _agent_blocks(paths).values() if block["agent"] == "nooa_atom.gym:AtomHarness"]
+    for key, value in QUIET_TRACING.items():
+        monkeypatch.setenv(key, value)
+    agent = NOOAAgent.model_construct(
+        config=NOOAAgentConfig(**{"name": "agent", "host": "localhost", "port": 8001, **block})
+    )
+    log: list[dict] = []
+    server, task, port = await _serve(_scripted_model(log))
+    body = NeMoGymResponseCreateParamsNonStreaming(input="task")
+    try:
+        state = NOOASession(request=_seed_request(), workdir=str(tmp_path))
+        payload = agent._payload(state, "Do the task.", f"http://127.0.0.1:{port}/ng-rollout/r1/v1", body)
+        episode = await run_payload(payload, tmp_path / "result.json", handle_sigterm=False, allow_local_shell=True)
+    finally:
+        server.should_exit = True
+        await task
+    assert episode.stop_reason == "text_only_limit_exceeded", (episode.stop_reason, episode.error)
+    # The worker applied the model call settings this agent sent.
+    assert episode.runtime["model_call"].endswith("retries=0")
+    response = agent._response(episode, body, "r1")
+    assert response.status == "incomplete" and response.error is None
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": "agent_limit"}
+    assert agent_outcome_policy(response) is OutcomeAction.VERIFY
