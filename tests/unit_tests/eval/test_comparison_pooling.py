@@ -187,6 +187,9 @@ def test_default_agents_must_be_common_to_every_constituent(tmp_path):
     )
     assert [comparison.baseline_agent for comparison in result.comparisons] == ["agent"]
     assert result.skipped_agents == {"baseline": ["first_only"], "candidate[0]": ["candidate_only"]}
+    warnings = [line for line in summary_lines(result, []) if line.startswith("Warning: ")]
+    assert warnings == [f"Warning: {warning}" for warning in result.warnings]
+    assert len(warnings) == 2
 
 
 def test_per_source_agent_choices_and_aggregate_overrides_are_honored(tmp_path):
@@ -215,6 +218,8 @@ def test_per_source_agent_choices_and_aggregate_overrides_are_honored(tmp_path):
     assert row.candidates[0].value == pytest.approx(0.65)
     assert result.comparisons[0].baseline_agent == "base_a, base_b"
     assert result.comparisons[0].candidate_agents == ["cand_a, cand_b"]
+    label = "Note (candidate agent 'cand_a, cand_b', baseline agent 'base_a, base_b')"
+    assert f"{label}: {result.comparisons[0].notes[0]}" in summary_lines(result, [])
     assert [source.selected_agents for source in result.baseline.sources] == [["base_a"], ["base_b"]]
     assert [source.selected_agents for source in result.candidates[0].sources] == [["cand_a"], ["cand_b"]]
     assert [str(source.aggregate_metrics_fpath) for source in result.baseline.sources] == baseline_overrides

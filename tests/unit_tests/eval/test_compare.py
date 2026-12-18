@@ -38,7 +38,7 @@ from nemo_gym.eval.comparison.loading import (
 )
 from nemo_gym.eval.comparison.report import render_key_metrics_tables, render_markdown, summary_lines, write_reports
 from nemo_gym.eval.comparison.runner import build_comparison_result, resolve_output_dir
-from nemo_gym.eval.comparison.schema import ComparisonConfig
+from nemo_gym.eval.comparison.schema import ComparisonConfig, ComparisonResult
 from nemo_gym.utils.path_utils import aggregate_metrics_path_for
 
 
@@ -1817,6 +1817,18 @@ class TestReportEdgeCases:
         assert "## Agent: `a`" in markdown
         assert "## Agent: `b`" in markdown
 
+    def test_summary_shows_a_run_note_once_after_warnings(self, tmp_path: Path) -> None:
+        class ResultWithRunNotes(ComparisonResult):
+            notes: list[str]
+
+        result = self._result(tmp_path, _entry(), _entry())
+        result.warnings.append("Skipped an agent.")
+        note = "Could not check the judge model."
+        with_notes = ResultWithRunNotes.model_validate({**result.model_dump(), "notes": [note]})
+        expected = list(summary_lines(result, []))
+        expected.insert(expected.index("Warning: Skipped an agent.") + 1, f"Note: {note}")
+        assert summary_lines(with_notes, []) == tuple(expected)
+
     def test_warnings_section_lists_skipped_agents(self, tmp_path):
         baseline = _write_run(
             tmp_path / "warn",
@@ -2303,7 +2315,7 @@ def test_all_candidates_cli_displays_each_delta_under_its_checkpoint(
     from nemo_gym.cli.main import main
 
     def run(name: str, scores: tuple[float, ...], *, extra_metric: bool = False) -> str:
-        entry = _selection_entry(name, scores)
+        entry = _selection_entry(f"policy_{name}", scores)
         entry["key_metrics"] = {"score": mean(scores)}
         if extra_metric:
             entry["agent_metrics"]["steps"] = 4
@@ -2336,7 +2348,7 @@ def test_all_candidates_cli_displays_each_delta_under_its_checkpoint(
     report = orjson.loads((output / "compare_report.json").read_bytes())
     assert [pair["candidate_index"] for pair in report["comparisons"]] == [0, 1]
     assert [item["rollouts_jsonl_fpath"] for item in report["candidates"]] == [low, high]
-    assert "Baseline agent: baseline" in terminal.splitlines()
+    assert "Baseline agent: policy_baseline" in terminal.splitlines()
     first_title = "Candidate 1 (short) vs baseline"
     second_title = "Candidate 2 (long) vs baseline" + (" (selected)" if rank else "")
     first_table, second_table = terminal.split(f"{first_title} — Key metrics")[1].split(
@@ -2344,7 +2356,10 @@ def test_all_candidates_cli_displays_each_delta_under_its_checkpoint(
     )
     assert "-1.0000 (-50.0%)" in first_table
     assert "+3.0000 (+150.0%)" in second_table
-    note = "Note (baseline vs long): 1 metric(s) were reported by only one of the runs."
+    note = (
+        "Note (candidate agent 'policy_long', baseline agent 'policy_baseline'): "
+        "1 metric(s) were reported by only one of the runs."
+    )
     assert terminal.count(note) == 1
     assert terminal.rindex(second_title) < terminal.index(note)
     first, second = markdown.split(f"## {first_title}\n")[1].split(f"## {second_title}\n")
