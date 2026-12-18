@@ -121,6 +121,7 @@ Session install/close timeouts default to 600/60 seconds.
 - `env`: extra env vars for the subprocess (e.g. provider API keys)
 - `openclaw_config`: deep-merged into the generated `openclaw.json` for local calls only.
 - `openclaw_version`: exact OpenClaw release or `"latest"`, resolved once at Gym startup.
+  A training row requesting `max` reasoning effort requires OpenClaw 2026.9.5 or later.
   Wrapped agents accept the setting under `agent_kwargs`. The concrete version reaches the task installer.
   The host installer honors `OPENCLAW_VERSION` and falls back to `setup_openclaw.DEFAULT_OPENCLAW_VERSION`.
   An already-installed `openclaw` is only

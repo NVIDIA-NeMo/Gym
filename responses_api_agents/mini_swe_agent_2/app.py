@@ -800,6 +800,9 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
         raise NotImplementedError
 
     async def run(self, body: MiniSWEAgentRunRequest) -> MiniSWEAgentVerifyResponse:
+        # This custom /run route can use a caller's endpoint without going through Gym's URL builder.
+        if body.model_sampling is not None:
+            self._check_row_reasoning_effort(body.model_sampling.reasoning_effort)
         async with self.sem:
             model_server_name = self.config.model_server.name
             global_config_dict = self.server_client.global_config_dict
