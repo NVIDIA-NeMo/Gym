@@ -10,14 +10,19 @@ from pathlib import Path
 
 import pytest
 import yaml
+from omegaconf import OmegaConf
 
 from nemo_gym.cli.env import _catalog_payload, _inspect_usage
 from nemo_gym.cli.main import main
+from nemo_gym.config.global_config import GlobalConfigDictParser
+from nemo_gym.data.dataset_preparation import TrainDataProcessor, TrainDataProcessorConfig
 from nemo_gym.data.tasks.harbor.dataset_config import TASKSET_FILE
+from nemo_gym.data.tasks.harbor.entries import entry_target
 from nemo_gym.data.tasks.harbor.parameterized import render_template_folder
 from nemo_gym.data.tasks.harbor.prepare import prepare_target, resolve_agent, write_run_configs
 from nemo_gym.data.tasks.harbor.taskset import read_taskset
 from nemo_gym.environment.registry import RegistryError, discover_environment_catalog
+from nemo_gym.environment.taskset import create_taskset
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -163,7 +168,8 @@ def test_check_source_without_downloading_tasks(tmp_path: Path) -> None:
         read_taskset(folder)
 
 
-def test_list_during_and_after_conversion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("absolute", [False, True])
+def test_list_during_and_after_conversion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, absolute: bool) -> None:
     name = "terminal_bench_2_1"
     entry = tmp_path / "environments/harbor" / name
     entry.mkdir(parents=True)
@@ -173,6 +179,10 @@ def test_list_during_and_after_conversion(tmp_path: Path, monkeypatch: pytest.Mo
     benchmark.mkdir(parents=True)
     manifest = benchmark / "manifest.yaml"
     shutil.copyfile(ROOT / "benchmarks" / name / "manifest.yaml", manifest)
+    if absolute:
+        fields = yaml.safe_load(manifest.read_text())
+        fields["harbor_target"] = str(entry.resolve())
+        manifest.write_text(yaml.safe_dump(fields))
     (benchmark / "terminus_2.yaml").write_text("{}")
     monkeypatch.setattr("nemo_gym.environment.registry.component_search_roots", lambda: [tmp_path])
     (both,) = discover_environment_catalog()
@@ -260,3 +270,61 @@ def test_use_matches_kind_and_effective_split(training: Path, kind: str, use: st
     (training / "dataset.toml").write_text(f"[gym]\n{table}\n")
     with pytest.raises(ValueError, match=message):
         read_taskset(training)
+
+
+def test_conversion_preserves_benchmark_overlaps(tmp_path: Path) -> None:
+    source = tmp_path / "manifest.yaml"
+    fields = yaml.safe_load((ROOT / "environments/wordle/manifest.yaml").read_text())
+    fields["overlaps_with"] = ["held_out_wordle"]
+    source.write_text(yaml.safe_dump(fields))
+    (tmp_path / "dataset.toml").write_text('[gym]\ntype = "train"\nlicense = "Apache 2.0"\n')
+    create_taskset(
+        tmp_path,
+        source,
+        version="1.0",
+        data_access="internal",
+        intended_use="training",
+        source_revision="a" * 40,
+    )
+    assert read_taskset(tmp_path).overlaps_with == ["held_out_wordle"]
+
+
+@pytest.mark.parametrize("with_metadata", [True, False])
+def test_catalog_only_lists_the_visible_harbor_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, training: Path, with_metadata: bool
+) -> None:
+    roots = [tmp_path / "custom", tmp_path / "builtin"]
+    for root in roots:
+        folder = shutil.copytree(training, root / "environments/harbor/converted")
+        path = folder / TASKSET_FILE
+        path.write_text(path.read_text().replace("games/wordle", f"suite/{root.name}"))
+    if not with_metadata:
+        (roots[0] / "environments/harbor/converted" / TASKSET_FILE).unlink()
+    monkeypatch.setattr("nemo_gym.environment.registry.component_search_roots", lambda: roots)
+    monkeypatch.setattr("nemo_gym.data.tasks.harbor.entries._roots", lambda: roots)
+    entries = discover_environment_catalog()
+    assert [e.name for e in entries] == (["suite/custom"] if with_metadata else [])
+    for entry in entries:
+        assert entry_target(entry.harbor_target).folder == entry.path.resolve()
+
+
+@pytest.mark.usefixtures("fake_registry")
+def test_nested_taskset_name_survives_collation(tmp_path: Path, training: Path) -> None:
+    folder = shutil.copytree(ROOT / "environments/hello_dataset", tmp_path / "tasks")
+    for filename in ("dataset.toml", TASKSET_FILE):
+        shutil.copyfile(training / filename, folder / filename)
+    prepared = prepare_target(str(folder), output_root=tmp_path / "out")
+    _, paths = write_run_configs(prepared, resolve_agent("harbor_oracle_agent"), sandbox=None, benchmark_run=False)
+    merged = OmegaConf.merge(*(OmegaConf.load(p) for p in paths), {"results_dir": str(tmp_path)})
+    config = GlobalConfigDictParser().parse_no_environment(merged)
+    processor = TrainDataProcessor()
+    settings = TrainDataProcessorConfig(output_dirpath=str(tmp_path / "out"), mode="train_preparation")
+    instances = processor.load_and_validate_server_instance_configs(settings, config)
+    out = tmp_path / "prepared"
+    files = processor._collate_samples_single_type("train", instances * 4, output_dir=out)
+    assert len(set(files)) == len(files) == 4
+    for path in files:
+        assert path.parent == out
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        assert {row["task_id"]["taskset"] for row in rows} == {"games/wordle"}
+        assert {row["task_source"] for row in rows} == {"games/wordle"}

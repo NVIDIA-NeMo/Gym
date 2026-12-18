@@ -40,6 +40,7 @@ class TasksetMetadata(CatalogMetadata):
     domains: list[ListedDomain] | Literal["unknown"]
     licensing: License
     requirements: ManifestRequirements
+    overlaps_with: list[NonEmptyString] | None = Field(default=None, min_length=1)
     primary_metric: NonEmptyString | None = None
     data_access: Literal["public", "internal", "restricted"]
     intended_use: Literal["training", "evaluation", "both"]
