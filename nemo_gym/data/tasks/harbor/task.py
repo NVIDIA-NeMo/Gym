@@ -365,6 +365,10 @@ def copy_sources_need_build(context: Path, overlay: tuple[OverlayRun | OverlayCo
             path = context / source
             if path.is_symlink() or not path.exists():
                 return f"{step.command}: {source!r} is missing or a link"
+            # A linked folder higher up the path would upload files from outside the task; docker build keeps
+            # links inside the context, so such a source goes to a build.
+            if not path.resolve().is_relative_to(context.resolve()):
+                return f"{step.command}: {source!r} leaves the build context through a link"
             if is_ignored(source):
                 return f"{step.command}: {source!r} is a name the task digest skips"
             if source != "." and ignored(source):

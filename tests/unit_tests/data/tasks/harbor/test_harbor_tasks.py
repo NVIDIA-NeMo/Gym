@@ -605,6 +605,20 @@ class TestLoadTask:
         with pytest.raises(HarborTaskError, match="'nope' is missing or a link"):
             load_task(folder)
 
+    @pytest.mark.parametrize("source", ["docs/secret.txt", "docs/sub"])
+    def test_overlay_copy_refuses_a_source_under_a_linked_folder_outside_the_task(self, tmp_path, source):
+        """`environment/docs` links outside the task: uploading `docs/...` would read host files docker build never sees."""
+        folder = self.write_copy_task(tmp_path, f"FROM ubuntu:24.04\nWORKDIR /w\nCOPY {source} /w/x\n")
+        outside = tmp_path / "outside"
+        (outside / "sub").mkdir(parents=True)
+        (outside / "secret.txt").write_text("host secret")
+        (outside / "sub" / "a.txt").write_text("host file")
+        shutil.rmtree(folder / "environment" / "docs", ignore_errors=True)
+        (folder / "environment" / "docs").symlink_to(outside, target_is_directory=True)
+        (tmp_path / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
+        with pytest.raises(HarborTaskError, match=f"'{source}' leaves the build context through a link"):
+            load_task(folder)
+
     def test_overlay_copy_refuses_a_source_the_task_digest_skips(self, tmp_path):
         """Docker would copy `x.pyc`, but the digest skips it, so editing it would not change the task."""
         folder = self.write_copy_task(tmp_path, "FROM ubuntu:24.04\nWORKDIR /w\nCOPY x.pyc /w/\n")
