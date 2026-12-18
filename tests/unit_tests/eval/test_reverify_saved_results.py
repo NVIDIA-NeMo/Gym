@@ -666,6 +666,64 @@ async def test_seeded_aggregation_keeps_collected_and_regraded_answers_together(
     assert exported[0]["agent/mean"] == 0.5
 
 
+@pytest.mark.parametrize("mode", ["fresh", "resume", "append"])
+async def test_plain_file_recovery_ignores_nested_source_for_retained_successes(tmp_path, verifier, monkeypatch, mode):
+    import nemo_gym.eval.rollout_reverification as reverify
+
+    inputs = tmp_path / "inputs.jsonl"
+    output = tmp_path / "rejudged.jsonl"
+    source = tmp_path / "rollouts.jsonl"
+    agent = {"agent_ref": {"name": "agent"}}
+    task = agent | {"task_input": {"task_data": {"task_source": "math"}}}
+    inputs.write_bytes(b"".join(orjson.dumps(ident(i, **task)) + b"\n" for i in range(2)))
+    recorded = agent | {"_ng_environment_server": "semantic_env", "task_source": "math", "response": ANSWER}
+    success = orjson.dumps(ident(0, reward=1.0, **recorded)) + b"\n"
+    source.write_bytes(success)
+    if mode != "fresh":
+        output.write_bytes(success)
+    (tmp_path / "rollouts_failures.jsonl").write_bytes(
+        orjson.dumps(ident(1, _ng_failure_class="judge_failed", **recorded)) + b"\n"
+    )
+    client = reverify.setup_server_client()
+    client.global_config_dict.update(
+        {
+            "math": {"resources_servers": {"stem_judge": {}}},
+            "semantic": {"resources_servers": {"stem_judge": {}}},
+            "semantic_env": {
+                "environment_servers": {"single_agent_turn_legacy": {"resources_server": {"name": "semantic"}}}
+            },
+        }
+    )
+    verify = client.post
+    verifier["grade"] = lambda row: row | {"reward": 0.0}
+    aggregates = []
+
+    async def post(*, server_name, url_path, json, **kwargs):
+        if url_path == "/verify":
+            return await verify(server_name=server_name, url_path=url_path, json=json, **kwargs)
+        assert url_path == "/aggregate_metrics"
+        aggregates.append((server_name, [r["reward"] for r in json.model_dump()["verify_responses"]]))
+        return MagicMock(verified={"agent_metrics": {}, "key_metrics": {}})
+
+    client.post = post
+    monkeypatch.setattr(reverify, "export_metrics", Mock())
+    await reverify.RolloutReverificationHelper().run_from_config(
+        reverify.RolloutReverificationConfig(
+            materialized_inputs_jsonl_fpath=str(inputs),
+            rollouts_jsonl_fpath=str(source),
+            output_jsonl_fpath=str(output),
+            judge_failed_only=True,
+            resume_from_cache=mode == "resume",
+            append=mode == "append",
+            disable_aggregation=False,
+            upload_rollouts=False,
+        )
+    )
+    assert verifier["posted"] == [("semantic", "/verify")]
+    assert aggregates == [("semantic", [1.0, 0.0])]
+    assert source.read_bytes() == success
+
+
 @pytest.mark.parametrize("alternate_mode", ["stateless", "unsupported"])
 async def test_manual_settlement_probes_and_dispatches_the_same_input_snapshot(tmp_path, verifier, alternate_mode):
     import nemo_gym.eval.rollout_reverification as reverify

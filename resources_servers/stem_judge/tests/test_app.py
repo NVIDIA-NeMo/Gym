@@ -858,12 +858,19 @@ class TestQuestionBankJudging:
             _ng_group_id="g",
             _ng_replay_shared_judge_call_id="previous",
             judge_evaluations=[{"shared_call_id": "previous"}],
+            grading_status="judged",
+            correctness=True,
+            evaluation_completed=True,
+            verdict="yes",
+            reward=1.0,
         )
         failed = _server(question_bank_config)
         failed.server_client.post = AsyncMock(side_effect=ConnectionError("judge unavailable"))
         saved = json.loads((await judge_failsafe(failed.verify)(answer)).body)
         assert saved["_ng_failure_class"] == "judge_failed"
         assert "_ng_replay_shared_judge_call_id" not in saved and "judge_evaluations" not in saved
+        assert not {"grading_status", "correctness", "evaluation_completed", "verdict"} & saved.keys()
+        assert saved["reward"] == 0 and saved["mask_sample"]
         rows = [StemJudgeVerifyRequest.model_validate(saved) for _ in range(2)]
         retry = _server(question_bank_config, "invalid", "invalid")
         results = await asyncio.gather(*(retry.verify(row) for row in rows))

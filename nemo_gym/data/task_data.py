@@ -175,6 +175,17 @@ def normalize_task_fields(row: Dict[str, Any]) -> tuple[Dict[str, Any], List[str
     """
     fields = {k: v for k, v in row.items() if k not in RESERVED_ROW_KEYS}
     conflicts: List[str] = []
+    if LEGACY_METADATA_KEY in row:
+        # Compare whole containers before expanding the outer one. A repeated task_data
+        # wrapper must not hide a second, incompatible container from the adapter.
+        nested = row.get(TASK_DATA_ROW_KEY)
+        seen = set()
+        while isinstance(nested, dict) and id(nested) not in seen:
+            seen.add(id(nested))
+            if LEGACY_METADATA_KEY in nested and nested[LEGACY_METADATA_KEY] != row[LEGACY_METADATA_KEY]:
+                conflicts.append(LEGACY_METADATA_KEY)
+                break
+            nested = nested.get(TASK_DATA_ROW_KEY)
     for container_key in (LEGACY_METADATA_KEY, TASK_DATA_ROW_KEY):
         container = fields.pop(container_key, None)
         if isinstance(container, dict):
@@ -183,15 +194,14 @@ def normalize_task_fields(row: Dict[str, Any]) -> tuple[Dict[str, Any], List[str
                     # single_agent_turn also accepts the context here; its TaskData excludes it in either place.
                     continue
                 if container_key == TASK_DATA_ROW_KEY and key == LEGACY_METADATA_KEY and key in row:
-                    # The outer legacy container was already expanded. The single-agent adapter
-                    # accepts a duplicate container only if both complete values agree.
-                    if row[key] != value:
-                        conflicts.append(key)
+                    # The outer container was already checked and expanded.
                     continue
                 if key in fields and fields[key] != value:
                     conflicts.append(key)
                     continue
-                fields[key] = value
+                # Keep the outer value just as the single-agent adapter does. Equal JSON
+                # numbers and booleans can have different textual representations.
+                fields.setdefault(key, value)
         elif container is not None:
             # A non-dict container is malformed; surface it to the schema as-is.
             fields[container_key] = container

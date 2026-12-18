@@ -23,6 +23,7 @@ from nemo_gym.data import load_task_data_schema, validate_jsonl_rows
 from nemo_gym.rollouts import RolloutCollectionHelper
 from nemo_gym.server_runtime import SingleAgentTurnTaskInput
 from resources_servers.stem_judge.app import StemJudgeConfig, StemJudgeResourcesServer, StemJudgeVerifyRequest
+from resources_servers.stem_judge.task_data import reference_of
 from resources_servers.stem_judge.tests.test_app import _msg, _request, _response, _server, _split
 from responses_api_agents.simple_agent.app import SimpleAgent, SimpleAgentConfig
 
@@ -248,12 +249,13 @@ def test_nested_proof_without_reference_passes_strict_dataset_validation():
 
 
 @pytest.mark.parametrize("same", [False, True])
-def test_duplicate_legacy_containers_match_dataset_and_runtime_validation(same):
+@pytest.mark.parametrize("depth", [1, 2])
+def test_duplicate_legacy_containers_match_dataset_and_runtime_validation(same, depth):
     outer = {"expected_answer": "2"}
     inner = outer.copy() if same else {"question": "Q"}
     row = {
         "verifier_metadata": outer,
-        "task_data": {"verifier_metadata": inner},
+        "task_data": {"verifier_metadata": inner} if depth == 1 else {"task_data": {"verifier_metadata": inner}},
         "responses_create_params": {"input": "1+1?"},
     }
     report = validate_jsonl_rows("stem_judge", load_task_data_schema(SERVER_DIR), "train.jsonl", [json.dumps(row)])
@@ -264,17 +266,49 @@ def test_duplicate_legacy_containers_match_dataset_and_runtime_validation(same):
         assert StemJudgeVerifyRequest.model_validate(request).expected_answer == "2"
     else:
         assert report.conflicting_keys == {"verifier_metadata": 1}
-        with pytest.raises(ValueError, match="Conflicting task field 'verifier_metadata'"):
-            SingleAgentTurnTaskInput.model_validate(row)
+        if depth == 1:
+            with pytest.raises(ValueError, match="Conflicting task field 'verifier_metadata'"):
+                SingleAgentTurnTaskInput.model_validate(row)
         with pytest.raises(ValueError, match="Conflicting task field 'verifier_metadata'"):
             StemJudgeVerifyRequest.model_validate(request)
 
 
 @pytest.mark.parametrize(
-    "rubric,container,depth",
-    [(True, "task_data", 1), (True, "task_data", 2), (True, "verifier_metadata", 1), (False, "task_data", 1)],
+    "wrappers",
+    [
+        ("task_data",),
+        ("verifier_metadata",),
+        ("task_data", "task_data"),
+        ("task_data", "verifier_metadata"),
+        ("verifier_metadata", "task_data"),
+        ("verifier_metadata", "verifier_metadata"),
+        ("verifier_metadata", "task_data", "task_data"),
+    ],
 )
-async def test_nested_grading_fields_match_collection_on_replay(rubric, container, depth):
+async def test_wrapped_proof_requires_judgment_on_collection_and_replay(wrappers):
+    task = {"rubric": [{"id": "proof", "points": 1, "criterion": "shows a proof"}]}
+    for wrapper in reversed(wrappers):
+        task = {wrapper: task}
+    task[wrappers[0]]["expected_answer"] = "2"
+    report = validate_jsonl_rows("stem_judge", load_task_data_schema(SERVER_DIR), "train.jsonl", [json.dumps(task)])
+    assert report.clean, report.summary()
+    config = OmegaConf.load(SERVER_DIR / "configs/question_bank_training.yaml")
+    answer = _split(r"\boxed{2}")
+    request = {"responses_create_params": {"input": "Prove the claim."}, **task}
+    collected = SingleAgentTurnTaskInput.model_validate(request).task_data
+    for fields in (collected, task):
+        server = _training_verifier(config, "question_bank_math", '{"proof":false}')
+        result = await server.verify(
+            StemJudgeVerifyRequest(
+                **fields, responses_create_params=request["responses_create_params"], response=answer
+            )
+        )
+        assert result.grading_status == "judged" and result.reward == 0
+        server.server_client.post.assert_awaited_once()
+
+
+@pytest.mark.parametrize("rubric,container", [(True, "task_data"), (True, "verifier_metadata"), (False, "task_data")])
+async def test_nested_grading_fields_match_collection_on_replay(rubric, container):
     config = OmegaConf.load(SERVER_DIR / "configs/question_bank_training.yaml")
     source = "question_bank_math" if rubric else "question_bank_semantic"
     prefix = "math_with_judge" if rubric else "stem_judge"
@@ -291,12 +325,6 @@ async def test_nested_grading_fields_match_collection_on_replay(rubric, containe
     nested = {"verifier_metadata": {"question": question}} if container == "task_data" else {"question": question}
     if rubric:
         nested["rubric"] = [{"id": "proof", "points": 1, "criterion": "shows a proof"}]
-    if depth == 2:
-        nested = {"task_data": nested}
-        report = validate_jsonl_rows(
-            "stem_judge", load_task_data_schema(SERVER_DIR), "train.jsonl", [json.dumps({"task_data": nested})]
-        )
-        assert report.clean, report.summary()
     row = {
         "_ng_task_index": 0,
         "_ng_rollout_index": 0,
@@ -325,6 +353,21 @@ async def test_nested_grading_fields_match_collection_on_replay(rubric, containe
         prompts.append(server.server_client.post.await_args.kwargs["json"].input[-1].content)
     assert question in prompts[0] and prompts[1] == prompts[0]
     assert row == original
+
+
+@pytest.mark.parametrize("outer,inner", [(True, 1), (1, True), (1.0, 1), (False, 0)])
+def test_equal_metadata_values_keep_the_collected_reference_spelling(outer, inner):
+    row = {
+        "metadata": {"expected_answer": outer},
+        "task_data": {"metadata": {"expected_answer": inner}},
+        "responses_create_params": {"input": "Q?"},
+    }
+    report = validate_jsonl_rows("stem_judge", load_task_data_schema(SERVER_DIR), "train.jsonl", [json.dumps(row)])
+    assert report.clean, report.summary()
+    collected = SingleAgentTurnTaskInput.model_validate(row).task_data
+    answer = {"responses_create_params": row["responses_create_params"], "response": _split(r"\boxed{1}")}
+    for fields in (collected, row):
+        assert reference_of(StemJudgeVerifyRequest.model_validate(fields | answer)) == str(outer)
 
 
 def test_repeated_task_data_preserves_extras_and_rejects_conflicting_references():

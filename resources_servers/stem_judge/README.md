@@ -193,10 +193,11 @@ tasks, map each `task_id.taskset` in `environment_server_routes` to
 
 File-backed replay uses the collected route and grading fields. A rubric inside
 `task_data` or `verifier_metadata` still requires a rubric judgment, including for
-a matching boxed answer. Repeated `task_data` wrappers preserve the grading fields.
+a matching boxed answer. Both containers can be nested in either order.
 Conflicting values are rejected. When recovering failed judgments, the original
 input and collected environment determine the route for retained successes.
-Previously regraded answers keep the route that produced their grade.
+Previously settled answers keep the route that produced their grade. This applies
+to managed runs and plain JSONL recovery, including resumed or appended outputs.
 
 New grades record a `shared_call_id` in the judge evaluation for answer judgments eligible for sharing.
 File replay can reuse a call among flat siblings carrying the same recorded ID.

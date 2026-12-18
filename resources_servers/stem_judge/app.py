@@ -263,6 +263,17 @@ class StemJudgeVerifyRequest(StemJudgeRunRequest, BaseVerifyRequest):
                 else None
             )
             self.replay_shared_call_id = call_id if isinstance(call_id, str) and call_id else None
+        if saved is not None or "grading_status" in extras:
+            # A subsequent outage serializes the request directly. It has no verdict yet.
+            for key in (
+                "grading_status",
+                "rubric_score",
+                "verdict",
+                "correctness",
+                "evaluation_completed",
+                "library_reward",
+            ):
+                extras.pop(key, None)
         return self
 
 

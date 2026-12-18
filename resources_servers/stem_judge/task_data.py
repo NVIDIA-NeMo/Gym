@@ -55,30 +55,39 @@ def is_saved_judge_failure(fields: dict) -> bool:
 
 
 def _grading_fields(row: dict) -> Iterator[tuple[str, dict]]:
-    """Extract only grading inputs, preserving unrelated fields in their original containers."""
-    # Collection and dataset preparation unwrap one task_data level before STEM runs.
-    # A flat file replay can still have every level. Process each with the same conflict checks.
-    parents = []
-    current = row
-    seen = set()
-    task_keys = TaskData.model_fields.keys() | {"verifier_metadata", "instance_config"}
-    while isinstance(source := current.get("task_data"), dict):
-        if id(source) in seen:
-            raise ValueError("Circular task_data")
-        seen.add(id(source))
-        parents.append(current)
-        current["task_data"] = dict(source)
-        current = current["task_data"]
-        yield "task_data", {key: current.pop(key) for key in source if key in task_keys}
-    for parent in reversed(parents):
-        if not parent["task_data"]:
-            del parent["task_data"]
-    # A task_data layer may itself have supplied the verifier metadata.
-    if isinstance(row.get("verifier_metadata"), dict):
-        metadata = dict(row.pop("verifier_metadata"))
-        yield "verifier_metadata", {key: metadata.pop(key) for key in TaskData.model_fields if key in metadata}
-        if metadata:
-            row["verifier_metadata"] = metadata
+    """Extract grading inputs from either wrapper order without lifting routing or other extras."""
+    # The adapter and dataset tools each unwrap some containers before STEM sees the row.
+    # Flat replay can retain all of them. Copy just the paths we consume.
+    ancestors = set()
+    missing = object()
+
+    def visit(parent: dict, outer_metadata: object = missing, *, in_metadata: bool = False):
+        metadata = parent.get("verifier_metadata", outer_metadata)
+        if outer_metadata is not missing and metadata != outer_metadata:
+            raise ValueError("Conflicting task field 'verifier_metadata' inside and outside task_data")
+        for container in ("task_data", "verifier_metadata"):
+            source = parent.get(container)
+            if not isinstance(source, dict):
+                continue
+            if id(source) in ancestors:
+                raise ValueError(f"Circular {container}")
+            ancestors.add(id(source))
+            nested = dict(source)
+            fields = {key: nested.pop(key) for key in TaskData.model_fields if key in nested}
+            if container == "task_data" and not in_metadata and "instance_config" in nested:
+                fields["instance_config"] = nested.pop("instance_config")
+            yield container, fields
+            if container == "task_data":
+                yield from visit(nested, metadata, in_metadata=in_metadata)
+            else:
+                yield from visit(nested, in_metadata=True)
+            ancestors.remove(id(source))
+            if nested:
+                parent[container] = nested
+            else:
+                del parent[container]
+
+    yield from visit(row)
 
 
 class TaskData(BaseModel):
@@ -167,7 +176,9 @@ class TaskData(BaseModel):
                         row[key] = field
                         continue
                     raise ValueError(f"Conflicting task field {key!r} inside and outside {container}")
-                row[key] = field
+                # Match SingleAgentTurnTaskInput's outer value on equal duplicates. Python
+                # considers True, 1 and 1.0 equal, but their rendered references differ.
+                row.setdefault(key, field)
         # A failed judge call serialized its request before the renderer could write its
         # effective reference on the response. A scalar metadata fallback is still evidence
         # of what the old grader saw, even when the top-level expected_answer was null.

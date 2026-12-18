@@ -638,27 +638,31 @@ def _project_reverification_row(row: Dict) -> Dict:
     return result
 
 
-def _seeded_successes(store: RolloutStore, materialized: bytes | None) -> Iterator[bytes]:
-    """Keep the original dispatch route for collected grades and the serving route for settled grades."""
-    # A verifier can echo task_source from inside task_input or task_data. Only the outer
-    # materialized field can override the collected environment. Retain no prompt or response bodies.
+def _recovery_sources(materialized: bytes | Path) -> dict[tuple[int, int], str | None]:
+    """Retain the outer task source for recovery without keeping prompt or response bodies."""
     sources = {}
-    path = materialized_path_for(store.output)
-    if materialized is not None or path.exists():
-        with BytesIO(materialized) if materialized is not None else path.open("rb") as inputs:
-            for line in inputs:
-                task = orjson.loads(line)
+    with BytesIO(materialized) if isinstance(materialized, bytes) else materialized.open("rb") as inputs:
+        for line in inputs:
+            if not line.strip():
+                continue
+            task = orjson.loads(line)
+            task_input = task.get("task_input") or task
+            nested = task_input.get("task_data") if isinstance(task_input, dict) else None
+            if any(isinstance(part, dict) and TASK_SOURCE_KEY_NAME in part for part in (task, task_input, nested)):
                 key = (task[TASK_INDEX_KEY_NAME], task[ROLLOUT_INDEX_KEY_NAME])
                 sources[key] = task.get(TASK_SOURCE_KEY_NAME)
-    for record in store.selected_records("success").values():
-        row = _project_reverification_row(record.read())
-        key = (row[TASK_INDEX_KEY_NAME], row[ROLLOUT_INDEX_KEY_NAME])
-        if key in sources and REJUDGED_FAILURE_ID_KEY not in row:
-            if sources[key] is None:
-                row.pop(TASK_SOURCE_KEY_NAME, None)
-            else:
-                row[TASK_SOURCE_KEY_NAME] = sources[key]
-        yield orjson.dumps(row) + b"\n"
+    return sources
+
+
+def _restore_collected_source(row: dict, source: str | None) -> None:
+    # A verifier may echo task_source from inside task_input or task_data. Only the outer
+    # field overrides the environment. Settled grades already record the verifier that served them.
+    if REJUDGED_FAILURE_ID_KEY in row:
+        return
+    if source is None:
+        row.pop(TASK_SOURCE_KEY_NAME, None)
+    else:
+        row[TASK_SOURCE_KEY_NAME] = source
 
 
 def _seed_output_with_successes(
@@ -666,34 +670,55 @@ def _seed_output_with_successes(
     output_fpath: Path,
     exclude: frozenset[tuple[int, int]] = frozenset(),
     *,
-    materialized: bytes | None = None,
+    materialized: bytes | Path | None = None,
+    cached_sources: dict[tuple[int, int], str | None] | None = None,
 ) -> set[tuple[int, int]]:
     """Copy the already-successful rollout rows into the output file so the final aggregate covers
     successes + recovered rows, and return the set of (task, rollout) keys ALREADY PRESENT in the output
-    afterward. Rows whose key is in ``exclude`` (saved results that are re-verified) are not seeded."""
+    afterward. Rows whose key is in ``exclude`` (saved results that are re-verified) are not seeded.
+    Record input routes for retained cached successes in ``cached_sources`` without rewriting the cache."""
     present: set[tuple[int, int]] = set()
     if output_fpath.exists():
         with output_fpath.open("rb") as f:
             present = {key for line in f if (key := _parse_output_line_key(line)) is not None}
     seeded = 0
     source_store = RolloutStore.read(successes_fpath, import_legacy=False)
+    source_inputs = materialized_path_for(successes_fpath)
+    if source_inputs.exists() and not isinstance(materialized, bytes):
+        materialized = source_inputs
+    sources = _recovery_sources(materialized) if materialized is not None else {}
     with successes_fpath.open("rb") as src, output_fpath.open("ab") as dst:
-        selected = _seeded_successes(source_store, materialized) if source_store is not None else src
+        selected = (
+            (
+                orjson.dumps(_project_reverification_row(record.read())) + b"\n"
+                for record in source_store.selected_records("success").values()
+            )
+            if source_store is not None
+            else src
+        )
         for line in selected:
             if not line.strip():
                 continue
-            key = _parse_output_line_key(line)
-            if key is not None:
-                if key in present or key in exclude:
+            row = orjson.loads(line)
+            key = (row.get(TASK_INDEX_KEY_NAME), row.get(ROLLOUT_INDEX_KEY_NAME))
+            if None not in key:
+                if key in exclude:
                     continue
+                if key in present:
+                    if cached_sources is not None and key in sources and REJUDGED_FAILURE_ID_KEY not in row:
+                        cached_sources[key] = sources[key]
+                    continue
+                if key in sources:
+                    _restore_collected_source(row, sources[key])
+                    line = orjson.dumps(row) + b"\n"
                 present.add(key)
             if seeded == 0:
                 # Seeded rows are not the merged ones an aggregation's shard list names.
                 aggregation_sources_path_for(output_fpath).unlink(missing_ok=True)
-            if NG_ROW_MEDIA_KEY.encode() in line:
+            if NG_ROW_MEDIA_KEY in row:
                 # A row that keeps its media beside the source (row_media: reference) names it relative to the
                 # source's directory, so its blobs are linked beside the output first.
-                link_row_media(orjson.loads(line), successes_fpath.parent, output_fpath.parent)
+                link_row_media(row, successes_fpath.parent, output_fpath.parent)
             dst.write(line if line.endswith(b"\n") else line + b"\n")
             seeded += 1
     print(f"Recovery mode: seeded {seeded} successful rollout(s) into {output_fpath}")
@@ -2011,6 +2036,7 @@ class RolloutReverificationHelper(BaseModel):
 
         materialized_inputs_jsonl_fpath = _resolve_under_cwd_or_install(config.materialized_inputs_jsonl_fpath)
         identity_sources: Tuple[Path, ...] = ()
+        cached_sources = {}
         if config.input_format == "atif":
             assert config.atif_manifest_jsonl_fpath is not None
             atif_manifest_jsonl_fpath = _resolve_under_cwd_or_install(config.atif_manifest_jsonl_fpath)
@@ -2096,7 +2122,8 @@ class RolloutReverificationHelper(BaseModel):
                 skip_keys = _seed_output_with_successes(
                     rollouts_jsonl_fpath,
                     output_fpaths.output,
-                    materialized=settle_binding["materialized"] if config.settle_into_source else None,
+                    materialized=settle_binding["materialized"] if config.settle_into_source else native_inputs,
+                    cached_sources=cached_sources,
                     exclude=frozenset(
                         (settle_binding["failures"][identity][TASK_INDEX_KEY_NAME],)
                         + (settle_binding["failures"][identity][ROLLOUT_INDEX_KEY_NAME],)
@@ -2287,6 +2314,13 @@ class RolloutReverificationHelper(BaseModel):
         # Read the full main jsonl (cached + newly re-verified successes) ONCE — the source of truth,
         # reused for both the rollouts export and aggregate metrics so the file is never re-read.
         results, agg_rows = _load_reverified_results(output_fpaths.output, identity_sources)
+        # A resumed output can already contain successes copied before routing was corrected.
+        if cached_sources:
+            for result, route in zip(results, agg_rows):
+                key = (result[TASK_INDEX_KEY_NAME], result[ROLLOUT_INDEX_KEY_NAME])
+                if key in cached_sources and REJUDGED_FAILURE_ID_KEY not in result:
+                    _restore_collected_source(result, cached_sources[key])
+                    _restore_collected_source(route, cached_sources[key])
 
         if config.upload_rollouts and get_exporters():  # pragma: no cover
             print("Uploading rollouts. This may take a few minutes if your data is large.")
