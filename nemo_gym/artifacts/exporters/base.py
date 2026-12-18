@@ -12,7 +12,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import hashlib
 import logging
 import os
 from abc import ABC, abstractmethod
@@ -30,6 +29,7 @@ from nemo_gym.artifacts.exporters.metrics import flatten_aggregate_metrics, heal
 from nemo_gym.artifacts.run_artifacts import RunArtifacts, accepted_stage_omission
 from nemo_gym.config.config_types import DEPRECATED_UPLOAD_ROLLOUTS_KEY, RunExportConfig, UploadRolloutsConfigMixin
 from nemo_gym.config.secret_utils import hide_secrets_in_container
+from nemo_gym.utils.file_digest import sha256_hexdigest
 from nemo_gym.utils.path_utils import exporter_run_id_path_for
 
 
@@ -135,7 +135,7 @@ def _artifact_version(artifacts: RunArtifacts) -> dict[str, Optional[str]]:
         try:
             with path.open("rb") as source:
                 before = os.fstat(source.fileno())
-                digest = hashlib.file_digest(source, "sha256").hexdigest()
+                digest = sha256_hexdigest(source)
                 after = os.fstat(source.fileno())
             current = path.stat()
         except FileNotFoundError:
