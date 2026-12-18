@@ -16,6 +16,7 @@ fleurs_multilingual_asr_simple_agent:
       datasets:
       - name: fleurs_multilingual_asr
         type: benchmark
+        taskset: fleurs_multilingual_asr
         jsonl_fpath: benchmarks/fleurs_multilingual_asr/data/fleurs_multilingual_asr_benchmark.jsonl
         prepare_script: benchmarks/fleurs_multilingual_asr/prepare.py
         license: Creative Commons Attribution 4.0 International

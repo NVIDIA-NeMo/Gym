@@ -42,6 +42,7 @@ from nemo_gym.models.model_call_capture import CaptureStore
 from nemo_gym.sandbox.api import AsyncSandboxSidecar
 from nemo_gym.sandbox.providers.base import SandboxExecResult, SandboxHandle
 from nemo_gym.server_runtime.supervisor import server_supervisor
+from nemo_gym.telemetry import setup as telemetry_setup
 
 
 def test_resolved_sampling_is_preserved():
@@ -1235,3 +1236,57 @@ async def test_a_stop_that_cannot_confirm_the_exit_marks_the_capture_incomplete_
     # The supervisor may still be writing, so nothing is copied and the rollout's capture is marked incomplete.
     assert sandbox.probes == 0
     assert CaptureStore(tmp_path).is_incomplete("ep")
+
+
+@pytest.fixture
+def clean_telemetry_env(monkeypatch):
+    for name in telemetry_setup._FORWARDED_TELEMETRY_ENV:
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_the_sidecar_gets_the_telemetry_settings_when_telemetry_is_on(monkeypatch, clean_telemetry_env):
+    monkeypatch.setenv("NEMO_GYM_OTEL_ENABLED", "1")
+    monkeypatch.setenv("NEMO_GYM_OTEL_RUN_ID", "run-1")
+    monkeypatch.setenv("OTEL_SERVICE_NAME", "policy_model")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://collector:4317")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")
+    for credential in (
+        "OTEL_TOKEN",
+        "OTEL_EXPORTER_OTLP_HEADERS",
+        "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+        "OTEL_EXPORTER_OTLP_CLIENT_KEY",
+        "OTEL_EXPORTER_OTLP_CERTIFICATE",
+        "NEMO_GYM_OTEL_API_KEY",
+        "NEMO_LENS_TOKEN",
+        "UNRELATED_SECRET",
+    ):
+        monkeypatch.setenv(credential, "secret")
+
+    (spec,) = ModelSidecarConfig(image="gym-model:1", upstream_base_url="https://inference.example/v1").sidecars()
+
+    assert spec.env == {
+        "NEMO_GYM_OTEL_ENABLED": "1",
+        "NEMO_GYM_OTEL_RUN_ID": "run-1",
+        "OTEL_EXPORTER_OTLP_PROTOCOL": "grpc",
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "http://collector:4317",
+        "OTEL_SERVICE_NAME": "policy_model",
+    }
+
+
+def test_the_sidecar_gets_the_nemo_lens_fallback_settings(monkeypatch, clean_telemetry_env):
+    monkeypatch.setenv("NEMO_LENS_ENABLED", "1")
+    monkeypatch.setenv("NEMO_LENS_SPAN_GROUPS", "all")
+
+    (spec,) = ModelSidecarConfig(image="gym-model:1", upstream_base_url="https://inference.example/v1").sidecars()
+
+    assert spec.env == {"NEMO_LENS_ENABLED": "1", "NEMO_LENS_SPAN_GROUPS": "all"}
+
+
+def test_the_sidecar_gets_no_telemetry_settings_when_telemetry_is_off(monkeypatch):
+    monkeypatch.delenv("NEMO_GYM_OTEL_ENABLED", raising=False)
+    monkeypatch.delenv("NEMO_LENS_ENABLED", raising=False)
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://collector:4317")
+
+    (spec,) = ModelSidecarConfig(image="gym-model:1", upstream_base_url="https://inference.example/v1").sidecars()
+
+    assert spec.env == {}

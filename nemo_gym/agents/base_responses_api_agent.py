@@ -92,6 +92,7 @@ from nemo_gym.core.failure_kinds import (
 from nemo_gym.core.failure_records import FailureBoundary, FailureReport
 from nemo_gym.core.model_call_sampling import (
     MODEL_SAMPLING_NULL,
+    current_model_call_reasoning_effort,
     current_model_sampling_segment,
     encode_model_sampling,
     model_sampling_context,
@@ -129,7 +130,12 @@ from nemo_gym.server_runtime.base_resources_server import (
     BaseRunRequest,
     BaseVerifyResponse,
 )
-from nemo_gym.server_runtime.base_server import BaseRunServerInstanceConfig, BaseServer, SimpleServer
+from nemo_gym.server_runtime.base_server import (
+    BaseRunServerInstanceConfig,
+    BaseServer,
+    SimpleServer,
+    uses_run_session_secret,
+)
 from nemo_gym.server_runtime.request_handling.model_sampling import ModelSamplingContextMiddleware
 from nemo_gym.server_runtime.request_handling.session_routing import SessionKind, SessionOwners
 from nemo_gym.server_runtime.tool_access import ToolAccess
@@ -437,6 +443,8 @@ class BaseResponsesAPIAgent(BaseServer):
 
     config: BaseResponsesAPIAgentConfig
     calls_model_from_sandbox: ClassVar[bool] = False
+    # Declare on each concrete agent: a subclass may replace the solver loop or its CLI defaults.
+    supports_row_reasoning_effort: ClassVar[bool] = False
     # The agent_context keys this agent accepts, as a model of them; None accepts none.
     agent_context_model: ClassVar[type[BaseModel] | None] = None
 
@@ -827,7 +835,8 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         """How this instance takes part in checkpoints; the class's ``checkpoint_mode`` unless an override knows better.
 
         Status, discovery and seed replies report it. An agent whose capture depends on its configuration,
-        such as on a sandbox provider that can snapshot, overrides it.
+        such as on a sandbox provider that can snapshot, overrides it. An agent that signs its sessions with the run's
+        secret takes part as ``restart_only`` whatever this returns (``setup_agent_checkpoint``).
         """
         return self.checkpoint_mode
 
@@ -857,6 +866,15 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         mode = self.checkpoint_mode_in_effect()
         if mode not in _AGENT_CHECKPOINT_MODES:
             raise ValueError(f"{type(self).__name__}.checkpoint_mode_in_effect() returned {mode!r}")
+        if mode != "restart_only" and uses_run_session_secret(self):
+            # A restart replaces the run's secret, so the cookie a restored session arrives with would not decode.
+            LOG.warning(
+                "%s signs its sessions with the run's secret, which a restart replaces, so it takes part in "
+                "checkpoints as restart_only, not %s",
+                self.config.name,
+                mode,
+            )
+            mode = "restart_only"
         if mode == "restart_only":
             # Fail closed: in-flight work is reported as restarts,
             # which never hold up a checkpoint and start over after a crash.
@@ -970,6 +988,20 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         accesses.update((access.name, access) for access in request.tool_accesses)
         return list(accesses.values())
 
+    def run_token_routes(self) -> frozenset[str]:
+        """The run, agent session and stop routes, which only the run's own servers and clients call (``SimpleServer``).
+
+        ``/v1/responses`` and an agent's own routes are not among them: code in a sandbox may call them.
+        """
+        return super().run_token_routes() | {
+            "/run",
+            "/aggregate_metrics",
+            "/v1/agent_sessions",
+            "/v1/agent_sessions/close",
+            "/v1/agent_sessions/capabilities",
+            "/rollouts/{rollout_id}/stop",
+        }
+
     def setup_webserver(self) -> FastAPI:
         app = FastAPI(lifespan=self._drain_sessions_on_shutdown)
 
@@ -978,8 +1010,14 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
 
         agent_attributes = {"nemo.gym.server.name": self.config.name}
         responses = self._with_sandbox_oom_report(self.responses)
+
+        @wraps(responses)
+        async def checked_responses(*args: Any, **kwargs: Any) -> NeMoGymResponse:
+            self._check_row_reasoning_effort(current_model_call_reasoning_effort())
+            return await responses(*args, **kwargs)
+
         traced_responses = _agent_boundary(
-            traced_endpoint(GymSpanGroup.AGENT, "gym.agent.responses", responses, agent_attributes),
+            traced_endpoint(GymSpanGroup.AGENT, "gym.agent.responses", checked_responses, agent_attributes),
             app=app,
             operation="agent.responses",
         )
@@ -1576,6 +1614,14 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
             return None
         return maybe_rollout_id_from_run_body(body)
 
+    def _check_row_reasoning_effort(self, effort: str | None) -> None:
+        if effort is not None and not type(self).__dict__.get("supports_row_reasoning_effort", False):
+            raise HTTPException(
+                409,
+                f"{type(self).__name__} does not support per-row reasoning_effort. "
+                "Omit the row effort or use an agent that supports it.",
+            )
+
     def model_sampling_segment_for_run(self, body: Any, *, trained: bool = True) -> Optional[str]:
         """Return the sampling segment for a run's model calls: the run's own values, else the current request's.
 
@@ -1584,6 +1630,10 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         judge, gets ``null`` wherever the run carries a segment, so it keeps its own sampling.
         """
         sampling = model_sampling_from_run_body(body)
+        if trained:
+            self._check_row_reasoning_effort(
+                sampling.reasoning_effort if sampling is not None else current_model_call_reasoning_effort()
+            )
         segment = encode_model_sampling(sampling) if sampling is not None else current_model_sampling_segment()
         return segment if trained or segment is None else MODEL_SAMPLING_NULL
 

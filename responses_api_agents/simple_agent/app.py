@@ -448,6 +448,7 @@ class SimpleAgent(SimpleResponsesAPIAgent):
     runs_loop_in_lent_sandbox: ClassVar[bool] = True
     # Harbor uses this declaration to advertise a model server reachable from the lent sandbox.
     calls_model_from_sandbox: ClassVar[bool] = True
+    supports_row_reasoning_effort: ClassVar[bool] = True
     # With checkpointing, each legacy /run's loop reply, by its session key.
     # An entry leaves with its /run, or with a retire.
     _legacy_replies: dict[str, _LegacyLoopReply] = PrivateAttr(default_factory=dict)
@@ -1133,6 +1134,9 @@ class SimpleAgent(SimpleResponsesAPIAgent):
                                 url_path=f"{resources_prefix}/{output_function_call.name}",
                                 json=parsed_arguments,
                                 cookies=resources_server_cookies,
+                                # The model named this path, so the call goes without the run's token: it reaches the
+                                # tool routes, and no route that requires the token, such as /verify or /seed_session.
+                                send_run_token=False,
                             )
                         tool_output, images = _split_tool_output_images((await api_response.content.read()).decode())
                         tool_images.extend(images)

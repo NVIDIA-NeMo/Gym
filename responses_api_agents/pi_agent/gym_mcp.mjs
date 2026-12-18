@@ -214,10 +214,14 @@ async function discoverTools(serverName, server, registered, terminal, replyCutO
 export default function (pi) {
   // Pi gives extensions each request before sending it, and each reply's message_end before it runs
   // that reply's tool calls. Loaded after output-limit.mjs, this sees the request's final max_tokens.
+  const rolloutCap = Number(process.env.NEMO_GYM_PI_ROLLOUT_CAP);
   let maxTokens;
   let cutOff = false;
   pi.on("before_provider_request", (event) => {
-    maxTokens = event.payload?.max_tokens ?? event.payload?.max_completion_tokens;
+    // A rollout cap is applied downstream, even when remaining-context.mjs removed both fields.
+    const limits = [event.payload?.max_tokens, event.payload?.max_completion_tokens, rolloutCap]
+      .filter((value) => Number.isSafeInteger(value) && value > 0);
+    maxTokens = Math.min(...limits);
   });
   pi.on("message_end", (event) => {
     const message = event.message;

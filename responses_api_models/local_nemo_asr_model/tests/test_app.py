@@ -32,7 +32,7 @@ from aiohttp import FormData
 from aiohttp.test_utils import TestClient, TestServer
 
 from nemo_gym.client import ServerClient
-from nemo_gym.server_runtime.ray_support import entrypoint_ray_enabled
+from nemo_gym.server_runtime import entrypoint_ray_enabled
 from responses_api_models.local_nemo_asr_model import app as app_module
 from responses_api_models.local_nemo_asr_model import nemo_asr_server as srv
 from responses_api_models.local_nemo_asr_model.app import LocalNeMoASRModel

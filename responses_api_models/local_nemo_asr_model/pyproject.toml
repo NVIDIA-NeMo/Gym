@@ -16,8 +16,9 @@ dependencies = [
 
 [tool.uv]
 package = false
-# A CUDA GPU server: resolve for Linux only. NeMo's own sources route torch to the PyTorch CPU index elsewhere.
-environments = ["sys_platform == 'linux'"]
+# A CUDA GPU server: resolve for CPython on Linux only. NeMo's own sources route torch to the PyTorch CPU index
+# elsewhere, and PyTorch publishes no PyPy wheels.
+environments = ["sys_platform == 'linux' and platform_python_implementation == 'CPython'"]
 constraint-dependencies = [
     "grpcio>=1.84.1,!=1.85.0rc1",
     "certifi>=2026.10.19",

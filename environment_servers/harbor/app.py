@@ -39,9 +39,10 @@ score, which is their sum, and the result names them as ``reward_components`` (k
 failed agent response whose harness classified the cause (``ng_agent_outcome``) goes through
 ``agent_outcome_policy`` before verification, as on ``single_agent_turn``: by default a
 transport or unknown cause is retried ungraded instead of scoring 0, and a request the endpoint refused for
-invalid run settings fails as ``model_request_rejected``. A task that cannot be set up is a handled episode
-failure: terminal when the task itself is at fault (unknown task, changed folder, unsupported
-settings), retryable when the sandbox provider failed.
+invalid run settings fails as ``model_request_rejected``. A single-turn episode whose sandbox the provider confirms
+killed at its memory limit during the agent's turn scores 0 without a verifier (``candidate_oom_outcome``). A task
+that cannot be set up is a handled episode failure: terminal when the task itself is at fault (unknown task, changed
+folder, unsupported settings), retryable when the sandbox provider failed.
 """
 
 import asyncio
@@ -115,9 +116,12 @@ from nemo_gym.config import (
 from nemo_gym.core import (
     EPISODE_FAILED,
     MODEL_REQUEST_REJECTED,
+    PROVIDER_OOM_KILLED,
     BaseEpisodeRequest,
     BaseEpisodeResponse,
     FailureBoundary,
+    FailureClass,
+    FailureReport,
     ModelCallSampling,
     NeMoGymResponse,
     NgFailureEvent,
@@ -170,8 +174,10 @@ from nemo_gym.server_runtime import (
     is_handled_episode_failure,
 )
 from nemo_gym.trajectory import (
+    NG_AGENT_SANDBOX_OBSERVATION_KEY,
     AgentObservationBundle,
     AtifExportError,
+    SandboxObservation,
     TrajectoryRecord,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
@@ -955,7 +961,9 @@ class HarborEnvironmentServer(
                 )
                 progress.stage = "verification"
                 try:
-                    outcome = await self._verified_outcome(session, request, agent_response)
+                    outcome = candidate_oom_outcome(agent_response) or await self._verified_outcome(
+                        session, request, agent_response
+                    )
                 except HTTPException as error:
                     raise self._failure(
                         stage="verification",
@@ -2180,6 +2188,50 @@ def _reported_cause(response: NeMoGymResponse) -> AgentOutcome | None:
     reported none, an ``unknown`` one, or malformed metadata."""
     outcome = reported_agent_outcome(response)
     return outcome if outcome is not None and failure_kinds.is_registered(outcome.failure_kind) else None
+
+
+def candidate_oom_outcome(response: NeMoGymResponse) -> dict[str, Any] | None:
+    """The reward fields of an agent turn whose own commands ran the task's sandbox out of memory, else ``None``.
+
+    The harness reports such a turn (``report_agent_sandbox_oom`` on the agent) as a ``failed`` response of the failure
+    kind ``provider_oom_killed``. It counts only when the response confirms the kill as the candidate's: its sandbox
+    observation is the agent's, at the agent stage, with the outcome ``oom``, and its ``failure_report`` holds that
+    observation's failure as the sandbox provider's ``provider_oom_killed``, observed and not selected, with nothing
+    omitted. The sandbox is gone, so ``test.sh`` cannot run in it; the turn is the model's result under the task's
+    memory limit: 0, unmasked, with the ``count_as_zero`` decision attributed to the model, so it is neither retried
+    nor left ungraded. An OOM kill at the seed, of a separate verifier's sandbox or during the harness's setup, and a
+    report that does not confirm it, keep their existing handling.
+    """
+    outcome = reported_agent_outcome(response)
+    if response.status != "failed" or outcome is None or outcome.failure_kind != PROVIDER_OOM_KILLED:
+        return None
+    try:
+        observation = SandboxObservation.model_validate_json(
+            (response.metadata or {}).get(NG_AGENT_SANDBOX_OBSERVATION_KEY, "")
+        )
+        report = FailureReport.model_validate((response.model_extra or {}).get("failure_report"))
+    except ValidationError:
+        return None
+    event = report.events.get(observation.failure_id) if observation.failure_id is not None else None
+    if not (
+        observation.role == "agent"
+        and observation.stage == "agent"
+        and observation.outcome == "oom"
+        and event is not None
+        and event.boundary == FailureBoundary.SANDBOX
+        and event.failure_kind == PROVIDER_OOM_KILLED
+        and not report.omitted
+        and report.failure_id is None
+    ):
+        return None
+    return {
+        "reward": 0.0,
+        "mask_sample": False,
+        "failure_kind": PROVIDER_OOM_KILLED,
+        "failure_reason": "The sandbox provider killed the task's sandbox at its memory limit during the agent's turn",
+        "failure_outcome_action": OutcomeAction.COUNT_AS_ZERO,
+        "failure_outcome_attribution": FailureClass.MODEL,
+    }
 
 
 def _opensandbox_message(exc: Exception) -> str | None:

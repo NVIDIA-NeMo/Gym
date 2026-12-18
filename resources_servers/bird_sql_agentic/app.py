@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Multi-turn BIRD text-to-SQL resource server with a read-only ``execute_sql`` tool.
+"""Multi-turn BIRD text-to-SQL resources server with a read-only ``execute_sql`` tool.
 
 Same data and same reward as ``bird_sql``; the only difference is that the model can run
 read-only queries against the task's database before giving its final answer.
@@ -12,7 +12,7 @@ Flow of one rollout (legacy ``/run`` path used by ``simple_agent``):
 2. Each time the model calls ``execute_sql``, ``simple_agent`` POSTs ``{"sql": ...}`` to
    ``/execute_sql`` with the same cookie. We look up the session's ``db_id`` -- the model
    never chooses the database.
-3. At the end, ``/verify`` scores the last ```sql``` block exactly like ``bird_sql``.
+3. At the end, ``/verify`` grades the single SQL block in the final answer as in ``bird_sql``.
 """
 
 import asyncio
@@ -141,7 +141,6 @@ class BirdSqlAgenticResourcesServer(BirdSqlResourcesServer):
         return ExecuteSqlResponse(**result)
 
     async def verify(self, body: BirdSqlVerifyRequest) -> BirdSqlAgenticVerifyResponse:
-        # Scoring is exactly bird_sql's: last ```sql``` block, executed and compared with the gold SQL.
         base = await super().verify(body)
 
         num_tool_calls = 0

@@ -34,7 +34,7 @@ from uuid import uuid4
 
 import psutil
 from fastapi import HTTPException, Request
-from pydantic import ConfigDict, Field, PrivateAttr, ValidationError, model_validator
+from pydantic import ConfigDict, Field, PrivateAttr, StrictBool, ValidationError, model_validator
 
 from nemo_gym.agents import (
     AGENT_OUTCOME_METADATA_KEY,
@@ -86,6 +86,7 @@ from nemo_gym.core import (
     NeMoGymSummary,
     NgFailureEvent,
     UnsupportedContentError,
+    current_model_call_reasoning_effort,
     failure_report_for,
     observe_failure,
     split_text_and_media,
@@ -139,6 +140,8 @@ from responses_api_agents.openclaw_agent.setup_openclaw import (
     DEFAULT_NODE_VERSION,
     ensure_openclaw,
     node_satisfies_range,
+    parse_openclaw_version_output,
+    resolve_openclaw_version,
 )
 from responses_api_agents.openclaw_agent.task_context import (
     read_task_context,
@@ -789,6 +792,11 @@ _SESSION_SELECTOR_ARGS = frozenset({"--session-id", "--session-key", "--to", "-t
 _SESSION_ID_PATTERN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]*")
 
 
+def _solver_thinking() -> str | None:
+    effort = current_model_call_reasoning_effort()
+    return "off" if effort == "none" else effort
+
+
 def _explicit_session_id(args: list[str]) -> Optional[str]:
     """The session id that ``extra_args`` pass with ``--session-id``, when they pass exactly one usable id."""
     ids = [value for flag, value in zip(args, args[1:]) if flag == "--session-id"]
@@ -837,6 +845,7 @@ class OpenClawAgentConfig(BaseResponsesAPIAgentConfig):
     extra_args: list[str] = []
     openclaw_config: dict[str, Any] = Field(default_factory=dict)
     compaction_mode: Literal["default", "safeguard"] | None = None
+    compaction_enabled: StrictBool | None = None
     context_window: Optional[int] = None
     max_output_tokens: Optional[int] = None
     model_compat: dict[str, Any] = Field(
@@ -952,6 +961,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
     config: OpenClawAgentConfig
     # Sandbox sessions run the CLI inside the task sandbox, which calls the model server from there.
     calls_model_from_sandbox: ClassVar[bool] = True
+    supports_row_reasoning_effort: ClassVar[bool] = True
     sem: Semaphore = None
     sigterm_events: set = Field(default_factory=set)
     sigterm_handler_installed: bool = False
@@ -961,6 +971,19 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
     _HEADLESS_TOOL_DENY: ClassVar[tuple[str, ...]] = ("message",)
 
     _local_setup_task: asyncio.Task[None] | None = PrivateAttr(default=None)
+
+    def _check_compaction_version(self, *, local: bool) -> None:
+        if self.config.compaction_enabled is None:
+            return
+        version = self.config.openclaw_version
+        if local:
+            try:
+                version = resolve_openclaw_version(version)
+            except ValueError as error:
+                raise HTTPException(422, "compaction_enabled requires an exact OpenClaw version") from error
+        # Older releases support compaction.mode but reject compaction.enabled.
+        if tuple(map(int, version.split("-")[0].split("."))) < (2026, 8, 1):
+            raise HTTPException(422, "compaction_enabled requires OpenClaw 2026.8.1 or later")
 
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> OpenClawSandboxSession:
         """Install a pinned runtime in the borrowed or agent-owned session sandbox."""
@@ -1001,6 +1024,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             raise HTTPException(
                 422, "OpenClaw sandbox execution requires an exact openclaw_version, for example 2026.11.5"
             )
+        self._check_compaction_version(local=False)
         if self.config.openclaw_config or self.config.node_bin_dir:
             raise HTTPException(
                 422, "OpenClaw sandbox execution does not support openclaw_config or node_bin_dir overrides"
@@ -1205,8 +1229,28 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         system = "\n\n".join(part for part in (self.config.system_prompt, body.instructions, input_system) if part)
         return prompt, system
 
+    def _check_max_effort(self, *, local: bool) -> None:
+        if current_model_call_reasoning_effort() != "max":
+            return
+        version = self.config.openclaw_version
+        if local:
+            try:
+                version = resolve_openclaw_version(version)
+            except ValueError as error:
+                raise HTTPException(
+                    422, "Set OPENCLAW_VERSION or openclaw_version to an exact release for max"
+                ) from error
+        # Older CLIs can accept --thinking max but send a lower effort on custom Chat Completions routes.
+        core, _, suffix = version.partition("-")
+        release = tuple(map(int, core.split(".")))
+        if release < (2026, 9, 5) or (release == (2026, 9, 5) and suffix and not suffix.isdecimal()):
+            raise HTTPException(
+                422, f"A row requesting max reasoning effort requires OpenClaw 2026.9.5 or later, got {version}"
+            )
+
     def _sandbox_input(self, body: NeMoGymResponseCreateParamsNonStreaming) -> tuple[str, str, list[MediaFile]]:
         """Validate and normalize input before consuming the session's activation."""
+        self._check_max_effort(local=False)
         if body.model is not None and body.model != self.config.model:
             raise HTTPException(422, "OpenClaw sandbox execution model must match the configured model")
         extras = set(body.model_extra or {})
@@ -1325,7 +1369,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             "--session-id",
             session_id,
             "--thinking",
-            self.config.thinking,
+            _solver_thinking() or self.config.thinking,
             "--model",
             self._effective_model(),
             "--message-file",
@@ -1916,6 +1960,10 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             cfg.setdefault("agents", {}).setdefault("defaults", {}).setdefault("compaction", {})["mode"] = (
                 self.config.compaction_mode
             )
+        if self.config.compaction_enabled is not None:
+            cfg.setdefault("agents", {}).setdefault("defaults", {}).setdefault("compaction", {})["enabled"] = (
+                self.config.compaction_enabled
+            )
         if self.config.model_server:
             providers = cfg.setdefault("models", {}).setdefault("providers", {})
             nemo = providers.setdefault("nemo", {})
@@ -1928,6 +1976,10 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                 # Gym returns usage in the final SSE chunk for custom provider URLs.
                 "compat": {"supportsUsageInStreaming": True, **self.config.model_compat},
             }
+            if current_model_call_reasoning_effort() == "max":
+                # OpenClaw otherwise downgrades max to high on custom Chat Completions models.
+                model_entry["thinkingLevelMap"] = {"max": "max"}
+                model_entry["compat"]["supportsReasoningEffort"] = True
             if self.config.context_window is not None:
                 model_entry["contextWindow"] = self.config.context_window
             if self.config.max_output_tokens is not None:
@@ -2115,9 +2167,11 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
     ) -> tuple[list[Any], dict[str, int], str]:
         """setup and run agent. returns (output_items, usage, model_name)."""
         timeout = self.config.timeout if timeout is None else timeout
+        self._check_max_effort(local=True)
         # Local callers still get automatic installation. Sandbox sessions never
         # enter this path, so their host does not need OpenClaw, Node, or npm.
         if self._local_setup_task is None:
+            self._check_compaction_version(local=True)
             self._local_setup_task = asyncio.create_task(
                 asyncio.to_thread(ensure_openclaw, self.config.openclaw_version, node_bin_dir=self.config.node_bin_dir)
             )
@@ -2138,6 +2192,25 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         env = self._env(home)
 
         try:
+            # The installer probes openclaw on its own PATH. A custom launcher can select another release.
+            if current_model_call_reasoning_effort() == "max" and (
+                self.config.command_parts != ["openclaw"] or self.config.env.get("PATH")
+            ):
+                try:
+                    code, stdout, _ = await self._run_exec(
+                        [*self.config.command_parts, "--version"], cwd=str(work_dir), env=env, timeout=120
+                    )
+                except (OSError, TimeoutError) as error:
+                    raise HTTPException(
+                        422, "Could not verify the OpenClaw launcher version for max effort"
+                    ) from error
+                version = parse_openclaw_version_output(stdout) if code == 0 else None
+                expected = resolve_openclaw_version(self.config.openclaw_version)
+                if version != expected:
+                    raise HTTPException(
+                        422,
+                        f"OpenClaw max effort requires the configured release {expected}, launcher reported {version}",
+                    )
             code, _, stderr = await self._run_exec(
                 [*self.config.command_parts, "onboard", "--non-interactive", "--accept-risk", "--skip-health"],
                 cwd=str(work_dir),
@@ -2156,6 +2229,12 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             # A known session id lets the SQLite export find a stopped run's history without an envelope.
             local_session_id = _explicit_session_id(self.config.extra_args) or uuid4().hex
             selects_session = any(arg.split("=", 1)[0] in _SESSION_SELECTOR_ARGS for arg in self.config.extra_args)
+            row_effort = _solver_thinking()
+            extra_args = list(self.config.extra_args)
+            if row_effort is not None:
+                # The last option before the positional separator sets the solver's effort.
+                end = extra_args.index("--") if "--" in extra_args else len(extra_args)
+                extra_args[end:end] = ["--thinking", row_effort]
             cmd = [
                 *self.config.command_parts,
                 "agent",
@@ -2164,13 +2243,12 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                 "--agent",
                 self.config.openclaw_agent_id,
                 *([] if selects_session else ["--session-id", local_session_id]),
-                "--thinking",
-                self.config.thinking,
+                *(["--thinking", self.config.thinking] if row_effort is None else []),
                 "--model",
                 self._effective_model(),
                 "--message",
                 prompt,
-                *self.config.extra_args,
+                *extra_args,
             ]
             # Run OpenClaw, salvaging a partial transcript if the run is cut short. It can be cut
             # short two ways: our own self.config.timeout (raises TimeoutError), or an outer
@@ -2486,6 +2564,8 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             raise HTTPException(
                 422, "Direct OpenClaw /run requires resources_server; use EnvironmentServer /run for sandbox sessions"
             )
+        self._check_max_effort(local=True)
+        self._check_compaction_version(local=True)
         async with self.sem:
             cookies = request.cookies
 

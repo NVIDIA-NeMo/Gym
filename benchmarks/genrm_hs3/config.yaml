@@ -17,6 +17,7 @@ genrm_hs3_benchmark_agent:
       datasets:
         - name: genrm_hs3
           type: benchmark
+          taskset: genrm_hs3
           jsonl_fpath: benchmarks/genrm_hs3/data/hs3_validation.jsonl
           prepare_script: benchmarks/genrm_hs3/prepare.py
           prompt_config: null
