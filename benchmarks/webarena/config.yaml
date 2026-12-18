@@ -50,6 +50,7 @@ webarena_benchmark_agent:
       datasets:
         - name: webarena
           type: benchmark
+          taskset: webarena
           jsonl_fpath: benchmarks/webarena/data/webarena.jsonl
           prompt_config: null
           prepare_script: benchmarks/webarena/prepare.py

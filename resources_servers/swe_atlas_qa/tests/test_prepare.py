@@ -32,8 +32,12 @@ def test_benchmark_catalog_discovery_and_single_dataset_composition() -> None:
     agent = resolved.swe_atlas_qa_agent.responses_api_agents.harness_agent
     standalone = OmegaConf.load(prepare.PACKAGE_DIR / "configs/swe_atlas_qa.yaml")
     assert len(agent.datasets) == 1
+    catalog_dataset = OmegaConf.to_container(agent.datasets[0])
+    assert catalog_dataset.pop("taskset") == "swe_atlas_qa"
     standalone_datasets = standalone.swe_atlas_qa_agent.responses_api_agents.harness_agent.datasets
-    assert agent.datasets == [dataset for dataset in standalone_datasets if dataset.type == "benchmark"]
+    assert [catalog_dataset] == [
+        OmegaConf.to_container(dataset) for dataset in standalone_datasets if dataset.type == "benchmark"
+    ]
     assert [dataset.type for dataset in standalone_datasets] == ["example", "benchmark"]
     assert agent.resources_server.name == "swe_atlas_qa_resources_server"
     assert agent.agent == "opencode"

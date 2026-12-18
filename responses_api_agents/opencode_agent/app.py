@@ -102,6 +102,7 @@ from nemo_gym.core import (
     NeMoGymResponseUsage,
     NgFailureEvent,
     UnsupportedContentError,
+    current_model_call_reasoning_effort,
     split_text_and_media,
 )
 from nemo_gym.models import chat_stream_error_status
@@ -1156,6 +1157,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
     config: OpenCodeAgentConfig
     # Sandbox sessions run the CLI inside the task sandbox, which calls the model server from there.
     calls_model_from_sandbox: ClassVar[bool] = True
+    supports_row_reasoning_effort: ClassVar[bool] = True
     # A one-activation session in a sandbox the agent borrows pauses OpenCode in place at a checkpoint and resumes
     # its saved conversation after a crash. Sessions the agent cannot capture restart (``_seed_restarts``).
     checkpoint_mode: ClassVar[str] = "exported"
@@ -1173,6 +1175,11 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
     def _opencode2(self) -> bool:
         """Whether ``opencode_version`` selects OpenCode 2, whose interfaces the ``opencode2`` package covers."""
         return _is_opencode2(self.config.opencode_version)
+
+    def _check_row_reasoning_effort(self, effort: str | None) -> None:
+        super()._check_row_reasoning_effort(effort)
+        if effort is not None and self.config.model_server is None:
+            raise AgentSessionConflictError("OpenCode requires a Gym model_server for per-row reasoning_effort")
 
     async def _ensure_local_runtime(self) -> str | None:
         """Install the local runtime once; for OpenCode 2, return the pinned release binary to run."""
@@ -1259,6 +1266,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                     "limit": {"context": self.config.context_window, "output": self.config.max_output_tokens},
                 },
             )
+            effort = current_model_call_reasoning_effort()
+            if effort and not self._opencode2:
+                model.setdefault("options", {})["reasoningEffort"] = effort
             nemo["models"] = {self.config.model: model}
         if self._model_call_capture_enabled() and not self._opencode2:
             apply_observability_patch(config)
@@ -3578,7 +3588,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 "output": self.config.max_output_tokens,
             }
         # A task's own effort replaces the configured one for this session, as request sampling does.
-        reasoning_effort = self._task_reasoning_effort(body) or self.config.reasoning_effort
+        reasoning_effort = (
+            current_model_call_reasoning_effort() or self._task_reasoning_effort(body) or self.config.reasoning_effort
+        )
         if reasoning_effort:
             model["options"] = {"reasoningEffort": reasoning_effort}
         if state.declares_image_input:

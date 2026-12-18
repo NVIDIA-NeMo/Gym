@@ -44,7 +44,8 @@ class BuildOptions:
     ``force``, a task's Dockerfile is built even when the task declares ``[environment].docker_image``, as
     Harbor's ``--force-build`` does, and the task then runs the built image. ``storage_root`` is the absolute
     folder buildah keeps its layers in (default: see
-    :func:`nemo_gym.data.tasks.harbor.build_plan.default_storage_root`); the other tools ignore it.
+    :func:`nemo_gym.data.tasks.harbor.build_plan.default_storage_root`), applied only when the resolved tool
+    (named or detected) is buildah; podman and docker ignore it.
     """
 
     enabled: bool = True
