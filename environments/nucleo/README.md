@@ -95,14 +95,24 @@ noisy, so judge a harness on repeats (`--num-repeats`), not on one rollout.
 
 ## Status
 
-Checked without a GPU: the unit tests (`tests/unit_tests/benchmarks/test_nucleo_*.py`); all 32 rendered tasks load
-with Gym's loader (the two images resolve from one build context each, every task gets its own reference); every
-rendered oracle runs against a local checkout of the pinned commit; both Dockerfiles pass `docker build --check`.
+Checked without a GPU:
 
-Not yet done: building the agent image, `gym dataset validate` on a GPU host (every oracle must score 1, and a target
-that does not is listed in `--exclude-tasks` and here), and a smoke rollout with a harness. `allowed_agents` in
-`dataset.toml` stays unset until a rollout has worked. The `cpus`, `memory_mb`, `storage_mb` and timeout values are
-estimates to tune from the first runs.
+- The unit tests (`tests/unit_tests/benchmarks/test_nucleo_*.py`), and both Dockerfiles pass `docker build --check`.
+- All 32 rendered tasks load with Gym's loader: the two images resolve from one build context each, every task gets
+  its own reference, the verifier is separate, and the digests are distinct.
+- The verifier image built for linux/amd64 (under emulation, on an arm64 Mac; 1.4 GB). Its build-time check prints
+  `('20241108', 'OpenStructure 2.11.1')`. In that image, `/tests/test.sh` scored the oracle bundle of each of the 32
+  targets at reward 1.0000 in 8 to 33 seconds, with the task's own `[verifier.env]`; the bundles came from the 32
+  rendered oracles run against a local checkout of the pinned commit with gemmi 0.6.7, so the seven mmCIF
+  conversions are covered. The negative cases behave as described under Scoring: no bundle scores 0 and is not masked,
+  unreadable or wrong-target models score 0 with exit 0, one good model among junk keeps its score, and a reference
+  that is not the pinned file exits 75 without a reward file.
+
+Not yet done: building the agent image (it needs a Linux x86-64 host), `gym dataset validate` on a GPU host (it also
+covers what the checks above could not: Gym's separate verifier and artifact copy at run time, and the oracle's fetch
+from GitHub inside a sandbox; every oracle must score 1, and a target that does not is listed in `--exclude-tasks` and
+here), and a smoke rollout with a harness. `allowed_agents` in `dataset.toml` stays unset until a rollout has worked.
+The `cpus`, `memory_mb`, `storage_mb` and timeout values are estimates to tune from the first runs.
 
 ## Run it
 
