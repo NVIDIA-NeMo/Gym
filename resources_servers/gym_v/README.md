@@ -7,7 +7,7 @@
 
 
 Env-id-parametric NeMo-Gym resources server wrapping any
-[`gym_v.Env`](https://github.com/rohitrango/gym-v) behind `/seed_session`,
+[`gym_v.Env`](https://github.com/aroshanghias-nvd/gym-v) behind `/seed_session`,
 `/step`, `/close`, and `/verify`. Env selection is driven entirely by JSONL
 task rows (`env_id`, `seed`, `env_kwargs`, ...). Adding an environment does not
 require another server implementation, but training also requires an audited
@@ -35,8 +35,32 @@ identical retry gets the same grade; a changed request is masked as
 `verification_mismatch`. Expired/missing state is masked as `session_lost`.
 Abort close (`discard_reward=true`) discards reward and invalidates retry evidence.
 
-Provider-reported invalid actions retain their normal observation/reward/done
-semantics, including the configured horizon. Unexpected step, rendering, or
+If the action horizon ends a live game, the resources server records its
+completion fraction once for these pinned games. If the model-call budget runs out first,
+the agent reports `horizon_terminated=true` on `/close` for the same scoring,
+whether the last call made a move or requested recovery. Ordinary early close grants no extra reward.
+Partial credit does not count as a terminal win for binary task success.
+
+| Game | Fraction used at cutoff |
+| --- | --- |
+| Minesweeper | Safe cells revealed after the initial free reveal |
+| PegJump | Pegs removed out of 13 |
+| RushHour | Fraction of the initial distance to the exit covered by the red car |
+| TowerOfHanoiMultiTurn | Disks in the correct stack from the bottom of tower C |
+| WordSearch | Target words found. Only the first coordinate group TextArena can parse is played each turn. |
+
+WordSearch expects four unsigned integers in brackets, separated by exactly
+one whitespace character. It skips malformed groups such as `[-1 0 0 0]`
+and `[1  2 3 4]`. A well-formed but out-of-bounds guess still uses the turn.
+For example, `[99 0 0 0][7 2 7 11]` plays only the first guess.
+
+RushHour uses the same net progress rule at cutoff and provider termination.
+Starting in column 1 with the exit in column 4, advancing to column 2 earns
+1/3. Staying put, moving another car alone or falling behind the start earns
+zero. Reaching the exit earns 1. Other games keep the simulator's terminal
+grade, including wins in a submission with a trailing invalid move.
+
+Unexpected step, rendering, or
 success-contract errors, and nonfinite rewards, end the episode and return a
 masked `simulator_failed` grade. They are not counted as incorrect model
 answers. Failed native calls are never repeated within that session; framework
@@ -77,7 +101,7 @@ RAY_TMPDIR=/tmp gym env test --resources-server gym_v
 ```
 
 First run installs `gym-v[games,spatial,reasoning-gym]` from the
-rohitrango fork pinned at `7ccf14ecb5241f37372dd530accf77f7e7ef5fc6`.
+aroshanghias-nvd repository pinned at `f2a76781774a8fb44c7940d76e234277e67867fc`.
 
 ## Paired agent
 
@@ -127,7 +151,7 @@ normal invalid-action return convention: their pinned MiniGrid wrappers raise
 before stepping. The adapter checks these seven action maps before dispatch,
 returns corrective feedback without mutating the simulator, and counts the
 attempt toward the task horizon. This is audited against Gym-V revision
-`7ccf14ecb5241f37372dd530accf77f7e7ef5fc6`,
+`f2a76781774a8fb44c7940d76e234277e67867fc`,
 `gym_v/envs/multi_turn/spatial/2d/{empty,doorkey,dynamicobstacles,fourrooms,lavagap,multiroom,unlock}.py`. Other exceptions remain
 masked; matching an exception's text is never used to classify it.
 

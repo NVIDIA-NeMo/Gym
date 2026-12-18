@@ -21,7 +21,7 @@ import nemo_gym.data.tasks.harbor.manifest as manifest_module
 import nemo_gym.data.tasks.harbor.materialize as materialize_module
 import nemo_gym.data.tasks.harbor.prepare_builds as prepare_builds
 from nemo_gym.data.task_data import TaskDataValidator, load_task_data_schema
-from nemo_gym.data.tasks.harbor.digest import DIGEST_KEY, content_hash, context_digest
+from nemo_gym.data.tasks.harbor.digest import DIGEST_KEY, content_hash, context_digest, dockerignore
 from nemo_gym.data.tasks.harbor.dockerfile import (
     DEFAULT_PATH,
     RECORD_VERSION,
@@ -575,6 +575,109 @@ class TestLoadTask:
             load_task(write_task(tmp_path / "t", dockerfile="FROM ubuntu\nRUN true\nCOPY . /app"))
         with pytest.raises(HarborTaskError, match=r"needs a build \(RUN with a heredoc"):
             load_task(write_task(tmp_path / "t", dockerfile="FROM ubuntu\nRUN <<EOF\ntrue\nEOF"))
+
+    def write_copy_task(
+        self, tmp_path, dockerfile="FROM ubuntu:24.04\nWORKDIR /w\nCOPY docs /w/docs\n", dockerignore=None
+    ):
+        folder = write_task(tmp_path / "t", dockerfile=dockerfile)
+        (folder / "environment" / "docs").mkdir()
+        (folder / "environment" / "docs" / "a.txt").write_text("a\n")
+        if dockerignore is not None:
+            (folder / "environment" / ".dockerignore").write_text(dockerignore)
+        write_image_config(tmp_path, "ubuntu:24.04", Env=[f"PATH={IMAGE_PATH}"])
+        return folder
+
+    def test_a_copy_is_an_overlay_step_only_when_the_dataset_opts_in(self, tmp_path):
+        folder = self.write_copy_task(tmp_path)
+        with pytest.raises(HarborTaskError, match=r"needs a build \(COPY\)"):
+            load_task(folder)
+        (tmp_path / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
+        task = load_task(folder)
+        assert task.image == "ubuntu:24.04" and [step.command for step in task.overlay] == ["COPY docs /w/docs"]
+        assert task.needs_sandbox
+
+    def test_overlay_copy_refuses_a_missing_source_and_a_link(self, tmp_path):
+        folder = self.write_copy_task(tmp_path, "FROM ubuntu:24.04\nWORKDIR /w\nCOPY nope /w/nope\n")
+        (tmp_path / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
+        with pytest.raises(HarborTaskError, match="'nope' is missing or a link"):
+            load_task(folder)
+        (folder / "environment" / "real.txt").write_text("x")
+        (folder / "environment" / "nope").symlink_to("real.txt")
+        with pytest.raises(HarborTaskError, match="'nope' is missing or a link"):
+            load_task(folder)
+
+    @pytest.mark.parametrize("source", ["docs/secret.txt", "docs/sub"])
+    def test_overlay_copy_refuses_a_source_under_a_linked_folder_outside_the_task(self, tmp_path, source):
+        """`environment/docs` links outside the task: uploading `docs/...` would read host files docker build never sees."""
+        folder = self.write_copy_task(tmp_path, f"FROM ubuntu:24.04\nWORKDIR /w\nCOPY {source} /w/x\n")
+        outside = tmp_path / "outside"
+        (outside / "sub").mkdir(parents=True)
+        (outside / "secret.txt").write_text("host secret")
+        (outside / "sub" / "a.txt").write_text("host file")
+        shutil.rmtree(folder / "environment" / "docs", ignore_errors=True)
+        (folder / "environment" / "docs").symlink_to(outside, target_is_directory=True)
+        (tmp_path / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
+        with pytest.raises(HarborTaskError, match=f"'{source}' leaves the build context through a link"):
+            load_task(folder)
+
+    def test_overlay_copy_refuses_a_source_the_task_digest_skips(self, tmp_path):
+        """Docker would copy `x.pyc`, but the digest skips it, so editing it would not change the task."""
+        folder = self.write_copy_task(tmp_path, "FROM ubuntu:24.04\nWORKDIR /w\nCOPY x.pyc /w/\n")
+        (folder / "environment" / "x.pyc").write_bytes(b"\x00")
+        (tmp_path / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
+        with pytest.raises(HarborTaskError, match="'x.pyc' is a name the task digest skips"):
+            load_task(folder)
+
+    @pytest.mark.parametrize(
+        "dockerignore",
+        ["__pycache__/\n*.pyc\n.DS_Store\n", "Dockerfile\n.dockerignore\n", "*\n!Dockerfile\n!docs/\n!docs/**\n"],
+    )
+    def test_overlay_copy_takes_a_dockerignore_that_keeps_the_sources(self, tmp_path, dockerignore):
+        (tmp_path / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
+        assert load_task(self.write_copy_task(tmp_path, dockerignore=dockerignore)).overlay
+
+    def test_overlay_copy_of_a_source_the_dockerignore_leaves_out_needs_a_build(self, tmp_path):
+        """docker build would not find it, so the overlay must not upload it either."""
+        (tmp_path / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
+        folder = self.write_copy_task(tmp_path, dockerignore="*\n!Dockerfile\n")
+        with pytest.raises(HarborTaskError, match="'docs' is left out by .dockerignore"):
+            load_task(folder)
+
+    @pytest.mark.parametrize(
+        ("lines", "left_out", "kept"),
+        [
+            ("*.pyc\n__pycache__/\n", ["m.pyc", "__pycache__/x"], ["a/m.pyc", "a/__pycache__/x"]),
+            ("**/.git\n# note\n\n", [".git/config", "a/.git"], ["a/git"]),
+            ("*\n!input/\n!input/**\n", ["notes.txt"], ["input", "input/a/b.csv"]),
+            ("docs\n!docs/keep.txt\n", ["docs/x.txt", "docs"], ["docs/keep.txt", "documents"]),
+            ("/data/?.csv\n", ["data/a.csv"], ["data/ab.csv", "x/data/a.csv"]),
+        ],
+    )
+    def test_dockerignore_reads_patterns_as_docker_does(self, tmp_path, lines, left_out, kept):
+        """Docker's rules, through its SDK: patterns are anchored at the context root, `*` stays in one part, `**`
+        spans parts, a folder's match covers what is under it, and the last matching line wins."""
+        for path in left_out + kept:
+            if path != ".dockerignore" and not any(other.startswith(path + "/") for other in left_out + kept):
+                (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+                (tmp_path / path).write_text("x")
+        (tmp_path / ".dockerignore").write_text(lines)
+        ignored = dockerignore(tmp_path)
+        assert [ignored(path) for path in left_out + kept] == [True] * len(left_out) + [False] * len(kept)
+
+    def test_a_copy_the_overlay_cannot_reproduce_runs_the_recorded_build(self, tmp_path):
+        """Prepare plans such a context as a build (`needs_build` asks the same check); its record then wins."""
+        from nemo_gym.data.tasks.harbor.digest import context_digest
+
+        (tmp_path / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
+        folder = self.write_copy_task(tmp_path, dockerignore="docs\n")
+        with pytest.raises(HarborTaskError, match="left out by .dockerignore"):
+            load_task(folder)
+        built = "registry.example/ds-t:abc"
+        (tmp_path / BUILT_IMAGES_FILE).write_text(
+            json.dumps({context_digest(folder / "environment"): {"image": built}})
+        )
+        task = load_task(folder)
+        assert task.image == built and task.overlay == ()
 
     def test_overlay_dockerfile_records_the_run_lines(self, tmp_path):
         toml = HELLO_TOML + '\n[environment.env]\nDEBIAN_FRONTEND = "teletype"\n'
@@ -4704,6 +4807,15 @@ class TestTrainingMetadata:
         assert dataset_entry("ds", rows, None)["verified"] is False
         assert "allowed_agents" not in dataset_entry("ds", rows, None)
 
+    def test_overlay_copy_is_a_real_boolean(self, tmp_path):
+        from nemo_gym.data.tasks.harbor.dataset_config import read_dataset_config
+
+        (tmp_path / "dataset.toml").write_text('[gym]\noverlay_copy = "yes"\n')
+        with pytest.raises(ValueError, match="overlay_copy"):
+            read_dataset_config(tmp_path)
+        (tmp_path / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
+        assert read_dataset_config(tmp_path).overlay_copy is True and not read_dataset_config(tmp_path).is_empty
+
     @pytest.mark.parametrize(
         "table",
         [
@@ -4711,6 +4823,7 @@ class TestTrainingMetadata:
             {"domain": "coding"},
             {"name": "ds_v2"},
             {"verified": True},
+            {"overlay_copy": True},
             {"allowed_agents": ["hermes_agent"]},
             {"license": "MIT"},
             {"type": "benchmark"},

@@ -25,8 +25,9 @@ part, for the task left out of a shared build.
 import fnmatch
 import hashlib
 import os
+import posixpath
 import stat
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from nemo_gym.data.tasks.harbor.harbor_compat import environment_content_hash
@@ -50,6 +51,19 @@ def is_ignored(relative: str) -> bool:
     editor leftovers and byte-code caches, matched on any path component."""
     parts = relative.split("/")
     return any(fnmatch.fnmatch(part, pattern) for part in parts for pattern in _IGNORED)
+
+
+def dockerignore(context: Path) -> Callable[[str], bool]:
+    """Whether ``docker build`` leaves the path (posix, relative to the build context) out of the context, by the
+    context's ``.dockerignore``, read as Docker's own SDK reads it."""
+    file = context / ".dockerignore"
+    if not file.is_file():
+        return lambda relative: False
+    from docker.utils.build import exclude_paths  # only a context with a .dockerignore needs it
+
+    lines = [line.strip() for line in file.read_text().splitlines()]
+    kept = exclude_paths(str(context), [line for line in lines if line and not line.startswith("#")])
+    return lambda relative: posixpath.normpath(relative) not in kept
 
 
 def is_covered(relative: str) -> bool:
