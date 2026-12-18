@@ -107,6 +107,53 @@ async def test_an_episode_with_sampling_values_runs_and_its_agent_carries_them()
     assert client.calls[2][1] == f"/ng-rollout/rollout-a2/ng-sampling/{encode_model_sampling(sampling)}/v1/responses"
 
 
+@pytest.mark.parametrize(
+    ("enabled", "train_cap", "row_cap", "expected_cap"),
+    [(True, 128, 64, 64), (True, 64, 128, 64), (False, 128, 64, 128), (True, None, 64, None)],
+)
+async def test_task_controls_reach_trained_calls_and_verification_keeps_the_row(
+    enabled, train_cap, row_cap, expected_cap
+):
+    server, client = _environment_server()
+    server.config.use_task_model_call_sampling = enabled
+    request = _request()
+    params = request.task.task_input.responses_create_params
+    params.max_output_tokens = row_cap
+    params.metadata = {"chat_template_kwargs": '{"reasoning_effort":"max"}', "trace": "preserved"}
+    if train_cap is not None:
+        request.model_sampling = ModelCallSampling(max_output_tokens=train_cap)
+
+    result = await server.run_request(request)
+
+    assert result.failure is None, result.failure
+    path = client.calls[2][1]
+    activation = NeMoGymResponseCreateParamsNonStreaming.model_validate(client.calls[2][2]["json"])
+    if enabled and train_cap is not None:
+        effective = ModelCallSampling(max_output_tokens=expected_cap, reasoning_effort="max")
+        assert activation.metadata == {"trace": "preserved"}
+        assert activation.max_output_tokens is None
+    else:
+        effective = request.model_sampling
+        assert activation.metadata == params.metadata
+        assert activation.max_output_tokens == row_cap
+    expected_segment = f"/ng-sampling/{encode_model_sampling(effective)}" if effective is not None else ""
+    assert path == f"/ng-rollout/rollout-a2{expected_segment}/v1/responses"
+    assert client.calls[4][2]["json"]["responses_create_params"] == params.model_dump(mode="json", exclude_unset=True)
+
+
+async def test_invalid_task_effort_is_terminal_before_the_model_runs():
+    server, client = _environment_server()
+    server.config.use_task_model_call_sampling = True
+    request = _request()
+    request.model_sampling = ModelCallSampling(max_output_tokens=4096)
+    request.task.task_input.responses_create_params.metadata = {"chat_template_kwargs": '{"reasoning_effort":"wrong"}'}
+    result = await server.run_request(request)
+
+    assert result.failure.terminal
+    assert "reasoning_effort" in result.failure.failure_reason
+    assert not any("/v1/responses" in path for _, path, _ in client.calls)
+
+
 async def test_single_agent_turn_with_direct_resources_tools() -> None:
     environment_server, client = _environment_server(resources_tool_transports=["direct_http"])
     result = await environment_server.run_request(_request())

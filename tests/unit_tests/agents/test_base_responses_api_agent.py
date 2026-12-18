@@ -295,6 +295,47 @@ class TestModelSampling:
             "model_url": f"http://model-host:8000/ng-sampling/{self.SEGMENT}/v1",
         }
 
+    @pytest.mark.parametrize("effort", ["none", "medium"])
+    def test_unsupported_effort_is_rejected_before_run_or_activation(self, effort: str) -> None:
+        agent, seen = self._agent()
+        sampling = {"reasoning_effort": effort, "max_output_tokens": 64}
+        segment = encode_model_sampling(ModelCallSampling(**sampling))
+        with TestClient(agent.setup_webserver()) as client:
+            for path, body in [
+                ("/run", {"responses_create_params": {"input": "task"}, "_ng_model_sampling": sampling}),
+                (f"/ng-sampling/{segment}/v1/responses", {"input": "task"}),
+                (f"/ng-rollout/3-1/training-token-capture/ng-sampling/{segment}/v1/responses", {"input": "task"}),
+            ]:
+                response = client.post(path, json=body)
+                assert response.status_code == 409, response.text
+                assert "reasoning_effort" in response.json()["detail"]
+                assert "_Agent" in response.json()["detail"]
+        assert seen == {}
+
+    def test_effort_support_requires_a_concrete_opt_in(self) -> None:
+        agent, _ = self._agent()
+
+        class Supported(SimpleResponsesAPIAgent):
+            supports_row_reasoning_effort: ClassVar[bool] = True
+
+            async def responses(self, request: Request, body: dict = Body()) -> dict:
+                return {"model_path": self.url_path_for_request("/v1/responses", request)}
+
+        class AnotherHarness(Supported):
+            pass
+
+        segment = encode_model_sampling(ModelCallSampling(reasoning_effort="low"))
+        path = f"/ng-rollout/3-1/ng-sampling/{segment}/v1/responses"
+        supported = Supported(config=agent.config, server_client=agent.server_client)
+        with TestClient(supported.setup_webserver()) as client:
+            response = client.post(path, json={"input": "task"})
+            assert response.status_code == 200
+            assert response.json()["model_path"] == path
+        other = AnotherHarness(config=agent.config, server_client=agent.server_client)
+        with TestClient(other.setup_webserver()) as client:
+            assert client.post(path, json={"input": "task"}).status_code == 409
+            assert client.post("/ng-sampling/null/v1/responses", json={"input": "task"}).status_code == 200
+
     def test_an_invalid_segment_is_refused(self) -> None:
         agent, _ = self._agent()
         response = TestClient(agent.setup_webserver()).post(

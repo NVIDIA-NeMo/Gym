@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # Wait for gym env start head server and all child servers to become ready.
 #
 # Usage: ./scripts/wait_for_servers.sh <gym_env_start_pid> [head_server_port] [max_wait_seconds]

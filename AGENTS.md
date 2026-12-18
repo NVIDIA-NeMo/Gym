@@ -66,13 +66,17 @@ error messages, test names, docs, commit messages, and PR text.
 - The PR body must explain what changed and why, link the relevant issue or state why one is unnecessary, list the
   exact validation performed, and include rollout evidence or an explicit `N/A` with justification. Call out user-facing
   compatibility, migration, or benchmark-result impact when applicable.
-- **CI does not start on its own for unverified commits or external contributors.** A qualified NVIDIA-NeMo member
-  must comment `/ok to test <full 40-character commit SHA>` on the PR (get it with `git rev-parse HEAD`; a short SHA
-  is not enough). After the head changes, the new full SHA needs a new comment. If CI checks are missing, check this
-  first. That comment authorizes CI to run contributor code, so never post it yourself unless the user explicitly asks.
-  The same approval also triggers suggested reviewers (`# suggest:` lines in `.github/CODEOWNERS`): they are requested
-  only after the `pull-request/<n>` mirror is pushed, so a PR with no suggested reviewers may just be waiting on it.
-  Details: [CONTRIBUTING.md](CONTRIBUTING.md#continuous-integration-ci).
+- For non-docs PRs, a person with repository write access must comment `/ci <full 40-character head SHA>`
+  (`git rev-parse HEAD`). Autobot mirrors eligible heads and releases the protected `public-ci` environment.
+  A new head needs a new `/ci` command, including verified member commits. Contributors without write access
+  must ask a maintainer. If Autobot cannot vet a fork head, a qualified vetter must post `/ok to test <sha>`
+  before retrying `/ci`; `/ok to test` alone does not release the CI command gate. Never post CI authorization
+  yourself unless the user explicitly requests it. Suggested reviewers are requested after the mirror push,
+  with drafts skipped. Details: [CONTRIBUTING.md](CONTRIBUTING.md#continuous-integration-ci).
+- PRs targeting `main` start in draft. Post `/review <full head SHA>` or `/review-approve <full head SHA>`,
+  address findings, then mark ready for engineering review. The draft gate checks only for a prior review
+  command on the PR, without requiring bot approval or a review of the latest commit. A missing command
+  returns the PR to draft with an explanation.
 - Keep incomplete work as a draft. Mark it ready for review only after reviewing the final diff and recording the
   applicable local checks. Use the `nemo-gym-pr-checks-and-labels` skill for CI routing and label selection.
 

@@ -276,7 +276,7 @@ try:
     entries = json.load(open(sys.argv[1]))
 except (OSError, ValueError) as e:
     sys.exit(f"[summary] no aggregate metrics to summarize: {e}")
-names = ["no_sql", "sql-timeout", "gold-sql-timeout", "pred-sql-timeout",
+names = ["no_sql", "multiple_sql_blocks", "sql-timeout", "gold-sql-timeout", "pred-sql-timeout",
          "sql_errors", "gold-sql-error", "pred-sql-error", "unclean"]
 for entry in entries:
     am = entry.get("agent_metrics", {})
@@ -287,5 +287,5 @@ for entry in entries:
     for name in names:
         count = am.get(f"{name}_count")
         if count is not None:
-            print(f"  {name:<18} {count:>6}  ({100 * count / total:5.2f}%)")
+            print(f"  {name:<19} {count:>6}  ({100 * count / total:5.2f}%)")
 PY

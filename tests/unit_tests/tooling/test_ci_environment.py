@@ -521,7 +521,7 @@ def test_cicd_main_wires_preflight_cpu_and_gpu_workflows() -> None:
     assert "uses: ./.github/actions/classify-changes" in workflow
     assert "uses: ./.github/actions/test-template" in workflow
     assert "base-ref: ${{ needs.pre-flight.outputs.base_ref }}" in workflow
-    assert "needs: [pre-flight, classify_changes, unit_tests]" in workflow
+    assert "needs: [pre-flight, classify_changes, cicd-wait-for-ci-command, unit_tests]" in workflow
     assert "needs: [pre-flight, classify_changes, unit_tests, container_build]" in workflow
     # Only unit_tests still uses the plain docs-only gate; container_build/
     # gpu_e2e_tests/provider_e2e_tests are schedule/workflow_dispatch-gated
@@ -573,7 +573,7 @@ def test_cicd_summary_accepts_only_expected_docs_only_skips() -> None:
     workflow = CICD_MAIN_WORKFLOW.read_text()
 
     assert (
-        "needs: [pre-flight, classify_changes, component_locks, unit_tests, container_build, gpu_e2e_tests, provider_e2e_tests]"
+        "needs: [pre-flight, classify_changes, cicd-wait-for-ci-command, component_locks, unit_tests, container_build, gpu_e2e_tests, provider_e2e_tests]"
         in workflow
     )
     assert "if: always() && !cancelled()" in workflow
@@ -599,6 +599,7 @@ def _run_step(job_name: str, step_name: str, env_overrides: dict[str, str]) -> s
 
 
 _ALL_SUCCESS_RESULTS = {
+    "CI_COMMAND_RESULT": "success",
     "PREFLIGHT_RESULT": "success",
     "CLASSIFY_RESULT": "success",
     "COMPONENT_LOCKS_RESULT": "success",
@@ -615,6 +616,13 @@ _ALL_SUCCESS_RESULTS = {
     [
         # PR/push events never gate on the nightly-only jobs.
         ("pull_request", {}, True),
+        ("push", {"CI_COMMAND_RESULT": "failure"}, False),
+        ("push", {"CI_COMMAND_RESULT": "cancelled"}, False),
+        ("push", {"CI_COMMAND_RESULT": "skipped"}, False),
+        ("push", {"CI_COMMAND_RESULT": ""}, False),
+        ("push", {"DOCS_ONLY": "true", "UNIT_TEST_RESULT": "skipped", "CI_COMMAND_RESULT": "failure"}, False),
+        ("schedule", {"CI_COMMAND_RESULT": "failure"}, False),
+        ("workflow_dispatch", {"CI_COMMAND_RESULT": "failure"}, False),
         ("pull_request", {"CONTAINER_BUILD_RESULT": "failure"}, True),
         ("pull_request", {"UNIT_TEST_RESULT": "failure"}, False),
         ("push", {"COMPONENT_LOCKS_RESULT": "failure"}, False),
@@ -671,7 +679,7 @@ def test_nemo_cicd_test_gate_matches_event_and_job_results(
 
 
 def test_component_lock_freshness_runs_in_required_pipeline() -> None:
-    """Check every managed lock on both platforms before the required summary can pass."""
+    """Check every managed lock on Ubuntu before the required summary can pass."""
     jobs = _cicd_main_jobs()
     locks = jobs["component_locks"]
     assert locks["uses"] == "./.github/workflows/component-locks.yml"
@@ -680,7 +688,7 @@ def test_component_lock_freshness_runs_in_required_pipeline() -> None:
     workflow = yaml.load((REPO_ROOT / ".github/workflows/component-locks.yml").read_text(), Loader=yaml.BaseLoader)
     assert "workflow_call" in workflow["on"]
     check = workflow["jobs"]["check"]
-    assert check["strategy"]["matrix"]["os"] == ["ubuntu-latest", "macos-latest"]
+    assert check["strategy"]["matrix"]["os"] == ["ubuntu-latest"]
     assert any("python scripts/component_locks.py" in step.get("run", "") for step in check["steps"])
 
 
@@ -982,7 +990,7 @@ def test_provider_e2e_matrix_selects_config_model_and_secret_by_name() -> None:
     assert "MODEL_API_KEY: ${{ secrets[matrix.model_api_key_secret_name] }}" in workflow
     assert workflow.count("secrets[matrix.model_api_key_secret_name]") == 1
     assert "model-api-key:" not in workflow
-    assert "needs: [classify_changes, unit_tests]" in workflow
+    assert "needs: [classify_changes, cicd-wait-for-ci-command, unit_tests]" in workflow
     assert "runs-on: ubuntu-latest" in workflow
     assert "UV_VERSION=\"$(sed -n 's/^ARG UV_VERSION=//p' docker/Dockerfile)\"" in workflow
     assert 'curl -LsSf "https://astral.sh/uv/${UV_VERSION}/install.sh" | sh' in workflow

@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 cd /lustre/fsw/portfolios/llmservice/users/rgala/repos/browsecomp-integration-finsih
 source .venv/bin/activate
 
