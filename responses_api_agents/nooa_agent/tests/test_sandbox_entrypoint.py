@@ -16,8 +16,23 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from pydantic import ValidationError
 
-from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, current_rollout_id
-from nemo_gym.trajectory import AgentEpisode, AgentObservationBundle, ObservationGap, TrajectoryRecord
+from nemo_gym.config import ModelServerRef
+from nemo_gym.core import (
+    NeMoGymResponse,
+    NeMoGymResponseCreateParamsNonStreaming,
+    NeMoGymResponseInputTokensDetails,
+    NeMoGymResponseOutputTokensDetails,
+    NeMoGymResponseUsage,
+    current_rollout_id,
+)
+from nemo_gym.trajectory import (
+    AgentEpisode,
+    AgentInvocation,
+    AgentObservationBundle,
+    ModelCallRef,
+    ObservationGap,
+    TrajectoryRecord,
+)
 from responses_api_agents.nooa_agent import sandbox_entrypoint as entrypoint
 from responses_api_agents.nooa_agent.config import NOOAInvocationConfig
 from responses_api_agents.nooa_agent.runner import NOOARunFailure, NOOARunRequest, NOOARunResult
@@ -54,6 +69,27 @@ def run_result() -> NOOARunResult:
         model_cookies={"model": "new"},
         resource_cookies={"resource": "new"},
     )
+
+
+def answered_result(calls: int, *, states_usage: bool = True) -> NOOARunResult:
+    """A run result after ``calls`` model responses of 10 input and 2 output tokens each."""
+    result = run_result()
+    usage = NeMoGymResponseUsage(
+        input_tokens=10,
+        input_tokens_details=NeMoGymResponseInputTokensDetails(cached_tokens=4),
+        output_tokens=2,
+        output_tokens_details=NeMoGymResponseOutputTokensDetails(reasoning_tokens=1),
+        total_tokens=12,
+    )
+    result.episode.response.usage = NeMoGymResponseUsage.sum_from_list([usage] * calls) if states_usage else None
+    model = ModelServerRef(name="policy", type="responses_api_models")
+    result.episode.observations.records = [
+        AgentInvocation(
+            invocation_id="root",
+            model_calls=[ModelCallRef(model_ref=model, response_id=f"resp-{call}") for call in range(calls)],
+        )
+    ]
+    return result
 
 
 @pytest.mark.parametrize("field", ["provider_credentials", "verifier_metadata", "global_config"])
@@ -557,6 +593,69 @@ async def test_background_writer_detaches_evidence_and_bounds_pending_snapshots(
     assert sorted(path.name for path in tmp_path.iterdir()) == ["checkpoint.json"]
     with pytest.raises(RuntimeError, match="closed"):
         writer.submit(result)
+
+
+@pytest.mark.asyncio
+async def test_usage_total_is_on_disk_before_the_caller_acts_on_a_model_response(monkeypatch, tmp_path) -> None:
+    release = threading.Event()
+    written = []
+    write_json = entrypoint._write_json
+
+    def write(path: Path, value) -> None:
+        written.append(path.name)
+        if path.name == "checkpoint.json":
+            assert release.wait(timeout=10)
+        write_json(path, value)
+
+    def usage() -> entrypoint.SandboxUsage:
+        return entrypoint.SandboxUsage.model_validate_json((tmp_path / "usage.json").read_text())
+
+    monkeypatch.setattr(entrypoint, "_write_json", write)
+    writer = entrypoint._CheckpointWriter(tmp_path / "checkpoint.json")
+    try:
+        # No await between a submit and the read: the total is written by the call itself, while the checkpoint
+        # waits for the event loop and its writer thread.
+        writer.submit(answered_result(1))
+        assert (usage().answered_calls, usage().usage.input_tokens, usage().usage.output_tokens) == (1, 10, 2)
+        # A tool call that ends adds no model response, so the total is not written again.
+        writer.submit(answered_result(1))
+        assert written == ["usage.json"]
+        writer.submit(answered_result(2))
+        assert usage() == entrypoint.SandboxUsage(usage=answered_result(2).episode.response.usage, answered_calls=2)
+        assert usage().usage.input_tokens_details.cached_tokens == 8
+        # A response that reported no usage makes the total unknown, not the earlier number.
+        writer.submit(answered_result(3, states_usage=False))
+        assert usage() == entrypoint.SandboxUsage(usage=None, answered_calls=3)
+        assert not (tmp_path / "checkpoint.json").exists()
+    finally:
+        release.set()
+        await writer.close()
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["checkpoint.json", "usage.json"]
+    assert stat.S_IMODE((tmp_path / "usage.json").stat().st_mode) == 0o600
+
+
+@pytest.mark.asyncio
+async def test_a_usage_total_that_cannot_be_written_does_not_stop_the_checkpoint(
+    monkeypatch, tmp_path, caplog
+) -> None:
+    write_json = entrypoint._write_json
+    failures = iter([OSError("disk full")])
+
+    def write(path: Path, value) -> None:
+        if path.name == "usage.json" and (failure := next(failures, None)) is not None:
+            raise failure
+        write_json(path, value)
+
+    monkeypatch.setattr(entrypoint, "_write_json", write)
+    writer = entrypoint._CheckpointWriter(tmp_path / "checkpoint.json")
+    writer.submit(answered_result(1))
+    assert not (tmp_path / "usage.json").exists()
+    assert "Failed to persist NOOA usage total" in caplog.text
+    # The next submit writes the total, although it holds no further model response.
+    writer.submit(answered_result(1))
+    await writer.close()
+    assert entrypoint.SandboxUsage.model_validate_json((tmp_path / "usage.json").read_text()).answered_calls == 1
+    assert entrypoint.SandboxCheckpoint.model_validate_json((tmp_path / "checkpoint.json").read_text()).partial
 
 
 @pytest.mark.asyncio

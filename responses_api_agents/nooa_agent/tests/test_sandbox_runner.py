@@ -3,13 +3,16 @@
 
 import asyncio
 import json
+import signal
+import sys
+import textwrap
 from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
 
 from nemo_gym.agents import CleanupReceipt
-from nemo_gym.core import NgFailureEvent
+from nemo_gym.core import NeMoGymResponseUsage, NgFailureEvent
 from nemo_gym.sandbox import SandboxExecResult
 from responses_api_agents.nooa_agent.result import finalize_run_result
 from responses_api_agents.nooa_agent.runner import NOOARunFailure
@@ -18,10 +21,12 @@ from responses_api_agents.nooa_agent.sandbox_entrypoint import (
     SandboxCheckpoint,
     SandboxInput,
     SandboxResult,
+    SandboxUsage,
+    _checkpoint_snapshot,
 )
 from responses_api_agents.nooa_agent.sandbox_runner import SandboxNOOARunner, worker_failure
 from responses_api_agents.nooa_agent.termination import NOOATerminationReason
-from responses_api_agents.nooa_agent.tests.test_sandbox_entrypoint import payload, run_result
+from responses_api_agents.nooa_agent.tests.test_sandbox_entrypoint import answered_result, payload, run_result
 
 
 class MemorySandbox:
@@ -930,6 +935,175 @@ async def test_worker_killed_at_its_deadline_returns_its_checkpoint_when_the_pro
     assert result.episode.response.output == checkpoint_artifact().response.output
     assert r.session.capture_error is None
     assert "sandbox_capture_failed" not in {gap.code for gap in finalize_run_result(result)[1].gaps}
+    await r.close()
+
+
+def stated_usage(calls: int, *, states_usage: bool = True) -> str:
+    """The worker's ``usage.json`` after ``calls`` model responses."""
+    usage = answered_result(calls, states_usage=states_usage).episode.response.usage
+    return SandboxUsage(usage=usage, answered_calls=calls).model_dump_json()
+
+
+async def recovered_response(r: SandboxNOOARunner, receipt: CleanupReceipt):
+    """Run a worker that left no result and return the response its checkpoint is reported with."""
+    if receipt["timed_out"]:
+        result = await r.run(payload().request)
+        assert result.termination_reason is NOOATerminationReason.TIMEOUT_EXCEEDED
+    else:
+        with pytest.raises(NOOARunFailure) as caught:
+            await r.run(payload().request)
+        result = caught.value.result
+        assert worker_failure(caught.value).ran
+    return result.episode
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("receipt", [cleanup_receipt(return_code=137), cleanup_receipt(timed_out=True)])
+@pytest.mark.parametrize("not_found_as_error", [False, True])
+async def test_checkpoint_of_a_killed_worker_states_the_usage_of_every_model_response_it_received(
+    receipt: CleanupReceipt, not_found_as_error: bool
+) -> None:
+    """The checkpoint on disk is older than the worker's last model responses; ``usage.json`` is not."""
+    r, s = runner()
+    s.files[r.directory + "/cleanup.json"] = json.dumps(receipt)
+    s.files[r.directory + "/checkpoint.json"] = _checkpoint_snapshot(answered_result(3)).model_dump_json()
+    s.files[r.directory + "/usage.json"] = stated_usage(5)
+    if not_found_as_error:
+        report_absent_files_as_not_found(s)
+    episode = await recovered_response(r, receipt)
+    assert episode.response.usage == answered_result(5).episode.response.usage
+    assert (episode.response.usage.input_tokens, episode.response.usage.output_tokens) == (50, 10)
+    # Only the total changes: the transcript and the model call references stay the checkpoint's.
+    assert episode.response.output == answered_result(3).episode.response.output
+    assert len(episode.observations.records[0].model_calls) == 3
+    gaps = {gap.code: gap.detail for gap in episode.observations.gaps}
+    assert {"partial_checkpoint", "sandbox_result_unavailable"} <= set(gaps)
+    assert gaps["usage_newer_than_checkpoint"] == (
+        "The usage total covers the 5 model responses the worker received; the checkpoint holds 3 of them."
+    )
+    assert r.session.capture_error is None
+    await r.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("receipt", [cleanup_receipt(return_code=137), cleanup_receipt(timed_out=True)])
+@pytest.mark.parametrize(
+    "usage_file",
+    [None, "not-found-error", "transfer-error", "interrupted", "{}", stated_usage(2), stated_usage(3)],
+    ids=["missing", "not-found-error", "transfer-error", "malformed", "empty", "older", "same"],
+)
+async def test_checkpoint_keeps_its_own_usage_without_a_newer_usage_total(
+    receipt: CleanupReceipt, usage_file: str | None
+) -> None:
+    r, s = runner()
+    s.files[r.directory + "/cleanup.json"] = json.dumps(receipt)
+    s.files[r.directory + "/checkpoint.json"] = _checkpoint_snapshot(answered_result(3)).model_dump_json()
+    if usage_file == "not-found-error":
+        report_absent_files_as_not_found(s)
+    elif usage_file == "transfer-error":
+        download = s.download
+
+        async def fail_usage(source: str, destination: Path) -> None:
+            if source.endswith("/usage.json"):
+                raise RuntimeError("transfer failed")
+            await download(source, destination)
+
+        s.download = fail_usage
+    elif usage_file is not None:
+        s.files[r.directory + "/usage.json"] = usage_file
+    episode = await recovered_response(r, receipt)
+    assert episode.response.usage == answered_result(3).episode.response.usage
+    assert "usage_newer_than_checkpoint" not in {gap.code for gap in episode.observations.gaps}
+    assert r.session.capture_error is None
+    await r.close()
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_usage_is_unknown_when_a_later_model_response_reported_none() -> None:
+    r, s = runner()
+    s.files[r.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(return_code=137))
+    s.files[r.directory + "/checkpoint.json"] = _checkpoint_snapshot(answered_result(3)).model_dump_json()
+    s.files[r.directory + "/usage.json"] = stated_usage(4, states_usage=False)
+    episode = await recovered_response(r, cleanup_receipt(return_code=137))
+    assert episode.response.usage is None
+    assert "usage_newer_than_checkpoint" in {gap.code for gap in episode.observations.gaps}
+    await r.close()
+
+
+@pytest.mark.asyncio
+async def test_published_result_keeps_its_usage_whatever_the_usage_total_says() -> None:
+    r, s = runner()
+    complete_files(r, s)
+    s.files[r.directory + "/usage.json"] = stated_usage(5)
+    result = await r.run(payload().request)
+    assert result.episode.response.usage == run_result().episode.response.usage
+    await r.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="The sandbox worker requires POSIX signal handlers")
+async def test_worker_killed_inside_a_blocking_tool_call_reports_the_usage_of_its_last_model_response(
+    tmp_path: Path,
+) -> None:
+    """The real worker, killed while a tool call blocks its event loop after a second model response."""
+    source, destination = tmp_path / "input.json", tmp_path / "result.json"
+    source.write_text(payload().model_dump_json())
+    script = textwrap.dedent(
+        """
+        import asyncio
+        import sys
+        import time
+        from pathlib import Path
+        from responses_api_agents.nooa_agent import sandbox_entrypoint as entrypoint
+        from responses_api_agents.nooa_agent.tests.test_sandbox_entrypoint import answered_result
+
+        class Runner:
+            def __init__(self, **kwargs):
+                self.on_progress = kwargs["on_progress"]
+
+            async def run(self, request):
+                self.on_progress(answered_result(1))
+                while not Path(sys.argv[2]).with_name("checkpoint.json").exists():
+                    await asyncio.sleep(0.01)
+                # The second model response, then a tool call that never gives the event loop back.
+                self.on_progress(answered_result(2))
+                print("blocked", flush=True)
+                time.sleep(3600)
+
+        entrypoint.InProcessNOOARunner = Runner
+        asyncio.run(entrypoint._main(Path(sys.argv[1]), Path(sys.argv[2])))
+        """
+    )
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        script,
+        str(source),
+        str(destination),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        assert await asyncio.wait_for(process.stdout.readline(), timeout=30) == b"blocked\n"
+        process.kill()
+        await asyncio.wait_for(process.communicate(), timeout=10)
+        assert process.returncode == -signal.SIGKILL
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.communicate()
+    assert not destination.exists()
+    checkpoint = SandboxCheckpoint.model_validate_json((tmp_path / "checkpoint.json").read_text())
+    assert checkpoint.response.usage == answered_result(1).episode.response.usage
+
+    r, s = runner()
+    s.files[r.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(return_code=137))
+    for name in ("checkpoint.json", "usage.json"):
+        s.files[f"{r.directory}/{name}"] = (tmp_path / name).read_text()
+    episode = await recovered_response(r, cleanup_receipt(return_code=137))
+    assert episode.response.usage == answered_result(2).episode.response.usage
+    assert isinstance(episode.response.usage, NeMoGymResponseUsage)
+    assert len(episode.observations.records[0].model_calls) == 1
     await r.close()
 
 

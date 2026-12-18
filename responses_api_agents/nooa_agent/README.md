@@ -234,6 +234,13 @@ fails `agent_run_error` without grading or repeating it; a deployment maps it to
 ended on its own without saved work may never have started its task and stays an error. A result file the sandbox
 provider reports as not found, beside a checkpoint it serves, is a missing result, so the checkpoint is read.
 
+A checkpoint is written in the background, so the one a stopped worker leaves can be older than its last model
+responses. The worker also writes `usage.json` at each model response, before it acts on the response: the usage
+total and the number of model responses it covers. When that file covers more responses than the checkpoint holds,
+the returned response states its usage total and the gap `usage_newer_than_checkpoint` records both counts. The
+transcript stays the checkpoint's. Without a newer `usage.json`, as with a runtime bundle prepared before this
+file existed, the checkpoint's own total is returned.
+
 Partial checkpoints remain available for failure inspection; they never authorize grading. Transient artifact
 transfer failures receive one retry within the existing capture deadline. Worker startup and supervisor failures
 retain up to 2,000 characters of output-log diagnostics after artifact capture.

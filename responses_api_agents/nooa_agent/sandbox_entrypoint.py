@@ -14,6 +14,11 @@ SandboxNOOARunner (introduced in PR #3851) supplies the shared supervisor's
 execution timeout, which also bounds model requests and their connection retries.
 Standalone callers must enforce the same process deadline.
 
+A checkpoint is written off the event loop and can be older than the worker's last
+model responses when the worker is killed. ``usage.json`` is written at each model
+response, before the worker acts on it, so the controller can still state the usage
+of every response the worker received.
+
 Artifacts are private (0600). The supervisor launches the worker without changing
 its UID, and the provider's artifact reader must use that UID or privileged file
 access. Cross-UID, unprivileged artifact collection is not supported.
@@ -37,8 +42,19 @@ from nemo_gym.client import (
     request,
     set_global_aiohttp_client,
 )
-from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, rollout_context
-from nemo_gym.trajectory import AgentEpisode, AgentObservationBundle, ObservationGap, TrajectoryRecord
+from nemo_gym.core import (
+    NeMoGymResponse,
+    NeMoGymResponseCreateParamsNonStreaming,
+    NeMoGymResponseUsage,
+    rollout_context,
+)
+from nemo_gym.trajectory import (
+    AgentEpisode,
+    AgentInvocation,
+    AgentObservationBundle,
+    ObservationGap,
+    TrajectoryRecord,
+)
 from responses_api_agents.nooa_agent.invocation import NOOAInvocationConfig
 from responses_api_agents.nooa_agent.policy_settings import PolicySettings
 from responses_api_agents.nooa_agent.result import finalize_run_result, is_transient_infrastructure_error
@@ -107,6 +123,20 @@ class SandboxCheckpoint(SandboxResult):
     partial: Literal[True]
 
 
+class SandboxUsage(BaseModel):
+    """The usage total of the model responses the worker has received so far."""
+
+    usage: NeMoGymResponseUsage | None = Field(
+        description="The sum over those responses; None when one of them reported no usage."
+    )
+    answered_calls: int = Field(ge=0, description="How many model responses the total covers.")
+
+
+def answered_calls(observations: AgentObservationBundle) -> int:
+    """How many model responses an observation bundle holds: its invocations reference each one once."""
+    return sum(len(record.model_calls) for record in observations.records if isinstance(record, AgentInvocation))
+
+
 def _write_json(path: Path, value: BaseModel) -> None:
     # Serialize before opening the temporary file. A failed or interrupted write
     # leaves the previous complete snapshot intact; unique paths avoid temp races.
@@ -169,6 +199,8 @@ class _CheckpointWriter:
 
     def __init__(self, path: Path) -> None:
         self._path = path
+        self._usage_path = path.with_name("usage.json")
+        self._answered_calls = 0
         self._pending: SandboxCheckpoint | None = None
         self._task: asyncio.Task[None] | None = None
         self._closed = False
@@ -181,6 +213,22 @@ class _CheckpointWriter:
         self._pending = _checkpoint_snapshot(result)
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._write_pending())
+        self._write_usage(self._pending)
+
+    def _write_usage(self, snapshot: SandboxCheckpoint) -> None:
+        # The snapshot reaches the disk only after the event loop runs again and a thread has serialized the whole
+        # transcript. A worker that is killed first, or whose loop the model's next tool call blocks, leaves a
+        # checkpoint without its last model responses. Their usage total is small, so it is written here, on the
+        # loop, before the caller acts on the response. Best effort, like the checkpoint itself.
+        answered = answered_calls(snapshot.observations)
+        if snapshot.response is None or answered <= self._answered_calls:
+            return
+        try:
+            _write_json(self._usage_path, SandboxUsage(usage=snapshot.response.usage, answered_calls=answered))
+        except Exception:
+            logger.exception("Failed to persist NOOA usage total")
+        else:
+            self._answered_calls = answered
 
     async def _write_pending(self) -> None:
         while self._pending is not None:

@@ -20,7 +20,13 @@ from responses_api_agents.nooa_agent.config import NOOAInvocationConfig
 from responses_api_agents.nooa_agent.policy_settings import PolicySettings
 from responses_api_agents.nooa_agent.result import is_transient_infrastructure_error, set_response_lifecycle
 from responses_api_agents.nooa_agent.runner import NOOARunFailure, NOOARunRequest, NOOARunResult
-from responses_api_agents.nooa_agent.sandbox_entrypoint import SandboxCheckpoint, SandboxInput, SandboxResult
+from responses_api_agents.nooa_agent.sandbox_entrypoint import (
+    SandboxCheckpoint,
+    SandboxInput,
+    SandboxResult,
+    SandboxUsage,
+    answered_calls,
+)
 from responses_api_agents.nooa_agent.task_tools import TaskToolSetupError
 from responses_api_agents.nooa_agent.termination import NOOATerminationReason
 
@@ -341,6 +347,18 @@ class SandboxNOOARunner:
         if trace_gap is not None and self.observations is not None:
             self.observations = self.observations.model_copy(update={"gaps": [*self.observations.gaps, trace_gap]})
 
+    async def _newer_usage(self, checkpoint: SandboxCheckpoint) -> SandboxUsage | None:
+        """The worker's usage total, when it covers more model responses than the checkpoint holds.
+
+        The worker writes ``usage.json`` at each model response, before the checkpoint with that response reaches
+        the disk. A file that is missing, unreadable or not newer changes nothing: the checkpoint's total stands.
+        """
+        try:
+            stated = SandboxUsage.model_validate_json(await self._read_artifact("usage.json"))
+        except Exception:  # noqa: BLE001 - the total is an addition to the checkpoint, never a reason to lose it
+            return None
+        return stated if stated.answered_calls > answered_calls(checkpoint.observations) else None
+
     async def _collect_result(self) -> None:
         """Prefer terminal evidence; recovered checkpoints can never establish completion."""
         capture_error: Exception | None = None
@@ -365,6 +383,7 @@ class SandboxNOOARunner:
             code="sandbox_result_unavailable",
             detail=f"NOOA terminal result is {unavailable}; recovered evidence cannot establish completion.",
         )
+        newer_usage: SandboxUsage | None = None
         try:
             checkpoint = SandboxCheckpoint.model_validate_json(await self._read_artifact("checkpoint.json"))
         except (FileNotFoundError, ValidationError):
@@ -379,6 +398,7 @@ class SandboxNOOARunner:
                 # result, not a failed capture, so the checkpoint is read as it is for a provider that raises
                 # FileNotFoundError.
                 capture_error = None
+            newer_usage = await self._newer_usage(checkpoint)
         if checkpoint is None:
             self.observations = AgentObservationBundle(source="nooa", gaps=[gap])
         else:
@@ -386,18 +406,25 @@ class SandboxNOOARunner:
                 "NOOA worker exited without a valid final result; checkpoint evidence is partial and not gradable."
             )
             observations = checkpoint.observations.model_copy(deep=True)
-            observations.gaps = list(
-                {
-                    item.model_dump_json(): item
-                    for item in [*observations.gaps, gap, ObservationGap(code="partial_checkpoint", detail=detail)]
-                }.values()
-            )
+            gaps = [*observations.gaps, gap, ObservationGap(code="partial_checkpoint", detail=detail)]
+            response = checkpoint.response
+            if newer_usage is not None and response is not None:
+                # The transcript stays the checkpoint's: only the total gains the responses it lacks.
+                response = response.model_copy(update={"usage": newer_usage.usage})
+                gaps.append(
+                    ObservationGap(
+                        code="usage_newer_than_checkpoint",
+                        detail=(
+                            f"The usage total covers the {newer_usage.answered_calls} model responses the worker "
+                            f"received; the checkpoint holds {answered_calls(checkpoint.observations)} of them."
+                        ),
+                    )
+                )
+            observations.gaps = list({item.model_dump_json(): item for item in gaps}.values())
             self.checkpoint = checkpoint.model_copy(
                 update={
-                    "response": set_response_lifecycle(
-                        checkpoint.response, NOOATerminationReason.INFRASTRUCTURE_ERROR, detail
-                    )
-                    if checkpoint.response is not None
+                    "response": set_response_lifecycle(response, NOOATerminationReason.INFRASTRUCTURE_ERROR, detail)
+                    if response is not None
                     else None,
                     "observations": observations,
                     "termination_reason": NOOATerminationReason.INFRASTRUCTURE_ERROR,
