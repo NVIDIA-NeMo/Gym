@@ -16,13 +16,16 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from nemo_gym.core import PROVIDER_UNAVAILABLE, VERIFIER_ERROR
 from nemo_gym.sandbox import (
     AsyncSandbox,
+    SandboxExecResult,
     SandboxResources,
     SandboxSpec,
+    get_provider_class,
+    provider_capabilities,
     resolve_provider_config,
     resolve_provider_metadata,
 )
@@ -39,6 +42,43 @@ from resources_servers.deepcad.task_data import TaskData
 
 LOGGER = logging.getLogger(__name__)
 HERE = Path(__file__).resolve().parent
+# Generated code never needs the network. Without a policy of its own, an OpenSandbox sandbox gets the provider's
+# default rule, which can still reach the run's model servers (``model_only``) or send no policy (``inherit``).
+NO_EGRESS = {"defaultAction": "deny", "egress": []}
+# OpenSandbox's command service (execd) listens on this port inside every sandbox. The OpenSandbox client uses the
+# same fixed port (``opensandbox.constants.DEFAULT_EXECD_PORT``).
+EXEC_SERVICE_PORT = 44772
+# Runs as the grading user before the program. The service runs commands as the image's default user, which is root
+# when sandbox_user is needed. A deployment that requires its per-sandbox token answers 401 or 403. Status 0 means a
+# refused connection, so no service on the port. A timeout or a lost reply leaves the answer unknown, so the check
+# fails and the sample is retried. Proxies are skipped, so the request stays on loopback. Redirects are not followed,
+# because the answer of another endpoint says nothing about this one. A redirect status is retried like any other.
+EXEC_SERVICE_PROBE = """
+import json, sys, urllib.error, urllib.request
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+request = urllib.request.Request(
+    f"http://127.0.0.1:{int(sys.argv[1])}/command",
+    data=json.dumps({"command": "true", "background": True}).encode(),
+    headers={"Content-Type": "application/json"},
+)
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+try:
+    with opener.open(request, timeout=5) as reply:
+        status = reply.status
+except urllib.error.HTTPError as error:
+    status = error.code
+except urllib.error.URLError as error:
+    if not isinstance(error.reason, ConnectionRefusedError):
+        raise
+    status = 0
+print(json.dumps({"status": status}))
+"""
 
 
 class RewardWeights(BaseModel):
@@ -61,6 +101,9 @@ class DeepCADResourcesServerConfig(BaseResourcesServerConfig):
     sandbox_provider: str | dict[str, Any] = "sandbox"
     sandbox_image: str = "deepcad-cadquery:2.8.0"
     sandbox_python: str = "python"
+    # The user that runs the import probe and generated code; null keeps the provider's default. OpenSandbox runs
+    # commands as root by default, so set it there to an image user (``cad`` in this Dockerfile) for the seal to hold.
+    sandbox_user: str | None = None
     preload_cq: bool = False  # Supply cq to generated code for legacy-reward experiments.
     max_concurrency: int = Field(default=4, ge=1)
     execution_timeout_s: int = Field(default=60, ge=1)
@@ -74,6 +117,16 @@ class DeepCADResourcesServerConfig(BaseResourcesServerConfig):
     voxel_resolution: int = Field(default=64, ge=8, le=256)
     reference_cache_root: str | None = None
     reward_weights: RewardWeights = Field(default_factory=RewardWeights)
+
+    @field_validator("sandbox_user")
+    @classmethod
+    def validate_sandbox_user(cls, value: str | None) -> str | None:
+        if value == "root":
+            # The probe also refuses user ID 0 under another name.
+            raise ValueError(
+                "sandbox_user must not be root, because the root seal step protects the download only from another user"
+            )
+        return value
 
     @model_validator(mode="after")
     def validate_metric(self) -> "DeepCADResourcesServerConfig":
@@ -138,6 +191,21 @@ def assistant_text(body: BaseVerifyRequest) -> str:
     if not messages:
         return ""
     return "\n".join(part.text for part in messages[-1].content if part.type == "output_text")
+
+
+class _ConfigurationError(RuntimeError):
+    """A setup error that is the same on every attempt, so the sample is masked at once, with no retry."""
+
+
+def _error_detail(result: SandboxExecResult) -> str:
+    """Return the end of a failed check's output, so the reason of a masked row tells the causes apart.
+
+    Both streams count. A background command on OpenSandbox puts both in stdout, and stderr can hold only the exit
+    status.
+    """
+    output = f"{result.stdout or ''} {result.stderr or ''}"
+    detail = " ".join(output.split())[-300:]
+    return f": {detail}" if detail else ""
 
 
 class DeepCADResourcesServer(SimpleResourcesServer):
@@ -259,15 +327,51 @@ class DeepCADResourcesServer(SimpleResourcesServer):
     def code_from_response(self, body: DeepCADVerifyRequest) -> str:
         return extract_code(assistant_text(body))
 
+    def _configuration_error(self, provider: dict[str, Any]) -> str | None:
+        if "opensandbox" not in provider:
+            return None
+        if not self.config.sandbox_user:
+            return "OpenSandbox grading needs sandbox_user, so generated code does not run as root"
+        # Only a deployment that declares packet-level enforcement applies the NO_EGRESS policy.
+        capabilities = provider_capabilities(get_provider_class("opensandbox"), config=provider["opensandbox"] or {})
+        if "no_network" not in capabilities.network_rules:
+            return (
+                "OpenSandbox grading needs networking.enforces_network_policy: true, so generated code has no network"
+            )
+        return None
+
     async def _evaluate(self, code: str, reference_step: str, *, view_mode: str = "axis") -> dict[str, Any]:
+        # A configuration error is the same on every attempt, so it is masked at once, with no retry delay. Any other
+        # error here is left to the attempt below, which masks it after the retries.
+        try:
+            provider = resolve_provider_config(self.config.sandbox_provider, self.server_client.global_config_dict)
+            reason = self._configuration_error(provider)
+        except Exception:
+            reason = None
+        if reason:
+            return self._configuration_mask(reason)
         # Regrade the same submission; never request another policy sample on an infrastructure failure.
         for attempt in range(self.config.inconclusive_verification_retries + 1):
-            result = await self._evaluate_once(code, reference_step, view_mode=view_mode)
+            try:
+                result = await self._evaluate_once(code, reference_step, view_mode=view_mode)
+            except _ConfigurationError as exc:
+                return self._configuration_mask(str(exc))
             if result.get("evaluation_completed", True):
                 return result
             if attempt < self.config.inconclusive_verification_retries:
                 await asyncio.sleep(min(2**attempt, 4))
         return result
+
+    @staticmethod
+    def _configuration_mask(reason: str) -> dict[str, Any]:
+        LOGGER.warning("DeepCAD configuration error: %s", reason)
+        return {
+            "reward": 0.0,
+            "mask_sample": True,
+            "evaluation_completed": False,
+            "failure_kind": PROVIDER_UNAVAILABLE,
+            "failure_reason": reason,
+        }
 
     async def _evaluate_once(self, code: str, reference_step: str, *, view_mode: str = "axis") -> dict[str, Any]:
         root = Path(self.config.reference_root).expanduser().resolve()
@@ -282,6 +386,10 @@ class DeepCADResourcesServer(SimpleResourcesServer):
         failure_kind = PROVIDER_UNAVAILABLE
         try:
             provider = resolve_provider_config(self.config.sandbox_provider, self.server_client.global_config_dict)
+            remote = "opensandbox" in provider
+            reason = self._configuration_error(provider)
+            if reason:
+                raise RuntimeError(reason)
             spec = SandboxSpec(
                 image=self.config.sandbox_image,
                 metadata=resolve_provider_metadata(
@@ -300,6 +408,7 @@ class DeepCADResourcesServer(SimpleResourcesServer):
                     "ENROOT_MOUNT_HOME": "no",
                 },
                 resources=SandboxResources(cpu=1, memory_mib=2048),
+                provider_options={"network_policy": dict(NO_EGRESS)} if remote else {},
                 files={
                     "/sandbox/model.py": code,
                     "/sandbox/runner.py": (HERE / "runner.py").read_text(),
@@ -310,14 +419,82 @@ class DeepCADResourcesServer(SimpleResourcesServer):
                 async with AsyncSandbox(provider, spec) as sandbox:
                     await sandbox.start()
                     python = shlex.quote(self.config.sandbox_python)
-                    probe = await sandbox.exec(f"{python} -c 'import cadquery'", timeout_s=30)
+                    as_user = {"user": self.config.sandbox_user} if self.config.sandbox_user else {}
+                    # An image can ship an old output. CadQuery does not report a failed overwrite, so a program that
+                    # cannot replace that file has the old shape graded as its answer.
+                    probe_command = (
+                        "test ! -e /sandbox/prediction.step && test ! -L /sandbox/prediction.step && "
+                        f"{python} -c 'import cadquery'"
+                    )
+                    if as_user:
+                        # Find setup errors here, where they mask the sample. In the program's shell they count as a
+                        # wrong answer. A program that runs as root can also change the sealed copy.
+                        probe_command = (
+                            'test "$(id -u)" -ne 0 && test -r /sandbox/model.py && test -r /sandbox/runner.py && '
+                            f"test -w /sandbox && : > /sandbox/run.log && {probe_command}"
+                        )
+                    probe = await sandbox.exec(probe_command, timeout_s=30, **as_user)
                     if probe.return_code or probe.error_type:
-                        raise RuntimeError("Sandbox image cannot import CadQuery")
+                        detail = _error_detail(probe)
+                        if as_user:
+                            raise RuntimeError(
+                                f"Sandbox user {self.config.sandbox_user} is root, cannot read the program, write "
+                                "/sandbox/run.log or import CadQuery, or the image already has /sandbox/prediction.step"
+                                f"{detail}"
+                            )
+                        raise RuntimeError(
+                            f"Sandbox image cannot import CadQuery or already has /sandbox/prediction.step{detail}"
+                        )
+                    if as_user:
+                        # If the command service runs a command for the grading user, the program can get root and
+                        # replace the sealed STEP before the download. No grade from such a deployment holds.
+                        service = await sandbox.exec(
+                            f"{python} -I -c {shlex.quote(EXEC_SERVICE_PROBE)} {EXEC_SERVICE_PORT}",
+                            timeout_s=30,
+                            **as_user,
+                        )
+                        if service.return_code or service.error_type:
+                            raise RuntimeError(f"Sandbox command service check failed{_error_detail(service)}")
+                        answer = (service.stdout or "").strip().splitlines()
+                        try:
+                            status = int(json.loads(answer[-1] if answer else "")["status"])
+                        except (ValueError, KeyError, TypeError) as exc:
+                            raise RuntimeError(f"Sandbox command service check gave no status: {exc}") from exc
+                        if 200 <= status < 300:
+                            raise _ConfigurationError(
+                                f"The sandbox command service on port {EXEC_SERVICE_PORT} runs commands for "
+                                f"sandbox_user {self.config.sandbox_user}, so the program can get root and replace the "
+                                "sealed STEP. The deployment must require its per-sandbox token"
+                            )
+                        if status == 0 and remote:
+                            # OpenSandbox runs the service in every sandbox. If the check finds no service, it did
+                            # not reach that service, so only an explicit refusal lets grading go on.
+                            raise RuntimeError(
+                                f"Sandbox command service refused the connection on port {EXEC_SERVICE_PORT}, but "
+                                "OpenSandbox runs one in every sandbox"
+                            )
+                        # Any other status, a redirect (3xx) included, leaves the answer of the service unknown.
+                        if status not in (0, 401, 403):
+                            raise RuntimeError(f"Sandbox command service answered sandbox_user with HTTP {status}")
+                        # The seal step switches to root. If only that switch fails, a failure found there masks
+                        # only the answers that reach the seal step, so the mean is biased. Checking it here, before
+                        # the program runs, masks every row that reaches this check, whatever the program does.
+                        # Empty, oversized or syntactically invalid code still scores zero before this check. A
+                        # provider can also accept the user and run the command as the default user, so the check
+                        # asks for user ID 0.
+                        switch = await sandbox.exec(
+                            'test "$(id -u)" -eq 0', user="root", env={"HOME": "/root"}, timeout_s=30
+                        )
+                        if switch.return_code or switch.error_type:
+                            raise RuntimeError(
+                                f"Sandbox cannot switch to root (user ID 0) for the seal step{_error_detail(switch)}"
+                            )
                     preload_flag = " --preload-cq" if self.config.preload_cq else ""
                     execution_deadline = time.monotonic() + self.config.execution_timeout_s
                     execution = await sandbox.exec(
                         f"{python} /sandbox/runner.py{preload_flag} > /sandbox/run.log 2>&1",
                         timeout_s=self.config.execution_timeout_s,
+                        **as_user,
                     )
                     if execution.error_type and execution.error_type != "timeout":
                         raise RuntimeError(f"Sandbox execution failed: {execution.error_type}")
@@ -327,8 +504,11 @@ class DeepCADResourcesServer(SimpleResourcesServer):
                             "failure_kind": "deepcad:execution",
                             "failure_reason": "Code timed out or did not produce valid solid geometry",
                         }
+                    # The program's user wrote the file and can read it. The image's default user can lack access.
                     check = await sandbox.exec(
-                        "test -f /sandbox/prediction.step && wc -c < /sandbox/prediction.step", timeout_s=10
+                        "test -f /sandbox/prediction.step && wc -c < /sandbox/prediction.step",
+                        timeout_s=10,
+                        **as_user,
                     )
                     if check.error_type:
                         raise RuntimeError(f"Sandbox artifact check failed: {check.error_type}")
@@ -365,13 +545,25 @@ class DeepCADResourcesServer(SimpleResourcesServer):
                             "failure_kind": "deepcad:geometry",
                             "failure_reason": "Artifact fusion failed or exceeded execution budget",
                         }
-                    sealed_path = json.loads(sealing.stdout or "")["path"]
+                    # The reply is the last line. An image can print other lines, for example when CadQuery loads.
+                    reply = (sealing.stdout or "").strip().splitlines()
+                    sealed_path = json.loads(reply[-1] if reply else "")["path"]
                     if not re.fullmatch(r"/tmp/deepcad-sealed-[A-Za-z0-9_-]+/prediction\.step", sealed_path):
                         raise RuntimeError("Invalid sealed artifact path")
                     await sandbox.download(sealed_path, prediction)
+                # The seal step returns a path only for a nonempty file within the limit. A download that disagrees
+                # is an infrastructure failure, so the same submission is retried and then masked. The host checks
+                # the size before it parses the file.
+                if not 0 < prediction.stat().st_size <= self.config.max_step_bytes:
+                    raise RuntimeError(
+                        "Downloaded STEP artifact is empty or larger than max_step_bytes, although the seal step "
+                        "accepted it"
+                    )
                 failure_kind = VERIFIER_ERROR
                 scored = await self._score(prediction, reference, view_mode=view_mode, artifact_dir=None)
                 return scored
+        except _ConfigurationError:
+            raise
         except Exception as exc:
             LOGGER.exception("DeepCAD infrastructure failure")
             return {

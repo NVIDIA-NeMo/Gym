@@ -466,7 +466,32 @@ row["_ng_model_sampling"] = {"temperature": 1.0, "top_p": 1.0, "max_output_token
 
 `temperature` and `top_p` replace the values of every model call the rollout's agent makes. `max_output_tokens` caps each call's output limit. Gym leaves a field you omit to the call. The task itself is unchanged.
 
-Also add this block to the Gym config, naming the model servers of the agents you train:
+With a vLLM model server using a chat template, set `reasoning_effort` to `low`, `medium`, `high`, or `max` for the trained agent's model calls. The string `"none"` disables thinking on templates that honor `enable_thinking: false`. An omitted or null task effort preserves the framework default. A helper or recovery call can request its own effort. A judge reached through the caller-sampling marker keeps its own settings.
+
+Use a model and harness that support the requested level. For example, a `max` row requires Pi 0.80.6 or later on Pi and OpenClaw 2026.9.5 or later on OpenClaw.
+
+The Agent Server returns HTTP 409 for a row effort (including `"none"`) if the concrete agent class has not opted in. `single_agent_turn` reports this as a terminal episode failure. A token cap alone requires no effort support. When integrating a harness, verify that a fixed solver setting cannot override the row before or after a tool call, then declare `supports_row_reasoning_effort: ClassVar[bool] = True` on the concrete agent class. Subclasses must opt in separately.
+
+On a `single_agent_turn` environment server, including its flat-row `single_agent_turn_legacy` entrypoint, set `use_task_model_call_sampling: true` to take the effort from the task's `responses_create_params.metadata.chat_template_kwargs` (for example, the JSON string `{"reasoning_effort":"medium"}`) and use its `max_output_tokens` as a per-call cap. This applies when the episode carries framework sampling values. Each model call uses the smallest of the task cap, the framework cap and its own output limit. The verifier still receives the original task.
+
+<Note>
+  To check prepared rows without a training framework, enable `use_task_model_call_sampling` on the running
+  environment server. Use `gym eval run --no-serve --config run.yaml --input tasks.jsonl --output rollouts.jsonl`
+  with your routing configuration in `run.yaml` (`environment_server_routes` for materialized tasks).
+
+  Add `"_ng_model_sampling": {}` **after data preparation**, beside `task_id` and `task_input` on each materialized
+  row you want to test, or beside `responses_create_params` on flat rows sent directly to `single_agent_turn_legacy`.
+  This applies the task's effort and per-call cap without adding framework defaults. If you omit the field,
+  the agent receives the original request and may reject those controls.
+
+  Use a vLLM route that renders a chat template. For this check, leave `model_call_sampling.required_model_servers`
+  unset and remove sampling pins such as `sampling_overrides.temperature`. Even an empty sampling object conflicts
+  with those pins and the Model Server returns HTTP 409.
+</Note>
+
+An agent that delegates a subtask can call `task_model_call_sampling(params, sampling)` from `nemo_gym.core` to get the activation parameters and the sampling values for the delegated calls. Keep the same sampling values when retrying an activation. Start a separate session to run it with different settings, since a retry can return a saved response.
+
+For framework training, add this block to the NeMo Gym config, naming the model servers of the agents you train:
 
 ```yaml
 model_call_sampling:

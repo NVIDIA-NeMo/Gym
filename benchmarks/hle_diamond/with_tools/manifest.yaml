@@ -1,0 +1,62 @@
+name: hle_diamond/with_tools
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-agent-loop
+domain: knowledge
+description: HLE-Diamond with tools, all 1000 questions (272 with an image) answered by an agent that
+  has the upstream web_search and web_fetch tools behind the HLE blocklist, graded by LLM-as-a-judge
+  sliced by partition; the comparable denominator for the published with-tools figures.
+modality:
+- text
+- image
+licensing: MIT
+authors:
+- rshahbazyan
+maintainers:
+- rimashahbazyan
+capabilities:
+- knowledge
+- knowledge/expert_knowledge
+- knowledge/knowledge_uncertainty
+- reasoning
+- reasoning/quantitative_reasoning
+- reasoning/deductive_reasoning
+- multimodal_input_understanding
+- multimodal_input_understanding/structured_visual_artifact_understanding
+- multimodal_input_understanding/cross_modal_understanding
+- retrieval_and_grounding
+- retrieval_and_grounding/open_retrieval
+- tool_and_computer_use
+- tool_and_computer_use/web_search
+domains:
+- mathematics
+- physics
+- humanities
+primary_metric: mean/reward
+requirements:
+  gpu: false
+  network: allowlist
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: unknown
+config_path: ../opencode_hle_tools_full.yaml
+resources_server: equivalence_llm_judge
+agent_server: opencode_agent
+datasets:
+- name: hle_diamond_opencode_full
+  type: benchmark
+  jsonl_fpath: benchmarks/hle_diamond/data/hle_diamond_benchmark_opencode_full.jsonl
+  prepare_script: benchmarks/hle_diamond/prepare_opencode_legacy.py
+  num_repeats: 1
+model_server: policy_model
+canonical_split: test
+prompt_source: prepared
+adopted_from:
+  source: https://huggingface.co/datasets/cais/hle-diamond
+  ref: 04eeb7efa7e3e4f83a00cbd5ce436a38fd5dda23  # pragma: allowlist secret
+  reconciled: '2026-10-24'
+lifecycle: active

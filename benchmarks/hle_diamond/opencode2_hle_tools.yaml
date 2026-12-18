@@ -6,8 +6,9 @@
 # image build checks the installed binary against the sandbox_executable_sha256 set below.
 #
 # The agent keeps its name (hle_diamond_opencode_reference_agent), so sandbox_docker_local.yaml refuses this
-# preset too unless HLE_DIAMOND_ACK_UNRESTRICTED_EGRESS is set. Like opencode_hle_tools.yaml it redeclares no
-# dataset: selectable with --benchmark, not listed.
+# preset too unless HLE_DIAMOND_ACK_UNRESTRICTED_EGRESS is set. It redeclares no dataset, so it runs
+# opencode_hle_tools.yaml's under that file's taskset, hle_diamond/text/with_tools: selectable with --benchmark,
+# not listed.
 config_paths:
 - benchmarks/hle_diamond/opencode_hle_tools.yaml
 hle_diamond_opencode_reference_agent:

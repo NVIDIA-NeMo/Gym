@@ -43,6 +43,7 @@ from nemo_gym.config import get_global_config_dict
 from nemo_gym.core import (
     VERIFIER_ERROR,
     FailureBoundary,
+    NeMoGymResponseOutputMessage,
     NgFailureEvent,
     current_verifier_invocation_id,
     observe_failure,
@@ -80,11 +81,11 @@ logger = logging.getLogger(__name__)
 
 
 class FailureCode(str, Enum):
-    """Why ``reward`` is what it is. The first five are scored outcomes of the model's query; the
-    rest are verifier failures, on which the row is masked and ``failure_kind`` is set."""
+    """Why ``reward`` is what it is. Only verifier failures are masked and set ``failure_kind``."""
 
     NONE = "none"
     NO_SQL_EXTRACTED = "no_sql_extracted"
+    MULTIPLE_SQL_BLOCKS = "multiple_sql_blocks"
     RESULT_MISMATCH = "result_mismatch"
     EXECUTION_ERROR = "execution_error"
     EXECUTION_TIMEOUT = "execution_timeout"
@@ -114,49 +115,29 @@ def _observe_verifier_failure(
     observe_failure(failure)
 
 
-def extract_sql_from_response(text: Optional[str]) -> Optional[str]:
-    """Extract SQL from a model response (CODEBLOCK mode).
+_SQL_OPEN = re.compile(r"```[ \t]*sql\b", re.IGNORECASE)
 
-    Behavior:
-    - No ` ```sql ``` ` block found → return ``None``. The caller scores this
-      as a hard 0 without attempting execution (no query to run). The ``sql``
-      fence tag is matched case-insensitively (e.g. ` ```SQL ` also matches);
-      the captured SQL content's case is left untouched.
-    - Multiple blocks → use the LAST one.
-    - SQL comments (``--...``, ``/*...*/``) are left as-is: SQLite's parser
-      ignores them natively, so stripping them before execution is unnecessary.
-      Internal newlines are preserved (only leading/trailing whitespace is
-      trimmed) so a ``--`` line comment can't merge onto the same line as
-      the SQL that follows it.
-    - Drop a leading ``**bold**`` header that some models emit before the query.
-    """
-    if not text:
-        return None
 
-    # \b after "sql" so IGNORECASE doesn't also match unrelated tags that merely start with
-    # those letters (```SQLite, ```sqlalchemy, ...).
-    opening = re.compile(r"```sql\b", re.IGNORECASE)
-    letter = re.compile(r"[a-zA-Z]", re.IGNORECASE)
-    last_content = None
-    position = 0
-    # Match the same non-overlapping spans as the former lazy regex, without
-    # backtracking over long unfinished responses. In particular, its required
-    # letter can occur after an intervening fence; retain that existing behavior.
-    while start := opening.search(text, position):
-        first_letter = letter.search(text, start.end())
-        if first_letter is None:
-            break
-        end = text.find("```", first_letter.end())
-        if end == -1:
-            break
-        last_content = text[start.end() : end]
-        position = end + 3
-    if last_content is None:
-        return None
+def _parse_sql_answer(text: str | None) -> tuple[str | None, FailureCode]:
+    """Require one complete SQL block. Stop at a second opener, even if generation cut it short."""
+    if not text or not (start := _SQL_OPEN.search(text)):
+        return None, FailureCode.NO_SQL_EXTRACTED
+    if _SQL_OPEN.search(text, start.end()):
+        return None, FailureCode.MULTIPLE_SQL_BLOCKS
+    end = text.find("```", start.end())
+    if end == -1:
+        return None, FailureCode.NO_SQL_EXTRACTED
 
-    ans = last_content.strip()
-    ans = re.sub(r"^\*\*.*\*\*", "", ans).strip()
-    return ans
+    # Drop a leading bold header, preserving comments and internal newlines for the SQL parser.
+    sql = re.sub(r"^\*\*.*\*\*", "", text[start.end() : end].strip()).strip()
+    if not re.search(r"[a-z]", sql, re.IGNORECASE):
+        return None, FailureCode.NO_SQL_EXTRACTED
+    return sql, FailureCode.NONE
+
+
+def extract_sql_from_response(text: str | None) -> str | None:
+    """Extract a single fenced SQL query from final-answer text, or return ``None``."""
+    return _parse_sql_answer(text)[0]
 
 
 class BirdSqlResourcesServerConfig(BaseResourcesServerConfig):
@@ -238,6 +219,54 @@ class BirdSqlVerifyResponse(BaseVerifyResponse):
     failure_reason: Optional[FailureCode] = None
 
 
+_THINK_OPEN = re.compile(r"\s*<think>")
+
+
+def _strip_leading_reasoning(text: str, *, implicit_open: bool) -> str:
+    """Skip consecutive reasoning sections without removing tags inside the visible answer."""
+    offset = 0
+    # Some chat templates supply the opening tag, as in BIRD's saved example rollouts.
+    if implicit_open and not _THINK_OPEN.match(text):
+        closing = re.search(r"^[ \t]*</think>[ \t]*\r?$", text, re.MULTILINE)
+        if closing and "<think>" not in text[: closing.start()]:
+            offset = closing.end()
+    while opening := _THINK_OPEN.match(text, offset):
+        end = text.find("</think>", opening.end())
+        if end == -1:
+            return ""
+        offset = end + len("</think>")
+    return text[offset:]
+
+
+def _answer_texts(body: BirdSqlVerifyRequest) -> tuple[str, str]:
+    """Keep the full model output for diagnostics and only grade the final assistant turn."""
+    generated = []
+    final = []
+    explicit_final = False
+    has_reasoning_item = False
+    for item in body.response.output:
+        if isinstance(item, NeMoGymResponseOutputMessage):
+            parts = [part.text for part in item.content if part.type == "output_text"]
+            generated.extend(parts)
+            # Only the first explicit final marker starts a new answer. Later parts belong to it.
+            if item.phase == "final_answer" and not explicit_final:
+                final.clear()
+                explicit_final = True
+            if item.phase != "commentary":
+                final.extend(parts)
+        elif item.type == "reasoning":
+            has_reasoning_item = True
+        elif item.type != "compaction":
+            # Harnesses may include tool calls, results and input messages in the trajectory.
+            final.clear()
+            explicit_final = False
+            has_reasoning_item = False
+    text = "".join(final)
+    if not explicit_final:
+        text = _strip_leading_reasoning(text, implicit_open=not has_reasoning_item)
+    return "".join(generated), text
+
+
 # Execution failures that are logged as they happen, with running totals, so a bad run can be spotted and stopped.
 _EXECUTION_FAILURE_LABELS = {
     FailureCode.GOLD_EXECUTION_ERROR: "gold-sql-error",
@@ -250,6 +279,7 @@ _EXECUTION_FAILURE_LABELS = {
 # Per-rollout 0/1 scores reported next to accuracy, each over every rollout. Names are the metric names users see.
 _FAILURE_SCORE_NAMES = (
     "no_sql",
+    "multiple_sql_blocks",
     "gold-sql-timeout",
     "pred-sql-timeout",
     "sql-timeout",
@@ -389,7 +419,7 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
         raise AssertionError("unreachable")  # pragma: no cover
 
     async def verify(self, body: BirdSqlVerifyRequest) -> BirdSqlVerifyResponse:
-        generated = body.response.output_text or ""
+        generated, final_answer = _answer_texts(body)
 
         base_payload = body.model_dump()
         for f in ("question", "gt_sql", "db_id", "difficulty", "id"):
@@ -409,19 +439,16 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
                 **kwargs,
             )
 
-        extracted_sql = extract_sql_from_response(generated)
+        extracted_sql, failure_reason = _parse_sql_answer(final_answer)
 
         if extracted_sql is None:
-            # No fenced ```sql``` block at all -- nothing to execute. Scored as a hard 0
-            # rather than running a filler query like "SELECT 1" against the gold query:
-            # that filler always mismatches anyway, so it added execution cost and a
-            # misleading EXECUTION_ERROR-shaped failure without changing the reward.
+            # Invalid answer format is a scored model error. Skip execution in every dialect.
             return observe_programmatic_grading(
                 lambda: _response(
                     reward=0.0,
                     extracted_sql=None,
-                    failure_reason=FailureCode.NO_SQL_EXTRACTED,
-                    had_codeblock=False,
+                    failure_reason=failure_reason,
+                    had_codeblock=failure_reason == FailureCode.MULTIPLE_SQL_BLOCKS,
                 )
             )
 
@@ -611,6 +638,7 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
         scores = {
             "accuracy": r.get("reward", 0.0) > 0,
             "no_sql": reason == FailureCode.NO_SQL_EXTRACTED,
+            "multiple_sql_blocks": reason == FailureCode.MULTIPLE_SQL_BLOCKS,
             "gold-sql-timeout": gold_timeout,
             "pred-sql-timeout": pred_timeout,
             "sql-timeout": gold_timeout or pred_timeout,

@@ -17,6 +17,7 @@ config_paths:
       datasets:
       - name: mmlu-redux
         type: benchmark
+        taskset: mmlu-redux
         jsonl_fpath: benchmarks/mmlu-redux/data/mmlu-redux_benchmark.jsonl
         prompt_config: benchmarks/prompts/generic/general-boxed.yaml
         prepare_script: benchmarks/mmlu-redux/prepare.py

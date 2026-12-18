@@ -42,6 +42,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, TypeAdapter, Val
 
 from nemo_gym.config.global_config import model_call_sampling_config
 from nemo_gym.core.failure_transport import FailureHeader, RequestFailureLog
+from nemo_gym.core.model_call_sampling import current_model_call_reasoning_effort
 from nemo_gym.core.responses_api_types import (
     NeMoGymChatCompletion,
     NeMoGymChatCompletionCreateParamsNonStreaming,
@@ -338,9 +339,9 @@ class BaseResponsesAPIModelConfig(BaseRunServerInstanceConfig):
         default=False,
         description=(
             "Forward the effort of an Anthropic Messages request (`output_config.effort`) to the backend as the "
-            "Responses `reasoning.effort`, as a /v1/responses request states it. Off by default, which drops the "
-            "effort: the Claude Code CLI states one in every request, `high` unless configured, and a backend can "
-            "refuse a level that it does not serve. Servers that do not send their backend the reasoning effort of "
+            "Responses `reasoning.effort`. Off by default. Calls with a training row effort always forward the "
+            "request's explicit effort so helpers can override the solver default. Servers that do not send "
+            "their backend the reasoning effort of "
             "a request refuse the setting at startup. A request whose `output_config` is neither null nor an object, "
             "or whose effort the pinned OpenAI SDK does not list, is refused with 422."
         ),
@@ -467,6 +468,11 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
         """
         return False
 
+    @property
+    def template_effort_routes(self) -> frozenset[str]:
+        """Generation routes on which this server can apply a rollout's chat-template effort."""
+        return frozenset()
+
     def setup_webserver(self) -> FastAPI:
         if self.config.stream_keepalive_s is not None and not self._mints_response_ids():
             raise ValueError(
@@ -537,6 +543,7 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
         app.add_middleware(
             ModelSamplingMiddleware,
             required=sampling_config is not None and self.config.name in sampling_config.required_model_servers,
+            template_effort_routes=self.template_effort_routes,
         )
         app.add_middleware(GzipRequestMiddleware, max_decoded_bytes=self.config.gzip_max_decoded_bytes)
         return app
@@ -1019,13 +1026,20 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
         # Messages also dispatches through Responses, but its conversion cannot round-trip reasoning IDs.
         if (context := current_capture_context()) is not None:
             context.from_anthropic_messages = True
-        if self.config.forward_anthropic_reasoning_effort:
+        # Keep a helper's explicit effort when the trained agent's row sets a template default, too.
+        row_effort = current_model_call_reasoning_effort()
+        forward_effort = self.config.forward_anthropic_reasoning_effort or row_effort is not None
+        if forward_effort:
             _validate_forwarded_output_config(body)
         params = _ANTHROPIC_CONVERTER.anthropic_request_to_responses(
             body,
-            forward_reasoning_effort=self.config.forward_anthropic_reasoning_effort,
+            forward_reasoning_effort=forward_effort,
             nonleading_system_note=self.config.anthropic_nonleading_system_note,
         )
+        thinking = body.get("thinking")
+        if row_effort is not None and isinstance(thinking, dict) and thinking.get("type") == "disabled":
+            # A summary can use the solver URL and explicitly turn thinking off without setting output_config.
+            params.reasoning = {"effort": "none"}
         if body.get("stream"):
             return await self._stream_messages(request, body, params)
         anthropic_response = self._anthropic_response(body, await self._invoke_responses(request, params))

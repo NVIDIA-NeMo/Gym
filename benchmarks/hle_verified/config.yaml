@@ -32,6 +32,7 @@ hle_verified_equivalence_llm_judge_simple_agent:
       datasets:
       - name: hle_verified
         type: benchmark
+        taskset: hle_verified
         jsonl_fpath: benchmarks/hle_verified/data/hle_verified_benchmark.jsonl
         prompt_config: benchmarks/hle_verified/prompts/default.yaml
         prepare_script: benchmarks/hle_verified/prepare.py
