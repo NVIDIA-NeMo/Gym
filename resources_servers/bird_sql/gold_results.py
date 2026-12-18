@@ -27,9 +27,9 @@ ResultRow = tuple[Any, ...]
 _NON_FINITE = {"nan": math.nan, "inf": math.inf, "-inf": -math.inf}
 
 # SQLite's ways to read the clock or draw random numbers. The date and time functions also mean "now" when called
-# without a time value: ``date()``, ``strftime('%Y')``.
+# without a time value (``date()``, ``strftime('%Y')``) or with ``'subsec'`` or ``'subsecond'`` as the time value.
 _CLOCK_OR_RANDOM = re.compile(
-    r"""'now'|"now"|\bcurrent_(?:date|time|timestamp)\b|\brandom(?:blob)?\s*\("""
+    r"""'now'|"now"|'subsec(?:ond)?'|"subsec(?:ond)?"|\bcurrent_(?:date|time|timestamp)\b|\brandom(?:blob)?\s*\("""
     r"""|\b(?:date|time|datetime|julianday|unixepoch)\s*\(\s*\)|\bstrftime\s*\(\s*(?:'[^']*'|"[^"]*")\s*\)""",
     re.IGNORECASE,
 )

@@ -1,12 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
+import concurrent.futures
 import datetime
 import decimal
 import importlib.util
 import io
 import sqlite3
 import subprocess
+import threading
 import time
 import zipfile
 from pathlib import Path
@@ -33,7 +35,9 @@ from resources_servers.bird_sql.app import (
     extract_sql_from_response,
 )
 from resources_servers.bird_sql.eval_utils import (
+    GoldResultCache,
     SparkUnavailableError,
+    _result_bytes,
     execute_and_compare,
     execute_and_compare_spark,
     execute_spark,
@@ -434,6 +438,242 @@ async def test_execute_and_compare_gold_timeout(monkeypatch):
     assert match is False and err == "gold_sql_timeout" and gold is None and pred is None
 
 
+@pytest.mark.asyncio
+async def test_gold_cache_runs_gold_once_for_all_repeats(monkeypatch):
+    calls = []
+
+    def fake_execute(db_path, sql, timeout_s=None):
+        calls.append(sql)
+        time.sleep(0.05)
+        return [(1,)]
+
+    monkeypatch.setattr("resources_servers.bird_sql.eval_utils.execute_sqlite", fake_execute)
+    sem, cache = asyncio.Semaphore(8), GoldResultCache()
+
+    def compare():
+        return execute_and_compare(
+            Path("/x.sqlite"), gold_sql="GOLD", pred_sql="PRED", semaphore=sem, gold_cache=cache
+        )
+
+    # Three repeats at once, then one later: the gold runs once, every prediction runs.
+    results = await asyncio.gather(compare(), compare(), compare())
+    results.append(await compare())
+    assert all(r == (True, [(1,)], [(1,)], None) for r in results)
+    assert calls.count("GOLD") == 1 and calls.count("PRED") == 4
+
+
+@pytest.mark.asyncio
+async def test_gold_cache_retries_a_gold_timeout(monkeypatch):
+    slow = {"GOLD": True}
+
+    def fake_execute(db_path, sql, timeout_s=None):
+        if sql == "GOLD" and slow["GOLD"]:
+            raise TimeoutError
+        return [(1,)]
+
+    monkeypatch.setattr("resources_servers.bird_sql.eval_utils.execute_sqlite", fake_execute)
+    sem, cache = asyncio.Semaphore(4), GoldResultCache()
+    kwargs = dict(gold_sql="GOLD", pred_sql="PRED", semaphore=sem, gold_cache=cache)
+    assert (await execute_and_compare(Path("/x.sqlite"), **kwargs))[3] == "gold_sql_timeout"
+    slow["GOLD"] = False
+    assert await execute_and_compare(Path("/x.sqlite"), **kwargs) == (True, [(1,)], [(1,)], None)
+
+
+@pytest.mark.asyncio
+async def test_gold_cache_returns_a_gold_timeout_only_to_the_repeat_that_started_the_run(monkeypatch):
+    gold_runs = []
+
+    def fake_execute(db_path, sql, timeout_s=None):
+        if sql == "GOLD":
+            gold_runs.append(sql)
+            time.sleep(0.05)
+            if len(gold_runs) == 1:
+                raise TimeoutError
+        return [(1,)]
+
+    monkeypatch.setattr("resources_servers.bird_sql.eval_utils.execute_sqlite", fake_execute)
+    sem, cache = asyncio.Semaphore(8), GoldResultCache()
+
+    def compare():
+        return execute_and_compare(
+            Path("/x.sqlite"), gold_sql="GOLD", pred_sql="PRED", semaphore=sem, gold_cache=cache
+        )
+
+    results = await asyncio.gather(compare(), compare(), compare())
+    assert [r[3] for r in results] == ["gold_sql_timeout", None, None]
+    assert results[1] == results[2] == (True, [(1,)], [(1,)], None)
+    assert len(gold_runs) == 2
+
+
+@pytest.mark.asyncio
+async def test_gold_cache_keeps_running_when_one_waiting_rollout_is_cancelled(monkeypatch):
+    gold_started, release_gold = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def fake_execute_async(db_path, sql, semaphore, timeout_s=30.0, raise_on_timeout=False):
+        calls.append(sql)
+        if sql == "GOLD":
+            gold_started.set()
+            await release_gold.wait()
+        return [(1,)]
+
+    monkeypatch.setattr("resources_servers.bird_sql.eval_utils.execute_sqlite_async", fake_execute_async)
+    sem, cache = asyncio.Semaphore(4), GoldResultCache()
+
+    def compare():
+        return execute_and_compare(
+            Path("/x.sqlite"), gold_sql="GOLD", pred_sql="PRED", semaphore=sem, gold_cache=cache
+        )
+
+    first = asyncio.ensure_future(compare())
+    await gold_started.wait()
+    second = asyncio.ensure_future(compare())
+    await asyncio.sleep(0)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    release_gold.set()
+    assert await second == (True, [(1,)], [(1,)], None)
+    assert calls.count("GOLD") == 1
+
+
+@pytest.mark.asyncio
+async def test_gold_run_whose_only_repeat_is_cancelled_never_starts(monkeypatch):
+    calls = []
+
+    def fake_execute(db_path, sql, timeout_s=None):
+        calls.append(sql)
+        return [(1,)]
+
+    monkeypatch.setattr("resources_servers.bird_sql.eval_utils.execute_sqlite", fake_execute)
+    sem, cache = asyncio.Semaphore(1), GoldResultCache()
+
+    def compare(gold):
+        return execute_and_compare(Path("/x.sqlite"), gold_sql=gold, pred_sql="PRED", semaphore=sem, gold_cache=cache)
+
+    await sem.acquire()  # hold the only slot
+    a = asyncio.ensure_future(compare("GOLD_A"))
+    await asyncio.sleep(0.01)
+    a.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await a
+    b = asyncio.ensure_future(compare("GOLD_B"))
+    await asyncio.sleep(0.01)
+    sem.release()
+    assert await b == (True, [(1,)], [(1,)], None)
+    assert calls == ["GOLD_B", "PRED"]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_query_keeps_its_slot_until_sqlite_finishes(monkeypatch):
+    began, finish = threading.Event(), threading.Event()
+    calls = []
+
+    def fake_execute(db_path, sql, timeout_s=None):
+        calls.append(sql)
+        if sql == "A":
+            began.set()
+            finish.wait(5)
+        return [(1,)]
+
+    monkeypatch.setattr("resources_servers.bird_sql.eval_utils.execute_sqlite", fake_execute)
+    sem = asyncio.Semaphore(1)
+    a = asyncio.ensure_future(execute_sqlite_async(Path("/x.sqlite"), "A", sem))
+    await asyncio.to_thread(began.wait, 5)
+    a.cancel()
+    b = asyncio.ensure_future(execute_sqlite_async(Path("/x.sqlite"), "B", sem))
+    await asyncio.sleep(0.05)
+    assert calls == ["A"] and not a.done()
+    finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await a
+    assert await b == [(1,)] and calls == ["A", "B"]
+
+
+def test_prediction_time_limit_starts_when_sqlite_runs_it(monkeypatch):
+    calls = []
+
+    def fake_execute(db_path, sql, timeout_s=None):
+        calls.append(sql)
+        return [(1,)]
+
+    monkeypatch.setattr("resources_servers.bird_sql.eval_utils.execute_sqlite", fake_execute)
+    monkeypatch.setattr("resources_servers.bird_sql.eval_utils._OUTER_TIMEOUT_BUFFER_S", 0.0)
+
+    async def main():
+        # Its own event loop, so the one-thread pool ends with this test.
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(concurrent.futures.ThreadPoolExecutor(max_workers=1))
+        busy = threading.Event()
+        hold = loop.run_in_executor(None, busy.wait, 5)  # the only worker is busy with a gold query
+        compare = asyncio.ensure_future(
+            execute_and_compare(
+                Path("/x.sqlite"),
+                gold_sql="GOLD",
+                pred_sql="PRED",
+                semaphore=asyncio.Semaphore(4),
+                timeout_s=0.25,
+                gold_rows=[(1,)],
+            )
+        )
+        await asyncio.sleep(0.5)  # queued past the prediction's time limit
+        assert calls == []
+        busy.set()
+        await hold
+        return await compare
+
+    assert asyncio.run(main()) == (True, [(1,)], [(1,)], None)
+    assert calls == ["PRED"]
+
+
+@pytest.mark.asyncio
+async def test_gold_cache_keeps_results_within_its_byte_budget():
+    runs = []
+
+    def runner(key, delay=0.0):
+        async def run():
+            runs.append(key)
+            await asyncio.sleep(delay)
+            return [(key,)]
+
+        return run
+
+    cache = GoldResultCache(max_bytes=_result_bytes([("A",)]))
+    assert await cache.get(("db", "A"), runner("A")) == [("A",)]
+    assert await cache.get(("db", "A"), runner("A")) == [("A",)]
+    assert await cache.get(("db", "B"), runner("B")) == [("B",)]  # evicts A
+    assert await cache.get(("db", "A"), runner("A")) == [("A",)]
+    assert runs == ["A", "B", "A"]
+
+    # A result over the budget is kept by no one, but the repeats waiting on its run still share it.
+    small = GoldResultCache(max_bytes=0)
+    runs.clear()
+    shared = await asyncio.gather(*(small.get(("db", "C"), runner("C", 0.05)) for _ in range(3)))
+    assert shared == [[("C",)]] * 3 and runs == ["C"]
+    await small.get(("db", "C"), runner("C"))
+    assert runs == ["C", "C"]
+
+
+@pytest.mark.asyncio
+async def test_gold_timeout_applies_to_gold_only(monkeypatch):
+    budgets = {}
+
+    def fake_execute(db_path, sql, timeout_s=None):
+        budgets[sql] = timeout_s
+        return [(1,)]
+
+    monkeypatch.setattr("resources_servers.bird_sql.eval_utils.execute_sqlite", fake_execute)
+    await execute_and_compare(
+        Path("/x.sqlite"),
+        gold_sql="GOLD",
+        pred_sql="PRED",
+        semaphore=asyncio.Semaphore(4),
+        timeout_s=30.0,
+        gold_timeout_s=600.0,
+    )
+    assert budgets == {"GOLD": 600.0, "PRED": 30.0}
+
+
 # ---------------------------------------------------------------------------
 # BirdSqlResourcesServer.verify end-to-end (mock execute_and_compare)
 # ---------------------------------------------------------------------------
@@ -686,6 +926,48 @@ async def test_verify_correct_answer_against_real_database_scores_one(server_wit
     resp = await server_with_mocked_dbs.verify(body)
     _assert_scored(resp, 1.0, FailureCode.NONE)
     assert resp.execution_match is True
+
+
+@pytest.mark.asyncio
+async def test_verify_repeats_share_one_gold_run_with_the_gold_time_limit(
+    server_with_mocked_dbs, tiny_db, monkeypatch
+):
+    runs = []
+
+    def counting_execute(db_path, sql, timeout_s=None):
+        runs.append((sql, timeout_s))
+        return execute_sqlite(db_path, sql, timeout_s)
+
+    monkeypatch.setattr("resources_servers.bird_sql.eval_utils.execute_sqlite", counting_execute)
+    server_with_mocked_dbs.config.gold_sql_execution_timeout_s = 600.0
+    body = _make_verify_request("```sql\nSELECT x FROM t WHERE x > 0\n```", gt_sql="SELECT x FROM t")
+    for _ in range(3):
+        _assert_scored(await server_with_mocked_dbs.verify(body), 1.0, FailureCode.NONE)
+    assert runs.count(("SELECT x FROM t", 600.0)) == 1
+    assert runs.count(("SELECT x FROM t WHERE x > 0", 10.0)) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "gold",
+    [
+        "SELECT strftime('%Y', 'now') FROM t WHERE x = 1",
+        "SELECT CAST(unixepoch('subsec') AS INTEGER) FROM t WHERE x = 1",
+    ],
+)
+async def test_verify_grades_a_clock_reading_gold_query_against_the_current_clock(
+    server_with_mocked_dbs, tiny_db, monkeypatch, gold
+):
+    year = ["2026"]
+
+    def clock_execute(db_path, sql, timeout_s=None):
+        return [(year[0],)] if sql == gold else execute_sqlite(db_path, sql, timeout_s)
+
+    monkeypatch.setattr("resources_servers.bird_sql.eval_utils.execute_sqlite", clock_execute)
+    body = _make_verify_request(f"```sql\n{gold}\n```", gt_sql=gold)
+    _assert_scored(await server_with_mocked_dbs.verify(body), 1.0, FailureCode.NONE)
+    year[0] = "2027"  # the year turns between two rows
+    _assert_scored(await server_with_mocked_dbs.verify(body), 1.0, FailureCode.NONE)
 
 
 @pytest.mark.asyncio

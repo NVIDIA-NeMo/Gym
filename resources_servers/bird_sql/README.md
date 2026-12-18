@@ -82,7 +82,8 @@ BIRD's gold queries are SQLite, so by default the gold query runs on the SQLite 
 runs on the other engine. A dataset can instead ship its gold queries and databases per dialect. For those:
 
 - `dialect: postgres` with `postgres_gold: true` runs the gold query on the PostgreSQL server too, on the same schema
-  as the model's query, read-only and with the same timeout. No SQLite file is needed.
+  as the model's query, read-only and with the same timeout unless `gold_sql_execution_timeout_s` gives the gold
+  query its own. No SQLite file is needed.
 - `dialect: mysql` with `mysql_gold: true` does the same on a MySQL server that holds one database per `db_id`. The
   grader connects with `mysql_dsn` (`mysql://user[:password]@host:port`, a SELECT-only user). Each query runs alone
   (the connection does not accept several statements) in a `READ ONLY` transaction with a server-side
@@ -139,8 +140,8 @@ Where each part runs:
    gold query of those rows runs once while the image builds, on the image's own SQLite, and a verification of such
    a row then runs only the model's query. This removes the gold query's time from every verification, and a gold
    query that needs longer than `sql_execution_timeout_s` (up to 600 s at build time) becomes usable where the
-   host path masks its rows. Only `db_id` and `gt_sql` are read from the file; a row whose gold query is not in the
-   image is graded as before, by running it.
+   host path, with no `gold_sql_execution_timeout_s`, masks its rows. Only `db_id` and `gt_sql` are read from the
+   file; a row whose gold query is not in the image is graded as before, by running it.
 
    A dataset with its own databases per dialect goes into the same image: `--sqlite-databases-dir` adds a folder of
    `<db_id>/<db_id>.sqlite` files as they are (no Spark or PostgreSQL copy is made from them),
@@ -289,6 +290,21 @@ row keeps the model's answer and is masked instead of scored: `mask_sample=true`
 (`database_missing`, `gold_execution_error`, `gold_execution_timeout`,
 `unknown_error`). These are `failure_reason` values, not failure kinds in the
 registry.
+
+Repeats handled by the same host worker share a successful, cacheable SQLite gold
+result. A ground-truth timeout or error goes to the repeat whose run hit it, and
+the next repeat runs the query again. A ground-truth query that reads the clock or
+draws random numbers, and any ground-truth query run on PostgreSQL or MySQL
+(`postgres_gold`, `mysql_gold`), runs on every row instead. A worker keeps up to
+64 MiB of results and drops the least recently used first. With
+`sandbox_provider`, every verification runs in a fresh sandbox, which runs the
+ground-truth query again unless the image holds its result (`--gold-queries`).
+
+The ground-truth query has the same time limit as the predicted query unless
+`gold_sql_execution_timeout_s` sets its own. A few BIRD dev ground-truth queries
+need more than the default 30 s, so a higher gold limit keeps their rows scored.
+That limit does not apply with `sandbox_provider`; there, store slow gold results
+in the image instead (`--gold-queries`).
 
 ## Input JSONL format
 

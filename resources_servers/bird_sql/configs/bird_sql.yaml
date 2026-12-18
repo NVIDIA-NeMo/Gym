@@ -11,6 +11,8 @@ bird_sql_resources_server:
       bird_sql_dir: resources_servers/bird_sql/.bird_sql
       max_concurrency: 32
       sql_execution_timeout_s: 30.0
+      # Time limit for the ground-truth query only; null uses sql_execution_timeout_s. Its timeout masks the row.
+      gold_sql_execution_timeout_s: null
       # Set to `sandbox` (with a provider config such as
       # nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml) to run the gold and the model's SQL in a
       # fresh sandbox per verification instead of on this host, in any dialect. The server then needs no databases,

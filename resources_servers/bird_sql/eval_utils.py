@@ -21,8 +21,11 @@ import contextlib
 import datetime
 import decimal
 import sqlite3
+import sys
+import threading
 import time
 import uuid
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable, Optional
 
@@ -97,26 +100,64 @@ async def execute_sqlite_async(
     semaphore: asyncio.Semaphore,
     timeout_s: float = 30.0,
     raise_on_timeout: bool = False,
-) -> Optional[ResultSet]:
+) -> ResultSet | None:
     """Execute SQL asynchronously in a worker thread, bounded by semaphore.
 
     Returns ``None`` on timeout (unless ``raise_on_timeout`` is True) or query exception.
 
     ``timeout_s`` is enforced inside the query by ``execute_sqlite`` so a timed-out query frees its thread
-    before the semaphore is released. The outer ``wait_for`` is only a backstop with an extra
+    before the semaphore is released. The outer deadline is only a backstop with an extra
     ``_OUTER_TIMEOUT_BUFFER_S``: the progress handler checks elapsed time periodically and may fire slightly
     after the deadline, and the inner timeout must win so that no query is left running in the background.
+    Both deadlines start when a worker thread starts the query, so time queued for a thread does not count.
+
+    A caller cancelled before a thread starts the query never runs it. One cancelled after keeps its semaphore
+    slot until the thread finishes, so the slot is not handed to a new query while SQLite is still busy.
     """
     async with semaphore:
+        loop = asyncio.get_running_loop()
+        began = asyncio.Event()
+        lock = threading.Lock()
+        state = {"abandoned": False, "began": False}
+
+        def run() -> ResultSet | None:
+            with lock:
+                if state["abandoned"]:
+                    return None
+                state["began"] = True
+            loop.call_soon_threadsafe(began.set)
+            return execute_sqlite(db_path, sql, timeout_s)
+
+        work = loop.run_in_executor(None, run)
         try:
-            return await asyncio.wait_for(
-                asyncio.to_thread(execute_sqlite, db_path, sql, timeout_s),
-                timeout=timeout_s + _OUTER_TIMEOUT_BUFFER_S,
-            )
-        except asyncio.TimeoutError:
+            await began.wait()
+            done, _ = await asyncio.wait({work}, timeout=timeout_s + _OUTER_TIMEOUT_BUFFER_S)
+        except asyncio.CancelledError:
+            with lock:
+                state["abandoned"] = True
+                began_running = state["began"]
+            if began_running:
+                await _wait_through_cancellation(work)
+            raise
+        if not done:
             if raise_on_timeout:
-                raise
+                raise asyncio.TimeoutError
             return None
+        try:
+            return work.result()
+        except TimeoutError:
+            if raise_on_timeout:
+                raise asyncio.TimeoutError from None
+            return None
+
+
+async def _wait_through_cancellation(work: asyncio.Future[Any]) -> None:
+    """Wait until ``work`` finishes, also when cancelled again while waiting; the caller re-raises the cancel."""
+    while not work.done():
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait({work})
+    if not work.cancelled():
+        work.exception()  # retrieved, so an error the cancelled caller no longer needs is not logged
 
 
 def result_sets_match(gold: ResultSet, pred: ResultSet) -> bool:
@@ -440,12 +481,108 @@ async def execute_mysql_async(
 Runner = Callable[[str], Awaitable[Optional[ResultSet]]]
 
 
+# Bytes of gold result sets one ``GoldResultCache`` keeps, counted by ``_result_bytes``.
+GOLD_CACHE_MAX_BYTES = 64 * 1024 * 1024
+
+GoldKey = tuple[str, str]
+
+
+def _result_bytes(rows: ResultSet) -> int:
+    """Memory a result set holds: the list, its row tuples and their values."""
+    return sys.getsizeof(rows) + sum(sys.getsizeof(row) + sum(map(sys.getsizeof, row)) for row in rows)
+
+
+class _GoldRun:
+    def __init__(self, task: asyncio.Task[ResultSet | None]) -> None:
+        self.task = task
+        self.waiters = 0
+
+
+class GoldResultCache:
+    """One gold run per ``(database, gold SQL)``: the repeats of a task share it, also while it runs.
+
+    A gold timeout or error goes to the repeat that started that run. A repeat that was waiting on it runs the gold
+    once more for the others, so each repeat starts at most one run. A run that every waiting repeat has left is
+    cancelled: if it is still queued, it never starts.
+
+    Finished result sets are kept up to ``max_bytes``, least recently used first out. A larger one goes only to the
+    repeats waiting on its run. Callers pass no cache for a gold query whose result can change
+    (``gold_results.result_can_change``).
+    """
+
+    def __init__(self, max_bytes: int = GOLD_CACHE_MAX_BYTES) -> None:
+        self._max_bytes = max_bytes
+        self._bytes = 0
+        self._results: OrderedDict[GoldKey, tuple[ResultSet, int]] = OrderedDict()
+        self._running: dict[GoldKey, _GoldRun] = {}
+
+    async def get(self, key: GoldKey, run: Callable[[], Awaitable[ResultSet | None]]) -> ResultSet | None:
+        while True:
+            if key in self._results:
+                self._results.move_to_end(key)
+                return self._results[key][0]
+            entry = self._running.get(key)
+            started_here = entry is None
+            if entry is None:
+                entry = self._running[key] = _GoldRun(asyncio.ensure_future(self._run(key, run)))
+            entry.waiters += 1
+            try:
+                # Shielded: a cancelled repeat must not cancel the gold run that other repeats wait on.
+                rows = await asyncio.shield(entry.task)
+            except asyncio.CancelledError:
+                if entry.waiters == 1 and not entry.task.done():
+                    entry.task.cancel()
+                    if self._running.get(key) is entry:
+                        del self._running[key]
+                raise
+            except TimeoutError:
+                if started_here:
+                    raise
+                continue
+            finally:
+                entry.waiters -= 1
+            if rows is not None or started_here:
+                return rows
+
+    async def _run(self, key: GoldKey, run: Callable[[], Awaitable[ResultSet | None]]) -> ResultSet | None:
+        try:
+            rows = await run()
+            if rows is not None:
+                self._keep(key, rows)
+            return rows
+        finally:
+            if self._running.get(key) is not None and self._running[key].task is asyncio.current_task():
+                del self._running[key]
+
+    def _keep(self, key: GoldKey, rows: ResultSet) -> None:
+        size = _result_bytes(rows)
+        if size > self._max_bytes:
+            return
+        self._results[key] = (rows, size)
+        self._bytes += size
+        while self._bytes > self._max_bytes:
+            _, (_, evicted) = self._results.popitem(last=False)
+            self._bytes -= evicted
+
+
 async def _compare(
-    run_gold: Runner, run_pred: Runner, gold_sql: str, pred_sql: str
+    run_gold: Runner,
+    run_pred: Runner,
+    gold_sql: str,
+    pred_sql: str,
+    *,
+    gold_cache: GoldResultCache | None = None,
+    gold_key: GoldKey | None = None,
 ) -> tuple[bool, Optional[ResultSet], Optional[ResultSet], Optional[str]]:
-    """Run gold then pred (runners raise ``asyncio.TimeoutError`` on timeout) and compare."""
+    """Run gold then pred (runners raise ``asyncio.TimeoutError`` on timeout) and compare.
+
+    With ``gold_cache``, the gold runs once per ``gold_key`` and its result serves every later call.
+    """
     try:
-        gold_rows = await run_gold(gold_sql)
+        if gold_cache is not None and gold_key is not None:
+            gold_rows = await gold_cache.get(gold_key, lambda: run_gold(gold_sql))
+        else:
+            gold_rows = await run_gold(gold_sql)
     except asyncio.TimeoutError:
         return False, None, None, "gold_sql_timeout"
     if gold_rows is None:
@@ -470,6 +607,10 @@ def _known_rows(rows: ResultSet) -> Runner:
     return run
 
 
+def _gold_budget(timeout_s: float, gold_timeout_s: float | None) -> float:
+    return timeout_s if gold_timeout_s is None else gold_timeout_s
+
+
 async def execute_and_compare(
     db_path: Path,
     gold_sql: str,
@@ -477,17 +618,31 @@ async def execute_and_compare(
     semaphore: asyncio.Semaphore,
     timeout_s: float = 30.0,
     gold_rows: Optional[ResultSet] = None,
+    *,
+    gold_timeout_s: float | None = None,
+    gold_cache: GoldResultCache | None = None,
 ) -> tuple[bool, Optional[ResultSet], Optional[ResultSet], Optional[str]]:
     """Execute both queries on SQLite and compare. Returns (match, gold, pred, error_tag).
 
     ``gold_rows`` is the gold query's result on SQLite when it is already known (the rows ``execute_sqlite``
     returned for it): only the model's query runs then. The Spark and PostgreSQL variants take it the same way.
+    ``gold_timeout_s`` (default ``timeout_s``) bounds the gold query only, and ``gold_cache`` runs it once per
+    database and query; the Spark, PostgreSQL and MySQL variants take both the same way.
     """
 
-    async def run(sql: str) -> Optional[ResultSet]:
+    gold_s = _gold_budget(timeout_s, gold_timeout_s)
+
+    async def run_gold(sql: str) -> Optional[ResultSet]:
+        return await execute_sqlite_async(db_path, sql, semaphore, gold_s, raise_on_timeout=True)
+
+    async def run_pred(sql: str) -> Optional[ResultSet]:
         return await execute_sqlite_async(db_path, sql, semaphore, timeout_s, raise_on_timeout=True)
 
-    return await _compare(run if gold_rows is None else _known_rows(gold_rows), run, gold_sql, pred_sql)
+    if gold_rows is not None:
+        run_gold = _known_rows(gold_rows)
+    return await _compare(
+        run_gold, run_pred, gold_sql, pred_sql, gold_cache=gold_cache, gold_key=(str(db_path), gold_sql)
+    )
 
 
 async def execute_and_compare_spark(
@@ -498,14 +653,18 @@ async def execute_and_compare_spark(
     semaphore: asyncio.Semaphore,
     timeout_s: float = 30.0,
     gold_rows: Optional[ResultSet] = None,
+    *,
+    gold_timeout_s: float | None = None,
+    gold_cache: GoldResultCache | None = None,
 ) -> tuple[bool, Optional[ResultSet], Optional[ResultSet], Optional[str]]:
     """Run the BIRD gold SQL on SQLite and the model's Spark SQL on Spark, then compare. Same return as above.
 
     No gold transpilation: the gold stays the original SQLite query and only its result set is compared.
     """
+    gold_s = _gold_budget(timeout_s, gold_timeout_s)
 
     async def run_gold(sql: str) -> Optional[ResultSet]:
-        rows = await execute_sqlite_async(db_path, sql, semaphore, timeout_s, raise_on_timeout=True)
+        rows = await execute_sqlite_async(db_path, sql, semaphore, gold_s, raise_on_timeout=True)
         return None if rows is None else normalize_rows(rows)
 
     async def run_pred(sql: str) -> Optional[ResultSet]:
@@ -513,7 +672,9 @@ async def execute_and_compare_spark(
 
     if gold_rows is not None:
         run_gold = _known_rows(normalize_rows(gold_rows))
-    return await _compare(run_gold, run_pred, gold_sql, pred_sql)
+    return await _compare(
+        run_gold, run_pred, gold_sql, pred_sql, gold_cache=gold_cache, gold_key=(str(db_path), gold_sql)
+    )
 
 
 async def execute_and_compare_postgres(
@@ -526,6 +687,9 @@ async def execute_and_compare_postgres(
     timeout_s: float = 30.0,
     gold_rows: Optional[ResultSet] = None,
     gold_on_postgres: bool = False,
+    *,
+    gold_timeout_s: float | None = None,
+    gold_cache: GoldResultCache | None = None,
 ) -> tuple[bool, Optional[ResultSet], Optional[ResultSet], Optional[str]]:
     """Run the BIRD gold SQL on SQLite and the model's PostgreSQL on PostgreSQL, then compare. Same return as above.
 
@@ -533,11 +697,12 @@ async def execute_and_compare_postgres(
     ``gold_on_postgres`` the gold is itself PostgreSQL (a dataset written per dialect) and runs on the same schema as
     the model's SQL. ``gold_rows`` is a SQLite result, so it is not used then.
     """
+    gold_s = _gold_budget(timeout_s, gold_timeout_s)
 
     async def run_gold(sql: str) -> Optional[ResultSet]:
         if gold_on_postgres:
-            return await execute_postgres_async(pool, db_id, sql, semaphore, timeout_s, raise_on_timeout=True)
-        rows = await execute_sqlite_async(db_path, sql, semaphore, timeout_s, raise_on_timeout=True)
+            return await execute_postgres_async(pool, db_id, sql, semaphore, gold_s, raise_on_timeout=True)
+        rows = await execute_sqlite_async(db_path, sql, semaphore, gold_s, raise_on_timeout=True)
         return None if rows is None else normalize_rows(rows)
 
     async def run_pred(sql: str) -> Optional[ResultSet]:
@@ -545,7 +710,9 @@ async def execute_and_compare_postgres(
 
     if gold_rows is not None and not gold_on_postgres:
         run_gold = _known_rows(normalize_rows(gold_rows))
-    return await _compare(run_gold, run_pred, gold_sql, pred_sql)
+    return await _compare(
+        run_gold, run_pred, gold_sql, pred_sql, gold_cache=gold_cache, gold_key=(str(db_path), gold_sql)
+    )
 
 
 async def execute_and_compare_mysql(
@@ -557,20 +724,26 @@ async def execute_and_compare_mysql(
     semaphore: asyncio.Semaphore,
     timeout_s: float = 30.0,
     gold_on_mysql: bool = False,
+    *,
+    gold_timeout_s: float | None = None,
+    gold_cache: GoldResultCache | None = None,
 ) -> tuple[bool, Optional[ResultSet], Optional[ResultSet], Optional[str]]:
     """Run the gold SQL and the model's MySQL, then compare. Same return as above.
 
     No gold transpilation. With ``gold_on_mysql`` the gold is itself MySQL (a dataset written per dialect) and runs on
     the same database as the model's SQL; otherwise it is the original SQLite query, run on SQLite.
     """
+    gold_s = _gold_budget(timeout_s, gold_timeout_s)
 
     async def run_gold(sql: str) -> Optional[ResultSet]:
         if gold_on_mysql:
-            return await execute_mysql_async(dsn, db_id, sql, semaphore, timeout_s, raise_on_timeout=True)
-        rows = await execute_sqlite_async(db_path, sql, semaphore, timeout_s, raise_on_timeout=True)
+            return await execute_mysql_async(dsn, db_id, sql, semaphore, gold_s, raise_on_timeout=True)
+        rows = await execute_sqlite_async(db_path, sql, semaphore, gold_s, raise_on_timeout=True)
         return None if rows is None else normalize_rows(rows)
 
     async def run_pred(sql: str) -> Optional[ResultSet]:
         return await execute_mysql_async(dsn, db_id, sql, semaphore, timeout_s, raise_on_timeout=True)
 
-    return await _compare(run_gold, run_pred, gold_sql, pred_sql)
+    return await _compare(
+        run_gold, run_pred, gold_sql, pred_sql, gold_cache=gold_cache, gold_key=(str(db_path), gold_sql)
+    )
