@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 ARG UBUNTU_VERSION=24.04
 ARG PY_VERSION=3.12
 ARG KERNEL_ENV_PATH=/opt/envs/bmb
