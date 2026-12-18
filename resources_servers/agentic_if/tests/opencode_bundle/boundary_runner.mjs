@@ -1,6 +1,18 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 //
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
 // Drive if-boundary.mjs as OpenCode 1.17.11 does, for the Python tests: the plugin factory, the `config` hook on an
 // OpenCode-shaped config whose provider already has a fetch (the fake model server), then per call the `event` hook
 // (a saved assistant message), `chat.headers`, and the provider fetch the plugin installed.

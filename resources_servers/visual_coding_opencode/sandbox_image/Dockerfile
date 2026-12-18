@@ -1,6 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
 # Sandbox image for visual coding in OpenCode sandbox sessions (configs/visual_coding_opencode.yaml). The model's shell
 # has a Python image toolkit: Pillow, NumPy, SciPy, OpenCV and Matplotlib (models often plot crops or profiles to
 # inspect them). OpenCode is preinstalled under /opt/opencode/bin, so a sandbox that reaches only the model server can
