@@ -80,6 +80,66 @@ def test_failed_model_call_carries_its_invocation_without_mutating_headers(
     assert invocation["model_response_ids"] == []
 
 
+def test_model_calls_dropped_at_the_stale_timeout_are_recorded_and_still_raised() -> None:
+    """Hermes counts a call it dropped in its stale streak and raises the closed connection's error or a
+    TimeoutError of its own, then retries the call itself. The observer records each drop under the call it belongs
+    to and lets the error through; a failure that leaves the streak alone is not a drop."""
+    dropped_connection = ConnectionError("Connection error.")
+    answers = [dropped_connection, TimeoutError("timed out"), "response-1", dropped_connection, "response-2"]
+
+    class StalledAgent(_Agent):
+        _consecutive_stale_streams = 0
+
+        def _interruptible_api_call(self, api_kwargs):
+            answer = answers.pop(0)
+            if isinstance(answer, BaseException):
+                self._consecutive_stale_streams += 1
+                raise answer
+            self._consecutive_stale_streams = 0
+            return {"id": answer}
+
+    agent = StalledAgent()
+    observer = SandboxHermesObserver().instrument(agent)
+    for expected in (ConnectionError, TimeoutError, None, ConnectionError, None):
+        if expected is None:
+            agent._interruptible_api_call({})
+        else:
+            with pytest.raises(expected):
+                agent._interruptible_api_call({})
+
+    observations = observer.finish({"messages": [], "completed": True}, None)
+    timeouts = observations["model_call_timeouts"]
+    assert [(item["invocation_id"], item["model_call"], item["attempt"], item["error_type"]) for item in timeouts] == [
+        ("root", 1, 1, "ConnectionError"),
+        ("root", 1, 2, "TimeoutError"),
+        ("root", 2, 1, "ConnectionError"),
+    ]
+    assert len({item["event_id"] for item in timeouts}) == 3
+    assert all(item["elapsed_ms"] >= 0 for item in timeouts)
+    assert observations["invocations"][0]["model_response_ids"] == ["response-1", "response-2"]
+    assert observations["gaps"] == []
+
+
+@pytest.mark.parametrize("error", [RuntimeError("HTTP 400: rejected"), InterruptedError("Agent interrupted")])
+def test_other_model_call_errors_are_not_recorded_as_stale_timeouts(error: Exception) -> None:
+    """A rejection leaves Hermes' stale streak alone; an interrupted wait can raise it, and is not a drop."""
+
+    class FailingAgent(_Agent):
+        _consecutive_stale_streams = 0
+
+        def _interruptible_api_call(self, api_kwargs):
+            if isinstance(error, InterruptedError):
+                self._consecutive_stale_streams += 1
+            raise error
+
+    agent = FailingAgent()
+    observer = SandboxHermesObserver().instrument(agent)
+    with pytest.raises(type(error)):
+        agent._interruptible_api_call({})
+
+    assert observer.finish(None, None)["model_call_timeouts"] == []
+
+
 @pytest.mark.parametrize("kwargs", [{"changed_argument": {}}, {"api_kwargs": {"extra_headers": 42}}])
 def test_header_observation_failure_preserves_original_call(kwargs: dict) -> None:
     calls = []
