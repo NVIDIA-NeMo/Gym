@@ -106,12 +106,20 @@ async def test_a_verifier_handed_a_host_or_secret_value_records_no_grade(tmp_pat
     assert invocation.grading_record.score == 1.0
 
 
-@pytest.mark.parametrize(("value", "recorded"), [("${JUDGE_API_KEY:-unset}", False), ("strict", True)])
+@pytest.mark.parametrize(
+    ("table", "value", "recorded"),
+    [
+        ("verifier.environment.env", "${JUDGE_API_KEY:-unset}", False),
+        ("verifier.environment.env", "strict", True),
+        # The agent's own table never reaches a verifier sandbox built from its own image.
+        ("environment.env", "${JUDGE_API_KEY:-unset}", True),
+    ],
+)
 async def test_a_separate_verifier_records_no_grade_for_a_template_in_its_environment(
-    tmp_path, monkeypatch, value, recorded
+    tmp_path, monkeypatch, table, value, recorded
 ):
     toml = SEPARATE_IN_TASK_IMAGE_TOML + '\n[verifier.environment]\ndocker_image = "org/verifier:1"\n'
-    toml += f'\n[verifier.environment.env]\nJUDGE_API_KEY = "{value}"\n'
+    toml += f'\n[{table}]\nJUDGE_API_KEY = "{value}"\n'
     server, task, _, _ = make_server(tmp_path, monkeypatch, AgentSandbox(), toml=toml)
 
     async def create_verifier(task, *, episode_key=None):
@@ -159,3 +167,16 @@ async def test_a_shared_verifier_records_no_grade_when_compose_hands_main_a_host
     result = (await run_episode(server, task)).result
     assert result.verifier_mode == ("separate" if separate else "shared") and result.reward == 1.0
     assert len(result.ng_verifier_invocations) == int(recorded or separate)
+
+
+async def test_a_compose_check_that_fails_leaves_the_grade_unrecorded(tmp_path, monkeypatch):
+    # Normal substitution skips the unset alternative; the check, reading every name as set, recurses past the limit.
+    environment_dir = tmp_path / "datasets" / "ds" / "hello" / "environment"
+    environment_dir.mkdir(parents=True)
+    value = "${UNSET:+" * 600 + "x" + "}" * 600
+    (environment_dir / "docker-compose.yaml").write_text(f"services:\n  main:\n    environment:\n      X: '{value}'\n")
+    server, task, _, _ = make_server(tmp_path, monkeypatch, FakeSandbox())
+    monkeypatch.setattr(server, "_uses_compose", lambda task: False)
+    response = await run_episode(server, task)
+    assert response.failure is None and response.result.reward == 1.0
+    assert response.result.ng_verifier_invocations == []

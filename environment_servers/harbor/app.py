@@ -995,8 +995,12 @@ class HarborEnvironmentServer(
             ng_agent_observations=agent_observations,
             ng_trajectory=agent_trajectory,
         )
-        # In a thread: a shared verifier's Compose check reads the task's Compose files.
-        result.ng_verifier_invocations = await asyncio.to_thread(self._verifier_invocations, session.task, result)
+        # In a thread: a shared verifier's Compose check reads the task's Compose files. A check that fails leaves the
+        # grade unrecorded rather than failing the graded episode.
+        try:
+            result.ng_verifier_invocations = await asyncio.to_thread(self._verifier_invocations, session.task, result)
+        except Exception as error:
+            LOGGER.warning("Could not record verification for %s (%s)", session.task.task_id, type(error).__name__)
         self._trace_score(session.task.task_id, episode_key, result)
         return HarborEpisodeResponse(episode_id=request.episode_id, task_id=request.task.task_id, result=result)
 
@@ -1010,13 +1014,15 @@ class HarborEnvironmentServer(
         verifier asked no model, which this server cannot observe for a ``test.sh`` handed a host or secret value
         (a judge's API key goes in through a ``${NAME}`` template), so such a task records none either, as a
         resources server that may call an uninstrumented model does not. Every table that can reach ``test.sh``
-        counts: ``[verifier].env``, ``[environment.env]`` (the shared verifier runs in the agent's sandbox, and a
-        separate one without its own image inherits it), ``[verifier.environment].env`` and, for a shared verifier,
-        the Compose ``main`` service's ``environment`` when it reads a host value (:func:`main_environment_from_host`).
+        counts: ``[verifier].env`` and the sandbox's own table, ``[environment.env]`` for a shared verifier (it runs in
+        the agent's sandbox) or a separate one without a ``[verifier.environment]`` (it inherits it), else
+        ``[verifier.environment].env`` (:meth:`_create_verifier_sandbox`), and, for a shared verifier, the Compose
+        ``main`` service's ``environment`` when it reads a host value (:func:`main_environment_from_host`).
         """
-        env_tables = [task.config.verifier.env, task.config.environment.env]
-        if task.config.verifier.environment is not None:
-            env_tables.append(task.config.verifier.environment.env)
+        sandbox_env = task.config.environment.env
+        if result.verifier_mode == "separate" and task.config.verifier.environment is not None:
+            sandbox_env = task.config.verifier.environment.env
+        env_tables = [task.config.verifier.env, sandbox_env]
         if (
             result.mask_sample
             or result.failure_kind is not None
