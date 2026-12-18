@@ -150,6 +150,7 @@ from nemo_gym.data.tasks.harbor import (
     check_row_matches_folder,
     load_task,
     load_task_data_schema,
+    main_environment_from_host,
     wrap_first_instruction,
 )
 from nemo_gym.metrics import AggregateMetricsMixin, compute_aggregate_metrics
@@ -982,7 +983,8 @@ class HarborEnvironmentServer(
             ng_agent_observations=agent_observations,
             ng_trajectory=agent_trajectory,
         )
-        result.ng_verifier_invocations = self._verifier_invocations(session.task, result)
+        # In a thread: a shared verifier's Compose check reads the task's Compose files.
+        result.ng_verifier_invocations = await asyncio.to_thread(self._verifier_invocations, session.task, result)
         self._trace_score(session.task.task_id, episode_key, result)
         return HarborEpisodeResponse(episode_id=request.episode_id, task_id=request.task.task_id, result=result)
 
@@ -997,7 +999,8 @@ class HarborEnvironmentServer(
         (a judge's API key goes in through a ``${NAME}`` template), so such a task records none either, as a
         resources server that may call an uninstrumented model does not. Every table that can reach ``test.sh``
         counts: ``[verifier].env``, ``[environment.env]`` (the shared verifier runs in the agent's sandbox, and a
-        separate one without its own image inherits it) and ``[verifier.environment].env``.
+        separate one without its own image inherits it), ``[verifier.environment].env`` and, for a shared verifier,
+        the Compose ``main`` service's ``environment`` when it reads a host value (:func:`main_environment_from_host`).
         """
         env_tables = [task.config.verifier.env, task.config.environment.env]
         if task.config.verifier.environment is not None:
@@ -1008,6 +1011,7 @@ class HarborEnvironmentServer(
             or not result.verifier_rewards
             or result.verifier_return_code is None
             or any(has_env_templates(env) for env in env_tables)
+            or (result.verifier_mode == "shared" and main_environment_from_host(task, self.config.compose_overlay))
         ):
             return []
         binding = grading_result_binding(result)

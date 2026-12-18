@@ -361,6 +361,60 @@ def load_compose_document(
     return with_built_images(document, images)
 
 
+class _ReadNames(dict):
+    """Variables for :func:`substitute_compose` that record each name a value reads, every name read as set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.names: set[str] = set()
+
+    def get(self, name: str, default: object = None) -> str:
+        self.names.add(name)
+        return "set"
+
+
+def _environment_reads(environment: object) -> set[str]:
+    """The variables a Compose service's ``environment`` reads: each name a value interpolates and each bare
+    pass-through (the list form's ``NAME``, the mapping form's ``NAME:`` with no value)."""
+    if isinstance(environment, Mapping):
+        entries = [str(key) if value is None else f"{key}={value}" for key, value in environment.items()]
+    else:
+        entries = [str(entry) for entry in environment] if isinstance(environment, list) else []
+    reads = _ReadNames()
+    for entry in entries:
+        key, separator, value = entry.partition("=")
+        if separator:
+            substitute_compose(value, reads)
+        else:
+            reads.names.add(key.strip())
+    return reads.names
+
+
+def main_environment_from_host(task: HarborTask, overlay: HarborComposeOverlay | None = None) -> bool:
+    """Whether the Compose ``main`` service's ``environment``, which a shared verifier's ``test.sh`` inherits, may
+    hold a value from outside the task's files: ``main`` in the task's Compose file or a job-level overlay file reads
+    a variable other than Gym's infrastructure set (in the task's file, also a name its ``[environment].env`` sets),
+    or an overlay file gives ``main`` an ``env_file``. A literal value and the task's own ``env_file`` (read
+    literally) are the task's. A file that does not read counts as host-derived."""
+    infrastructure = set(infrastructure_variables(task))
+    path = compose_file(task)
+    sources = [(path, infrastructure | set(task.config.environment.env or {}))] if path is not None else []
+    sources += [(extra, infrastructure) for extra in overlay_files(overlay)]
+    for source, allowed in sources:
+        try:
+            services = load_overlay_file(source).get("services")
+            main = services.get(MAIN_SERVICE) if isinstance(services, dict) else None
+            if not isinstance(main, dict):
+                continue
+            if source != path and main.get("env_file") not in (None, RESET):
+                return True
+            if _environment_reads(main.get("environment")) - allowed:
+                return True
+        except (ComposeOverlayError, ComposeSubstitutionError):
+            return True
+    return False
+
+
 def with_built_images(document: dict[str, Any], images: Mapping[str, str]) -> dict[str, Any]:
     """``document`` with the recorded image of every service in ``images`` (service name to image, as
     ``built-images.json`` records them) set as its ``image`` and its ``build`` removed, along with a

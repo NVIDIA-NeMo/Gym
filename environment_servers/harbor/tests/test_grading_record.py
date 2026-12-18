@@ -122,3 +122,40 @@ async def test_a_separate_verifier_records_no_grade_for_a_template_in_its_enviro
     result = (await run_episode(server, task)).result
     assert result.verifier_mode == "separate" and result.reward == 1.0
     assert len(result.ng_verifier_invocations) == int(recorded)
+
+
+@pytest.mark.parametrize(
+    ("environment", "recorded"),
+    [
+        ("JUDGE_SOURCE: ${SAMPLE_INPUT}", False),
+        ("JUDGE_API_KEY:", False),
+        ("CHECK: strict", True),
+        # Gym's infrastructure set, as Harbor's terminal-bench mapper writes it: not a host value.
+        ("TEST_DIR: ${TEST_DIR}", True),
+    ],
+)
+@pytest.mark.parametrize("separate", [False, True])
+async def test_a_shared_verifier_records_no_grade_when_compose_hands_main_a_host_value(
+    tmp_path, monkeypatch, environment, recorded, separate
+):
+    # A shared verifier's test.sh inherits the main service's environment; a separate one starts without it.
+    environment_dir = tmp_path / "datasets" / "ds" / "hello" / "environment"
+    environment_dir.mkdir(parents=True)
+    (environment_dir / "docker-compose.yaml").write_text(
+        f"services:\n  main:\n    environment:\n      {environment}\n"
+    )
+    separate_toml = SEPARATE_IN_TASK_IMAGE_TOML + '\n[verifier.environment]\ndocker_image = "org/verifier:1"\n'
+    toml = separate_toml if separate else TASK_TOML
+    server, task, _, _ = make_server(tmp_path, monkeypatch, AgentSandbox() if separate else FakeSandbox(), toml=toml)
+    assert task.needs_compose
+    # The group's start is not under test: the agent runs in the fake sandbox.
+    monkeypatch.setattr(server, "_uses_compose", lambda task: False)
+
+    async def create_verifier(task, *, episode_key=None):
+        server._sandboxes[f"{episode_key}/verifier"] = verifier = FakeSandbox()
+        return verifier
+
+    monkeypatch.setattr(server, "_create_verifier_sandbox", create_verifier)
+    result = (await run_episode(server, task)).result
+    assert result.verifier_mode == ("separate" if separate else "shared") and result.reward == 1.0
+    assert len(result.ng_verifier_invocations) == int(recorded or separate)
