@@ -561,6 +561,32 @@ class OverlaySandbox(FakeSandbox):
         return result
 
 
+@dataclass
+class CopySandbox(OverlaySandbox):
+    """Answers the overlay's ``COPY`` destination command the way a shell would. ``upload_error`` is raised by every
+    upload, after ``upload_delay`` seconds; ``unpack_exists`` makes the archive extraction fail as tar does when the
+    destination is a regular file."""
+
+    upload_error: Exception | None = None
+    upload_delay: float = 0.0
+    unpack_exists: bool = False
+
+    async def exec(self, command, *, cwd=None, env=None, timeout_s=None, user=None):
+        if self.unpack_exists and "tar" in command and ".nemo-gym-upload-" in command:
+            self.execs.append({"command": command, "user": user, "ran_as": "root"})
+            return SandboxExecResult(stdout="", stderr="mkdir: cannot create directory: File exists", return_code=1)
+        result = await super().exec(command, cwd=cwd, env=env, timeout_s=timeout_s, user=user)
+        if " && echo /" in command:
+            return SandboxExecResult(stdout=command.rsplit(" && echo ", 1)[1] + "\n", stderr="", return_code=0)
+        return result
+
+    async def upload(self, local_path, remote_path):
+        await asyncio.sleep(self.upload_delay)
+        if self.upload_error is not None:
+            raise self.upload_error
+        await super().upload(local_path, remote_path)
+
+
 SEPARATE_IN_TASK_IMAGE_TOML = TASK_TOML.replace("[verifier]\n", '[verifier]\nenvironment_mode = "separate"\n')
 
 SEPARATE_TOML = """

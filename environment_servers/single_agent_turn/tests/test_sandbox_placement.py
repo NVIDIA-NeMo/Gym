@@ -353,28 +353,13 @@ async def test_a_pure_model_task_can_run_without_a_sandbox() -> None:
     assert server._owned_sandboxes == {}
 
 
-@pytest.mark.parametrize("source", ["environment", "resources"])
-async def test_embedded_nooa_refuses_a_lent_sandbox(source: str) -> None:
-    provider = _Provider()
-    server, client = _lending_server(provider) if source == "environment" else _environment_server()
-    if source == "resources":
-        client.responses[0] = _seed_reply(sandbox_access=_sandbox_access("task-sandbox"))
-    # An omitted execution_mode selects embedded CodeAct.
-    _bind_agent(client, "nooa_agent", nooa={})
-
-    result = await server.run_request(_request())
-
-    _assert_refused_before_agent(result, client)
-    assert "nooa.execution_mode to sandboxed" in result.failure.failure_reason
-    assert _paths(client) == ["/seed_session", "/close_session"]
-    assert provider.boxes == {}
-
-
-async def test_sandboxed_nooa_receives_the_resources_sandbox() -> None:
+@pytest.mark.parametrize("execution_mode", ["embedded", "sandboxed"])
+async def test_nooa_receives_the_resources_sandbox_in_either_mode(execution_mode: str) -> None:
+    """NOOA works in the task sandbox in both modes: it runs inside it, or shells into it from the agent server."""
     server, client = _environment_server()
     access = _sandbox_access("nooa-task")
     client.responses[0] = _seed_reply(sandbox_access=access)
-    _bind_agent(client, "nooa_agent", nooa={"execution_mode": "sandboxed"})
+    _bind_agent(client, "nooa_agent", execution_mode=execution_mode)
 
     result = await server.run_request(_request())
 

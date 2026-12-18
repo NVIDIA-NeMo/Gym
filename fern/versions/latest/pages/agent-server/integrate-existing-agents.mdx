@@ -452,24 +452,25 @@ not listed in `ROLLOUT_STOP_AGENT_TYPES` (`nemo_gym.config`).
 
 ## NOOA worker checkpoints
 
-The [NOOA sandbox worker](https://github.com/NVIDIA-NeMo/Gym/blob/main/responses_api_agents/nooa_agent/sandbox_entrypoint.py)
-publishes `checkpoint.json` as partial evidence at model-response and completed-tool boundaries.
-It projects and deeply copies the evidence on the rollout event loop, then uses a single background
-writer for JSON serialization, file writes, `fsync`, and atomic replacement. Projection and copying
-still run synchronously and grow with transcript length, including JSON conversion within trajectory
-projection. The writer never reads the live trace.
+In `sandboxed` execution mode,
+[`nooa_agent`](https://github.com/NVIDIA-NeMo/Gym/blob/main/responses_api_agents/nooa_agent/app.py)
+starts NOOA's own worker (`python -m nooa_bench.gym_worker`) in the task sandbox under Gym's
+`SandboxSession` and reads one file, `result.json` in the session directory.
 
-Only one snapshot is being written and one latest snapshot can be pending. New boundaries replace
-the pending snapshot; writes remain ordered. Normal completion flushes the pending evidence before
-publishing `result.json`. Cancellation waits for writes to finish before shutdown returns. An abrupt
-kill may lose the pending or in-progress update, but leaves the previous published checkpoint valid.
-Checkpoint failures are logged and do not fail an otherwise successful run.
+The worker writes the episode so far to that file after every model call, with the stop reason
+`checkpoint`, and replaces it with its final result. A final result takes precedence. The Agent
+Server decides what a remaining checkpoint means from how the `SandboxSession` supervisor saw the
+worker end:
 
-Checkpoints carry `partial: true` and an incomplete response; they do not establish completion or
-authorize grading. A valid final result takes precedence. Missing or malformed final evidence with
-unsuccessful worker termination is an infrastructure failure. Callers must enforce a process deadline,
-including enough shutdown grace for pending writes; the worker has no independent deadline. Artifacts
-use mode `0600` and require the worker UID or privileged access for collection.
+- The supervisor stopped the worker at the agent's time budget: the stop reason becomes
+  `timeout_exceeded`, the response is `incomplete`, and the rollout is graded as an unfinished
+  attempt.
+- Any other end: the response is `failed`. The records the checkpoint holds are kept.
+
+A worker that leaves no readable result fails the rollout as an infrastructure failure. A result
+that reports `timeout_exceeded` when the supervisor did not stop the worker at the budget is refused.
+The worker has no deadline of its own; the Agent Server's `timeout` setting, which a task's
+`agent_timeout_sec` can shorten, is the budget the supervisor enforces.
 
 ## Tools in Agent vs. Resources Server
 

@@ -976,16 +976,6 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 self._check_tool_sidecar_agent()
             except ToolSidecarGrantError as error:
                 raise self._attempt_sandbox_refusal(str(error)) from error
-        if (
-            self.starts_attempt_sandboxes or seed.sandbox_access is not None
-        ) and self._bound_agent_type() == "nooa_agent":
-            agent_config = get_first_server_config_dict(
-                self.server_client.global_config_dict, self.config.agent_server.name
-            )
-            if agent_config.get("nooa", {}).get("execution_mode", "embedded") == "embedded":
-                raise self._attempt_sandbox_refusal(
-                    "Embedded NOOA cannot borrow a sandbox. Set nooa.execution_mode to sandboxed."
-                )
         # A model-only verifier pairing opens no tool sessions. Sandboxed agents can receive grants.
         tool_accesses = (
             []

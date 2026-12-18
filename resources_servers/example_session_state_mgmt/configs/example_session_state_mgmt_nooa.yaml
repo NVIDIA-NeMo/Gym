@@ -19,6 +19,10 @@ example_session_state_mgmt_nooa_resources:
           jsonl_fpath: resources_servers/example_session_state_mgmt/data/example_nooa_tasks.jsonl
           license: Apache 2.0
 
+# A sandbox on this machine for the example: a working folder under the system's temporary directory.
+example_session_state_mgmt_nooa_sandbox:
+  local: {}
+
 example_session_state_mgmt_nooa_agent:
   _inherit_from: nooa_agent
   responses_api_agents:
@@ -26,6 +30,14 @@ example_session_state_mgmt_nooa_agent:
       resources_server:
         type: resources_servers
         name: example_session_state_mgmt_nooa_resources
+      # The example runs NOOA in the agent server's process, with a working folder on this machine.
+      # The default agent (BenchAgent) has a shell of its own, which then runs on this machine too: that is
+      # what `embedded_local_shell` allows. A benchmark runs NOOA inside the task sandbox instead.
+      execution_mode: embedded
+      embedded_local_shell: true
+      sandbox_provider: example_session_state_mgmt_nooa_sandbox
+      sandbox_config:
+        workdir: ${oc.env:TMPDIR,/tmp}/nemo-gym-nooa-example
 
 example_session_state_mgmt_environment_server:
   _inherit_from: nooa_environment_server
