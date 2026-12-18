@@ -19,7 +19,7 @@ from nemo_gym.sandbox.access import DirectSandboxConnection, SandboxAccess
 from nemo_gym.sandbox.api import STOP_TIMEOUT_S, AsyncSandbox
 from nemo_gym.sandbox.config import SandboxConfig, resolve_provider_config
 from nemo_gym.server_runtime.base_resources_server import ResourcesSeedRejectedError
-from nemo_gym.utils.network_policy import restricted_network_policy
+from nemo_gym.utils.network_policy import allowlist_policy, reachable_host, restricted_network_policy
 
 
 LOGGER = logging.getLogger(__name__)
@@ -62,8 +62,9 @@ class LentSandboxes:
     With ``network_access="model_only"``, each sandbox is created with an egress rule that allows only the host of
     ``model_server``, the model server that a harness in the sandbox calls. ``model_and_tools`` also allows the hosts
     of ``tool_servers``, the servers whose tools the harness calls over MCP, such as this resources server. Every port
-    of an allowed host is open, so other services on that host stay reachable. The harness that borrows the sandbox
-    keeps this network; it cannot change it.
+    of an allowed host is open, so other services on that host stay reachable. ``allowed_hosts`` are further hosts either
+    rule allows, such as a search endpoint. The harness that borrows the sandbox keeps this network; it cannot change
+    it.
     """
 
     def __init__(
@@ -76,6 +77,7 @@ class LentSandboxes:
         network_access: LentSandboxNetworkAccess = "inherit",
         model_server: str | None = None,
         tool_servers: Sequence[str] = (),
+        allowed_hosts: Sequence[str] = (),
         start_timeout_s: float | None = None,
     ) -> None:
         if network_access != "inherit":
@@ -91,6 +93,8 @@ class LentSandboxes:
             )
         if network_access != "model_and_tools" and tool_servers:
             raise ValueError("tool_servers applies only to network_access model_and_tools")
+        if network_access == "inherit" and allowed_hosts:
+            raise ValueError("allowed_hosts add to network_access model_only or model_and_tools, not to inherit")
         self._provider = sandbox_provider
         self._config = sandbox_config
         self._image = image
@@ -98,6 +102,7 @@ class LentSandboxes:
         self._network_access = network_access
         self._model_server = model_server
         self._tool_servers = tuple(tool_servers)
+        self._allowed_hosts = tuple(allowed_hosts)
         self._start_timeout_s = start_timeout_s
         self._sandboxes: dict[str, AsyncSandbox] = {}
         # Sandboxes of failed seeds whose stop failed too. They are never lent; a later stop of each is retried.
@@ -293,12 +298,14 @@ class LentSandboxes:
     def _restricted_policy(self, provider_config: Mapping[str, object]) -> dict[str, object]:
         """The egress rule for ``network_access``, refused (422) where it cannot be enforced.
 
-        It allows the model server's host, and for ``model_and_tools`` the tool servers' hosts too.
+        It allows the model server's host, for ``model_and_tools`` the tool servers' hosts too, and ``allowed_hosts``.
         """
         (provider_name,) = provider_config
         servers = [self._model_server, *self._tool_servers]
         try:
-            return restricted_network_policy(provider_name, [get_server_url(server) for server in servers])
+            restricted_network_policy(provider_name, [])  # the provider check, before any server is looked up
+            hosts = [reachable_host(get_server_url(server)) for server in servers]
+            return allowlist_policy([*hosts, *self._allowed_hosts])
         except ValueError as error:
             # A provider without network policies or a server on a loopback address: no retry can fix it.
             raise ResourcesSeedRejectedError(f"Cannot lend a {self._network_access} sandbox: {error}") from error

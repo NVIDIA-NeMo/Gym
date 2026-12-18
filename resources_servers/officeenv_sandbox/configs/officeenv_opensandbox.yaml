@@ -46,6 +46,10 @@ officeenv_sandbox_resources_server:
 sandbox:
   opensandbox:
     create:
+      # OfficeEnv tasks work with the internet on, and every sandbox calls this resources server for its MCP tools
+      # and files. The provider's default rule, model_only, would refuse both. With sandbox_config.block_internet a
+      # sandbox still gets that setting's own policy.
+      network_rule: inherit
       # One create attempt holds the 1200 s request and then the SDK's readiness wait (30 s, as this config sets no
       # ready_timeout_s). The provider's default leaves timeout_s unset, which would give it the connection's 300 s.
       timeout_s: 1500

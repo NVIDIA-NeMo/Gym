@@ -2586,3 +2586,35 @@ def test_a_stop_that_fails_at_shutdown_is_logged_and_the_other_sandboxes_still_s
     assert len(attempts) == 2 and {id(sandbox) for sandbox in attempts} == {id(sandbox) for sandbox, _ in started}
     assert started[1][0].teardown_confirmed is True and server._agent_run_sandboxes == {}
     assert "Failed to stop the sandbox of agent run" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("settings", "hosts"),
+    [
+        ({}, ["mcp.exa.ai"]),
+        ({"sandbox_allowed_hosts": ["api.exa.ai"]}, ["mcp.exa.ai", "api.exa.ai"]),
+        ({"episode_sandbox_env": {"NEMO_GYM_EXA_BASE_URL": "http://10.9.8.7:8080/mcp"}}, ["10.9.8.7"]),
+    ],
+    ids=["exa", "more-hosts", "search-proxy"],
+)
+def test_model_and_tools_lends_a_sandbox_that_reaches_only_the_model_and_the_search_endpoint(
+    settings: dict[str, Any], hosts: list[str]
+) -> None:
+    server = _server(
+        "/workspace",
+        sandbox_network_access="model_and_tools",
+        sandbox_model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
+        **settings,
+    )
+    lent = server._lent_sandboxes
+
+    assert (lent._network_access, lent._model_server, lent._tool_servers) == ("model_only", "policy_model", ())
+    assert list(lent._allowed_hosts) == hosts
+
+
+def test_sandbox_network_access_needs_a_model_server_and_a_lent_sandbox() -> None:
+    with pytest.raises(ValueError, match="needs model_server"):
+        _server("/workspace", sandbox_network_access="model_and_tools")
+    with pytest.raises(ValueError, match="applies to a lent sandbox"):
+        _server(None, sandbox_network_access="model_and_tools")
+    assert _server("/workspace")._lent_sandboxes._network_access == "inherit"
