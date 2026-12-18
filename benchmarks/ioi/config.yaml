@@ -19,6 +19,7 @@ ioi_simple_agent:
       datasets:
         - name: ioi
           type: benchmark
+          taskset: ioi
           jsonl_fpath: benchmarks/ioi/data/ioi24_benchmark.jsonl
           prompt_config: benchmarks/prompts/generic/default.yaml
           prepare_script: benchmarks/ioi/prepare.py

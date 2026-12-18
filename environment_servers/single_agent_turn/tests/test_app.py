@@ -55,6 +55,7 @@ from nemo_gym.core import (
 )
 from nemo_gym.metrics import compute_aggregate_metrics
 from nemo_gym.server_runtime import (
+    NG_SANDBOX_ACCESS_KEY,
     AgentContext,
     BaseVerifyRequest,
     ResourcesCloseSessionRequest,
@@ -104,6 +105,53 @@ async def test_an_episode_with_sampling_values_runs_and_its_agent_carries_them()
     assert result.failure is None, result.failure
     assert result.result.reward == 1.0
     assert client.calls[2][1] == f"/ng-rollout/rollout-a2/ng-sampling/{encode_model_sampling(sampling)}/v1/responses"
+
+
+@pytest.mark.parametrize(
+    ("enabled", "train_cap", "row_cap", "expected_cap"),
+    [(True, 128, 64, 64), (True, 64, 128, 64), (False, 128, 64, 128), (True, None, 64, None)],
+)
+async def test_task_controls_reach_trained_calls_and_verification_keeps_the_row(
+    enabled, train_cap, row_cap, expected_cap
+):
+    server, client = _environment_server()
+    server.config.use_task_model_call_sampling = enabled
+    request = _request()
+    params = request.task.task_input.responses_create_params
+    params.max_output_tokens = row_cap
+    params.metadata = {"chat_template_kwargs": '{"reasoning_effort":"max"}', "trace": "preserved"}
+    if train_cap is not None:
+        request.model_sampling = ModelCallSampling(max_output_tokens=train_cap)
+
+    result = await server.run_request(request)
+
+    assert result.failure is None, result.failure
+    path = client.calls[2][1]
+    activation = NeMoGymResponseCreateParamsNonStreaming.model_validate(client.calls[2][2]["json"])
+    if enabled and train_cap is not None:
+        effective = ModelCallSampling(max_output_tokens=expected_cap, reasoning_effort="max")
+        assert activation.metadata == {"trace": "preserved"}
+        assert activation.max_output_tokens is None
+    else:
+        effective = request.model_sampling
+        assert activation.metadata == params.metadata
+        assert activation.max_output_tokens == row_cap
+    expected_segment = f"/ng-sampling/{encode_model_sampling(effective)}" if effective is not None else ""
+    assert path == f"/ng-rollout/rollout-a2{expected_segment}/v1/responses"
+    assert client.calls[4][2]["json"]["responses_create_params"] == params.model_dump(mode="json", exclude_unset=True)
+
+
+async def test_invalid_task_effort_is_terminal_before_the_model_runs():
+    server, client = _environment_server()
+    server.config.use_task_model_call_sampling = True
+    request = _request()
+    request.model_sampling = ModelCallSampling(max_output_tokens=4096)
+    request.task.task_input.responses_create_params.metadata = {"chat_template_kwargs": '{"reasoning_effort":"wrong"}'}
+    result = await server.run_request(request)
+
+    assert result.failure.terminal
+    assert "reasoning_effort" in result.failure.failure_reason
+    assert not any("/v1/responses" in path for _, path, _ in client.calls)
 
 
 async def test_single_agent_turn_with_direct_resources_tools() -> None:
@@ -177,24 +225,27 @@ async def test_the_tasks_agent_context_reaches_the_agent_seed_and_not_the_resour
     assert "agent_context" not in client.calls[1][2]["json"]
 
 
-async def test_single_agent_turn_translates_resources_mcp_metadata_to_canonical_tool_access() -> None:
+# The server's own name, and names a resources server's mcp_server_name takes.
+@pytest.mark.parametrize("listed_as", ["resources", "company", "company_x", "company-x"])
+async def test_single_agent_turn_translates_resources_mcp_metadata_to_canonical_tool_access(listed_as: str) -> None:
     environment_server, client = _environment_server(resources_tool_transports=["direct_http", "mcp"])
     client.responses[0] = _Response(
         {
             "resources_session_id": "resources-session",
             "resources_tools": {
-                "server_name": "resources",
+                "server_name": listed_as,
                 "headers": {"Authorization": "Bearer scoped"},
             },
         }
     )
 
-    await environment_server.run_request(_request())
+    result = await environment_server.run_request(_request())
 
+    assert result.failure is None, result.failure
     create_body = AgentSeedSessionRequest.model_validate(client.calls[1][2]["json"])
     direct_access, mcp_access = create_body.tool_accesses
     assert direct_access.name == "resources.direct_http"
-    assert mcp_access.name == "resources"
+    assert mcp_access.name == listed_as
     assert mcp_access.required is True
     assert mcp_access.connection.transport == "streamable_http"
     assert str(mcp_access.connection.url) == "http://resources:8000/mcp"
@@ -382,6 +433,46 @@ def test_a_server_that_grants_an_mcp_resources_servers_tools_starts(listed_by: s
     )
 
     assert environment_server.tool_server_names == ["search"]
+
+
+@pytest.mark.parametrize(
+    ("resources_listed_as", "search_listed_as", "transports", "collides"),
+    [
+        # Both endpoints are granted over MCP under one name.
+        ("company", "company", ["direct_http", "mcp"], True),
+        # The tool server takes the resources server's own name.
+        (None, "resources", ["mcp"], True),
+        # The resources server's endpoint is not granted over MCP, so only the tool server's is listed.
+        ("company", "company", ["direct_http"], False),
+        ("company", "search_tools", ["mcp"], False),
+    ],
+)
+def test_a_pairing_that_grants_two_mcp_endpoints_listed_under_one_name_does_not_start(
+    resources_listed_as: str | None, search_listed_as: str, transports: list, collides: bool
+) -> None:
+    configured, client = _environment_server()
+    resources = client.global_config_dict.resources.resources_servers.test
+    resources.update({"expose_tools_over_mcp": True, "mcp_server_name": resources_listed_as})
+    client.global_config_dict["search"] = {
+        "resources_servers": {
+            "tavily_search": {
+                "host": "search",
+                "port": 8000,
+                "entrypoint": "app.py",
+                "expose_tools_over_mcp": True,
+                "mcp_server_name": search_listed_as,
+            }
+        }
+    }
+    config = SingleAgentTurnEnvironmentServerConfig.model_validate(
+        {**configured.config.model_dump(), "tool_servers": [_SEARCH], "resources_tool_transports": transports}
+    )
+
+    if collides:
+        with pytest.raises(ValueError, match="'resources' and 'search', which both list themselves as"):
+            SingleAgentTurnEnvironmentServer(config=config, server_client=client)
+    else:
+        assert SingleAgentTurnEnvironmentServer(config=config, server_client=client).tool_server_names == ["search"]
 
 
 async def test_token_capture_keeps_prefixed_twin_route() -> None:
@@ -648,7 +739,9 @@ async def test_skip_verification_returns_the_fixed_reward_and_still_closes_both_
 ) -> None:
     environment_server, client = _skipping_environment_server(environment=environment, agent=agent)
 
-    result = await environment_server.run_request(_request())
+    request = _request()
+    request.task.task_input.task_data[NG_SANDBOX_ACCESS_KEY] = "task metadata"
+    result = await environment_server.run_request(request)
 
     assert result.failure is None
     assert [path for _, path, _ in client.calls] == [
@@ -661,6 +754,7 @@ async def test_skip_verification_returns_the_fixed_reward_and_still_closes_both_
     dumped = result.result.model_dump()
     assert dumped["reward"] == reward
     assert dumped["verification_skipped"] is True
+    assert NG_SANDBOX_ACCESS_KEY not in dumped
     # The same flat shape a verified result has: the verify body plus the reward.
     assert dumped["instance_id"] == "task"
     assert dumped["response"]["id"] == "response"
@@ -1881,7 +1975,7 @@ def test_invalid_agent_policy_config_rejected(config: dict) -> None:
 
 async def _assert_classified_agent_failure_policy(
     outcome: dict, verifiable: bool, retryable: bool, *, config: dict | None = None
-) -> None:
+):
     from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, AgentOutcome
 
     environment, client = _environment_server()
@@ -1928,6 +2022,60 @@ async def _assert_classified_agent_failure_policy(
         assert legacy["ng_agent_observations"] == result.failure.agent_observations.model_dump(mode="json")
         assert "reward" not in legacy
     assert [path for _, path, _ in client.calls][-1] == "/close_session"
+    return result
+
+
+@pytest.mark.parametrize(
+    "status_code, rejected",
+    [(401, True), (403, True), (404, False), (429, False), (500, False)],
+)
+async def test_a_model_endpoint_that_refuses_the_credentials_stops_the_evaluation(
+    status_code: int, rejected: bool
+) -> None:
+    from nemo_gym.core.failure_kinds import PROVIDER_CREDENTIALS_REJECTED
+    from nemo_gym.rollouts.rollout_collection import _credentials_rejected_stop
+
+    outcome = {"failure_kind": "model_request_error", "status_code": status_code}
+    result = await _assert_classified_agent_failure_policy(outcome, False, status_code in (429, 500))
+    assert (result.failure.failure_kind == PROVIDER_CREDENTIALS_REJECTED) is rejected
+    if rejected:
+        # The row the collector reads makes it stop with the recover hint, and no retry is left.
+        assert result.failure.terminal is True
+        stop = _credentials_rejected_stop([{"failure_kind": result.failure.failure_kind}])
+        assert stop is not None and "gym eval resubmit --recover" in str(stop)
+
+
+async def test_a_spent_key_stated_as_429_by_the_model_client_stays_retryable(monkeypatch) -> None:
+    """A provider's 422 spent key reaches the agent as 429, and the selected failure agrees, so it is not terminal."""
+    from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, AgentOutcome
+    from nemo_gym.client import NeMoGymAsyncOpenAI, PermanentEndpointError
+    from nemo_gym.core import failure_report_for
+
+    body = b'{"error":{"message":"Budget has been exceeded!","type":"budget_exceeded","code":"422"}}'
+    provider = SimpleNamespace(status=422, headers={}, content=SimpleNamespace(read=AsyncMock(return_value=body)))
+    monkeypatch.setattr("nemo_gym.client.openai_client.request", AsyncMock(return_value=provider))
+    with pytest.raises(PermanentEndpointError) as tripped:
+        await NeMoGymAsyncOpenAI(api_key="k", base_url="http://model.test/v1").create_response(input="x")
+
+    environment, client = _environment_server()
+    response = _agent_response().model_dump(mode="json")
+    response.update(
+        status="failed",
+        error={"code": "server_error", "message": f"Model HTTP {tripped.value.status}: {body.decode()}"},
+        metadata={
+            AGENT_OUTCOME_METADATA_KEY: AgentOutcome(
+                failure_kind="model_request_error", status_code=tripped.value.status
+            ).model_dump_json()
+        },
+        failure_report=failure_report_for(tripped.value).model_dump(mode="json"),
+    )
+    client.responses[2] = _Response(response)
+    del client.responses[4]
+
+    result = await environment.run_request(_request())
+
+    assert result.result is None and result.failure.stage == "agent"
+    assert result.failure.terminal is False
 
 
 @pytest.mark.parametrize("status", ["completed", "incomplete", None])
@@ -2046,10 +2194,15 @@ async def test_invalid_outcome_is_retained_without_grading_or_retry(raw: str) ->
     [{}, {"observation": None}, {"observation": ""}, {"observation": " \nReset prompt\t"}],
     ids=["missing", "null", "empty", "text"],
 )
-async def test_seed_observation_is_appended_only_to_the_agent_request(
-    authored, prefix: list, seed_fields: dict
+@pytest.mark.parametrize("seed_observation", [None, "append_to_input", "replace_input"])
+async def test_seed_observation_reaches_only_the_agent_request(
+    authored, prefix: list, seed_fields: dict, seed_observation: str | None
 ) -> None:
     environment, client = _environment_server()
+    if seed_observation is not None:
+        environment.config = environment.config.model_validate(
+            environment.config.model_dump() | {"seed_observation": seed_observation}
+        )
     client.responses[0] = _Response({"resources_session_id": "resources-session", **seed_fields})
     request = _request()
     params = NeMoGymResponseCreateParamsNonStreaming(
@@ -2064,7 +2217,9 @@ async def test_seed_observation_is_appended_only_to_the_agent_request(
     expected = params.model_dump(mode="json", exclude_unset=True)
     observation = seed_fields.get("observation")
     if observation:
-        expected["input"] = [*prefix, {"role": "user", "content": observation}]
+        # The observation follows the row's input, or stands alone under replace_input.
+        kept = [] if seed_observation == "replace_input" else prefix
+        expected["input"] = [*kept, {"role": "user", "content": observation}]
 
     result = await environment.run_request(request)
 

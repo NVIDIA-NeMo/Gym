@@ -84,6 +84,63 @@ submitting a contribution, you agree that:
   [`ATTRIBUTIONS.md`](./ATTRIBUTIONS.md). See
   `resources_servers/toolsandbox/tool_sandbox/VENDORING.md` for a worked example.
 
+## Signing Your Work
+
+- We require that all contributors "sign-off" on their commits. This certifies that the contribution is your original work, or you have rights to submit it under the same license, or a compatible license.
+
+  - Any contribution which contains commits that are not Signed-Off will not be accepted.
+
+- To sign off on a commit you simply use the `--signoff` (or `-s`) option when committing your changes:
+
+  ```bash
+  git commit -s -m "Add cool feature."
+  ```
+
+  This will append the following to your commit message:
+
+  ```
+  Signed-off-by: Your Name <your@email.com>
+  ```
+
+- Full text of the DCO:
+
+  ```
+  Developer Certificate of Origin
+  Version 1.1
+
+  Copyright (C) 2004, 2006 The Linux Foundation and its contributors.
+
+  Everyone is permitted to copy and distribute verbatim copies of this
+  license document, but changing it is not allowed.
+
+
+  Developer's Certificate of Origin 1.1
+
+  By making a contribution to this project, I certify that:
+
+  (a) The contribution was created in whole or in part by me and I
+      have the right to submit it under the open source license
+      indicated in the file; or
+
+  (b) The contribution is based upon previous work that, to the best
+      of my knowledge, is covered under an appropriate open source
+      license and I have the right under that license to submit that
+      work with modifications, whether created in whole or in part
+      by me, under the same open source license (unless I am
+      permitted to submit under a different license), as indicated
+      in the file; or
+
+  (c) The contribution was provided directly to me by some other
+      person who certified (a), (b) or (c) and I have not modified
+      it.
+
+  (d) I understand and agree that this project and the contribution
+      are public and that a record of the contribution (including all
+      personal information I submit with it, including my sign-off) is
+      maintained indefinitely and may be redistributed consistent with
+      this project or the open source license(s) involved.
+  ```
+
 ## Development Setup
 
 For complete development setup, CI/CD requirements, DCO sign-off, and troubleshooting, refer to the [Development Setup Guide](https://docs.nvidia.com/nemo/gym/latest/contribute/development-setup.html).
@@ -212,24 +269,30 @@ Gym has three CI entry points:
 
 For mirrored PR pushes, main Gym CICD resolves the PR merge commit once and uses that exact revision for change detection, builds, and tests. A stale mirror or unavailable merge commit fails revision selection rather than testing the unmerged PR head. Main pushes, scheduled/manual runs, and merge-queue runs retain their event revision.
 
-**Triggering trusted CI (`/ok to test`):** The mirrored Gym CICD and Fern
-workflows run automatically for verified commits from NVIDIA-NeMo members. If
-your commits are unverified, or you are an external contributor, these trusted
-workflows do not start until a qualified NVIDIA-NeMo vetter comments
-`/ok to test <full commit SHA>` on the PR. Use the full 40-character SHA
-(`git rev-parse HEAD`), not an abbreviation. Approval applies to the current
-head; after an unverified head changes, a qualified vetter must approve the new
-full SHA.
-GitHub-hosted checks such as lint, copyright, secrets, DCO, and the Fern preview
-may still run directly. The trust gate prevents unreviewed contributor code
-from executing on NVIDIA runners.
+**Requesting CI (`/ci`):** For a non-docs PR, a person with repository write
+access must comment `/ci <full commit SHA>` in the PR conversation. Use the
+full 40-character head SHA from `git rev-parse HEAD`. Autobot mirrors an
+eligible head to `pull-request/<n>` and releases the protected `public-ci`
+environment for that head. Each new head needs a new `/ci` command, including
+verified commits from NVIDIA-NeMo members. Contributors without write access
+must ask a maintainer to request CI.
 
-The same approval also starts the `Suggest Reviewers` workflow
-(`.github/workflows/suggest-reviewers.yml`). It runs on the `pull-request/<n>`
-mirror push and requests reviewers from the `# suggest:` lines in
+Fork heads also require trust vetting. Autobot follows the review command's
+vetting rules; when it cannot vet the head, a qualified NVIDIA-NeMo vetter
+must post `/ok to test <full commit SHA>` before retrying `/ci`.
+`/ok to test` alone does not release `public-ci`. Docs-only changes pass the
+CI command gate without approval. Main, scheduled, manual non-mirror, and
+merge-queue runs also pass that gate without approval.
+
+GitHub-hosted checks such as lint, copyright, secrets, DCO, and the Fern preview
+may still run directly. If CICD is missing, check the mirror's head and the
+pending `public-ci` deployment before assuming a workflow failure.
+
+When copy-pr-bot pushes the approved `pull-request/<n>` mirror, the
+organization's CI automation requests reviewers from the `# suggest:` lines in
 `.github/CODEOWNERS`. Suggestions are advisory and not a merge requirement, and
-draft PRs are skipped. To re-run it for an open PR, dispatch
-`gh workflow run suggest-reviewers.yml -f pr_number=<n>`.
+draft PRs are skipped. Each later mirror push requests any suggested reviewer
+that is not requested yet.
 
 Run the checks applicable to your diff before you push:
 
@@ -389,11 +452,22 @@ dispatch, with no change detection:
 
 ## Pull-request reviews
 
-Comment `/review` on a pull request for the formal review service. Use
-`/review mode=strict` for deeper analysis, or add `model=claude` to select a
+New PRs targeting `main` start in draft and receive a comment explaining the
+review and CI commands. Request a formal review with `/review <full commit SHA>`
+in the PR conversation, address the findings, then click **Ready for review**
+for engineering feedback. `/review-approve <full commit SHA>` also counts.
+The draft gate checks only that a `/review` or `/review-*` command was posted
+at least once; bot approval and a review of the latest head are not required.
+A ready transition without a prior command returns the PR to draft with an
+explanation.
+
+Use `/review mode=strict` for deeper analysis, or add `model=claude` to select a
 Claude reviewer instead of the default Codex reviewer. `/review help` lists
-all options. Reviews are explicitly requested, not automatically run on
-pull-request events.
+all options. `/review-approve` requests a formal approval verdict when the
+requester belongs to an eligible team. The repository review rubric returns
+`comment` for RISK findings, `request_changes` for BLOCKER findings, and
+`approve` for only NOTEs or no findings. Requesting approval does not override
+the findings or the rubric.
 
 The retired `/claude review` and `/claude strict-review` commands only reply
 with migration instructions when posted as an exact command by an

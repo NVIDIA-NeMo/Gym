@@ -37,7 +37,6 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Optional
 
-import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 
@@ -100,6 +99,13 @@ LEGACY_TIMEOUT_SIGNALS = (
     # GDPVal no longer masks an agent wall-time stop as a `_ng_failure_class` failure: the row is a scored loss
     # that keeps `failure_kind`.
     LegacySignal("failure_kind", "agent_timeout", "resources_servers/gdpval/app.py", '"failure_kind": AGENT_TIMEOUT'),
+    # Harbor keeps the verifier timeout kind on a scored row when its test script hits the deadline.
+    LegacySignal(
+        "failure_kind",
+        "harbor:verifier_timeout",
+        "environment_servers/harbor/verifier.py",
+        'VERIFIER_TIMEOUT_KIND = "harbor:verifier_timeout"',
+    ),
     LegacySignal(
         "_ng_failure_class", "timeout_exceeded", "responses_api_agents/pinchbench/app.py", 'return "timeout_exceeded"'
     ),
@@ -482,6 +488,9 @@ def _share(busy_times: list[Optional[float]], rollouts: list[RolloutTiming]) -> 
 
 
 def _percentiles(values: list[float], **percentiles: int) -> dict[str, Optional[float]]:
+    # Imported here, so that agents, which import this module for TimeoutEvent, do not load numpy.
+    import numpy as np
+
     if not values:
         return dict.fromkeys(percentiles)
     return {name: round(float(np.percentile(values, q)), 4) for name, q in percentiles.items()}

@@ -1,16 +1,5 @@
-# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 
 """Helpers shared by the built-in sandbox providers.
 
@@ -26,11 +15,13 @@ import posixpath
 import shutil
 import signal
 import stat
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import anyio
+
+from nemo_gym.sandbox.providers.base import SandboxExecArgvUnsupportedError
 
 
 # How long a cancelled CLI command's process may take to be reaped after it is killed.
@@ -157,3 +148,16 @@ async def kill_cancelled_command(proc: asyncio.subprocess.Process) -> None:
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
     with anyio.CancelScope(shield=True), anyio.move_on_after(REAP_TIMEOUT_S), contextlib.suppress(Exception):
         await proc.wait()
+
+
+def require_shell_text(command: str | Sequence[str], *, provider: str) -> str:
+    """``command`` as the shell text a provider without ``SupportsSandboxExecArgv`` runs.
+
+    An argument list raises ``SandboxExecArgvUnsupportedError`` instead of being joined into shell text: its
+    caller relies on no shell running. ``AsyncSandbox.exec`` refuses one first; this covers direct provider calls.
+    """
+    if isinstance(command, str):
+        return command
+    raise SandboxExecArgvUnsupportedError(
+        f"Sandbox provider {provider!r} cannot run an argument list without a shell; pass shell text instead"
+    )

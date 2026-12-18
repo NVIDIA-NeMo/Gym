@@ -32,6 +32,7 @@ from nemo_gym._moved_paths import moved_names_getattr
 from nemo_gym.artifacts.exporter_registry import DEFAULT_RUN_EXPORTER, RUN_EXPORTERS
 from nemo_gym.cli.utils import exit_cleanly_on_config_error, exit_cleanly_on_job_error
 from nemo_gym.environment.assets import asset_config_path
+from nemo_gym.package_info import __description__
 from nemo_gym.utils.text import did_you_mean
 from nemo_gym.utils.text import hydra_quote as _hydra_quote
 
@@ -93,6 +94,7 @@ def _value_flag(
     *,
     aliases: tuple[str, ...] = (),
     choices: tuple[str, ...] | None = None,
+    metavar: str | None = None,
     quote: bool = False,
 ) -> Flag:
     """A `--name VALUE` flag that maps to the Hydra override `+<hydra_key>=VALUE` (omitted when unset).
@@ -101,7 +103,9 @@ def _value_flag(
     """
     dest = name.replace("-", "_")
     return Flag(
-        register=lambda p: p.add_argument(f"--{name}", *aliases, dest=dest, choices=choices, help=flag_help),
+        register=lambda p: p.add_argument(
+            f"--{name}", *aliases, dest=dest, choices=choices, metavar=metavar, help=flag_help
+        ),
         translate_to_hydra=lambda args: (
             [f"+{hydra_key}={_hydra_quote(getattr(args, dest)) if quote else getattr(args, dest)}"]
             if getattr(args, dest) is not None
@@ -171,6 +175,32 @@ def _comma_list_flag(name: str, hydra_key: str, flag_help: str, *, metavar: str)
 
     return Flag(
         register=lambda p: p.add_argument(f"--{name}", dest=dest, metavar=metavar, help=flag_help),
+        translate_to_hydra=to_hydra,
+    )
+
+
+def _compare_candidates_flag() -> Flag:
+    def to_hydra(args: argparse.Namespace) -> list[str]:
+        if args.candidates is None:
+            return []
+
+        paths = args.candidates.strip()
+        # [a] is a literal path. Leave lists such as [a,b] and [[a]] intact for ComparisonConfig.
+        bracketed = paths.startswith("[") and paths.endswith("]")
+        if bracketed and ("," in paths or paths[1:].lstrip().startswith("[")):
+            value = _hydra_quote(paths)
+        else:
+            items = [_hydra_quote(path.strip()) for path in paths.split(",") if path.strip()]
+            value = f"[{','.join(items)}]"
+        return [f"+candidate_rollouts_jsonl_fpaths={value}"]
+
+    return Flag(
+        register=lambda p: p.add_argument(
+            "--candidates",
+            metavar="PATHS",
+            help="Candidate rollout paths in checkpoint order. Use 'a,b' for two checkpoints or '[a,[b1,b2]]' to pool "
+            "two runs of the second checkpoint. Multiple checkpoints are ranked by highest mean/reward by default.",
+        ),
         translate_to_hydra=to_hydra,
     )
 
@@ -1913,7 +1943,8 @@ COMMANDS = {
             _value_flag(
                 "settle-receipt",
                 "settle_receipt_fpath",
-                "With --settle-into-source: write the judge-only recovery job's receipt to this file.",
+                "With --settle-into-source: write the judge-only recovery job's receipt to this file. The pass then "
+                "recomputes the source run's aggregate metrics after the settlement and does not aggregate --output.",
                 quote=True,
             ),
             _bool_flag(
@@ -2022,7 +2053,7 @@ COMMANDS = {
                     help="The submission's run directory: when this machine's job index lacks the submission, its "
                     "entry is restored from the run's gym-job.json (checked to be this submission's and this "
                     "directory's) and the restore is journaled in the index. This writes the index, also with "
-                    "--inspect.",
+                    "--inspect. When the index has the submission in another run directory, the command is refused.",
                 ),
             ),
             Flag(
@@ -2250,19 +2281,41 @@ COMMANDS = {
     ),
     "eval compare": Command(
         target="nemo_gym.cli.eval:compare",
-        summary="Compare baseline and candidate runs, optionally pooling independent repeats.",
+        summary="Compare a checkpoint with a baseline, or select the best of several checkpoints.",
         flags=(
             _value_flag(
                 "baseline",
                 "baseline_rollouts_jsonl_fpath",
-                "Baseline run's rollouts JSONL (its *_aggregate_metrics.json sibling is what gets read today).",
+                "Baseline rollout path, or a quoted list such as '[b1.jsonl,b2.jsonl]' to pool independent runs.",
                 quote=True,
             ),
-            _comma_list_flag(
-                "candidates",
-                "candidate_rollouts_jsonl_fpaths",
-                "Candidate run's rollouts JSONL. Comma-separated list; one candidate is supported today.",
-                metavar="PATH[,PATH...]",
+            _compare_candidates_flag(),
+            _bool_flag(
+                "all-candidates",
+                "all_candidates",
+                "Report each supplied checkpoint against the baseline in input order. "
+                "Mark the selected checkpoint when ranking succeeds.",
+            ),
+            _value_flag(
+                "candidates-without-runs",
+                "candidates_without_runs",
+                "Number of additional screened checkpoints with no supplied results (default: 0). "
+                "Their imputed standard error is the median standard error of the supplied competitors.",
+                metavar="N",
+            ),
+            _value_flag(
+                "maximize",
+                "maximize",
+                "Select the checkpoint with the highest score on this metric.",
+                metavar="METRIC",
+                quote=True,
+            ),
+            _value_flag(
+                "minimize",
+                "minimize",
+                "Select the checkpoint with the lowest score on this metric.",
+                metavar="METRIC",
+                quote=True,
             ),
             _comma_list_flag(
                 "baseline-runs",
@@ -2285,16 +2338,21 @@ COMMANDS = {
             _comma_list_flag(
                 "baseline-runs-agg-metrics",
                 "baseline_aggregate_metrics_fpaths",
-                "Aggregate-metrics overrides, one per --baseline-runs source in the same order.",
+                "Aggregate-metrics overrides, one per pooled baseline source in the same order.",
                 metavar="PATH[,PATH...]",
             ),
             _comma_list_flag(
                 "candidates-agg-metrics",
                 "candidate_aggregate_metrics_fpaths",
-                "Candidate aggregate-metrics overrides, in --candidates or --candidate-runs order.",
+                "Aggregate-metrics overrides, one per candidate rollout path in input order.",
                 metavar="PATH[,PATH...]",
             ),
-            _value_flag("agent", "agent_name", "Agent to compare on both sides (default: all shared agents)."),
+            _value_flag(
+                "agent",
+                "agent_name",
+                "Agent to compare on both sides. When comparing several checkpoints or selecting the best, "
+                "you can also use the environment server name.",
+            ),
             _value_flag(
                 "confidence-level",
                 "confidence_level",
@@ -2305,13 +2363,15 @@ COMMANDS = {
             _comma_list_flag(
                 "baseline-agents",
                 "baseline_agent_names",
-                "Agent to read from each pooled baseline source, in --baseline-runs order.",
+                "Agent names in pooled baseline source order. When comparing several checkpoints or selecting the "
+                "best, you can name just the ambiguous files.",
                 metavar="NAME[,NAME...]",
             ),
             _comma_list_flag(
                 "candidate-agents",
                 "candidate_agent_names",
-                "Agent to read from each candidate source, in --candidates or --candidate-runs order.",
+                "Agent names in candidate source order. When comparing several checkpoints or selecting the "
+                "best, you can name just the ambiguous files.",
                 metavar="NAME[,NAME...]",
             ),
             _value_flag(
@@ -2337,7 +2397,7 @@ COMMANDS = {
             _value_flag(
                 "confidence-level",
                 "confidence_level",
-                "Confidence level as a fraction between 0 and 1 (default: 0.90).",
+                "Two-sided confidence level as a fraction between 0 and 1 (default: 0.95).",
             ),
             _value_flag(
                 "output-dir",
@@ -2572,7 +2632,7 @@ def _add_leaf(subparsers: argparse._SubParsersAction, name: str, command: Comman
 
 def build_parser() -> argparse.ArgumentParser:
     # _GymArgumentParser propagates to every subparser (argparse defaults parser_class to type(self)).
-    parser = _GymArgumentParser(prog="gym", add_help=True)
+    parser = _GymArgumentParser(prog="gym", description=__description__, add_help=True)
     parser.add_argument("--version", action="store_true", help="Show the NeMo Gym version and exit.")
     # Also registered on every command that emits JSON, so `--json` is accepted before or after the subcommand.
     parser.add_argument(

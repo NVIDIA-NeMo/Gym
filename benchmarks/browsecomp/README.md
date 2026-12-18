@@ -72,6 +72,15 @@ and grades the final answer with an LLM judge:
 | `configs/browsecomp_opencode.yaml` | `browsecomp_opencode_agent`, an `opencode_agent` | `single_agent_turn_legacy` seeds the Resources Server, which starts the sandbox, stages the OpenCode plugins in it and lends it to the agent's session. After the session closes, `/verify` reads how the run ended from the plugins' log and stops the sandbox before grading; `/close_session` then fences the session, and releases the sandbox if verify did not run |
 | `configs/browsecomp_opencode_legacy_agent.yaml` | `opencode_sandboxed_search_agent`, the deprecated `opencode_sandboxed_agent` | A `legacy_agent` relay calls the agent's own `/run`, which seeds the Resources Server, runs OpenCode in the sandbox it gets back, and calls `/verify` |
 
+The session preset is a catalog entry of its own, `browsecomp/builtin_search`
+([`builtin_search/manifest.yaml`](builtin_search/manifest.yaml)), and files its results under that taskset. The
+environment grants it no tools: OpenCode searches with its built-in web search, and the `opencode_search` Resources
+Server's judge grades the answer. `browsecomp`'s research agent uses the BrowseComp Resources Server's search tools and
+judge instead, so the two are not one measurement. `gym list benchmarks` lists the preset as
+`browsecomp/builtin_search`; `--benchmark browsecomp/configs/browsecomp_opencode` still selects it. The deprecated relay
+preset runs the same questions, sandbox, search and grading, so both presets now report under
+`browsecomp/builtin_search`, not under `browsecomp`, whose own config uses another verifier, judge and search.
+
 `configs/browsecomp_opencode.yaml` was the relay preset until the session preset took its name. A launcher, overlay or
 training config that composes it for the relay must now name `configs/browsecomp_opencode_legacy_agent.yaml`, and a
 command that selects it with `--benchmark browsecomp/configs/browsecomp_opencode` must use
@@ -218,7 +227,6 @@ observations and the plugin log instead:
 | `ng_trajectory` and `ng_agent_observations`, only when the agent correlates rollouts, for example with `++observability_enabled=true` | Both, from the agent's close |
 | `response.output`: the assistant items, and the user messages OpenCode adds during the run, such as the one that continues it after a compaction | The assistant items only |
 | An errored tool call's `function_call_output`: empty | The tool's error text, and both items' status is `incomplete` |
-| A last reply cut at the output limit: `status: incomplete` with `incomplete_details.reason: max_output_tokens` | `status: incomplete` with `incomplete_details: null` |
 | `response.metadata`: none | `harness_execution`, `opencode_version`, `harness_hostname`, `harness_pid` and `agent_timeout_sec`, and `ng_agent_outcome` on a failed response |
 
 Grading reads only the last assistant text, so none of these changes a reward. Two relay agent settings have no session

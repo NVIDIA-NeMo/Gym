@@ -1,16 +1,5 @@
-# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 
 """Enroot provider implementation.
 
@@ -35,12 +24,14 @@ import socket
 import stat
 import tempfile
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, ClassVar
 
+from nemo_gym.core.run_session_secrets import without_run_session_secrets
 from nemo_gym.sandbox.providers.base import (
+    SandboxCapabilities,
     SandboxCreateError,
     SandboxCreateVerificationError,
     SandboxExecResult,
@@ -50,7 +41,7 @@ from nemo_gym.sandbox.providers.base import (
     SandboxStatus,
 )
 from nemo_gym.sandbox.providers.utils import coerce_config as _coerce_config
-from nemo_gym.sandbox.providers.utils import kill_cancelled_command
+from nemo_gym.sandbox.providers.utils import kill_cancelled_command, require_shell_text
 from nemo_gym.sandbox.providers.utils import path_under_mount as _path_under_mount
 from nemo_gym.sandbox.providers.utils import remove_writable_tree as _remove_writable_tree
 
@@ -314,6 +305,8 @@ def _coerce_mounts(value: Any) -> list[str]:
 class EnrootProvider:
     """Sandbox provider backed by the local Enroot CLI."""
 
+    capabilities: ClassVar[SandboxCapabilities] = SandboxCapabilities(reconnect="same_host")
+
     name = "enroot"
 
     def __init__(
@@ -342,7 +335,8 @@ class EnrootProvider:
             Path(directory).mkdir(parents=True, exist_ok=True, mode=0o700)
 
         self._enroot_env = {
-            **os.environ,
+            # Without the run's secrets and token, whatever enroot passes on into the container.
+            **without_run_session_secrets(os.environ),
             "ENROOT_DATA_PATH": data_path,
             "ENROOT_CACHE_PATH": cache_path,
             "ENROOT_RUNTIME_PATH": runtime_path,
@@ -801,7 +795,7 @@ class EnrootProvider:
     async def exec(
         self,
         handle: SandboxHandle,
-        command: str,
+        command: str | Sequence[str],
         *,
         cwd: str | None = None,
         env: dict[str, str] | None = None,
@@ -821,6 +815,7 @@ class EnrootProvider:
 
         ``stdin``, when given, is piped to the command's standard input.
         """
+        command = require_shell_text(command, provider=self.name)
         instance = handle.raw
         if instance.container_pid is None or not self._pid_has_container_marker(instance.container_pid, instance.name):
             return SandboxExecResult(

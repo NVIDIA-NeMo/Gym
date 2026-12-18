@@ -6,6 +6,7 @@ import re
 from collections import Counter
 from collections.abc import Iterable
 from datetime import datetime, timezone
+from io import StringIO
 from math import isfinite
 from pathlib import Path
 from typing import Any
@@ -29,9 +30,11 @@ OPENCLAW_OBSERVATION_SOURCE = "openclaw"
 _MILLISECOND_EPOCH_THRESHOLD = 100_000_000_000
 
 
-def _read_events(path: Path) -> list[dict[str, Any]]:
+def parse_openclaw_session_events(session_text: str) -> list[dict[str, Any]]:
+    """Read JSONL records without splitting on Unicode separators inside JSON strings."""
     events = []
-    for line in path.read_text(errors="replace").splitlines():
+    for record in StringIO(session_text):
+        line = record.removesuffix("\n").removesuffix("\r")
         try:
             event = json.loads(line)
         except (json.JSONDecodeError, RecursionError):
@@ -149,7 +152,7 @@ def discover_openclaw_session_tree(
             ),
             None,
         )
-        events = _read_events(path) if path is not None else []
+        events = parse_openclaw_session_events(path.read_text(errors="replace")) if path is not None else []
         if path is None:
             incomplete = True
             gaps.append(
@@ -243,7 +246,7 @@ def _model_visible_tool_calls(
     ]
 
 
-def _has_conversation_branches(events: Iterable[dict[str, Any]]) -> bool:
+def has_conversation_branches(events: Iterable[dict[str, Any]]) -> bool:
     children: dict[str, int] = {}
     for event in events:
         parent_id = event.get("parentId")
@@ -309,7 +312,7 @@ def build_openclaw_observations(
         ]
         bundle.gaps = [gap for gap in bundle.gaps if gap.code != "model_call_ownership_unavailable"]
 
-    if _has_conversation_branches(events):
+    if has_conversation_branches(events):
         bundle.gaps.append(
             ObservationGap(
                 code="agent_conversation_branching_unavailable",
@@ -318,7 +321,7 @@ def build_openclaw_observations(
         )
 
     bundle.gaps = [gap for gap in bundle.gaps if gap.code != "context_compaction_unavailable"]
-    # Verified against OpenClaw 2026.6.11 (the adapter runtime pin). This is a
+    # Verified against OpenClaw 2026.6.11 and 2026.11.5. This is a
     # diagnostic log format, not a stable API; recheck it on runtime upgrades.
     # Unmatched logs leave the trigger unknown rather than assuming automatic.
     completed = re.findall(
@@ -332,6 +335,12 @@ def build_openclaw_observations(
         and len({run_id for run_id, _ in completed}) == 1
         and [int(count) for _, count in completed] == list(range(1, compaction_count + 1))
     )
+    # 2026.11.5 no longer prints the detailed completion event to stderr at the
+    # default log level. Its overflow-recovery completion still names success.
+    overflow_completed = re.findall(
+        r"auto-compaction succeeded for [^\n;]+; retrying prompt\s*$", runtime_log, re.MULTILINE
+    )
+    automatic = automatic or bool(overflow_completed) and len(overflow_completed) == compaction_count
     visible_tools = _model_visible_tool_calls(conversation)
     tool_counts = Counter(call_id for call_id, _ in visible_tools)
     tool_metadata = {call_id: tool_name for call_id, tool_name in visible_tools if tool_counts[call_id] == 1}
@@ -388,7 +397,11 @@ def build_openclaw_observations(
                 tool.timing_source = "artifact"
 
             native_status = details.get("status")
-            if message.get("isError") is True or native_status in {"error", "failed"}:
+            if (
+                message.get("isError") is True
+                or native_status in {"error", "failed"}
+                or (type(details.get("exitCode")) is int and details["exitCode"] != 0)
+            ):
                 tool.status = "failed"
             elif native_status in {"completed", "success", "ok"}:
                 tool.status = "completed"
@@ -495,6 +508,8 @@ def reconcile_openclaw_calls(
                 and event.summary
                 and (
                     event.summary == text.strip()
+                    # Safeguard joins a history summary and a separate split-turn summary.
+                    or event.summary.startswith(text.strip() + "\n\n**Turn Context (split turn):**\n\n")
                     or event.summary.endswith("\n\n**Turn Context (split turn):**\n\n" + text.strip())
                 )
                 and event.observed_at is not None
@@ -506,14 +521,15 @@ def reconcile_openclaw_calls(
     counts = Counter(call.model_call_id for matches in candidates for call in matches)
     for event, matches in zip(compactions, candidates):
         event.model_calls = []
-        if len(matches) == 1 and counts[matches[0].model_call_id] == 1:
-            call = matches[0]
+        texts = [(call.response["choices"][0]["message"]["content"]).strip() for call in matches]
+        if matches and len(set(texts)) == len(matches) and all(counts[call.model_call_id] == 1 for call in matches):
             event.model_calls = [
                 ModelCallRef(
                     model_call_id=call.model_call_id,
                     model_ref=call.model_ref,
                     response_id=call.response_id,
                 )
+                for call in matches
             ]
         else:
             bundle.gaps.append(
