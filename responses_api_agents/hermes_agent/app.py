@@ -22,6 +22,7 @@ import sys
 import tempfile
 import threading
 from asyncio import Semaphore
+from collections import Counter
 from collections.abc import Mapping
 from pathlib import Path
 from time import monotonic, time
@@ -34,6 +35,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from nemo_gym.agents import (
     AGENT_TIMEOUT_METADATA_KEY,
     AgentCloseSessionResponse,
+    AgentContinuationCapabilities,
     AgentOutcome,
     AgentSeedRejectedError,
     AgentSeedSessionRequest,
@@ -92,6 +94,8 @@ from nemo_gym.trajectory import (
     ModelCallRef,
     ObservationGap,
     ToolCallObservation,
+    TrajectoryRecord,
+    TrajectoryTurn,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.hermes_agent.observability import normalize_hermes_messages
@@ -276,6 +280,38 @@ LOG = logging.getLogger(__name__)
 _INTERNAL_OBSERVATIONS_KEY = "_ng_agent_observations"
 
 
+def _activation_invocation_id(activation_id: int) -> str:
+    """The root invocation of a continued session's activation: ``root`` for the first, as for one activation."""
+    return "root" if activation_id == 1 else f"activation-{activation_id}"
+
+
+def _resumable_conversation(messages: object) -> list[dict[str, Any]]:
+    """Hermes' conversation as the next activation's history.
+
+    Messages keep Gym's token IDs: Hermes resends them with each assistant message, as it does within one
+    activation, so the Model Server continues the sampled tokens rather than a retokenization.
+    """
+    return [message for message in messages or [] if isinstance(message, dict)]
+
+
+def _with_root_invocation(observations: AgentObservationBundle, root: AgentInvocation) -> AgentObservationBundle:
+    """``observations`` with ``root`` added when they hold no record of that invocation."""
+    if any(isinstance(r, AgentInvocation) and r.invocation_id == root.invocation_id for r in observations.records):
+        return observations
+    return AgentObservationBundle(source="hermes", records=[root, *observations.records], gaps=observations.gaps)
+
+
+def _merge_observations(
+    previous: AgentObservationBundle | None, current: AgentObservationBundle
+) -> AgentObservationBundle:
+    """Add one activation's observations to those of the session's earlier activations."""
+    if previous is None:
+        return current
+    return AgentObservationBundle(
+        source="hermes", records=[*previous.records, *current.records], gaps=[*previous.gaps, *current.gaps]
+    )
+
+
 def _gym_mcp_tool_name(name: str, server_names: list[str]) -> str:
     """Rename Hermes' ``mcp__<server>__<tool>`` to Gym's ``mcp__<granted server>__<tool>``, which Gym strips.
 
@@ -414,6 +450,12 @@ class HermesAgentConfig(BaseResponsesAPIAgentConfig):
     api_key: Optional[str] = None
     delegation_max_iterations: int = 50
     checkpoints_enabled: bool = False
+    # Sandbox sessions only. Return Hermes' own turns as the trajectory of the session close: one turn per model
+    # response Hermes received, each naming the captured model call it came from. An environment can then add its
+    # own evidence to that record. A continued session returns it whatever this says. Off, or when one activation's
+    # turns are missing or not exact, the close returns none and rollout collection builds the turns from the
+    # captured model calls.
+    return_session_trajectory: bool = True
 
 
 class HermesAgentRunRequest(BaseRunRequest):
@@ -504,19 +546,281 @@ class HermesAgent(SimpleResponsesAPIAgent):
         await state.close(self.config.session_close_timeout_seconds)
         # Errors/cancellation can bypass response parsing. The common session
         # still captures available output before releasing the sandbox.
-        output = state.session.artifacts
-        if state.observations is None and output is not None:
-            result = output.get("result")
-            state.observations = self._sandbox_observations(
-                result if isinstance(result, dict) else {"failed": True},
-                output.get("observations"),
-                runtime_info=state.runtime_info,
-            )
+        self._record_unreported_activation(state)
         observations = state.observations or AgentObservationBundle(
             source="hermes", gaps=[ObservationGap(code="observation_capture_failed")]
         )
+        continuation = state.request.continuation is not None
+        trajectory = None
+        if state.turns is not None and (continuation or self.config.return_session_trajectory):
+            trajectory = TrajectoryRecord(
+                task_id=state.request.task_id.task_id,
+                rollout_id=state.request.episode_id.capture_key,
+                turns=state.turns,
+            )
         return AgentCloseSessionResponse(
-            agent_session_id=state.request.agent_session_id, agent_observations=observations
+            agent_session_id=state.request.agent_session_id,
+            agent_observations=observations,
+            trajectory=trajectory,
+            cleanup_confirmed=state.session.cleanup_confirmed if continuation else None,
+        )
+
+    def _record_unreported_activation(self, state: HermesSandboxSession) -> None:
+        """Keep the observations of an activation that ended without a response, from what capture saved."""
+        continuation = state.request.continuation is not None
+        if state.activation_recorded if continuation else state.observations is not None:
+            return
+        output = state.session.artifacts
+        root_invocation_id = _activation_invocation_id(state.activation_id or 1)
+        if output is not None or state.session.launch_started:
+            # Hermes ran: without its account of the calls it made, the session has no exact trajectory.
+            self._record_activation_turns(
+                state,
+                output.get("observations") if output is not None else None,
+                activation_id=state.activation_id if continuation else None,
+            )
+        if output is not None:
+            result = output.get("result")
+            observations = self._sandbox_observations(
+                result if isinstance(result, dict) else {"failed": True},
+                output.get("observations"),
+                runtime_info=state.runtime_info,
+                root_invocation_id=root_invocation_id,
+                activation_id=state.activation_id if continuation else None,
+                harness_session_id=state.harness_session_id,
+                # The conversation is updated only with a response, so it is still the one this activation resumed.
+                resumed_messages=len(state.conversation or []) if (state.activation_id or 1) > 1 else 0,
+            )
+        elif continuation and state.activation_id is not None:
+            observations = AgentObservationBundle(
+                source="hermes",
+                gaps=[ObservationGap(code="observation_capture_failed", invocation_id=root_invocation_id)],
+            )
+        else:
+            return
+        if continuation and state.activation_id is not None:
+            # A caller that closes the session at its deadline reads how the activation it cut ended.
+            observations = _with_root_invocation(
+                observations,
+                AgentInvocation(
+                    invocation_id=root_invocation_id,
+                    activation_id=state.activation_id,
+                    harness_session_id=state.harness_session_id,
+                    status="incomplete" if state.session.cleanup_confirmed else "unknown",
+                    error_type="cancelled" if state.session.cleanup_confirmed else None,
+                ),
+            )
+        state.observations = _merge_observations(state.observations, observations)
+        state.activation_recorded = True
+
+    def _record_activation_turns(
+        self, state: HermesSandboxSession, raw_observations: object, *, activation_id: int | None
+    ) -> None:
+        """Add one activation's turns to the session's, or end the session's trajectory when they are not exact.
+
+        A turn is one model response Hermes received from its own model call. The runner records it where the
+        response arrives, with the response ID, so a turn names its captured call by that ID: nothing is matched
+        by position, time or content. The activation's account is exact when every turn has an answer and a
+        response ID no other turn of the session has, and when each invocation's turns are the model responses
+        the runner listed for it, less the summary calls its compactions own.
+        """
+        if state.turns is None:
+            return
+        state.turns = self._activation_turns(state, raw_observations, activation_id)
+
+    def _activation_turns(
+        self, state: HermesSandboxSession, raw_observations: object, activation_id: int | None
+    ) -> list[TrajectoryTurn] | None:
+        raw_turns = raw_observations.get("turns") if isinstance(raw_observations, dict) else None
+        if not isinstance(raw_turns, list):
+            return None
+        seen = {ref.response_id for turn in state.turns or [] for ref in turn.model_calls}
+        turns = list(state.turns or [])
+        turn_counts: Counter[str] = Counter()
+        step_counts: Counter[str] = Counter()
+        received: dict[str, list[str]] = {}
+        for raw in raw_turns:
+            if not isinstance(raw, dict):
+                return None
+            invocation_id, response_id = raw.get("invocation_id"), raw.get("response_id")
+            answer, timestamp = raw.get("answer"), raw.get("timestamp")
+            if (
+                not (isinstance(invocation_id, str) and invocation_id)
+                or not (isinstance(response_id, str) and response_id)
+                or response_id in seen
+                or not isinstance(answer, dict)
+                or type(timestamp) not in (int, float)
+            ):
+                return None
+            seen.add(response_id)
+            received.setdefault(invocation_id, []).append(response_id)
+            turn_counts[invocation_id] += 1
+            turns.append(
+                TrajectoryTurn(
+                    invocation_id=invocation_id,
+                    activation_id=activation_id,
+                    task_id=state.request.task_id.task_id,
+                    rollout_id=state.request.episode_id.capture_key,
+                    turn_no=turn_counts[invocation_id],
+                    timestamp=float(timestamp),
+                    answer=answer,
+                    reasoning_content=raw.get("reasoning"),
+                    # As rollout collection counts it: the tool calls the invocation's earlier turns asked for.
+                    step_count=step_counts[invocation_id],
+                    model_calls=[ModelCallRef(model_ref=self.config.model_server, response_id=response_id)],
+                )
+            )
+            step_counts[invocation_id] += len(answer.get("tool_calls") or [])
+        summaries = {
+            ref.get("response_id")
+            for compaction in raw_observations.get("compactions") or []
+            if isinstance(compaction, dict)
+            for ref in compaction.get("model_calls") or []
+            if isinstance(ref, dict)
+        }
+        for invocation in raw_observations.get("invocations") or []:
+            if not isinstance(invocation, dict):
+                return None
+            listed = [value for value in invocation.get("model_response_ids") or [] if value not in summaries]
+            if received.pop(invocation.get("invocation_id"), []) != listed:
+                return None
+        return None if received else turns
+
+    def _agent_continuation_capabilities(self) -> AgentContinuationCapabilities:
+        return AgentContinuationCapabilities(observations=["trajectory", "timing", "harness_tool_calls", "compaction"])
+
+    def _continuation_close_timeout(self) -> float:
+        return self.config.session_close_timeout_seconds
+
+    def _validate_agent_activation(
+        self, state: AgentSessionState, body: NeMoGymResponseCreateParamsNonStreaming
+    ) -> None:
+        """Check a delta as one activation's request, then that it keeps the session's first settings."""
+        if not isinstance(state, HermesSandboxSession):
+            raise TypeError("Expected Hermes agent session state")
+        body = self._validate_request(body)
+        first = state.activation_request
+        if first is None:
+            return
+        # Hermes holds the conversation, so a later activation sends only what the user says next.
+        if any(getattr(item, "role", None) != "user" for item in body.input):
+            raise HTTPException(422, "A Hermes continuation activation accepts only new user messages")
+        if body.instructions is not None and body.instructions != first.instructions:
+            raise HTTPException(422, "Hermes continuation cannot replace session instructions")
+        if body.temperature != first.temperature:
+            raise HTTPException(422, "Hermes continuation cannot change session temperature")
+
+    async def _activate_agent_session_state(
+        self, state: AgentSessionState, body: NeMoGymResponseCreateParamsNonStreaming, *, activation_id: int
+    ) -> NeMoGymResponse:
+        """Run one activation of a continued session: Hermes resumes the conversation the last activation left.
+
+        ``metadata.agent_timeout_sec`` bounds the activation, including its wait for a concurrency slot and the
+        preparation of its directory. An activation whose budget ends before Hermes starts answers ``incomplete``
+        with no output, and the session can still be continued. The response carries the activation's own
+        observations and the session's ``harness_session_id``.
+        """
+        if not isinstance(state, HermesSandboxSession):
+            raise TypeError("Expected Hermes agent session state")
+        body = self._validate_request(body)
+        # An earlier activation that raised before its response kept its evidence in capture; keep it before rearming.
+        self._record_unreported_activation(state)
+        if state.activation_request is None:
+            state.activation_request = body.model_copy(deep=True)
+        timeout = self._agent_timeout_sec(body)
+        started = monotonic()
+        deadline = started + timeout
+        prepared = False
+        acquired = False
+        try:
+            async with asyncio.timeout(timeout):
+                await self.sem.acquire()
+                acquired = True
+                await state.prepare_activation(
+                    activation_id, timeout=min(timeout, self.config.session_close_timeout_seconds)
+                )
+                prepared = True
+            episode = await self._run_sandbox_episode(
+                body=body,
+                agent_session_id=state.request.agent_session_id,
+                state=state,
+                activation_id=activation_id,
+                timeout=max(0.0, deadline - monotonic()),
+            )
+        except TimeoutError:
+            if (prepared and state.session.launch_started) or monotonic() < deadline:
+                raise
+            episode = self._unstarted_activation(state, body, activation_id=activation_id, started=started)
+        finally:
+            if acquired:
+                self.sem.release()
+        state.activation_observations = episode.observations
+        state.observations = _merge_observations(state.observations, episode.observations)
+        state.activation_recorded = True
+        response = episode.response
+        response.metadata = {
+            **(response.metadata or {}),
+            "activation_id": str(activation_id),
+            "harness_session_id": state.harness_session_id or "",
+        }
+        return response.model_copy(update={_INTERNAL_OBSERVATIONS_KEY: episode.observations.model_dump(mode="json")})
+
+    def _unstarted_activation(
+        self,
+        state: HermesSandboxSession,
+        body: NeMoGymResponseCreateParamsNonStreaming,
+        *,
+        activation_id: int,
+        started: float,
+    ) -> AgentEpisode:
+        """The reply of an activation whose time budget ended before Hermes started.
+
+        The session keeps the conversation it had, with this activation's user message, so the next activation
+        answers it.
+        """
+        timeout = self._agent_timeout_sec(body)
+        state.activation_id = activation_id
+        params = self._conversation_params(body)
+        if activation_id == 1:
+            state.system_message = params["system_message"]
+        state.conversation = _resumable_conversation(
+            [*(state.conversation or []), *params["history"], {"role": "user", "content": params["user_message"]}]
+        )
+        result = {"completed": False, "interrupted": True, "stop_reason": "wall_time", "messages": []}
+        response = NeMoGymResponse(
+            id=f"resp_{uuid4().hex}",
+            created_at=int(time()),
+            model=self._model_name(),
+            object="response",
+            output=[],
+            status="incomplete",
+            metadata={
+                "interrupted": "true",
+                "stop_reason": "wall_time",
+                "hermes_error_type": "TimeoutError",
+                "harness_execution": "sandbox",
+                AGENT_TIMEOUT_METADATA_KEY: str(timeout),
+            },
+            tool_choice=body.tool_choice,
+            tools=body.tools,
+            parallel_tool_calls=body.parallel_tool_calls,
+        )
+        return AgentEpisode(
+            response=self.report_outcome(response, result),
+            observations=AgentObservationBundle(
+                source="hermes",
+                records=[
+                    AgentInvocation(
+                        invocation_id=_activation_invocation_id(activation_id),
+                        activation_id=activation_id,
+                        harness_session_id=state.harness_session_id,
+                        status="incomplete",
+                        stop_reason="wall_time",
+                        error_type="timeout",
+                        duration_ms=(monotonic() - started) * 1000,
+                    )
+                ],
+            ),
         )
 
     def _ensure_sigterm_handler(self) -> None:
@@ -669,6 +973,8 @@ class HermesAgent(SimpleResponsesAPIAgent):
                 owns_sandbox=owns_sandbox,
                 harness="Hermes",
             ),
+            # Each activation is a new Hermes process; all of them run under this one Hermes session ID.
+            harness_session_id=uuid4().hex if body.continuation is not None else None,
         )
         try:
             await state.install_runtime(install_timeout=self.config.sandbox_install_timeout_seconds)
@@ -693,7 +999,17 @@ class HermesAgent(SimpleResponsesAPIAgent):
         raw_observations: Any,
         *,
         runtime_info: HarnessProcessInfo | None,
+        root_invocation_id: str = "root",
+        activation_id: int | None = None,
+        duration_ms: float | None = None,
+        resumed_messages: int = 0,
+        harness_session_id: str | None = None,
     ) -> AgentObservationBundle:
+        """Validate the runner's observations. In a continued session they are one activation's, tagged with it.
+
+        The root invocation's conversation leaves out the ``resumed_messages`` it started from, which earlier
+        activations' invocations already hold, so the session's record holds each turn once.
+        """
         context_limited = self.classify_outcome(result).failure_kind == MODEL_CONTEXT_LIMIT
         gaps = [] if runtime_info is not None else [ObservationGap(code="runtime_info_unavailable")]
         if isinstance(raw_observations, dict):
@@ -706,6 +1022,9 @@ class HermesAgent(SimpleResponsesAPIAgent):
                     records.append(
                         AgentInvocation(
                             invocation_id=invocation_id,
+                            activation_id=activation_id,
+                            harness_session_id=harness_session_id if invocation_id == root_invocation_id else None,
+                            duration_ms=duration_ms if invocation_id == root_invocation_id else None,
                             parent_invocation_id=raw_invocation.get("parent_invocation_id"),
                             spawned_by_tool_call_id=raw_invocation.get("spawned_by_tool_call_id"),
                             status="incomplete" if root_context_limit else raw_invocation.get("status", "unknown"),
@@ -717,7 +1036,9 @@ class HermesAgent(SimpleResponsesAPIAgent):
                                 if isinstance(response_id, str) and response_id
                             ],
                             conversation=normalize_hermes_messages(
-                                raw_invocation.get("messages") or [],
+                                (raw_invocation.get("messages") or [])[
+                                    resumed_messages if invocation_id == root_invocation_id else 0 :
+                                ],
                                 id_prefix=invocation_id,
                             ),
                         )
@@ -755,7 +1076,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
                     ],
                 )
 
-        messages = result.get("messages") or []
+        messages = (result.get("messages") or [])[resumed_messages:]
         invocation_status = (
             "failed"
             if result.get("error") or result.get("failed")
@@ -763,7 +1084,10 @@ class HermesAgent(SimpleResponsesAPIAgent):
         )
         records: list[AgentInvocation | ToolCallObservation] = [
             AgentInvocation(
-                invocation_id="root",
+                invocation_id=root_invocation_id,
+                activation_id=activation_id,
+                harness_session_id=harness_session_id,
+                duration_ms=duration_ms,
                 status="incomplete" if context_limited else invocation_status,
                 stop_reason="context_limit" if context_limited else result.get("stop_reason"),
                 conversation=normalize_hermes_messages(messages),
@@ -778,7 +1102,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
                     continue
                 records.append(
                     ToolCallObservation(
-                        invocation_id="root",
+                        invocation_id=root_invocation_id,
                         tool_call_id=str(tool_call.get("id") or ""),
                         tool_name=str(function.get("name") or ""),
                         timing_source="harness",
@@ -829,7 +1153,14 @@ class HermesAgent(SimpleResponsesAPIAgent):
         body: NeMoGymResponseCreateParamsNonStreaming,
         agent_session_id: str,
         state: HermesSandboxSession,
+        activation_id: int | None = None,
+        timeout: float | None = None,
     ) -> AgentEpisode:
+        """Run one Hermes process in the session's sandbox.
+
+        With ``activation_id`` (a continued session) Hermes starts from the conversation the previous activation
+        left, with the first activation's system message, and the response holds only this activation's output.
+        """
         mcp_accesses = [
             access for access in self.effective_tool_accesses(state.request) if isinstance(access, MCPToolAccess)
         ]
@@ -839,7 +1170,24 @@ class HermesAgent(SimpleResponsesAPIAgent):
             rollout_id=state.request.episode_id.capture_key,
             mcp_accesses=mcp_accesses,
         )
-        timeout = self._agent_timeout_sec(body)
+        root_invocation_id = "root"
+        resumed_messages = 0
+        if activation_id is not None:
+            root_invocation_id = _activation_invocation_id(activation_id)
+            payload["invocation_id"] = root_invocation_id
+            payload["harness_session_id"] = state.harness_session_id
+            payload["hermes_home"] = f"{state.session.root_dir}/hermes-home"
+            if activation_id == 1:
+                state.system_message = payload["system_message"]
+            elif state.conversation is None:
+                # Running without the earlier turns would answer a different conversation than the user's.
+                raise AgentSessionConflictError("The previous Hermes activation left no conversation to continue")
+            else:
+                resumed_messages = len(state.conversation)
+                payload["history"] = [*state.conversation, *payload["history"]]
+                payload["system_message"] = state.system_message
+        if timeout is None:
+            timeout = self._agent_timeout_sec(body)
         timed_out = False
         started = monotonic()
         try:
@@ -879,6 +1227,14 @@ class HermesAgent(SimpleResponsesAPIAgent):
             raise RuntimeError("Hermes sandbox runner returned an invalid output")
         if timed_out:
             result = {**result, "completed": False, "interrupted": True, "stop_reason": "wall_time"}
+        if activation_id is not None:
+            # A timed-out runner saved only its exported messages, which hold the same turns uncompacted. A process
+            # that ended without output left neither: the session keeps what it resumed, with this activation's input.
+            state.conversation = _resumable_conversation(
+                output.get("conversation")
+                or result.get("messages")
+                or [*payload["history"], {"role": "user", "content": payload["user_message"]}]
+            )
         runtime = state.runtime_info
         response = self._response_from_result(
             body=body,
@@ -910,10 +1266,19 @@ class HermesAgent(SimpleResponsesAPIAgent):
                 harness_pid=str(runtime.pid),
                 harness_python=runtime.python or "",
             )
-        return AgentEpisode(
-            response=response,
-            observations=self._sandbox_observations(result, output.get("observations"), runtime_info=runtime),
+        observations = self._sandbox_observations(
+            result,
+            output.get("observations"),
+            runtime_info=runtime,
+            root_invocation_id=root_invocation_id,
+            activation_id=activation_id,
+            duration_ms=(monotonic() - started) * 1000 if activation_id is not None else None,
+            resumed_messages=resumed_messages,
+            harness_session_id=state.harness_session_id if activation_id is not None else None,
         )
+        # Last, so an activation that fails above is recorded once, by the close.
+        self._record_activation_turns(state, output.get("observations"), activation_id=activation_id)
+        return AgentEpisode(response=response, observations=observations)
 
     def _validate_request(
         self,
@@ -1185,8 +1550,14 @@ class HermesAgent(SimpleResponsesAPIAgent):
         request: Request,
         body: NeMoGymResponseCreateParamsNonStreaming = Body(),
     ) -> NeMoGymResponse:
-        body = self._validate_request(body)
         agent_session_id = self._agent_session_id_from_request(request)
+        if (
+            isinstance(agent_session_id, str)
+            and self._require_agent_session(agent_session_id).request.continuation is not None
+        ):
+            # The base validates the delta, binds its activation index and replays a retried one.
+            return await self.activate_agent_session(request, body)
+        body = self._validate_request(body)
         path_params = getattr(request, "path_params", None)
         rollout_id = path_params.get("rollout_id") if isinstance(path_params, Mapping) else None
         if isinstance(agent_session_id, str):

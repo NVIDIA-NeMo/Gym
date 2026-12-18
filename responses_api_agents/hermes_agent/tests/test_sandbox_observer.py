@@ -50,6 +50,127 @@ def test_sandbox_observer_records_model_tool_and_compaction_events() -> None:
     assert observations["compactions"][0]["tokens_after"] == 4
 
 
+def _chat_response(response_id, *, as_object: bool, content=None, tool_calls=(), **message_fields):
+    """A Chat Completions response as a provider SDK object or as the plain mapping some transports return."""
+    calls = [
+        {"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}
+        for call_id, name, arguments in tool_calls
+    ]
+    message = {"role": "assistant", "content": content, "tool_calls": calls or None, **message_fields}
+    if not as_object:
+        return {"id": response_id, "choices": [{"message": message}]}
+    message["tool_calls"] = [
+        SimpleNamespace(id=call["id"], type="function", function=SimpleNamespace(**call["function"])) for call in calls
+    ] or None
+    return SimpleNamespace(id=response_id, choices=[SimpleNamespace(message=SimpleNamespace(**message))])
+
+
+@pytest.mark.parametrize("as_object", [True, False])
+def test_each_model_response_is_a_turn_with_its_response_id(as_object: bool) -> None:
+    responses = [
+        _chat_response(
+            "response-1",
+            as_object=as_object,
+            tool_calls=[("call-1", "terminal", '{"command": "ls"}'), ("call-2", "read_file", "{}")],
+            reasoning_content="look first",
+            prompt_token_ids=[1, 2],
+        ),
+        _chat_response("response-2", as_object=as_object, content="done", reasoning="wrap up"),
+    ]
+
+    class ChatAgent(_Agent):
+        def _interruptible_api_call(self, kwargs):
+            return responses.pop(0)
+
+    agent = ChatAgent()
+    observer = SandboxHermesObserver().instrument(agent)
+    agent._interruptible_api_call({})
+    agent._interruptible_api_call({})
+
+    observations = observer.finish({"messages": [], "completed": True}, None)
+
+    first, second = observations["turns"]
+    assert [(turn["invocation_id"], turn["response_id"]) for turn in (first, second)] == [
+        ("root", "response-1"),
+        ("root", "response-2"),
+    ]
+    # The answer is the assistant message alone: what the model said and the tools it asked for.
+    assert first["answer"] == {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {"id": "call-1", "type": "function", "function": {"name": "terminal", "arguments": '{"command": "ls"}'}},
+            {"id": "call-2", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+        ],
+    }
+    assert second["answer"] == {"role": "assistant", "content": "done"}
+    assert (first["reasoning"], second["reasoning"]) == ("look first", "wrap up")
+    assert first["timestamp"] <= second["timestamp"]
+    # The turns are the responses the invocation lists, in the order Hermes received them.
+    assert observations["invocations"][0]["model_response_ids"] == ["response-1", "response-2"]
+
+
+def test_a_child_agent_turn_names_the_child_invocation() -> None:
+    class ChatAgent(_Agent):
+        def _interruptible_api_call(self, api_kwargs):
+            return _chat_response("response-child", as_object=True, content="child answer")
+
+    agent = ChatAgent()
+    observer = SandboxHermesObserver().instrument(agent)
+    child = ChatAgent()
+    agent._active_children.append(child)
+    child._interruptible_api_call(api_kwargs={})
+
+    turns = observer.finish(None, None)["turns"]
+
+    assert [(turn["invocation_id"], turn["response_id"]) for turn in turns] == [("root.child-1", "response-child")]
+
+
+@pytest.mark.parametrize(
+    ("response", "response_id"),
+    [
+        pytest.param({"id": "response-1"}, "response-1", id="not a chat completion"),
+        pytest.param({"id": "response-1", "choices": []}, "response-1", id="no choice"),
+        pytest.param({"choices": [{"message": {"role": "assistant", "content": "hi"}}]}, None, id="no response ID"),
+        pytest.param(
+            {"id": "response-1", "choices": [{"message": {"role": "assistant", "content": object()}}]},
+            "response-1",
+            id="content that is not JSON",
+        ),
+    ],
+)
+def test_a_response_the_observer_cannot_account_for_is_a_turn_without_its_missing_part(
+    response: dict, response_id: str | None
+) -> None:
+    """The adapter reports no trajectory for such a turn; the model call itself is untouched."""
+
+    class OddAgent(_Agent):
+        def _interruptible_api_call(self, kwargs):
+            return response
+
+    agent = OddAgent()
+    observer = SandboxHermesObserver().instrument(agent)
+    assert agent._interruptible_api_call({}) is response
+
+    (turn,) = observer.finish(None, None)["turns"]
+
+    assert turn["response_id"] == response_id
+    assert ("answer" in turn) == (response_id is None)
+
+
+def test_a_failed_model_call_is_not_a_turn() -> None:
+    class FailingAgent(_Agent):
+        def _interruptible_api_call(self, api_kwargs):
+            raise RuntimeError("HTTP 400: rejected")
+
+    agent = FailingAgent()
+    observer = SandboxHermesObserver().instrument(agent)
+    with pytest.raises(RuntimeError, match="HTTP 400"):
+        agent._interruptible_api_call(api_kwargs={})
+
+    assert observer.finish(None, None)["turns"] == []
+
+
 @pytest.mark.parametrize("child_call", [False, True])
 @pytest.mark.parametrize("headers", [None, {"custom": "preserved", "x-session-id": "stale"}])
 def test_failed_model_call_carries_its_invocation_without_mutating_headers(

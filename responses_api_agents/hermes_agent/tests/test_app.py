@@ -17,17 +17,20 @@ import json
 import re
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 import yaml
 from fastapi import HTTPException
 
 from nemo_gym.agents import (
+    AGENT_ACTIVATION_HEADER,
     AGENT_SESSION_COOKIE_KEY,
     AgentCloseSessionRequest,
     AgentCloseSessionResponse,
+    AgentContinuationRequirements,
     AgentSeedSessionRequest,
+    AgentSessionConflictError,
     SandboxPythonRuntime,
     SandboxSession,
     check_agent_seed_rejected,
@@ -449,7 +452,7 @@ class TestSanity:
 
     @staticmethod
     def _sandbox_session(
-        monkeypatch, sandbox, *, config=None, tool_accesses=()
+        monkeypatch, sandbox, *, config=None, tool_accesses=(), continuation=None
     ) -> tuple[HermesAgent, SimpleNamespace, AgentSeedSessionRequest]:
         import nemo_gym.agents.base_responses_api_agent as base_agent
 
@@ -463,17 +466,20 @@ class TestSanity:
             episode_id=EpisodeId(rollout_id="rollout"),
             task_id=TaskId(taskset="test", task_id="task"),
             tool_accesses=list(tool_accesses),
+            continuation=continuation,
         )
         hermes._session_records["session"] = _AgentSessionRecord(
             state=HermesSandboxSession(
                 request=seed,
                 session=SandboxSession(sandbox=sandbox, workdir=None, session_dir="/session", harness="Hermes"),
+                harness_session_id="hermes-session" if continuation is not None else None,
             ),
             episode_id=seed.episode_id,
         )
         request = SimpleNamespace(
             session={"agent_session_id": "session"},
             path_params={"rollout_id": seed.episode_id.capture_key},
+            headers={},
         )
         original_download = sandbox.download
 
@@ -759,6 +765,520 @@ class TestSanity:
         assert hermes._session_records["session"].state is None
         with pytest.raises(asyncio.CancelledError):
             await activation
+
+    class _ContinuedSandbox:
+        """Answers each activation's runner input as Hermes would: the history it got, then this turn's messages."""
+
+        def __init__(self) -> None:
+            self.uploaded: dict[str, str] = {}
+            self.outputs_read = 0
+
+        async def disconnect(self, **_) -> None:
+            pass
+
+        async def upload(self, local_path, remote_path) -> None:
+            self.uploaded[remote_path] = Path(local_path).read_text()
+
+        async def exec(
+            self, command, *, cwd=None, env=None, timeout_s=180, user=None, preserve_background_services=False
+        ) -> SandboxExecResult:
+            return SandboxExecResult(stdout="", stderr="", return_code=0)
+
+        async def download(self, remote_path, local_path) -> None:
+            runner_input = json.loads(self.uploaded[remote_path.removesuffix("output.json") + "input.json"])
+            invocation = runner_input["invocation_id"]
+            user = runner_input["user_message"]
+            call = {
+                "id": f"call-{invocation}",
+                "type": "function",
+                "function": {"name": "terminal", "arguments": "{}"},
+            }
+            messages = [
+                *runner_input["history"],
+                {"role": "user", "content": user},
+                {"role": "assistant", "content": None, "tool_calls": [call], "generation_token_ids": [7]},
+                {"role": "tool", "tool_call_id": call["id"], "content": "ok"},
+                {
+                    "role": "assistant",
+                    "content": f"reply to {user}",
+                    "prompt_token_ids": [1],
+                    "generation_token_ids": [2],
+                },
+            ]
+            output = {
+                "result": {"messages": messages, "final_response": f"reply to {user}", "completed": True},
+                "conversation": messages,
+                "observations": {
+                    "invocations": [
+                        {
+                            "invocation_id": invocation,
+                            "model_response_ids": [f"resp-{invocation}"],
+                            "messages": messages,
+                            "status": "completed",
+                        }
+                    ]
+                },
+                "runtime": {"hostname": "sandbox", "pid": 1, "python": "python"},
+            }
+            self.outputs_read += 1
+            Path(local_path).write_text(json.dumps(output))
+
+    @staticmethod
+    def _activation(request: SimpleNamespace, index: int) -> SimpleNamespace:
+        return SimpleNamespace(**{**vars(request), "headers": {AGENT_ACTIVATION_HEADER: str(index)}})
+
+    async def test_continued_session_resumes_the_conversation_in_a_later_activation(self, monkeypatch) -> None:
+        sandbox = self._ContinuedSandbox()
+        hermes, request, seed = self._sandbox_session(
+            monkeypatch, sandbox, continuation=AgentContinuationRequirements()
+        )
+        first = NeMoGymResponseCreateParamsNonStreaming(input="create notes.txt", instructions="Work in /app")
+        second = NeMoGymResponseCreateParamsNonStreaming(input="append a line to it")
+
+        await hermes.responses(self._activation(request, 1), first)
+        response = await hermes.responses(self._activation(request, 2), second)
+
+        first_input = json.loads(sandbox.uploaded["/session/input.json"])
+        second_input = json.loads(sandbox.uploaded["/session/activation-2/input.json"])
+        # Hermes resumes from the first activation's whole conversation, tool calls and Gym's token IDs included.
+        assert second_input["history"] == [
+            {"role": "user", "content": "create notes.txt"},
+            {"role": "assistant", "content": None, "tool_calls": [ANY], "generation_token_ids": [7]},
+            {"role": "tool", "tool_call_id": "call-root", "content": "ok"},
+            {
+                "role": "assistant",
+                "content": "reply to create notes.txt",
+                "prompt_token_ids": [1],
+                "generation_token_ids": [2],
+            },
+        ]
+        assert second_input["user_message"] == "append a line to it"
+        assert second_input["system_message"] == first_input["system_message"] == "Work in /app"
+        assert (first_input["invocation_id"], second_input["invocation_id"]) == ("root", "activation-2")
+        # The response carries this activation's work alone.
+        assert [getattr(item, "call_id", None) for item in response.output if item.type == "function_call"] == [
+            "call-activation-2"
+        ]
+        assert response.output[-1].content[0].text == "reply to append a line to it"
+        assert response.metadata["activation_id"] == "2"
+
+        # A retried activation replays its reply without running Hermes again; a different one at the index conflicts.
+        replay = await hermes.responses(self._activation(request, 2), second)
+        assert replay.output == response.output and sandbox.outputs_read == 2
+        with pytest.raises(AgentSessionConflictError):
+            await hermes.responses(
+                self._activation(request, 2), NeMoGymResponseCreateParamsNonStreaming(input="something else")
+            )
+
+        closed = await hermes.close_agent_session(
+            request, AgentCloseSessionRequest(agent_session_id="session", episode_id=seed.episode_id)
+        )
+        invocations = [record for record in closed.agent_observations.records if record.kind == "agent_invocation"]
+        assert [(i.invocation_id, i.activation_id) for i in invocations] == [("root", 1), ("activation-2", 2)]
+        assert all(i.duration_ms is not None for i in invocations)
+        assert [ref.response_id for i in invocations for ref in i.model_calls] == ["resp-root", "resp-activation-2"]
+        # Each invocation holds its own activation's turns once: the second starts at its own user message.
+        conversations = [
+            [getattr(item, "content", None) for item in i.conversation if getattr(item, "role", None) == "user"]
+            for i in invocations
+        ]
+        assert conversations == [["create notes.txt"], ["append a line to it"]]
+        assert len(invocations[1].conversation) == len(invocations[0].conversation)
+
+    @pytest.mark.parametrize(
+        ("later", "reason"),
+        [
+            (
+                {"input": [{"role": "assistant", "content": "earlier"}, {"role": "user", "content": "next"}]},
+                "accepts only new user messages",
+            ),
+            ({"input": "next", "instructions": "Other rules"}, "cannot replace session instructions"),
+            ({"input": "next", "temperature": 0.5}, "cannot change session temperature"),
+        ],
+    )
+    async def test_later_activation_must_keep_the_session(self, monkeypatch, later: dict, reason: str) -> None:
+        sandbox = self._ContinuedSandbox()
+        hermes, request, _seed = self._sandbox_session(
+            monkeypatch, sandbox, continuation=AgentContinuationRequirements()
+        )
+        await hermes.responses(
+            self._activation(request, 1), NeMoGymResponseCreateParamsNonStreaming(input="start", instructions="Rules")
+        )
+
+        with pytest.raises(HTTPException, match=reason) as error:
+            await hermes.responses(self._activation(request, 2), NeMoGymResponseCreateParamsNonStreaming(**later))
+
+        assert error.value.status_code == 422
+        # A refused delta binds no index and runs nothing, so the session can still continue.
+        assert sandbox.outputs_read == 1
+        response = await hermes.responses(
+            self._activation(request, 2), NeMoGymResponseCreateParamsNonStreaming(input="next")
+        )
+        assert response.metadata["activation_id"] == "2"
+
+    @staticmethod
+    def _root_records(response: NeMoGymResponse) -> list[dict]:
+        records = response.model_dump()["_ng_agent_observations"]["records"]
+        return [r for r in records if r["kind"] == "agent_invocation" and not r.get("parent_invocation_id")]
+
+    async def test_each_activation_reports_the_session_and_its_own_records(self, monkeypatch) -> None:
+        """What a multi-turn environment reads between turns: one session ID, and each turn's records on its reply."""
+        sandbox = self._ContinuedSandbox()
+        hermes, request, seed = self._sandbox_session(
+            monkeypatch, sandbox, continuation=AgentContinuationRequirements()
+        )
+
+        first = await hermes.responses(
+            self._activation(request, 1), NeMoGymResponseCreateParamsNonStreaming(input="create notes.txt")
+        )
+        second = await hermes.responses(
+            self._activation(request, 2), NeMoGymResponseCreateParamsNonStreaming(input="append a line to it")
+        )
+
+        # Every activation's Hermes process runs under the session ID fixed at seed, and its reply names it.
+        inputs = [json.loads(sandbox.uploaded[f"/session/{part}input.json"]) for part in ("", "activation-2/")]
+        assert [runner_input["harness_session_id"] for runner_input in inputs] == ["hermes-session"] * 2
+        assert [runner_input["hermes_home"] for runner_input in inputs] == ["/session/hermes-home"] * 2
+        assert [r.metadata["harness_session_id"] for r in (first, second)] == ["hermes-session"] * 2
+        # Each reply carries its own activation's records, not the session's so far.
+        for index, response in enumerate((first, second), start=1):
+            roots = self._root_records(response)
+            assert [(r["activation_id"], r["harness_session_id"], r["status"]) for r in roots] == [
+                (index, "hermes-session", "completed")
+            ]
+        replay = await hermes.responses(
+            self._activation(request, 2), NeMoGymResponseCreateParamsNonStreaming(input="append a line to it")
+        )
+        assert self._root_records(replay) == self._root_records(second)
+
+        closed = await hermes.close_agent_session(
+            request, AgentCloseSessionRequest(agent_session_id="session", episode_id=seed.episode_id)
+        )
+        assert closed.cleanup_confirmed is True
+        roots = [r for r in closed.agent_observations.records if r.kind == "agent_invocation"]
+        assert [(r.activation_id, r.harness_session_id) for r in roots] == [
+            (1, "hermes-session"),
+            (2, "hermes-session"),
+        ]
+
+    async def test_a_session_without_continuation_reports_no_session_id(self, monkeypatch) -> None:
+        sandbox = self._ContinuedSandbox()
+        hermes, request, seed = self._sandbox_session(monkeypatch, sandbox)
+        sandbox.uploaded["/session/input.json"] = ""
+
+        async def upload(local_path, remote_path) -> None:
+            payload = json.loads(Path(local_path).read_text()) if remote_path.endswith("input.json") else {}
+            sandbox.uploaded[remote_path] = json.dumps({"invocation_id": "root", **payload})
+
+        sandbox.upload = upload
+        response = await hermes.responses(request, NeMoGymResponseCreateParamsNonStreaming(input="fix bug"))
+
+        assert "harness_session_id" not in json.loads(sandbox.uploaded["/session/input.json"])
+        assert "harness_session_id" not in response.metadata and "activation_id" not in response.metadata
+        closed = await hermes.close_agent_session(
+            request, AgentCloseSessionRequest(agent_session_id="session", episode_id=seed.episode_id)
+        )
+        assert closed.cleanup_confirmed is None
+        assert all(
+            r.harness_session_id is None for r in closed.agent_observations.records if r.kind == "agent_invocation"
+        )
+
+    async def test_an_activation_whose_budget_ends_before_hermes_starts_is_incomplete(self, monkeypatch) -> None:
+        sandbox = self._ContinuedSandbox()
+        hermes, request, seed = self._sandbox_session(
+            monkeypatch, sandbox, continuation=AgentContinuationRequirements()
+        )
+        await hermes.responses(
+            self._activation(request, 1), NeMoGymResponseCreateParamsNonStreaming(input="create notes.txt")
+        )
+
+        # The caller sends what is left of its own budget, which can be less than a launch takes.
+        late = await hermes.responses(
+            self._activation(request, 2),
+            NeMoGymResponseCreateParamsNonStreaming(input="now rename it", metadata={"agent_timeout_sec": "0.001"}),
+        )
+
+        assert (late.status, late.output, late.error) == ("incomplete", [], None)
+        assert late.metadata["activation_id"] == "2" and late.metadata["harness_session_id"] == "hermes-session"
+        assert json.loads(late.metadata["ng_agent_outcome"]) == {"failure_kind": "agent_timeout"}
+        assert [
+            (r["activation_id"], r["harness_session_id"], r["status"], r["error_type"])
+            for r in self._root_records(late)
+        ] == [(2, "hermes-session", "incomplete", "timeout")]
+        assert sandbox.outputs_read == 1
+
+        # The session can still continue, and Hermes then answers the message it never saw.
+        third = await hermes.responses(
+            self._activation(request, 3), NeMoGymResponseCreateParamsNonStreaming(input="and add a line")
+        )
+        assert third.status == "completed"
+        history = json.loads(sandbox.uploaded["/session/activation-3/input.json"])["history"]
+        assert [m["content"] for m in history if m["role"] == "user"] == ["create notes.txt", "now rename it"]
+        closed = await hermes.close_agent_session(
+            request, AgentCloseSessionRequest(agent_session_id="session", episode_id=seed.episode_id)
+        )
+        roots = [r for r in closed.agent_observations.records if r.kind == "agent_invocation"]
+        assert [(r.activation_id, r.status) for r in roots] == [(1, "completed"), (2, "incomplete"), (3, "completed")]
+
+    async def test_close_reports_the_activation_it_stopped(self, monkeypatch) -> None:
+        """A caller that closes at its own deadline needs the stopped activation's record and its session ID."""
+
+        class _Sandbox:
+            def __init__(self) -> None:
+                self.commands: list[str] = []
+                self.runner_started = asyncio.Event()
+
+            async def upload(self, *_args) -> None:
+                pass
+
+            async def disconnect(self, **_) -> None:
+                pass
+
+            async def download(self, remote_path, local_path) -> None:
+                raise FileNotFoundError("worker was interrupted")
+
+            async def exec(
+                self, command, *, cwd=None, env=None, timeout_s=180, user=None, preserve_background_services=False
+            ) -> SandboxExecResult:
+                self.commands.append(command)
+                if "supervisor.pid" in command and "exec " in command:
+                    self.runner_started.set()
+                    await asyncio.Event().wait()
+                return SandboxExecResult(stdout="", stderr="", return_code=0)
+
+        sandbox = _Sandbox()
+        hermes, request, seed = self._sandbox_session(
+            monkeypatch, sandbox, continuation=AgentContinuationRequirements()
+        )
+        activation = asyncio.create_task(
+            hermes.responses(self._activation(request, 1), NeMoGymResponseCreateParamsNonStreaming(input="fix bug"))
+        )
+        await asyncio.wait_for(sandbox.runner_started.wait(), timeout=5)
+
+        closed = await asyncio.wait_for(
+            hermes.close_agent_session(
+                request, AgentCloseSessionRequest(agent_session_id="session", episode_id=seed.episode_id)
+            ),
+            timeout=5,
+        )
+
+        assert closed.cleanup_confirmed is True
+        roots = [r for r in closed.agent_observations.records if r.kind == "agent_invocation"]
+        assert [(r.activation_id, r.harness_session_id, r.status, r.error_type) for r in roots] == [
+            (1, "hermes-session", "incomplete", "cancelled")
+        ]
+        # Hermes left no account of the calls it made, so the close reports no trajectory of its own.
+        assert closed.trajectory is None
+        with pytest.raises((asyncio.CancelledError, Exception)):
+            await activation
+
+    class _TurnSandbox(_ContinuedSandbox):
+        """A runner that also reports the turns Hermes took: one per model response, each with its response ID."""
+
+        def __init__(self, edit=None) -> None:
+            super().__init__()
+            self.edit = edit
+
+        async def upload(self, local_path, remote_path) -> None:
+            await super().upload(local_path, remote_path)
+            if remote_path.endswith("input.json"):
+                # A session with one activation names no invocation in its runner input.
+                runner_input = json.loads(self.uploaded[remote_path])
+                self.uploaded[remote_path] = json.dumps({"invocation_id": "root", **runner_input})
+
+        async def download(self, remote_path, local_path) -> None:
+            await super().download(remote_path, local_path)
+            output = json.loads(Path(local_path).read_text())
+            observations = output["observations"]
+            invocation = observations["invocations"][0]["invocation_id"]
+            assistant = [message for message in output["result"]["messages"][-3:] if message["role"] == "assistant"]
+            observations["invocations"][0]["model_response_ids"] = [f"resp-{invocation}-1", f"resp-{invocation}-2"]
+            observations["turns"] = [
+                {
+                    "invocation_id": invocation,
+                    "response_id": f"resp-{invocation}-{number}",
+                    "timestamp": 100.0 + number,
+                    "answer": {key: message[key] for key in ("role", "content", "tool_calls") if key in message},
+                    "reasoning": f"thought {number}",
+                }
+                for number, message in enumerate(assistant, start=1)
+            ]
+            if self.edit is not None:
+                self.edit(observations)
+            Path(local_path).write_text(json.dumps(output))
+
+    @staticmethod
+    async def _close(hermes, request, seed):
+        return await hermes.close_agent_session(
+            request, AgentCloseSessionRequest(agent_session_id="session", episode_id=seed.episode_id)
+        )
+
+    async def test_close_returns_the_turns_of_every_activation(self, monkeypatch) -> None:
+        """What an environment adds its own evidence to: the session's turns, each naming its captured call."""
+        sandbox = self._TurnSandbox()
+        hermes, request, seed = self._sandbox_session(
+            monkeypatch,
+            sandbox,
+            config=_config(return_session_trajectory=False),
+            continuation=AgentContinuationRequirements(),
+        )
+        for index, text in enumerate(("create notes.txt", "append a line to it"), start=1):
+            await hermes.responses(
+                self._activation(request, index), NeMoGymResponseCreateParamsNonStreaming(input=text)
+            )
+
+        closed = await self._close(hermes, request, seed)
+        trajectory = closed.trajectory
+
+        # A continued session returns its trajectory whatever the setting says.
+        assert (trajectory.task_id, trajectory.rollout_id) == ("task", seed.episode_id.capture_key)
+        assert [
+            (t.invocation_id, t.activation_id, t.turn_no, t.step_count, t.model_calls[0].response_id)
+            for t in trajectory.turns
+        ] == [
+            ("root", 1, 1, 0, "resp-root-1"),
+            ("root", 1, 2, 1, "resp-root-2"),
+            ("activation-2", 2, 1, 0, "resp-activation-2-1"),
+            ("activation-2", 2, 2, 1, "resp-activation-2-2"),
+        ]
+        assert all(
+            len(t.model_calls) == 1 and t.model_calls[0].model_ref == hermes.config.model_server
+            for t in trajectory.turns
+        )
+        assert all((t.task_id, t.rollout_id) == ("task", seed.episode_id.capture_key) for t in trajectory.turns)
+        first, last = trajectory.turns[0], trajectory.turns[-1]
+        assert first.answer == {"role": "assistant", "content": None, "tool_calls": [ANY]}
+        assert first.answer["tool_calls"][0]["id"] == "call-root"
+        assert last.answer == {"role": "assistant", "content": "reply to append a line to it"}
+        assert (first.reasoning_content, first.timestamp) == ("thought 1", 101.0)
+        # The turns and the invocation records name the same calls.
+        invocations = [r for r in closed.agent_observations.records if r.kind == "agent_invocation"]
+        assert [ref.response_id for i in invocations for ref in i.model_calls] == [
+            t.model_calls[0].response_id for t in trajectory.turns
+        ]
+
+    @pytest.mark.parametrize(("enabled", "turns"), [(True, 2), (False, None)])
+    async def test_single_activation_close_returns_its_turns_when_configured(
+        self, monkeypatch, enabled: bool, turns: int | None
+    ) -> None:
+        sandbox = self._TurnSandbox()
+        hermes, request, seed = self._sandbox_session(
+            monkeypatch, sandbox, config=_config(return_session_trajectory=enabled)
+        )
+        await hermes.responses(request, NeMoGymResponseCreateParamsNonStreaming(input="fix bug"))
+
+        trajectory = (await self._close(hermes, request, seed)).trajectory
+
+        assert (trajectory and len(trajectory.turns)) == turns
+        if trajectory is not None:
+            # A session with one activation has no activation IDs, as its invocation records have none.
+            assert [(t.invocation_id, t.activation_id, t.turn_no) for t in trajectory.turns] == [
+                ("root", None, 1),
+                ("root", None, 2),
+            ]
+
+    async def test_summary_calls_of_a_compaction_are_not_turns(self, monkeypatch) -> None:
+        def edit(observations: dict) -> None:
+            invocation = observations["invocations"][0]
+            invocation["model_response_ids"].insert(1, "resp-summary")
+            observations["compactions"] = [
+                {"invocation_id": invocation["invocation_id"], "model_calls": [{"response_id": "resp-summary"}]}
+            ]
+
+        sandbox = self._TurnSandbox(edit)
+        hermes, request, seed = self._sandbox_session(monkeypatch, sandbox)
+        await hermes.responses(request, NeMoGymResponseCreateParamsNonStreaming(input="fix bug"))
+
+        trajectory = (await self._close(hermes, request, seed)).trajectory
+
+        assert [t.model_calls[0].response_id for t in trajectory.turns] == ["resp-root-1", "resp-root-2"]
+
+    @pytest.mark.parametrize(
+        "edit",
+        [
+            pytest.param(lambda o: o.pop("turns"), id="no turns reported"),
+            pytest.param(lambda o: o["turns"][1].update(response_id=None), id="a turn without a response ID"),
+            pytest.param(
+                lambda o: o["turns"][1].update(response_id="resp-root-1"), id="two turns with one response ID"
+            ),
+            pytest.param(lambda o: o["turns"][0].pop("answer"), id="a turn without an answer"),
+            pytest.param(lambda o: o["turns"][0].pop("timestamp"), id="a turn without a time"),
+            pytest.param(lambda o: o["turns"].pop(), id="a listed response without a turn"),
+            pytest.param(
+                lambda o: o["invocations"][0]["model_response_ids"].pop(), id="a turn whose response is not listed"
+            ),
+            pytest.param(
+                lambda o: o["invocations"][0]["model_response_ids"].reverse(), id="turns in another order than listed"
+            ),
+            pytest.param(
+                lambda o: o["turns"].append({**o["turns"][0], "invocation_id": "other", "response_id": "resp-other"}),
+                id="a turn of an invocation the runner did not report",
+            ),
+        ],
+    )
+    async def test_close_returns_no_trajectory_unless_every_turn_is_exact(self, monkeypatch, edit) -> None:
+        """Rollout collection then builds the turns from the captured calls, as it did before."""
+        sandbox = self._TurnSandbox(edit)
+        hermes, request, seed = self._sandbox_session(monkeypatch, sandbox)
+        await hermes.responses(request, NeMoGymResponseCreateParamsNonStreaming(input="fix bug"))
+
+        closed = await self._close(hermes, request, seed)
+
+        assert closed.trajectory is None
+        assert any(r.kind == "agent_invocation" for r in closed.agent_observations.records)
+
+    async def test_one_inexact_activation_ends_the_trajectory_of_the_session(self, monkeypatch) -> None:
+        sandbox = self._TurnSandbox()
+        hermes, request, seed = self._sandbox_session(
+            monkeypatch, sandbox, continuation=AgentContinuationRequirements()
+        )
+        await hermes.responses(self._activation(request, 1), NeMoGymResponseCreateParamsNonStreaming(input="one"))
+        sandbox.edit = lambda o: o["turns"].pop()
+        await hermes.responses(self._activation(request, 2), NeMoGymResponseCreateParamsNonStreaming(input="two"))
+        sandbox.edit = None
+        await hermes.responses(self._activation(request, 3), NeMoGymResponseCreateParamsNonStreaming(input="three"))
+
+        assert (await self._close(hermes, request, seed)).trajectory is None
+
+    async def test_a_response_id_seen_in_an_earlier_activation_ends_the_trajectory(self, monkeypatch) -> None:
+        def as_first_activation(observations: dict) -> None:
+            # A later activation that reports the first one's responses again, consistently within itself.
+            observations["invocations"][0]["model_response_ids"] = ["resp-root-1", "resp-root-2"]
+            for number, turn in enumerate(observations["turns"], start=1):
+                turn["response_id"] = f"resp-root-{number}"
+
+        sandbox = self._TurnSandbox()
+        hermes, request, seed = self._sandbox_session(
+            monkeypatch, sandbox, continuation=AgentContinuationRequirements()
+        )
+        await hermes.responses(self._activation(request, 1), NeMoGymResponseCreateParamsNonStreaming(input="one"))
+        sandbox.edit = as_first_activation
+        await hermes.responses(self._activation(request, 2), NeMoGymResponseCreateParamsNonStreaming(input="two"))
+
+        assert (await self._close(hermes, request, seed)).trajectory is None
+
+    async def test_an_activation_that_never_started_hermes_adds_no_turn(self, monkeypatch) -> None:
+        sandbox = self._TurnSandbox()
+        hermes, request, seed = self._sandbox_session(
+            monkeypatch, sandbox, continuation=AgentContinuationRequirements()
+        )
+        await hermes.responses(self._activation(request, 1), NeMoGymResponseCreateParamsNonStreaming(input="one"))
+        await hermes.responses(
+            self._activation(request, 2),
+            NeMoGymResponseCreateParamsNonStreaming(input="two", metadata={"agent_timeout_sec": "0.001"}),
+        )
+        await hermes.responses(self._activation(request, 3), NeMoGymResponseCreateParamsNonStreaming(input="three"))
+
+        trajectory = (await self._close(hermes, request, seed)).trajectory
+
+        assert [(t.activation_id, t.turn_no) for t in trajectory.turns] == [(1, 1), (1, 2), (3, 1), (3, 2)]
+
+    def test_continuation_capability_covers_what_harbor_requires(self) -> None:
+        hermes = HermesAgent(config=_config(), server_client=MagicMock(spec=ServerClient))
+        capabilities = hermes._agent_continuation_capabilities()
+
+        assert capabilities.mode == AgentContinuationRequirements().mode
+        assert set(AgentContinuationRequirements().observations) <= set(capabilities.observations)
 
     async def test_close_before_seed_prevents_late_creation(self) -> None:
         hermes = HermesAgent(config=_config(), server_client=MagicMock(spec=ServerClient))
