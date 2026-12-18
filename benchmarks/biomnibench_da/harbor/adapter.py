@@ -78,7 +78,7 @@ class HarborBOBTask:
     def toml(self) -> str:
         task_config = self.source.toml_config
 
-        task_config["task"]["name"] = f"phylo/{self.id}"
+        task_config.setdefault("task", {})["name"] = f"phylo/{self.id}"
 
         task_config["environment"].update(
             {
