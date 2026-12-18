@@ -757,6 +757,9 @@ class NOOAProbe(Probe):
         executions = (
             [json.loads(line) for line in execution_path.read_text().splitlines()] if execution_path.exists() else []
         )
+        execution_ids = [execution["id"] for execution in executions]
+        if len(set(execution_ids)) != len(execution_ids):
+            raise ValueError("NOOA execution witness contains duplicate tool-call IDs")
         scripted_ids = {call["id"] for call in self.tool_calls}
         if self.finish_call:
             scripted_ids.add(self.finish_call["id"])
@@ -765,12 +768,15 @@ class NOOAProbe(Probe):
             for item in body.get("input", [])
             if isinstance(item, dict) and item.get("type") == "function_call"
         }
-        self.native_tool_calls = []
+        retained = {call["id"]: call for call in self.native_tool_calls}
         for execution in executions:
             if execution["id"] in scripted_ids:
                 continue
             request = calls.get(execution["id"], {})
-            self.native_tool_calls.append({**execution, "name": request.get("name"), "outputs": []})
+            call = retained.setdefault(execution["id"], {**execution, "name": None, "outputs": []})
+            if request:
+                call["name"] = request.get("name")
+        self.native_tool_calls = list(retained.values())
         for call in self.tool_calls + self.native_tool_calls:
             outputs = [
                 item["content"]

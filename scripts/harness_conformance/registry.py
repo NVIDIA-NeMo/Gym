@@ -446,6 +446,21 @@ HARNESSES = {
             "pop_fields": ["model", "concurrency"],
             "session": {"harness_overrides": None, "sandbox_backend": "conformance_local"},
         },
+        scenario_settings={
+            "context_compaction": lambda scenario: {
+                "probe_overrides": {
+                    "responses": [
+                        *[
+                            {"kind": "tool", "input_tokens": 500, "output_tokens": 8}
+                            for _ in range(scenario.tool_steps - 1)
+                        ],
+                        {"kind": "tool", "input_tokens": 27000, "output_tokens": 8},
+                        {"kind": "summary", "input_tokens": 500, "output_tokens": 11},
+                        {"kind": "final", "input_tokens": 100, "output_tokens": 8},
+                    ],
+                },
+            },
+        },
     ),
     "miniswe_sandboxed": HarnessDefinition(
         agent="MiniSWESandboxedAgent",
