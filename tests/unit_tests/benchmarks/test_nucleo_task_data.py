@@ -82,6 +82,18 @@ def test_the_hand_written_part_of_dataset_toml_sets_no_per_task_table():
     assert "[gym.tasks" not in hand_written
 
 
+def test_readme_states_the_pin_and_lists_every_target_with_its_published_baselines():
+    readme = (NUCLEO_DIR / "README.md").read_text(encoding="utf-8")
+    assert prepare_tasks.PINNED_COMMIT in readme
+    rows = read_rows(NUCLEO_DIR)
+    assert f"| Tasks | {len(rows)} of the paper's 60" in readme
+    for row in rows:
+        data = row.task_data
+        cells = [f"`{row.task_id}`", data["target"], data["eval_cell"], data["cutoff"]]
+        cells += [f"{data[key]:.3f}" for key in ("fleet_tm", "fleet_lddt", "postcasp_tm", "postcasp_lddt")]
+        assert "| " + " | ".join(cells) + " |" in readme, row.task_id
+
+
 def test_descriptions_cannot_be_mistaken_for_template_placeholders():
     for row in read_rows(NUCLEO_DIR):
         assert "{{" not in row.task_data["description"] and "}}" not in row.task_data["description"], row.task_id
