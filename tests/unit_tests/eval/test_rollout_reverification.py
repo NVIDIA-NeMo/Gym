@@ -24,6 +24,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import orjson
 import pytest
+from aiohttp import ClientResponseError
 from pydantic import ValidationError
 
 from nemo_gym.artifacts.rollout_rows import NG_DISPATCH_DRAINED_KEY
@@ -1743,6 +1744,47 @@ class TestRunVerificationPayloads:
 
         return post
 
+    @pytest.mark.parametrize("stamp", [None, "recorded", "other"])
+    async def test_saved_rows_select_the_verifier_pairing(self, monkeypatch, stamp):
+        def pairing(agent):
+            return {
+                "environment_servers": {
+                    "single_agent_turn": {
+                        "resources_server": {"name": "rs"},
+                        "verifier_sandbox": {"provider": "sandbox"},
+                        "agent_server": {"name": agent},
+                    }
+                }
+            }
+
+        client = MagicMock(global_config_dict={"recorded": pairing("agent"), "other": pairing("another")})
+        client.post = AsyncMock(return_value=MagicMock(headers={}))
+        self._patch(monkeypatch, client, {"agent": "rs"})
+        row = self._make_row("agent") | {"ng_sandbox_access": {"stale": True}}
+        if stamp:
+            row["_ng_environment_server"] = stamp
+        await self._collect(_run_verification_payloads([row]))
+        options = client.post.await_args.kwargs
+        assert (options["server_name"], options["url_path"]) == (stamp or "recorded", "/reverify")
+        assert "ng_sandbox_access" not in options["json"]
+        assert options["_resend_after_disconnect"] is False
+
+    async def test_old_rows_refuse_an_ambiguous_sandbox_pairing(self, monkeypatch):
+        config = {
+            "environment_servers": {
+                "single_agent_turn": {
+                    "resources_server": {"name": "rs"},
+                    "agent_server": {"name": "agent"},
+                    "sandbox_config": {},
+                }
+            }
+        }
+        client = MagicMock(global_config_dict={"first": config, "second": config})
+        self._patch(monkeypatch, client, {"agent": "rs"})
+        with pytest.raises(ConfigError, match="Ambiguous reverify environment"):
+            await self._collect(_run_verification_payloads([self._make_row("agent")]))
+        client.post.assert_not_called()
+
     async def test_a_verify_that_outlasts_the_time_limit_fails_the_pass_without_a_resend(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2015,6 +2057,24 @@ class TestRunVerificationPayloads:
 
         with pytest.raises(RuntimeError, match="HTTP 500"):
             await self._collect(_run_verification_payloads([row]))
+
+    @pytest.mark.parametrize("loc", [["body", "ng_sandbox_access"], ["body", "question"]], ids=["loan", "other"])
+    async def test_a_refusal_for_a_missing_sandbox_loan_says_to_pass_the_pairing(
+        self, monkeypatch: pytest.MonkeyPatch, loc: list[str]
+    ) -> None:
+        row = self._make_row("agent_a")
+        mock_client = MagicMock()
+        mock_client.global_config_dict = {}
+        mock_client.post = AsyncMock(return_value=MagicMock())
+        refusal = ClientResponseError(request_info=MagicMock(), history=(), status=422)
+        refusal.response_content = orjson.dumps({"detail": [{"type": "missing", "loc": loc, "msg": "Field required"}]})
+        self._patch(monkeypatch, mock_client, {"agent_a": "rs_a"}, raise_for_status_side_effect=refusal)
+
+        # Only the loan's refusal means a resources-only config; any other 422 stays the verifier's own reply.
+        with pytest.raises(ConfigError if loc[1] == "ng_sandbox_access" else ClientResponseError) as raised:
+            await self._collect(_run_verification_payloads([row]))
+        if loc[1] == "ng_sandbox_access":
+            assert "sandbox provider" in str(raised.value) and "'rs_a'" in str(raised.value)
 
     async def test_no_debug_output_when_debug_is_disabled(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture

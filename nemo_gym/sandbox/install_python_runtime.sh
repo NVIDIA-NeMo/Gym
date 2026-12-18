@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Publishes a Python runtime that sandbox_python.py built on the Agent Server host. Runs in the task sandbox and
+# Publishes a Python runtime that python_runtime.py built on the server's host. Runs in the task sandbox and
 # needs only bash, tar with gzip and rm: no network, no uv and no Python of the task image.
 #
 # usage: install_python_runtime.sh RUNTIME_DIR SETUP_DIR IMPORT_CHECK
@@ -42,5 +42,4 @@ if not usable:
         os.rename(runtime, f"{setup_dir}/replaced")
     os.rename(f"{setup_dir}/python", runtime)'
 "$fresh/bin/python3" -I -c "$publish" "$runtime_dir" "$setup_dir" "$import_check"
-# Reports why the runtime in place fails, if it does.
-"$runtime_dir/python/bin/python3" -I -c "$import_check"
+# The runtime in place has just passed the check: the fresh one above, or the one the publish step kept.

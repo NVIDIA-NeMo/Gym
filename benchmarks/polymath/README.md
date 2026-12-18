@@ -51,6 +51,7 @@ symbolic-only mode plus a vLLM model server):
 
 ```
 gym env start \
+    --config nemo_gym/sandbox/providers/docker/configs/docker.yaml \
     --model-type vllm_model \
     --benchmark polymath
 ```

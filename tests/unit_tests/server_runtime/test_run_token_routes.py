@@ -45,6 +45,7 @@ from nemo_gym.server_runtime.base_resources_server import (
 from nemo_gym.server_runtime.mcp_auto_exposure import TOKEN_HEADER, maybe_auto_expose
 from nemo_gym.server_runtime.request_handling.run_token import require_run_token_on_routes
 from responses_api_agents.simple_agent.app import SimpleAgent, SimpleAgentConfig
+from tests.helpers.single_agent_turn import _environment_server
 
 
 pytest.importorskip("mcp")
@@ -390,6 +391,17 @@ def test_an_environment_server_answers_its_run_routes_only_with_the_token() -> N
             ).status_code
             == 200
         )
+
+
+def test_a_single_agent_turn_server_answers_reverify_only_with_the_token() -> None:
+    # /reverify borrows a verifier sandbox and calls the grader, so code in a sandbox must not reach it.
+    server, _ = _environment_server()
+    app, guarded = _started(server)
+
+    assert sorted(guarded) == ["/aggregate_metrics", "/reverify", "/run"]
+    with TestClient(app) as client:
+        assert client.post("/reverify", json={}).status_code == 401
+        assert client.post("/reverify", json={}, headers={RUN_TOKEN_HEADER: TOKEN}).status_code == 422
 
 
 def test_only_the_named_routes_are_guarded_and_a_mount_never_is() -> None:

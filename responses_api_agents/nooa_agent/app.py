@@ -54,7 +54,6 @@ from nemo_gym.agents import (
     BaseResponsesAPIAgentConfig,
     SandboxCommand,
     SandboxNetworkAccess,
-    SandboxPythonRuntime,
     SandboxSession,
     SimpleResponsesAPIAgent,
     assert_model_url_reachable_from_sandbox,
@@ -90,6 +89,7 @@ from nemo_gym.models.token_capture import TOKEN_FIELDS
 from nemo_gym.sandbox import (
     AsyncSandbox,
     DirectSandboxConnection,
+    SandboxPythonRuntime,
     SandboxSpec,
     create_provider,
     read_text,
