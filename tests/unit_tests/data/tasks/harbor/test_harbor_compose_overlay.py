@@ -35,7 +35,11 @@ from nemo_gym.data.tasks.harbor.compose_overlay import (
 )
 from nemo_gym.data.tasks.harbor.digest import context_digest
 from nemo_gym.data.tasks.harbor.dockerfile import RECORD_VERSION, OverlayRun
-from nemo_gym.data.tasks.harbor.image_configs import load_compose_document, record_compose_images
+from nemo_gym.data.tasks.harbor.image_configs import (
+    load_compose_document,
+    main_environment_from_host,
+    record_compose_images,
+)
 from nemo_gym.data.tasks.harbor.models import HarborMCPServer
 from nemo_gym.data.tasks.harbor.prepare import prepare_target, run_images
 from nemo_gym.data.tasks.harbor.records import BUILT_IMAGES_FILE, IMAGE_CONFIGS_FILE
@@ -646,6 +650,29 @@ def memory_overlay(tmp_path: Path, **extra) -> HarborComposeOverlay:
     return HarborComposeOverlay(
         files=files, mcp_servers=[{"name": "redis-memory", "transport": "sse", "url": "http://mcp:9000/sse"}], **extra
     )
+
+
+@pytest.mark.parametrize(
+    ("task_main", "overlay_main", "from_host"),
+    [
+        ("environment: [CHECK=strict, 'TEST=${TEST_DIR}']", None, False),
+        ("environment: ['KEY=$JUDGE_KEY']", None, True),
+        ("environment: [JUDGE_KEY]", None, True),
+        (None, "environment:\n      MODE: fast", False),
+        (None, "environment:\n      KEY: ${JUDGE_KEY}", True),
+        (None, "env_file: keys.env", True),
+    ],
+)
+def test_main_environment_from_host_names_what_a_shared_verifier_would_inherit(
+    tmp_path, task_main, overlay_main, from_host
+):
+    compose = f"services:\n  main:\n    {task_main}\n" if task_main else None
+    task = load_task(write_task(tmp_path / "ds", "t", compose=compose))
+    overlay = None
+    if overlay_main:
+        file = write_overlay(tmp_path / "overlay", "o.yaml", f"services:\n  main:\n    {overlay_main}\n")
+        overlay = HarborComposeOverlay(files=[file])
+    assert main_environment_from_host(task, overlay) is from_host
 
 
 class TestLoadComposeDocument:
