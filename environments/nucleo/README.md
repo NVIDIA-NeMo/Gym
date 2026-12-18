@@ -9,7 +9,7 @@ Nucleo CASP fleet on one GPU, filters the predictions, and picks five models wit
 Format: Harbor task folders on the `harbor` environment server. There is no resources server: the agent's sandbox
 image is its tool surface, and `tests/` is the verifier.
 
-| Brief | Here |
+| Concept | In this benchmark |
 | --- | --- |
 | Dataset row | One row of `tasks.jsonl`: an RNA target with its template cutoff and one-line description |
 | Agent | Any harness, working in the sandbox from `/opt/nucleo/agentic/skills/predict-and-select/SKILL.md` |
@@ -31,9 +31,9 @@ The bundle selection of `tests/score_bundle.py` follows the behavior of Nucleo's
 
 ## The task
 
-The agent works in `/workspace` on a GPU of compute capability below 10 (A100, H100, H200, L4); `task.toml` asks for
-one GPU of type H100, H200 or A100, 8 CPUs, 64 GB of memory and 100 GB of disk. It has 4 hours, which the
-instruction tells it. Per target it is given the target label, a one-line description and the cutoff date, plus the
+The agent works in `/workspace` on a GPU of compute capability below 10 (A100, H100, H200, L4); `task.toml` requests
+one GPU (it lists H100, H200 and A100; the `harbor` environment server sends a type only when `request_gpu_type` is
+set), 8 CPUs, 64 GB of memory and 100 GB of disk. The agent has 4 hours, which the instruction tells it. Per target it is given the target label, a one-line description and the cutoff date, plus the
 staged inputs the paper's cells ran on (`/opt/nucleo_inputs/<target>/`: the input JSON, MSAs and template
 candidates). It ships its bundle under `/workspace/run/bundle`: five models `expert/rank_01.pdb` to `rank_05.pdb`
 or, when the workflow ships no expert bundle, the same under `base/`.
@@ -93,59 +93,18 @@ noisy, so judge a harness on repeats (`--num-repeats`), not on one rollout.
   agent image deliberately holds none.
 - **Cost.** Upstream measured about 0.3 to 0.4 GPU-hours (H100-equivalent) and about $2 to $20 of model API per target.
 
-## Status
-
-Checked without a GPU:
-
-- The unit tests (`tests/unit_tests/benchmarks/test_nucleo_*.py`), and both Dockerfiles pass `docker build --check`.
-- All 32 rendered tasks load with Gym's loader: the two images resolve from one build context each, every task gets
-  its own reference, the verifier is separate, and the digests are distinct.
-- The verifier image built for linux/amd64 (under emulation, on an arm64 Mac). In that image, `/tests/test.sh` scored
-  the oracle bundle of each of the 32 targets at reward 1.0000, and the negative cases behave as described under
-  Scoring: no bundle scores 0 and is not masked, unreadable or wrong-target models score 0 with exit 0, one good model
-  among junk keeps its score, and a reference that is not the pinned file exits 75 without a reward file.
-
-Checked on a GPU host (one NVIDIA H100 80 GB, driver 580, Ubuntu 24.04, Docker 29 with the NVIDIA Container Toolkit,
-Docker sandbox):
-
-- Both images build from the Dockerfiles: the agent image is 39 GB and the verifier image 3.8 GB.
-- `gym dataset validate environments/nucleo --sandbox docker` solves all 32 tasks with reward 1.0 (the verifier takes
-  21 to 52 seconds per task). That covers Gym's separate verifier sandbox with the bundle copied across as an
-  artifact, the oracle's fetch from GitHub inside the sandbox, and the seven mmCIF conversions.
-- The first run over all 32 tasks failed at start-up: the ids `9e74` and `9e75` were read back as the floats `9e+74`
-  and `9e+75` (Gym writes its run config with PyYAML and reads it with OmegaConf). Every task id now carries the
-  prefix `nucleo-`, and a test pushes the ids through the same round trip. A run of one task, `9e9q`, does not show it.
-- In the agent image, Nucleo's `nucleo` environment sees the H100 (PyTorch 2.7.1, CUDA 12.8, compute capability 9.0)
-  and the 12 GB of checkpoints are there. None of the paths the Dockerfile prunes exists, `/opt/nucleo_data` holds only
-  the chemical component dictionary cache, and `/opt/nucleo_inputs` holds the 32 target folders and `targets.tsv`
-  (input paths, cutoff and description, no reference or score). None of the 697 structure files in the image has the
-  checksum of a reference, and none is named like a target outside the staged inputs.
-- One real prediction: the `smoke.yaml` fleet spec (one checkpoint, PDB-1) on the staged 9E9Q inputs, 1 seed, 5
-  samples, took about 90 seconds on the H100. Scored by the verifier image's own `/tests/test.sh`, the five models give
-  best-of-5 TM 0.387 and lDDT 0.766. That is one checkpoint, with no templates and no curation, so it is a check of the
-  path from the agent image to the verifier and not a baseline. For comparison the paper's five-member fleet reaches
-  0.597 TM on this target.
-
-Not yet done: a smoke rollout with a harness and a model, which is the only check that sees an agent follow the
-playbook inside the sandbox (and that Gym's `gpus = 1` reaches the agent's sandbox; the Docker provider turns it into
-`--gpus 1`, which works on this host when given by hand). `allowed_agents` in `dataset.toml` stays unset until a
-rollout has worked. The `cpus`, `memory_mb`, `storage_mb` and timeout values are estimates to tune from the first
-rollouts.
-
 ## Run it
 
 Needs a Linux x86-64 host with an NVIDIA GPU, Docker and the NVIDIA Container Toolkit for the Docker sandbox. Gym
-builds each image once on first use (on an H100 host the first build, both images and one oracle run, took about
-17 minutes and 33 GB of disk beyond the 8 GB CUDA base image); with
+builds each image once on first use (the agent image is about 39 GB and the verifier image about 3.8 GB on disk); with
 `NEMO_GYM_BUILD_REPOSITORY` set it pushes them to that registry, which OpenSandbox needs.
 
 ```bash
-# One target first: the oracle ships the reference as the bundle; the reward must be 1.
-gym dataset validate environments/nucleo --sandbox docker --only-tasks nucleo-9e9q
-# All 32 (leave out any that cannot reach 1 with --exclude-tasks and list them above).
-gym dataset validate environments/nucleo --sandbox docker
+# Check the benchmark itself: the oracle ships each target's reference as the bundle, so every reward must be 1.
+gym dataset validate environments/nucleo --sandbox docker --only-tasks nucleo-9e9q   # one target
+gym dataset validate environments/nucleo --sandbox docker                            # all 32
 
-# A few real rollouts with a harness; read the trajectory, the run summary and verifier/test-stdout.txt.
+# Evaluate a harness and a model.
 gym eval run environments/nucleo --agent <harness> --sandbox docker --model-type <model type> --limit 3
 ```
 
