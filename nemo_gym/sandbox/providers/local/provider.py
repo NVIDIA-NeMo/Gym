@@ -24,8 +24,11 @@ import tempfile
 import uuid
 from collections.abc import Sequence
 from pathlib import Path
+from typing import ClassVar
 
+from nemo_gym.core.run_session_secrets import without_run_session_secrets
 from nemo_gym.sandbox.providers.base import (
+    SandboxCapabilities,
     SandboxExecResult,
     SandboxHandle,
     SandboxSpec,
@@ -43,6 +46,8 @@ REAP_TIMEOUT_S = 5.0
 
 class LocalProvider:
     """Runs commands on the host. No isolation: use a container provider for untrusted code."""
+
+    capabilities: ClassVar[SandboxCapabilities] = SandboxCapabilities(reconnect="never")
 
     name = "local"
     _semaphores: dict[int, asyncio.Semaphore] = {}
@@ -124,7 +129,8 @@ class LocalProvider:
                 process = await asyncio.create_subprocess_exec(
                     *process_argv,
                     cwd=str(exec_cwd),
-                    env={**os.environ, **inst["env"], **(env or {})},
+                    # The command may run code a model wrote: the secrets a server signs sessions with stay out.
+                    env={**without_run_session_secrets(os.environ), **inst["env"], **(env or {})},
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     start_new_session=True,

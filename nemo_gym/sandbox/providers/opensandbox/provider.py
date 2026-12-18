@@ -15,18 +15,20 @@
 """OpenSandbox provider implementation."""
 
 import asyncio
+import copy
 import functools
 import hashlib
 import importlib.metadata
 import ipaddress
 import logging
 import math
+import os
 import random
 import re
 import shlex
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from pathlib import Path, PurePosixPath
@@ -41,6 +43,7 @@ from nemo_gym.core.failure_kinds import (
     PROVIDER_COMMAND_TIMEOUT,
     PROVIDER_CREATE_PENDING,
     PROVIDER_CREATE_TIMEOUT,
+    PROVIDER_CREATE_UNRECORDED,
     PROVIDER_INTERNAL_ERROR,
     PROVIDER_IO_TIMEOUT,
     PROVIDER_NOT_READY,
@@ -48,6 +51,7 @@ from nemo_gym.core.failure_kinds import (
     PROVIDER_PROTOCOL_ERROR,
     PROVIDER_PTY_BUSY,
     PROVIDER_PTY_UNAVAILABLE,
+    PROVIDER_REQUEST_FAILED,
     PROVIDER_SETUP_FAILED,
     PROVIDER_STATUS_UNAVAILABLE,
     PROVIDER_UNAVAILABLE,
@@ -70,15 +74,20 @@ from nemo_gym.sandbox.attribution import (  # noqa: F401
     sanitize_label_value,
 )
 from nemo_gym.sandbox.providers.base import (
+    NETWORK_RULES,
     ORPHAN_REAP_TIMEOUT_S,
+    PLACEMENT_GROUP_KEY,
+    NetworkRule,
     SandboxCapabilities,
     SandboxEndpoint,
     SandboxExecArgvUnsupportedError,
     SandboxExecResult,
     SandboxHandle,
+    SandboxProviderOptionTypeError,
     SandboxPtySession,
     SandboxPtySpec,
     SandboxResources,
+    SandboxSidecarSpec,
     SandboxSnapshotError,
     SandboxSnapshotFailedError,
     SandboxSnapshotInfo,
@@ -97,6 +106,7 @@ from nemo_gym.telemetry.gym_metrics import record_sandbox_create_retry
 from nemo_gym.telemetry.setup import is_metrics_exporter_active
 from nemo_gym.telemetry.span_groups import GymSpanGroup
 from nemo_gym.utils.exception_inspection import error_to_http_status, explicit_causes
+from nemo_gym.utils.network_policy import allowlist_policy, check_default_network, default_network_hosts
 
 
 LOGGER = logging.getLogger(__name__)
@@ -190,10 +200,27 @@ def _lifecycle_oom_evidence(info: Any, *, sandbox_id: str) -> _SandboxDeathNotic
     )
 
 
+# The lifecycle report of a sandbox whose container exited by itself, as a failed create quotes it.
+_CONTAINER_EXITED = re.compile(
+    r"primary reason=ContainerFailed; .* exited with code (?P<exit>\d{1,3}) \((?!OOMKilled)"
+)
+
 # execd reports os/exec launch errors through CommandExecError, before a child runs.
 # Older servers omit the credential hint; both shapes must retain the fork/exec prefix.
 # https://github.com/opensandbox-group/OpenSandbox/blob/c9df3df530464b9ae2a7580856f6b9bd52b507cc/components/execd/pkg/runtime/command.go#L265-L277
 _ROOT_LAUNCH_REFUSAL = re.compile(r"fork/exec [^\r\n]+: operation not permitted(?: \(switching to uid=0\b[^\r\n]*\))?")
+
+# execd's messages for the program of an argument list that it cannot start. It looks a bare name up on PATH itself
+# and starts a path through os/exec, whose error names the path and the reason. The program is not found (a shell's
+# exit status 127), or it is found and cannot be executed (126); execd adds its credential hint to a permission error
+# when it switches the user. Any other reason, such as a process that could not be created, is not the program's.
+_PROGRAM_NOT_FOUND = re.compile(
+    r'exec: "[^\r\n]+": executable file not found in \$PATH'
+    r"|fork/exec [^\r\n]+: (?:no such file or directory|not a directory)"
+)
+_PROGRAM_NOT_EXECUTABLE = re.compile(
+    r"fork/exec [^\r\n]+: (?:permission denied(?: \(switching to uid=[^\r\n]*\))?|exec format error)"
+)
 
 
 def _inspect_oom_evidence(inspect: str) -> str | None:
@@ -245,17 +272,36 @@ def _inspect_oom_evidence(inspect: str) -> str | None:
 # Per-attempt metadata key (under the attribution prefix): the only handle on a sandbox whose create
 # request never returned, so a timed-out attempt can find and delete what it started.
 CREATE_ATTEMPT_KEY = "create-attempt"
+# Metadata key (under the attribution prefix) that marks a sidecar's sandbox with the sidecar's name, so cleanup and
+# dashboards can tell it from a task sandbox.
+SIDECAR_KEY = "sidecar"
+# The ports of a sandbox's exec daemon and egress API. A sidecar never offers them to its main sandbox.
+CONTROL_PORTS = frozenset({44772, 18080})
+# The management API's error code when nothing listens on the sandbox port a request is proxied to.
+BACKEND_CONNECTION_FAILED_CODE = "BACKEND_CONNECTION_FAILED"
+# How often a sidecar's service ports are asked again while its service starts.
+SIDECAR_PORT_POLL_INTERVAL_S = 1.0
+# How much of a sidecar service's answer the readiness wait reads.
+SIDECAR_ANSWER_READ_BYTES = 4096
+# How long a sidecar's service may take to listen when the spec names no ``ready_timeout_s``.
+DEFAULT_SIDECAR_READY_TIMEOUT_S = 120.0
 PENDING_SANDBOX_STATES = {"PENDING"}
 # The limits the OpenSandbox SDK sends when a create declares none; requests are clamped against them too.
 SDK_DEFAULT_RESOURCE_LIMITS = SandboxResources.from_mapping({"cpu": 1, "memory_mib": 2048})
 # The SDK's own request timeout when the provider passes none (its ``ConnectionConfig`` default).
 SDK_DEFAULT_REQUEST_TIMEOUT_S = 30.0
+# How long before its request timeout a create still open is looked up by its attempt key (at most half that timeout).
+# A service that gives up on a sandbox deletes it before it answers, so a lookup only after the timeout can miss it.
+OPEN_CREATE_LOOKUP_LEAD_S = 30.0
 # Added to the request bound plus the readiness wait when ``create.timeout_s`` is not configured: room for
 # the two endpoint lookups between the create request and the health check.
 CREATE_BUDGET_SLACK_S = 30.0
 # Create budgets already warned about, per process: servers build a provider per sandbox, so an instance
 # attribute would repeat the warning on every create of a configuration that is below the sum.
 _BUDGET_WARNINGS: set[tuple[float, float, float]] = set()
+# Timed-out create requests the service held no sandbox for, shortly before their timeout or after it, since it last
+# recorded one, per deployment. Per process for the same reason: each sandbox has a provider of its own.
+_UNRECORDED_CREATES: dict[tuple[str, str], int] = {}
 # Kubernetes label-key prefixes must be DNS-1123 subdomains (max 253 chars).
 # Returned as stderr when a finished background command's output file was deleted,
 # so a caller that needed the output sees why it is empty.
@@ -264,6 +310,7 @@ DELETED_OUTPUT_NOTE = (
     "by a command that cleaned the temporary directory. The command's exit status is kept."
 )
 DEFAULT_IMAGE_PULL_POLICY = "IfNotPresent"
+DEFAULT_NETWORK_POLICY: dict[str, Any] = {"defaultAction": "deny", "egress": []}
 IMAGE_PULL_POLICY_EXTENSION_KEY = "imagePullPolicy"
 IMAGE_PULL_POLICY_ANNOTATION_EXTENSION_KEY = "opensandbox.extensions.image-pull-policy"
 VALID_IMAGE_PULL_POLICIES = {"Always", "IfNotPresent", "Never"}
@@ -400,6 +447,25 @@ def _is_request_timeout(exception: BaseException) -> bool:
         if isinstance(current, sent_timeouts) or type(current).__name__ == "SandboxTimeoutException":
             return True
         current = current.__cause__
+    return False
+
+
+def _is_create_request_timeout(exception: BaseException) -> bool:
+    """Whether the request that timed out is the create request itself, ``POST .../sandboxes``.
+
+    Once that request returns, the SDK deletes the sandbox it created when a later endpoint read or its readiness wait
+    fails, so such a timeout leaves no sandbox behind either. Only the create request's own timeout says the service
+    never took the sandbox up. HTTPX names the request a timeout ended; without one, the request is unknown.
+    """
+    import httpx
+
+    for link in explicit_causes(exception):
+        if isinstance(link, httpx.TimeoutException):
+            try:
+                request = link.request
+            except RuntimeError:
+                return False
+            return request.method == "POST" and request.url.path.rstrip("/").endswith("/sandboxes")
     return False
 
 
@@ -625,8 +691,8 @@ def _execution_outcome(
     )
 
 
-def _root_launch_refusal(execution: Any, *, uid: int | None) -> SandboxExecResult | None:
-    """Recognize execd's pre-launch refusal, never user stdout/stderr or exception prose."""
+def _launch_failure_message(execution: Any) -> str | None:
+    """execd's message for a command it could not start, never user stdout/stderr or exception prose."""
     error = getattr(execution, "error", None)
     message = getattr(error, "value", None)
     name = getattr(error, "name", None)
@@ -636,15 +702,35 @@ def _root_launch_refusal(execution: Any, *, uid: int | None) -> SandboxExecResul
         message = message.removeprefix(prefix)
     elif name != "CommandExecError":
         return None
-    if (
-        uid == 0
-        and getattr(execution, "exit_code", None) is None
-        and isinstance(message, str)
-        and _ROOT_LAUNCH_REFUSAL.fullmatch(message)
-    ):
+    if getattr(execution, "exit_code", None) is not None or not isinstance(message, str):
+        return None
+    return message
+
+
+def _root_launch_refusal(execution: Any, *, uid: int | None) -> SandboxExecResult | None:
+    """Recognize execd's pre-launch refusal to switch to root."""
+    message = _launch_failure_message(execution)
+    if uid == 0 and message is not None and _ROOT_LAUNCH_REFUSAL.fullmatch(message):
         # 125 is a non-process sentinel: there was no child to return an exit status.
         return SandboxExecResult(None, message, 125, error_type="user_switch_unavailable")
     return None
+
+
+def _unstartable_program(command: str | list[str], message: object) -> SandboxExecResult | None:
+    """The command failure for an argument list whose program execd could not start, with a shell's exit status.
+
+    ``message`` is execd's launch failure message. None for shell text, where the program execd could not start is
+    the sandbox's shell and not the command's, and for a launch that failed for another reason.
+    """
+    if isinstance(command, str) or not isinstance(message, str):
+        return None
+    if _PROGRAM_NOT_FOUND.fullmatch(message):
+        return_code = 127
+    elif _PROGRAM_NOT_EXECUTABLE.fullmatch(message):
+        return_code = 126
+    else:
+        return None
+    return SandboxExecResult(stdout=None, stderr=message, return_code=return_code, error_type=None)
 
 
 def _log_create_retry(retry_state: Any) -> None:
@@ -725,6 +811,21 @@ def _to_network_policy(network_policy: Mapping[str, Any]) -> Any:
     from opensandbox.models.sandboxes import NetworkPolicy
 
     return NetworkPolicy.model_validate(network_policy)
+
+
+def _sdk_keeps_rule_ports() -> bool:
+    """Whether the installed SDK's network rule has ``ports``; an SDK without the field drops it without an error."""
+    from opensandbox.models.sandboxes import NetworkRule as SdkNetworkRule
+
+    return "ports" in SdkNetworkRule.model_fields
+
+
+def _check_hostname(name: str) -> None:
+    """Refuse a name that cannot go into a hosts file as a peer alias."""
+    if len(name) > 253 or not all(
+        re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9])?", label) for label in name.split(".")
+    ):
+        raise ValueError(f"Invalid sandbox hostname: {name!r}")
 
 
 def _to_volumes(volumes: list[Mapping[str, Any]]) -> list[Any]:
@@ -894,6 +995,10 @@ class OpenSandboxCreateConfig:
     # covers a full cluster and an image still pulling). Set true to report it once instead, when the specs
     # are known to be placeable and a pod still Pending at the ready timeout means a request above a limit.
     fail_fast_on_pending: bool = False
+    # A create request that times out with no sandbox recorded for it is one the service never took up; a capacity
+    # wait leaves a Pending sandbox instead. After this many on the deployment since it last created a sandbox, a
+    # failed create is reported at once instead of retried, until a create succeeds. 0 turns this off.
+    fail_fast_after_unrecorded_creates: int = 0
     image_pull_policy: str | None = DEFAULT_IMAGE_PULL_POLICY
     skip_health_check: bool = False
     connect_attempt_timeout_s: float = 30.0
@@ -909,6 +1014,11 @@ class OpenSandboxCreateConfig:
     # Per-call budget of one renewal: a hung renew must not use up the TTL it extends.
     # Unset, the connection's request timeout applies (60 s without one).
     renew_timeout_s: float | None = None
+    # The egress rule (see ``NetworkRule``) of a sandbox whose provider_options names no network_policy.
+    # ``model_only``, the default, denies all egress but the hosts of the run's model servers and ``allowed_hosts``;
+    # ``no_network`` and ``hosts_only`` allow only ``allowed_hosts``; ``inherit`` sends no policy.
+    network_rule: NetworkRule = field(default="model_only", kw_only=True)
+    allowed_hosts: tuple[str, ...] = field(default=(), kw_only=True)
 
     def __post_init__(self) -> None:
         if not isinstance(self.outcome_policy, OpenSandboxCreateOutcomePolicy):
@@ -917,6 +1027,9 @@ class OpenSandboxCreateConfig:
             )
         if self.image_pull_policy is not None:
             validate_image_pull_policy(self.image_pull_policy)
+        object.__setattr__(
+            self, "allowed_hosts", check_default_network("create", self.network_rule, self.allowed_hosts)
+        )
         if self.timeout_s is not None and self.timeout_s <= 0:
             raise ValueError("create.timeout_s must be > 0")
         if self.renew_interval_s is not None and (
@@ -932,6 +1045,8 @@ class OpenSandboxCreateConfig:
             raise ValueError("create.renew_timeout_s must be finite and > 0")
         if self.retries < 0:
             raise ValueError("create.retries must be >= 0")
+        if self.fail_fast_after_unrecorded_creates < 0:
+            raise ValueError("create.fail_fast_after_unrecorded_creates must be >= 0")
         if self.retry_delay_s < 0:
             raise ValueError("create.retry_delay_s must be >= 0")
         if self.retry_max_delay_s < 0:
@@ -1099,7 +1214,7 @@ class OpenSandboxProviderOptions:
         if options is None:
             return cls()
         if not isinstance(options, Mapping):
-            raise TypeError("OpenSandbox provider_options must be a mapping")
+            raise SandboxProviderOptionTypeError("OpenSandbox provider_options must be a mapping")
 
         allowed = set(cls.__dataclass_fields__)
         unknown = set(options) - allowed
@@ -1111,32 +1226,34 @@ class OpenSandboxProviderOptions:
 
         platform = options.get("platform")
         if platform is not None and not isinstance(platform, Mapping):
-            raise TypeError("OpenSandbox provider option 'platform' must be a mapping")
+            raise SandboxProviderOptionTypeError("OpenSandbox provider option 'platform' must be a mapping")
         image_auth = options.get("image_auth")
         if image_auth is not None and not isinstance(image_auth, Mapping):
-            raise TypeError("OpenSandbox provider option 'image_auth' must be a mapping")
+            raise SandboxProviderOptionTypeError("OpenSandbox provider option 'image_auth' must be a mapping")
         network_policy = options.get("network_policy")
         if network_policy is not None and not isinstance(network_policy, Mapping):
-            raise TypeError("OpenSandbox provider option 'network_policy' must be a mapping")
+            raise SandboxProviderOptionTypeError("OpenSandbox provider option 'network_policy' must be a mapping")
         snapshot_id = options.get("snapshot_id")
         if snapshot_id is not None and not isinstance(snapshot_id, str):
-            raise TypeError("OpenSandbox provider option 'snapshot_id' must be a string")
+            raise SandboxProviderOptionTypeError("OpenSandbox provider option 'snapshot_id' must be a string")
         volumes = options.get("volumes") or ()
         if not isinstance(volumes, (list, tuple)) or not all(isinstance(volume, Mapping) for volume in volumes):
-            raise TypeError("OpenSandbox provider option 'volumes' must be a list of mappings")
+            raise SandboxProviderOptionTypeError("OpenSandbox provider option 'volumes' must be a list of mappings")
         skip_health_check = options.get("skip_health_check")
         if skip_health_check is not None and not isinstance(skip_health_check, bool):
-            raise TypeError("OpenSandbox provider option 'skip_health_check' must be a bool")
+            raise SandboxProviderOptionTypeError("OpenSandbox provider option 'skip_health_check' must be a bool")
         extensions = options.get("extensions", {})
         if not isinstance(extensions, Mapping):
-            raise TypeError("OpenSandbox provider option 'extensions' must be a mapping")
+            raise SandboxProviderOptionTypeError("OpenSandbox provider option 'extensions' must be a mapping")
         resource_requests = options.get("resource_requests")
         if (
             resource_requests is not None
             and resource_requests != "limits"
             and not isinstance(resource_requests, Mapping)
         ):
-            raise TypeError("OpenSandbox provider option 'resource_requests' must be a mapping or 'limits'")
+            raise SandboxProviderOptionTypeError(
+                "OpenSandbox provider option 'resource_requests' must be a mapping or 'limits'"
+            )
 
         return cls(
             image_auth=dict(image_auth) if image_auth is not None else None,
@@ -1152,12 +1269,20 @@ class OpenSandboxProviderOptions:
 
 @dataclass
 class OpenSandboxNetworkingConfig:
-    """Operator assertion that direct sandbox IPs are mutually reachable."""
+    """Operator declarations about direct sandbox connectivity and control-plane egress enforcement.
+
+    ``enabled`` says that direct sandbox IPs are mutually reachable, and ``rule_ports_enforced`` that the egress
+    layer applies the ``ports`` of a network policy rule. Without the second, an allow rule for a sidecar would open
+    every port of it, its exec daemon included, so a sandbox with a network policy cannot be given a sidecar it may
+    reach.
+    """
 
     enabled: bool = False
+    rule_ports_enforced: bool = False
     loopback_forwarding: bool = False
     python_executable: str = "python3"
     setup_command: str | None = None
+    enforces_network_policy: bool = True
 
 
 @dataclass
@@ -1217,7 +1342,30 @@ class OpenSandboxProvider:
 
     name = "opensandbox"
     # A snapshot is a filesystem image: a sandbox created from it starts its processes anew.
-    capabilities: ClassVar[SandboxCapabilities] = SandboxCapabilities(snapshot_keeps=frozenset({"files"}))
+    capabilities: SandboxCapabilities = SandboxCapabilities(
+        snapshot_keeps=frozenset({"files"}), network_rules=NETWORK_RULES
+    )
+
+    @classmethod
+    def capabilities_for_config(cls, config: Mapping[str, Any]) -> SandboxCapabilities:
+        """Advertise restricted rules unless the deployment says it does not enforce allowlists at the packet level."""
+        networking = _coerce_config(config.get("networking"), OpenSandboxNetworkingConfig)
+        if networking.enforces_network_policy is not True:
+            return replace(cls.capabilities, network_rules=frozenset({"inherit"}))
+        return cls.capabilities
+
+    def network_options(
+        self, rule: NetworkRule, hosts: Sequence[str], provider_options: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """``provider_options`` with a ``network_policy`` for ``rule``: deny by default and allow only ``hosts``.
+
+        Restricted rules require a deployment with declared packet-level enforcement.
+        """
+        if rule == "inherit":
+            return dict(provider_options)
+        if rule not in self.capabilities.network_rules:
+            raise ValueError(f"OpenSandbox network {rule!r} requires networking.enforces_network_policy: true")
+        return {**provider_options, "network_policy": allowlist_policy(hosts)}
 
     def __init__(
         self,
@@ -1241,6 +1389,7 @@ class OpenSandboxProvider:
         self._diagnostics = _coerce_config(diagnostics, OpenSandboxDiagnosticsConfig)
         self._attribution = _coerce_config(attribution, OpenSandboxAttributionConfig)
         self._networking = _coerce_config(networking, OpenSandboxNetworkingConfig)
+        self.capabilities = self.capabilities_for_config({"networking": self._networking})
         self._shared_storage = _coerce_config(shared_storage, OpenSandboxSharedStorageConfig)
         self._runtime_requirements = _coerce_config(runtime_requirements, OpenSandboxRuntimeRequirementsConfig)
         self._images = _coerce_config(images, OpenSandboxImagesConfig)
@@ -1254,10 +1403,22 @@ class OpenSandboxProvider:
         self._renewals: dict[str, asyncio.Task[None]] = {}
         # Creates whose caller gave up; each deletes its sandbox once the server answers.
         self._abandoned_creates: set[asyncio.Task[None]] = set()
+        # Event ids of the failed create attempts the service held no sandbox for: only these are ever reported as
+        # provider_create_unrecorded.
+        self._unrecorded_attempts: set[str] = set()
         # Background command polls by sandbox, and the checkpoint polling scopes open on each sandbox.
         self._command_polls: dict[str, set[_BackgroundCommandPoll]] = {}
         self._checkpoint_poll_scopes: dict[str, int] = {}
         self._parked_poll_scopes: dict[str, int] = {}
+        # Each sidecar is a sandbox of its own; their handles by the main sandbox's id, then by sidecar name.
+        self._sidecars: dict[str, dict[str, SandboxHandle]] = {}
+        # Main sandboxes whose sidecar handles `connect` made, with how many connects share them; the last
+        # `disconnect_handle` releases them. Handles of a sandbox this provider created are never counted here.
+        self._connected_sidecars: dict[str, int] = {}
+        # Main sandboxes already deleted by a close that left a sidecar behind; a repeated close skips them.
+        self._deleted_with_sidecars_left: set[str] = set()
+        # Sidecars that no longer existed when `connect` reattached their main sandbox, by its id.
+        self._gone_sidecars: dict[str, set[str]] = {}
 
     def uploads_independent_of_execs(self) -> bool:
         """A foreground command holds one of the shared HTTP pool's connections for as long as it runs, so
@@ -1415,10 +1576,7 @@ class OpenSandboxProvider:
         self.validate_networking()
         entries = []
         for name, address in hosts.items():
-            if len(name) > 253 or not all(
-                re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9])?", label) for label in name.split(".")
-            ):
-                raise ValueError(f"Invalid sandbox hostname: {name!r}")
+            _check_hostname(name)
             entries.append(shlex.quote(f"{ipaddress.ip_address(address)} {name}\n"))
         if entries:
             result = await self.exec(handle, "printf '%s' " + " ".join(entries) + " >> /etc/hosts", user="root")
@@ -1483,6 +1641,17 @@ class OpenSandboxProvider:
         resolved.setdefault(IMAGE_PULL_POLICY_EXTENSION_KEY, image_pull_policy)
         resolved.setdefault(IMAGE_PULL_POLICY_ANNOTATION_EXTENSION_KEY, image_pull_policy)
         return resolved
+
+    def _resolve_network_policy(self, policy: Mapping[str, Any] | None) -> dict[str, Any] | None:
+        """Return the effective egress policy: the sandbox's own when set, else the one ``create.network_rule`` gives.
+
+        ``inherit`` gives none. The default rule needs no declared enforcement: it is sent to every deployment.
+        """
+        if policy is not None:
+            return copy.deepcopy(dict(policy))
+        if self._create.network_rule == "inherit":
+            return None
+        return allowlist_policy(default_network_hosts(self._create.network_rule, self._create.allowed_hosts))
 
     def _connection_config(
         self,
@@ -1603,16 +1772,22 @@ class OpenSandboxProvider:
         """Wake the background command polls of this sandbox and poll at least every
         ``operations.checkpoint_background_poll_interval_s`` until the scope exits.
 
-        For a harness being stopped or paused for a checkpoint, so its command is seen to end promptly.
+        For a harness being stopped or paused for a checkpoint, so its command is seen to end promptly. A sidecar is
+        a sandbox of its own here, so the scope also covers the sandbox's sidecars, for a service stopped with it.
         """
-        sandbox_id = handle.sandbox_id
-        self._checkpoint_poll_scopes[sandbox_id] = self._checkpoint_poll_scopes.get(sandbox_id, 0) + 1
-        self._wake_command_polls(sandbox_id)
+        sandbox_ids = [
+            handle.sandbox_id,
+            *(sidecar.sandbox_id for sidecar in self._sidecars.get(handle.sandbox_id, {}).values()),
+        ]
+        for sandbox_id in sandbox_ids:
+            self._checkpoint_poll_scopes[sandbox_id] = self._checkpoint_poll_scopes.get(sandbox_id, 0) + 1
+            self._wake_command_polls(sandbox_id)
         try:
             yield
         finally:
-            self._leave_scope(self._checkpoint_poll_scopes, sandbox_id)
-            self._wake_command_polls(sandbox_id)
+            for sandbox_id in sandbox_ids:
+                self._leave_scope(self._checkpoint_poll_scopes, sandbox_id)
+                self._wake_command_polls(sandbox_id)
 
     @contextmanager
     def parked_exec_polling(self, handle: SandboxHandle) -> Iterator[None]:
@@ -2005,7 +2180,10 @@ class OpenSandboxProvider:
         server is needed to share one. ``scope`` is ignored: OpenSandbox has no
         lease concept of its own.
         """
-        return {"sandbox_id": handle.sandbox_id}
+        descriptor: dict[str, Any] = {"sandbox_id": handle.sandbox_id}
+        if sidecars := self._sidecars.get(handle.sandbox_id):
+            descriptor["sidecar_ids"] = {name: sidecar.sandbox_id for name, sidecar in sidecars.items()}
+        return descriptor
 
     async def connect(self, descriptor: Mapping[str, Any]) -> SandboxHandle:
         """Rebuild a live handle from an OpenSandbox sandbox id via the SDK.
@@ -2034,7 +2212,6 @@ class OpenSandboxProvider:
                         timedelta(seconds=timeout_s),
                         timedelta(seconds=self._create.connect_poll_s),
                     )
-                return handle
         except BaseException as error:
             if sandbox is None:
                 await config.close_transport_if_owned()
@@ -2051,6 +2228,61 @@ class OpenSandboxProvider:
             if isinstance(error, Exception) and not isinstance(error, NgFailureEvent):
                 raise opensandbox_failure(operation="connect", sandbox_id=sandbox_id, cause=error) from error
             raise
+        sidecars: dict[str, SandboxHandle] = {}
+        gone: set[str] = set()
+        if sandbox_id not in self._sidecars:
+            try:
+                for name, sidecar_id in (descriptor.get("sidecar_ids") or {}).items():
+                    try:
+                        sidecars[name] = await self.connect({"sandbox_id": sidecar_id})
+                    except NgFailureEvent as error:
+                        if error.__cause__ is None or not _is_missing_sandbox_delete_error(error.__cause__):
+                            raise
+                        # A sidecar that no longer exists does not stop the connect, so a caller that reattaches
+                        # only to stop the sandbox still can. Using that sidecar fails; see `_sidecar_handle`.
+                        gone.add(name)
+            except BaseException:
+                # A sidecar that cannot be reached fails the connect. Release the local handles connected so far.
+                await self._close_local_handles([handle, *sidecars.values()], operation="close_after_connect_failure")
+                raise
+        if gone:
+            self._gone_sidecars[sandbox_id] = gone
+        if sandbox_id in self._sidecars:
+            # This provider created the sandbox, or another connect holds its sidecars (also one that finished while
+            # this one connected its own): the connects share those handles.
+            await self._close_local_handles(list(sidecars.values()), operation="close")
+            if sandbox_id in self._connected_sidecars:
+                self._connected_sidecars[sandbox_id] += 1
+        elif sidecars:
+            self._sidecars[sandbox_id] = sidecars
+            self._connected_sidecars[sandbox_id] = 1
+        return handle
+
+    async def _close_local_handles(self, handles: list[SandboxHandle], *, operation: str) -> None:
+        """Close the local SDK resources of these handles; the sandboxes keep running."""
+        for handle in handles:
+            with suppress(Exception):
+                await self._await_sdk_call(
+                    handle.raw.close(),
+                    operation=operation,
+                    sandbox_id=handle.sandbox_id,
+                    timeout_s=self._operations.close_timeout_s,
+                )
+
+    async def disconnect_handle(self, handle: SandboxHandle) -> None:
+        """Release the sidecar handles ``connect`` made for a borrowed sandbox once no other connect shares them.
+
+        The sandboxes keep running.
+        """
+        shared_by = self._connected_sidecars.get(handle.sandbox_id)
+        if shared_by is not None and shared_by > 1:
+            self._connected_sidecars[handle.sandbox_id] = shared_by - 1
+            return
+        self._gone_sidecars.pop(handle.sandbox_id, None)
+        if shared_by is None:
+            return
+        del self._connected_sidecars[handle.sandbox_id]
+        await self._close_local_handles(list(self._sidecars.pop(handle.sandbox_id, {}).values()), operation="close")
 
     async def pause(self, handle: SandboxHandle) -> None:
         """Pause a sandbox and wait until it reports paused.
@@ -2166,6 +2398,11 @@ class OpenSandboxProvider:
             )
         except Exception as e:
             LOGGER.warning("Failed to close pre-resume OpenSandbox handle %r: %r", handle.sandbox_id, e)
+        # A resume can give the sandbox a fresh runtime, without the hosts entries written at create.
+        if self._networking.enabled and (sidecars := self._sidecars.get(handle.sandbox_id)):
+            await self.set_hosts(
+                handle, {name: await self.network_address(sidecar) for name, sidecar in sidecars.items()}
+            )
 
     async def _await_sdk_call(
         self,
@@ -2317,7 +2554,30 @@ class OpenSandboxProvider:
                     f"{command}\n{(result.stderr or result.stdout or '')[-500:]}",
                 )
 
-    async def _exec_setup_command(self, handle: SandboxHandle, command: str) -> SandboxExecResult:
+    async def _create_workdir(self, handle: SandboxHandle, workdir: str | None) -> None:
+        """Create ``SandboxSpec.workdir`` when the image lacks it, as Docker creates a missing ``-w`` directory.
+
+        execd refuses a command whose working directory does not exist (HTTP 400), and every ``AsyncSandbox`` exec
+        that names no ``cwd`` runs in this one. It is created from ``/`` like a ``setup.commands`` entry: as root, or
+        as the image's own user where the sandbox cannot switch, and that user owns it.
+        """
+        if not workdir or workdir == "/":
+            return
+        result = await self._exec_setup_command(handle, f"mkdir -p {shlex.quote(workdir)}", cwd="/")
+        if result.error_type is not None or result.return_code != 0:
+            raise opensandbox_failure(
+                operation="create working directory",
+                exit_code=result.return_code if result.error_type is None else None,
+                sandbox_id=handle.sandbox_id,
+                failure_kind=PROVIDER_SETUP_FAILED,
+                reason=f"Sandbox {handle.sandbox_id!r} cannot create its working directory {workdir!r} "
+                f"(exit {result.return_code}, {result.error_type or 'no error type'}): "
+                f"{(result.stderr or result.stdout or '')[-500:]}",
+            )
+
+    async def _exec_setup_command(
+        self, handle: SandboxHandle, command: str, *, cwd: str | None = None
+    ) -> SandboxExecResult:
         """One ``setup.commands`` entry as root, or as the image's own user when the sandbox cannot switch
         identity.
 
@@ -2325,7 +2585,7 @@ class OpenSandboxProvider:
         runs (``nemo_gym.sandbox.transfer.exec_as_root`` degrades the same way), so a command written to no-op where
         it does not apply gets to no-op, and one that needs root there fails on its own result, as before.
         """
-        result = await self.exec(handle, command, user="root", timeout_s=self._setup.timeout_s)
+        result = await self.exec(handle, command, cwd=cwd, user="root", timeout_s=self._setup.timeout_s)
         if result.error_type != "user_switch_unavailable":
             return result
         LOGGER.debug(
@@ -2333,7 +2593,7 @@ class OpenSandboxProvider:
             handle.sandbox_id,
             command.strip().splitlines()[0][:80] if command.strip() else command,
         )
-        return await self.exec(handle, command, timeout_s=self._setup.timeout_s)
+        return await self.exec(handle, command, cwd=cwd, timeout_s=self._setup.timeout_s)
 
     async def _verify_created_handle(self, handle: SandboxHandle) -> None:
         if self._probe.command is None:
@@ -2616,8 +2876,12 @@ class OpenSandboxProvider:
         result = (await asyncio.gather(task, return_exceptions=True))[0]
         return result if isinstance(result, Exception) else None
 
-    async def _create_once(self, spec: SandboxSpec) -> SandboxHandle:
-        """Create a sandbox through ``opensandbox.Sandbox.create``."""
+    async def _create_once(self, spec: SandboxSpec, *, sidecar: bool = False) -> SandboxHandle:
+        """Create a sandbox through ``opensandbox.Sandbox.create``.
+
+        A ``sidecar`` gets none of the deployment's setup (``setup.env``, ``setup.commands``, the create probe):
+        that is written for task images and runs a shell, which a service image may lack.
+        """
         # A lease caps the spec's TTL; the renewals then keep the sandbox alive up to the spec's lifetime.
         ttl_s = spec.ttl_s
         if self._create.renew_ttl_s is not None:
@@ -2636,7 +2900,7 @@ class OpenSandboxProvider:
         metadata = {**spec.metadata, attempt_key: uuid.uuid4().hex}
 
         kwargs: dict[str, Any] = {
-            "env": {**self._setup.env, **(spec.env or {})} or None,
+            "env": {**({} if sidecar else self._setup.env), **(spec.env or {})} or None,
             "metadata": metadata,
             "resource": _resource_map(spec.resources),
             "extensions": self._resolve_extensions(options.extensions),
@@ -2677,8 +2941,9 @@ class OpenSandboxProvider:
             kwargs["entrypoint"] = list(DEFAULT_KEEPALIVE_ENTRYPOINT)
         if options.platform is not None:
             kwargs["platform"] = _to_platform_spec(options.platform)
-        if options.network_policy is not None:
-            kwargs["network_policy"] = _to_network_policy(options.network_policy)
+        network_policy = options.network_policy if sidecar else self._resolve_network_policy(options.network_policy)
+        if network_policy is not None:
+            kwargs["network_policy"] = _to_network_policy(network_policy)
         if options.volumes:
             kwargs["volumes"] = _to_volumes(list(options.volumes))
         if self._create.skip_health_check:
@@ -2707,6 +2972,10 @@ class OpenSandboxProvider:
         # ready, so the TTL is already running while the request is open (placement, image pull) and while the
         # sandbox is reconnected, probed and set up below.
         created_at = asyncio.get_running_loop().time()
+        request_bound_s = SDK_DEFAULT_REQUEST_TIMEOUT_S if request_timeout_s is None else float(request_timeout_s)
+        lookup_at_s = self._open_create_lookup_at(request_bound_s, ttl_s=ttl_s, timeout_s=timeout_s)
+        # Whether the service held this attempt's sandbox shortly before the request's timeout; None if not looked up.
+        held: bool | None = None
         # The attempt key finds a sandbox the server has already recorded, not one it records after
         # the lookup, so an abandoned request is cancelled only once that sweep deleted its sandbox;
         # otherwise it is left to finish and the sandbox it names deleted. Once the id is known, the
@@ -2714,7 +2983,14 @@ class OpenSandboxProvider:
         create = asyncio.ensure_future(Sandbox.create(**kwargs))
         try:
             try:
-                sandbox = await asyncio.wait_for(asyncio.shield(create), timeout=timeout_s)
+                if lookup_at_s is not None:
+                    await asyncio.wait([create], timeout=lookup_at_s)
+                    if not create.done():
+                        held = await self._attempt_held(metadata, attempt_key)
+                elapsed_s = asyncio.get_running_loop().time() - created_at
+                sandbox = await asyncio.wait_for(
+                    asyncio.shield(create), timeout=None if timeout_s is None else timeout_s - elapsed_s
+                )
             except BaseException:
                 self._reap_abandoned_create(create)
                 raise
@@ -2734,13 +3010,27 @@ class OpenSandboxProvider:
                 create.cancel()
             raise
         except Exception as e:
+            if sidecar and (exited := _CONTAINER_EXITED.search(str(e))):
+                # The sidecar's image or entrypoint is at fault, for example an image without the shell that the
+                # keep-alive entrypoint or the deployment's own bootstrap runs. Another attempt would end the same.
+                raise opensandbox_failure(
+                    operation="create sidecar",
+                    failure_kind=PROVIDER_SETUP_FAILED,
+                    cause=e,
+                    reason=f"The sidecar's container exited at start with code {exited['exit']}: image "
+                    f"{spec.image!r} cannot run its entrypoint {kwargs.get('entrypoint')!r} on this deployment",
+                ) from e
             if sandbox is not None or not _is_request_timeout(e):
                 raise
             # The SDK's own request timeout fired before the attempt budget: the same open request, the same
             # sandbox it may have left behind without telling the client its id.
-            request_bound_s = SDK_DEFAULT_REQUEST_TIMEOUT_S if request_timeout_s is None else request_timeout_s
             await self._raise_timed_out_create(
-                e, spec, metadata, attempt_key, f"at the SDK's request timeout of {request_bound_s:g}s ({e})"
+                e,
+                spec,
+                metadata,
+                attempt_key,
+                f"at the SDK's request timeout of {request_bound_s:g}s ({e})",
+                held=held if _is_create_request_timeout(e) else None,
             )
         if sandbox_id is None:
             raise opensandbox_failure(
@@ -2757,8 +3047,10 @@ class OpenSandboxProvider:
         try:
             if self._create.skip_health_check:
                 handle = await self._connect_after_create(created_handle, spec)
-            await self._verify_created_handle(handle)
-            await self._run_setup_commands(handle)
+            if not sidecar:
+                await self._verify_created_handle(handle)
+                await self._run_setup_commands(handle)
+                await self._create_workdir(handle, spec.workdir)
         except BaseException:
             # Also on cancellation (a caller's timeout, shutdown): otherwise the pod lives to its TTL.
             # The shield lets the cleanup finish even if this task is cancelled again meanwhile.
@@ -2836,15 +3128,21 @@ class OpenSandboxProvider:
         attempt_key: str,
         how: str,
         request: asyncio.Future[Any] | None = None,
+        *,
+        held: bool | None = None,
     ) -> NoReturn:
         """Reap what a timed-out create left behind and raise the error that describes it.
 
         Report provider_create_pending only for an observed Pending sandbox; otherwise report
         provider_create_timeout. The create policy chooses retry, with fail_fast_on_pending
-        preventing another attempt for a Pending sandbox when configured.
+        preventing another attempt for a Pending sandbox when configured. ``held`` is what the lookup shortly before
+        the create request's own timeout found: ``False``, with no sandbox found now either, counts the attempt toward
+        ``create.fail_fast_after_unrecorded_creates``; ``None`` (another timeout, or no lookup) never counts.
         ``request`` is the create request if still open; it is cancelled once its sandbox is deleted.
         """
         orphans = await asyncio.shield(self._reap_orphaned_create(metadata, attempt_key))
+        unrecorded = held is False and orphans == []
+        orphans = orphans or []
         if orphans and request is not None:
             request.cancel()
         pending = [o for o in orphans if str(o.get("state") or "").upper() in PENDING_SANDBOX_STATES]
@@ -2859,24 +3157,62 @@ class OpenSandboxProvider:
                 f"ready_timeout_s={spec.ready_timeout_s!r}. The sandbox was deleted. "
                 "Pending alone does not distinguish resource limits, capacity shortage, or an image still starting.",
             ) from cause
-        raise opensandbox_failure(
+        failure = opensandbox_failure(
             operation="create",
             failure_kind=PROVIDER_CREATE_TIMEOUT,
             reason=f"Timed out creating OpenSandbox sandbox {how}; image={spec.image!r}, ready_timeout_s={spec.ready_timeout_s!r}",
-        ) from cause
+        )
+        if unrecorded:
+            self._count_unrecorded_create(failure)
+        raise failure from cause
 
-    async def _reap_orphaned_create(self, metadata: dict[str, str], attempt_key: str) -> list[dict[str, Any]]:
+    def _open_create_lookup_at(
+        self, request_bound_s: float, *, ttl_s: int | float | None, timeout_s: float | None
+    ) -> float | None:
+        """When, into a still-open create request, its attempt is looked up; ``None`` when its timeout cannot count.
+
+        Only the create request's own timeout counts toward ``create.fail_fast_after_unrecorded_creates``, so nothing
+        is looked up with the limit off or an attempt budget that ends the wait first. A sandbox whose TTL ends within
+        the request may be gone from both lookups, so its attempt never counts either.
+        """
+        lookup_at_s = request_bound_s - min(OPEN_CREATE_LOOKUP_LEAD_S, request_bound_s / 2)
+        if (
+            self._create.fail_fast_after_unrecorded_creates == 0
+            or (ttl_s is not None and ttl_s <= request_bound_s)
+            or (timeout_s is not None and timeout_s <= lookup_at_s)
+        ):
+            return None
+        return lookup_at_s
+
+    async def _attempt_held(self, metadata: dict[str, str], attempt_key: str) -> bool | None:
+        """Whether the service holds a sandbox for this create attempt now; ``None`` if the lookup failed."""
+        scope = self._attempt_scope(metadata, attempt_key)
+        try:
+            AdapterFactory, _ = _require_opensandbox_lifecycle_sdk()
+            service = AdapterFactory(self._connection_config()).create_sandbox_service()
+            found = await asyncio.wait_for(
+                self._sandboxes_of_attempt(service, scope, attempt_key), timeout=ORPHAN_REAP_TIMEOUT_S
+            )
+        except Exception as e:
+            LOGGER.warning("Could not look up an open OpenSandbox create request; scope=%s; error=%r", scope, e)
+            return None
+        return bool(found)
+
+    def _attempt_scope(self, metadata: dict[str, str], attempt_key: str) -> dict[str, str]:
+        keys = (f"{self._attribution.key_prefix}{RUN_KEY}", attempt_key)
+        return {key: metadata[key] for key in keys if key in metadata}
+
+    async def _reap_orphaned_create(self, metadata: dict[str, str], attempt_key: str) -> list[dict[str, Any]] | None:
         """Find and delete the sandbox a timed-out create request left behind; return what was found.
 
         The request never returned, so the client holds no sandbox id: the sandbox is found through the
         run's attribution metadata and this attempt's unique key. Each match is deleted and described
         (``id``, ``state``, ``reason``, ``message``) so the caller can tell a pod that never left
         ``PENDING`` from one that was merely slow. Failures are logged, never raised: the create's own
-        timeout error is the one the caller must see.
+        timeout error is the one the caller must see. ``None`` means the lookup or a delete failed, so what the
+        service holds is unknown.
         """
-        scope = {
-            key: metadata[key] for key in (f"{self._attribution.key_prefix}{RUN_KEY}", attempt_key) if key in metadata
-        }
+        scope = self._attempt_scope(metadata, attempt_key)
         try:
             return await asyncio.wait_for(
                 self._delete_sandboxes_by_metadata(scope, attempt_key), timeout=ORPHAN_REAP_TIMEOUT_S
@@ -2887,11 +3223,31 @@ class OpenSandboxProvider:
             LOGGER.warning(
                 "Could not reap the sandbox left by a timed-out OpenSandbox create; scope=%s; error=%r", scope, e
             )
-            return []
+            return None
 
     async def _delete_sandboxes_by_metadata(self, scope: dict[str, str], attempt_key: str) -> list[dict[str, Any]]:
-        AdapterFactory, SandboxFilter = _require_opensandbox_lifecycle_sdk()
+        AdapterFactory, _ = _require_opensandbox_lifecycle_sdk()
         service = AdapterFactory(self._connection_config()).create_sandbox_service()
+        found = await self._sandboxes_of_attempt(service, scope, attempt_key)
+        for orphan in found:
+            await self._kill_with_retry(lambda: service.kill_sandbox(orphan["id"]), sandbox_id=orphan["id"])
+            LOGGER.warning(
+                "Deleted OpenSandbox sandbox %s left by a timed-out create; state=%s, reason=%s, message=%s",
+                orphan["id"],
+                orphan["state"],
+                orphan["reason"],
+                orphan["message"],
+            )
+        return found
+
+    async def _sandboxes_of_attempt(
+        self, service: Any, scope: dict[str, str], attempt_key: str
+    ) -> list[dict[str, Any]]:
+        """The sandboxes the service holds for one create attempt, as ``id``, ``state``, ``reason`` and ``message``.
+
+        Finding one starts the deployment's count of unrecorded create requests over: the service records creates.
+        """
+        _, SandboxFilter = _require_opensandbox_lifecycle_sdk()
         found: list[dict[str, Any]] = []
         page = 1
         while True:
@@ -2918,29 +3274,60 @@ class OpenSandboxProvider:
             if not listed.pagination.has_next_page:
                 break
             page += 1
-        for orphan in found:
-            await self._kill_with_retry(lambda: service.kill_sandbox(orphan["id"]), sandbox_id=orphan["id"])
-            LOGGER.warning(
-                "Deleted OpenSandbox sandbox %s left by a timed-out create; state=%s, reason=%s, message=%s",
-                orphan["id"],
-                orphan["state"],
-                orphan["reason"],
-                orphan["message"],
-            )
+        if found:
+            _UNRECORDED_CREATES.pop(self._deployment(), None)
         return found
 
-    async def _create_with_retries(
-        self,
-        spec: SandboxSpec,
-    ) -> SandboxHandle:
+    def _deployment(self) -> tuple[str, str]:
+        """The service create requests go to, as the SDK resolves it: an unset domain is OPEN_SANDBOX_DOMAIN's."""
+        domain = self._connection.domain or os.environ.get("OPEN_SANDBOX_DOMAIN", "localhost:8080")
+        return self._connection.protocol or "http", domain.rstrip("/")
+
+    def _count_unrecorded_create(self, failure: NgFailureEvent) -> None:
+        self._unrecorded_attempts.add(failure.event_id)
+        deployment = self._deployment()
+        count = _UNRECORDED_CREATES[deployment] = _UNRECORDED_CREATES.get(deployment, 0) + 1
+        if count == self._create.fail_fast_after_unrecorded_creates:
+            LOGGER.warning(
+                "OpenSandbox at %s recorded no sandbox for %d timed-out create requests since it last recorded one: "
+                "a create whose request it holds nothing for is reported at once instead of retried "
+                "(create.fail_fast_after_unrecorded_creates=%d)",
+                deployment[1],
+                count,
+                count,
+            )
+
+    def _fails_fast(self, failure: NgFailureEvent) -> bool:
+        """Whether ``failure`` is reported at once: the service held no sandbox for its attempt, and the deployment
+        reached ``create.fail_fast_after_unrecorded_creates``."""
+        limit = self._create.fail_fast_after_unrecorded_creates
+        unrecorded = _UNRECORDED_CREATES.get(self._deployment(), 0)
+        return failure.event_id in self._unrecorded_attempts and 0 < limit <= unrecorded
+
+    def _retryable(self, failure: BaseException) -> bool:
+        if isinstance(failure, NgFailureEvent) and failure.failure_kind == PROVIDER_CREATE_UNRECORDED:
+            return False  # reported at once, whatever create.outcome_policy says
+        return _is_retryable_create_error(
+            failure, config=self._create.outcome_policy, fail_fast_on_pending=self._create.fail_fast_on_pending
+        )
+
+    def _not_retried(self, failure: NgFailureEvent) -> NgFailureEvent:
+        """The failure that reports ``failure`` at once, because the deployment takes no create requests up."""
+        return opensandbox_failure(
+            operation="create",
+            failure_kind=PROVIDER_CREATE_UNRECORDED,
+            cause=failure,
+            reason=f"OpenSandbox at {self._deployment()[1]} recorded no sandbox for "
+            f"{_UNRECORDED_CREATES.get(self._deployment(), 0)} timed-out create requests since it last recorded one, "
+            "so this create is not retried (create.fail_fast_after_unrecorded_creates="
+            f"{self._create.fail_fast_after_unrecorded_creates}); its last attempt: {failure.failure_reason}",
+        )
+
+    async def _create_with_retries(self, spec: SandboxSpec, *, sidecar: bool = False) -> SandboxHandle:
         AsyncRetrying, retry_if_exception, stop_after_attempt, wait_random_exponential = _require_tenacity()
         backoff = wait_random_exponential(multiplier=self._create.retry_delay_s, max=self._create.retry_max_delay_s)
         retry_policy = AsyncRetrying(
-            retry=retry_if_exception(
-                lambda error: _is_retryable_create_error(
-                    error, config=self._create.outcome_policy, fail_fast_on_pending=self._create.fail_fast_on_pending
-                )
-            ),
+            retry=retry_if_exception(self._retryable),
             stop=stop_after_attempt(self._create.retries + 1),
             wait=lambda state: _retry_delay(
                 state.outcome.exception(), fallback=backoff(state), max_delay_s=self._create.retry_max_delay_s
@@ -2948,10 +3335,14 @@ class OpenSandboxProvider:
             before_sleep=_log_create_retry,
             reraise=True,
         )
+        failure: NgFailureEvent | None = None
         async for attempt in retry_policy:
             with attempt:
+                if failure is not None and self._fails_fast(failure):
+                    # The deployment began failing fast while this create waited to retry.
+                    raise self._not_retried(failure) from failure
                 try:
-                    return await self._create_once(spec)
+                    handle = await (self._create_once(spec, sidecar=True) if sidecar else self._create_once(spec))
                 except (ValueError, NotImplementedError, ImportError):
                     # Invalid local configuration is rejected before a provider operation.
                     raise
@@ -2962,11 +3353,44 @@ class OpenSandboxProvider:
                         else opensandbox_failure(operation="create", cause=error)
                     )
                     observe_failure(failure)
+                    if self._fails_fast(failure) and self._retryable(failure):
+                        raise self._not_retried(failure) from failure
                     if failure is error:
                         raise
                     raise failure from error
+                _UNRECORDED_CREATES.pop(self._deployment(), None)
+                return handle
 
         raise RuntimeError("OpenSandbox create retry loop did not run")
+
+    def validate_sidecar(self, sidecar: SandboxSidecarSpec, *, main_has_network_policy: bool) -> None:
+        """Check a group member and its exposed ports before allocating any containers."""
+        OpenSandboxProviderOptions.from_mapping(sidecar.provider_options)
+        # The name is the sidecar's label value, and its hostname in the main sandbox.
+        _check_hostname(sidecar.name)
+        if len(sidecar.name) > 63:
+            raise ValueError(f"Sandbox sidecar name {sidecar.name!r} is longer than 63 characters")
+        if not sidecar.ports:
+            return
+        if not self._networking.enabled:
+            raise ValueError(
+                f"Sidecar {sidecar.name!r} names ports the sandbox may reach, which needs networking.enabled=true"
+            )
+        if control := sorted(CONTROL_PORTS.intersection(sidecar.ports)):
+            raise ValueError(f"Sidecar {sidecar.name!r} cannot offer the sandbox control ports {control}")
+        if main_has_network_policy and not self._networking.rule_ports_enforced:
+            raise ValueError(
+                f"Sidecar {sidecar.name!r} names ports a sandbox with a network policy may reach. An allow rule "
+                "limited to those ports needs an egress layer that applies a rule's ports; set "
+                "networking.rule_ports_enforced=true where the deployment does. Without it the rule would open "
+                "every port of the sidecar, its exec daemon included."
+            )
+        if main_has_network_policy and not _sdk_keeps_rule_ports():
+            raise ValueError(
+                f"Sidecar {sidecar.name!r} names ports a sandbox with a network policy may reach, but the "
+                "installed opensandbox SDK drops a network rule's ports, so the rule would open every port of "
+                "the sidecar; upgrade the SDK."
+            )
 
     async def create(self, spec: SandboxSpec) -> SandboxHandle:
         """Create one sandbox through the configured OpenSandbox path.
@@ -2975,7 +3399,160 @@ class OpenSandboxProvider:
         spec's metadata (explicit spec keys win) so every sandbox is attributable via its labels.
         """
         spec = replace(spec, metadata={**self._attribution.metadata(), **spec.metadata})
-        return await self._create_with_retries(_normalize_spec(spec))
+        if not spec.sidecars:
+            return await self._create_with_retries(_normalize_spec(spec))
+        # A sidecar is a sandbox of its own, from its own image. One placement group keeps it on the main sandbox's
+        # cell, where the two reach each other by IP. It gets its own provider options, none of the main sandbox's
+        # (mounts, a snapshot).
+        group = spec.metadata.get(PLACEMENT_GROUP_KEY) or f"sidecars-{uuid.uuid4().hex}"
+        spec = replace(spec, metadata={**spec.metadata, PLACEMENT_GROUP_KEY: group})
+        main_options = OpenSandboxProviderOptions.from_mapping(spec.provider_options)
+        policy = self._resolve_network_policy(main_options.network_policy)
+        for sidecar in spec.sidecars:
+            self.validate_sidecar(sidecar, main_has_network_policy=policy is not None)
+        # A sidecar is no task sandbox: it carries the labels that attribute and place it, not what grants the main
+        # sandbox shared storage, and one that names it.
+        sidecar_metadata = {
+            key: value for key, value in spec.metadata.items() if key not in self._shared_storage.metadata
+        }
+        sidecars: dict[str, SandboxHandle] = {}
+        handle: SandboxHandle | None = None
+        try:
+            for sidecar in spec.sidecars:
+                options = dict(sidecar.provider_options)
+                if options.get("network_policy") is None and policy is not None:
+                    # Each container reaches only what it was granted: the main sandbox's grants are not the
+                    # sidecar's, so a sidecar that names no policy reaches nothing.
+                    options["network_policy"] = copy.deepcopy(DEFAULT_NETWORK_POLICY)
+                sidecar_spec = SandboxSpec(
+                    image=sidecar.image,
+                    env=sidecar.env,
+                    resources=sidecar.resources,
+                    entrypoint=sidecar.entrypoint,
+                    ttl_s=spec.ttl_s,
+                    ready_timeout_s=spec.ready_timeout_s,
+                    metadata={**sidecar_metadata, f"{self._attribution.key_prefix}{SIDECAR_KEY}": sidecar.name},
+                    provider_options=options,
+                )
+                sidecars[sidecar.name] = await self._create_with_retries(_normalize_spec(sidecar_spec), sidecar=True)
+            ready_timeout_s = spec.ready_timeout_s or DEFAULT_SIDECAR_READY_TIMEOUT_S
+            # Only an entrypoint starts a service at create. A sidecar that names ports without one idles until its
+            # owner starts the service in it, after the create returns, so there is nothing to wait for yet.
+            await asyncio.gather(
+                *(
+                    self._wait_for_sidecar_ports(sidecar.name, sidecars[sidecar.name], sidecar.ports, ready_timeout_s)
+                    for sidecar in spec.sidecars
+                    if sidecar.entrypoint is not None
+                )
+            )
+            addresses: dict[str, str] = {}
+            if self._networking.enabled:
+                for name, sidecar_handle in sidecars.items():
+                    try:
+                        addresses[name] = await self.network_address(sidecar_handle)
+                    except ValueError as error:
+                        # A sidecar the main sandbox cannot reach is not ready: the attempt fails on the
+                        # infrastructure, like a sidecar that does not start.
+                        raise opensandbox_failure(
+                            operation="sidecar network address",
+                            failure_kind=PROVIDER_SETUP_FAILED,
+                            sandbox_id=sidecar_handle.sandbox_id,
+                            cause=error,
+                            reason=f"Sidecar {name!r} has no address its sandbox can reach: {error}",
+                        ) from error
+            if policy is not None and addresses:
+                # The sidecars start first, so the main sandbox is created with their addresses in its policy:
+                # one rule per sidecar it may reach, for that sidecar's ports only. These rules lead, so no rule of
+                # the task's own denies them.
+                allowed = [
+                    {"action": "allow", "target": addresses[sidecar.name], "ports": list(sidecar.ports)}
+                    for sidecar in spec.sidecars
+                    if sidecar.ports
+                ]
+                policy = {**policy, "egress": [*allowed, *(policy.get("egress") or ())]}
+                spec = replace(spec, provider_options={**spec.provider_options, "network_policy": policy})
+            handle = await self._create_with_retries(_normalize_spec(spec))
+            for sidecar_handle in sidecars.values():
+                await self._restart_sidecar_ttl(sidecar_handle, spec)
+            if addresses:
+                # The main sandbox resolves each sidecar by its name.
+                await self.set_hosts(handle, addresses)
+        except BaseException:
+            # Also on cancellation; the shield lets the cleanup finish, as for a failed create.
+            started = [*sidecars.values(), *([handle] if handle else [])]
+            await asyncio.shield(asyncio.gather(*map(self._cleanup_failed_create_handle, started)))
+            raise
+        self._sidecars[handle.sandbox_id] = sidecars
+        return handle
+
+    async def _wait_for_sidecar_ports(
+        self, name: str, handle: SandboxHandle, ports: Sequence[int], timeout_s: float
+    ) -> None:
+        """Wait until the sidecar's service answers on each of ``ports``, or fail the create as a setup failure.
+
+        Each port is asked over HTTP through the sidecar's own endpoint, the way the SDK reaches its exec daemon, so
+        nothing runs in the sidecar's image. Any answer of the service counts, whatever its status. ``timeout_s``
+        bounds the whole wait, a request in flight included: a service that never finishes its answer does not
+        hold the create.
+        """
+        waiting = list(ports)
+        try:
+            async with asyncio.timeout(timeout_s):
+                while True:
+                    waiting = [port for port in waiting if not await self._sidecar_port_answers(handle, port)]
+                    if not waiting:
+                        return
+                    await asyncio.sleep(SIDECAR_PORT_POLL_INTERVAL_S)
+        except TimeoutError:
+            raise opensandbox_failure(
+                operation="sidecar ready",
+                sandbox_id=handle.sandbox_id,
+                failure_kind=PROVIDER_SETUP_FAILED,
+                reason=f"Sidecar {name!r} did not answer on port(s) {waiting} within {timeout_s:g}s",
+            ) from None
+
+    async def _sidecar_port_answers(self, handle: SandboxHandle, port: int) -> bool:
+        """Whether a service in the sandbox answers an HTTP request on ``port``."""
+        from opensandbox.adapters.factory import AdapterFactory
+
+        try:
+            endpoint = await handle.raw.get_endpoint(port)
+            # The SDK's health client for the port carries the connection's transport, headers and timeouts.
+            health = AdapterFactory(self._connection_config().with_transport_if_missing()).create_health_service(
+                endpoint
+            )
+            http = (await health._get_client()).get_async_httpx_client()
+            head = b""
+            async with http.stream("GET", "/ping") as response:
+                # Only a server error can be the management API's own, and the start of its body tells; the rest
+                # of an answer is not read, so one that never ends does not hold the wait.
+                if response.status_code < 500:
+                    return True
+                async for chunk in response.aiter_bytes():
+                    head += chunk
+                    if len(head) >= SIDECAR_ANSWER_READ_BYTES:
+                        break
+        except Exception as error:
+            LOGGER.debug("OpenSandbox sidecar %r does not answer on port %d yet: %r", handle.sandbox_id, port, error)
+            return False
+        return BACKEND_CONNECTION_FAILED_CODE.encode() not in head
+
+    async def _restart_sidecar_ttl(self, sidecar: SandboxHandle, spec: SandboxSpec) -> None:
+        """Start a sidecar's TTL again once its main sandbox exists, so the sidecar does not end before it."""
+        if spec.ttl_s is None:
+            return
+        lease_s = self._create.renew_ttl_s
+        ttl_s = spec.ttl_s if lease_s is None else min(spec.ttl_s, lease_s)
+        await self._await_sdk_operation(
+            lambda: sidecar.raw.renew(timedelta(seconds=ttl_s)),
+            operation="renew",
+            sandbox_id=sidecar.sandbox_id,
+            timeout_s=self._create.renew_timeout_s or self._connection.request_timeout_s or 60,
+        )
+        if lease_s is not None and spec.ttl_s > lease_s:
+            # The lease's renewals count the spec's lifetime from now on, as the main sandbox's do from its create.
+            await self._stop_renewal(sidecar.sandbox_id)
+            self._start_renewal(sidecar, lease_s, lifetime_s=spec.ttl_s, created_at=asyncio.get_running_loop().time())
 
     async def resource_sample(self, handle: SandboxHandle) -> dict[str, str | int | float | bool]:
         """Read execd's existing snapshot; preserve its timestamp and measurement names."""
@@ -3058,8 +3635,13 @@ class OpenSandboxProvider:
         timeout_s: int | float | None = None,
         user: str | int | None = None,
         retries: int | None = None,
+        on_stdout: Callable[[str], None] | None = None,
     ) -> SandboxExecResult:
-        """Run shell text or an argument list inside an OpenSandbox sandbox."""
+        """Run shell text or an argument list in an OpenSandbox sandbox; ``on_stdout`` receives stdout lines live.
+
+        An argument list whose program execd cannot start is a command failure with a shell's exit status: 127 when
+        the program is not found, 126 when it cannot be executed.
+        """
         _, _, RunCommandOpts, _, _ = _require_opensandbox_sdk()
         if not isinstance(command, str) and not _sdk_sends_argv():
             raise SandboxExecArgvUnsupportedError(
@@ -3097,6 +3679,19 @@ class OpenSandboxProvider:
         )
         effective_retries = self._command_retry_count() if retries is None else retries
 
+        # An exception from the caller's callback is the caller's, not the provider's. It ends the forwarding, and is
+        # raised unchanged once the command has ended; the polled path interrupts the command first.
+        callback_errors: list[Exception] = []
+
+        def forward(text: str) -> bool:
+            """Give ``text`` to the caller's callback; whether the callback still takes output."""
+            if not callback_errors:
+                try:
+                    on_stdout(text)
+                except Exception as error:
+                    callback_errors.append(error)
+            return not callback_errors
+
         async def _dispatch() -> SandboxExecResult:
             if self._operations.background_exec:
                 return await self._exec_background(
@@ -3106,10 +3701,21 @@ class OpenSandboxProvider:
                     sdk_timeout_s=sdk_timeout_s,
                     total_timeout_s=timeout_s,
                     retries=effective_retries,
+                    on_stdout=forward if on_stdout is not None else None,
                 )
 
+            run_kwargs: dict[str, Any] = {"opts": RunCommandOpts(**opts_kwargs)}
+            if on_stdout is not None:
+                from opensandbox.models.execd import ExecutionHandlers
+
+                async def forward_stdout(message: Any) -> None:
+                    # Newer execd keeps each line's ending in the event; older execd strips it.
+                    text = message.text
+                    forward(text if text.endswith(("\n", "\r")) else text + "\n")
+
+                run_kwargs["handlers"] = ExecutionHandlers(on_stdout=forward_stdout)
             execution = await self._submit_command(
-                lambda: handle.raw.commands.run(effective_command, opts=RunCommandOpts(**opts_kwargs)),
+                lambda: handle.raw.commands.run(effective_command, **run_kwargs),
                 operation="command run",
                 sandbox_id=handle.sandbox_id,
                 timeout_s=sdk_timeout_s,
@@ -3117,6 +3723,8 @@ class OpenSandboxProvider:
             )
             if refusal := _root_launch_refusal(execution, uid=opts_kwargs.get("uid")):
                 return refusal
+            if unstarted := _unstartable_program(effective_command, _launch_failure_message(execution)):
+                return unstarted
             stdout = "\n".join(msg.text for msg in execution.logs.stdout) or None
             stderr_parts = [msg.text for msg in execution.logs.stderr]
             if execution.error is not None:
@@ -3136,28 +3744,29 @@ class OpenSandboxProvider:
         operation_deadline: float | None = None
         try:
             if sdk_timeout_s is None or (self._operations.background_exec and timeout_s is None):
-                return await _dispatch()
-            hard_cap_s = 2.0 * float(sdk_timeout_s) + self._operations.exec_hard_cap_slack_s
-            # asyncio.timeout instead of wait_for: since Python 3.11
-            # asyncio.TimeoutError IS builtin TimeoutError, so a wait_for-based
-            # cap would also catch timeouts raised INSIDE the dispatch (e.g. an
-            # SDK request timeout) and relabel them as a hard-cap trip.
-            hard_cap = asyncio.timeout(hard_cap_s)
-            operation_deadline = hard_cap.when()
-            try:
-                async with hard_cap:
-                    return await _dispatch()
-            except TimeoutError as e:
-                if not hard_cap.expired():
-                    raise
-                raise opensandbox_failure(
-                    operation="exec",
-                    sandbox_id=handle.sandbox_id,
-                    cause=e,
-                    failure_kind=PROVIDER_IO_TIMEOUT,
-                    reason=f"OpenSandbox exec exceeded hard cap of {hard_cap_s:g}s; the command outcome is unknown "
-                    f"(sandbox_id={handle.sandbox_id!r})",
-                ) from e
+                result = await _dispatch()
+            else:
+                hard_cap_s = 2.0 * float(sdk_timeout_s) + self._operations.exec_hard_cap_slack_s
+                # asyncio.timeout instead of wait_for: since Python 3.11
+                # asyncio.TimeoutError IS builtin TimeoutError, so a wait_for-based
+                # cap would also catch timeouts raised INSIDE the dispatch (e.g. an
+                # SDK request timeout) and relabel them as a hard-cap trip.
+                hard_cap = asyncio.timeout(hard_cap_s)
+                operation_deadline = hard_cap.when()
+                try:
+                    async with hard_cap:
+                        result = await _dispatch()
+                except TimeoutError as e:
+                    if not hard_cap.expired():
+                        raise
+                    raise opensandbox_failure(
+                        operation="exec",
+                        sandbox_id=handle.sandbox_id,
+                        cause=e,
+                        failure_kind=PROVIDER_IO_TIMEOUT,
+                        reason=f"OpenSandbox exec exceeded hard cap of {hard_cap_s:g}s; the command outcome is "
+                        f"unknown (sandbox_id={handle.sandbox_id!r})",
+                    ) from e
         except Exception as error:
             if isinstance(error, NgFailureEvent) and (
                 error.operation == "command status"
@@ -3184,6 +3793,9 @@ class OpenSandboxProvider:
                 sandbox_id=handle.sandbox_id,
                 cause=error,
             ) from error
+        if callback_errors:
+            raise callback_errors[0]
+        return result
 
     async def _sandbox_death_evidence(
         self, handle: SandboxHandle, *, deadline: float, poll: bool = True
@@ -3302,6 +3914,7 @@ class OpenSandboxProvider:
         sdk_timeout_s: float | None,
         total_timeout_s: int | float | None,
         retries: int,
+        on_stdout: Callable[[str], bool] | None = None,
     ) -> SandboxExecResult:
         """Register this command's poll for checkpoint polling scopes, and release it on every exit."""
         poll = _BackgroundCommandPoll(parked=handle.sandbox_id in self._parked_poll_scopes)
@@ -3315,6 +3928,7 @@ class OpenSandboxProvider:
                 total_timeout_s=total_timeout_s,
                 retries=retries,
                 poll=poll,
+                on_stdout=on_stdout,
             )
         finally:
             polls = self._command_polls[handle.sandbox_id]
@@ -3332,12 +3946,15 @@ class OpenSandboxProvider:
         total_timeout_s: int | float | None,
         retries: int,
         poll: _BackgroundCommandPoll,
+        on_stdout: Callable[[str], bool] | None = None,
     ) -> SandboxExecResult:
         """Run a command as a background execution polled via short requests.
 
         The logs endpoint returns one combined stream, so unlike the foreground
         path ``stdout`` carries both streams and ``stderr`` is set only when the
-        sandbox itself reports an error.
+        sandbox itself reports an error. ``on_stdout`` receives that combined
+        output as each poll finds more of it, and returns whether it takes more:
+        once it does not, the command is interrupted.
 
         Gym enforces ``total_timeout_s`` itself: once its own deadline passes
         while the command is still running, it interrupts the command and
@@ -3368,6 +3985,8 @@ class OpenSandboxProvider:
         )
         if refusal := _root_launch_refusal(execution, uid=opts_kwargs.get("uid")):
             return refusal
+        if unstarted := _unstartable_program(command, _launch_failure_message(execution)):
+            return unstarted
         execution_id = getattr(execution, "id", None)
         if not execution_id:
             raise opensandbox_failure(
@@ -3399,6 +4018,41 @@ class OpenSandboxProvider:
         diagnostic_remaining_s = 0.0
         status_failure_error: NgFailureEvent | None = None
         seen_running = False
+        # Where the next read of the command's output for `on_stdout` starts (execd's byte cursor).
+        log_cursor = 0
+        interrupted = False
+
+        async def forward_output(*, timeout_s: float, retries: int) -> bool:
+            """Give `on_stdout` the output after `log_cursor`; whether there was any."""
+            nonlocal log_cursor, interrupted
+            new = await self._await_sdk_operation(
+                lambda: handle.raw.commands.get_background_command_logs(execution_id, log_cursor),
+                operation="command logs",
+                sandbox_id=handle.sandbox_id,
+                timeout_s=timeout_s,
+                retries=retries,
+                is_retryable=lambda error: not _is_deleted_output_error(error),
+                replay_safe=True,
+            )
+            # execd's cursor is the byte offset after what it returned; text decoded from output that is not
+            # UTF-8 has a different length, so the bytes are counted only when it sends none.
+            cursor = getattr(new, "cursor", None)
+            next_cursor = cursor if cursor is not None else log_cursor + len((new.content or "").encode())
+            if not new.content or next_cursor <= log_cursor:
+                return False
+            log_cursor = next_cursor
+            if not on_stdout(new.content) and not interrupted:
+                # Nothing takes the command's output any more, so it is not left to run to its timeout.
+                interrupted = True
+                with suppress(Exception):
+                    await self._await_sdk_call(
+                        handle.raw.commands.interrupt(execution_id),
+                        operation="command interrupt",
+                        sandbox_id=handle.sandbox_id,
+                        timeout_s=timeout_s,
+                    )
+            return True
+
         poll_interval = min(self._operations.background_poll_initial_s, self._operations.background_poll_interval_s)
         while True:
             # A parked sandbox is being snapshotted and may not answer: ask once the park ends,
@@ -3514,6 +4168,12 @@ class OpenSandboxProvider:
                 if status.running is False:
                     break
                 seen_running = True
+                if on_stdout is not None:
+                    try:
+                        await forward_output(timeout_s=status_timeout_s, retries=0)
+                    except Exception as error:
+                        # Not the command's failure: a later poll, or the reads at its end, forward what this missed.
+                        LOGGER.debug("OpenSandbox command output not read while it runs: %r", error)
                 if command_deadline is not None and not timed_out and loop.time() >= command_deadline:
                     timed_out = await self._interrupt_at_deadline(
                         handle, execution_id, timeout_s=command_timeout_s, request_timeout_s=status_timeout_s
@@ -3550,6 +4210,8 @@ class OpenSandboxProvider:
             and _ROOT_LAUNCH_REFUSAL.fullmatch(message)
         ):
             return SandboxExecResult(None, message, 125, error_type="user_switch_unavailable")
+        if status.exit_code == 255 and (unstarted := _unstartable_program(command, getattr(status, "error", None))):
+            return unstarted
 
         # The execution has finished, so one call returns its whole buffer; the
         # cursor this endpoint reports back is the end offset rather than a
@@ -3588,6 +4250,16 @@ class OpenSandboxProvider:
             logs = None
             output_deleted = True
         stdout = getattr(logs, "content", None) or None
+        if on_stdout is not None and not output_deleted:
+            # execd returns a bounded amount of output per read, so the rest is read on from the cursor until a
+            # read brings nothing: output past that bound reaches `on_stdout` too. Where a read ended inside a
+            # multi-byte character, the streamed text shows a replacement character on each side of the cut.
+            try:
+                while await forward_output(timeout_s=poll_timeout_s, retries=self._operations.retries):
+                    pass
+            except Exception as error:
+                if not _is_deleted_output_error(error):
+                    raise
         status_error = getattr(status, "error", None)
         stderr = status_error or None
         if output_deleted:
@@ -4006,6 +4678,58 @@ class OpenSandboxProvider:
         except TimeoutError as error:
             raise opensandbox_failure(operation="provider I/O", sandbox_id=handle.sandbox_id, cause=error) from error
 
+    async def sidecar_exec(
+        self,
+        handle: SandboxHandle,
+        sidecar: str,
+        argv: list[str],
+        *,
+        timeout_s: int | float,
+        on_stdout: Callable[[str], None] | None = None,
+    ) -> SandboxExecResult:
+        """Run ``argv`` in the sidecar's sandbox as execd's argv, without a shell, so the image can be distroless.
+
+        Needs ``ARGV_SDK_REQUIREMENT``; with an older SDK it raises ``SandboxExecArgvUnsupportedError`` before
+        anything runs.
+        """
+        return await self._exec(
+            self._sidecar_handle(handle, sidecar), list(argv), timeout_s=timeout_s, on_stdout=on_stdout
+        )
+
+    async def download_sidecar_file(
+        self, handle: SandboxHandle, sidecar: str, source_path: str, target_path: Path
+    ) -> None:
+        """Download one file from the sidecar's sandbox."""
+        await self.download_file(self._sidecar_handle(handle, sidecar), source_path, target_path)
+
+    async def upload_sidecar_file(
+        self, handle: SandboxHandle, sidecar: str, source_path: Path, target_path: str
+    ) -> None:
+        """Upload one local file into the sidecar's sandbox."""
+        await self.upload_file(self._sidecar_handle(handle, sidecar), source_path, target_path)
+
+    def sidecar_host(self, handle: SandboxHandle, sidecar: str) -> str:
+        """The sidecar's name, which the sandbox resolves through the hosts entry its create wrote."""
+        self._sidecar_handle(handle, sidecar)  # Raises for a sidecar that is gone.
+        return sidecar
+
+    def _sidecar_handle(self, handle: SandboxHandle, sidecar: str) -> SandboxHandle:
+        """The handle of a sidecar this provider created, or connected from a descriptor with its id."""
+        try:
+            return self._sidecars[handle.sandbox_id][sidecar]
+        except KeyError:
+            if sidecar in self._gone_sidecars.get(handle.sandbox_id, ()):
+                raise opensandbox_failure(
+                    operation="sidecar",
+                    sandbox_id=handle.sandbox_id,
+                    failure_kind=PROVIDER_REQUEST_FAILED,
+                    reason=f"Sidecar {sidecar!r} of sandbox {handle.sandbox_id!r} no longer exists",
+                ) from None
+            raise RuntimeError(
+                f"OpenSandbox holds no sidecar {sidecar!r} of sandbox {handle.sandbox_id!r}: it was stopped, or the "
+                "sandbox was connected from a descriptor without its sidecar_ids"
+            ) from None
+
     async def _kill_with_retry(self, kill: Callable[[], Awaitable[None]], *, sandbox_id: str) -> None:
         """Apply the same idempotent deletion and permission guards to handles and orphan cleanup."""
 
@@ -4035,7 +4759,36 @@ class OpenSandboxProvider:
         )
 
     async def close(self, handle: SandboxHandle) -> None:
-        """Terminate the sandbox and close local SDK resources."""
+        """Terminate the sandbox and its sidecars, and close local SDK resources."""
+        sandbox_id = handle.sandbox_id
+        sidecars = self._sidecars.get(sandbox_id)
+        if not sidecars:
+            self._sidecars.pop(sandbox_id, None)
+            self._connected_sidecars.pop(sandbox_id, None)
+            self._gone_sidecars.pop(sandbox_id, None)
+            return await self._close_one(handle)
+        # Each is deleted whatever happens to the others. One that cannot be deleted is retried by a repeated close,
+        # which leaves alone a main sandbox it has deleted: that one's SDK handle is closed.
+        members = [*sidecars.items(), *([] if sandbox_id in self._deleted_with_sidecars_left else [(None, handle)])]
+        results = await asyncio.gather(*(self._close_one(member) for _, member in members), return_exceptions=True)
+        for (name, _), result in zip(members, results):
+            if isinstance(result, BaseException):
+                continue
+            if name is None:
+                self._deleted_with_sidecars_left.add(sandbox_id)
+            else:
+                del sidecars[name]
+        if not sidecars:
+            del self._sidecars[sandbox_id]
+            self._connected_sidecars.pop(sandbox_id, None)
+            self._gone_sidecars.pop(sandbox_id, None)
+            self._deleted_with_sidecars_left.discard(sandbox_id)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+
+    async def _close_one(self, handle: SandboxHandle) -> None:
+        """Terminate one sandbox and close its local SDK resources."""
         renewal_error = await self._stop_renewal(handle.sandbox_id)
 
         # DELETE is idempotent, so a lost reply can be reconciled. Attempts and

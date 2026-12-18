@@ -34,6 +34,8 @@ const INHERITED = [
     // Lets the supervisor find Codex's tools after they leave its process tree.
     "NEMO_GYM_SUPERVISOR",
 ];
+// The variables that send Codex's HTTP calls through a proxy, each also read in lowercase.
+const PROXY_NAMES = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"];
 const DROPPED_REQUEST_HEADERS = new Set(["host", "content-length", "transfer-encoding", "connection", "x-session-id"]);
 const DROPPED_RESPONSE_HEADERS = new Set(["content-length", "transfer-encoding", "connection"]);
 
@@ -174,7 +176,7 @@ function relay(upstream, outgoing, observe) {
     });
 }
 
-async function forward(incoming, outgoing, url, invocationId, record, timeoutMs) {
+async function forward(incoming, outgoing, url, invocationId, record, timeoutMs, compressBody) {
     if (incoming.method !== "POST") {
         outgoing.writeHead(501, { Connection: "close" }).end();
         return;
@@ -188,12 +190,18 @@ async function forward(incoming, outgoing, url, invocationId, record, timeoutMs)
         const name = incoming.rawHeaders[index].toLowerCase();
         if (!DROPPED_REQUEST_HEADERS.has(name)) headers[name] = incoming.rawHeaders[index + 1];
     }
-    headers["content-length"] = body.length;
+    let wire = body;
+    if (compressBody) {
+        const encodedHeaders = new Headers(headers);
+        wire = await compressBody(body, encodedHeaders);
+        if (encodedHeaders.has("content-encoding")) headers["content-encoding"] = encodedHeaders.get("content-encoding");
+    }
+    headers["content-length"] = wire.length;
     headers["x-session-id"] = invocationForRequest(body, invocationId);
     for (let attempt = 0; ; attempt++) {
         let upstream;
         try {
-            upstream = await post(url, headers, body, timeoutMs);
+            upstream = await post(url, headers, wire, timeoutMs);
         } catch (error) {
             record({ status: null, error: error.message });
             outgoing.writeHead(502, "Upstream model connection failed", { Connection: "close" }).end();
@@ -244,12 +252,13 @@ async function forward(incoming, outgoing, url, invocationId, record, timeoutMs)
 }
 
 /** Listen on a loopback port that forwards Responses requests, recording every upstream attempt. */
-export async function rateLimitProxy(baseUrl, invocationId, attemptsPath, { timeoutMs }) {
+export async function rateLimitProxy(baseUrl, invocationId, attemptsPath, { timeoutMs, gzipRequestsEnabled = false }) {
     const url = new URL(`${baseUrl}/responses`);
+    const compressBody = gzipRequestsEnabled ? (await import("./request_gzip.mjs")).gzipBody : null;
     const record = (attempt) => appendFileSync(attemptsPath, `${JSON.stringify(attempt)}\n`);
     const server = http.createServer((incoming, outgoing) => {
         // One failed request must not end the launcher, and with it Codex.
-        forward(incoming, outgoing, url, invocationId, record, timeoutMs).catch((error) => {
+        forward(incoming, outgoing, url, invocationId, record, timeoutMs, compressBody).catch((error) => {
             process.stderr.write(`Codex model forwarder failed: ${error.stack}\n`);
             outgoing.destroy();
         });
@@ -270,7 +279,7 @@ async function run(inputPath) {
             params.model_base_url,
             params.invocation_id,
             join(params.directory, "model_attempts.jsonl"),
-            { timeoutMs: params.timeout * 1000 }
+            { timeoutMs: params.timeout * 1000, gzipRequestsEnabled: params.gzip_requests_enabled }
         );
         const baseUrl = `http://127.0.0.1:${server.address().port}`;
         command.splice(2, 0, "-c", `model_providers.gym.base_url=${JSON.stringify(baseUrl)}`);
@@ -283,9 +292,23 @@ async function run(inputPath) {
             if (process.env[key] !== undefined) env[key] = process.env[key];
         }
     }
+    const childEnv = { ...env, ...params.env };
+    // Codex calls the forwarder on 127.0.0.1, where a proxy from the task or the sandbox must not carry its model
+    // calls. When one is set, each NO_PROXY spelling gains 127.0.0.1 after its own entries, or after the other
+    // spelling's when it has none, so a tool that reads either one still finds the task's entries. Codex reads
+    // NO_PROXY first, even when it is empty, and does not apply "*" to an IP address, so NO_PROXY always gains the
+    // address. curl and Python read no_proxy first and take "*" for every host only when it is the whole value, so
+    // a no_proxy of "*" stays as it is.
+    const proxied = PROXY_NAMES.some((name) => childEnv[name] || childEnv[name.toLowerCase()]);
+    if (params.model_base_url && proxied) {
+        const upper = childEnv.NO_PROXY || childEnv.no_proxy;
+        const lower = childEnv.no_proxy || childEnv.NO_PROXY;
+        childEnv.NO_PROXY = [upper, "127.0.0.1"].filter(Boolean).join(",");
+        childEnv.no_proxy = lower === "*" ? lower : [lower, "127.0.0.1"].filter(Boolean).join(",");
+    }
     const child = spawn(command[0], command.slice(1), {
         cwd: params.cwd,
-        env: { ...env, ...params.env },
+        env: childEnv,
         stdio: "inherit",
     });
     process.on("SIGTERM", () => child.kill("SIGTERM"));

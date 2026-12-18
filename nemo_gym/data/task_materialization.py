@@ -3,7 +3,9 @@
 
 """Wrap flat dataset rows with environment-neutral task identity."""
 
+import logging
 from collections.abc import Mapping
+from functools import cache
 
 from pydantic import JsonValue
 
@@ -14,17 +16,39 @@ from nemo_gym.config.global_config import (
     TASK_SOURCE_KEY_NAME,
 )
 from nemo_gym.core.episode_types import TaskId
+from nemo_gym.data.taskset_renames import RENAMED_TASKSETS
 
+
+logger = logging.getLogger(__name__)
 
 # Row fields that hold a task's own id, in precedence order.
 TASK_ID_FIELDS = ("task_id", "problem_id", "instance_id")
 
 
-def require_row_in_taskset(row: Mapping[str, JsonValue], taskset: str) -> None:
-    """Refuse an already materialized row that names another taskset than the one its dataset declares."""
-    named = row["task_id"].get("taskset")
-    if named != taskset:
-        raise ValueError(f"task_id.taskset {named!r} differs from the dataset taskset {taskset!r}")
+def require_row_in_taskset(row: Mapping[str, JsonValue], taskset: str, *, source: str) -> dict[str, JsonValue]:
+    """The ``task_id`` of an already materialized row, which must name the taskset its dataset declares.
+
+    A row prepared under a taskset that was since renamed is accepted when the dataset's taskset is one of the old
+    name's new names (``RENAMED_TASKSETS``): its ``task_id`` names the dataset's taskset, and a warning names
+    ``source``, the old taskset and the new one. A row that names any other taskset is refused.
+    """
+    task_id = dict(row["task_id"])
+    named = task_id.get("taskset")
+    if named == taskset:
+        return task_id
+    if isinstance(named, str) and taskset in RENAMED_TASKSETS.get(named, ()):
+        _warn_renamed_taskset(source, named, taskset)
+        return task_id | {"taskset": taskset}
+    raise ValueError(f"task_id.taskset {named!r} differs from the dataset taskset {taskset!r}")
+
+
+@cache
+def _warn_renamed_taskset(source: str, old: str, new: str) -> None:
+    # Once per file and name: a prepared file holds many rows under the same old name.
+    logger.warning(
+        f"{source}: its rows name taskset {old!r}, which was renamed to {new!r}; they run as {new!r}. Prepare the "
+        "file again to record the new name."
+    )
 
 
 def materialize_task(

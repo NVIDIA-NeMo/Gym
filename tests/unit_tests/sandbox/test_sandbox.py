@@ -156,6 +156,45 @@ async def test_opensandbox_runs_an_argument_list_without_the_sandbox_shell() -> 
         await sandbox.stop()
 
 
+@pytest.mark.integration
+@pytest.mark.skipif(
+    os.environ.get("RUN_OPENSANDBOX_TESTS") != "1", reason="Set RUN_OPENSANDBOX_TESTS=1 for live tests"
+)
+@pytest.mark.parametrize("background_exec", [True, False])
+async def test_opensandbox_reports_a_program_it_cannot_start_with_a_shells_exit_status(background_exec: bool) -> None:
+    """execd's own launch messages for an argument list's program read as 127 (not found) or 126 (not executable)."""
+    from omegaconf import OmegaConf
+
+    from nemo_gym.sandbox.providers.opensandbox.provider import ARGV_SDK_REQUIREMENT, _sdk_sends_argv
+
+    if not _sdk_sends_argv():
+        pytest.skip(f"Running an argument list on OpenSandbox needs {ARGV_SDK_REQUIREMENT}")
+    config_path = Path(__file__).parents[3] / "nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml"
+    config = OmegaConf.to_container(OmegaConf.load(config_path), resolve=True)["sandbox"]
+    config["opensandbox"]["create"].update(retries=0, timeout_s=180, request_timeout_s=180)
+    config["opensandbox"]["operations"].update(
+        retries=0, background_poll_interval_s=1, background_exec=background_exec
+    )
+    sandbox = AsyncSandbox({"opensandbox": config["opensandbox"]})
+    try:
+        async with asyncio.timeout(300):
+            await sandbox.start(SandboxSpec(image="python:3.13-slim", ttl_s=300, ready_timeout_s=120))
+            for command, return_code in [
+                (["nosuch-program"], 127),
+                (["/nosuch/dir/program"], 127),
+                (["/etc/hostname/program"], 127),
+                (["/etc/hostname"], 126),
+                (["/etc"], 126),
+            ]:
+                result = await sandbox.exec(command, timeout_s=30)
+                assert (result.return_code, result.error_type) == (return_code, None), (command, result)
+            # The same programs as shell text, where the sandbox's shell reports them.
+            assert (await sandbox.exec("nosuch-program", timeout_s=30)).return_code == 127
+            assert (await sandbox.exec("/etc/hostname", timeout_s=30)).return_code == 126
+    finally:
+        await sandbox.stop()
+
+
 def _has_module(module_name: str) -> bool:
     try:
         return importlib.util.find_spec(module_name) is not None
@@ -1104,6 +1143,45 @@ def test_sync_sandbox_facade_uses_public_provider_api(tmp_path: Path) -> None:
             assert "sync loop is closed" in str(e)
         else:
             raise AssertionError("expected closed sync sandbox to reject further calls")
+
+
+class FakeSnapshotSandboxProvider(FakeSandboxProvider):
+    def __init__(self, marker: str = "default") -> None:
+        super().__init__(marker)
+        self.snapshot_calls: list[tuple[SandboxHandle, str | None]] = []
+        self.restored: list[tuple[str, SandboxSpec]] = []
+
+    async def snapshot(self, handle: SandboxHandle, *, name: str | None = None) -> str:
+        self.snapshot_calls.append((handle, name))
+        return f"snap-{len(self.snapshot_calls)}"
+
+    async def wait_snapshot_ready(self, snapshot_id: str) -> None:
+        return None
+
+    async def delete_snapshot(self, snapshot_id: str) -> None:
+        return None
+
+    async def list_snapshots(self, prefix: str) -> list[Any]:
+        return []
+
+    async def create_from_snapshot(self, snapshot_id: str, spec: SandboxSpec) -> SandboxHandle:
+        self.restored.append((snapshot_id, spec))
+        return await self.create(spec)
+
+
+def test_sync_sandbox_facade_snapshots_and_starts_from_a_snapshot() -> None:
+    provider_name = f"fake-snapshot-{uuid4().hex}"
+    register_provider(provider_name, FakeSnapshotSandboxProvider)
+    spec = SandboxSpec(image="image:tag")
+
+    with Sandbox({provider_name: {}}) as source:
+        source.start(spec)
+        provider = FakeSandboxProvider.last_instance
+        assert source.snapshot(name="group-a") == "snap-1"
+        assert provider.snapshot_calls == [(provider.created_handles[0], "group-a")]
+    with Sandbox({provider_name: {}}) as restored:
+        restored.start(spec, snapshot_id="snap-1")
+        assert FakeSandboxProvider.last_instance.restored == [("snap-1", spec)]
 
 
 def test_sync_loop_runner_close_is_idempotent() -> None:
@@ -2528,3 +2606,39 @@ def test_clamp_resource_requests_caps_each_request_at_the_declared_limit() -> No
     )
     with pytest.raises(ValueError, match="Unknown sandbox resource keys"):
         clamp_resource_requests({"memory_gib": 2}, limits)
+
+
+class _FailingUploadAndCloseProvider(FailingUploadProvider):
+    async def close(self, handle: SandboxHandle) -> None:
+        raise RuntimeError("provider unreachable")
+
+
+@pytest.mark.parametrize("start", ["start", "start_with_setup"])
+def test_a_start_whose_rollback_stop_fails_raises_the_starts_own_error(start: str) -> None:
+    async def run() -> None:
+        sandbox = AsyncSandbox(_FailingUploadAndCloseProvider())
+        spec = SandboxSpec(image="image:tag", files={"/tmp/bootstrap.txt": "hello"})
+        with pytest.raises(RuntimeError, match="upload failed") as raised:
+            if start == "start":
+                await sandbox.start(spec)
+            else:
+                await sandbox.start_with_setup(spec, lambda _: asyncio.sleep(0))
+
+        assert str(raised.value.__context__) == "provider unreachable", "the failed stop rides along as context"
+
+    asyncio.run(run())
+
+
+def test_a_setup_whose_rollback_stop_fails_raises_the_setups_own_error() -> None:
+    async def run() -> None:
+        sandbox = AsyncSandbox(_FailingUploadAndCloseProvider())
+
+        async def setup(started: AsyncSandbox) -> None:
+            assert started.started
+            raise ValueError("setup failed")
+
+        with pytest.raises(ValueError, match="setup failed") as raised:
+            await sandbox.start_with_setup(SandboxSpec(image="image:tag"), setup)
+        assert str(raised.value.__context__) == "provider unreachable"
+
+    asyncio.run(run())

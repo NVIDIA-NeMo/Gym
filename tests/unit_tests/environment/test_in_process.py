@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import dataclasses
 import json
 import sys
 from pathlib import Path
@@ -14,15 +15,18 @@ from nemo_gym.config.config_types import BaseServerConfig, ConfigError
 from nemo_gym.config.global_config import maybe_get_global_config_dict, scoped_global_config_dict
 from nemo_gym.core.episode_types import EpisodeId
 from nemo_gym.core.failure_records import EpisodeFailure
-from nemo_gym.environment import in_process
 from nemo_gym.environment.in_process import (
     PlannedBenchmark,
     RolloutOutcome,
     TaskFailure,
     TaskRunner,
     plan_benchmark,
+    planning,
     serve_benchmark,
+    serving,
+    task_runner,
 )
+from nemo_gym.environment.in_process import overrides as override_checks
 from nemo_gym.eval.eval_plan import PlanBenchmark, PlanGym, build_eval_plan
 from nemo_gym.rollouts import rollout_collection
 from nemo_gym.rollouts.rollout_collection import RolloutCollectionHelper
@@ -31,6 +35,13 @@ from nemo_gym.server_runtime.supervisor.server_supervisor import ServerSpinupTim
 
 
 HEAD = BaseServerConfig(host="127.0.0.1", port=4242)
+
+
+@pytest.fixture(autouse=True)
+def benchmarks_compose_their_own_servers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests name benchmark config files that do not exist; Harbor-backed ones are in test_in_process_harbor."""
+    monkeypatch.setattr(planning, "resolve_harbor_benchmark", lambda benchmark: None)
+    monkeypatch.setattr(serving, "resolve_harbor_benchmark", lambda benchmark: None)
 
 
 def _row(task_id: str, prompt: str = "solve it") -> dict:
@@ -277,8 +288,8 @@ class TestRolloutMetrics:
         def rewarded(*args, **kwargs):
             calls.append(("reward", args, kwargs))
 
-        monkeypatch.setattr(in_process, "record_rollout_completed", completed)
-        monkeypatch.setattr(in_process, "record_rollout_reward", rewarded)
+        monkeypatch.setattr(task_runner, "record_rollout_completed", completed)
+        monkeypatch.setattr(task_runner, "record_rollout_reward", rewarded)
         return calls
 
     @pytest.mark.parametrize(
@@ -628,6 +639,11 @@ class TestPlannedBenchmark:
         assert restored == planned
         assert restored.task_digests() == planned.task_digests()
 
+    def test_json_carries_the_required_images(self) -> None:
+        planned = dataclasses.replace(_planned("a"), required_images=("model-sidecar",))
+
+        assert PlannedBenchmark.from_json(planned.to_json()) == planned
+
     def test_json_refuses_a_row_it_cannot_represent(self) -> None:
         planned = _planned("a")
         planned.rows[0]["score"] = float("nan")
@@ -648,15 +664,16 @@ class TestPlanBenchmark:
             seen["task_ids"] = task_ids
             return "the plan"
 
-        monkeypatch.setattr(in_process, "_benchmark_config", fake_config)
-        monkeypatch.setattr("nemo_gym.environment.in_process.plan_for_config", fake_plan)
+        monkeypatch.setattr(planning, "_benchmark_config", fake_config)
+        monkeypatch.setattr("nemo_gym.environment.in_process.planning.plan_for_config", fake_plan)
         monkeypatch.setattr(
-            "nemo_gym.environment.in_process.PrepareBenchmarkConfig.model_validate", lambda config: "prepare"
+            "nemo_gym.environment.in_process.planning.PrepareBenchmarkConfig.model_validate", lambda config: "prepare"
         )
         monkeypatch.setattr(
-            "nemo_gym.environment.in_process.asset_config_path", lambda flag, name: f"benchmarks/{name}/config.yaml"
+            "nemo_gym.environment.in_process.planning.asset_config_path",
+            lambda flag, name: f"benchmarks/{name}/config.yaml",
         )
-        monkeypatch.setattr(in_process, "_collated_rows", lambda config, directory: [_row("a"), _row("b"), _row("a")])
+        monkeypatch.setattr(planning, "_collated_rows", lambda config, directory: [_row("a"), _row("b"), _row("a")])
 
         planned = plan_benchmark("bench", task_ids=["a"], overrides={"x": 1}, work_dir=Path("/unused"))
 
@@ -664,6 +681,54 @@ class TestPlanBenchmark:
         assert planned.plan == "the plan"
         assert [row["task_id"] for row in planned.rows] == ["a", "a"]
         assert maybe_get_global_config_dict() is None
+
+    @pytest.mark.parametrize(
+        ("servers", "required_images"),
+        [
+            ({"responses_api_agents": {"agent": {"model_sidecar": None}}}, ()),
+            # An alias counts by what it points to, so one to null asks for no sidecar.
+            ({"responses_api_agents": {"agent": {"model_sidecar": "${no_sidecar}"}}}, ()),
+            ({"responses_api_agents": {"agent": {"model_sidecar": "${sidecar}"}}}, ("model-sidecar",)),
+            (
+                {"responses_api_agents": {"agent": {"model_sidecar": {"image": "${oc.env:UNSET_SIDECAR_IMAGE}"}}}},
+                ("model-sidecar",),
+            ),
+            ({"environment_servers": {"env": {"model_sidecar": "${sidecar}"}}}, ("model-sidecar",)),
+            ({"resources_servers": {"res": {"tool_sidecar": None}}}, ()),
+            ({"resources_servers": {"res": {"tool_sidecar": "${no_sidecar}"}}}, ()),
+            ({"resources_servers": {"res": {"tool_sidecar": "${sidecar}"}}}, ("tool-sidecar",)),
+            (
+                {"resources_servers": {"res": {"tool_sidecar": {"image": "${oc.env:UNSET_SIDECAR_IMAGE}"}}}},
+                ("tool-sidecar",),
+            ),
+            # Both are named, the model sidecar first, whichever server comes first in the config.
+            (
+                {
+                    "resources_servers": {"res": {"tool_sidecar": "${sidecar}"}},
+                    "environment_servers": {"env": {"model_sidecar": "${sidecar}"}},
+                },
+                ("model-sidecar", "tool-sidecar"),
+            ),
+        ],
+    )
+    def test_the_plan_names_the_images_the_servers_ask_for(
+        self, monkeypatch: pytest.MonkeyPatch, servers: dict, required_images: tuple
+    ) -> None:
+        # The sidecar's image comes from the runtime environment, which planning does not have.
+        config = OmegaConf.create(
+            {"sidecar": {"image": "${oc.env:UNSET_SIDECAR_IMAGE}"}, "no_sidecar": None, "bench_server": servers}
+        )
+        monkeypatch.setattr(planning, "_benchmark_config", lambda path, overrides: config)
+        monkeypatch.setattr("nemo_gym.environment.in_process.planning.plan_for_config", lambda *args: "the plan")
+        monkeypatch.setattr(
+            "nemo_gym.environment.in_process.planning.PrepareBenchmarkConfig.model_validate", lambda config: "prepare"
+        )
+        monkeypatch.setattr(
+            "nemo_gym.environment.in_process.planning.asset_config_path", lambda flag, name: "bench.yaml"
+        )
+        monkeypatch.setattr(planning, "_collated_rows", lambda config, directory: [])
+
+        assert plan_benchmark("bench").required_images == required_images
 
     def test_the_prepare_step_sees_the_given_config_and_the_previous_one_comes_back(
         self, monkeypatch: pytest.MonkeyPatch
@@ -677,13 +742,15 @@ class TestPlanBenchmark:
             seen["config"] = get_global_config_dict()
             return "the plan"
 
-        monkeypatch.setattr(in_process, "_benchmark_config", lambda path, overrides: {"hf_token": "given"})
-        monkeypatch.setattr("nemo_gym.environment.in_process.plan_for_config", fake_plan)
+        monkeypatch.setattr(planning, "_benchmark_config", lambda path, overrides: {"hf_token": "given"})
+        monkeypatch.setattr("nemo_gym.environment.in_process.planning.plan_for_config", fake_plan)
         monkeypatch.setattr(
-            "nemo_gym.environment.in_process.PrepareBenchmarkConfig.model_validate", lambda config: "prepare"
+            "nemo_gym.environment.in_process.planning.PrepareBenchmarkConfig.model_validate", lambda config: "prepare"
         )
-        monkeypatch.setattr("nemo_gym.environment.in_process.asset_config_path", lambda flag, name: "bench.yaml")
-        monkeypatch.setattr(in_process, "_collated_rows", lambda config, directory: [])
+        monkeypatch.setattr(
+            "nemo_gym.environment.in_process.planning.asset_config_path", lambda flag, name: "bench.yaml"
+        )
+        monkeypatch.setattr(planning, "_collated_rows", lambda config, directory: [])
 
         plan_benchmark("bench")
 
@@ -697,9 +764,9 @@ class TestPlanBenchmark:
             parsed.append(parser_config)
             return {}
 
-        monkeypatch.setattr(in_process.GlobalConfigDictParser, "parse", parse)
+        monkeypatch.setattr(planning.GlobalConfigDictParser, "parse", parse)
 
-        in_process._benchmark_config("benchmarks/bench/config.yaml", None)
+        planning._benchmark_config("benchmarks/bench/config.yaml", None)
 
         assert parsed[0].skip_exporters
 
@@ -728,20 +795,20 @@ class TestDottedOverrides:
     @pytest.mark.parametrize("overrides", DOTTED_OVERRIDES)
     def test_planning_refuses_a_dotted_key(self, monkeypatch: pytest.MonkeyPatch, overrides: dict) -> None:
         monkeypatch.setattr(
-            "nemo_gym.environment.in_process.asset_config_path", lambda flag, name: f"{flag}/{name}.yaml"
+            "nemo_gym.environment.in_process.planning.asset_config_path", lambda flag, name: f"{flag}/{name}.yaml"
         )
 
         with pytest.raises(ConfigError, match="dotted"):
             plan_benchmark("bench", overrides=overrides)
 
     def test_nested_keys_are_accepted(self) -> None:
-        assert in_process._checked_overrides({"judge": {"model": "x"}, "items": [{"a": 1}]}) == {
+        assert override_checks._checked_overrides({"judge": {"model": "x"}, "items": [{"a": 1}]}) == {
             "judge": {"model": "x"},
             "items": [{"a": 1}],
         }
 
     def test_no_overrides_are_an_empty_dict(self) -> None:
-        assert in_process._checked_overrides(None) == {}
+        assert override_checks._checked_overrides(None) == {}
 
 
 class _FakeServerSupervisor:
@@ -770,9 +837,9 @@ class TestServeBenchmark:
         _FakeServerSupervisor.shut_down = 0
         _FakeServerSupervisor.start_error = None
         _FakeServerSupervisor.registry_port = None
-        monkeypatch.setattr("nemo_gym.environment.in_process.ServerSupervisor", _FakeServerSupervisor)
+        monkeypatch.setattr("nemo_gym.environment.in_process.serving.ServerSupervisor", _FakeServerSupervisor)
         monkeypatch.setattr(
-            "nemo_gym.environment.in_process.asset_config_path",
+            "nemo_gym.environment.in_process.serving.asset_config_path",
             lambda flag, name: f"{'benchmarks' if flag == 'benchmark' else 'responses_api_models'}/{name}.yaml",
         )
         monkeypatch.setattr(
@@ -800,6 +867,13 @@ class TestServeBenchmark:
         }
         assert _FakeServerSupervisor.shut_down == 1
         assert sys.argv == ["gym", "unrelated=1"]
+
+    def test_an_artifacts_dir_is_refused_for_a_benchmark_without_a_harbor_target(self, tmp_path: Path) -> None:
+        with pytest.raises(ConfigError, match="artifacts_dir applies to a Harbor-backed benchmark"):
+            with serve_benchmark("bench", artifacts_dir=tmp_path):
+                pass
+
+        assert _FakeServerSupervisor.started_with is None
 
     def test_the_registry_port_is_set_in_the_config(self) -> None:
         with serve_benchmark("bench", registry_port=5555):

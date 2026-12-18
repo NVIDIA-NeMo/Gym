@@ -22,13 +22,15 @@ import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, ClassVar
 
 from nemo_gym.sandbox.providers.base import (
+    SandboxCapabilities,
     SandboxCreateError,
     SandboxCreateVerificationError,
     SandboxExecResult,
     SandboxHandle,
+    SandboxProviderOptionTypeError,
     SandboxResources,
     SandboxSpec,
     SandboxStatus,
@@ -353,7 +355,7 @@ class DaytonaProviderOptions:
         if options is None:
             return cls()
         if not isinstance(options, Mapping):
-            raise TypeError("Daytona provider_options must be a mapping")
+            raise SandboxProviderOptionTypeError("Daytona provider_options must be a mapping")
 
         allowed = set(cls.__dataclass_fields__)
         unknown = set(options) - allowed
@@ -365,15 +367,15 @@ class DaytonaProviderOptions:
 
         extensions = options.get(PROVIDER_OPTION_EXTENSIONS, {})
         if not isinstance(extensions, Mapping):
-            raise TypeError("Daytona provider option 'extensions' must be a mapping")
+            raise SandboxProviderOptionTypeError("Daytona provider option 'extensions' must be a mapping")
         snapshot_id = options.get(PROVIDER_OPTION_SNAPSHOT_ID)
         if snapshot_id is not None and not isinstance(snapshot_id, str):
-            raise TypeError("Daytona provider option 'snapshot_id' must be a string")
+            raise SandboxProviderOptionTypeError("Daytona provider option 'snapshot_id' must be a string")
         volumes = options.get(PROVIDER_OPTION_VOLUMES)
         if volumes is None:
             volumes = ()
         if not isinstance(volumes, (list, tuple)) or not all(isinstance(volume, Mapping) for volume in volumes):
-            raise TypeError("Daytona provider option 'volumes' must be a list of mappings")
+            raise SandboxProviderOptionTypeError("Daytona provider option 'volumes' must be a list of mappings")
 
         return cls(
             extensions=_string_map(dict(extensions)),
@@ -646,6 +648,9 @@ class DaytonaBatchConfig(DaytonaConfigBase):
 
 class DaytonaProvider:
     """Provider backed by the Daytona Python SDK."""
+
+    # connect() takes a bare sandbox id, not a serialized descriptor, so no other process can borrow a sandbox.
+    capabilities: ClassVar[SandboxCapabilities] = SandboxCapabilities(reconnect="never")
 
     name = "daytona"
 

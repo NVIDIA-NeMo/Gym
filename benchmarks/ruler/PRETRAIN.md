@@ -8,7 +8,7 @@ It requires the native vLLM completions support introduced by #1300.
 Prepare one sequence length with the tokenizer for the checkpoint under test:
 
 ```bash
-gym eval prepare --benchmark ruler/config_pretrain \
+gym eval prepare --benchmark ruler/pretrain \
   "+prepare_script_args.model='/path/to/checkpoint'" \
   "+prepare_script_args.length=262144" \
   "+prepare_script_args.data_format=default"
@@ -24,7 +24,7 @@ Run against a Gym-managed local vLLM server:
 
 ```bash
 gym eval run \
-  --benchmark ruler/config_pretrain \
+  --benchmark ruler/pretrain \
   --model /path/to/checkpoint \
   --output results/ruler_pretrain.jsonl \
   --split benchmark \

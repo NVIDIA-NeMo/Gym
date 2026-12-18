@@ -11,6 +11,14 @@ All third-party software is used without modification unless otherwise noted
 
 ---
 
+## 3DCodeBench single-turn prompt and response extraction
+
+`benchmarks/three_d_codebench/publisher_inputs.py` adapts the image instruction and
+Python code extraction from `core/inputs.py` in 3DCodeBench, revision
+`ed9b49432de0b9c0ef3cadcb242f121edfc5acb4`, under Apache-2.0.
+The license is retained in `benchmarks/three_d_codebench/publisher.LICENSE`.
+https://github.com/gaoypeng/3dcodebench/blob/ed9b49432de0b9c0ef3cadcb242f121edfc5acb4/core/inputs.py
+
 ## WildClawBench instruction prefix
 
 `responses_api_agents/wildclawbench_agent/worker.py` retains the actor instruction
@@ -18,6 +26,25 @@ prefix from `eval/run_batch.py` in [internlm/WildClawBench](https://github.com/i
 revision `0c6551f798f8028bdfdd065f10d8d6b048a7fd06`, under MIT.
 The benchmark license and notice are in `benchmarks/wildclawbench/third-party-notices.md`.
 Native task execution is an external dependency, not vendored here.
+
+## MedHELM ACI-Bench prompts
+
+`resources_servers/aci_bench/prompts/jury.txt` copies `PROMPT_TEMPLATE` unchanged from
+`src/helm/benchmark/annotation/aci_bench_annotator.py` in [stanford-crfm/helm](https://github.com/stanford-crfm/helm),
+revision `63754d05db6f874e41a395880fb573890a13e791`, under Apache-2.0.
+`benchmarks/aci_bench/prompt.yaml` retains the instruction text of `get_aci_bench_run_spec` in
+`src/helm/benchmark/run_specs/medhelm_run_specs.py` and the input heading of
+`src/helm/benchmark/scenarios/aci_bench_scenario.py` at the same revision, laid out as HELM's generation adapter
+assembles them; `resources_servers/aci_bench/verification.py` uses the same heading in the jury prompt.
+The notice is in `resources_servers/aci_bench/prompts/NOTICE`.
+
+## PerceptionBench judge prompt
+
+`resources_servers/perceptionbench/prompt_templates/judge_prompt.txt` copies `eval/judge_prompt.txt`
+unchanged from [MoonshotAI/PerceptionBench](https://github.com/MoonshotAI/PerceptionBench),
+revision `ba032c06e9b6ee3679171ff6ba643b7a0cfebe2e`, under Apache-2.0.
+`resources_servers/perceptionbench/app.py` and `benchmarks/perceptionbench/prepare.py`
+adapt the prompt construction and answer-judging protocol from `eval/eval.py` at the same revision.
 
 ## MM-Lifelong grader prompt and agentic runner note
 
@@ -78,6 +105,70 @@ one, looking helpers up on `ether0.rewards` at call time, and comment formatting
 `get_largest_mol` in the same file are independent implementations that replace the upstream
 functions of the same name. The ether0 package itself is not vendored: `setup_ether0.py` clones
 it into an ignored local directory at runtime.
+
+## MCP-Atlas
+
+The MCP-Atlas integration adapts material from
+[scaleapi/mcp-atlas](https://github.com/scaleapi/mcp-atlas/tree/5c11ac44e96d31b91b92a0affad5f2648255907a),
+revision `5c11ac44e96d31b91b92a0affad5f2648255907a`:
+
+| Upstream file | Gym file | Adapted material |
+|---|---|---|
+| `services/scoring/score_claims.py` | `benchmarks/mcp_atlas/prepare.py` | Claim normalization and extraction rules. |
+| `services/scoring/score_claims.py` | `resources_servers/mcp_atlas/verifier.py` | Claim prompt, structured verdict schema, response truncation and coverage rules. |
+| `services/agent-environment/src/agent_environment/mcp_server_template.json` | `resources_servers/mcp_atlas/credentials.py` | Server-to-credential variable-name registry. |
+
+The upstream material is MIT licensed, Copyright (c) 2026 Scale. The full upstream permission and warranty
+notice is retained in all three affected files. NVIDIA modifications are licensed under Apache-2.0: NeMo Gym
+dataset download, row preparation, catalog validation, response extraction, judge requests, verdict validation,
+credential validation, task scoping and dataset preflight.
+
+The dataset and example rows originate from
+[ScaleAI/MCP-Atlas](https://huggingface.co/datasets/ScaleAI/MCP-Atlas/tree/8c563b55d7c967755f474299848049834d624617),
+revision `8c563b55d7c967755f474299848049834d624617`, by Scale AI, under
+[CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/). NeMo Gym reformats the rows, normalizes claims,
+and selects the image-supported tool schemas. The external `ghcr.io/scaleapi/mcp-atlas:1.2.7` runtime image
+is not vendored; `resources_servers/mcp_atlas/tool_catalog.json` contains its exported MCP tool schemas.
+Its 5 `slack_*` schemas are copied from the upstream list-tools export
+(https://gist.githubusercontent.com/geobio/d0272d41ea395376233f1617a3988860/raw/4444343be47c0874fd19631b20caf2738b0168a4/list-tools.json,
+Gist revision `3c562bd9468516a1d80dfadfc8a4dc1e24ed967a`). They are the tool definitions of
+[korotovsky/slack-mcp-server](https://github.com/korotovsky/slack-mcp-server/tree/21eaf72a3be33e7f3fd44c61a07645bedc376ff4)
+`1.1.23` (revision `21eaf72a3be33e7f3fd44c61a07645bedc376ff4`), MIT licensed, Copyright (c) 2025 Dmitrii
+Korotovskii. The catalog header retains the exact source revision and full
+[MIT notice](https://github.com/korotovsky/slack-mcp-server/blob/21eaf72a3be33e7f3fd44c61a07645bedc376ff4/LICENSE);
+these static schemas do not establish authenticated runtime access.
+
+## VisGym external source dependency
+
+`resources_servers/visgym/` installs the
+[VisGym packaging fork](https://github.com/aroshanghias-nvd/VisGym/commit/33f996cda320db5f127b1e2a858c5653bebc90fc)
+at `33f996cda320db5f127b1e2a858c5653bebc90fc`, based on upstream revision
+`927271d107ad0196ad6aa597095ca57d01c6ddbb`. No provider source or wheel is vendored
+in Gym. The fork removes only three duplicate optional-dependency aliases;
+provider Python code and assets are unchanged.
+
+The upstream Apache-2.0 LICENSE and NOTICE (Copyright 2026, The VisGym Authors)
+remain unchanged in the external repository. Upstream package metadata still
+says MIT; that discrepancy is recorded without assigning new license terms.
+The original MIT notice from
+[Gymnasium v1.1.1](https://github.com/Farama-Foundation/Gymnasium/blob/17eff00220d210beda933f78b0e52850022b0690/LICENSE)
+is retained in `resources_servers/visgym/vendor_licenses/gymnasium-v1.1.1-LICENSE`
+for the inherited Gymnasium code. The source pin and installation checks prevent
+confusing the fork with the similarly named stock Gymnasium distribution.
+
+## Synthetic Hospital summarization
+
+`benchmarks/synthetic_hospital_summarization/` and `resources_servers/synthetic_hospital_summarization/` adapt the
+whole-patient summarization task of [sparkcpark/synthetic_hospital](https://github.com/sparkcpark/synthetic_hospital),
+revision `911f34c4ac65a508543c4b3b90c373a0cd16534d`, under MIT (Copyright (c) 2026 sparkcpark); the license text is in
+[SOURCE_LICENSE](resources_servers/synthetic_hospital_summarization/SOURCE_LICENSE).
+`prompt.yaml` copies `SUMMARIZATION_SYSTEM` and `SUMMARIZATION_STRUCTURED` of `eval/prompts.py` without change.
+`matcher.py` is `eval/semantic_match.py` without its pairwise similarity functions. `verification.py` adapts the
+whole-patient metrics of `eval/scoring.py`, `parse_output` of `eval/tasks/summarization.py` and `_strip_markdown` of
+`eval/tasks/diagnosis.py`. `task_data.py` adapts `_finding_names` of `eval/scoring.py`. `prepare.py` adapts the
+loader and the hint block (`eval/tasks/summarization.py`, `eval/tasks/diagnosis.py`, `eval/hints.py`) to the released
+SQLite database. Each file names its source and its changes. The database itself is downloaded at preparation time
+and is not included in this repository.
 
 ## Python Package Dependencies
 
@@ -242,7 +333,8 @@ it into an ignored local directory at runtime.
 | [cffi](#cffi) | 2.1.1 | MIT-0 | https://cffi.readthedocs.io/en/latest/whatsnew.html |
 | [pillow](#pillow) | 12.3.0 | MIT-CMU | https://python-pillow.github.io |
 | [certifi](#certifi) | 2026.2.25 | MPL-2.0 | https://github.com/certifi/python-certifi |
-| [orjson](#orjson) | 3.11.9 | MPL-2.0 AND (Apache-2.0 OR MIT) | https://github.com/ijl/orjson |
+| [meteorjson](#meteorjson) | 3.13.0 | MPL-2.0 AND (Apache-2.0 OR MIT) | https://github.com/trailofbits/meteorjson |
+| [meteorjson-orjson](#meteorjson-orjson) | 0.1.0 | MPL-2.0 | https://github.com/trailofbits/meteorjson |
 | [tqdm](#tqdm) | 4.70.0 | MPL-2.0 AND MIT | https://tqdm.github.io |
 | [aiohappyeyeballs](#aiohappyeyeballs) | 2.7.1 | PSF-2.0 | https://github.com/aio-libs/aiohappyeyeballs |
 | [distlib](#distlib) | 0.4.3 | PSF-2.0 | https://github.com/pypa/distlib |
@@ -287,6 +379,7 @@ upstream copyright header and adds an NVIDIA modifications block.
 | Vision2Code | Apache-2.0 | `resources_servers/vision2code/` (adapted scoring, prompts, and image metrics; see [NOTICE](resources_servers/vision2code/NOTICE)) | https://github.com/image2code/vision2code |
 | ToolSandbox | Apple MIT License (original); Apache-2.0 (NVIDIA modifications) | `resources_servers/toolsandbox/tool_sandbox/` | https://github.com/apple/ToolSandbox |
 | Harvey Legal Agent Benchmark (LAB) | MIT (original); Apache-2.0 (NVIDIA modifications) | `resources_servers/legal_agent_bench/` (runtime adaptation; license and attribution under `vendor/harvey_labs/`) | https://github.com/harveyai/harvey-labs |
+| Synthetic Hospital | MIT (original); Apache-2.0 (NVIDIA modifications) | `resources_servers/synthetic_hospital_summarization/` (`matcher.py`, `verification.py`, `task_data.py`; license in `SOURCE_LICENSE`) and `benchmarks/synthetic_hospital_summarization/` (`prepare.py`, `prompt.yaml`) | https://github.com/sparkcpark/synthetic_hospital |
 | tau2-bench | MIT (original); Apache-2.0 (NVIDIA modifications) | `resources_servers/indian_banking/core/` (`action_compare.py`, `state_normalize.py`; adapted judge prompt shape in `judge.py`, edited user-simulator guidelines in `prompts/user-sim-guidelines.md`) | https://github.com/sierra-research/tau2-bench |
 | AssayBench reference harness | MIT (original); Apache-2.0 (NVIDIA modifications) | `resources_servers/assaybench/gene_parsing.py` (`parse_genes_from_output`, `extract_genes_from_raw_response` from `benchmarking/predictions_generation/collect_llm_predictions.py`; formatting and type hints only) | https://github.com/Genentech/AssayBench |
 | Open ASR Leaderboard English normalizer | Apache-2.0 (original and NVIDIA modifications) | `resources_servers/asr_with_pc/open_asr_normalizer.py` (replacements, name, spelling and compound tables and acronym rule from `normalizer/normalizer.py` and `normalizer/english_abbreviations.py`), at commit `8d338ca0115a18f90d74e67b29efb480210bbd96` | https://github.com/huggingface/open_asr_leaderboard |
@@ -299,14 +392,16 @@ upstream copyright header and adds an NVIDIA modifications block.
 | Harbor | Apache-2.0 (vendored unmodified) | `nemo_gym/data/tasks/harbor/harbor_compat.py` (`environment_content_hash` and `_CONTENT_HASH_IGNORE_NAMES` from `src/harbor/environments/definition.py`, `_sanitize_docker_image_name` from `src/harbor/environments/docker/docker.py`, at tag `v0.22.0`; bodies byte-for-byte, the private sanitiser exposed without its leading underscore) | https://github.com/harbor-framework/harbor |
 | VoiceBench evaluators | Apache-2.0 (original and NVIDIA modifications) | `resources_servers/voicebench/vendor/` (the MCQ, BBH, refusal and IFEval rule parsers and the instruction checks, from `src/evaluator/`) at commit `0842845a532af34396b173f92f304aa9e2b3c4ab` | https://github.com/MatthewCYM/VoiceBench |
 | qa-metrics PEDANT classifier | MIT (derived inference-only export of the classifier and vectorizer) | `resources_servers/voicebench/vendor/pedant/` (coefficients, intercept, classes, vocabulary and IDF vector), exported from `qa_metrics/classifier/` at commit `26623c6ca3313e7a58c48fd6ce2b8579eb0c742e` | https://github.com/zli12321/qa_metrics |
-| NeMo Skills `generic/math` prompt | Apache-2.0 (vendored unmodified) | `resources_servers/ns_tools/prompts/generic/math.yaml` (upstream `nemo_skills/prompt/config/generic/math.yaml`, byte-for-byte below a provenance header) | https://github.com/NVIDIA-NeMo/Skills |
+| LongFact prompt data | CC-BY-4.0 | `resources_servers/longfact/data/example.jsonl`, `benchmarks/longfact/data/hard200.jsonl` (selected source prompts with NeMo Gym fields, stable task IDs, source provenance and the original canary) | https://github.com/google-deepmind/long-form-factuality/tree/9d27158d198ced0a9d8271a80147cae580614601/longfact |
+| GPT-5 System Card prompts | CC-BY-4.0 (prompt text); Apache-2.0 (NVIDIA implementation) | `resources_servers/longfact/claim_prompts.py`, `resources_servers/longfact/card_fact_check.py` (Appendix 2 prompt adaptations) | https://arxiv.org/html/2601.03267v1 |
 | OpenCode max-steps prompt | MIT (vendored unmodified) | `nemo_gym/models/token_capture/harness_notes/opencode.py` (`OPENCODE_MAX_STEPS_PROMPT`, upstream `packages/core/src/session/runner/max-steps.ts`, verbatim) | https://github.com/anomalyco/opencode |
+| OpenCode default system prompt | MIT (original); Apache-2.0 (NVIDIA modifications) | `resources_servers/chartography/configs/chartography_opencode_training.yaml` (`system_prompt`, upstream `packages/opencode/src/session/prompt/default.txt`, with three sentences removed and two lines added) | https://github.com/anomalyco/opencode |
 | pycocotools (COCO API) | BSD-2-Clause (original); Apache-2.0 (NVIDIA modifications) | `resources_servers/molmo2_videotrack/app.py` (`rle_runs`, a Python port of `rleFrString`) and `benchmarks/molmo2_videotrack/tests/synthetic.py` (`rle_string`, a Python port of `rleToString`), both from upstream `common/maskApi.c` | https://github.com/cocodataset/cocoapi |
 | Molmo2 | Apache-2.0 (original and NVIDIA modifications) | `resources_servers/molmo2_videotrack/app.py` (`NATIVE_COORDS_PATTERN`, `NATIVE_ID_XY_PATTERN`, `NATIVE_FRAME_GROUP_PATTERN` and the frame-group branch of `_parse_native_markup`, from `coord_regex`, `points_regex`, `frame_regex` and `extract_multi_image_points` in upstream `olmo/preprocessing/point_formatter.py`) | https://github.com/allenai/molmo2 |
 | HLE with-tools blocklist | MIT (vendored unmodified) | `resources_servers/hle_web_tools/blocklist.json` (upstream `docs/blocklist.json` at revision `22ed3074b1e7b134bcbc09028d0ba320839b0655`, byte-for-byte; its SHA-256 is pinned in `app.py` and verified at server start) | https://github.com/centerforaisafety/hle |
 | BIRD-Interact ADK | MIT (original); Apache-2.0 (NVIDIA modifications) | `environment_servers/bird_interact/adk_prompts.py` (the user simulator's `v2` prompts from `user_simulator/prompts.py`; the c-Interact instruction from `system_agent/agent.py`; the tool descriptions, replies and messages from `system_agent/tools.py`, `system_agent/callbacks_cinteract.py`, `orchestrator/cinteract.py` and `db_environment/server.py`; the texts byte-for-byte, the f-strings as `str.format` templates) | https://github.com/bird-bench/BIRD-Interact |
 
-- VIALS: pinned at upstream revision `002a0d25031f02a760da5d14f2c29bbd26eb06e4`. Judge prompts, verdict parsing, and answer extraction are preserved in `benchmarks/vials/harbor/task-template/tests/upstream.py`. Gym's Harbor environment server runs the VIALS judge in a separate verifier container. The MIT license is reproduced in `benchmarks/vials/UPSTREAM_LICENSE`. Tasks are prepared from the separately licensed CC-BY-4.0 dataset revision `9657bf84c6f6e470e1c31123afe3f9152c3655bd`, with individual image sources listed in `benchmarks/vials/attributions.csv`.
+- VIALS: pinned at upstream revision `002a0d25031f02a760da5d14f2c29bbd26eb06e4`. Judge prompts, verdict parsing, and answer extraction are preserved in `benchmarks/vials/harbor/task-template/tests/upstream.py`. Gym's Harbor environment server runs the VIALS judge in a separate verifier container. The MIT license is reproduced in `benchmarks/vials/UPSTREAM_LICENSE`. Tasks are prepared from the separately licensed CC-BY-4.0 VIALS 2.0.0 dataset revision `e00888dd16e45c0b81ec073ba7aa2309848c99fb`, with individual image sources listed in `benchmarks/vials/attributions.csv`.
 - Upstream license: reproduced in full in the Apple MIT License section below
 - Subcomponent notices: `resources_servers/toolsandbox/tool_sandbox/ACKNOWLEDGEMENTS`
 - Provenance & list of NVIDIA modifications: `resources_servers/toolsandbox/tool_sandbox/VENDORING.md`
@@ -319,8 +414,10 @@ upstream copyright header and adds an NVIDIA modifications block.
 - qa-metrics: the MIT notice (Zongxia Li, 2024) is reproduced in `resources_servers/voicebench/vendor/pedant/LICENSE`; source-file hashes are in `vendor/pedant/README.md`. The `qa-metrics` package itself is a pinned dependency (`resources_servers/voicebench/pyproject.toml`), not vendored.
 - ChemReason-Bench: pinned at upstream revision `c0b9ac2933708fcca47b1795492952cbf280e194`. Upstream is Apache-2.0, the same license as this repository, so no additional license text is required; its `LICENSE` leaves the copyright holder unfilled, so no upstream notice exists to reproduce. NVIDIA modifications are noted in-file and in `resources_servers/chemreason_bench/README.md`. Benchmark rows committed as test fixtures are CC BY 4.0 (upstream `DATA_LICENSE`), attributed in that README.
 - chime-utils: pinned at upstream commit `152882404f572d40769ef02bf91c5a9a9cfc9c78`; the normalizer files are unchanged since commit `503aa61d2b1a07c6e0f5e4b8f3d9b3ae45ec825a`. The upstream MIT notice (Samuele Cornell, 2024) and the OpenAI Whisper MIT notice (2022) that chime-utils carries for the same files are reproduced in `resources_servers/audio_eval/CHIME_UTILS_LICENSE`. NVIDIA modifications are listed in the header of `chime8_normalizer.py`. The `whisper-normalizer` package itself is a pinned PyPI dependency (`resources_servers/audio_eval/pyproject.toml`), not vendored.
-- NeMo Skills `generic/math` prompt: vendored, unmodified, from upstream revision `da85a881d972e6fec847b90cf553a0bf9bf10638` (https://github.com/NVIDIA-NeMo/Skills/blob/da85a881d972e6fec847b90cf553a0bf9bf10638/nemo_skills/prompt/config/generic/math.yaml), the revision `resources_servers/ns_tools/requirements.txt` pins, because the pinned `nemo-skills-tools` package ships no prompt YAMLs. Upstream is Apache-2.0, the same license as this repository, so no additional license text is required. The file header records the same source, revision and license.
+- LongFact prompt data: Copyright 2024 DeepMind Technologies Limited, licensed under [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/). The [upstream license statement](https://github.com/google-deepmind/long-form-factuality/blob/9d27158d198ced0a9d8271a80147cae580614601/README.md#license-and-disclaimer) applies to the prompt materials at revision `9d27158d198ced0a9d8271a80147cae580614601`. The subsets select and reorder prompts, normalize surrounding whitespace, and add NeMo Gym metadata; each row preserves its source file checksum, row index and canary. Full-suite preparation uses the same source and attribution.
+- GPT-5 System Card prompts: OpenAI, [GPT-5 System Card, section 3.7 and Appendix 2, arXiv:2601.03267v1](https://arxiv.org/html/2601.03267v1), licensed under [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/). Adaptations change output formatting, add validated claim IDs and optional browsing-off instructions, and replace iterative browsing with a single search-planning pass. Per-file source and license notices are retained; equivalence with the paper's reported scores has not been validated.
 - OpenCode max-steps prompt: copied verbatim from upstream revision `67aec2212010d67775c35e696d8b8b54902eb338` (OpenCode 1.17.11, https://github.com/anomalyco/opencode/blob/67aec2212010d67775c35e696d8b8b54902eb338/packages/core/src/session/runner/max-steps.ts), because token capture must recognize the exact text OpenCode sends at its step limit. Upstream is MIT; its license is reproduced in full in the OpenCode MIT License section below. The file header records the same source, revision and license.
+- OpenCode default system prompt: adapted from upstream revision `67aec2212010d67775c35e696d8b8b54902eb338` (OpenCode 1.17.11, https://github.com/anomalyco/opencode/blob/67aec2212010d67775c35e696d8b8b54902eb338/packages/opencode/src/session/prompt/default.txt), so that Chartography's training setting keeps the system prompt OpenCode sends by default without its answer-length cap. Upstream is MIT; its license is reproduced in full in the OpenCode MIT License section below. The config's header records the same source, revision and license, and the NVIDIA modifications.
 - pycocotools: adapted from upstream revision `8c9bcc3cf640524c4c20a9c40e89cb6a2f2fa0e9` (https://github.com/cocodataset/cocoapi/blob/8c9bcc3cf640524c4c20a9c40e89cb6a2f2fa0e9/common/maskApi.c#L204-L231), so that the verifier reads the dataset's compressed COCO masks without a compiled dependency. Upstream is BSD-2-Clause; its license is reproduced in full in the pycocotools BSD-2-Clause License section below. Both file headers record the same source, revision, license and copyright notice.
 - Molmo2: adapted from upstream revision `f3cb1085fbb97c4a4d7fdcadd77cf871bf37a88a` (https://github.com/allenai/molmo2/blob/f3cb1085fbb97c4a4d7fdcadd77cf871bf37a88a/olmo/preprocessing/point_formatter.py#L131-L179), so that answers in Molmo2's own point markup parse as that model's code parses them. Upstream is Apache-2.0, the same license as this repository, so no additional license text is required. NVIDIA modifications (whitespace after a frame delimiter, the `<tracks>` forms, overflow handling) are noted in-file. The file header records the same source, revision and license.
 - HLE with-tools blocklist: vendored, unmodified, from upstream revision `22ed3074b1e7b134bcbc09028d0ba320839b0655`. Upstream is MIT, Copyright (c) 2025 centerforaisafety. The JSON must stay byte-exact for its digest check, so it carries no notice itself; the upstream `LICENSE` at that revision is reproduced unchanged in `resources_servers/hle_web_tools/LICENSE-HLE`. The server that applies it (`resources_servers/hle_web_tools/app.py`) is NVIDIA code under Apache-2.0.
@@ -20107,11 +20204,13 @@ one at http://mozilla.org/MPL/2.0/.
 
 ---
 
-### orjson
+### meteorjson
 
-- **Version:** 3.11.9
+- **Version:** 3.13.0
 - **License:** MPL-2.0 AND (Apache-2.0 OR MIT)
-- **URL:** https://github.com/ijl/orjson
+- **URL:** https://github.com/trailofbits/meteorjson
+
+#### LICENSE-APACHE
 
 ```text
                               Apache License
@@ -20317,6 +20416,420 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
+#### LICENSE-MIT
+
+```text
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+```
+
+#### LICENSE-MPL-2.0
+
+```text
+Mozilla Public License Version 2.0
+==================================
+
+1. Definitions
+--------------
+
+1.1. "Contributor"
+    means each individual or legal entity that creates, contributes to
+    the creation of, or owns Covered Software.
+
+1.2. "Contributor Version"
+    means the combination of the Contributions of others (if any) used
+    by a Contributor and that particular Contributor's Contribution.
+
+1.3. "Contribution"
+    means Covered Software of a particular Contributor.
+
+1.4. "Covered Software"
+    means Source Code Form to which the initial Contributor has attached
+    the notice in Exhibit A, the Executable Form of such Source Code
+    Form, and Modifications of such Source Code Form, in each case
+    including portions thereof.
+
+1.5. "Incompatible With Secondary Licenses"
+    means
+
+    (a) that the initial Contributor has attached the notice described
+        in Exhibit B to the Covered Software; or
+
+    (b) that the Covered Software was made available under the terms of
+        version 1.1 or earlier of the License, but not also under the
+        terms of a Secondary License.
+
+1.6. "Executable Form"
+    means any form of the work other than Source Code Form.
+
+1.7. "Larger Work"
+    means a work that combines Covered Software with other material, in
+    a separate file or files, that is not Covered Software.
+
+1.8. "License"
+    means this document.
+
+1.9. "Licensable"
+    means having the right to grant, to the maximum extent possible,
+    whether at the time of the initial grant or subsequently, any and
+    all of the rights conveyed by this License.
+
+1.10. "Modifications"
+    means any of the following:
+
+    (a) any file in Source Code Form that results from an addition to,
+        deletion from, or modification of the contents of Covered
+        Software; or
+
+    (b) any new file in Source Code Form that contains any Covered
+        Software.
+
+1.11. "Patent Claims" of a Contributor
+    means any patent claim(s), including without limitation, method,
+    process, and apparatus claims, in any patent Licensable by such
+    Contributor that would be infringed, but for the grant of the
+    License, by the making, using, selling, offering for sale, having
+    made, import, or transfer of either its Contributions or its
+    Contributor Version.
+
+1.12. "Secondary License"
+    means either the GNU General Public License, Version 2.0, the GNU
+    Lesser General Public License, Version 2.1, the GNU Affero General
+    Public License, Version 3.0, or any later versions of those
+    licenses.
+
+1.13. "Source Code Form"
+    means the form of the work preferred for making modifications.
+
+1.14. "You" (or "Your")
+    means an individual or a legal entity exercising rights under this
+    License. For legal entities, "You" includes any entity that
+    controls, is controlled by, or is under common control with You. For
+    purposes of this definition, "control" means (a) the power, direct
+    or indirect, to cause the direction or management of such entity,
+    whether by contract or otherwise, or (b) ownership of more than
+    fifty percent (50%) of the outstanding shares or beneficial
+    ownership of such entity.
+
+2. License Grants and Conditions
+--------------------------------
+
+2.1. Grants
+
+Each Contributor hereby grants You a world-wide, royalty-free,
+non-exclusive license:
+
+(a) under intellectual property rights (other than patent or trademark)
+    Licensable by such Contributor to use, reproduce, make available,
+    modify, display, perform, distribute, and otherwise exploit its
+    Contributions, either on an unmodified basis, with Modifications, or
+    as part of a Larger Work; and
+
+(b) under Patent Claims of such Contributor to make, use, sell, offer
+    for sale, have made, import, and otherwise transfer either its
+    Contributions or its Contributor Version.
+
+2.2. Effective Date
+
+The licenses granted in Section 2.1 with respect to any Contribution
+become effective for each Contribution on the date the Contributor first
+distributes such Contribution.
+
+2.3. Limitations on Grant Scope
+
+The licenses granted in this Section 2 are the only rights granted under
+this License. No additional rights or licenses will be implied from the
+distribution or licensing of Covered Software under this License.
+Notwithstanding Section 2.1(b) above, no patent license is granted by a
+Contributor:
+
+(a) for any code that a Contributor has removed from Covered Software;
+    or
+
+(b) for infringements caused by: (i) Your and any other third party's
+    modifications of Covered Software, or (ii) the combination of its
+    Contributions with other software (except as part of its Contributor
+    Version); or
+
+(c) under Patent Claims infringed by Covered Software in the absence of
+    its Contributions.
+
+This License does not grant any rights in the trademarks, service marks,
+or logos of any Contributor (except as may be necessary to comply with
+the notice requirements in Section 3.4).
+
+2.4. Subsequent Licenses
+
+No Contributor makes additional grants as a result of Your choice to
+distribute the Covered Software under a subsequent version of this
+License (see Section 10.2) or under the terms of a Secondary License (if
+permitted under the terms of Section 3.3).
+
+2.5. Representation
+
+Each Contributor represents that the Contributor believes its
+Contributions are its original creation(s) or it has sufficient rights
+to grant the rights to its Contributions conveyed by this License.
+
+2.6. Fair Use
+
+This License is not intended to limit any rights You have under
+applicable copyright doctrines of fair use, fair dealing, or other
+equivalents.
+
+2.7. Conditions
+
+Sections 3.1, 3.2, 3.3, and 3.4 are conditions of the licenses granted
+in Section 2.1.
+
+3. Responsibilities
+-------------------
+
+3.1. Distribution of Source Form
+
+All distribution of Covered Software in Source Code Form, including any
+Modifications that You create or to which You contribute, must be under
+the terms of this License. You must inform recipients that the Source
+Code Form of the Covered Software is governed by the terms of this
+License, and how they can obtain a copy of this License. You may not
+attempt to alter or restrict the recipients' rights in the Source Code
+Form.
+
+3.2. Distribution of Executable Form
+
+If You distribute Covered Software in Executable Form then:
+
+(a) such Covered Software must also be made available in Source Code
+    Form, as described in Section 3.1, and You must inform recipients of
+    the Executable Form how they can obtain a copy of such Source Code
+    Form by reasonable means in a timely manner, at a charge no more
+    than the cost of distribution to the recipient; and
+
+(b) You may distribute such Executable Form under the terms of this
+    License, or sublicense it under different terms, provided that the
+    license for the Executable Form does not attempt to limit or alter
+    the recipients' rights in the Source Code Form under this License.
+
+3.3. Distribution of a Larger Work
+
+You may create and distribute a Larger Work under terms of Your choice,
+provided that You also comply with the requirements of this License for
+the Covered Software. If the Larger Work is a combination of Covered
+Software with a work governed by one or more Secondary Licenses, and the
+Covered Software is not Incompatible With Secondary Licenses, this
+License permits You to additionally distribute such Covered Software
+under the terms of such Secondary License(s), so that the recipient of
+the Larger Work may, at their option, further distribute the Covered
+Software under the terms of either this License or such Secondary
+License(s).
+
+3.4. Notices
+
+You may not remove or alter the substance of any license notices
+(including copyright notices, patent notices, disclaimers of warranty,
+or limitations of liability) contained within the Source Code Form of
+the Covered Software, except that You may alter any license notices to
+the extent required to remedy known factual inaccuracies.
+
+3.5. Application of Additional Terms
+
+You may choose to offer, and to charge a fee for, warranty, support,
+indemnity or liability obligations to one or more recipients of Covered
+Software. However, You may do so only on Your own behalf, and not on
+behalf of any Contributor. You must make it absolutely clear that any
+such warranty, support, indemnity, or liability obligation is offered by
+You alone, and You hereby agree to indemnify every Contributor for any
+liability incurred by such Contributor as a result of warranty, support,
+indemnity or liability terms You offer. You may include additional
+disclaimers of warranty and limitations of liability specific to any
+jurisdiction.
+
+4. Inability to Comply Due to Statute or Regulation
+---------------------------------------------------
+
+If it is impossible for You to comply with any of the terms of this
+License with respect to some or all of the Covered Software due to
+statute, judicial order, or regulation then You must: (a) comply with
+the terms of this License to the maximum extent possible; and (b)
+describe the limitations and the code they affect. Such description must
+be placed in a text file included with all distributions of the Covered
+Software under this License. Except to the extent prohibited by statute
+or regulation, such description must be sufficiently detailed for a
+recipient of ordinary skill to be able to understand it.
+
+5. Termination
+--------------
+
+5.1. The rights granted under this License will terminate automatically
+if You fail to comply with any of its terms. However, if You become
+compliant, then the rights granted under this License from a particular
+Contributor are reinstated (a) provisionally, unless and until such
+Contributor explicitly and finally terminates Your grants, and (b) on an
+ongoing basis, if such Contributor fails to notify You of the
+non-compliance by some reasonable means prior to 60 days after You have
+come back into compliance. Moreover, Your grants from a particular
+Contributor are reinstated on an ongoing basis if such Contributor
+notifies You of the non-compliance by some reasonable means, this is the
+first time You have received notice of non-compliance with this License
+from such Contributor, and You become compliant prior to 30 days after
+Your receipt of the notice.
+
+5.2. If You initiate litigation against any entity by asserting a patent
+infringement claim (excluding declaratory judgment actions,
+counter-claims, and cross-claims) alleging that a Contributor Version
+directly or indirectly infringes any patent, then the rights granted to
+You by any and all Contributors for the Covered Software under Section
+2.1 of this License shall terminate.
+
+5.3. In the event of termination under Sections 5.1 or 5.2 above, all
+end user license agreements (excluding distributors and resellers) which
+have been validly granted by You or Your distributors under this License
+prior to termination shall survive termination.
+
+************************************************************************
+*                                                                      *
+*  6. Disclaimer of Warranty                                           *
+*  -------------------------                                           *
+*                                                                      *
+*  Covered Software is provided under this License on an "as is"       *
+*  basis, without warranty of any kind, either expressed, implied, or  *
+*  statutory, including, without limitation, warranties that the       *
+*  Covered Software is free of defects, merchantable, fit for a        *
+*  particular purpose or non-infringing. The entire risk as to the     *
+*  quality and performance of the Covered Software is with You.        *
+*  Should any Covered Software prove defective in any respect, You     *
+*  (not any Contributor) assume the cost of any necessary servicing,   *
+*  repair, or correction. This disclaimer of warranty constitutes an   *
+*  essential part of this License. No use of any Covered Software is   *
+*  authorized under this License except under this disclaimer.         *
+*                                                                      *
+************************************************************************
+
+************************************************************************
+*                                                                      *
+*  7. Limitation of Liability                                          *
+*  --------------------------                                          *
+*                                                                      *
+*  Under no circumstances and under no legal theory, whether tort      *
+*  (including negligence), contract, or otherwise, shall any           *
+*  Contributor, or anyone who distributes Covered Software as          *
+*  permitted above, be liable to You for any direct, indirect,         *
+*  special, incidental, or consequential damages of any character      *
+*  including, without limitation, damages for lost profits, loss of    *
+*  goodwill, work stoppage, computer failure or malfunction, or any    *
+*  and all other commercial damages or losses, even if such party      *
+*  shall have been informed of the possibility of such damages. This   *
+*  limitation of liability shall not apply to liability for death or   *
+*  personal injury resulting from such party's negligence to the       *
+*  extent applicable law prohibits such limitation. Some               *
+*  jurisdictions do not allow the exclusion or limitation of           *
+*  incidental or consequential damages, so this exclusion and          *
+*  limitation may not apply to You.                                    *
+*                                                                      *
+************************************************************************
+
+8. Litigation
+-------------
+
+Any litigation relating to this License may be brought only in the
+courts of a jurisdiction where the defendant maintains its principal
+place of business and such litigation shall be governed by laws of that
+jurisdiction, without reference to its conflict-of-law provisions.
+Nothing in this Section shall prevent a party's ability to bring
+cross-claims or counter-claims.
+
+9. Miscellaneous
+----------------
+
+This License represents the complete agreement concerning the subject
+matter hereof. If any provision of this License is held to be
+unenforceable, such provision shall be reformed only to the extent
+necessary to make it enforceable. Any law or regulation which provides
+that the language of a contract shall be construed against the drafter
+shall not be used to construe this License against a Contributor.
+
+10. Versions of the License
+---------------------------
+
+10.1. New Versions
+
+Mozilla Foundation is the license steward. Except as provided in Section
+10.3, no one other than the license steward has the right to modify or
+publish new versions of this License. Each version will be given a
+distinguishing version number.
+
+10.2. Effect of New Versions
+
+You may distribute the Covered Software under the terms of the version
+of the License under which You originally received the Covered Software,
+or under the terms of any subsequent version published by the license
+steward.
+
+10.3. Modified Versions
+
+If you create software not governed by this License, and you want to
+create a new license for such software, you may create and use a
+modified version of this License if you rename the license and remove
+any references to the name of the license steward (except to note that
+such modified license differs from this License).
+
+10.4. Distributing Source Code Form that is Incompatible With Secondary
+Licenses
+
+If You choose to distribute Source Code Form that is Incompatible With
+Secondary Licenses under the terms of this version of the License, the
+notice described in Exhibit B of this License must be attached.
+
+Exhibit A - Source Code Form License Notice
+-------------------------------------------
+
+  This Source Code Form is subject to the terms of the Mozilla Public
+  License, v. 2.0. If a copy of the MPL was not distributed with this
+  file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+If it is not possible or desirable to put the notice in a particular
+file, then You may include the notice in a location (such as a LICENSE
+file in a relevant directory) where a recipient would be likely to look
+for such a notice.
+
+You may add additional accurate notices of copyright ownership.
+
+Exhibit B - "Incompatible With Secondary Licenses" Notice
+---------------------------------------------------------
+
+  This Source Code Form is "Incompatible With Secondary Licenses", as
+  defined by the Mozilla Public License, v. 2.0.
+```
+
+### meteorjson-orjson
+
+- **Version:** 0.1.0
+- **License:** MPL-2.0
+- **URL:** https://github.com/trailofbits/meteorjson
+
+Compatibility shim for existing `orjson` imports, provided by the meteorjson project.
+The Mozilla Public License 2.0 text is reproduced in the meteorjson section above.
 ---
 
 ### tqdm
@@ -22637,7 +23150,8 @@ copyright notices and license terms - please see the file ACKNOWLEDGEMENTS.
 
 ## OpenCode MIT License (max-steps prompt)
 
-Applies to `OPENCODE_MAX_STEPS_PROMPT` in `nemo_gym/models/token_capture/harness_notes/opencode.py`.
+Applies to `OPENCODE_MAX_STEPS_PROMPT` in `nemo_gym/models/token_capture/harness_notes/opencode.py` and to the `system_prompt` of
+`resources_servers/chartography/configs/chartography_opencode_training.yaml`.
 
 ```text
 MIT License
@@ -22722,7 +23236,7 @@ record unknown dataset licensing where an applicable license has not been establ
 | --- | --- | --- | --- |
 | [VLMEvalKit matching utilities and prompts](https://github.com/open-compass/VLMEvalKit/tree/ebac2d9bda8fa28dc426a3b2ccc8f53c886dc0c5/vlmeval) | `ebac2d9bda8fa28dc426a3b2ccc8f53c886dc0c5` | `resources_servers/opencode_multimodal_benchmarks/mcq.py`, `reporting.py`; `benchmarks/opencode_multimodal_benchmarks/data.py` | Apache-2.0; original source-file URLs are in each header |
 | [VTC-Bench evaluator subtree](https://github.com/zhuzil/VTC-Bench/blob/5e0a5533f597b0c56dae7d9705771498202ab19b/eval/eval/VLMEvalKit/vlmeval/dataset/image_vqa.py) | `5e0a5533f597b0c56dae7d9705771498202ab19b` | `resources_servers/opencode_multimodal_benchmarks/vtcbench.py` | Apache-2.0 for the VLMEvalKit evaluator subtree; no assertion about dataset licensing |
-| [ZeroBench scoring example](https://github.com/jonathan-roberts1/zerobench/blob/0debbe43deddfe54f9965a6fdfd4f70a20d8ab62/README.md#code) | `0debbe43deddfe54f9965a6fdfd4f70a20d8ab62` | `resources_servers/opencode_multimodal_benchmarks/zerobench.py` | MIT |
+| [ZeroBench scoring example](https://github.com/jonathan-roberts1/zerobench/blob/0debbe43deddfe54f9965a6fdfd4f70a20d8ab62/README.md#code) | `0debbe43deddfe54f9965a6fdfd4f70a20d8ab62` | `resources_servers/opencode_multimodal_benchmarks/zerobench.py`, `resources_servers/zerobench/app.py`, `benchmarks/zerobench/prepare.py` | MIT |
 
 Full applicable notices for confirmed sources are retained in the component
 `third-party-notices.md` files. BabyVision is outside this integration; an attribution to a
@@ -22739,3 +23253,11 @@ and modification record. The scoring behavior is unchanged.
 ## SaaS-Bench
 
 Source: https://github.com/UniPat-AI/SaaS-Bench at `48c22deb18b98c0ed78f81e7f3be82bc162de2c8`. Runtime: Apache-2.0; task data and verifiers: CC-BY-4.0. Original copyright: SaaS-Bench Authors. NVIDIA modifications are identified in each changed file; NVIDIA extensions are Apache-2.0. See [vendoring details](responses_api_agents/saas_bench_agent/benchmark/VENDORING.md).
+
+### SaaS-Bench v1.1 runtime and graders
+
+- Source: https://github.com/UniPat-AI/SaaS-Bench
+- Task/app revision: `bc95ed489aa4fc5bc74b0a227568ccd2d1a39756`
+- Derived runtime revision: `48c22deb18b98c0ed78f81e7f3be82bc162de2c8`, including `saas_bench/agent.py`
+- Runtime: Apache-2.0; tasks/graders: CC-BY-4.0, with upstream notices retained.
+- Adaptations and per-file pins: [v1.1 vendoring notes](responses_api_agents/saas_bench_agent/benchmark_v11/VENDORING.md).

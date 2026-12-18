@@ -27,6 +27,7 @@ indic_mbpp_simple_agent:
       datasets:
         - name: indic_mbpp_smoke
           type: benchmark
+          taskset: indic/mbpp:smoke
           jsonl_fpath: benchmarks/indic/mbpp/data/review-smoke.jsonl
           prepare_script: benchmarks/indic/mbpp/prepare.py
           prompt_config: benchmarks/mbpp/prompts/default.yaml
