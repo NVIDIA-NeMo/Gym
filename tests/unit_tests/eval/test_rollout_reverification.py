@@ -69,6 +69,7 @@ from nemo_gym.eval.rollout_reverification import (
     _prepare_payloads,
     _project_reverification_row,
     _recovery_rollout_predicate,
+    _recovery_sources,
     _reject_multistage_recovery_source,
     _resources_server_exposes_tools_over_mcp,
     _rollout_verify_debug_summary,
@@ -1236,8 +1237,8 @@ class TestSeedOutputWithSuccesses:
         source.write_bytes(orjson.dumps(echoed) + b"\n")
         if cached:
             out.write_bytes(source.read_bytes())
-        corrections = {}
-        _seed_output_with_successes(source, out, materialized=orjson.dumps(task), cached_sources=corrections)
+        corrections = _recovery_sources(orjson.dumps(task))
+        _seed_output_with_successes(source, out, sources=corrections)
         if cached:
             assert out.read_bytes() == source.read_bytes()
         (retained,), (route,) = _load_reverified_results(out, cached_sources=corrections)

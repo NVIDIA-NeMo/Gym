@@ -694,23 +694,21 @@ def _seed_output_with_successes(
     output_fpath: Path,
     exclude: frozenset[tuple[int, int]] = frozenset(),
     *,
-    materialized: bytes | Path | None = None,
-    cached_sources: dict[tuple[int, int], dict] | None = None,
+    sources: dict[tuple[int, int], dict] | None = None,
 ) -> set[tuple[int, int]]:
     """Copy the already-successful rollout rows into the output file so the final aggregate covers
     successes + recovered rows, and return the set of (task, rollout) keys ALREADY PRESENT in the output
     afterward. Rows whose key is in ``exclude`` (saved results that are re-verified) are not seeded.
-    Record input routes for retained cached successes in ``cached_sources`` without rewriting the cache."""
+    Routing corrections for cached rows are applied when reading the output, without rewriting the cache."""
     present: set[tuple[int, int]] = set()
     if output_fpath.exists():
         with output_fpath.open("rb") as f:
             present = {key for line in f if (key := _parse_output_line_key(line)) is not None}
     seeded = 0
     source_store = RolloutStore.read(successes_fpath, import_legacy=False)
-    source_inputs = materialized_path_for(successes_fpath)
-    if source_inputs.exists() and not isinstance(materialized, bytes):
-        materialized = source_inputs
-    sources = _recovery_sources(materialized) if materialized is not None else {}
+    if sources is None:
+        source_inputs = materialized_path_for(successes_fpath)
+        sources = _recovery_sources(source_inputs) if source_inputs.exists() else {}
     with successes_fpath.open("rb") as src, output_fpath.open("ab") as dst:
         selected = (
             (
@@ -726,14 +724,7 @@ def _seed_output_with_successes(
             row = orjson.loads(line)
             key = (row.get(TASK_INDEX_KEY_NAME), row.get(ROLLOUT_INDEX_KEY_NAME))
             if None not in key:
-                if key in present:
-                    if cached_sources is not None and key in sources:
-                        route = sources[key]
-                        if _has_recovery_route(row):
-                            route = route | {TASK_SOURCE_KEY_NAME: row.get(TASK_SOURCE_KEY_NAME)}
-                        cached_sources[key] = route
-                    continue
-                if key in exclude:
+                if key in present or key in exclude:
                     continue
                 if key in sources:
                     _restore_collected_source(row, sources[key])
@@ -1595,7 +1586,8 @@ def _load_reverified_results(
                 "output keeps every row. Re-run with resume_from_cache=false and a fresh output against the source "
                 "rollouts that produced them, or restore that rollouts file and resume again."
             )
-    # Correct old cached successes before projecting the aggregate route.
+    # Each cached grade owns its verifier. A later source settlement may refer
+    # to a different grade, so only restore bindings from the original inputs.
     if cached_sources:
         for result in results:
             key = (result[TASK_INDEX_KEY_NAME], result[ROLLOUT_INDEX_KEY_NAME])
@@ -1893,7 +1885,9 @@ def settle_rejudgments(source: Path, judged: List[Dict], binding: Dict[str, Any]
         planned.append(
             (
                 failure,
-                result
+                # The working output needs its own route marker. The Store
+                # uses the predecessor ID as evidence of a settled grade.
+                {k: v for k, v in result.items() if k != _RECOVERY_SERVER_KEY}
                 | {
                     RUN_ID_KEY: failure.get(RUN_ID_KEY),
                     ATTEMPT_INDEX_KEY_NAME: failure.get(ATTEMPT_INDEX_KEY_NAME, 0),
@@ -2116,7 +2110,7 @@ class RolloutReverificationHelper(BaseModel):
 
         materialized_inputs_jsonl_fpath = _resolve_under_cwd_or_install(config.materialized_inputs_jsonl_fpath)
         identity_sources: Tuple[Path, ...] = ()
-        cached_sources = {}
+        recovery_sources = {}
         if config.input_format == "atif":
             assert config.atif_manifest_jsonl_fpath is not None
             atif_manifest_jsonl_fpath = _resolve_under_cwd_or_install(config.atif_manifest_jsonl_fpath)
@@ -2199,11 +2193,20 @@ class RolloutReverificationHelper(BaseModel):
                 saved_results = settle_binding["saved_results"] if config.settle_into_source else set()
                 # Seed the successes and dedup so the re-verification doesn't judge successes again. A saved result
                 # that is re-verified is not seeded: its re-verified row takes its place.
+                # Use one snapshot for the actors behind fresh and retained
+                # grades. Alternate inputs select a verifier, not a new actor.
+                original_inputs = materialized_path_for(rollouts_jsonl_fpath)
+                recovery_sources = _recovery_sources(
+                    settle_binding["materialized"]
+                    if config.settle_into_source
+                    else original_inputs
+                    if original_inputs.exists()
+                    else native_inputs
+                )
                 skip_keys = _seed_output_with_successes(
                     rollouts_jsonl_fpath,
                     output_fpaths.output,
-                    materialized=settle_binding["materialized"] if config.settle_into_source else native_inputs,
-                    cached_sources=cached_sources,
+                    sources=recovery_sources,
                     exclude=frozenset(
                         (settle_binding["failures"][identity][TASK_INDEX_KEY_NAME],)
                         + (settle_binding["failures"][identity][ROLLOUT_INDEX_KEY_NAME],)
@@ -2320,9 +2323,9 @@ class RolloutReverificationHelper(BaseModel):
                 # as /verify (task_source authoritative), so it must survive into the output file.
                 if config.judge_failed_only and _RECOVERY_SERVER_KEY in result:
                     result[TASK_SOURCE_KEY_NAME] = result[_RECOVERY_SERVER_KEY]
-                    if config.settle_into_source:
-                        # The Store records the predecessor ID when it settles the result.
-                        result.pop(_RECOVERY_SERVER_KEY)
+                    key = (row[TASK_INDEX_KEY_NAME], row[ROLLOUT_INDEX_KEY_NAME])
+                    if key in recovery_sources:
+                        _restore_collected_source(result, recovery_sources[key])
                 elif TASK_SOURCE_KEY_NAME in row:
                     result[TASK_SOURCE_KEY_NAME] = row[TASK_SOURCE_KEY_NAME]
                 if SKILLS_REF_KEY_NAME in row:
@@ -2401,7 +2404,7 @@ class RolloutReverificationHelper(BaseModel):
         # Read the full main jsonl (cached + newly re-verified successes) ONCE — the source of truth,
         # reused for both the rollouts export and aggregate metrics so the file is never re-read.
         results, agg_rows = _load_reverified_results(
-            output_fpaths.output, identity_sources, cached_sources=cached_sources
+            output_fpaths.output, identity_sources, cached_sources=recovery_sources
         )
 
         if config.upload_rollouts and get_exporters():  # pragma: no cover

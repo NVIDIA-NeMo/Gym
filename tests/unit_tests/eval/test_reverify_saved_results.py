@@ -493,6 +493,36 @@ async def test_rejudgment_keeps_superseded_grade_only_in_prior_observations(tmp_
     assert {k: saved[REJUDGED_OBSERVATIONS_KEY][k] for k in archived} == archived
 
 
+async def test_settlement_archives_unparsed_grading_metadata_when_the_new_verifier_omits_it(tmp_path, verifier):
+    archived = {
+        "grading_status": "judge_unparsed",
+        "judge_evaluations": [{"verdict_label": None, "shared_call_id": "old-call"}],
+        "rubric_score": 0.0,
+        "failure_outcome_action": "mask",
+        "failure_outcome_attribution": "judge",
+    }
+    source = _run(
+        tmp_path,
+        [
+            ungraded()
+            | archived
+            | {
+                "failure_kind": "judge_unparseable",
+                "reward": 0.0,
+                "mask_sample": True,
+                "evaluation_completed": False,
+            }
+        ],
+    )
+    verifier["grade"] = lambda row: {"response": row["response"], "reward": 1.0, "correctness": True}
+    assert await rejudge_saved_judge_failures({"output_jsonl_fpath": str(source)}, source) == 1
+    (saved,) = _selected(source)[0].values()
+    assert saved["reward"] == 1.0 and not saved.get("mask_sample")
+    assert archived.keys().isdisjoint(saved)
+    assert {k: saved["_ng_rejudged_failure_observations"][k] for k in archived} == archived
+    assert due_judge_failures(source) == []
+
+
 @pytest.mark.parametrize("initial", ["judge_unparsed", "judge_failed"])
 @pytest.mark.parametrize("structured", [False, True], ids=["line", "json"])
 async def test_rejudged_abstention_stops_retries_on_the_saved_attempt(tmp_path, verifier, initial, structured):
@@ -669,7 +699,7 @@ async def test_seeded_aggregation_keeps_collected_and_regraded_answers_together(
     assert exported[0]["agent/mean"] == 0.5
 
 
-@pytest.mark.parametrize("mode", ["fresh", "resume", "append", "in-place"])
+@pytest.mark.parametrize("mode", ["fresh", "resume", "append", "in-place", "unstamped"])
 async def test_plain_file_recovery_ignores_nested_source_for_retained_successes(tmp_path, verifier, monkeypatch, mode):
     import nemo_gym.eval.rollout_reverification as reverify
     from nemo_gym.rollouts.rollout_records import materialized_path_for
@@ -679,14 +709,20 @@ async def test_plain_file_recovery_ignores_nested_source_for_retained_successes(
     source = tmp_path / "rollouts.jsonl"
     agent = {"agent_ref": {"name": "agent"}}
     task = agent | {"task_input": {"task_data": {"task_source": "math"}}}
+    if mode == "unstamped":
+        task = agent | {"task_source": "semantic"}
     inputs.write_bytes(b"".join(orjson.dumps(ident(i, **task)) + b"\n" for i in range(2)))
-    if mode == "in-place":
+    if mode in ("in-place", "unstamped"):
         # Reroute just the failed answer. The retained success also has an old failure sidecar.
         output = source
         materialized_path_for(source).write_bytes(inputs.read_bytes())
-        inputs.write_bytes(b"".join(orjson.dumps(ident(i, task_source="math", **task)) + b"\n" for i in range(2)))
+        alternate = task | {"agent_ref": {"name": "other"}}
+        alternate = {"task_source": "semantic"} if mode == "unstamped" else alternate | {"task_source": "math"}
+        inputs.write_bytes(b"".join(orjson.dumps(ident(i, **alternate)) + b"\n" for i in range(2)))
     recorded = agent | {"_ng_environment_server": "semantic_env", "task_source": "math", "response": ANSWER}
-    success = orjson.dumps(ident(0, reward=1.0, **recorded)) + b"\n"
+    if mode == "unstamped":
+        recorded = task | {"response": ANSWER}
+    success = orjson.dumps(ident(1 if output == source else 0, reward=1.0, **recorded)) + b"\n"
     source.write_bytes(success)
     if mode in ("append", "resume"):
         output.write_bytes(success)
@@ -722,17 +758,24 @@ async def test_plain_file_recovery_ignores_nested_source_for_retained_successes(
         output_jsonl_fpath=str(output),
         judge_failed_only=True,
         resume_from_cache=mode == "resume",
-        append=mode in ("append", "in-place"),
+        append=mode == "append" or output == source,
         disable_aggregation=False,
         upload_rollouts=False,
     )
-    if mode == "in-place":
+    if mode in ("in-place", "unstamped"):
         for _ in range(2):
             aggregates.clear()
             await reverify.RolloutReverificationHelper().run_from_config(config)
-            assert verifier["posted"] == [("math", "/verify")]
-            assert sorted(aggregates) == [("math", [0.0]), ("semantic", [1.0])]
+            if mode == "unstamped":
+                assert verifier["posted"] == [("semantic", "/verify")]
+                assert aggregates == [("semantic", [0.0, 1.0])]
+            else:
+                assert verifier["posted"] == [("math", "/verify")]
+                assert sorted(aggregates) == [("math", [0.0]), ("semantic", [1.0])]
             assert len(source.read_bytes().splitlines()) == 2
+            assert all(
+                orjson.loads(line)["agent_ref"] == agent["agent_ref"] for line in source.read_bytes().splitlines()
+            )
     else:
         await reverify.RolloutReverificationHelper().run_from_config(config)
         assert verifier["posted"] == [("semantic", "/verify")]
@@ -741,12 +784,22 @@ async def test_plain_file_recovery_ignores_nested_source_for_retained_successes(
 
 
 @pytest.mark.parametrize("alternate_mode", ["stateless", "unsupported"])
-async def test_manual_settlement_probes_and_dispatches_the_same_input_snapshot(tmp_path, verifier, alternate_mode):
+@pytest.mark.parametrize("new_agent", [None, {"name": "other"}])
+async def test_manual_settlement_probes_and_dispatches_the_same_input_snapshot(
+    tmp_path, verifier, alternate_mode, new_agent
+):
     import nemo_gym.eval.rollout_reverification as reverify
     from nemo_gym.rollouts.rollout_records import materialized_path_for
 
     output = _run(
-        tmp_path, [verify_transport_masked()], task_fields={"task_source": "original", "_ng_rollout_id": "custom"}
+        tmp_path,
+        [verify_transport_masked()],
+        task_fields={
+            "task_input": {"task_data": {}},
+            "task_id": {"taskset": "qb", "task_id": "one"},
+            "task_source": "original",
+            "_ng_rollout_id": "custom",
+        },
     )
     # BaseRunRequest excludes the capture ID from replies.
     verifier["grade"] = lambda row: {k: v for k, v in row.items() if k != "_ng_rollout_id"} | {"reward": 1.0}
@@ -756,7 +809,12 @@ async def test_manual_settlement_probes_and_dispatches_the_same_input_snapshot(t
     shards.write_text("{}")
     original = orjson.loads(materialized_path_for(output).read_bytes())
     alternate = tmp_path / "alternate.jsonl"
-    alternate.write_bytes(orjson.dumps(original | {"task_source": "alternate"}) + b"\n")
+    replacement = original | {"task_source": "alternate"}
+    if new_agent is None:
+        replacement.pop("agent_ref")
+    else:
+        replacement["agent_ref"] = new_agent
+    alternate.write_bytes(orjson.dumps(replacement) + b"\n")
     client = reverify.setup_server_client()
     client.global_config_dict.update({name: {"resources_servers": {"test": {}}} for name in ("alternate", "original")})
     probed = []
@@ -785,10 +843,15 @@ async def test_manual_settlement_probes_and_dispatches_the_same_input_snapshot(t
     assert shards.exists() is (alternate_mode == "unsupported")
     assert verifier["posted"] == ([("alternate", "/verify")] if alternate_mode == "stateless" else [])
     if alternate_mode == "stateless":
-        assert _selected(output)[0]["custom"]["task_source"] == "alternate"
+        for saved in (_selected(output)[0]["custom"], orjson.loads((tmp_path / "rejudged.jsonl").read_bytes())):
+            assert saved["task_source"] == "alternate"
+            assert saved["agent_ref"] == original["agent_ref"]
 
 
-async def test_append_skips_existing_saved_result_after_verifier_becomes_available(tmp_path, verifier):
+@pytest.mark.parametrize("masked", [False, True])
+async def test_append_skips_existing_saved_result_after_verifier_becomes_available(
+    tmp_path, verifier, monkeypatch, masked
+):
     import nemo_gym.eval.rollout_reverification as reverify
     from nemo_gym.rollouts.rollout_records import materialized_path_for
 
@@ -812,12 +875,39 @@ async def test_append_skips_existing_saved_result_after_verifier_becomes_availab
     await reverify.RolloutReverificationHelper().run_from_config(config)
     seeded = target.read_bytes()
     assert orjson.loads(seeded)["reward"] == 1.0
-    verifier.update(mode="stateless", grade=lambda row: row | {"reward": 0.0})
+    grade = {"reward": 0.0}
+    if masked:
+        grade.update(mask_sample=True, evaluation_completed=False, failure_kind="judge_unparseable")
+    verifier.update(mode="stateless", grade=lambda row: row | grade)
     await reverify.RolloutReverificationHelper().run_from_config(config)
     assert verifier["posted"] == []
     assert target.read_bytes() == seeded
     assert len(due_judge_failures(source)) == 1
     assert _selected(source)[1].manifest.pending_rejudge == {}
+
+    # A separate output can settle a new grade. Its verifier doesn't own
+    # the original reward cached in target.
+    fresh = tmp_path / "fresh.jsonl"
+    await reverify.RolloutReverificationHelper().run_from_config(
+        config.model_copy(update={"output_jsonl_fpath": str(fresh)})
+    )
+    assert verifier["posted"] == [("alternate", "/verify")]
+    assert orjson.loads(fresh.read_bytes())["_ng_reverification_server"] == "alternate"
+    assert bool(due_judge_failures(source)) is masked
+    calls = []
+
+    async def aggregate(*, server_name, url_path, json, **kwargs):
+        assert url_path == "/aggregate_metrics"
+        calls.append((server_name, [r["reward"] for r in json.model_dump()["verify_responses"]]))
+        return MagicMock(verified={"agent_metrics": {}, "key_metrics": {}})
+
+    reverify.setup_server_client().post = aggregate
+    monkeypatch.setattr(reverify, "export_metrics", Mock())
+    for path in (target, fresh):
+        await reverify.RolloutReverificationHelper().run_from_config(
+            config.model_copy(update={"output_jsonl_fpath": str(path), "disable_aggregation": False})
+        )
+    assert calls == [("rs", [1.0]), ("alternate", [0.0])]
 
 
 async def test_typed_settlement_does_not_carry_an_echoed_agent_into_the_next_pass(tmp_path, verifier):

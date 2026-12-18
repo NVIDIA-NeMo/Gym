@@ -200,9 +200,11 @@ Previously settled answers keep the route that produced their grade. This applie
 to managed runs and plain JSONL recovery, including resumed or appended outputs.
 When supplying alternate inputs for plain JSONL recovery, keep the original
 `<stem>_materialized_inputs.jsonl` beside the source. Otherwise Gym uses the supplied
-inputs for retained successes too. New plain regrades record the serving verifier
-in `_ng_reverification_server`. Regenerate older in-place outputs from the original
-run if they mixed verifiers without recording the route.
+inputs for retained successes too. The original agent identifies who acted even
+when alternate inputs select a different verifier. New recovery outputs record
+the serving verifier in `_ng_reverification_server`. Reusing an output keeps its
+own grades and routes, even if a different output later updates the source.
+Regenerate older mixed-verifier outputs missing that marker from the original run.
 
 If you regrade a subset with a different resources server, keep aggregation enabled
 in `gym eval reverify` to see separate `<agent>/<resources server>` metric prefixes.
