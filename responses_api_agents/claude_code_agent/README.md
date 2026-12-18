@@ -103,14 +103,14 @@ claude_code_agent:
         name: my_verifier
       concurrency: 32
       model: claude-sonnet-4-6
-      anthropic_api_key: ${anthropic_api_key}
+      anthropic_api_key: ${oc.select:anthropic_api_key,""}
       anthropic_base_url: null
       max_turns: 30
       timeout: 300
       system_prompt: null
       allowed_tools: null
       disallowed_tools: null
-      claude_code_version: null
+      claude_code_version: "2.1.312"
       thinking: null
       max_thinking_tokens: null
       fold_thinking: null
@@ -121,14 +121,14 @@ claude_code_agent:
 
 - `concurrency`: max simultaneous `run()` calls
 - `model`: model name. Full names like `Qwen/Qwen3-4B-Instruct-2507` are kept as-is for local endpoints; the provider prefix is stripped only when `anthropic_base_url` is not set
-- `anthropic_api_key`: Anthropic API key, or any non-empty string for local endpoints
+- `anthropic_api_key`: unused with `model_server`. Otherwise the Anthropic API key, or the token your `anthropic_base_url` endpoint requires (leave empty for an endpoint without auth). Read from the top-level `anthropic_api_key` when set, otherwise empty. With neither `model_server` nor `anthropic_base_url` the CLI calls the Anthropic API directly, so an empty key is refused at seed and on `/run`
 - `anthropic_base_url`: if set, used as `ANTHROPIC_BASE_URL`. Leave null for the real Anthropic API
 - `max_turns`: passed to `--max-turns`. Set to `null` to omit the flag entirely (unlimited turns)
 - `timeout`: per-request wall-clock seconds. On timeout the CLI is killed and the transcript streamed so far is returned
 - `system_prompt`: appended to Claude Code's built-in system prompt via `--append-system-prompt`. The data's system message (if any) is also appended after this.
 - `allowed_tools`: passed to `--allowedTools` (e.g. `"Bash,Read"`)
 - `disallowed_tools`: passed to `--disallowedTools`
-- `claude_code_version`: npm version to pin on auto-install (null means latest)
+- `claude_code_version`: Claude Code version. Sandbox sessions require it and download this exact native release; the shipped config pins the tested version, 2.1.312. Locally it pins the npm auto-install, which runs only when no `claude` is on PATH (`null` installs the latest)
 - `thinking`: passed to `--thinking` (`disabled`, `adaptive`, or `enabled`)
 - `max_thinking_tokens`: passed to `--max-thinking-tokens` to cap thinking token usage
 - `fold_thinking`: whether thinking is folded into the assistant message text as `<think>...</think>`. `null` (default) folds it unless training-token capture is on. `false` returns the capture-style transcript without capture: thinking as separate `reasoning` items, so the final message holds only the answer (useful when a judge grades the final message). `true` is rejected under capture
@@ -270,7 +270,7 @@ new session. Unseeded requests retain the existing local behavior.
 For an agent-owned sandbox, add these fields to the agent config:
 
 ```yaml
-claude_code_version: "2.1.108"
+claude_code_version: "2.1.312"
 sandbox_provider: sandbox  # top-level provider config, shared with other harnesses
 sandbox_config:
   image: ubuntu:24.04
@@ -468,8 +468,9 @@ container runs it, for benchmarks that grade such a harness.
   claude-code agent pipes it, instead of as an argument. It then never appears on a command line that an
   agent's `pkill -f <word from its task>` could match.
 - `reasoning_effort`: passed to `--effort` (`low`, `medium`, `high`, `xhigh` or `max`), as Harbor passes
-  its reasoning effort. Claude Code states the effort in each model request. A Gym model server passes it on
-  to its backend only with `forward_anthropic_reasoning_effort: true`, and drops it otherwise.
+  its reasoning effort. Gym forwards an explicit request effort when `forward_anthropic_reasoning_effort`
+  is true or the call carries a training row effort. A row effort of `"none"` selects `--thinking disabled`
+  and omits `--effort`.
 - `max_output_tokens`: the per-call output cap, as `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (null keeps the CLI's
   default).
 - `extra_env`: further client environment, e.g. `{API_TIMEOUT_MS: "3600000", CLAUDE_CODE_AUTO_COMPACT_WINDOW:

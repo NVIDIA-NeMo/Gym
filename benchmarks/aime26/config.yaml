@@ -15,6 +15,7 @@ aime26_math_with_judge_simple_agent:
       datasets:
       - name: aime26
         type: benchmark
+        taskset: aime26
         jsonl_fpath: benchmarks/aime26/data/aime26_benchmark.jsonl
         prompt_config: benchmarks/prompts/generic/math.yaml
         prepare_script: benchmarks/aime26/prepare.py

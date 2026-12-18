@@ -35,9 +35,16 @@ if TYPE_CHECKING:
         DIGEST_KEY,
         content_hash,
         context_digest,
+        dockerignore,
         is_ignored,
     )
-    from nemo_gym.data.tasks.harbor.dockerfile import DEFAULT_SHELL, RECORD_VERSION, OverlayRun, OverlayWorkdir
+    from nemo_gym.data.tasks.harbor.dockerfile import (
+        DEFAULT_SHELL,
+        RECORD_VERSION,
+        OverlayCopy,
+        OverlayRun,
+        OverlayWorkdir,
+    )
     from nemo_gym.data.tasks.harbor.errors import HarborTaskError
     from nemo_gym.data.tasks.harbor.image_configs import (
         check_task_compose_fields,
@@ -109,6 +116,7 @@ _PUBLIC_API = {
     "ImageConfigError": "registry",
     "MAIN_SERVICE": "records",
     "ORACLE_AGENT": "prepare",
+    "OverlayCopy": "dockerfile",
     "OverlayRun": "dockerfile",
     "OverlayWorkdir": "dockerfile",
     "RECORD_VERSION": "dockerfile",
@@ -129,6 +137,7 @@ _PUBLIC_API = {
     "content_hash": "digest",
     "context_digest": "digest",
     "discover_tasks": "task",
+    "dockerignore": "digest",
     "is_ignored": "digest",
     "load_compose_document": "image_configs",
     "load_task": "task",

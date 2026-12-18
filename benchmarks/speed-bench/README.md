@@ -26,8 +26,8 @@ The default Hugging Face source is `nvidia/SPEED-Bench` in v1.1. Override it for
 
 ```bash
 gym eval prepare \
-    --benchmark speed-bench/config_qualitative \
-    --benchmark speed-bench/config_throughput_32k \
+    --benchmark speed-bench/qualitative \
+    --benchmark speed-bench/throughput_32k \
     +prepare_script_args.dataset_repo=<org>/<private-SPEED-Bench-repo>
 ```
 
@@ -94,7 +94,7 @@ Two common speculative-decoding configurations:
 # Prepare benchmark data (downloads the upstream HF dataset
 # nvidia/SPEED-Bench plus the 14 source datasets it interpolates from).
 # Run on a host that has internet access — see prepare.py for details.
-gym eval prepare --benchmark speed-bench/config_qualitative
+gym eval prepare --benchmark speed-bench/qualitative
 
 # Running servers — uses the local_vllm_model demo config that bakes
 # ngram speculative decoding into vllm_serve_kwargs.speculative_config.
@@ -102,7 +102,7 @@ gym eval prepare --benchmark speed-bench/config_qualitative
 # config with `speculative_config:`. The shared overlay enables response metrics.
 gym env start \
     --model-type local_vllm_model/Qwen/Qwen3-30B-A3B-Instruct-2507-ngram-specdec \
-    --benchmark speed-bench/config_qualitative \
+    --benchmark speed-bench/qualitative \
     --config benchmarks/speed-bench/configs/local_vllm_metrics.yaml \
     +policy_model._inherit_from=Qwen3-30B-A3B-Instruct-2507-ngram-specdec \
     ++policy_model.responses_api_models.local_vllm_model.vllm_serve_kwargs.tensor_parallel_size=4 \

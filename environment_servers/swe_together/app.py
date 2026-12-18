@@ -58,6 +58,7 @@ from nemo_gym.config import (
     get_first_server_config_dict,
 )
 from nemo_gym.core import (
+    AGENT_TIMEOUT,
     JUDGE_FAILED,
     PROVIDER_OOM_KILLED,
     EvaluationExclusion,
@@ -91,6 +92,9 @@ from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint, monotonic_timeout
 
 LOGGER = logging.getLogger(__name__)
 
+# An agent can see its time limit a moment before the deadline it was given, for example when a timer fires early.
+_TIME_LIMIT_SEEN_EARLY_SECONDS = 0.1
+
 
 class SWETConfig(BaseEnvironmentServerConfig):
     """Models, pinned assets and budgets for one benchmark implementation."""
@@ -120,6 +124,9 @@ class SWETConfig(BaseEnvironmentServerConfig):
     interaction_timeout_seconds: float = Field(default=4800, gt=0, allow_inf_nan=False)
     grading_timeout_seconds: float = Field(default=1800, gt=0, allow_inf_nan=False)
     cleanup_timeout_seconds: float = Field(default=300, gt=0, allow_inf_nan=False)
+    # The time kept, before the interaction deadline, for the candidate's reply to an activation that it stops at its
+    # own time limit. 0 gives the candidate the whole remaining budget, and the deadline close then ends the run.
+    activation_reply_reserve_seconds: float = Field(default=60, ge=0, allow_inf_nan=False)
 
 
 def memory_mib(value: str) -> int:
@@ -177,6 +184,8 @@ class Episode:
     runtime: RuntimeProvisioner | None = None
     interaction_started: float | None = None
     interaction_deadline: float | None = None
+    # Whether the interaction budget, not the activation timeout, set the current activation's time limit.
+    budget_set_time_limit: bool = False
     cleanup_receipts: dict = field(default_factory=dict)
     dependency_token: str = field(default_factory=lambda: uuid4().hex + uuid4().hex)
     dependency_access: DependencyAccess | None = None
@@ -347,6 +356,17 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
                 turn_deadline = min(monotonic() + self.config.activation_timeout_seconds, state.interaction_deadline)
                 activation_attempted = True
                 started = monotonic()
+                # The candidate stops itself before the interaction deadline, so that its own reply, with its output,
+                # usage and the agent outcome that names its time limit, arrives before the deadline close. It keeps
+                # at least half of what is left of the budget, so an activation that starts late still runs.
+                candidate_deadline = min(
+                    turn_deadline,
+                    max(
+                        state.interaction_deadline - self.config.activation_reply_reserve_seconds,
+                        (started + state.interaction_deadline) / 2,
+                    ),
+                )
+                state.budget_set_time_limit = candidate_deadline < turn_deadline
                 collection_deadline = min(
                     turn_deadline + self.config.cleanup_timeout_seconds, state.interaction_deadline
                 )
@@ -357,7 +377,9 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
                             self._activation_path(request),
                             json=next_input.model_copy(
                                 update={
-                                    "metadata": {"agent_timeout_sec": str(max(0.001, turn_deadline - monotonic()))},
+                                    "metadata": {
+                                        "agent_timeout_sec": str(max(0.001, candidate_deadline - monotonic()))
+                                    },
                                 }
                             ),
                             headers={AGENT_ACTIVATION_HEADER: str(activation_id)},
@@ -666,7 +688,18 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
         if turn >= self.config.max_resumes:
             return UserTurn(activation_id=activation.activation_id, kind="stop", stop_reason="max_resumes")
         remaining = self._remaining_interaction_seconds(state)
-        if remaining <= 0:
+        # A candidate that stopped at its time limit inside the reply reserve was given what was left of the budget.
+        # Its agent outcome names that limit; the invocation's stop reason can name another error of the same run.
+        # When the budget set that limit, a stop the candidate saw a moment early still falls to the budget; a stop
+        # at the activation timeout keeps the exact boundary.
+        outcome = reported_agent_outcome(activation.response)
+        reserve = self.config.activation_reply_reserve_seconds
+        if state.budget_set_time_limit:
+            reserve += _TIME_LIMIT_SEEN_EARLY_SECONDS
+        budget_ended_activation = (
+            outcome is not None and outcome.failure_kind == AGENT_TIMEOUT and remaining <= reserve
+        )
+        if remaining <= 0 or budget_ended_activation:
             return UserTurn(
                 activation_id=activation.activation_id, kind="stop", stop_reason="session_budget_exhausted"
             )

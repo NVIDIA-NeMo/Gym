@@ -76,6 +76,7 @@ from nemo_gym.core import (
     observe_scored_despite_failure,
     rebuild_failure,
     restore_saved_failure_report,
+    task_model_call_sampling,
     with_saved_failure_report,
 )
 from nemo_gym.core.failure_kinds import PROVIDER_CREDENTIALS_REJECTED
@@ -261,6 +262,14 @@ class SingleAgentTurnEnvironmentServerConfig(AttemptSandboxEnvironmentServerConf
             "observation alone, as one user message, for a resources server that builds the episode's whole prompt at "
             "the seed while its rows carry an input of their own. The resources seed and /verify receive the row's "
             "input either way, and so does the agent when the seed returns no observation."
+        ),
+    )
+    use_task_model_call_sampling: bool = Field(
+        default=False,
+        description=(
+            "When the episode carries model sampling, apply the task's max_output_tokens to each trained model call "
+            "and read its template effort from metadata.chat_template_kwargs.reasoning_effort. The activation "
+            "keeps its other controls. The original task is still used for verification."
         ),
     )
     max_episode_steps: PositiveInt | None = Field(
@@ -528,9 +537,10 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
 
     def _check_mcp_server_names(self) -> None:
         """Refuse a pairing that grants two MCP endpoints listed under one name: every harness names a tool after
-        the endpoint that serves it (Pi ``mcp__<name>__<tool>``, OpenCode ``<name>_<tool>``), so the two endpoints'
-        tools would collide. Each endpoint lists itself under its ``mcp_server_name``, else its server's name.
-        Names that collide only in one harness's naming are that harness's agent's to refuse."""
+        the endpoint that serves it (Pi and OpenCode ``<name>_<tool>``, mini-SWE ``mcp__<name>__<tool>``), so the
+        two endpoints' tools would collide. Each endpoint lists itself under its ``mcp_server_name``, else its
+        server's name. Names that collide only in one harness's naming are left to that harness's agent: the
+        OpenCode and Pi agents refuse them, and not every agent checks yet."""
         granted = [self.config.resources_server.name] if "mcp" in self.config.resources_tool_transports else []
         granted += self.tool_server_names
         listed: dict[str, str] = {}
@@ -901,16 +911,6 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 self._check_tool_sidecar_agent()
             except ToolSidecarGrantError as error:
                 raise self._attempt_sandbox_refusal(str(error)) from error
-        if (
-            self.starts_attempt_sandboxes or seed.sandbox_access is not None
-        ) and self._bound_agent_type() == "nooa_agent":
-            agent_config = get_first_server_config_dict(
-                self.server_client.global_config_dict, self.config.agent_server.name
-            )
-            if agent_config.get("nooa", {}).get("execution_mode", "embedded") == "embedded":
-                raise self._attempt_sandbox_refusal(
-                    "Embedded NOOA cannot borrow a sandbox. Set nooa.execution_mode to sandboxed."
-                )
         # A model-only verifier pairing opens no tool sessions. Sandboxed agents can receive grants.
         tool_accesses = (
             []
@@ -1210,6 +1210,14 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
 
     async def _invoke_agent(self, request: SingleAgentTurnRequest, handles: "SessionHandles") -> NeMoGymResponse:
         params = request.task.task_input.responses_create_params
+        if self.config.use_task_model_call_sampling and request.model_sampling is not None:
+            try:
+                params, sampling = task_model_call_sampling(params, request.model_sampling)
+            except (TypeError, ValueError) as error:
+                raise self._failure(
+                    stage="agent", failure_reason=f"Invalid per-call task sampling: {error}", terminal=True
+                ) from error
+            request = request.model_copy(update={"model_sampling": sampling})
         if handles.observation:
             input_items = [] if self.config.seed_observation == "replace_input" else params.input
             if isinstance(input_items, str):

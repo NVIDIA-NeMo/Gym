@@ -45,6 +45,8 @@ if TYPE_CHECKING:
     from nemo_gym.config.global_config import (
         AGENT_REF_KEY_NAME,
         AGENT_SESSION_AGENT_TYPES,
+        ALLOWED_AGENTS_KEY_NAME,
+        ALLOWED_MODEL_TYPES_KEY_NAME,
         ATTEMPT_INDEX_KEY_NAME,
         CACHE_DIR_KEY_NAME,
         DISALLOWED_PORTS_KEY_NAME,
@@ -87,6 +89,8 @@ if TYPE_CHECKING:
 _PUBLIC_API = {
     "AGENT_REF_KEY_NAME": "global_config",
     "AGENT_SESSION_AGENT_TYPES": "global_config",
+    "ALLOWED_AGENTS_KEY_NAME": "global_config",
+    "ALLOWED_MODEL_TYPES_KEY_NAME": "global_config",
     "ATTEMPT_INDEX_KEY_NAME": "global_config",
     "AgentServerRef": "config_types",
     "AggregateMetrics": "config_types",
