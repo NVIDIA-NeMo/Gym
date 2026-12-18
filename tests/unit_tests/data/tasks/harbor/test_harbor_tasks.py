@@ -633,14 +633,18 @@ class TestLoadTask:
         [
             ("*.pyc\n__pycache__/\n", ["m.pyc", "__pycache__/x"], ["a/m.pyc", "a/__pycache__/x"]),
             ("**/.git\n# note\n\n", [".git/config", "a/.git"], ["a/git"]),
-            ("*\n!input/\n!input/**\n", ["notes.txt", ".dockerignore"], ["input", "input/a/b.csv"]),
+            ("*\n!input/\n!input/**\n", ["notes.txt"], ["input", "input/a/b.csv"]),
             ("docs\n!docs/keep.txt\n", ["docs/x.txt", "docs"], ["docs/keep.txt", "documents"]),
             ("/data/?.csv\n", ["data/a.csv"], ["data/ab.csv", "x/data/a.csv"]),
         ],
     )
     def test_dockerignore_reads_patterns_as_docker_does(self, tmp_path, lines, left_out, kept):
-        """Patterns are anchored at the context root, `*` stays in one part, `**` spans parts, a folder's match
-        covers what is under it, and the last matching line wins."""
+        """Docker's rules, through its SDK: patterns are anchored at the context root, `*` stays in one part, `**`
+        spans parts, a folder's match covers what is under it, and the last matching line wins."""
+        for path in left_out + kept:
+            if path != ".dockerignore" and not any(other.startswith(path + "/") for other in left_out + kept):
+                (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+                (tmp_path / path).write_text("x")
         (tmp_path / ".dockerignore").write_text(lines)
         ignored = dockerignore(tmp_path)
         assert [ignored(path) for path in left_out + kept] == [True] * len(left_out) + [False] * len(kept)
