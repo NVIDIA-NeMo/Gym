@@ -351,17 +351,21 @@ def _agent_to_rs_mapping_from_agent_blocks(
     return mapping
 
 
+def _configured_resources_server_names(global_config_dict: Union[Dict[str, Any], "DictConfig"]) -> List[str]:
+    return [
+        str(name)
+        for name, block in global_config_dict.items()
+        if isinstance(block, (dict, DictConfig)) and "resources_servers" in block
+    ]
+
+
 def _agent_to_rs_mapping_from_resources_only_config(
     global_config_dict: Union[Dict[str, Any], "DictConfig"],
 ) -> Dict[str, str]:
     # The rollout rows still carry agent names that were never started, so fall back to the
     # single resources server for EVERY requested key — loudly, since this also absorbs typos
     # and stale agent names that would otherwise be routing errors.
-    resources_server_names = [
-        str(name)
-        for name, block in global_config_dict.items()
-        if isinstance(block, (dict, DictConfig)) and "resources_servers" in block
-    ]
+    resources_server_names = _configured_resources_server_names(global_config_dict)
     if len(resources_server_names) == 1:
         only = resources_server_names[0]
         warnings.warn(
@@ -1229,7 +1233,11 @@ async def _guard_reverify_mode(config: RolloutReverificationConfig) -> Optional[
         return None
     server_client = setup_server_client()
     agent_to_rs = _build_agent_to_resources_server_mapping(server_client.global_config_dict)
-    non_stateless_rs = await _check_reverify_mode(server_client, agent_to_rs)
+    # An explicit task_source or a collected environment can select a server
+    # without any agent edge. Check those destinations before touching output.
+    servers = set(_get_rs_names(agent_to_rs))
+    servers.update(_configured_resources_server_names(server_client.global_config_dict))
+    non_stateless_rs = await _check_reverify_mode(server_client, {name: name for name in servers})
     if not non_stateless_rs:
         return None
     if not config.force:

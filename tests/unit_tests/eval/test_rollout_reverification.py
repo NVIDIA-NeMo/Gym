@@ -2895,6 +2895,38 @@ class TestGuardReverifyMode:
         assert "rs_a" in result
         assert "unsafe_" in result
 
+    async def test_full_replay_checks_materialized_route_without_an_agent_binding(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        config = {
+            "agent": {"responses_api_agents": {"agent": {"resources_server": {"name": "semantic"}}}},
+            "semantic": {"resources_servers": {"stem_judge": {}}},
+            "comparison": {"resources_servers": {"genrm_compare": {}}},
+        }
+        client = MagicMock(global_config_dict=config)
+        client.get = AsyncMock(side_effect=lambda server_name, url_path: server_name)
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.setup_server_client", lambda: client)
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.raise_for_status", AsyncMock())
+        monkeypatch.setattr(
+            "nemo_gym.eval.rollout_reverification.get_response_json",
+            AsyncMock(side_effect=lambda name: "unsupported" if name == "comparison" else "stateless"),
+        )
+        payload = build_reverification_payload(
+            input_row={"task_source": "comparison", "task_input": {"task_data": {"task_source": "semantic"}}},
+            saved_row={"response": {}, "agent_ref": {"name": "agent"}},
+        )
+        assert _rs_for_row(payload, {"agent": "semantic"}, config) == "comparison"
+
+        output = tmp_path / "out.jsonl"
+        output.write_text("keep this output")
+        replay = self._make_config(tmp_path)
+        replay.overwrite = True
+        with pytest.raises(ConfigError, match="comparison"):
+            await RolloutReverificationHelper().run_from_config(replay)
+        assert output.read_text() == "keep this output"
+        warning = await _guard_reverify_mode(self._make_config(tmp_path, force=True))
+        assert warning and "comparison" in warning and "unsafe_" in warning
+
     async def test_every_rs_in_config_is_checked_not_just_a_payload_subset(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
@@ -2916,7 +2948,7 @@ class TestGuardReverifyMode:
 
         await _guard_reverify_mode(self._make_config(tmp_path))
 
-        assert captured == [{"agent_a": "rs_a", "agent_b": "rs_b"}]
+        assert len(captured) == 1 and set(captured[0].values()) == {"rs_a", "rs_b"}
 
 
 class TestRolloutReverificationRunFromConfig:
