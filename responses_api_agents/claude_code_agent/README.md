@@ -299,8 +299,9 @@ removes its private state and retains the shared runtime for subsequent sessions
 Host downloads use the current user's owned, mode-0700
 `~/.cache/nemo_gym/claude` directory and are checked against the release manifest's
 SHA-256. Verified file identities are memoized in each worker; edits or replacements
-trigger verification again. Transfers stream from the compressed cache with at
-most four 1 MiB pieces staged or uploading per worker, shared across sessions.
+trigger verification again. Transfers stream from the compressed cache in 1 MiB
+pieces: at most four upload into one sandbox at once, and at most 64 are staged or
+uploading per worker, across its sessions.
 For an independently trusted checksum, set
 `sandbox_executable_sha256`. An offline Gym host can supply
 `sandbox_local_executable_path` pointing to a matching Linux binary on the host;

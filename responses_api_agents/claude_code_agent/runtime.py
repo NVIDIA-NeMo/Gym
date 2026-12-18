@@ -25,7 +25,12 @@ CACHE_DIR = Path.home() / ".cache" / "nemo_gym" / "claude"
 _CACHE_LOCKS: dict[Path, asyncio.Lock] = {}
 _HASH_LOCKS: dict[Path, asyncio.Lock] = {}
 _VERIFIED: dict[Path, tuple[tuple[int, ...], str]] = {}
-_UPLOAD_SLOTS = asyncio.Semaphore(4)
+# Pieces of 1 MiB that are staged on the host or uploading at once, across every session of the process. The limit
+# bounds the staged bytes, 64 MiB of temporary files and as much memory, not the sandbox provider. The sessions of a
+# run start together and each uploads the whole archive, so the limit also sets how long they take to install.
+_UPLOAD_SLOTS = asyncio.Semaphore(64)
+# Pieces uploading at once into one sandbox.
+_SANDBOX_UPLOADS = 4
 
 
 def sha256_file(path: Path) -> str:
@@ -174,8 +179,9 @@ def _check(result: SandboxExecResult) -> None:
 
 
 async def _upload_archive(sandbox: AsyncSandbox, archive: Path, directory: str, timeout: float) -> str:
-    """Stream bounded pieces with a process-wide limit on staged bytes and uploads."""
+    """Stream bounded pieces with a limit per sandbox and a process-wide limit on staged bytes and uploads."""
     destination = directory + "/claude-upload.gz"
+    sandbox_slots = asyncio.Semaphore(_SANDBOX_UPLOADS)
     with TemporaryDirectory(prefix="claude-upload-") as staging:
 
         async def upload(part: Path) -> None:
@@ -184,11 +190,14 @@ async def _upload_archive(sandbox: AsyncSandbox, archive: Path, directory: str, 
             finally:
                 part.unlink(missing_ok=True)
                 _UPLOAD_SLOTS.release()
+                sandbox_slots.release()
 
         parts = []
         async with asyncio.TaskGroup() as tasks:
             with archive.open("rb") as source:
                 while True:
+                    # This sandbox's slot first, so a session that waits for it holds no process-wide slot.
+                    await sandbox_slots.acquire()
                     await _UPLOAD_SLOTS.acquire()
                     try:
                         data = await asyncio.to_thread(source.read, 1024 * 1024)

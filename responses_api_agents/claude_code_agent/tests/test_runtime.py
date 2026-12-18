@@ -6,6 +6,7 @@ import gzip
 import hashlib
 import os
 import shutil
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -20,7 +21,7 @@ def isolated_process_cache(monkeypatch):
     monkeypatch.setattr(runtime, "_CACHE_LOCKS", {})
     monkeypatch.setattr(runtime, "_HASH_LOCKS", {})
     monkeypatch.setattr(runtime, "_VERIFIED", {})
-    monkeypatch.setattr(runtime, "_UPLOAD_SLOTS", asyncio.Semaphore(4))
+    monkeypatch.setattr(runtime, "_UPLOAD_SLOTS", asyncio.Semaphore(8))
 
 
 class Response:
@@ -275,20 +276,28 @@ async def test_concurrent_seeds_bound_staged_chunks_and_uploads_across_sandboxes
     release = asyncio.Event()
     full = asyncio.Event()
     active = maximum = 0
+    active_by_sandbox = Counter()
+    maximum_by_sandbox = Counter()
     staging = set()
 
     async def upload(source, destination):
         nonlocal active, maximum
+        sandbox_directory = Path(destination).parent
         active += 1
+        active_by_sandbox[sandbox_directory] += 1
         maximum = max(maximum, active)
+        maximum_by_sandbox[sandbox_directory] = max(
+            maximum_by_sandbox[sandbox_directory], active_by_sandbox[sandbox_directory]
+        )
         staging.add(source.parent)
-        if active == 4:
+        if active == 8:
             full.set()
         try:
             await release.wait()
             shutil.copyfile(source, destination)
         finally:
             active -= 1
+            active_by_sandbox[sandbox_directory] -= 1
 
     async def execute(command, **kwargs):
         process = await asyncio.create_subprocess_shell(command)
@@ -305,16 +314,52 @@ async def test_concurrent_seeds_bound_staged_chunks_and_uploads_across_sandboxes
         await asyncio.wait_for(full.wait(), timeout=5)
         # Paused transfers keep their source files: a full per-seed split would exceed this bound.
         assert (
-            sum(path.stat().st_size for directory in staging for path in directory.glob("*.part")) <= 4 * 1024 * 1024
+            sum(path.stat().st_size for directory in staging for path in directory.glob("*.part")) <= 8 * 1024 * 1024
         )
         release.set()
         destinations = await asyncio.wait_for(asyncio.gather(*tasks), timeout=10)
         assert all(Path(path).read_bytes() == data for path in destinations)
-        assert maximum == 4
+        # The three sandboxes share the eight slots of the process, and none gets more than four pieces at once.
+        assert maximum == 8
+        assert set(maximum_by_sandbox) == set(directories) and max(maximum_by_sandbox.values()) <= 4
     finally:
         release.set()
         await asyncio.gather(*tasks, return_exceptions=True)
     assert all(not directory.exists() for directory in staging)
+
+
+@pytest.mark.asyncio
+async def test_one_sandbox_gets_four_pieces_at_once_when_the_process_has_free_slots(tmp_path):
+    archive = tmp_path / "source.gz"
+    archive.write_bytes(b"x" * 6 * 1024 * 1024)
+    release = asyncio.Event()
+    four = asyncio.Event()
+    active = maximum = 0
+
+    async def upload(source, destination):
+        nonlocal active, maximum
+        active += 1
+        maximum = max(maximum, active)
+        if active == 4:
+            four.set()
+        try:
+            await release.wait()
+        finally:
+            active -= 1
+
+    sandbox = SimpleNamespace(upload=upload, exec=AsyncMock(return_value=result()))
+    task = asyncio.create_task(runtime._upload_archive(sandbox, archive, "/remote", 60))
+    try:
+        await asyncio.wait_for(four.wait(), timeout=5)
+        # A fifth piece would start within this wait if only the eight slots of the process bounded the sandbox.
+        await asyncio.sleep(0.2)
+        assert active == 4
+        release.set()
+        await asyncio.wait_for(task, timeout=10)
+        assert maximum == 4
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
