@@ -677,6 +677,12 @@ def _restore_collected_source(row: dict, source: str | None) -> None:
         row[TASK_SOURCE_KEY_NAME] = source
 
 
+def _invalidate_replay_aggregate(output: Path) -> None:
+    """A later export must never combine updated rollouts with scores from before the write."""
+    aggregate_metrics_path_for(output).unlink(missing_ok=True)
+    aggregation_sources_path_for(output).unlink(missing_ok=True)
+
+
 def _seed_output_with_successes(
     successes_fpath: Path,
     output_fpath: Path,
@@ -724,13 +730,12 @@ def _seed_output_with_successes(
                     _restore_collected_source(row, sources[key])
                     line = orjson.dumps(row) + b"\n"
                 present.add(key)
-            if seeded == 0:
-                # Seeded rows are not the merged ones an aggregation's shard list names.
-                aggregation_sources_path_for(output_fpath).unlink(missing_ok=True)
             if NG_ROW_MEDIA_KEY in row:
                 # A row that keeps its media beside the source (row_media: reference) names it relative to the
                 # source's directory, so its blobs are linked beside the output first.
                 link_row_media(row, successes_fpath.parent, output_fpath.parent)
+            if seeded == 0:
+                _invalidate_replay_aggregate(output_fpath)
             dst.write(line if line.endswith(b"\n") else line + b"\n")
             seeded += 1
     print(f"Recovery mode: seeded {seeded} successful rollout(s) into {output_fpath}")
@@ -861,16 +866,27 @@ def _native_verify_input(input_row: dict, collected: dict) -> dict:
         task_data = fields.pop("task_data", {})
         if not isinstance(task_data, dict):
             raise ConfigError("reverify: task_input.task_data must be an object")
-        # The materialized row owns the task source and group coordinates. Nested
-        # task fields must not redirect a saved answer to a different verifier.
+        # The materialized row owns the route and group coordinates. When a
+        # collected environment is no longer configured, the outer agent routes
+        # the answer. Neither nested container can supply a fallback binding.
         task_data = dict(task_data)
-        for key in (TASK_SOURCE_KEY_NAME, "_ng_group_id", "_ng_group_attempt"):
+        for key in (
+            TASK_SOURCE_KEY_NAME,
+            AGENT_REF_KEY_NAME,
+            *_IDENTITY_KEYS,
+            TASK_INDEX_KEY_NAME,
+            ROLLOUT_INDEX_KEY_NAME,
+            "_ng_group_id",
+            "_ng_group_attempt",
+        ):
             task_data.pop(key, None)
             fields.pop(key, None)
         for key in fields.keys() & task_data.keys():
             if fields[key] != task_data[key]:
                 raise ConfigError(f"reverify: conflicting task field {key!r} inside and outside task_data")
         fields = row_keys | task_data | fields
+        if AGENT_REF_KEY_NAME in collected:
+            fields.setdefault(AGENT_REF_KEY_NAME, collected[AGENT_REF_KEY_NAME])
     return fields | {key: collected[key] for key in _IDENTITY_KEYS if key in collected}
 
 
@@ -1478,6 +1494,7 @@ def _prepare_output_fpaths(
             if not fpath.exists():
                 continue
             if overwrite:
+                _invalidate_replay_aggregate(destination)
                 fpath.unlink()
                 print(f"Deleted existing output file: '{fpath}'")
             else:
@@ -1485,8 +1502,6 @@ def _prepare_output_fpaths(
                     f"Output file already exists: '{fpath}'. Pass --overwrite to delete it and start fresh, "
                     "or --resume to continue from it."
                 )
-        # Nor the shard list of the merged rows it deleted. A run that appends drops it when it starts writing.
-        aggregation_sources_path_for(destination).unlink(missing_ok=True)
     return OutputPaths(output=destination, failures=failures_fpath)
 
 
@@ -2300,9 +2315,8 @@ class RolloutReverificationHelper(BaseModel):
 
                 # ATIF writes kill-shaped diagnostics to its sidecar too.
                 if not sources_dropped and (not no_persist or config.input_format == "atif"):
-                    # The rows this run adds are not the merged ones an aggregation's shard list names. The list goes with the
-                    # first row the run writes, so a run that writes none leaves it as it was.
-                    aggregation_sources_path_for(output_fpaths.output).unlink(missing_ok=True)
+                    # Drop derived artifacts at the first write, even if aggregation later fails.
+                    _invalidate_replay_aggregate(output_fpaths.output)
                     sources_dropped = True
                 if no_persist and config.input_format != "atif":
                     # kill_shaped: don't write anywhere. Set-difference on resume

@@ -81,7 +81,7 @@ from nemo_gym.eval.rollout_reverification import (
 from nemo_gym.rollouts.rollout_collection import NG_OMITTED_ROLLOUT_KEY, NG_TERMINAL_KEY
 from nemo_gym.server_runtime.base_resources_server import ReverifyMode
 from nemo_gym.trajectory.atif_reverification import AtifProjectionError
-from nemo_gym.utils.path_utils import aggregation_sources_path_for
+from nemo_gym.utils.path_utils import aggregate_metrics_path_for, aggregation_sources_path_for
 from tests.helpers.reverification import build_reverification_payload
 
 
@@ -972,6 +972,36 @@ class TestBuildVerifyPayload:
         assert payload["expected_answer"] == "2"
         assert fields["task_source"] == math
 
+    @pytest.mark.parametrize("container", ["task_input", "task_data"])
+    @pytest.mark.parametrize("archived_environment", [None, "renamed_environment"])
+    @pytest.mark.parametrize("outer_agent", [True, False])
+    def test_nested_routing_cannot_change_the_agent_fallback(self, container, archived_environment, outer_agent):
+        agent = {"name": "semantic_agent"}
+        fields = {
+            "task_source": "semantic",
+            "agent_ref": {"name": "math_agent"},
+            "_ng_environment_server": "math_env",
+            "_ng_task_index": 999,
+            "expected_answer": "2",
+        }
+        row = {"_ng_task_index": 3, "task_input": fields if container == "task_input" else {"task_data": fields}}
+        if outer_agent:
+            row["agent_ref"] = agent
+        saved = {"response": {}, "agent_ref": agent, "mask_sample": True}
+        if archived_environment:
+            saved["_ng_environment_server"] = archived_environment
+        config = {
+            "semantic": {"resources_servers": {"stem_judge": {}}},
+            "math": {"resources_servers": {"stem_judge": {}}},
+            "math_env": {"environment_servers": {"single_agent_turn_legacy": {"resources_server": {"name": "math"}}}},
+        }
+        payload = build_reverification_payload(input_row=row, saved_row=saved)
+        assert _rs_for_row(payload, {"semantic_agent": "semantic", "math_agent": "math"}, config) == "semantic"
+        assert payload["agent_ref"] == agent
+        assert payload.get("_ng_environment_server") == archived_environment
+        assert payload["_ng_task_index"] == 3 and payload["expected_answer"] == "2"
+        assert "task_source" not in payload and fields["agent_ref"]["name"] == "math_agent"
+
     def test_generic_task_input_preserves_verifier_fields(self) -> None:
         fields = {"responses_create_params": {"input": "q1"}, "instance_id": "a", "verifier_metadata": {"answer": 42}}
         pair = InputRolloutPair(
@@ -1168,10 +1198,13 @@ class TestSeedOutputWithSuccesses:
             b"".join(orjson.dumps({TASK_INDEX_KEY_NAME: t, ROLLOUT_INDEX_KEY_NAME: 0}) + b"\n" for t in tasks)
         )
         aggregation_sources_path_for(out).write_text("{}")
+        aggregate_metrics_path_for(out).write_text("[]")
 
         _seed_output_with_successes(src, out)
 
         assert aggregation_sources_path_for(out).exists() is not seeds
+
+        assert aggregate_metrics_path_for(out).exists() is not seeds
 
     def test_empty_source_creates_empty_output_and_returns_empty_set(self, tmp_path: Path) -> None:
         src = tmp_path / "successes.jsonl"
@@ -2371,6 +2404,7 @@ class TestPrepareOutputFpaths:
         out = tmp_path / "out.jsonl"
         out.write_text("merged rows\n")
         aggregation_sources_path_for(out).write_text("{}")
+        aggregate_metrics_path_for(out).write_text("[]")
 
         _prepare_output_fpaths(
             "",
@@ -2381,6 +2415,8 @@ class TestPrepareOutputFpaths:
         )
 
         assert aggregation_sources_path_for(out).exists() is (mode != "overwrite")
+
+        assert aggregate_metrics_path_for(out).exists() is (mode != "overwrite")
 
     def test_keeps_existing_files_when_resuming_regardless_of_overwrite(self, tmp_path: Path) -> None:
         out = tmp_path / "out.jsonl"
@@ -4423,6 +4459,7 @@ class TestRunFromConfigJudgeFailedOnly:
         if case == "stops before writing":
             (tmp_path / "inputs.jsonl").unlink()
         aggregation_sources_path_for(out).write_text("{}")
+        aggregate_metrics_path_for(out).write_text("[]")
         dispatched: list = []
         self._patch(monkeypatch, dispatched)
 
@@ -4435,6 +4472,26 @@ class TestRunFromConfigJudgeFailedOnly:
 
         assert len(dispatched) == (1 if case == "writes" else 0)
         assert aggregation_sources_path_for(out).exists() is (case != "writes")
+
+        assert aggregate_metrics_path_for(out).exists() is (case != "writes")
+
+    async def test_failed_aggregation_after_in_place_append_cannot_export_stale_scores(self, monkeypatch, tmp_path):
+        self._setup_fixture(
+            tmp_path,
+            materialized=[self._mat(t) for t in range(2)],
+            successes=[self._success(0)],
+            failures=[self._failure(1)],
+        )
+        output = tmp_path / "rollouts.jsonl"
+        aggregate = aggregate_metrics_path_for(output)
+        aggregate.write_text('[{"agent_metrics":{"mean":1}}]')
+        _, aggregate_call = self._patch(monkeypatch, [])
+        aggregate_call.side_effect = ConfigError("ambiguous metric names")
+        config = self._make_config(tmp_path, append=True, output_name=output.name, disable_aggregation=False)
+        with pytest.raises(ConfigError, match="ambiguous metric names"):
+            await RolloutReverificationHelper().run_from_config(config)
+        assert [row["reward"] for row in self._read_jsonl(output)] == [1.0, 0.9]
+        assert not aggregate.exists()
 
     async def test_resume_does_not_reseed_and_reverifies_only_still_failing(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
