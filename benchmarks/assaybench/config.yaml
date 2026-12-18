@@ -16,6 +16,7 @@ assaybench_assaybench_simple_agent:
       datasets:
       - name: assaybench
         type: benchmark
+        taskset: assaybench
         jsonl_fpath: benchmarks/assaybench/data/assaybench_benchmark.jsonl
         prepare_script: benchmarks/assaybench/prepare.py
         license: MIT

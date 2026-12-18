@@ -18,6 +18,7 @@ got10k_resources_server:
       datasets:
       - name: got10k
         type: benchmark
+        taskset: got10k
         jsonl_fpath: benchmarks/got10k/data/got10k_benchmark.jsonl
         prepare_script: benchmarks/got10k/prepare.py
         num_repeats: 1

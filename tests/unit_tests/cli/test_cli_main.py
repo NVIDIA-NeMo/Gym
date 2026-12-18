@@ -2052,10 +2052,18 @@ class TestDidYouMean:
         assert "Did you mean `livecodebench/" in err
         assert "Did you mean `livecodebench`?" not in err
 
-    def test_benchmark_group_dir_with_flavor_configs_subdir(self, monkeypatch: MonkeyPatch, capsys) -> None:
-        # tau2 keeps its benchmarks under `configs/`; the hint should surface one of those tokens.
-        err = self._run_expecting_exit(monkeypatch, capsys, ["eval", "prepare", "--benchmark", "tau2"])
-        assert "Did you mean `tau2/configs/" in err
+    def test_benchmark_group_dir_with_flavor_configs_subdir(
+        self, monkeypatch: MonkeyPatch, capsys, tmp_path: Path
+    ) -> None:
+        # A group that keeps its benchmarks under `configs/` and has no entry of its own; the hint should surface one
+        # of those tokens. No benchmark in the repository is laid out this way since `tau2` became a catalog entry.
+        flavors = tmp_path / "benchmarks" / "grouped" / "configs"
+        flavors.mkdir(parents=True)
+        (flavors / "alltools.yaml").write_text("x:\n  datasets:\n  - type: benchmark\n")
+        err = self._run_expecting_exit(
+            monkeypatch, capsys, ["eval", "prepare", "--benchmark", "grouped", "--search-dir", str(tmp_path)]
+        )
+        assert "Did you mean `grouped/configs/" in err
 
 
 class TestSearchDir:

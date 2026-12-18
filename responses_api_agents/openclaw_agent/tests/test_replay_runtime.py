@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Verify the pinned CLI replays tool calls, executes commands and exports the final response ID."""
+"""Check tool replay, final response identity and proactive compaction with the pinned CLI."""
 
 import asyncio
 import json
@@ -17,10 +17,17 @@ from responses_api_agents.openclaw_agent.app import (
     parse_openclaw_session_events,
 )
 from responses_api_agents.openclaw_agent.setup_openclaw import DEFAULT_OPENCLAW_VERSION
+from responses_api_agents.openclaw_agent.tests.test_app import _make_agent
 from responses_api_agents.openclaw_agent.tests.test_provider_plugin import PLUGIN
 
 
-async def test_pinned_cli_retains_replayed_calls_and_final_identity(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("mode", "enabled", "expect_summary"),
+    [(None, None, False), (None, False, False), ("default", None, True), ("default", False, False)],
+)
+async def test_pinned_cli_replay_and_proactive_compaction(
+    tmp_path: Path, mode: str | None, enabled: bool | None, expect_summary: bool
+) -> None:
     workspace = tmp_path / "task"
     workspace.mkdir()
     entrypoint = os.environ.get("GYM_TEST_OPENCLAW_ENTRYPOINT")
@@ -30,6 +37,8 @@ async def test_pinned_cli_retains_replayed_calls_and_final_identity(tmp_path: Pa
     assert json.loads(Path(entrypoint).with_name("package.json").read_text())["version"] == DEFAULT_OPENCLAW_VERSION
     requests = []
     replies = [("bash", "\n\n"), ("exec", "\t \n"), ("bash", "Running the next command.")]
+    # Pad the tool history so there are entries to summarize outside keepRecentTokens.
+    commands = [f"printf replay-evidence-{i} | tee command-{i}.txt # " + "x" * 8000 for i in range(len(replies))]
 
     async def model_reply(request: web.Request) -> web.Response:
         body = await request.json()
@@ -37,7 +46,7 @@ async def test_pinned_cli_retains_replayed_calls_and_final_identity(tmp_path: Pa
         index = len(requests) - 1
         if index < len(replies):
             name, content = replies[index]
-            arguments = json.dumps({"command": f"printf replay-evidence-{index} | tee command-{index}.txt"})
+            arguments = json.dumps({"command": commands[index]})
             deltas = [
                 {"role": "assistant", "content": content},
                 {
@@ -53,8 +62,10 @@ async def test_pinned_cli_retains_replayed_calls_and_final_identity(tmp_path: Pa
                 {"tool_calls": [{"index": 0, "function": {"arguments": arguments[12:]}}]},
             ]
             finish = "tool_calls"
-        else:
+        elif index == len(replies):
             deltas, finish = [{"role": "assistant", "content": "Completed all three commands."}], "stop"
+        else:
+            deltas, finish = [{"role": "assistant", "content": "Summary of the command history."}], "stop"
         chunks = [
             {"id": f"chatcmpl-replay-{index}", "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
             for delta in deltas
@@ -62,6 +73,15 @@ async def test_pinned_cli_retains_replayed_calls_and_final_identity(tmp_path: Pa
         chunks.append(
             {"id": f"chatcmpl-replay-{index}", "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}
         )
+        if index == len(replies):
+            # Cross the pinned CLI's 24,576-token threshold only after the task answer.
+            chunks.append(
+                {
+                    "id": f"chatcmpl-replay-{index}",
+                    "choices": [],
+                    "usage": {"prompt_tokens": 27000, "completion_tokens": 8, "total_tokens": 27008},
+                }
+            )
         return web.Response(
             text="".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n",
             content_type="text/event-stream",
@@ -85,6 +105,7 @@ async def test_pinned_cli_retains_replayed_calls_and_final_identity(tmp_path: Pa
                     "skills": [],
                     "model": {"primary": "nemo/replay-test"},
                     "sandbox": {"mode": "off"},
+                    "compaction": {"keepRecentTokens": 1024},
                 }
             },
             "memory": {"search": {"enabled": False}},
@@ -108,6 +129,7 @@ async def test_pinned_cli_retains_replayed_calls_and_final_identity(tmp_path: Pa
                                 "input": ["text"],
                                 "contextWindow": 32768,
                                 "maxTokens": 1024,
+                                "compat": {"supportsUsageInStreaming": True},
                             }
                         ],
                     }
@@ -120,6 +142,10 @@ async def test_pinned_cli_retains_replayed_calls_and_final_identity(tmp_path: Pa
                 "entries": {"nemo-gym": {"enabled": True}},
             },
         }
+        agent = _make_agent(
+            openclaw_version=DEFAULT_OPENCLAW_VERSION, compaction_mode=mode, compaction_enabled=enabled
+        )
+        config = agent._build_openclaw_config(config)
         config_path = state / "openclaw.json"
         config_path.write_text(json.dumps(config))
         process = await asyncio.create_subprocess_exec(
@@ -163,8 +189,10 @@ async def test_pinned_cli_retains_replayed_calls_and_final_identity(tmp_path: Pa
         for index in range(len(replies)):
             evidence = workspace / f"command-{index}.txt"
             assert evidence.read_text() == f"replay-evidence-{index}"
-        assert len(requests) == 4
-        for expected_calls, replay in enumerate(requests[1:], start=1):
+        assert len(requests) == 4 + int(expect_summary)
+        if expect_summary:
+            assert "context summarization" in requests[4]["messages"][0]["content"].lower()
+        for expected_calls, replay in enumerate(requests[1:4], start=1):
             assistants = [message for message in replay["messages"] if message.get("tool_calls")]
             results = [message for message in replay["messages"] if message["role"] == "tool"]
             assert len(assistants) == len(results) == expected_calls
@@ -179,7 +207,7 @@ async def test_pinned_cli_retains_replayed_calls_and_final_identity(tmp_path: Pa
                             "function": {
                                 "name": "exec",
                                 "arguments": json.dumps(
-                                    {"command": f"printf replay-evidence-{index} | tee command-{index}.txt"},
+                                    {"command": commands[index]},
                                     separators=(",", ":"),
                                 ),
                             },

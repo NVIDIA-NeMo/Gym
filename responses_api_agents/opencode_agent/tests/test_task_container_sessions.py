@@ -15,7 +15,7 @@ from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 
 from nemo_gym.agents import AgentOutcome, AgentSeedSessionRequest, OutcomeAction, agent_outcome_policy
-from nemo_gym.core import NeMoGymResponse
+from nemo_gym.core import ModelCallSampling, NeMoGymResponse, encode_model_sampling, model_sampling_context
 from nemo_gym.sandbox import SandboxStatus
 from responses_api_agents.opencode_agent.app import _CACHED_DATE_PLUGIN as CACHED_DATE_PLUGIN
 from responses_api_agents.opencode_agent.app import _REMAINING_CONTEXT_PLUGIN as REMAINING_CONTEXT_PLUGIN
@@ -102,6 +102,16 @@ def _model_options(agent, sandbox, request):
 
 def _effort_request(kwargs):
     return {"input": "Fix the code", "metadata": {"chat_template_kwargs": json.dumps(kwargs)}}
+
+
+@pytest.mark.parametrize("effort", ["low", "none", "max"])
+def test_row_effort_overrides_the_opencode_1_solver_default(setup, effort):
+    agent, sandbox = setup
+    configure_task_container(agent, reasoning_effort="high")
+    sampling = encode_model_sampling(ModelCallSampling(reasoning_effort=effort))
+    with model_sampling_context(sampling):
+        assert _model_options(agent, sandbox, {"input": "Fix the code"}) == {"reasoningEffort": effort}
+    assert agent.config.reasoning_effort == "high"
 
 
 def test_a_task_s_reasoning_effort_overrides_the_configured_one(setup):
