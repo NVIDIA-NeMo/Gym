@@ -116,7 +116,7 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - name: Checkout repository
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           ref: ${{ steps.revision.outputs.sha }}
           fetch-depth: 0
@@ -142,7 +142,7 @@ jobs:
   component_locks:
     name: Component locks
     needs: [pre-flight, classify_changes, cicd-wait-for-ci-command]
-    uses: ./.github/workflows/component-locks.yml
+    uses: $/.github/workflows/component-locks.yml
     with:
       checkout-ref: ${{ needs.classify_changes.outputs.sha }}
 
@@ -150,7 +150,7 @@ jobs:
     name: Unit tests
     needs: [pre-flight, classify_changes, cicd-wait-for-ci-command]
     if: needs.classify_changes.outputs.docs_only != 'true'
-    uses: ./.github/workflows/unit-tests.yml
+    uses: $/.github/workflows/unit-tests.yml
     with:
       checkout-ref: ${{ needs.classify_changes.outputs.sha }}
       base-ref: ${{ needs.pre-flight.outputs.base_ref }}
@@ -159,7 +159,7 @@ jobs:
   harness_conformance:
     name: Harness conformance (non-blocking)
     needs: [pre-flight, classify_changes, cicd-wait-for-ci-command]
-    uses: ./.github/workflows/harness-conformance.yml
+    uses: $/.github/workflows/harness-conformance.yml
     permissions:
       contents: read
       actions: read
@@ -176,7 +176,7 @@ jobs:
     name: Environment Server compliance (non-blocking)
     needs: [pre-flight, classify_changes, cicd-wait-for-ci-command]
     if: github.event_name != 'schedule'
-    uses: ./.github/workflows/environment-server-compliance.yml
+    uses: $/.github/workflows/environment-server-compliance.yml
     permissions:
       contents: read
       actions: read
@@ -214,7 +214,7 @@ jobs:
       image: ${{ steps.image.outputs.image }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           ref: ${{ needs.classify_changes.outputs.sha }}
           persist-credentials: false
@@ -310,13 +310,13 @@ jobs:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           ref: ${{ needs.classify_changes.outputs.sha }}
           persist-credentials: false
 
       - name: Run ${{ matrix.name }}
-        uses: ./.github/actions/test-template
+        uses: $/.github/actions/test-template
         with:
           script: ${{ matrix.script }}
           test-type: ${{ matrix.test_type }}
@@ -361,13 +361,12 @@ jobs:
           - provider: fireworks
             config: responses_api_models/inference_provider/configs/fireworks.yaml
             model: accounts/fireworks/models/gpt-oss-20b
-            model_api_key_secret_name: FIREWORKS
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           ref: ${{ needs.classify_changes.outputs.sha }}
           persist-credentials: false
@@ -387,7 +386,7 @@ jobs:
           E2E_DIR: ${{ runner.temp }}/nemo-gym-${{ matrix.provider }}-e2e
           E2E_MODEL: ${{ matrix.model }}
           E2E_PROVIDER_CONFIG: ${{ matrix.config }}
-          MODEL_API_KEY: ${{ secrets[matrix.model_api_key_secret_name] }}
+          MODEL_API_KEY: ${{ secrets.FIREWORKS }}
         run: bash tests/e2e/run_inference_provider_e2e.sh
 
       - name: Upload provider E2E artifacts

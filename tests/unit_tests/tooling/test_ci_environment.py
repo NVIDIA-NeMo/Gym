@@ -505,7 +505,7 @@ def test_cicd_main_wires_preflight_cpu_and_gpu_workflows() -> None:
         "pull-requests": "read",
         "id-token": "write",
     }
-    assert "uses: ./.github/workflows/unit-tests.yml" in workflow
+    assert "uses: $/.github/workflows/unit-tests.yml" in workflow
     jobs = _cicd_main_jobs()
     base_ref = "${{ needs.pre-flight.outputs.base_ref }}"
     assert jobs["unit_tests"]["with"]["base-ref"] == base_ref
@@ -519,7 +519,7 @@ def test_cicd_main_wires_preflight_cpu_and_gpu_workflows() -> None:
         if step.get("uses") == "./.github/actions/classify-changes"
     ] == [base_ref]
     assert "uses: ./.github/actions/classify-changes" in workflow
-    assert "uses: ./.github/actions/test-template" in workflow
+    assert "uses: $/.github/actions/test-template" in workflow
     assert "base-ref: ${{ needs.pre-flight.outputs.base_ref }}" in workflow
     assert "needs: [pre-flight, classify_changes, cicd-wait-for-ci-command, unit_tests]" in workflow
     assert "needs: [pre-flight, classify_changes, unit_tests, container_build]" in workflow
@@ -682,7 +682,7 @@ def test_component_lock_freshness_runs_in_required_pipeline() -> None:
     """Check every managed lock on Ubuntu before the required summary can pass."""
     jobs = _cicd_main_jobs()
     locks = jobs["component_locks"]
-    assert locks["uses"] == "./.github/workflows/component-locks.yml"
+    assert locks["uses"] == "$/.github/workflows/component-locks.yml"
     assert "if" not in locks
     assert "component_locks" in jobs["Nemo_CICD_Test"]["needs"]
     workflow = yaml.load((REPO_ROOT / ".github/workflows/component-locks.yml").read_text(), Loader=yaml.BaseLoader)
@@ -986,9 +986,8 @@ def test_provider_e2e_matrix_selects_config_model_and_secret_by_name() -> None:
     assert "provider: fireworks" in workflow
     assert "config: responses_api_models/inference_provider/configs/fireworks.yaml" in workflow
     assert "model: accounts/fireworks/models/gpt-oss-20b" in workflow
-    assert "model_api_key_secret_name: FIREWORKS" in workflow
-    assert "MODEL_API_KEY: ${{ secrets[matrix.model_api_key_secret_name] }}" in workflow
-    assert workflow.count("secrets[matrix.model_api_key_secret_name]") == 1
+    assert "MODEL_API_KEY: ${{ secrets.FIREWORKS }}" in workflow
+    assert "secrets[" not in workflow
     assert "model-api-key:" not in workflow
     assert "needs: [classify_changes, cicd-wait-for-ci-command, unit_tests]" in workflow
     assert "runs-on: ubuntu-latest" in workflow
