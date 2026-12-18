@@ -988,6 +988,10 @@ setting is a field of `BaseResponsesAPIAgentConfig`, so every adapter has it wit
   its `model`, which is empty when the request names none.
 - `metadata.ng_agent_outcome` holds the failure kind `provider_oom_killed`, so the Environment
   Server's `agent_outcome_policy` decides the episode. The default of that policy verifies it.
+  The `harbor` Environment Server makes one exception for a single-turn task: when the response
+  confirms the kill as the agent's (the observation and failure report below), it runs no verifier
+  and scores the episode 0, unmasked, with `failure_outcome_action: count_as_zero` attributed to the
+  model. A policy that retries or fails `provider_oom_killed` still applies first.
 - `metadata.ng_agent_sandbox_observation` holds the sandbox's observation: the role `agent`, the
   outcome `oom`, the provider and the sandbox ID of the failure, and the failure's event ID as
   `failure_id`. Its `stage` is the failure's, or `agent` when the failure names none.

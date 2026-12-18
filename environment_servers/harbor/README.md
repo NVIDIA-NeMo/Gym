@@ -16,7 +16,9 @@ One `/run` call is one whole episode, and no Resources Server takes part. For ea
 2. **Agent.** Open a session on the configured Agent Server with a `SandboxAccess` for that sandbox, post the
    task's `responses_create_params`, then close the session and keep what the agent observed. A failed response
    whose harness names its cause goes through `agent_outcome_policy` before verification; by default a transport or
-   unknown cause is retried ungraded. When the agent is `harbor_oracle_agent`, the seed first uploads the task's
+   unknown cause is retried ungraded. A single-turn task whose sandbox the provider confirms killed at its memory
+   limit while the agent worked (the agent's `report_agent_sandbox_oom`) is not verified: it scores 0, unmasked, with
+   `failure_kind: provider_oom_killed` and `failure_outcome_action: count_as_zero`. When the agent is `harbor_oracle_agent`, the seed first uploads the task's
    `solution/` to `/solution`; a `[[steps]]` task instead gets each step's `steps/<name>/solution/` (else the
    task's) before that step.
 3. **Verify.** Run the `[[verifier.collect]]` hooks. In shared mode, empty `/tests` and `/logs/verifier` in the

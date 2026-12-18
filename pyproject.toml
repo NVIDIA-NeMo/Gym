@@ -209,6 +209,11 @@ dependencies = [
     # License: Apache 2.0 https://github.com/psf/requests/blob/main/LICENSE
     "requests",
 
+    # docker: Docker's SDK; Harbor overlay COPY reads a task's .dockerignore with its matcher
+    # No lower bound: some server venvs pin docker==7.1.0 (mini_swe_agent, osworld_agent).
+    # License: Apache 2.0 https://github.com/docker/docker-py/blob/main/LICENSE
+    "docker",
+
     # yappi: profiling tool
     # Updated Wed Aug 12, 2026 with yappi==1.7.6 for CPython 3.14 support
     # License: MIT https://github.com/sumerc/yappi/blob/1d3f7501701e1f050b6dcd6a86fd36aec08185c7/LICENSE

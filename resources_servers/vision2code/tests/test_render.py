@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
+from nemo_gym.core import PROVIDER_OOM_KILLED, PROVIDER_UNAVAILABLE, NgFailureEvent, RequestFailureLog
 from nemo_gym.sandbox import SandboxExecResult
 
 
@@ -369,3 +370,266 @@ def test_output_validation_uses_contents_not_filename(tmp_path, image_format):
     path = tmp_path / "output.png"
     Image.new("RGB", (80, 60), "red").save(path, format=image_format)
     assert module.validate_image(path) == (80, 60)
+
+
+@pytest.fixture
+def remote_sandbox(monkeypatch):
+    """A provider other than Enroot: the program runs as an unprivileged user, and a root check snapshots the output."""
+    instances = []
+
+    class RemoteSandbox:
+        snapshot = "/tmp/vision2code-output-abc_123/output.png"
+        chown_code = 0
+        output = None
+        program_error = None
+
+        def __init__(self, provider, spec):
+            self.provider, self.spec = provider, spec
+            self.calls, self.downloads = [], []
+            instances.append(self)
+
+        async def start(self):
+            pass
+
+        async def upload(self, local_path, remote_path):
+            pass
+
+        async def exec(self, command, **kwargs):
+            self.calls.append((command, kwargs))
+            if command.startswith("chown"):
+                return SandboxExecResult("", "", self.chown_code)
+            if "launcher.py" in command:
+                if self.program_error:
+                    raise self.program_error
+                return SandboxExecResult("rendered", "", 0)
+            info = {"exists": True, "regular": True, "readable": True, "bytes": 100, "path": self.snapshot}
+            return SandboxExecResult(json.dumps(self.output or info), "", 0)
+
+        async def download(self, remote_path, local_path):
+            self.downloads.append(remote_path)
+            Image.new("RGB", (40, 50), "white").save(local_path)
+
+        async def stop(self):
+            pass
+
+    monkeypatch.setattr(module, "AsyncSandbox", RemoteSandbox)
+    return RemoteSandbox, instances
+
+
+async def remote_attempt(tmp_path):
+    return await module.render(
+        code="print('hello')",
+        width=40,
+        height=50,
+        image="registry.example/vision2code-render:1",
+        provider={"opensandbox": {"connection": {"domain": "https://sandbox.example"}}},
+        artifact_dir=tmp_path,
+        timeout=60,
+        resources=module.SandboxResources(cpu=2, memory_mib=2048),
+        metadata={"team": "rl"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_remote_render_runs_program_unprivileged_without_egress(remote_sandbox, tmp_path):
+    _, instances = remote_sandbox
+    result = await remote_attempt(tmp_path)
+    assert result.status == "ok" and (result.width, result.height) == (40, 50)
+    (sandbox,) = instances
+    assert sandbox.spec.image == "registry.example/vision2code-render:1"
+    assert sandbox.spec.provider_options == {"network_policy": {"defaultAction": "deny", "egress": []}}
+    assert sandbox.spec.resources == module.SandboxResources(cpu=2, memory_mib=2048)
+    assert sandbox.spec.metadata == {"team": "rl"}
+    (chown, _), (program, as_program), (check, as_check) = sandbox.calls
+    assert chown == "chown nobody /workspace"
+    assert "launcher.py" in program and as_program["user"] == "nobody"
+    assert as_check == {"cwd": "/", "timeout_s": 15, "user": "root"}
+    assert check.endswith(f" {module.MAX_BYTES}") and "vision2code-output-" in check
+    # The mount probe and unshare belong to Enroot; the remote sandbox is the boundary.
+    assert all("mountinfo" not in command and "unshare" not in command for command, _ in sandbox.calls)
+    assert sandbox.downloads == ["/tmp/vision2code-output-abc_123/output.png"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "snapshot", [None, "/workspace/output.png", "/tmp/vision2code-output-x/../../etc/output.png", "/etc/passwd"]
+)
+async def test_remote_render_downloads_only_the_snapshot(remote_sandbox, tmp_path, snapshot):
+    cls, instances = remote_sandbox
+    cls.snapshot = snapshot
+    result = await remote_attempt(tmp_path)
+    assert result.status == "infrastructure_failure"
+    assert instances[0].downloads == []
+
+
+@pytest.mark.asyncio
+async def test_remote_render_runs_no_code_without_its_workspace(remote_sandbox, tmp_path):
+    cls, instances = remote_sandbox
+    cls.chown_code = 1
+    result = await remote_attempt(tmp_path)
+    assert result.status == "infrastructure_failure"
+    assert [command for command, _ in instances[0].calls] == ["chown nobody /workspace"]
+
+
+def _snapshot(tmp_path, make, limit=module.MAX_BYTES, *, as_root=False):
+    import subprocess
+    import sys
+
+    output = tmp_path / "workspace" / "output.png"
+    output.parent.mkdir()
+    make(output)
+    script = module.SNAPSHOT_OUTPUT.replace("/workspace/output.png", str(output))
+    # A user namespace maps this user to root, which can open files that their owner cannot read, as in OpenSandbox.
+    prefix = ["unshare", "--user", "--map-root-user"] if as_root else []
+    completed = subprocess.run(
+        [*prefix, sys.executable, "-I", "-c", script, str(limit)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    return json.loads(completed.stdout)
+
+
+def _snapshot_with_open_error(tmp_path, code):
+    import subprocess
+    import sys
+
+    # The program left a file. The open fails with the given errno, as from a symbolic link or a broken disk.
+    output = tmp_path / "workspace" / "output.png"
+    output.parent.mkdir()
+    output.write_bytes(b"png bytes")
+    inject = (
+        f"import errno, os\ndef fail(*args, **kwargs):\n    raise OSError(errno.{code}, 'injected')\nos.open = fail\n"
+    )
+    script = inject + module.SNAPSHOT_OUTPUT.replace("/workspace/output.png", str(output))
+    return subprocess.run(
+        [sys.executable, "-I", "-c", script, str(module.MAX_BYTES)], capture_output=True, text=True, timeout=30
+    )
+
+
+@pytest.mark.parametrize("code", ["ELOOP", "ENXIO", "EACCES", "EPERM"])
+def test_snapshot_counts_an_output_it_cannot_open_as_invalid(tmp_path, code):
+    completed = _snapshot_with_open_error(tmp_path, code)
+    assert completed.returncode == 0
+    info = json.loads(completed.stdout)
+    assert info["exists"] and not info["regular"] and info["path"] is None
+
+
+@pytest.mark.parametrize("code", ["EIO", "ENFILE"])
+def test_snapshot_fails_on_other_open_errors(tmp_path, code):
+    # A failed inspection is an infrastructure failure, which verify() retries and then masks.
+    completed = _snapshot_with_open_error(tmp_path, code)
+    assert completed.returncode != 0 and completed.stdout == ""
+    assert f"[Errno {getattr(__import__('errno'), code)}] injected" in completed.stderr
+
+
+def _can_map_root() -> bool:
+    import subprocess
+
+    try:
+        return subprocess.run(["unshare", "--user", "--map-root-user", "true"], timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def test_snapshot_copies_a_regular_output_into_a_private_directory(tmp_path):
+    info = _snapshot(tmp_path, lambda path: path.write_bytes(b"png bytes"))
+    assert module.SNAPSHOT_PATH.fullmatch(info["path"])
+    snapshot = Path(info["path"])
+    try:
+        assert snapshot.read_bytes() == b"png bytes" and info["bytes"] == 9
+        assert info["exists"] and info["regular"] and info["readable"]
+        assert snapshot.parent.stat().st_mode & 0o777 == 0o700
+    finally:
+        snapshot.unlink()
+        snapshot.parent.rmdir()
+
+
+@pytest.mark.parametrize(
+    "make,expected",
+    [
+        (lambda path: None, {"exists": False, "path": None}),
+        (lambda path: path.symlink_to("/etc/hostname"), {"exists": True, "readable": False, "path": None}),
+        (lambda path: os.mkfifo(path), {"exists": True, "regular": False, "path": None}),
+        (lambda path: path.mkdir(), {"exists": True, "regular": False, "path": None}),
+        (lambda path: path.write_bytes(b"x" * 11), {"exists": True, "regular": True, "bytes": 11, "path": None}),
+    ],
+    ids=["missing", "symlink", "fifo", "directory", "oversized"],
+)
+def test_snapshot_refuses_what_it_must_not_copy(tmp_path, make, expected):
+    info = _snapshot(tmp_path, make, limit=10)
+    assert {key: info[key] for key in expected} == expected
+
+
+@pytest.mark.parametrize("mode,readable", [(0o000, False), (0o200, False), (0o044, False), (0o400, True)])
+@pytest.mark.parametrize("as_root", [False, True], ids=["owner", "root"])
+def test_snapshot_reads_an_output_only_if_its_owner_can(tmp_path, mode, readable, as_root):
+    # The Enroot check runs as the owner. The OpenSandbox check runs as root, so it must not trust a successful open.
+    if as_root and not _can_map_root():
+        pytest.skip("Needs an unprivileged user namespace")
+
+    def make(path):
+        path.write_bytes(b"png bytes")
+        path.chmod(mode)
+
+    info = _snapshot(tmp_path, make, as_root=as_root)
+    assert info["exists"] and info["readable"] is readable
+    if as_root:
+        # Root opened the file, so the owner bit, not a refused open, decided.
+        assert info["regular"]
+    if readable:
+        snapshot = Path(info["path"])
+        assert snapshot.read_bytes() == b"png bytes"
+        snapshot.unlink()
+        snapshot.parent.rmdir()
+    else:
+        assert info["path"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "output",
+    [
+        {"exists": True, "regular": False, "readable": True, "bytes": 0, "path": None},
+        {"exists": True, "regular": True, "readable": False, "bytes": 0, "path": None},
+    ],
+    ids=["directory", "unreadable"],
+)
+async def test_remote_render_scores_a_directory_or_unreadable_output_as_invalid(remote_sandbox, tmp_path, output):
+    # The program's own output, not the infrastructure, so verify() scores it and does not mask it.
+    cls, instances = remote_sandbox
+    cls.output = output
+    result = await remote_attempt(tmp_path)
+    assert result.status == "invalid_output"
+    assert instances[0].downloads == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirmed", [True, False], ids=["confirmed-oom", "other-failure"])
+async def test_remote_render_counts_only_a_confirmed_out_of_memory_kill(remote_sandbox, tmp_path, confirmed):
+    # A confirmed out-of-memory kill during the program gives code_error, which verify() scores as one unmasked zero.
+    # Any other provider failure stays an infrastructure failure, which verify() retries and then masks.
+    cls, instances = remote_sandbox
+    cls.program_error = NgFailureEvent(
+        boundary="sandbox",
+        failure_kind=PROVIDER_OOM_KILLED if confirmed else PROVIDER_UNAVAILABLE,
+        failure_reason="Sandbox was OOM-killed" if confirmed else "Sandbox ended for an unknown reason",
+    )
+    with RequestFailureLog.capture() as log:
+        result = await remote_attempt(tmp_path)
+        report = log.reply_report(None)
+    (sandbox,) = instances
+    assert sandbox.downloads == []
+    # The output is not checked after the program fails.
+    assert len(sandbox.calls) == 2
+    recorded = [event.failure_kind for event in report.events.values()]
+    if confirmed:
+        assert result.status == "code_error"
+        assert result.diagnostics["execution"]["failure_kind"] == PROVIDER_OOM_KILLED
+        assert "memory limit" in result.diagnostics["execution"]["stderr"]
+        assert recorded == [PROVIDER_OOM_KILLED]
+    else:
+        assert result.status == "infrastructure_failure"
+        assert "unknown reason" in result.diagnostics["error"]
+        assert recorded == []

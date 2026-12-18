@@ -80,6 +80,7 @@ from nemo_gym.core import (
     rebuild_failure,
     restore_saved_failure_report,
     rollout_context,
+    task_model_call_sampling,
     with_saved_failure_report,
 )
 from nemo_gym.core.failure_kinds import PROVIDER_CREDENTIALS_REJECTED
@@ -267,6 +268,14 @@ class SingleAgentTurnEnvironmentServerConfig(AttemptSandboxEnvironmentServerConf
             "observation alone, as one user message, for a resources server that builds the episode's whole prompt at "
             "the seed while its rows carry an input of their own. The resources seed and /verify receive the row's "
             "input either way, and so does the agent when the seed returns no observation."
+        ),
+    )
+    use_task_model_call_sampling: bool = Field(
+        default=False,
+        description=(
+            "When the episode carries model sampling, apply the task's max_output_tokens to each trained model call "
+            "and read its template effort from metadata.chat_template_kwargs.reasoning_effort. The activation "
+            "keeps its other controls. The original task is still used for verification."
         ),
     )
     max_episode_steps: PositiveInt | None = Field(
@@ -1276,6 +1285,14 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
 
     async def _invoke_agent(self, request: SingleAgentTurnRequest, handles: "SessionHandles") -> NeMoGymResponse:
         params = request.task.task_input.responses_create_params
+        if self.config.use_task_model_call_sampling and request.model_sampling is not None:
+            try:
+                params, sampling = task_model_call_sampling(params, request.model_sampling)
+            except (TypeError, ValueError) as error:
+                raise self._failure(
+                    stage="agent", failure_reason=f"Invalid per-call task sampling: {error}", terminal=True
+                ) from error
+            request = request.model_copy(update={"model_sampling": sampling})
         if handles.observation:
             input_items = [] if self.config.seed_observation == "replace_input" else params.input
             if isinstance(input_items, str):

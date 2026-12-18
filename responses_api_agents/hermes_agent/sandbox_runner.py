@@ -105,6 +105,10 @@ def _run(payload: dict[str, Any], session_dir: Path, *, output_path: Path | None
 
     # Hermes runs top-level delegations in the background and delivers their results between turns, which a
     # one-turn run never reaches. The joined delegate_task finishes its children inside the tool call.
+    effort = payload.get("reasoning_effort")
+    reasoning_config = {"enabled": effort != "none"}
+    if effort and effort != "none":
+        reasoning_config["effort"] = effort
     with gateway_delegation_inline_scope(True):
         agent = AIAgent(
             base_url=payload["model_base_url"],
@@ -113,7 +117,7 @@ def _run(payload: dict[str, Any], session_dir: Path, *, output_path: Path | None
             provider="custom",
             api_mode="chat_completions",
             request_overrides={"temperature": payload["temperature"]} if payload["temperature"] is not None else {},
-            reasoning_config={"enabled": True},
+            reasoning_config=reasoning_config,
             skip_background_review=True,
             max_iterations=payload["max_turns"],
             max_tokens=payload["max_tokens"],

@@ -114,6 +114,8 @@ looping_workers: 4
 
 Enable this option in the collection config, or pass `++assess_looping=true` on the command line, to check assistant and reasoning text for severe repetition. It is off by default.
 
+For individual tasks, set `assess_looping: true` in the overrides passed to `serve_benchmark`. The `TaskRunner` reads these settings and saves `is_looping` in `outcome.raw`. Runners using the same registry configuration object on one event loop share a pool.
+
 `looping_workers` sets the number of CPU processes used for these checks and defaults to four. Finished rollouts share a persistent pool, and checks run concurrently with HTTP requests. The 30-second assessment deadline includes waiting for a worker.
 
 Collection checks a sizing limit of 256 nominal responses per worker before dispatch. It uses `max_resident_rollout_tasks` when set, since that caps tasks through assessment, and otherwise uses the resolved `num_samples_in_parallel`. Request concurrency is only a sizing heuristic: completed requests can accumulate while assessment continues. If neither limit is set, collection warns and leaves concurrency unchanged. Increase `looping_workers` or lower the applicable limit if the check fails.

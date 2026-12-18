@@ -27,12 +27,15 @@ from omegaconf import OmegaConf
 from nemo_gym.client import ServerClient
 from nemo_gym.config import GlobalConfigDictParser, ModelServerRef, ResourcesServerRef
 from nemo_gym.core import (
+    ModelCallSampling,
     NeMoGymChatCompletionCreateParamsNonStreaming,
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseFunctionToolCall,
     NeMoGymResponseOutputMessage,
+    encode_model_sampling,
+    model_sampling_context,
 )
 from nemo_gym.models.token_capture import ParentResolutionStatus, TokenEntry, resolve_terminal, stamp_lineage
 from nemo_gym.models.token_capture.consumer import _assemble
@@ -815,6 +818,22 @@ class TestEnv:
         assert env["FOO"] == "bar"
         assert "EMPTY" not in env
 
+    @pytest.mark.parametrize("effort", ["low", "none"])
+    def test_local_row_effort_overrides_only_the_opencode_1_solver_option(self, effort: str) -> None:
+        options = {"reasoningEffort": "high", "keep": True}
+        agent = _make_agent(
+            model="solver",
+            opencode_version="1.19.6",
+            model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
+            opencode_config={"provider": {"nemo": {"models": {"solver": {"options": options}}}}},
+        )
+        with patch.object(agent, "_resolve_model_base_url", return_value="http://model/v1"):
+            with model_sampling_context(encode_model_sampling(ModelCallSampling(reasoning_effort=effort))):
+                tagged = agent._build_opencode_config()
+            original = agent._build_opencode_config()
+        assert tagged["provider"]["nemo"]["models"]["solver"]["options"] == {"reasoningEffort": effort, "keep": True}
+        assert original["provider"]["nemo"]["models"]["solver"]["options"] == {"reasoningEffort": "high", "keep": True}
+
     def test_model_server_builds_local_provider(self) -> None:
         agent = _make_agent(
             model="Qwen3.6-35B-A3B",
@@ -1099,6 +1118,34 @@ def test_legacy_recipe_scores_only_runs_the_outcome_policy_grades(
         assert response.json()["detail"].startswith(
             "HTTP 503: Service Unavailable" if last_assistant is _ENDPOINT_OUTAGE else "OpenCode exited with code 1"
         )
+
+
+@pytest.mark.parametrize("agent_type", [OpenCodeAgent, OpenCodeLegacyAgent])
+def test_direct_endpoint_cannot_silently_drop_row_effort(agent_type):
+    from fastapi.testclient import TestClient
+
+    agent = agent_type(config=_config(openai_base_url="http://model/v1"), server_client=MagicMock(spec=ServerClient))
+    segment = encode_model_sampling(ModelCallSampling(reasoning_effort="low"))
+    with patch.object(agent, "_ensure_local_runtime", AsyncMock()) as install:
+        with TestClient(agent.setup_webserver()) as client:
+            response = client.post(f"/ng-sampling/{segment}/v1/responses", json={"input": "task"})
+    assert response.status_code == 409, response.text
+    assert "model_server" in response.json()["detail"]
+    install.assert_not_awaited()
+
+
+def test_legacy_direct_endpoint_rejects_row_effort_before_seed():
+    from fastapi.testclient import TestClient
+
+    agent = OpenCodeLegacyAgent(
+        config=_config(openai_base_url="http://model/v1"), server_client=MagicMock(spec=ServerClient)
+    )
+    body = _LEGACY_RUN_BODY.model_dump(mode="json") | {"_ng_model_sampling": {"reasoning_effort": "low"}}
+    with TestClient(agent.setup_webserver()) as client:
+        response = client.post("/run", json=body)
+    assert response.status_code == 409, response.text
+    assert "model_server" in response.json()["detail"]
+    agent.server_client.post.assert_not_called()
 
 
 class TestRepoDir:
