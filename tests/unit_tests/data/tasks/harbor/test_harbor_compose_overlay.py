@@ -35,7 +35,11 @@ from nemo_gym.data.tasks.harbor.compose_overlay import (
 )
 from nemo_gym.data.tasks.harbor.digest import context_digest
 from nemo_gym.data.tasks.harbor.dockerfile import RECORD_VERSION, OverlayRun
-from nemo_gym.data.tasks.harbor.image_configs import load_compose_document, record_compose_images
+from nemo_gym.data.tasks.harbor.image_configs import (
+    compose_environment_from_host,
+    load_compose_document,
+    record_compose_images,
+)
 from nemo_gym.data.tasks.harbor.models import HarborMCPServer
 from nemo_gym.data.tasks.harbor.prepare import prepare_target, run_images
 from nemo_gym.data.tasks.harbor.records import BUILT_IMAGES_FILE, IMAGE_CONFIGS_FILE
@@ -646,6 +650,48 @@ def memory_overlay(tmp_path: Path, **extra) -> HarborComposeOverlay:
     return HarborComposeOverlay(
         files=files, mcp_servers=[{"name": "redis-memory", "transport": "sse", "url": "http://mcp:9000/sse"}], **extra
     )
+
+
+@pytest.mark.parametrize(
+    ("task_services", "overlay_services", "task_env", "from_host"),
+    [
+        ("main:\n    environment: [CHECK=strict, 'TEST=${TEST_DIR}']", None, "", False),
+        ("main:\n    environment: ['KEY=$JUDGE_KEY']", None, "", True),
+        ("main:\n    environment: [JUDGE_KEY]", None, "", True),
+        (None, "main:\n    environment:\n      MODE: fast", "", False),
+        (None, "main:\n    environment:\n      KEY: ${JUDGE_KEY}", "", True),
+        (None, "main:\n    env_file: keys.env", "", True),
+        # A default reads its variable only where the task's own value is empty: an empty FALLBACK reads the host's.
+        ("main:\n    environment:\n      KEY: ${FALLBACK:-${SAMPLE_INPUT}}", None, 'FALLBACK = ""', True),
+        ("main:\n    environment:\n      KEY: ${FALLBACK:-${SAMPLE_INPUT}}", None, 'FALLBACK = "lit"', False),
+        # A host template in the task's env is the host's value, not the task's.
+        ("main:\n    environment:\n      KEY: ${FALLBACK}", None, 'FALLBACK = "${HOST_KEY}"', True),
+        # A list entry is split after interpolation, where Compose splits it: PAIR is read from the host.
+        ("main:\n    environment: ['${PAIR:-JUDGE_KEY=literal}']", None, "", True),
+        # A pass-through of a name the task's env sets is the task's value.
+        ("main:\n    environment: [CHECK]", None, 'CHECK = "strict"', False),
+        # A sidecar test.sh can call by service name counts like main.
+        ("main:\n    image: x\n  judge:\n    environment:\n      KEY: ${JUDGE_KEY}", None, "", True),
+        (None, "judge:\n    image: org/judge:1\n    environment: [JUDGE_KEY]", "", True),
+        (None, "judge:\n    image: org/judge:1\n    env_file: keys.env", "", True),
+        (None, "judge:\n    image: org/judge:1\n    environment:\n      MODE: fast", "", False),
+        # A service the overlay drops reads nothing.
+        (None, "judge: !reset null", "", False),
+    ],
+)
+def test_compose_environment_from_host_names_what_a_shared_verifier_could_reach(
+    tmp_path, task_services, overlay_services, task_env, from_host
+):
+    compose = f"services:\n  {task_services}\n" if task_services else None
+    folder = write_task(tmp_path / "ds", "t", compose=compose)
+    if task_env:
+        (folder / "task.toml").write_text((folder / "task.toml").read_text() + f"\n[environment.env]\n{task_env}\n")
+    task = load_task(folder)
+    overlay = None
+    if overlay_services:
+        file = write_overlay(tmp_path / "overlay", "o.yaml", f"services:\n  {overlay_services}\n")
+        overlay = HarborComposeOverlay(files=[file])
+    assert compose_environment_from_host(task, overlay) is from_host
 
 
 class TestLoadComposeDocument:
