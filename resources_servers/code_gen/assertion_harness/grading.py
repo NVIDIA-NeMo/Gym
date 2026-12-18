@@ -89,6 +89,15 @@ def _failed(message: str = "Assertion Failed", **details: Any) -> tuple[int, dic
     return -2, {"error_code": -2, "error_message": message, **details}
 
 
+def _shown(value: object) -> str:
+    try:
+        return repr(value)[:_MAX_SHOWN_CHARS]
+    except Exception:
+        # Only explains the verdict, which stands: NumPy cannot show a string array holding a code point past
+        # U+10FFFF.
+        return f"<{type(value).__name__} that cannot be shown>"
+
+
 def _judge(check: AssertionCheck, outcome: StepOutcome) -> tuple[bool | int, dict[str, Any]]:
     if check.judge == "ran":
         return True, {}
@@ -107,8 +116,8 @@ def _judge(check: AssertionCheck, outcome: StepOutcome) -> tuple[bool | int, dic
         passed = _passes(check, actual)
     except Exception as error:
         # As the assert would have raised in the candidate's process, such as comparing a str with a number.
-        return -4, {"error_code": -4, "error_message": "Runtime Error", "error": repr(error)[:_MAX_SHOWN_CHARS]}
-    return (True, {}) if passed else _failed(output=repr(actual)[:_MAX_SHOWN_CHARS])
+        return -4, {"error_code": -4, "error_message": "Runtime Error", "error": _shown(error)}
+    return (True, {}) if passed else _failed(output=_shown(actual))
 
 
 def grade_assertion_run(checks: tuple[AssertionCheck, ...], run: AssertionRun) -> tuple[list[bool | int], dict]:

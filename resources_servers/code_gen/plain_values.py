@@ -5,8 +5,9 @@
 The sandbox encodes what the candidate returned (``encode_value``), and the server decodes it (``decode_value``) and
 compares it with the expected value, as the harness once did in the candidate's process. Only plain data crosses: the
 JSON types, and tags for the rest (tuples, sets, dicts with any keys, bytes, complex, ``Decimal``, ``Fraction``, and
-NumPy scalars and arrays with their dtype), so the comparison sees the types the candidate returned and never runs its
-code. Uploaded with both harnesses; standard library only, importing NumPy only to decode a NumPy value.
+NumPy scalars and arrays with their dtype, a masked array with its mask, and a character array), so the comparison
+sees the types the candidate returned and never runs its code. Uploaded with both harnesses; standard library only,
+importing NumPy only to decode a NumPy value.
 """
 
 import base64
@@ -64,7 +65,14 @@ def _plain(value):
     if numpy is not None and isinstance(value, numpy.generic) and value.dtype.kind in _NUMPY_SCALAR_KINDS:
         return {"numpy": _numpy_bytes(numpy.asarray(value))}
     if numpy is not None and isinstance(value, numpy.ndarray):
-        # A subclass, such as a matrix, as its base array.
+        if type(value) is not numpy.ndarray:
+            # Two subclasses compare differently from their base array: a masked array's missing values equal
+            # nothing, whatever is stored under them, and a character array ignores trailing whitespace.
+            if isinstance(value, numpy.ma.MaskedArray):
+                return {"masked": [_plain(value.data), _plain(numpy.ma.getmaskarray(value))]}
+            if isinstance(value, numpy.char.chararray):
+                return {"chararray": _plain(numpy.asarray(value))}
+        # Any other subclass, such as a matrix, as its base array.
         array = numpy.asarray(value)
         if array.dtype.kind in _NUMPY_ARRAY_KINDS:
             return {"ndarray": [*_numpy_bytes(array), list(array.shape)]}
@@ -113,6 +121,27 @@ def _numpy_objects(items: list):
     return array
 
 
+def _masked(data, mask):
+    import numpy
+
+    if not (
+        isinstance(data, numpy.ndarray)
+        and isinstance(mask, numpy.ndarray)
+        and mask.dtype == bool
+        and mask.shape == data.shape
+    ):
+        raise ValueError("not a masked array")
+    return numpy.ma.MaskedArray(data, mask=mask)
+
+
+def _chararray(array):
+    import numpy
+
+    if not (isinstance(array, numpy.ndarray) and array.dtype.kind in "US"):
+        raise ValueError("not a character array")
+    return array.view(numpy.char.chararray)
+
+
 def _decoded(value):
     kind = type(value)
     if kind in _SCALARS:
@@ -147,6 +176,10 @@ def _decoded(value):
                     return _numpy_objects(_decoded(data)).reshape(shape)
                 if type(data) is str:
                     return _numpy_values(dtype, data).reshape(shape)
+        if tag == "masked" and type(body) is list and len(body) == 2:
+            return _masked(*map(_decoded, body))
+        if tag == "chararray":
+            return _chararray(_decoded(body))
     raise ValueError("not a tagged plain value")
 
 

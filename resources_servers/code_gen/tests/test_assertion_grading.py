@@ -30,6 +30,9 @@ _SOLUTION = (
 _PRIME = "def is_prime(n):\n    return n > 1 and all(n % d for d in range(2, n))"
 _FAILED = "Assertion Failed"
 _RUNTIME = "Runtime Error"
+_MASKED = "import math\nimport numpy as np\ndef f():\n    return np.ma.masked"
+# A string array holding a code point past U+10FFFF, which Python cannot show.
+_NO_REPR = "import numpy as np\ndef f():\n    return np.array([0x110000], dtype=np.uint32).view('U1')"
 
 
 # Each expected result is what the harness that ran the tests as written in the candidate's process returned.
@@ -196,6 +199,48 @@ _RUNTIME = "Runtime Error"
         ),
         ("import numpy as np\ndef f():\n    return np.array(['a'])", ["assert f() == ['a']"], [True], None),
         ("import numpy as np\ndef f():\n    return np.array([1, 2])", ["assert len(f()) == 2"], [True], None),
+        # A masked value is missing, so it equals nothing, whatever number is stored under it.
+        *(
+            (_MASKED, [test], [-2], _FAILED)
+            for test in [
+                "assert f() == 0",
+                "assert f()",
+                "assert f() < 1",
+                "assert f() in [0]",
+                "assert math.isclose(f(), 0.0)",
+                "assert abs(f() - 0.0) < 1e-9",
+            ]
+        ),
+        (_MASKED, ["assert not f()", "assert f() is not None"], [True] * 2, None),
+        (
+            "import numpy as np\ndef f():\n    return np.ma.array([7], mask=[True])",
+            ["assert f() == [7]"],
+            [-2],
+            _FAILED,
+        ),
+        (
+            "import numpy as np\ndef f():\n    return np.ma.array([7], mask=[False])",
+            ["assert f() == [7]"],
+            [True],
+            None,
+        ),
+        # A character array ignores trailing whitespace.
+        ("import numpy as np\ndef f():\n    return np.char.array(['a '])", ["assert f() == ['a']"], [True], None),
+        # A value that cannot be displayed still fails its test.
+        (_NO_REPR, ["assert f() == ['a']"], [-2], _FAILED),
+        (_NO_REPR, ["assert f() in [['a']]"], [-2], _FAILED),
+        (_NO_REPR, ["assert f()"], [True], None),
+        # isclose is judged on the server under the names the tests import it as.
+        ("def f():\n    return 2", ["import math as m", "assert not m.isclose(f(), 4.5)"], [True] * 2, None),
+        ("def f():\n    return 4.5", ["import math as m", "assert not m.isclose(f(), 4.5)"], [True, -2], _FAILED),
+        ("def f():\n    return 4.5", ["from math import isclose as near", "assert near(f(), 4.5)"], [True] * 2, None),
+        ("def f():\n    return 2", ["from math import isclose as near", "assert near(f(), 4.5)"], [True, -2], _FAILED),
+        ("def f():\n    return 4.5", ["import math", "m = math", "assert m.isclose(f(), 4.5)"], [True] * 3, None),
+        ("def f():\n    return 4.5", ["from math import *", "assert isclose(f(), 4.5)"], [True] * 2, None),
+        # Another module's isclose, with its own tolerances, is an ordinary call.
+        ("def f():\n    return 4.5", ["from numpy import isclose", "assert isclose(f(), 4.50004)"], [True] * 2, None),
+        ("def f():\n    return 4.5", ["import numpy as math", "assert math.isclose(f(), 4.50004)"], [True] * 2, None),
+        ("def f():\n    return 4.5", ["from numpy import *", "assert isclose(f(), 4.50004)"], [True] * 2, None),
     ],
 )
 async def test_honest_candidates_grade_as_before(tmp_path: Path, generation, tests, expected, message) -> None:
@@ -279,6 +324,51 @@ def test_the_expected_value_never_reaches_the_sandbox(test: str) -> None:
     check = split_assertion_test(test)
     assert "1.25" not in check.source
     assert 1.25 in (check.expected if isinstance(check.expected, list) else [check.expected])
+
+
+@pytest.mark.parametrize(
+    "tests, check",
+    [
+        (
+            ["import math as m", "assert not m.isclose(f(), 1.25)"],
+            AssertionCheck("eval", "(m.isclose, f())[1]", "isclose", expected=1.25, negated=True),
+        ),
+        (
+            ["from math import isclose as near", "assert near(f(), 1.25)"],
+            AssertionCheck("eval", "(near, f())[1]", "isclose", expected=1.25),
+        ),
+        (
+            ["import math", "m = math", "assert m.isclose(1.25, f())"],
+            AssertionCheck("eval", "(m.isclose, f())[1]", "isclose", expected=1.25),
+        ),
+        (
+            ["from math import isclose", "near = isclose", "assert near(f(), 1.25, abs_tol=0.5)"],
+            AssertionCheck("eval", "(near, f())[1]", "isclose", expected=1.25, abs_tol=0.5),
+        ),
+        (
+            ["from math import *", "assert isclose(f(), 1.25)"],
+            AssertionCheck("eval", "(isclose, f())[1]", "isclose", expected=1.25),
+        ),
+        # Once the tests bind the name to something else, it is an ordinary call (see the README).
+        (["from numpy import isclose", "assert isclose(f(), 1)"], AssertionCheck("eval", "isclose(f(), 1)", "truthy")),
+        (
+            ["import numpy as math", "assert math.isclose(f(), 1)"],
+            AssertionCheck("eval", "math.isclose(f(), 1)", "truthy"),
+        ),
+        (["from numpy import *", "assert isclose(f(), 1)"], AssertionCheck("eval", "isclose(f(), 1)", "truthy")),
+        (
+            ["import math as m", "m = Solution()", "assert m.isclose(f(), 1)"],
+            AssertionCheck("eval", "m.isclose(f(), 1)", "truthy"),
+        ),
+    ],
+)
+def test_isclose_is_judged_on_the_server_under_the_names_the_tests_import(tests: list[str], check) -> None:
+    assert AssertionTests(type="assertions", tests=tests).checks[-1] == check
+
+
+def test_an_imported_isclose_inside_an_expression_is_rejected() -> None:
+    with pytest.raises(ValidationError, match="Invalid assertion test at index 1: a comparison needs"):
+        AssertionTests(type="assertions", tests=["import math as m", "assert m.isclose(f(), 1.25) == True"])
 
 
 @pytest.mark.parametrize(
@@ -412,6 +502,24 @@ def test_subclasses_arrive_as_their_base_type(value, plain) -> None:
 
 
 @pytest.mark.parametrize(
+    "value",
+    [
+        np.ma.masked,
+        np.ma.array([7, 8], mask=[True, False]),
+        np.ma.array([[0.5]], mask=[[False]]),
+        np.ma.array(["a", 1], dtype=object, mask=[True, False]),
+        np.char.array(["a ", "b"]),
+    ],
+)
+def test_arrays_that_compare_differently_keep_how_they_compare(value) -> None:
+    decoded = decode_value(encode_value(value))
+    for kind in (np.ma.MaskedArray, np.char.chararray):
+        assert isinstance(decoded, kind) is isinstance(value, kind)
+    assert np.array_equal(np.ma.getmaskarray(decoded), np.ma.getmaskarray(value))
+    assert np.array_equal(np.ma.getdata(decoded), np.ma.getdata(value))
+
+
+@pytest.mark.parametrize(
     "text",
     [
         '{"tuple": 1}',
@@ -429,6 +537,10 @@ def test_subclasses_arrive_as_their_base_type(value, plain) -> None:
         '{"ndarray": ["<i8", "AAAAAAAAAAA=", [2]]}',
         '{"ndarray": ["<i8", "AAAAAAAAAAA=", ["1"]]}',
         '{"ndarray": ["|O", [{"pickle": 1}], [1]]}',
+        '{"masked": [1, true]}',
+        '{"masked": [{"ndarray": ["<i8", "AAAAAAAAAAA=", [1]]}, {"ndarray": ["|b1", "AQ==", []]}]}',
+        '{"masked": [{"ndarray": ["<i8", "AAAAAAAAAAA=", [1]]}, {"ndarray": ["|u1", "AQ==", [1]]}]}',
+        '{"chararray": {"ndarray": ["<i8", "AAAAAAAAAAA=", [1]]}}',
         '{"dict": [[[1], 2]]}',
         "[" * 100_000 + "]" * 100_000,
     ],

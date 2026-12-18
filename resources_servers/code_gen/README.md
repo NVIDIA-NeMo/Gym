@@ -39,7 +39,7 @@ expected outputs. It runs each test in a new process that holds only that test's
 there, with its module-level code, and run once. The process returns what the candidate printed or, for
 `fn_name` tasks, its return value as JSON with tags for the types JSON lacks (`plain_values.py`). The server rebuilds
 the value with its own type (a dict with int keys, a tuple, a `Decimal` or `Fraction`, a complex number, a NumPy
-scalar or array with its dtype and shape) and compares the outputs with the expected ones
+scalar or array with its dtype and shape, a masked array with its mask, a character array) and compares the outputs with the expected ones
 (`lcb_integration/grading.py`) using the harness's own comparisons, so they reach the verdicts they reached in the
 candidate's process: a one-element array equals `[1]`, and comparing a longer one is a runtime error (`-4`). A
 returned object that is not plain data, such as one with its own `__eq__`, cannot compare equal to anything. A
@@ -67,7 +67,8 @@ candidate's code, then each test in order in one `__main__` module, under one ti
 encoded as for `fn_name` tasks. The server rebuilds the value and judges it (`assertion_harness/grading.py`), so the
 sandbox never returns a verdict. A value that is not plain data, such as an object with its own `__eq__`, fails its
 test; a subclass of a built-in type, such as `Counter` or a named tuple, arrives as its base type (a NumPy matrix as
-an array), and a NumPy value keeps its dtype, so `numpy.bool_(True) is True` stays false. The
+an array), and a NumPy value keeps its dtype, so `numpy.bool_(True) is True` stays false. A masked array keeps its
+mask, so a missing value equals nothing, and a character array still ignores trailing whitespace. The
 sandbox runs every test unless one raises or times out, and a candidate that exits before the last test fails with
 `-4`. The result lists `True` up to the first failure and then that failure's code (`-1` compile, `-2` assertion,
 `-3` time, `-4` runtime).
@@ -78,7 +79,7 @@ Each test is one statement of one of these forms, with the expected value writte
 |---|---|---|
 | A comparison with a constant on either side: `==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `not in` | `assert f(1) == [1, 2]` | On the server, with Python's operator |
 | `is` or `is not` with `True`, `False` or `None`, on either side | `assert f() is None` | On the server |
-| `math.isclose` or `isclose`, with constant `rel_tol` or `abs_tol`, as the whole condition | `assert math.isclose(f(10), 4188.79, rel_tol=1e-3)` | On the server; the sandbox only looks up the function the test names |
+| `math.isclose`, `isclose`, or a name the tests give it (`import math as m`, `from math import isclose as near`, `m = math`), with constant `rel_tol` or `abs_tol`, as the whole condition | `assert math.isclose(f(10), 4188.79, rel_tol=1e-3)` | On the server; the sandbox only looks up the function the test names |
 | `abs(<candidate> - <constant>)` `<` or `<=` a number | `assert abs(f() - 0.3) < 1e-9` | On the server |
 | `not` before any form above | `assert not math.isclose(f(), 1.0)` | On the server |
 | Truthiness | `assert is_prime(7)`, `assert not is_prime(4)` | On the server, from the returned value |
@@ -97,7 +98,9 @@ fails to load, and at verify time the sample is masked with `failure_kind: verif
 
 Only the assert's own comparison runs on the server. A comparison that the candidate's side makes itself runs in the
 candidate's process, where the candidate's code can replace it: write `assert f(x) == [1, 2]`, not
-`assert numpy.array_equal(f(x), [1, 2])` or `assert f(x).startswith("ab")`. For the same reason a truthiness test or a
+`assert numpy.array_equal(f(x), [1, 2])` or `assert f(x).startswith("ab")`. Once the tests bind `isclose` or `math`
+to another module's, as `from numpy import isclose` does, a call through that name is such an ordinary call, with
+that module's tolerances. For the same reason a truthiness test or a
 setup statement passes whenever the candidate's code returns a truthy value or does not raise.
 
 The tests' code is compiled before the candidate's memory baseline is measured, so test fixtures do not count

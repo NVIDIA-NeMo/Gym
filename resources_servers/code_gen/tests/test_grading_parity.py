@@ -7,9 +7,14 @@ Each expected result and message is what that harness returned for the same cand
 
 import json
 
+import numpy as np
 import pytest
 from lcb_integration.correctness import run_tests
 from lcb_integration.grading import UnitTestRun, grade_outcomes
+
+
+# A long double is a double on some platforms and wider on others, such as x86-64 Linux.
+_LONG_THIRD = bool(np.longdouble(1) / 3 == 1 / 3)
 
 
 def _grade(generation: str, inputs: list[str], outputs: list[str], fn_name: str | None) -> tuple[list, dict]:
@@ -88,8 +93,18 @@ def test_a_returned_value_compares_as_it_did_in_the_candidate_process(returned, 
         ("[np.array([1])]", [[1]], [True], None),
         ("(np.array([1]), 2)", [[1], 2], [True], None),
         ("{'a': np.array([1])}", {"a": [1]}, [True], None),
-        ("np.longdouble(1) / 3", 1 / 3, [True], None),
+        ("np.longdouble(1) / 2", 0.5, [True], None),
+        # Where a long double is wider than a double, its third is not the double's.
+        ("np.longdouble(1) / 3", 1 / 3, [_LONG_THIRD], None if _LONG_THIRD else "Wrong Answer"),
         ("np.clongdouble(1)", 1, [True], None),
+        # A masked value is missing, so it equals nothing; a character array ignores trailing whitespace.
+        ("np.ma.masked", 0, [False], "Wrong Answer"),
+        ("[np.ma.masked]", [0], [False], "Wrong Answer"),
+        ("np.ma.array([7], mask=[True])", [7], [False], "Wrong Answer"),
+        ("np.ma.array(['a'], dtype=object, mask=[True])", ["a"], [False], "Wrong Answer"),
+        ("np.ma.array([7], mask=[False])", [7], [True], None),
+        ("np.ma.array([1, 2], mask=[False, True])", [1, 2], [-4], "Runtime Error"),
+        ("np.char.array(['a '])", ["a"], [True], None),
     ],
 )
 def test_a_returned_array_compares_as_numpy_compares_it(returned, expected, result, message) -> None:

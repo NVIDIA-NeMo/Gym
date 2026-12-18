@@ -58,6 +58,10 @@ from nemo_gym.trajectory import VerifierInvocation
 from nemo_gym.verification import SandboxVerificationError
 
 
+# Assertion runs measure the candidate's memory in /proc.
+_MEASURES_MEMORY = pytest.mark.skipif(not Path("/proc/self/statm").exists(), reason="measures memory in /proc")
+
+
 class TestApp:
     @pytest.fixture(scope="module")
     def code_gen_resources_server_client(self) -> Generator[TestClient, None, None]:
@@ -317,6 +321,41 @@ class TestApp:
             # Printed numbers that the decimal comparison cannot handle fail the test, as an error during testing.
             ("print('1e1000000')", {"inputs": ["\n"], "outputs": ["1\n"]}, 0.0, "Error during testing: "),
             ("print('sNaN')", {"inputs": ["\n"], "outputs": ["1\n"]}, 0.0, "Error during testing: "),
+            # A masked value is missing, so it equals nothing, whatever number is stored under it.
+            pytest.param(
+                "import numpy as np\ndef f():\n    return np.ma.masked",
+                {"type": "assertions", "tests": ["assert f() == 0"]},
+                0.0,
+                "Assertion Failed",
+                marks=_MEASURES_MEMORY,
+            ),
+            (
+                "import numpy as np\ndef f(x):\n    return np.ma.masked",
+                {"inputs": ["1"], "outputs": ["0"], "fn_name": "f"},
+                0.0,
+                "Wrong Answer",
+            ),
+            # A value that cannot be displayed still gets a grade.
+            pytest.param(
+                "import numpy as np\ndef f():\n    return np.array([0x110000], dtype=np.uint32).view('U1')",
+                {"type": "assertions", "tests": ["assert f() == ['a']"]},
+                0.0,
+                "Assertion Failed",
+                marks=_MEASURES_MEMORY,
+            ),
+            (
+                "import numpy as np\ndef f(x):\n    return np.array([0x110000], dtype=np.uint32).view('U1')",
+                {"inputs": ["1"], "outputs": ['["a"]'], "fn_name": "f"},
+                0.0,
+                "Error during testing: ",
+            ),
+            pytest.param(
+                "def f():\n    return 2",
+                {"type": "assertions", "tests": ["import math as m", "assert not m.isclose(f(), 4.5)"]},
+                1.0,
+                None,
+                marks=_MEASURES_MEMORY,
+            ),
         ],
     )
     async def test_returned_and_printed_values_are_graded(
