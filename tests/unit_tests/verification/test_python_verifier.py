@@ -18,8 +18,8 @@ from nemo_gym.sandbox.providers.base import SandboxExecResult, SandboxSpec
 from nemo_gym.sandbox.python_runtime import SandboxPythonRuntime, SandboxRuntimeInstallError
 from nemo_gym.verification import python_verifier
 from nemo_gym.verification.python_verifier import (
-    PythonGraderError,
     PythonVerifier,
+    PythonVerifierError,
     VerifierRuntimeBuildError,
     VerifierSetupError,
 )
@@ -55,7 +55,7 @@ async def test_standalone_grader_returns_results_and_child_timeout_in_one_held_s
             )
 
         assert await grade("x") == {"reward": 1.0}
-        with raises(PythonGraderError) as expired:
+        with raises(PythonVerifierError) as expired:
             await grade("x", delay=2)
         assert expired.value.outcome == "timeout"
         assert await grade("y") == {"reward": 0.0}
@@ -82,7 +82,7 @@ async def test_standalone_grader_returns_results_and_child_timeout_in_one_held_s
     ],
 )
 def test_a_child_outcome_other_than_a_grade_is_a_grader_error(outcome: dict, expected: str) -> None:
-    with raises(PythonGraderError) as failed:
+    with raises(PythonVerifierError) as failed:
         python_verifier._grade_value(outcome)
     assert failed.value.outcome == expected
 

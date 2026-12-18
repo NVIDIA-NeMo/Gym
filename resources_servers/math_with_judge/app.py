@@ -52,8 +52,8 @@ from nemo_gym.telemetry import MeteredSemaphore, resources_operation
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from nemo_gym.verification import (
     JudgeError,
-    PythonGraderError,
     PythonVerifier,
+    PythonVerifierError,
     SandboxVerificationError,
     VerifierSetupError,
     call_judge,
@@ -683,7 +683,7 @@ Example output: "My final verdict is different [[A!=B]]"."""
                 failure_burst_limit=self.config.library_verifier_max_concurrency,
             )
             return float(result["reward"]), result["extracted_answer"], "checked"
-        except PythonGraderError as error:
+        except PythonVerifierError as error:
             if error.outcome == "error":
                 raise LibraryVerifierError(str(error)) from error
             return 0.0, None, error.outcome

@@ -37,7 +37,7 @@ class VerifierRuntimeBuildError(RuntimeError):
     """The server could not prepare the pinned runtime for upload."""
 
 
-class PythonGraderError(Exception):
+class PythonVerifierError(Exception):
     """The grader child timed out, crashed, or reported an error while grading a request."""
 
     def __init__(self, outcome: Literal["timeout", "crashed", "error"], message: str) -> None:
@@ -51,11 +51,11 @@ def _grade_value(outcome: object) -> dict[str, Any]:
             case "checked" if isinstance(outcome.get("value"), dict):
                 return outcome["value"]
             case "timeout":
-                raise PythonGraderError("timeout", "the grader exceeded its time limit")
+                raise PythonVerifierError("timeout", "the grader exceeded its time limit")
             case "crashed":
-                raise PythonGraderError("crashed", "the grader child exited without a result")
+                raise PythonVerifierError("crashed", "the grader child exited without a result")
             case "error" if isinstance(outcome.get("error"), str):
-                raise PythonGraderError("error", outcome["error"])
+                raise PythonVerifierError("error", outcome["error"])
     raise ValueError("invalid Python verifier outcome")
 
 
@@ -106,7 +106,7 @@ class PythonVerifier:
                     f"{self._failures} checks in a row over {elapsed:.0f} s could not run; the last: {error}"
                 ) from error
             raise
-        except PythonGraderError:
+        except PythonVerifierError:
             # The sandbox reached the grader, even if the submitted request failed.
             self._last_failure = None
             raise
@@ -124,7 +124,7 @@ class PythonVerifier:
         install_timeout_s: float = 900,
         failure_burst_limit: int = 1,
     ) -> dict[str, Any]:
-        """Return the validated grade; timeout, crash and grading errors raise PythonGraderError."""
+        """Return the validated grade; timeout, crash and grading errors raise PythonVerifierError."""
         async with AsyncExitStack() as cleanup:
             cleanup.enter_context(self._track_outages(failure_burst_limit))
             try:
