@@ -176,31 +176,32 @@ def normalize_task_fields(row: Dict[str, Any]) -> tuple[Dict[str, Any], List[str
     fields = {k: v for k, v in row.items() if k not in RESERVED_ROW_KEYS}
     conflicts: List[str] = []
     if LEGACY_METADATA_KEY in row:
-        # Compare whole containers before expanding the outer one. A repeated task_data
-        # wrapper must not hide a second, incompatible container from the adapter.
-        nested = row.get(TASK_DATA_ROW_KEY)
+        # Match the single-agent adapter before expanding either copy. Otherwise
+        # a deep duplicate gets compared to an already unwrapped outer value.
+        # Copy only this path and remove wrappers emptied by deduplication.
+        path = [fields]
         seen = set()
+        nested = fields.get(TASK_DATA_ROW_KEY)
         while isinstance(nested, dict) and id(nested) not in seen:
             seen.add(id(nested))
-            if LEGACY_METADATA_KEY in nested and nested[LEGACY_METADATA_KEY] != row[LEGACY_METADATA_KEY]:
-                conflicts.append(LEGACY_METADATA_KEY)
-                break
-            nested = nested.get(TASK_DATA_ROW_KEY)
+            child = dict(nested)
+            path[-1][TASK_DATA_ROW_KEY] = child
+            if LEGACY_METADATA_KEY in child:
+                if child.pop(LEGACY_METADATA_KEY) != row[LEGACY_METADATA_KEY] and LEGACY_METADATA_KEY not in conflicts:
+                    conflicts.append(LEGACY_METADATA_KEY)
+                if not child:
+                    while len(path) > 1 and len(path[-1]) == 1:
+                        path.pop()
+                    del path[-1][TASK_DATA_ROW_KEY]
+                    break
+            path.append(child)
+            nested = child.get(TASK_DATA_ROW_KEY)
     for container_key in (LEGACY_METADATA_KEY, TASK_DATA_ROW_KEY):
         container = fields.pop(container_key, None)
         if isinstance(container, dict):
             for key, value in container.items():
                 if container_key == TASK_DATA_ROW_KEY and key == AGENT_CONTEXT_KEY_NAME:
                     # single_agent_turn also accepts the context here; its TaskData excludes it in either place.
-                    continue
-                if (
-                    container_key == TASK_DATA_ROW_KEY
-                    and key == LEGACY_METADATA_KEY
-                    and TASK_DATA_ROW_KEY in row
-                    and key in row
-                ):
-                    # Only skip a duplicate in the original task_data. A task_data promoted
-                    # from inside verifier_metadata may contain its own grading inputs.
                     continue
                 if key in fields and fields[key] != value:
                     conflicts.append(key)

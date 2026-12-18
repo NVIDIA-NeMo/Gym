@@ -250,8 +250,11 @@ def test_nested_proof_without_reference_passes_strict_dataset_validation():
 
 @pytest.mark.parametrize("same", [False, True])
 @pytest.mark.parametrize("depth", [1, 2])
-def test_duplicate_legacy_containers_match_dataset_and_runtime_validation(same, depth):
+@pytest.mark.parametrize("wrapper", [None, "verifier_metadata", "task_data"])
+def test_duplicate_legacy_containers_match_dataset_and_runtime_validation(same, depth, wrapper):
     outer = {"expected_answer": "2"}
+    if wrapper is not None:
+        outer = {wrapper: outer}
     inner = outer.copy() if same else {"question": "Q"}
     row = {
         "verifier_metadata": outer,
