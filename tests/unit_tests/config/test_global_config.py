@@ -2735,6 +2735,52 @@ class TestConfigLoadErrors:
         assert server["participant_a"]["name"] == "participant_a"
         assert server["participant_b"]["name"] == "participant_b_swapped"
 
+    @mark.parametrize("runtime_value", ["???", "${runtime_url}"])
+    def test_agent_retargeting_leaves_unrelated_runtime_values_unresolved(self, runtime_value: str) -> None:
+        config = self._multi_agent_environment_config()
+        config["unrelated_runtime_url"] = runtime_value
+
+        GlobalConfigDictParser._retarget_environment_servers(config, {"participant_b": "participant_b_swapped"})
+
+        server = config["multi_agent_environment"]["environment_servers"]["multi_agent"]
+        assert server["participant_a"]["name"] == "participant_a"
+        assert server["participant_b"]["name"] == "participant_b_swapped"
+        assert OmegaConf.to_container(config, resolve=False)["unrelated_runtime_url"] == runtime_value
+
+    def test_agent_rename_retargets_interpolated_environment_server(self) -> None:
+        config = OmegaConf.create(
+            {
+                "participant_b": {"responses_api_agents": {"simple_agent": {"entrypoint": "app.py"}}},
+                "renamed_b": {"_inherit_from": "participant_b"},
+                "templates": {
+                    "environment": {
+                        "environment_servers": {
+                            "legacy_agent": {
+                                "entrypoint": "app.py",
+                                "agent_server": {"type": "responses_api_agents", "name": "participant_b"},
+                            }
+                        }
+                    }
+                },
+                "env": "${templates.environment}",
+                "error_on_agent_without_environment_server": True,
+            }
+        )
+        resolved = GlobalConfigDictParser().parse(
+            GlobalConfigDictParserConfig(
+                initial_global_config_dict=OmegaConf.merge(
+                    GlobalConfigDictParserConfig.NO_MODEL_GLOBAL_CONFIG_DICT, config
+                ),
+                skip_load_from_cli=True,
+                skip_load_from_dotenv=True,
+                offline=True,
+            )
+        )
+
+        assert "participant_b" not in resolved
+        assert resolved.env.environment_servers.legacy_agent.agent_server.name == "renamed_b"
+        assert environment_servers_by_agent(resolved) == {"renamed_b": ["env"]}
+
     def test_agent_rename_preserves_multi_agent_environment_and_taskset(self) -> None:
         resolved = GlobalConfigDictParser().parse(
             GlobalConfigDictParserConfig(
