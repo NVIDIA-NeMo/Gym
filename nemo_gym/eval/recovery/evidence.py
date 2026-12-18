@@ -45,6 +45,7 @@ from nemo_gym.eval.recovery.markers import (
     NO_ELIGIBLE_RETRY_REASON,
     PROVISIONAL_MARKER_PREFIX,
 )
+from nemo_gym.rollouts.rollout_recovery import ROLLOUT_STOP_MARKER, WALL_TIME_STOP_REASON
 
 
 # The reason an environment server records when its own episode deadline ends an episode; no kind goes with it.
@@ -107,6 +108,8 @@ COLLECT_SCRIPT = (
     + "TASK_ID_FIELDS = "
     + repr(TASK_ID_FIELDS)
     + "\n"
+    + f"WALL_TIME_STOP_REASON = {WALL_TIME_STOP_REASON!r}\n"
+    + f"ROLLOUT_STOP_MARKER = {ROLLOUT_STOP_MARKER!r}\n"
     + f"UNOBSERVED_CLAIM_REASON = {UNOBSERVED_CLAIM_REASON!r}\n"
     + f"EPISODE_DEADLINE_REASON = {EPISODE_DEADLINE_REASON!r}\n"
     + f"UNREADABLE_CLAIM_REASON = {UNREADABLE_CLAIM_REASON!r}\n"
@@ -844,6 +847,11 @@ def rows(name, skip=0):
                         except (TypeError, ValueError, RecursionError):
                             pass
                         selected[key]["metadata"] = {"ng_agent_outcome": outcome}
+                    if (isinstance(metadata, dict) and metadata.get("stop_reason") == WALL_TIME_STOP_REASON
+                            and ROLLOUT_STOP_MARKER not in metadata):
+                        # The agent's own deadline ended the run, not an operator's stop: that fact alone, never the
+                        # rest of the metadata (is_graded_agent_deadline reads it).
+                        selected[key].setdefault("metadata", {})["stop_reason"] = WALL_TIME_STOP_REASON
                     if answer.get("error") is not None:
                         selected[key]["error"] = {}  # Presence only; diagnostic messages stay on the run host.
                     if isinstance(output, list):
@@ -857,6 +865,9 @@ def rows(name, skip=0):
                     task_id = next((r[k] for k in TASK_ID_FIELDS if r.get(k) is not None), r.get("_ng_task_index"))
                 # Only the scalar task identity leaves the host; dataset content stays in the saved input.
                 selected["_ng_collected_task_id"] = str(task_id) if type(task_id) in (str, int) else None
+            if name == "rollouts.jsonl" and "_ng_result_type" in r:
+                # The environment server type that produced the row, with or without a trajectory.
+                selected["_ng_result_type"] = r["_ng_result_type"]
             # Operation evidence only: prompts, answers, conversations and model payloads stay on the run host.
             trajectory = r.get("ng_trajectory")
             if name == "rollouts.jsonl" and isinstance(trajectory, dict):
@@ -880,7 +891,7 @@ def rows(name, skip=0):
                     "tool_call_count": len(trajectory["tool_calls"]) if isinstance(trajectory.get("tool_calls"), list) else None,
                     "gaps": [{"code": gap.get("code")} if isinstance(gap, dict) else None for gap in trajectory.get("gaps")] if isinstance(trajectory.get("gaps"), list) else None,
                 }
-                for key in ("agent_ref", "_ng_environment_server", "_ng_result_type"):
+                for key in ("agent_ref", "_ng_environment_server"):
                     if key in r:
                         selected[key] = r[key]
             out.append(selected)
