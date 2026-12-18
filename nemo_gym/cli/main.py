@@ -2320,8 +2320,8 @@ COMMANDS = {
             _value_flag(
                 "screening-report",
                 "screening_report",
-                "Screening comparison JSON. Compare fresh runs of the selected checkpoint and baseline "
-                "on the metric used for selection.",
+                "Screening comparison JSON. Confirm the selection metric with fresh runs of the selected checkpoint "
+                "and either the complete screening baseline or fresh baseline runs.",
                 metavar="PATH",
                 quote=True,
             ),
