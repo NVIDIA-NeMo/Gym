@@ -56,6 +56,7 @@ def test_every_old_name_still_selects_a_config(catalog_kinds: dict[str, str]) ->
         # An old name for its taskset's default config selects that config.
         ("deepswe/opencode", "deepswe/opencode.yaml"),
         ("terminal_bench_science/codex", "terminal_bench_science/codex.yaml"),
+        ("terminal_bench_science/resources_server", "terminal_bench_science/codex.yaml"),
     ],
 )
 def test_an_old_name_selects_the_config_it_selected_before(old: str, config: str) -> None:
@@ -77,17 +78,17 @@ def test_terminal_bench_science_routes_are_separate_entries(catalog: tuple[Envir
             "terminal_bench_science/miniswe",
             "terminal_bench_science/codex",
             "terminal_bench_science/miniswe_legacy_agent",
+            "terminal_bench_science/resources_server",
         )
     }
 
     assert resolved == {
         "terminal_bench_science/miniswe": benchmark_dir / "manifest.yaml",
-        "terminal_bench_science/codex": benchmark_dir / "resources_server" / "manifest.yaml",
-        "terminal_bench_science/miniswe_legacy_agent": benchmark_dir / "resources_server" / "manifest.yaml",
+        "terminal_bench_science/codex": benchmark_dir / "all_tasks" / "manifest.yaml",
+        "terminal_bench_science/miniswe_legacy_agent": benchmark_dir / "all_tasks" / "manifest.yaml",
+        "terminal_bench_science/resources_server": benchmark_dir / "all_tasks" / "manifest.yaml",
     }
-    assert (
-        Path(asset_config_path("benchmark", "terminal_bench_science/resources_server")) == benchmark_dir / "codex.yaml"
-    )
+    assert Path(asset_config_path("benchmark", "terminal_bench_science/all_tasks")) == benchmark_dir / "codex.yaml"
 
 
 def test_every_old_name_resolves_to_its_replacements_manifest(catalog: tuple[EnvironmentCatalogEntry, ...]) -> None:
