@@ -1397,6 +1397,8 @@ async def _call_aggregate_metrics(
         print(f"\nKey metrics for {agent_name}:\n" + json.dumps(key_metrics, indent=4))
 
     all_agent_metrics.sort(key=lambda entry: entry[AGENT_REF_KEY_NAME]["name"])
+    split_labels = {prefix for (name, _), prefix in prefixes.items() if counts[name] > 1}
+    split_keys = set()
     metrics_to_log = {}
     for entry in all_agent_metrics:
         # A regular metric prefix can also overlap another agent's key_metrics namespace.
@@ -1404,11 +1406,14 @@ async def _call_aggregate_metrics(
         if metrics_to_log.keys() & exported.keys():
             raise ConfigError("Ambiguous exported metric names across agents and resources servers.")
         metrics_to_log.update(exported)
-    if any(count > 1 for count in counts.values()) and any(exporter.name == "mlflow" for exporter in get_exporters()):
-        # MLflow normalizes paths and shortens long names. A new split prefix can
-        # therefore alias a different metric even when the raw names are distinct.
-        canonical = {_canonical_mlflow_key(key) for key in metrics_to_log}
-        if len(canonical) != len(metrics_to_log):
+        if entry[AGENT_REF_KEY_NAME]["name"] in split_labels:
+            split_keys.update(exported)
+    if split_keys:
+        # A saved aggregate can be exported to MLflow later. Guard names introduced
+        # by splitting, including aliases with unchanged names in the same archive.
+        canonical = {_canonical_mlflow_key(key) for key in split_keys}
+        existing = {_canonical_mlflow_key(key) for key in metrics_to_log.keys() - split_keys}
+        if len(canonical) != len(split_keys) or canonical & existing:
             raise ConfigError("Split verifier metrics have ambiguous names after MLflow normalization.")
     export_metrics(metrics_to_log)
 

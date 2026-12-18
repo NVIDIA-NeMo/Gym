@@ -2565,7 +2565,8 @@ class TestCallAggregateMetrics:
             await _call_aggregate_metrics([{"reward": 1.0}] * len(rows), rows, tmp_path / "out.jsonl")
         assert not exported
 
-    async def test_mlflow_cannot_collapse_a_split_prefix_onto_an_existing_agent(self, monkeypatch, tmp_path):
+    @pytest.mark.parametrize("live", [True, False], ids=["live", "later-export"])
+    async def test_mlflow_cannot_collapse_a_split_prefix_onto_an_existing_agent(self, monkeypatch, tmp_path, live):
         rows = [
             {AGENT_REF_KEY_NAME: {"name": name}, TASK_SOURCE_KEY_NAME: server}
             for name, server in [("agent", "math"), ("agent", "semantic"), ("agent//math", "semantic")]
@@ -2584,16 +2585,18 @@ class TestCallAggregateMetrics:
         monkeypatch.setattr("nemo_gym.eval.rollout_reverification.export_metrics", exported.append)
         backend = MagicMock()
         backend.name = "mlflow"
-        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.get_exporters", lambda: [backend])
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.get_exporters", lambda: [backend] if live else [])
         results = [{"reward": score} for score in (1, 0, 0)]
         with pytest.raises(ConfigError, match="MLflow normalization"):
             await _call_aggregate_metrics(results, rows, tmp_path / "out.jsonl")
         assert not exported
+        assert not (tmp_path / "out_aggregate_metrics.json").exists()
 
-        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.get_exporters", list)
-        await _call_aggregate_metrics(results, rows, tmp_path / "out.jsonl")
+        rows[2][AGENT_REF_KEY_NAME]["name"] = "other"
+        path = await _call_aggregate_metrics(results, rows, tmp_path / "out.jsonl")
+        assert path.is_file()
         assert exported[0]["agent/math/mean"] == 1
-        assert exported[0]["agent//math/mean"] == 0
+        assert exported[0]["other/mean"] == 0
 
     async def test_an_aggregate_call_that_outlasts_the_time_limit_raises(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path

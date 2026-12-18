@@ -207,7 +207,9 @@ run if they mixed verifiers without recording the route.
 If you regrade a subset with a different resources server, keep aggregation enabled
 in `gym eval reverify` to see separate `<agent>/<resources server>` metric prefixes.
 Single-server labels stay unchanged. A later `gym eval aggregate` groups by the
-collected environment.
+collected environment. Split names must remain distinct after MLflow normalizes
+the metric paths, since a saved aggregate can be exported later. If replay reports
+a collision, choose distinct agent or resources server names.
 
 New grades record a `shared_call_id` in the judge evaluation for answer judgments eligible for sharing.
 File replay can reuse a call among flat siblings carrying the same recorded ID.
