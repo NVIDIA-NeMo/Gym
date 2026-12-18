@@ -1220,6 +1220,8 @@ _SEMANTIC_KEYS = frozenset(
         "sampling_overrides",
         "extra_body",
         "chat_template_kwargs",
+        # an agent time limit that replaces every task's own: a 3-hour and a 6-hour budget score differently
+        "agent_timeout_sec_override",
     }
 )
 # A setting named like this is operational (timeouts, retries, transport, ports, concurrency, health, paths, tracking),
