@@ -687,6 +687,13 @@ def _eval_resubmit(args: argparse.Namespace, overrides: list[str]) -> None:
         args._parser.error("--spinup-timeout-reason goes with --server-spinup-timeout-seconds")
     if spinup_timeout is not None and spinup_timeout < 0:
         args._parser.error("--server-spinup-timeout-seconds is a number of seconds, 0 for no limit")
+    serving_nodes, serving_reason = getattr(args, "serving_nodes", None), getattr(args, "serving_reason", None)
+    if (serving_nodes is not None or serving_reason is not None) and (
+        not getattr(args, "recover", False) or inspect_only
+    ):
+        args._parser.error("--serving-nodes and --serving-reason need --recover and cannot be used with --inspect")
+    if (serving_nodes is None) != (serving_reason is None) or (serving_nodes and not serving_reason.strip()):
+        args._parser.error("--serving-nodes and a nonempty --serving-reason go together")
     judge_partition = getattr(args, "judge_partition", None)
     if judge_partition is not None and (not getattr(args, "recover", False) or inspect_only):
         args._parser.error("--judge-partition needs --recover and cannot be used with --inspect")
@@ -754,6 +761,8 @@ def _eval_resubmit(args: argparse.Namespace, overrides: list[str]) -> None:
                 extra["unsafe_resume_reason"] = unsafe_reason
             if spinup_timeout is not None:
                 extra |= {"server_spinup_timeout_seconds": spinup_timeout, "spinup_timeout_reason": spinup_reason}
+            if serving_nodes is not None:
+                extra |= {"serving_nodes": serving_nodes, "serving_reason": serving_reason}
             if judge_partition is not None:
                 extra["judge_partition"] = judge_partition
             if judge_qos is not None:
@@ -2083,6 +2092,25 @@ COMMANDS = {
                     metavar="TEXT",
                     help="Why --server-spinup-timeout-seconds raises the limit; recorded in the job dir's "
                     "spinup-timeout-journal.jsonl with who asked.",
+                ),
+            ),
+            Flag(
+                register=lambda p: p.add_argument(
+                    "--serving-nodes",
+                    type=int,
+                    metavar="N",
+                    help="With --recover: continue the run with the policy model's node pool cut to N nodes, and its "
+                    "instances and the rollout concurrency in proportion, so a run with few rollouts left holds fewer "
+                    "nodes. The model and every task setting stay as saved; job.sh and the saved config are rendered "
+                    "again, and follow-up jobs keep the smaller size.",
+                ),
+            ),
+            Flag(
+                register=lambda p: p.add_argument(
+                    "--serving-reason",
+                    metavar="TEXT",
+                    help="Why --serving-nodes cuts the nodes; recorded in serving-size-journal.jsonl with both sizes "
+                    "and who asked.",
                 ),
             ),
             Flag(

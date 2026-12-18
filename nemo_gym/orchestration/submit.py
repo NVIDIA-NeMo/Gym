@@ -211,6 +211,8 @@ def recover(
     unsafe_resume_reason: str | None = None,
     server_spinup_timeout_seconds: int | None = None,
     spinup_timeout_reason: str | None = None,
+    serving_nodes: int | None = None,
+    serving_reason: str | None = None,
     judge_partition: str | None = None,
     judge_qos: str | None = None,
     auto_repin: bool = True,
@@ -240,6 +242,8 @@ def recover(
     reason and the user are journaled.
     ``server_spinup_timeout_seconds`` (with ``spinup_timeout_reason``) raises how long the run's Gym servers may
     take to become ready, never below the recorded limit; 0 removes it. The raise is journaled in the job dir.
+    ``serving_nodes`` (with ``serving_reason``) continues the run with the policy model's node pool cut to that many
+    nodes, and its instances and the rollout concurrency in proportion; journaled in the run dir.
     For a run whose chain accounting is unknown, the two are also an operator's explicit budget: the run continues
     as an OPERATOR-CONTINUATION with ``extend_retries`` (one when not given) infra retries remaining, recorded in the
     decision and the job dir's operator journal (see ``decide_from_collected``).
@@ -274,6 +278,8 @@ def recover(
         unsafe_resume_reason=unsafe_resume_reason,
         server_spinup_timeout_seconds=server_spinup_timeout_seconds,
         spinup_timeout_reason=spinup_timeout_reason,
+        serving_nodes=serving_nodes,
+        serving_reason=serving_reason,
         judge_partition=judge_partition,
         judge_qos=judge_qos,
         auto_repin=auto_repin,
@@ -362,6 +368,7 @@ def _requested(
     auto_repin: bool = True,
     unsafe_resume_reason: str | None = None,
     server_spinup_timeout_seconds: int | None = None,
+    serving_nodes: int | None = None,
     judge_partition: str | None = None,
     judge_qos: str | None = None,
     rerun_masked_without_artifact: bool = False,
@@ -391,6 +398,7 @@ def _requested(
             server_spinup_timeout_seconds is not None,
             f"--server-spinup-timeout-seconds {server_spinup_timeout_seconds} --spinup-timeout-reason TEXT",
         ),
+        (serving_nodes is not None, f"--serving-nodes {serving_nodes} --serving-reason TEXT"),
         (judge_partition, f"--judge-partition {q(judge_partition or '')}"),
         (judge_qos, f"--judge-qos {q(judge_qos or '')}"),
         (rerun_masked_without_artifact, f"{RERUN_MASKED_FLAGS} TEXT"),
@@ -456,6 +464,8 @@ def _recover(
     unsafe_resume_reason: str | None = None,
     server_spinup_timeout_seconds: int | None = None,
     spinup_timeout_reason: str | None = None,
+    serving_nodes: int | None = None,
+    serving_reason: str | None = None,
     judge_partition: str | None = None,
     judge_qos: str | None = None,
     auto_repin: bool = True,
@@ -782,6 +792,12 @@ def _recover(
                 ),
                 **({"unsafe_resume_reason": unsafe_resume_reason} if unsafe_resume_reason is not None else {}),
                 **_spinup_timeout_raise(server_spinup_timeout_seconds, spinup_timeout_reason),
+                # Passed only when asked for, so executors that predate it work.
+                **(
+                    {"serving_nodes": serving_nodes, "serving_reason": serving_reason}
+                    if serving_nodes is not None
+                    else {}
+                ),
                 **({"operator_continuation": operator} if operator is not None else {}),
                 **segment,
             )
@@ -801,7 +817,7 @@ def _recover(
             pin_plan=pin_plan,
         )
     if decision.action == RecoveryAction.FRESH_RESTART and max_walltime is not None:
-        if repin is not None or extend_retries or extend_attempts:
+        if repin is not None or extend_retries or extend_attempts or serving_nodes is not None:
             raise ValueError("a fresh restart takes only --max-walltime and --walltime-reason")
         try:
             job = require(executor, Resubmittable, "resubmit").resubmit(

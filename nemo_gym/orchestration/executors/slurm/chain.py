@@ -69,7 +69,11 @@ from nemo_gym.eval.recovery.policy import (
 )
 from nemo_gym.orchestration.api import (
     HOST_ENV_REFS,
+    SAVED_CONFIG,
+    SlurmComputeConfig,
     SubmitConfig,
+    VllmNodeServiceConfig,
+    effective_ray_serve,
 )
 from nemo_gym.orchestration.executors.base import SchedulerRefusedError
 from nemo_gym.orchestration.executors.connection import (
@@ -167,6 +171,10 @@ WALLTIME_JOURNAL_NAME = "walltime-extension-journal.jsonl"
 UNSAFE_RESUME_JOURNAL_NAME = "unsafe-resume-journal.jsonl"
 # Appended in the job dir when `gym eval resubmit --recover --server-spinup-timeout-seconds` raises the limit.
 SPINUP_TIMEOUT_JOURNAL_NAME = "spinup-timeout-journal.jsonl"
+# Appended in the run dir when `gym eval resubmit --recover --serving-nodes` continues a benchmark on fewer nodes.
+SERVING_SIZE_JOURNAL_NAME = "serving-size-journal.jsonl"
+# The rollout concurrency settings of a run, which shrink with the nodes that serve its policy model.
+_ROLLOUT_CONCURRENCY_KEYS = ("num_samples_in_parallel", "max_resident_rollout_tasks")
 
 
 class IncompatibleRerenderError(RuntimeError):
@@ -249,6 +257,56 @@ def _spinup_timeout_config(config: SubmitConfig, benchmark: str, seconds: int) -
         update={"benchmarks": {**config.driver.benchmarks, benchmark: bench.model_copy(update={"run": run})}}
     )
     return config.model_copy(update={"driver": driver})
+
+
+def _serving_nodes_config(
+    config: SubmitConfig, cluster: str, benchmark: str, nodes: int
+) -> tuple[SubmitConfig, dict[str, Any]]:
+    """``config`` with the policy model's node pool cut to ``nodes`` nodes, and what changed. The service's instances
+    and the benchmark's rollout concurrency shrink in the same proportion, and the policy addresses are derived again
+    for the smaller pool; every other field stays as saved. Refused when the proportion leaves no whole number of
+    instances, or when the smaller service would start another way than the saved one."""
+    name = config.driver.policy_model or ""
+    service, compute = config.services.get(name), config.compute[cluster]
+    if not isinstance(service, VllmNodeServiceConfig) or not isinstance(compute, SlurmComputeConfig):
+        raise ValueError("--serving-nodes needs a run that serves its policy model from a vllm service of its own job")
+    pool = service.node_pool or (next(iter(compute.node_pools)) if len(compute.node_pools) == 1 else None)
+    if pool is None:
+        raise ValueError(f"--serving-nodes cannot tell which node pool serves {name!r}: the service sets no node_pool")
+    old = compute.node_pools[pool].nodes
+    if not 1 <= nodes < old:
+        raise ValueError(f"--serving-nodes {nodes} is not a node count from 1 to {old - 1}, below the saved {old}")
+    instances, rest = divmod(service.number_of_instances * nodes, old)
+    if service.number_of_instances == 1:
+        instances = 1
+    elif rest:
+        raise ValueError(
+            f"--serving-nodes {nodes} of {old} leaves no whole number of the {service.number_of_instances} instances"
+        )
+    gpus = [g for g in (compute.node_pools[pool].gpus_per_node,) if g is not None]
+
+    def gateway(count: int, replicas: int) -> bool:
+        sized = service.model_copy(update={"number_of_instances": replicas})
+        return effective_ray_serve(sized, 1 if service.server_per_node else count, gpus)
+
+    if gateway(old, service.number_of_instances) != gateway(nodes, instances):
+        raise ValueError(f"--serving-nodes {nodes} would start the model servers another way than the saved {old}")
+    data = config.model_dump(mode="json", context={HOST_ENV_REFS: True})
+    data["compute"][cluster]["node_pools"][pool]["nodes"] = nodes
+    data["services"][name]["number_of_instances"] = instances
+    run = data["driver"]["benchmarks"][benchmark]["run"]
+    if service.server_per_node and "policy_base_url" in run:
+        run["policy_base_url"] = service.node_urls(nodes)  # One address per node, as validation derives it.
+    change = {
+        "node_pool": pool,
+        "nodes": {"from": old, "to": nodes},
+        "number_of_instances": {"from": service.number_of_instances, "to": instances},
+    }
+    for key in _ROLLOUT_CONCURRENCY_KEYS:
+        if type(run.get(key)) is int:
+            change[key] = {"from": run[key], "to": max(1, run[key] * nodes // old)}
+            run[key] = change[key]["to"]
+    return SubmitConfig.model_validate(data, context={SAVED_CONFIG: True}), change
 
 
 def _walltime_config(
@@ -637,6 +695,8 @@ class ChainRecovery:
         fresh_restart: bool = False,
         segment_walltime: str | None = None,
         rerun_masked: Mapping[str, Any] | None = None,
+        serving_nodes: int | None = None,
+        serving_reason: str | None = None,
     ) -> BenchmarkJob:
         """Queue `benchmark`'s job.sh again from its job dir and record the new job id.
 
@@ -670,6 +730,11 @@ class ChainRecovery:
         ``server_spinup_timeout_seconds`` (with ``spinup_timeout_reason``) renders the job with that server
         spin-up limit the same way; it only raises the recorded limit (0 removes it), and the job dir's
         spin-up timeout journal records both limits, the reason and the user once the job is queued.
+        ``serving_nodes`` (with ``keep_budget`` and ``serving_reason``) renders the job the same way with the policy
+        model's node pool cut to that many nodes, and its instances and the rollout concurrency in proportion, so a
+        run with few rollouts left holds fewer nodes; follow-up jobs of the chain queue the same script. The model
+        and every task setting stay as saved, and the run dir's serving-size journal records both sizes, the reason
+        and the user once the job is queued.
         ``operator_continuation`` (with ``keep_budget``) is a decision's OPERATOR-CONTINUATION record for a run whose
         accounting is unknown: under the lock it fills the counters the record names, replaces the unknown-accounting
         marker with a note and keeps the readable counters; each step is undone unless the job is queued, and the job
@@ -712,11 +777,14 @@ class ChainRecovery:
                     spinup_timeout_reason=spinup_timeout_reason,
                     fresh_restart=fresh_restart,
                     segment_walltime=segment_walltime,
+                    serving_nodes=serving_nodes,
+                    serving_reason=serving_reason,
                 )
                 if repin is not None
                 or max_walltime is not None
                 or unsafe_resume_reason is not None
                 or server_spinup_timeout_seconds is not None
+                or serving_nodes is not None
                 else ([], {})
             )
             exports = _submission_exports(config)
@@ -1141,6 +1209,8 @@ class ChainRecovery:
         spinup_timeout_reason: str | None = None,
         fresh_restart: bool = False,
         segment_walltime: str | None = None,
+        serving_nodes: int | None = None,
+        serving_reason: str | None = None,
     ) -> tuple[list[str], dict[str, str]]:
         """The locked shell steps that render one benchmark's job.sh and saved config again, with a repin, a walltime
         raise or both, and the journal entries to append once its job is queued. A fresh restart raises the walltime
@@ -1150,6 +1220,16 @@ class ChainRecovery:
             raise RuntimeError("repin or walltime raise of a submission with several benchmarks is unsupported")
         target, journals = config, {}
         stamp = utc_timestamp(utc_now()).replace(":", "")
+        if serving_nodes is not None:
+            if not keep_budget:
+                raise RuntimeError("--serving-nodes needs --recover: the run continues with its spent budgets")
+            if not (serving_reason or "").strip():
+                raise ValueError("--serving-nodes needs a nonempty --serving-reason")
+            target, change = _serving_nodes_config(target, record.cluster, benchmark, serving_nodes)
+            journals[SERVING_SIZE_JOURNAL_NAME] = json.dumps(
+                {"benchmark": benchmark, **change, "reason": serving_reason, "actor": getpass.getuser(), "at": stamp},
+                sort_keys=True,
+            )
         if repin is not None:
             if not keep_budget:
                 raise RuntimeError("--repin needs --recover: the run continues with its spent budgets")
@@ -1259,6 +1339,7 @@ class ChainRecovery:
                 ("walltime", max_walltime is not None),
                 ("unsafe-resume", unsafe_resume_reason is not None),
                 ("spinup-timeout", server_spinup_timeout_seconds is not None),
+                ("serving-size", serving_nodes is not None),
             )
             if wanted
         ]
