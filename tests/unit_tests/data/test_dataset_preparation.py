@@ -2094,17 +2094,24 @@ class TestCollateTypedTaskRows:
 
 
 class TestSplit:
-    """`split` limits 'train_preparation' to the one dataset type a run dispatches."""
+    """`dataset_type` limits 'train_preparation' to the one dataset type a run dispatches."""
 
     @staticmethod
-    def _global_config_dict(tmp_path: Path, monkeypatch: MonkeyPatch, split: str | None) -> DictConfig:
+    def _global_config_dict(
+        tmp_path: Path,
+        monkeypatch: MonkeyPatch,
+        *,
+        config_split: str | None = None,
+        stale_train_metrics: bool = True,
+    ) -> DictConfig:
         row = {"responses_create_params": {"input": [{"role": "user", "content": "What is 2 + 2?"}]}}
         data_dir = tmp_path / "data"
         data_dir.mkdir()
         (data_dir / "train.jsonl").write_text(json.dumps(row) + "\n")
         (data_dir / "validation.jsonl").write_text(json.dumps(row) + "\n")
-        # A committed train sidecar that no longer matches the train data, as in a fresh checkout.
-        (data_dir / "train_metrics.json").write_text(json.dumps({"Number of examples": 27568}))
+        if stale_train_metrics:
+            # A committed train sidecar that no longer matches the train data, as in a fresh checkout.
+            (data_dir / "train_metrics.json").write_text(json.dumps({"Number of examples": 27568}))
         monkeypatch.chdir(tmp_path)
 
         global_config_dict = GlobalConfigDictParser().parse_no_environment(
@@ -2132,8 +2139,8 @@ class TestSplit:
         with open_dict(global_config_dict):
             global_config_dict["mode"] = "train_preparation"
             global_config_dict["output_dirpath"] = str(tmp_path / "out")
-            if split is not None:
-                global_config_dict["split"] = split
+            if config_split is not None:
+                global_config_dict["split"] = config_split
         return global_config_dict
 
     def test_in_scope_dataset_types(self) -> None:
@@ -2143,17 +2150,17 @@ class TestSplit:
             "benchmark",
         ]
         assert TrainDataProcessorConfig(
-            output_dirpath="", mode="train_preparation", split="validation"
+            output_dirpath="", mode="train_preparation", dataset_type="validation"
         ).in_scope_dataset_types == ["validation"]
 
-    def test_rejects_example_split(self) -> None:
+    def test_rejects_example_dataset_type(self) -> None:
         with raises(ValidationError):
-            TrainDataProcessorConfig(output_dirpath="", mode="train_preparation", split="example")
+            TrainDataProcessorConfig(output_dirpath="", mode="train_preparation", dataset_type="example")
 
-    def test_requested_split_skips_stale_metrics_of_another_split(
+    def test_requested_dataset_type_skips_stale_metrics_of_another_split(
         self, tmp_path: Path, monkeypatch: MonkeyPatch
     ) -> None:
-        TrainDataProcessor().run(self._global_config_dict(tmp_path, monkeypatch, split="validation"))
+        TrainDataProcessor().run(self._global_config_dict(tmp_path, monkeypatch), dataset_type="validation")
 
         out = tmp_path / "out"
         assert (out / "validation.jsonl").read_text().count("\n") == 1
@@ -2161,7 +2168,20 @@ class TestSplit:
         assert not (tmp_path / "data" / "train_metrics_conflict.json").exists()
         assert json.loads((tmp_path / "data" / "train_metrics.json").read_text()) == {"Number of examples": 27568}
 
-    def test_without_split_every_split_is_still_checked(self, tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    def test_without_dataset_type_every_split_is_still_checked(
+        self, tmp_path: Path, monkeypatch: MonkeyPatch
+    ) -> None:
         with raises(ValueError, match="Found conflicting aggregate metrics"):
-            TrainDataProcessor().run(self._global_config_dict(tmp_path, monkeypatch, split=None))
+            TrainDataProcessor().run(self._global_config_dict(tmp_path, monkeypatch))
         assert (tmp_path / "data" / "train_metrics_conflict.json").exists()
+
+    def test_standalone_collation_ignores_config_split_and_writes_all_splits(
+        self, tmp_path: Path, monkeypatch: MonkeyPatch
+    ) -> None:
+        TrainDataProcessor().run(
+            self._global_config_dict(tmp_path, monkeypatch, config_split="validation", stale_train_metrics=False)
+        )
+
+        out = tmp_path / "out"
+        assert (out / "train.jsonl").read_text().count("\n") == 1
+        assert (out / "validation.jsonl").read_text().count("\n") == 1

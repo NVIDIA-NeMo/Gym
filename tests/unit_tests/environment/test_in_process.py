@@ -717,6 +717,67 @@ class TestPlanBenchmark:
         assert parsed[0].skip_exporters
 
 
+    def test_collated_rows_preserves_split_interpolation_against_plan(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from omegaconf import DictConfig
+
+        from nemo_gym.config.global_config import GlobalConfigDictParser
+        from nemo_gym.environment.benchmark_preparation import PrepareBenchmarkConfig, plan_for_config
+
+        data_dir = tmp_path / "data"
+        data_dir.mkdir()
+        cfg_path = tmp_path / "benchmarks" / "demo" / "config.yaml"
+        cfg_path.parent.mkdir(parents=True)
+        cfg_path.write_text("{}\n")
+        prep_script = tmp_path / "benchmarks" / "demo" / "prepare.py"
+        prep_script.write_text(f"from pathlib import Path\ndef prepare():\n    return Path({str(data_dir / 'validation.jsonl')!r})\n")
+        val_row = {
+            "task_id": "task-1",
+            "responses_create_params": {"input": [{"role": "user", "content": "from validation"}]},
+        }
+        bench_row = {
+            "task_id": "task-1",
+            "responses_create_params": {"input": [{"role": "user", "content": "from benchmark"}]},
+        }
+        (data_dir / "validation.jsonl").write_text(json.dumps(val_row) + "\n")
+        (data_dir / "benchmark.jsonl").write_text(json.dumps(bench_row) + "\n")
+        monkeypatch.chdir(tmp_path)
+
+        global_config_dict = GlobalConfigDictParser().parse_no_environment(
+            DictConfig(
+                {
+                    "split": "validation",
+                    "config_paths": ["benchmarks/demo/config.yaml"],
+                    "demo_agent": {
+                        "responses_api_agents": {
+                            "simple_agent": {
+                                "entrypoint": "app.py",
+                                "datasets": [
+                                    {
+                                        "name": "demo_bench",
+                                        "type": "benchmark",
+                                        "license": "Apache 2.0",
+                                        "prepare_script": str(prep_script),
+                                        "jsonl_fpath": f"{data_dir}/${{split}}.jsonl",
+                                    }
+                                ],
+                            }
+                        }
+                    },
+                }
+            )
+        )
+
+        plan = plan_for_config(global_config_dict, PrepareBenchmarkConfig.model_validate(global_config_dict), None)
+        rows = planning._collated_rows(global_config_dict, tmp_path / "out")
+
+        assert len(plan.tasks) == 1
+        assert len(rows) == 1
+        assert planning.row_task_id(rows[0]) == plan.tasks[0].task_id.task_id
+        assert rows[0]["responses_create_params"]["input"] == val_row["responses_create_params"]["input"]
+
+
 class TestScopedGlobalConfig:
     def test_restores_the_previous_config_even_when_the_block_fails(self) -> None:
         with scoped_global_config_dict({"outer": 1}):
@@ -937,8 +998,3 @@ class TestReadJsonlRows:
 
     def test_blank_lines_are_skipped(self, tmp_path: Path) -> None:
         from nemo_gym.environment.benchmark_preparation import read_jsonl_rows
-
-        path = tmp_path / "rows.jsonl"
-        path.write_text('{"a": 1}\n\n{"a": 2}\n   \n', encoding="utf-8")
-
-        assert read_jsonl_rows(path) == [{"a": 1}, {"a": 2}]

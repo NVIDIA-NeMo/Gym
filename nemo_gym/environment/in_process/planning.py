@@ -161,9 +161,10 @@ def _collated_rows(global_config_dict: DictConfig, output_dir: Path) -> list[dic
     TrainDataProcessor().run(
         OmegaConf.merge(
             global_config_dict,
-            # Only the benchmark split is read back, so the config's train and validation data are not prepared.
-            {"mode": "train_preparation", "split": "benchmark", "output_dirpath": str(output_dir)},
-        )
+            {"mode": "train_preparation", "output_dirpath": str(output_dir)},
+        ),
+        # Only the benchmark split is read back, so the config's train and validation data are not prepared.
+        dataset_type="benchmark",
     )
     collated = output_dir / "benchmark.jsonl"
     if not collated.exists():

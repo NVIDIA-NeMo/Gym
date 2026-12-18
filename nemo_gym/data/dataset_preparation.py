@@ -102,7 +102,7 @@ class TrainDataProcessorConfig(BaseNeMoGymCLIConfig):
     mode: Union[Literal["train_preparation"], Literal["example_validation"]] = Field(
         description="Processing mode: 'train_preparation' prepares train/validation datasets for training, 'example_validation' validates example data for PR submission."
     )
-    split: Optional[Union[Literal["train"], Literal["validation"], Literal["benchmark"]]] = Field(
+    dataset_type: Optional[Union[Literal["train"], Literal["validation"], Literal["benchmark"]]] = Field(
         default=None,
         description=(
             "Prepare only the datasets of this type in 'train_preparation' mode, e.g. the split `gym eval run "
@@ -154,7 +154,7 @@ class TrainDataProcessorConfig(BaseNeMoGymCLIConfig):
         if self.mode == "train_preparation":
             # A run that dispatches one split reads only that split's collated file, so the other splits are
             # neither downloaded nor checked against their committed metrics.
-            return [self.split] if self.split is not None else ["train", "validation", "benchmark"]
+            return [self.dataset_type] if self.dataset_type is not None else ["train", "validation", "benchmark"]
         elif self.mode == "example_validation":
             return ["example"]
         else:
@@ -610,11 +610,18 @@ class TrainDataProcessor(BaseModel):
         names = {c.name for c in server_instance_configs}
         return list(server_instance_configs) + [c for c in self._all_server_instance_configs if c.name not in names]
 
-    def run(self, global_config_dict: DictConfig):  # pragma: no cover
+    def run(
+        self,
+        global_config_dict: DictConfig,
+        *,
+        dataset_type: Optional[Union[Literal["train"], Literal["validation"], Literal["benchmark"]]] = None,
+    ):  # pragma: no cover
         """
         See the README section "How To: Prepare and validate data for PR submission or RL training"
         """
         config = TrainDataProcessorConfig.model_validate(global_config_dict)
+        if dataset_type is not None:
+            config = TrainDataProcessorConfig.model_validate({**config.model_dump(), "dataset_type": dataset_type})
 
         self._print_title("Load and validate server instance configs")
         server_instance_configs = self.load_and_validate_server_instance_configs(config, global_config_dict)
