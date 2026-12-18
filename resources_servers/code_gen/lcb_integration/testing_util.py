@@ -36,6 +36,7 @@ from types import ModuleType
 from unittest.mock import mock_open, patch
 
 import numpy as np
+from plain_values import encode_value
 
 
 import_string = "from string import *\nfrom re import *\nfrom datetime import *\nfrom collections import *\nfrom heapq import *\nfrom bisect import *\nfrom copy import *\nfrom math import *\nfrom random import *\nfrom statistics import *\nfrom itertools import *\nfrom functools import *\nfrom operator import *\nfrom io import *\nfrom sys import *\nfrom json import *\nfrom builtins import *\nfrom typing import *\nimport string\nimport re\nimport datetime\nimport collections\nimport heapq\nimport bisect\nimport copy\nimport math\nimport random\nimport statistics\nimport itertools\nimport functools\nimport operator\nimport io\nimport sys\nimport json\nsys.setrecursionlimit(50000)\nsys.set_int_max_str_digits(1 << 20)\n"
@@ -341,17 +342,11 @@ def values_are_close(expected, predicted) -> bool:
         return False
 
 
-def _numpy_scalar(value):
-    # NumPy scalars compared equal to the expected value in-process; keep them gradable as plain numbers.
-    if isinstance(value, np.generic):
-        return value.item()
-    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
-
-
 def run_call_based(code: str, test_input: str, fn_name: str, timeout: float):
     """Call *fn_name* with one test's arguments and return the outcome: its return value as JSON, or a failure.
 
-    The return value leaves this process as JSON, so grading compares plain data and never calls candidate code.
+    The return value leaves this process as JSON (``plain_values``), and grading compares the value it decodes, of the
+    candidate's own type, without calling candidate code.
     """
     # call-based clean up logic
     # need to wrap in try-catch logic after to catch the correct errors, but for now this is fine.
@@ -393,7 +388,7 @@ def run_call_based(code: str, test_input: str, fn_name: str, timeout: float):
     if isinstance(prediction, tuple):
         prediction = list(prediction)
     try:
-        output = json.dumps(prediction, default=_numpy_scalar)
+        output = encode_value(prediction)
     except Exception as e:
         # Grading sees only data; a value JSON cannot carry is a wrong answer.
         return {"status": "unserializable", "output": truncatefn(prediction), "error": repr(e)}

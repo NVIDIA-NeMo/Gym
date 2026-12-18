@@ -116,6 +116,7 @@ class TestSandboxLifecycle:
             f"/tmp/code_gen_verify/{call_dir}/lcb_integration/testing_util.py",
             f"/tmp/code_gen_verify/{call_dir}/assertion_harness/__init__.py",
             f"/tmp/code_gen_verify/{call_dir}/assertion_harness/check.py",
+            f"/tmp/code_gen_verify/{call_dir}/plain_values.py",
             f"/tmp/code_gen_verify/{call_dir}/sandbox_limits.py",
             f"/tmp/code_gen_verify/{call_dir}/request.json",
         }

@@ -57,6 +57,7 @@ _HARNESS_FILES = (
     "lcb_integration/testing_util.py",
     "assertion_harness/__init__.py",
     "assertion_harness/check.py",
+    "plain_values.py",
     "sandbox_limits.py",
 )
 DEFAULT_WORK_DIR = "/tmp/code_gen_verify"

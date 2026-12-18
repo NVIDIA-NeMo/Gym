@@ -6,8 +6,8 @@ Kept to the standard library for execution inside a verification sandbox (``sand
 splits each assertion test (``task_data.split_assertion_test``) and keeps its expected value: what reaches the sandbox
 is the candidate's side of each ``assert`` as an expression, and the setup statements. Here the candidate's code runs,
 then each step in order in the same ``__main__`` module under one time limit: a statement is executed, and an
-expression is evaluated and its value reported as plain data. ``assertion_harness/grading.py`` judges the values on
-the server.
+expression is evaluated and its value reported as plain data (``plain_values``). ``assertion_harness/grading.py``
+judges the values on the server.
 """
 
 import json
@@ -20,6 +20,7 @@ import time
 import types
 from multiprocessing.connection import wait
 
+from plain_values import encode_value
 from sandbox_limits import address_space_bytes, limit_address_space
 
 
@@ -57,61 +58,11 @@ def _compile_steps(steps: list[list[str]]) -> list:
     return compiled
 
 
-# Containers and scalars whose values compare as their base type's: Counter and OrderedDict as dict, a namedtuple as
-# tuple, IntEnum as int, a str enum as str.
-_BASE_VALUES = (
-    (int, int.__int__),
-    (float, float.__float__),
-    (complex, lambda value: complex(value.real, value.imag)),
-    (str, str.__str__),
-    ((bytes, bytearray), bytes),
-    (list, list),
-    (tuple, tuple),
-    (set, set),
-    (frozenset, frozenset),
-    (dict, dict),
-)
-
-
-def _plain(value):
-    """*value* as JSON with tags for the types JSON lacks, or ``TypeError`` for anything but plain data."""
-    kind = type(value)
-    if value is None or kind in (bool, int, float, str):
-        return value
-    if kind is list:
-        return [_plain(item) for item in value]
-    if kind in (tuple, set, frozenset):
-        return {kind.__name__: [_plain(item) for item in value]}
-    if kind is dict:
-        return {"dict": [[_plain(key), _plain(item)] for key, item in value.items()]}
-    if kind is bytes:
-        return {"bytes": value.decode("latin-1")}
-    if kind is complex:
-        return {"complex": [value.real, value.imag]}
-    # Types from modules the candidate imported: a value of one cannot exist unless the module is loaded.
-    numpy, decimal, fractions = (sys.modules.get(name) for name in ("numpy", "decimal", "fractions"))
-    if numpy is not None and isinstance(value, numpy.generic):
-        return _plain(value.item())
-    if decimal is not None and kind is decimal.Decimal:
-        return {"decimal": str(value)}
-    if fractions is not None and kind is fractions.Fraction:
-        return {"fraction": [value.numerator, value.denominator]}
-    for base, convert in _BASE_VALUES:
-        if isinstance(value, base):
-            return _plain(convert(value))
-    raise TypeError(f"{kind.__name__} is not plain data")
-
-
 def _value_outcome(value, budget: int) -> dict:
-    digits = sys.get_int_max_str_digits()
-    # The candidate's integers are reported whatever their size; its own code keeps the limit it set.
-    sys.set_int_max_str_digits(0)
     try:
-        text = json.dumps(_plain(value))
+        text = encode_value(value)
     except (TypeError, ValueError, RecursionError):
         return {"status": "unserializable", "type": type(value).__name__[:_MAX_ERROR_CHARS]}
-    finally:
-        sys.set_int_max_str_digits(digits)
     if len(text) > min(MAX_VALUE_BYTES, budget):
         return {"status": "output_limit"}
     return {"status": "ok", "value": text}

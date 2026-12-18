@@ -4,16 +4,16 @@
 
 Runs only in the Resources Server and is never uploaded to the sandbox. The server splits each test
 (``task_data.split_assertion_test``); the sandbox evaluates the candidate's side and reports its value as plain data
-(``check.check_assertions``). Here each value is decoded into plain Python data and compared with the expected value
-the server kept, so the candidate's code can neither see the expected values nor take part in the comparison.
+(``check.check_assertions``). Here each value is decoded into the value the candidate returned (``plain_values``) and
+compared with the expected value the server kept, so the candidate's code can neither see the expected values nor take
+part in the comparison.
 """
 
 import json
 import math
-from decimal import Decimal
-from fractions import Fraction
 from typing import Any, Literal
 
+from plain_values import decode_value
 from pydantic import BaseModel, ConfigDict, StrictInt
 from task_data import COMPARISON_OPERATORS, AssertionCheck
 
@@ -65,37 +65,7 @@ def parse_assertion_run(text: str, *, checks: tuple[AssertionCheck, ...]) -> Ass
     return run
 
 
-def _decoded(value: Any) -> Any:
-    if value is None or type(value) in (bool, int, float, str):
-        return value
-    if type(value) is list:
-        return [_decoded(item) for item in value]
-    if type(value) is dict and len(value) == 1:
-        ((tag, body),) = value.items()
-        if tag in ("tuple", "set", "frozenset") and type(body) is list:
-            return {"tuple": tuple, "set": set, "frozenset": frozenset}[tag](map(_decoded, body))
-        if tag == "dict" and type(body) is list and all(type(pair) is list and len(pair) == 2 for pair in body):
-            return {_decoded(key): _decoded(item) for key, item in body}
-        if tag == "bytes" and type(body) is str:
-            return body.encode("latin-1")
-        if tag == "complex" and type(body) is list and len(body) == 2 and all(type(part) is float for part in body):
-            return complex(*body)
-        if tag == "decimal" and type(body) is str:
-            return Decimal(body)
-        if tag == "fraction" and type(body) is list and len(body) == 2 and all(type(part) is int for part in body):
-            return Fraction(*body)
-    raise ValueError("not a tagged plain value")
-
-
-def decode_value(text: str) -> Any:
-    """The plain Python value *text* encodes (``check._plain``); ``ValueError`` if it encodes none."""
-    try:
-        return _decoded(json.loads(text))
-    except (TypeError, ValueError, ArithmeticError, RecursionError) as error:
-        raise ValueError(f"not a plain value: {error}") from error
-
-
-def _passes(check: AssertionCheck, actual: Any) -> bool:
+def _holds(check: AssertionCheck, actual: Any) -> bool:
     if check.judge == "compare":
         left, right = (check.expected, actual) if check.expected_first else (actual, check.expected)
         return bool(COMPARISON_OPERATORS[check.op](left, right))
@@ -108,6 +78,11 @@ def _passes(check: AssertionCheck, actual: Any) -> bool:
     if check.judge == "within":
         return bool(COMPARISON_OPERATORS[check.op](abs(actual - check.expected), check.abs_tol))
     raise ValueError(f"unknown judge {check.judge!r}")
+
+
+def _passes(check: AssertionCheck, actual: Any) -> bool:
+    # ``assert not <condition>``: the condition is evaluated, and can raise, the same way.
+    return _holds(check, actual) != check.negated
 
 
 def _failed(message: str = "Assertion Failed", **details: Any) -> tuple[int, dict[str, Any]]:

@@ -15,6 +15,7 @@ request model (silently dropped in transit by pydantic's default extra='ignore')
 """
 
 import ast
+import dataclasses
 import operator
 from dataclasses import dataclass
 from typing import Any, List, Literal, Optional
@@ -52,7 +53,7 @@ class AssertionCheck:
     (the statement ran), ``constant`` (``expected`` is the verdict), ``compare`` (``op`` between the value and
     ``expected``, with ``expected`` on the left when ``expected_first``), ``truthy``, ``falsy``, ``isclose``
     (``math.isclose`` with ``rel_tol`` and ``abs_tol``), or ``within`` (``abs(value - expected)`` ``op``
-    ``abs_tol``).
+    ``abs_tol``). ``negated`` inverts the verdict, for ``assert not <condition>``.
     """
 
     step: Literal["exec", "eval", "none"]
@@ -63,6 +64,7 @@ class AssertionCheck:
     expected_first: bool = False
     rel_tol: float = 1e-09
     abs_tol: float = 0.0
+    negated: bool = False
 
 
 # Builtins an expected value may be built with, from constant arguments.
@@ -158,8 +160,10 @@ def _is_candidate(node: ast.AST) -> bool:
     if isinstance(node, ast.Subscript):
         return _is_candidate(node.value) and _is_argument(node.slice)
     if isinstance(node, ast.Call):
+        # isclose is judged on the server as a whole assert; inside an expression its expected value would go along.
         return (
-            _is_candidate(node.func)
+            not _is_isclose(node.func)
+            and _is_candidate(node.func)
             and all(_is_argument(arg.value if isinstance(arg, ast.Starred) else arg) for arg in node.args)
             and all(_is_argument(keyword.value) for keyword in node.keywords)
         )
@@ -188,8 +192,12 @@ def _one_constant(first: ast.expr, second: ast.expr) -> tuple[ast.expr, Any, boo
 def _split_condition(test: ast.expr) -> AssertionCheck:
     if _is_constant(test):
         return AssertionCheck(step="none", source="", judge="constant", expected=bool(_constant(test)))
-    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not) and _is_candidate(test.operand):
-        return _evaluate(test.operand, "falsy")
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        if _is_candidate(test.operand):
+            return _evaluate(test.operand, "falsy")
+        # The condition is split as it would be on its own, so its expected value stays here too.
+        inner = _split_condition(test.operand)
+        return dataclasses.replace(inner, negated=not inner.negated)
     if isinstance(test, ast.Compare) and len(test.ops) == 1:
         left, op, right = test.left, _COMPARISONS[type(test.ops[0])], test.comparators[0]
         if (
@@ -207,8 +215,15 @@ def _split_condition(test: ast.expr) -> AssertionCheck:
             if sides is not None:
                 return _evaluate(sides[0], "within", op=op, expected=sides[1], abs_tol=_constant(right))
         if op in ("is", "is not"):
-            if _is_candidate(left) and isinstance(right, ast.Constant) and right.value in (True, False, None):
-                return _evaluate(left, "compare", op=op, expected=right.value)
+            for candidate, constant, expected_first in ((left, right, False), (right, left, True)):
+                # By identity: 1 and 0 equal True and False, but are not them.
+                singleton = isinstance(constant, ast.Constant) and any(
+                    constant.value is v for v in (True, False, None)
+                )
+                if _is_candidate(candidate) and singleton:
+                    return _evaluate(
+                        candidate, "compare", op=op, expected=constant.value, expected_first=expected_first
+                    )
             raise InvalidAssertionTests(
                 "`is` and `is not` must compare the candidate's value with True, False or None"
             )
@@ -230,7 +245,10 @@ def _split_condition(test: ast.expr) -> AssertionCheck:
                 "`isclose` needs the candidate's expression, a constant expected value, "
                 "and constant rel_tol or abs_tol"
             )
-        return _evaluate(sides[0], "isclose", expected=sides[1], **tolerances)
+        # The sandbox looks up the function the test names, so a name the candidate's module lacks fails as it would
+        # have, but only the server calls it.
+        lookup = ast.Subscript(ast.Tuple([test.func, sides[0]], ast.Load()), ast.Constant(1), ast.Load())
+        return _evaluate(lookup, "isclose", expected=sides[1], **tolerances)
     if _is_candidate(test):
         return _evaluate(test, "truthy")
     raise InvalidAssertionTests(f"`assert {ast.unparse(test)}` is not a supported form")

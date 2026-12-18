@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Assertion tests are split on the server, run in the sandbox, and judged on the server as Python would."""
 
-import json
 import math
 import sys
 from collections import Counter, OrderedDict, namedtuple
@@ -10,9 +9,9 @@ from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
 
+import numpy as np
 import pytest
-from assertion_harness.check import _plain
-from assertion_harness.grading import decode_value
+from plain_values import decode_value, encode_value
 from pydantic import ValidationError
 from sandbox_execution import check_assertions_in_sandbox
 from task_data import AssertionCheck, AssertionTests, InvalidAssertionTests, TaskData, split_assertion_test
@@ -166,6 +165,19 @@ _RUNTIME = "Runtime Error"
             [True],
             None,
         ),
+        # NumPy values compare as NumPy compares them, and are not the bool singletons.
+        ("import numpy as np\ndef f():\n    return np.bool_(True)", ["assert f() is True"], [-2], _FAILED),
+        ("import numpy as np\ndef f():\n    return np.bool_(False)", ["assert f() is False"], [-2], _FAILED),
+        ("import numpy as np\ndef f():\n    return np.bool_(True)", ["assert f() == True"], [True], None),
+        ("import numpy as np\ndef f():\n    return np.float32(0.1)", ["assert f() == 0.1"], [True], None),
+        ("def f():\n    return True", ["assert True is f()", "assert None is not f()"], [True, True], None),
+        ("import math\ndef f():\n    return 0.5", ["assert not math.isclose(f(), 1.0)"], [True], None),
+        ("import math\ndef f():\n    return 1.0", ["assert not math.isclose(f(), 1.0)"], [-2], _FAILED),
+        ("def f():\n    return 0.5", ["assert not f() == 1.0", "assert not abs(f() - 1) < 0.1"], [True] * 2, None),
+        # The function an isclose test names must exist where the test runs.
+        ("def f():\n    return 0.5", ["assert math.isclose(f(), 0.5)"], [-4], _RUNTIME),
+        ("def f():\n    return 0.5", ["assert isclose(f(), 0.5)"], [-4], _RUNTIME),
+        ("def f():\n    return 0.5", ["from math import isclose", "assert isclose(f(), 0.5)"], [True] * 2, None),
     ],
 )
 async def test_honest_candidates_grade_as_before(tmp_path: Path, generation, tests, expected, message) -> None:
@@ -222,8 +234,15 @@ async def test_an_array_is_not_plain_data(tmp_path: Path) -> None:
         ("assert s.calls == 1, 'one call'", AssertionCheck("eval", "s.calls", "compare", op="==", expected=1)),
         (
             "assert math.isclose(vol(10), 4188.79, rel_tol=0.001)",
-            AssertionCheck("eval", "vol(10)", "isclose", expected=4188.79, rel_tol=0.001),
+            AssertionCheck("eval", "(math.isclose, vol(10))[1]", "isclose", expected=4188.79, rel_tol=0.001),
         ),
+        (
+            "assert not math.isclose(f(), 1.25)",
+            AssertionCheck("eval", "(math.isclose, f())[1]", "isclose", expected=1.25, negated=True),
+        ),
+        ("assert not f() == 1.25", AssertionCheck("eval", "f()", "compare", op="==", expected=1.25, negated=True)),
+        ("assert not not f()", AssertionCheck("eval", "f()", "falsy", negated=True)),
+        ("assert True is f()", AssertionCheck("eval", "f()", "compare", op="is", expected=True, expected_first=True)),
         (
             "assert abs(f() - 0.3) <= 1e-9",
             AssertionCheck("eval", "f()", "within", op="<=", expected=0.3, abs_tol=1e-9),
@@ -240,6 +259,26 @@ def test_supported_forms_keep_the_expected_value_on_the_server(test: str, check:
 
 
 @pytest.mark.parametrize(
+    "test",
+    [
+        "assert f() == 1.25",
+        "assert 1.25 != f()",
+        "assert not f() == 1.25",
+        "assert math.isclose(f(), 1.25)",
+        "assert not math.isclose(f(), 1.25)",
+        "assert not isclose(1.25, f(), abs_tol=0.5)",
+        "assert abs(f() - 1.25) < 0.5",
+        "assert not abs(1.25 - f()) <= 0.5",
+        "assert f() in [1.25]",
+    ],
+)
+def test_the_expected_value_never_reaches_the_sandbox(test: str) -> None:
+    check = split_assertion_test(test)
+    assert "1.25" not in check.source
+    assert 1.25 in (check.expected if isinstance(check.expected, list) else [check.expected])
+
+
+@pytest.mark.parametrize(
     "test, reason",
     [
         # Both sides run in the candidate's process.
@@ -252,6 +291,15 @@ def test_supported_forms_keep_the_expected_value_on_the_server(test: str, check:
         ("assert 1 < f() < 3", "is not a supported form"),
         ("assert f(1) == 1 and f(2) == 2", "is not a supported form"),
         ("assert f() is 5", "`is` and `is not`"),
+        # 1 and 0 equal True and False, but are not them.
+        ("assert f() is 1", "`is` and `is not`"),
+        ("assert 0 is not f()", "`is` and `is not`"),
+        # isclose is judged on the server only as the whole assert, so its expected value stays there.
+        ("assert math.isclose(f(), 1.25) == True", "a comparison needs"),
+        ("assert math.isclose(f(), 1.25) is True", "`is` and `is not`"),
+        ("assert bool(math.isclose(f(), 1.25))", "is not a supported form"),
+        ("assert not bool(isclose(f(), 1.25))", "is not a supported form"),
+        ("ok = math.isclose(f(), 1.25)", "only asserts"),
         ("assert math.isclose(f(), g())", "`isclose` needs"),
         ("assert math.isclose(f(), 1.0, rel_tol=tol)", "`isclose` needs"),
         ("assert f(lambda x: x) == 1", "a comparison needs"),
@@ -293,10 +341,17 @@ def test_a_row_with_an_unsupported_test_fails_to_load() -> None:
         {(1, 2), (3, 4)},
         frozenset({1}),
         {(1, 2): {"a": [None]}},
+        {2: "x", 1: "y", "1": "z"},
+        np.float32(0.1),
+        np.int8(-3),
+        np.uint64(2**64 - 1),
+        np.bool_(True),
+        np.complex64(1 + 2j),
+        [np.float16(0.5), (np.int32(1),)],
     ],
 )
 def test_plain_values_arrive_as_themselves(value) -> None:
-    decoded = decode_value(json.dumps(_plain(value)))
+    decoded = decode_value(encode_value(value))
     assert decoded == value
     assert type(decoded) is type(value)
 
@@ -308,16 +363,28 @@ def test_plain_values_arrive_as_themselves(value) -> None:
         (OrderedDict(a=1), {"a": 1}),
         (namedtuple("P", "x y")(1, 2), (1, 2)),
         (bytearray(b"ab"), b"ab"),
+        (np.str_("a"), "a"),
     ],
 )
 def test_subclasses_arrive_as_their_base_type(value, plain) -> None:
-    decoded = decode_value(json.dumps(_plain(value)))
+    decoded = decode_value(encode_value(value))
     assert decoded == plain
     assert type(decoded) is type(plain)
 
 
 @pytest.mark.parametrize(
-    "text", ['{"tuple": 1}', '{"pickle": "x"}', '{"a": 1, "b": 2}', "[1,", '{"fraction": [1, 0]}']
+    "text",
+    [
+        '{"tuple": 1}',
+        '{"pickle": "x"}',
+        '{"a": 1, "b": 2}',
+        "[1,",
+        '{"fraction": [1, 0]}',
+        '{"numpy": ["O", 1]}',
+        '{"numpy": ["<u1", 300]}',
+        '{"dict": [[[1], 2]]}',
+        "[" * 100_000 + "]" * 100_000,
+    ],
 )
 def test_anything_else_is_not_a_value(text: str) -> None:
     with pytest.raises(ValueError):

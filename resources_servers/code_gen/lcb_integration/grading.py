@@ -26,6 +26,8 @@ import sys
 import traceback
 from typing import Any, Literal
 
+import numpy as np
+from plain_values import decode_value
 from pydantic import BaseModel, ConfigDict, StrictFloat, StrictInt
 
 from lcb_integration.testing_util import (
@@ -217,6 +219,15 @@ def _grade_stdio(
     return all_results, {"execution time": total_execution_time}
 
 
+def _verdict(result: Any) -> bool:
+    # A NumPy value's comparison can return a NumPy bool or a one-element array; the reward needs a bool.
+    if isinstance(result, np.ndarray):
+        result = result.item(0)
+    if isinstance(result, np.generic):
+        result = result.item()
+    return result if isinstance(result, bool) else False
+
+
 def _grade_call_based(
     all_inputs: list, all_outputs: list, outcomes: list[CaseOutcome]
 ) -> tuple[list[bool | int], dict[str, Any]]:
@@ -236,7 +247,8 @@ def _grade_call_based(
 
         if outcome.status == "ok":
             try:
-                prediction = json.loads(outcome.output)
+                # The value the candidate returned, of its own type, so it compares as it did in its process.
+                prediction = decode_value(outcome.output)
             except ValueError:
                 # Only a candidate that writes its own report can send text that is not JSON.
                 prediction, tmp_result = outcome.output, False
@@ -259,6 +271,7 @@ def _grade_call_based(
                             values_are_close(expected_item, predicted_item)
                             for predicted_item, expected_item in zip(prediction, gt_out)
                         )
+                    tmp_result = _verdict(tmp_result)
                 except Exception as e:
                     all_results.append(-4)
                     return all_results, {
@@ -298,10 +311,15 @@ def grade_outcomes(
     ``-3`` or ``-1`` for every test. *memory*, the cap a task memory limit applied, joins the metadata of every
     other result.
     """
-    if in_outs.get("fn_name") is None:
-        results, metadata = _grade_stdio(in_outs["inputs"], in_outs["outputs"], outcomes)
-    else:
-        results, metadata = _grade_call_based(in_outs["inputs"], in_outs["outputs"], outcomes)
+    try:
+        if in_outs.get("fn_name") is None:
+            results, metadata = _grade_stdio(in_outs["inputs"], in_outs["outputs"], outcomes)
+        else:
+            results, metadata = _grade_call_based(in_outs["inputs"], in_outs["outputs"], outcomes)
+    except Exception as e:
+        # A comparison can raise on what the candidate printed, such as a number too large for the decimal tolerance.
+        # The harness graded that as a runtime error when it compared in the candidate's process.
+        results, metadata = [-4], {"error_code": -4, "error_message": f"Error during testing: {e}"}
     # Only these two stages end a run without a graded test.
     if memory is not None and metadata.get("stage") not in ("grading", "worker"):
         metadata = {**metadata, "memory": memory}

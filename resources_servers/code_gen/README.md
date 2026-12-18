@@ -37,9 +37,13 @@ applies. The response then reports `limits.time_limit_s` as null. An explicit ta
 Unit tests separate running from grading. The sandbox receives the candidate and the test inputs, never the
 expected outputs. It runs each test in a new process that holds only that test's input: the candidate is compiled
 there, with its module-level code, and run once. The process returns what the candidate printed or, for
-`fn_name` tasks, its return value as JSON, so a returned object cannot compare equal to anything it is not.
-The server compares the outputs with the expected ones (`lcb_integration/grading.py`) using the harness's own
-comparisons. A test's own state, such as a `Solution` instance, does not carry over to the next test. The sandbox
+`fn_name` tasks, its return value as JSON with tags for the types JSON lacks (`plain_values.py`). The server rebuilds
+the value with its own type (a dict with int keys, a tuple, a `Decimal` or `Fraction`, a complex number, a NumPy
+scalar with its dtype) and compares the outputs with the expected ones (`lcb_integration/grading.py`) using the
+harness's own comparisons, so they reach the verdicts they reached in the candidate's process. A returned object
+that is not plain data, such as one with its own `__eq__` or a NumPy array, cannot compare equal to anything. A
+comparison that raises, such as a printed number too large for the decimal tolerance, gives `[-4]` with
+`Error during testing`. A test's own state, such as a `Solution` instance, does not carry over to the next test. The sandbox
 cannot tell a wrong answer from a right one, so it runs every test unless one fails to produce an output; an
 output over 32 MiB, or over 256 MiB for all tests, is graded as a wrong answer.
 
@@ -58,10 +62,11 @@ Confirmed timeouts return `-3`. `metadata.stage` identifies `compilation` (inclu
 The server splits each assertion test before any sandbox starts (`task_data.split_assertion_test`): the sandbox
 gets the candidate's side of each `assert`, and the server keeps the expected value. The sandbox runs the
 candidate's code, then each test in order in one `__main__` module, under one timer and the same memory cap
-(`assertion_harness/check.py`). For each assert it evaluates the candidate's side and returns the value as JSON.
-The server decodes the value into plain Python data and judges it (`assertion_harness/grading.py`), so the sandbox
-never returns a verdict. A value that is not plain data, such as an object with its own `__eq__` or a NumPy array,
-fails its test; a subclass of a built-in type, such as `Counter` or a named tuple, arrives as its base type. The
+(`assertion_harness/check.py`). For each assert it evaluates the candidate's side and returns the value as JSON,
+encoded as for `fn_name` tasks. The server rebuilds the value and judges it (`assertion_harness/grading.py`), so the
+sandbox never returns a verdict. A value that is not plain data, such as an object with its own `__eq__` or a NumPy
+array, fails its test; a subclass of a built-in type, such as `Counter` or a named tuple, arrives as its base type,
+and a NumPy scalar keeps its dtype, so `numpy.bool_(True) is True` stays false. The
 sandbox runs every test unless one raises or times out, and a candidate that exits before the last test fails with
 `-4`. The result lists `True` up to the first failure and then that failure's code (`-1` compile, `-2` assertion,
 `-3` time, `-4` runtime).
@@ -71,9 +76,10 @@ Each test is one statement of one of these forms, with the expected value writte
 | Form | Example | Judged |
 |---|---|---|
 | A comparison with a constant on either side: `==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `not in` | `assert f(1) == [1, 2]` | On the server, with Python's operator |
-| `is` or `is not` with `True`, `False` or `None` | `assert f() is None` | On the server |
-| `math.isclose` or `isclose`, with constant `rel_tol` or `abs_tol` | `assert math.isclose(f(10), 4188.79, rel_tol=1e-3)` | On the server |
+| `is` or `is not` with `True`, `False` or `None`, on either side | `assert f() is None` | On the server |
+| `math.isclose` or `isclose`, with constant `rel_tol` or `abs_tol`, as the whole condition | `assert math.isclose(f(10), 4188.79, rel_tol=1e-3)` | On the server; the sandbox only looks up the function the test names |
 | `abs(<candidate> - <constant>)` `<` or `<=` a number | `assert abs(f() - 0.3) < 1e-9` | On the server |
+| `not` before any form above | `assert not math.isclose(f(), 1.0)` | On the server |
 | Truthiness | `assert is_prime(7)`, `assert not is_prime(4)` | On the server, from the returned value |
 | Constants only | `assert True` | On the server; nothing runs in the sandbox |
 | Setup: an assignment to names, a call, or an import | `s = Solution()`, `s.add(1)`, `import math` | Passes unless it raises in the sandbox |
@@ -84,7 +90,8 @@ dict of constants; a number with `+` or `-`; or `set`, `frozenset`, `tuple`, `li
 constants, such as `float('inf')`. An assert's message is never evaluated.
 
 Any other test fails validation, for example a comparison of two calls, arithmetic on the candidate's value
-(`assert f() % 10 == 3`), a chained comparison, `and` or `or`, a loop or a function definition. A dataset row with one
+(`assert f() % 10 == 3`), `isclose` inside another expression (`assert math.isclose(f(), 1.0) == True`), a chained
+comparison, `and` or `or`, a loop or a function definition. A dataset row with one
 fails to load, and at verify time the sample is masked with `failure_kind: verifier_error` before any sandbox starts.
 
 Only the assert's own comparison runs on the server. A comparison that the candidate's side makes itself runs in the
@@ -136,6 +143,7 @@ Where each part runs:
 | `assertion_harness/__init__.py`, `check.py` | The assertion harness, uploaded the same way. |
 | `assertion_harness/grading.py` | Only in the Gym server: judges the values the sandbox returns against the expected values that `task_data.py` kept when it split the tests. |
 | `sandbox_limits.py` | Task memory limits for both harnesses, uploaded the same way. |
+| `plain_values.py` | Encodes returned values in the sandbox and decodes them in the Gym server, for both harnesses; uploaded the same way. |
 | `sandbox/Dockerfile` | Builds the sandbox image; not uploaded. |
 | Everything else, including the server entrypoints and `sandbox_execution.py` (which does the upload) | Only in the Gym server. |
 
