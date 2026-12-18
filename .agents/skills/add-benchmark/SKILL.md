@@ -31,7 +31,7 @@ The Gym page [Add a benchmark](../../../fern/versions/latest/pages/contribute/en
 Collect these from the upstream repository, paper or leaderboard. Ask the user for anything you cannot find. Never invent a revision, a licence, a maintainer or a score.
 
 - **Source:** the repository or dataset, a pinned revision (commit, tag or dataset revision), the licences of the data and the code, the split and the task count.
-- **Reference score:** the number, the metric, where it comes from, and the conditions that produced it: model and provider, prompt, sampling (temperature, `top_p`, reasoning setting), token or step budgets, judge model, harness, repeats. The exit checks need it on a current frontier model (Step 7).
+- **Reference score:** the number, the headline metric in upstream units, where it comes from, and the conditions that produced it: model and provider, prompt, sampling (temperature, `top_p`, reasoning setting), token or step budgets, judge model, harness, repeats. The exit checks need it on a current frontier model (Step 7).
 - **Tolerance:** how far a Gym run may differ, and why (the published spread, or the spread between repeats).
 
 If no credible reference score exists, say so and do not make one up.
@@ -72,7 +72,7 @@ Never change the benchmark's data, prompt or scorer to fit a harness.
 - Keep the upstream task IDs and filtering.
 - Store each reference answer in the field your verifier reads, never in model-visible input. The scaffold's verifier reads a top-level `expected_answer`. Add a test that sends one prepared row through `verify()`. It catches an answer the verifier cannot find, which would zero or mask every rollout.
 - Reproduce the upstream prompt word for word. Use `prompt_source: template` with `prompt.yaml` for templated rows, `prepared` when the rows already hold `responses_create_params.input`, and `agent` when the harness builds the prompt.
-- Commit only small representative examples, never the full data. A registry upload is not part of onboarding; see [Dataset sources](references/patterns.md#dataset-sources).
+- Commit only small representative examples that you have permission to publish. [benchmarks/.gitignore](../../../benchmarks/.gitignore) excludes JSONL files. To include a vetted example, run `git add --force -- benchmarks/my_benchmark/data/example.jsonl` for that file alone. A registry upload is not part of onboarding; see [Dataset sources](references/patterns.md#dataset-sources).
 
 ```bash
 gym eval prepare --benchmark my_benchmark
@@ -82,7 +82,7 @@ Run preparation before validation: validation reads the prepared rows and does n
 
 ## Step 3: Port the scoring faithfully
 
-The reward must mean exactly what the upstream metric means.
+Keep the upstream scoring contract and the aggregation used for the headline metric.
 
 - Keep the upstream metric: its reward range, partial credit, answer extraction, normalization and known quirks. Do not round a partial-credit metric to pass or fail. Declare the real range in the manifest.
 - Add regression cases taken from upstream examples: an input, the upstream score, and the Gym score, which must be equal.
@@ -120,10 +120,11 @@ Synchronization does not complete authored metadata. Keep `experimental: true`: 
 
 Write the measurement contract in the benchmark README: the provenance from Step 0, the task contract (inputs, prompt, tools, sandbox, what the verifier reads), the scoring and run conditions, the reference score with its tolerance, and every known difference from upstream.
 
+For a newly scaffolded scorer, run `uv lock --project resources_servers/my_benchmark` before the first fixture test and commit the lockfile. For a reused scorer, use the same benchmark fixture check below. Run the component suite when the scorer changes, using its actual name in `gym env test --resources-server <actual-scorer>`.
+
 ```bash
 gym env validate my_benchmark
 gym env test my_benchmark
-gym env test --resources-server my_benchmark
 ```
 
 A benchmark whose manifest has `resources_server: null` cannot use the fixture-based `gym env test my_benchmark` or `gym env publish my_benchmark` yet: test its scoring directly, run representative rollouts, and say so in the PR.
@@ -139,13 +140,13 @@ gym eval run --benchmark my_benchmark --model-type openai_model \
     ++observability_enabled=true ++model_call_capture_dir="$PWD/results/my_benchmark_smoke/capture"
 ```
 
-The two `++` settings turn on model-call capture, which local runs leave off. Without capture, the health check reports every rollout as `unobserved`.
+The two `++` settings turn on model-call capture, which local runs leave off. Without capture, checks that need it can be `unobserved`. A recorded verifier fault can still make the rollout `unhealthy`.
 
 Pick tasks that exercise the prompt, tool, state, parsing and scoring paths that matter; the first five rows are often not representative. Read each trajectory, not only the mean reward. Look for truncated answers, malformed tool calls, parser mistakes, unexpected masks, infrastructure errors, verifier errors and leaked reference answers. Check that every reward is inside the declared range. A low reward alone does not mean the smoke failed.
 
 ## Step 6: Reproduce the reference score
 
-Run the whole declared split under the reference conditions from Step 0, with repeats. Set `--temperature`, `--top-p` and `--max-output-tokens` to the reference's values; this example assumes temperature 0:
+Run the whole declared split under the reference conditions from Step 0, with repeats. Set a repeat budget or a precision target for the estimated headline score before running. For example, choose a confidence interval width in the metric's units. Set `--temperature`, `--top-p` and `--max-output-tokens` to the reference's values. This example assumes temperature 0:
 
 ```bash
 gym eval run --benchmark my_benchmark --model-type openai_model \
@@ -154,12 +155,12 @@ gym eval run --benchmark my_benchmark --model-type openai_model \
     ++observability_enabled=true ++model_call_capture_dir="$PWD/results/my_benchmark_full/capture"
 ```
 
-- Compare the mean in `rollouts_aggregate_metrics.json`, with its spread across repeats, to the reference score and its tolerance. Then diff the per-task scores against the upstream per-task outputs from Step 0. `gym eval compare --baseline <rollouts> --candidates <rollouts>` compares two Gym runs, for example before and after a fix.
-- Outside the tolerance, find the cause before you claim anything. Diff the per-task scores against the upstream outputs, then check the prompt, the answer parser, the sampling settings and the judge. Use more repeats when the spread between repeats is wide.
+- Find the benchmark's declared headline metric in `rollouts_aggregate_metrics.json` and compare it to the reference score and tolerance in upstream units. For speech benchmarks that declare corpus word error rate, use corpus WER. Gym reports it separately from mean reward. Diff the per-task scores against the upstream outputs from Step 0. `gym eval compare --baseline <rollouts> --candidates <rollouts>` compares two Gym runs, for example before and after a fix.
+- Outside the tolerance, find the cause before you claim anything. Check the per-task differences, the prompt, the answer parser, the sampling settings and the judge.
 - A gap you cannot close is written in the README with its cause and size, never hidden.
-- Check fidelity on more than one model, as the contribution guide asks of a fixed benchmark: an instruct and a thinking model, and an open and a closed model where you can. A closed model scoring below an open one, or any model far below what comparable models publish, usually means a parser or chat-template bug. Add repeats until the spread between repeats is under 1 percentage point.
+- Check fidelity on more than one model, as the contribution guide asks of a fixed benchmark: an instruct and a thinking model, and an open and a closed model where you can. A closed model scoring below an open one, or any model far below what comparable models publish, usually means a parser or chat-template bug.
 
-Report the mean and each repeat, the difference from the reference and whether it is inside the tolerance, the counts of completed, missing, masked, infrastructure-error, verifier-error and malformed-output rollouts, every setting that differs from the reference, and what you found in the trajectories.
+Report the headline metric, each repeat and the uncertainty of the estimate as available. State the difference from the reference and whether it is inside the tolerance. Include the counts of completed, missing, masked, infrastructure-error, verifier-error and malformed-output rollouts, every setting that differs from the reference, and what you found in the trajectories.
 
 ## Step 7: Exit checks
 
@@ -167,9 +168,9 @@ A benchmark merges only when it passes these checks. Put the evidence in the PR.
 
 | Check | What it asks | How to check |
 |---|---|---|
-| Health | Very few rollouts are unhealthy. | `gym eval run` writes `quality_summary.json` into the run folder. `gym eval health-check <run_dir>` reruns the checks. Read the counts: it does not fail the run for you. `unobserved` means Gym has no model-call record to judge by. It is not unhealthy. |
+| Health | Very few rollouts are unhealthy. | `gym eval run` writes `quality_summary.json` into the run folder. `gym eval health-check <run_dir>` reruns the checks. Read the counts and check coverage. `unobserved` means a check lacked evidence, while a finding such as a verifier fault can still make the rollout `unhealthy`. |
 | Evidence | Harness work only, which includes an upstream harness wrapped as an agent server. What it must pass depends on the capability level that [add-harness](../add-harness/SKILL.md) assigns: from the Observability level up, every rollout passes the `gym-p0/v1` evidence gate; at the Evaluation level it fails by design, so record the result and the gaps. | `python scripts/inspect_harness_conformance.py --bundle <run_dir>/rollouts.jsonl --output <dir>`. Exit 0 pass, 1 evidence failure, 2 checker error. |
-| Score | The score matches the reference score, inside the tolerance, on one current frontier model. If the published score is for an older model, the reference is your upstream run from Step 0. | Step 6: the mean in `rollouts_aggregate_metrics.json` against the reference score. |
+| Score | The score matches the reference score, inside the tolerance, on one current frontier model. If the published score is for an older model, the reference is your upstream run from Step 0. | Compare the declared headline metric in upstream units as in Step 6. |
 | Config | The resolved Gym config is saved with the result. | `gym eval run` saves `<stem>_resolved_config.yaml` beside the rollouts (here `rollouts_resolved_config.yaml`); `gym eval submit` saves `resolved-config.yaml` in its run folder. |
 
 Read the rollouts, not the exit code: an exit of 0, an empty failures file and a rising rollout count prove nothing. List every health check you ignore (`--health-check-ignore`) in the PR, with the reason.
@@ -183,7 +184,7 @@ gym env publish my_benchmark
 pre-commit run --all-files
 ```
 
-`gym env publish` reruns validation and the fixture, rejects unfinished metadata, and checks catalog discovery. It uploads nothing and pushes nothing, and it cannot run yet with `resources_server: null` (Step 4). Hooks may edit files on the first run: review the edits, stage them and run again. Discard hook edits outside your benchmark.
+`gym env publish` reruns validation and the fixture, rejects unfinished metadata, and checks catalog discovery. It uploads nothing and pushes nothing, and it cannot run yet with `resources_server: null` (Step 4). Hooks may edit files on the first run. Review the diff, stage generated changes that belong to the contribution, including the root `README.md` catalog update when applicable, and run again. Drop unrelated hook edits.
 
 Sign off every commit (`git commit -s`); the cryptographic `-S` signature is optional. Follow the root `AGENTS.md` for the PR title and body. CI does not start on its own for unverified commits or external contributors: a maintainer must comment `/ok to test <full-sha>`. Use the `nemo-gym-pr-checks-and-labels` skill for CI routing and labels.
 
@@ -204,8 +205,9 @@ Keep each piece of evidence where it lasts:
 - Preparation, validation, fixture and component tests (commands and results):
 - Smoke command and trajectory findings:
 - Reproduction command, model and provider, sampling, budgets, repeats:
-- Result: mean, each repeat, difference from the reference; completed, missing, masked,
-  infrastructure-error, verifier-error and malformed-output counts:
+- Result: headline metric in upstream units, each repeat, uncertainty, and difference from the
+  reference. Include completed, missing, masked, infrastructure-error, verifier-error and
+  malformed-output counts:
 - Health: `quality_summary.json` counts and any ignored checks with reasons:
 - Artifact link:
 - Differences from upstream, limitations and checks not run:
