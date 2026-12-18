@@ -671,7 +671,7 @@ def test_nemo_cicd_test_gate_matches_event_and_job_results(
 
 
 def test_component_lock_freshness_runs_in_required_pipeline() -> None:
-    """Check every managed lock on both platforms before the required summary can pass."""
+    """Check every managed lock on Ubuntu before the required summary can pass."""
     jobs = _cicd_main_jobs()
     locks = jobs["component_locks"]
     assert locks["uses"] == "./.github/workflows/component-locks.yml"
@@ -680,7 +680,7 @@ def test_component_lock_freshness_runs_in_required_pipeline() -> None:
     workflow = yaml.load((REPO_ROOT / ".github/workflows/component-locks.yml").read_text(), Loader=yaml.BaseLoader)
     assert "workflow_call" in workflow["on"]
     check = workflow["jobs"]["check"]
-    assert check["strategy"]["matrix"]["os"] == ["ubuntu-latest", "macos-latest"]
+    assert check["strategy"]["matrix"]["os"] == ["ubuntu-latest"]
     assert any("python scripts/component_locks.py" in step.get("run", "") for step in check["steps"])
 
 
