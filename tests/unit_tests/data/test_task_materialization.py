@@ -12,7 +12,7 @@ from nemo_gym.config.global_config import TASKSET_STAMP_KEY_NAME, GlobalConfigDi
 from nemo_gym.core.episode_types import EpisodeId
 from nemo_gym.data.dataset_preparation import TrainDataProcessor
 from nemo_gym.data.task_data import TaskDataValidator
-from nemo_gym.data.task_materialization import materialize_task
+from nemo_gym.data.task_materialization import materialize_task, require_row_in_taskset
 from nemo_gym.rollouts.rollout_collection import (
     RolloutCollectionConfig,
     RolloutCollectionHelper,
@@ -82,6 +82,59 @@ def test_already_materialized_task_is_not_converted_twice() -> None:
     task = materialize_task({"task_id": "task", "responses_create_params": {"input": "task"}}, taskset="test")
     with pytest.raises(ValueError, match="already materialized"):
         materialize_task(task, taskset="test")
+
+
+def _prepared(taskset: str) -> dict[str, JsonValue]:
+    return {"task_id": {"taskset": taskset, "task_id": "7"}, "task_input": {"q": 1}}
+
+
+def test_a_row_of_the_datasets_taskset_keeps_its_task_id(caplog) -> None:
+    assert require_row_in_taskset(_prepared("aime24"), "aime24", source="a.jsonl") == {
+        "taskset": "aime24",
+        "task_id": "7",
+    }
+    assert not caplog.records
+
+
+def test_a_row_under_an_old_name_with_one_new_name_runs_as_the_new_name(caplog) -> None:
+    # `terminal-bench-2.1` was renamed to `terminal_bench_2_1` alone.
+    row = _prepared("terminal-bench-2.1")
+    task_id = require_row_in_taskset(row, "terminal_bench_2_1", source="tb21_one.jsonl")
+
+    assert task_id == {"taskset": "terminal_bench_2_1", "task_id": "7"}
+    assert row["task_id"]["taskset"] == "terminal-bench-2.1"  # the prepared row is not rewritten
+    (record,) = caplog.records
+    assert record.levelname == "WARNING"
+    assert all(
+        part in record.getMessage() for part in ("tb21_one.jsonl", "'terminal-bench-2.1'", "'terminal_bench_2_1'")
+    )
+
+
+def test_a_row_under_an_old_name_with_several_new_names_runs_as_its_datasets_one(caplog) -> None:
+    # `bird_interact:a_interact` became the Lite and the Full a-Interact tasksets; the dataset says which applies.
+    for taskset in ("bird_interact/lite/a_interact", "bird_interact/full/a_interact"):
+        task_id = require_row_in_taskset(_prepared("bird_interact:a_interact"), taskset, source=f"{taskset}.jsonl")
+        assert task_id["taskset"] == taskset
+    assert len(caplog.records) == 2
+
+
+def test_the_warning_is_given_once_per_file_and_name(caplog) -> None:
+    for _ in range(3):
+        require_row_in_taskset(_prepared("swebench:verified"), "swebench/verified", source="verified_once.jsonl")
+    assert len(caplog.records) == 1
+
+
+@pytest.mark.parametrize(
+    "named, taskset",
+    [
+        ("other", "aime24"),  # an unrelated name
+        ("bird_interact:a_interact", "swebench/verified"),  # an old name, but not one this dataset's taskset replaced
+        (None, "aime24"),  # no taskset at all
+    ],
+)
+def test_a_row_of_any_other_taskset_is_refused(named: str | None, taskset: str) -> None:
+    with pytest.raises(ValueError, match="differs from the dataset taskset"):
+        require_row_in_taskset(_prepared(named), taskset, source="other.jsonl")
 
 
 def test_response_parameters_are_validated_by_the_environment_request() -> None:

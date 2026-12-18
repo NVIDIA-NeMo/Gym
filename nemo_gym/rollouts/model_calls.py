@@ -24,6 +24,12 @@ from nemo_gym.trajectory.model_call_record import (
     aggregate_model_call_records,
     build_model_call_record,
 )
+from nemo_gym.trajectory.row_media import (
+    RowMediaStats,
+    capture_media_location,
+    reference_row_media,
+    rollouts_media_location,
+)
 from nemo_gym.trajectory.trajectory_record import (
     NG_AGENT_OBSERVATIONS_KEY,
     AgentObservationBundle,
@@ -239,6 +245,29 @@ def model_call_payloads_from_config(global_config_dict: Any) -> ModelCallPayload
     return ModelCallCaptureConfig.model_validate(global_config_dict).model_call_payloads
 
 
+def reference_rollout_row_media(
+    record: dict[str, Any], capture_dirs: Sequence[Path], rollouts_fpath: Path | None
+) -> RowMediaStats | None:
+    """Store the large data URLs of a finished record once and reference them in place (``row_media: reference``).
+
+    The blobs go where the delta capture format keeps this rollout's, ``<capture dir>/blobs/<rollout id>``, so an
+    image the model was sent is not stored again; a run without a capture dir keeps them next to its rollouts file
+    (``<stem>_blobs/<rollout id>``). Returns ``None`` and leaves the record inline when it names no rollout or there
+    is nowhere to put them. See ``nemo_gym/trajectory/row_media.py``.
+    """
+    rollout_id = maybe_rollout_id_from_run_body(record)
+    if rollout_id is None:
+        return None
+    if capture_dirs:
+        store = _store_for_rollout(rollout_id, list(capture_dirs))
+        location = capture_media_location(store.root if store is not None else Path(capture_dirs[0]), rollout_id)
+    elif rollouts_fpath is not None:
+        location = rollouts_media_location(rollouts_fpath, rollout_id)
+    else:
+        return None
+    return reference_row_media(record, location)
+
+
 # How long a reader waits for writes already claimed by the model server to land. A claim spans its
 # call, so this elapses for a cancelled call still generating or a writer that died holding a claim.
 CAPTURE_DRAIN_TIMEOUT_S = 10.0
@@ -317,8 +346,10 @@ def clear_model_call_captures_for_rollouts(records: list[Any], capture_dirs: lis
     Capture files are keyed by a deterministic rollout id (task-rollout-attempt), so without this a
     fresh run or a kill-shaped retry would append onto the previous attempt's capture for the same
     id. The caller passes only rows about to be dispatched, after assigning any retry suffix.
-    Their claims files, delta-format blobs and earlier Gym versions' pending markers go too, with one
-    listing of each directory per call.
+    Their claims files and earlier Gym versions' pending markers go too, with one listing of each
+    directory per call. Their blob directories stay: rows of an earlier run in the same capture dir may
+    name their media there (``row_media: reference``), and a blob is written once under its content's
+    digest, so the new capture reuses it.
     """
     if not capture_dirs:
         return
@@ -326,7 +357,7 @@ def clear_model_call_captures_for_rollouts(records: list[Any], capture_dirs: lis
     for directory in capture_dirs:
         store = CaptureStore(directory)
         for rollout_id in rollout_ids:
-            store.delete(rollout_id)
+            store.delete(rollout_id, blobs=False)
         if rollout_ids:
             store.remove_pending_markers(rollout_ids)
 

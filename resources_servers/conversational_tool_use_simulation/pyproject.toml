@@ -57,6 +57,7 @@ override-dependencies = [
     "pathspec",
 ]
 exclude-dependencies = [
+    "orjson",
     "fasttext-wheel",
     "alembic",
     "blinker",

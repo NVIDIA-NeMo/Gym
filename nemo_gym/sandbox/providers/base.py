@@ -1,16 +1,5 @@
-# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 
 """Provider-facing sandbox protocol."""
 
@@ -22,7 +11,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol, get_args, runtime_checkable
 from urllib.parse import urlsplit
 
-from nemo_gym.core.failure_kinds import PROVIDER_CREDENTIALS_REJECTED, FailureStage
+from nemo_gym.core.failure_kinds import PROVIDER_CREDENTIALS_REJECTED, PROVIDER_REQUEST_REJECTED, FailureStage
 from nemo_gym.core.failure_records import FailureBoundary, SandboxFailureDetails
 from nemo_gym.core.typed_exceptions import NgFailureEvent, sdk_error_details
 from nemo_gym.utils.exception_inspection import error_to_http_status
@@ -343,6 +332,16 @@ def sandbox_credentials_rejected(
     )
     rejected.__cause__ = error
     return rejected
+
+
+def sandbox_request_rejected(error: BaseException) -> NgFailureEvent | None:
+    """``error`` when it is a provider's typed refusal of the sandbox request itself; else ``None``.
+
+    The provider decides the kind (see ``PROVIDER_REQUEST_REJECTED``); the same request is refused again.
+    """
+    if isinstance(error, NgFailureEvent) and error.failure_kind == PROVIDER_REQUEST_REJECTED:
+        return error
+    return None
 
 
 class SandboxProviderOptionTypeError(TypeError):

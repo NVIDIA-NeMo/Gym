@@ -8,6 +8,14 @@ It seeds the Resources and agent sessions, plus a session on each configured too
 Use this server when one agent turn produces the response that Resources verifies.
 Other interaction patterns should define their own task input, episode result, and Environment Server implementation.
 
+When the Resources seed returns an `observation` (see [Initial Observation for a Single Agent Turn](../../fern/versions/latest/pages/environment-tutorials/resources-server-apis.mdx#initial-observation-for-a-single-agent-turn)), `seed_observation` sets what the agent receives. The default, `append_to_input`, sends the row's `responses_create_params.input` followed by the observation as one more user message. `replace_input` sends the observation alone, as one user message, in place of every item of the row's input. Use it for a Resources Server that builds the episode's whole prompt at the seed and whose agent accepts only one user message. Its rows can then carry a nonempty input, which another tool that reads the dataset can require. In both modes the Resources seed and `/verify` receive the row's input, and so does the agent when the seed returns no observation.
+
+```yaml
+environment_servers:
+  single_agent_turn:
+    seed_observation: replace_input
+```
+
 `/verify` receives the Resources Server's own flat verify body, the same one an Agent's `/run` sends: the task's `task_data` fields, `responses_create_params`, and the agent's `response`. The request carries the Resources session cookie from seeding, which identifies the episode, so an existing Resources Server verifies these episodes without changes. The verify response becomes the episode result, with the agent's session observations added as `ng_agent_observations`.
 
 Set `forward_agent_evidence: true` when the Resources verifier needs execution evidence, such as tool-use reward shaping. It defaults to `false`. When enabled, `/verify` also receives the available `ng_trajectory` and `ng_agent_observations`. This setting only controls the verifier request; saved episode results retain that evidence with either value.
@@ -49,7 +57,7 @@ environment_servers:
         name: tavily
 ```
 
-When the tools served to an episode come from several MCP endpoints, each endpoint lists itself under its server's `mcp_server_name`, or else its server's name, and the harness names the endpoint's tools after that name in its own way: Pi and mini-SWE as `mcp__<name>__<tool>`, OpenCode as `<name>_<tool>` (each agent's README says how). The Environment Server does not start when two granted endpoints list themselves under one name, since their tools would collide in every harness. Distinct names can still collide in a harness's own naming, which that harness's agent refuses: the OpenCode agent refuses `company` beside `company_files`, whose tools `files_list` and `list` would both be `company_files_list`.
+When the tools served to an episode come from several MCP endpoints, each endpoint lists itself under its server's `mcp_server_name`, or else its server's name, and the harness names the endpoint's tools after that name in its own way: Pi and OpenCode show the model `<name>_<tool>` (Gym records Pi's calls as `mcp__<name>__<tool>`), mini-SWE `mcp__<name>__<tool>` (each agent's README says how). The Environment Server does not start when two granted endpoints list themselves under one name, since their tools would collide in every harness. Distinct names can still collide in a harness's own naming: the OpenCode and Pi agents refuse `company` beside `company_files`, whose tools `files_list` and `list` would both be `company_files_list`, but not every agent checks this yet.
 
 ### Driving the agent one step at a time
 

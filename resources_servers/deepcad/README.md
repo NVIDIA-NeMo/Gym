@@ -31,7 +31,60 @@ directory are rejected.
 
 The execution sandbox has no network and receives only the submitted program
 and runner. It receives no reference geometry. Host scoring dependencies must
-also be installed separately from the sandbox image.
+also be installed separately from the sandbox image. A custom image must not
+contain `/sandbox/prediction.step`. CadQuery does not report a failed overwrite,
+so the old shape gets graded when the program cannot replace that file. DeepCAD
+masks the sample if the path exists, or is a symbolic link, before the program
+runs.
+
+To grade in OpenSandbox, point `sandbox_provider` at an OpenSandbox block and
+push the [image](Dockerfile) to a registry that the service can pull. Set
+`sandbox_user: cad` too. DeepCAD refuses OpenSandbox grading without it. With no
+user, OpenSandbox runs a command as the sandbox default user. The shipped image
+selects `cad`, but another image can select root, and the root seal step
+protects the download only when the program runs as another user.
+`sandbox_user: root` is rejected. The service must run the program as `cad` and
+the seal step as root. OpenSandbox switches to a named user with `su`. If the
+service runs commands as the image's non-root user, `su` can ask for a password,
+even to switch to that same user. Then the switch fails at the probe, and
+DeepCAD masks the sample before the program runs. Some deployments refuse only
+the switch to root. DeepCAD checks that switch before the program runs too, and
+masks the sample if it fails. In either case, use a copy of the image whose
+default user is root and that keeps the `cad` user, and keep `sandbox_user: cad`.
+Only use this setup on deployments that prevent the grading user from running
+privileged commands through the sandbox's command service. Otherwise the program
+can replace the sealed STEP before download, even with outbound network access
+disabled. The user drop is only as strong as that service. On some deployments,
+the service runs a command as root for any process in the sandbox that asks.
+DeepCAD checks for this before the program runs. As `sandbox_user`, it asks the
+service on port 44772 to run `true`. If the service runs it, DeepCAD immediately
+masks every submission that reaches this check, without retrying. Empty,
+oversized or syntactically invalid code still scores zero before this check.
+To fix the deployment, make the service require its per-sandbox token
+(`X-EXECD-ACCESS-TOKEN`). OpenSandbox runs the service in every sandbox, so
+there only a refusal (HTTP 401 or 403) lets grading go on. With other
+providers, such as Docker, a refused connection means that there is no service
+on that port, so grading goes on too. The check does not follow a redirect,
+because the answer of another endpoint says nothing about the service. Any other
+result, such as a timeout, a lost reply or a redirect, masks the sample after
+the retries, and the program does not run.
+
+Before the program runs, DeepCAD checks as `sandbox_user` that the user ID is
+not 0, that the user can read the program and the runner, and that it can write
+`/sandbox` and the log. It also checks that the command service refuses
+`sandbox_user`, as above, and that a command run as root has user ID 0, as the
+seal step needs. If a check fails, DeepCAD masks the sample, and the reason
+includes the end of the output of the check. The seal step returns a file only
+if it is not empty and not larger than `max_step_bytes`. After the download, the
+host checks the size again, before it reads the file. If the downloaded file is
+empty or too large, DeepCAD grades the same submission again in a fresh sandbox,
+and masks the sample if the retries fail. Code or geometry that fails before or
+during the seal step still scores zero.
+
+Each grading sandbox asks for a deny-all egress policy. Only the deployment can
+enforce it, at the packet level. The provider setting
+`networking.enforces_network_policy` records that it does, and it is `true` by
+default. If it is `false`, DeepCAD masks the sample before it creates a sandbox.
 
 ## Rewards and failures
 

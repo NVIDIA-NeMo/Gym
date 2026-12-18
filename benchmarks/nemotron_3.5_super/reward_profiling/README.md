@@ -3,9 +3,9 @@
 Runs the policy over every dataset in the RL training blend and summarizes per-task reward, so you
 can see which environments the checkpoint has saturated and which still carry signal.
 
-`manifests/nemotron_3_5_super.yaml` is the full sweep: **36 environments, 726,121 source rows**, run
+`manifests/nemotron_3_5_super.yaml` is the full sweep: **32 environments**, run
 as **one** Gym deployment over one concatenated input. Each row carries its own `agent_ref` and
-rollout collection dispatches per row, so judge-scored, sandbox-backed and plain environments all
+rollout collection dispatches per row, so judge-scored and plain environments all
 coexist in a single job. The machinery is generic and lives in `infra/` beside this file -- nothing in Gym imports it,
 so it is not part of `nemo_gym`; only the
 manifests here are Nemotron-specific.
@@ -50,7 +50,7 @@ SWEEP_DIR=$R/outputs/sweeps/nemotron_3_5_super bash $R/scripts/05_profile.sh
 default), so 16 shards is 160 nodes. Size it from [RATES.md](RATES.md).
 
 For a single job instead of N, swap step 2 for `03_run_single.sh` — same arguments, no sharding.
-`MODEL=<ckpt>` overrides the manifest's checkpoint; so does `CONTAINER`, `SANDBOX_CONTAINER`, or
+`MODEL=<ckpt>` overrides the manifest's checkpoint; so does `CONTAINER`, or
 any `SBATCH_*`.
 
 Add `LIMIT_PER_ENTRY=8` to step 1 for a smoke run that exercises every code path in minutes —
@@ -89,11 +89,11 @@ one only when an entry pulls in a server the image does not have — see
 [CONTRIBUTING](CONTRIBUTING.md#01---creating-a-container) for how to tell.
 
 ## 02 - Create a Manifest
-The manifest is the highest-level config of what environments are being profiled, and parameterizes any judge, sandbox, or config overrides needed.
+The manifest is the highest-level config of what environments are being profiled, and parameterizes any judge or config overrides needed.
 Every block but `nickname`, `num_shards` and `entries` is named for the command it configures, so
 where a setting goes follows from which command consumes it. Order in the file is free — the list
 below is grouped for reading, and `nemotron_3_5_super.yaml` puts the blocks you tune most first
-(`vllm`, `vllm_router`) and the 36 `entries` last.
+(`vllm`, `vllm_router`) and the 32 `entries` last.
 
 1. **nickname** — names the run; artifacts land in `<OUT_DIR>/<nickname>/`
 2. **num_shards** — Slurm jobs to split across, i.e. `NUM_SHARDS`
@@ -120,13 +120,8 @@ below is grouped for reading, and `nemotron_3_5_super.yaml` puts the blocks you 
       else listed under INPUT ENVIRONMENT VARIABLES in `man sbatch`
     - applied only where the launcher's own environment does not already set the variable
 6. **srun** — containers, for `srun --container-image`
-    - `container`, `sandbox_container`, `mounts`. The container belongs here because it is built
-      *from* this manifest, so the two stay together
-    - `sandbox_port`, `sandbox_workers`, `sandbox_nodes`, `sandbox_lb_port`: capacity is
-      `sandbox_nodes x sandbox_workers` concurrent executions, since the image runs one uWSGI
-      process per worker. Leave `sandbox_nodes` unset to use every node in the job; above one, the
-      launcher fronts them with an nginx balancer that consistent-hashes `X-Session-ID` so a
-      stateful session still pins to one worker
+    - `container`, `mounts`. The container belongs here because it is built *from* this
+      manifest, so the two stay together
 7. **vllm_router** — the P/D front end, i.e. `vllm-router`
     - `health_timeout_s`, `health_interval_s`, `health_failures`: the router ejects an engine that
       misses its health check, and each ejection drops that engine's in-flight connections. The
@@ -193,7 +188,6 @@ sbatch:                          # optional; each key becomes SBATCH_<KEY>
 
 srun:                            # optional
   container: /lustre/.../eval.sqsh
-  sandbox_container: /lustre/.../nemo-skills-sandbox-0.7.1-arm64.sqsh
 
 gym_eval_run:
   num_repeats: 8
@@ -213,8 +207,7 @@ Validate before running — it checks the configs exist, the agent is declared, 
 PYTHONPATH=$R python -m infra validate $R/manifests/<name>.yaml
 ```
 
-See `manifests/example_basic.yaml`, `example_judge.yaml`, `example_sandbox_judge.yaml` for a
-one-entry manifest of each shape.
+See `manifests/example_basic.yaml` and `example_judge.yaml` for a one-entry manifest of each shape.
 
 ## 03 - Run the reward profiling job
 
@@ -287,12 +280,12 @@ Monitor with `squeue`, the rollout count, and the per-shard logs:
 ```bash
 wc -l <sweep>/shards/shard_*/rollouts.jsonl               # progress
 tail -f <sweep>/shards/shard_000/slurm-logs/*-gym-*.log   # one shard's job
-less <sweep>/shards/shard_000/env_start.log               # its 63 Gym servers
+less <sweep>/shards/shard_000/env_start.log               # its Gym servers
 ```
 
-Expect ~30s to a healthy sandbox, ~4 min to all servers ready, and ~16 min to the first rollout
+Expect ~4 min to all servers ready, and ~16 min to the first rollout
 (vLLM weight loading dominates). Runs reach ~95% quickly then stall on a few slow environments
-(`reasoning_gym`, `lean`, `math_cot`); profile the partial result rather than waiting for the tail.
+(`reasoning_gym`, `math_cot`); profile the partial result rather than waiting for the tail.
 
 ## 04 - Postprocess reward profiling outputs
 
@@ -313,9 +306,9 @@ Then split the one concatenated file back into one directory per manifest entry:
 PYTHONPATH=$R python -m infra split <sweep>     # -> <sweep>/by_label/<label>/
 ```
 
-This keys on `_ng_task_index`, not `agent_ref`, because entries share agents — `math_tir`,
-`stem_mcqa_tools_ultra_0` and `stem_openqa_tools_ultra_0` all dispatch to `ns_tools_simple_agent`,
-and splitting on the agent would merge three environments into one. `split_report.json` lists
+This keys on `_ng_task_index`, not `agent_ref`, because entries share agents — `comp_coding`
+and `comp_coding_nemotronx` both dispatch to `code_gen_simple_agent`, and splitting on the agent
+would merge two environments into one. `split_report.json` lists
 per-label counts and names any label that collected nothing — a label at zero means that lane
 failed rather than scored badly, and that silence is usually the finding.
 
@@ -351,12 +344,12 @@ SWEEP_DIR=<sweep> CONTAINER=<sqsh> VLLM_JOBID=<any live job> bash $R/scripts/05_
 ```
 
 Labels run concurrently — each is a separate `gym` process and on Lustre interpreter start
-dominates (~45s vs ~5s in the container). 36 labels take ~4m45s at `PROFILE_JOBS=12` (default 8).
+dominates (~45s vs ~5s in the container). 36 labels took ~4m45s at `PROFILE_JOBS=12` (default 8).
 
-It fails fast on two things that would otherwise error identically in all 36 `profile.txt` files:
+It fails fast on two things that would otherwise error identically in every label's `profile.txt`:
 `gym` missing from PATH, and an unexported `${oc.env:VAR}` from `env.yaml`. It does **not** catch a
-venv older than the `openai==2.44.0` pin — that one still gets you 36 identical
-`cannot import name 'Moderation'` failures, so activate the right venv first.
+venv older than the `openai==2.44.0` pin — that one still gets you an identical
+`cannot import name 'Moderation'` failure for every label, so activate the right venv first.
 
 ### 04c - Re-creating profiled data to input shapes with reward profiled information
 
@@ -400,7 +393,7 @@ RATES.md         per-environment rates, GPU-hour and disk sizing. Read before al
 CONTRIBUTING.md  how to add an environment.
 manifests/       input: what to profile. Hand-edited.
                  nemotron_3_5_super.yaml is the real sweep; example_*.yaml are minimal
-                 one-entry manifests for basic / judge / sandbox+judge.
+                 one-entry manifests for basic / judge.
 configs/         generated container config. Reproducible from the manifests.
 infra/           the sweep package itself (manifest schema, materialize, shard, merge, split).
                  Invoked as `PYTHONPATH=$R python -m infra <cmd>`; the scripts set that for you.
@@ -453,7 +446,6 @@ rewards before a run finishes.
 | `LIMIT_PER_ENTRY` | 01 | take N source rows from *each* entry. Use `8` for a smoke run. Not the same as `gym eval run --limit` |
 | `NUM_SHARDS` | 02, 03_run_sharded | how many jobs to split across |
 | `MODEL`, `CONTAINER` | 03 | checkpoint path, eval sqsh |
-| `SANDBOX_CONTAINER` | 03 | required by `ns_tools` and `math_formal_lean` |
 | `NUM_PREFILL_NODES`, `NUM_DECODE_NODES` | 03 | P/D split; nodes = P + D |
 | `SBATCH_ACCOUNT`, `SBATCH_GRES` | 03 | `nemotron_n4_post`, `gpu:4` — only when the manifest's `sbatch` block is silent |
 | `WALLTIME`, `MAX_ROUNDS` | 03 | per-job limit; total attempts per shard (100) |
@@ -487,8 +479,8 @@ rewards before a run finishes.
   collated split.
 - **Do not use `gym eval run --limit` to smoke-test a sweep.** It takes the first N rows of the
   whole file, and materialize lays entries out as contiguous blocks in manifest order, so
-  `--limit 72` here reaches only the first entry, `tau_pivot`, and never the other 35. `LIMIT_PER_ENTRY` at
-  prepare takes N rows from *each* entry, so the same 72 tasks cover all 36. The failure is silent:
+  `--limit 72` here reaches only the first entry, `tau_pivot`, and never the other 31. `LIMIT_PER_ENTRY` at
+  prepare takes N rows from *each* entry, so the same 72 tasks cover all 32. The failure is silent:
   you get rollouts, rewards and a clean profile for one environment and conclude the sweep works.
 - Pass `--resume` and a stable output path. Rollout collection clears the output file otherwise,
   and a sweep of this size will not finish inside one `batch` allocation.
@@ -518,15 +510,6 @@ logged ~483,000 `ClientOSError`s this way while the GPUs sat at 4.5% KV cache. T
 are deliberately generous, the circuit breaker is off because there is nowhere to fail over to
 inside one job, and `request_timeout_s` must stay finite and shorter than the walltime — the old
 86400 meant "never", so a wedged request held a driver slot until the job died.
-
-**`srun.sandbox_workers: 64`** — sandbox capacity is `sandbox_nodes x sandbox_workers` concurrent
-executions, and it is an axis independent of GPU count. The image forces one uWSGI process per
-worker, so the worker count *is* the concurrency; passing `UWSGI_PROCESSES` is a no-op. 32 workers
-on a single node against a driver concurrency of 4,096 produced 1,168 session timeouts and left
-`ns_tools` and `lean` with zero rollouts. `sandbox_nodes` is left unset so the tier tracks the job
-shape rather than a number pinned when the shape was smaller; the sandboxes ride along on the vLLM
-nodes (`--overlap`, `--gpus=0`) behind an nginx balancer that consistent-hashes `X-Session-ID`, so
-they cost no extra nodes.
 
 **`srun.container`** — built by `../../build_eval_container.sh` from `configs/container_config.yaml`,
 which is generated from this manifest, so the image has exactly these entries' servers baked in.
@@ -616,8 +599,5 @@ Two things differ from the stock eval container build:
   profiling supplies its own data via the manifest, so preparation would fail on environments that
   have no registered benchmark split.
 
-Building all three lanes' servers gives 63 baked venvs. Building only a subset and then running a
+Build the servers of every entry in the manifest. Building only a subset and then running a
 manifest that needs more is the failure above -- it presents as a hang, not an error.
-
-You also need a **sandbox container** if any entry uses `ns_tools` or `math_formal_lean`. Only one
-arm64 build exists: `/lustre/fsw/portfolios/llmservice/users/igitman/images/nemo-skills-sandbox-0.7.1-arm64.sqsh`

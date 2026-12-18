@@ -51,6 +51,7 @@ from nemo_gym.core import (
     NeMoGymChoice,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
+    current_model_call_reasoning_effort,
     current_model_sampling_segment,
     current_rollout_id,
     current_session_key,
@@ -369,6 +370,32 @@ def merge_chat_extra_body(body_dict: Dict[str, Any], *, extra_body: Dict[str, An
     if _effective_budget_key(body_dict, _CHAT_BUDGET_KEYS) is not None:
         extra_body = {key: value for key, value in extra_body.items() if key not in _CHAT_BUDGET_KEYS}
     return extra_body | body_dict
+
+
+def _template_effort(
+    row_effort: str,
+    body: dict[str, Any],
+    metadata_kwargs: dict[str, Any],
+    extra_body: dict[str, Any],
+    forwarded: dict[str, Any] | None = None,
+) -> str:
+    """Apply per-call overrides to the row effort without importing unrelated template settings."""
+    if not isinstance(extra_body, dict):
+        raise HTTPException(422, "metadata.extra_body must encode an object")
+    nested = extra_body.get("chat_template_kwargs")
+    if nested is not None and not isinstance(nested, dict):
+        raise HTTPException(422, "extra_body.chat_template_kwargs must be an object")
+    # A helper explicitly disabling thinking must still win over a template effort.
+    if body.get("reasoning_effort", extra_body.get("reasoning_effort")) == "none":
+        return "none"
+    return (
+        metadata_kwargs.get("reasoning_effort")
+        or body.get("reasoning_effort")
+        or (forwarded or {}).get("reasoning_effort")
+        or (nested or {}).get("reasoning_effort")
+        or extra_body.get("reasoning_effort")
+        or row_effort
+    )
 
 
 def _stated_prompt_tokens(message: str) -> int | None:
@@ -705,7 +732,9 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             "when the prompt and that budget together overflow, the call keeps the `context_length_exceeded` refusal "
             "(or empty completion), so a harness that compacts its history still gets the cue; "
             "`refit_output_budget_to_prompt` opts in to lowering that budget too. A prompt that leaves "
-            "no output token keeps the refusal too. Turn it off to keep every length refusal."
+            "no output token keeps the refusal too. Turn it off to keep every length refusal. vLLM 0.33 and later lower "
+            "an oversized budget themselves and do not refuse, so this setting applies only to engines that still "
+            "refuse, such as earlier vLLM releases."
         ),
     )
     refit_output_budget_to_prompt: bool = Field(
@@ -720,7 +749,10 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             "window leaves no output token and keeps the `context_length_exceeded` refusal, as does any refusal that "
             "names no window. Off by default: with it off a prompt and budget that overflow together always keep the "
             "refusal, which is the cue a harness that compacts its history relies on. Enable it for a benchmark whose "
-            "agent does not compact and whose output budget is large against the window."
+            "agent does not compact and whose output budget is large against the window. vLLM 0.33 and later lower the "
+            "budget to what the window leaves themselves, whatever this setting says, and refuse only a prompt that "
+            "fills the window by itself. Against those releases, leaving this setting off does not keep the refusal: "
+            "the call returns a shorter answer, and a harness that compacts on the refusal does not get its cue."
         ),
     )
 
@@ -847,6 +879,16 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
         description=(
             "Translate explicit reasoning_effort='none' to chat_template_kwargs.enable_thinking=false "
             "for model templates that use a separate thinking switch."
+        ),
+    )
+    reasoning_effort_to_chat_template_kwargs: bool = Field(
+        default=False,
+        description=(
+            "Also pass a chat request's `reasoning_effort` (or a Responses `reasoning.effort`) to the chat template "
+            "as `chat_template_kwargs.reasoning_effort`, for model templates that read the effort there, where vLLM "
+            "does not pass a top-level effort. Precedence: configured chat_template_kwargs, then the request's effort, then "
+            "metadata.chat_template_kwargs; sampling_overrides still replace the result. The top-level field is "
+            "kept. Requires `is_responses_native: false` and `use_completions_api: false`."
         ),
     )
     # Whether a request's own top-level ``chat_template_kwargs`` is merged over the
@@ -978,6 +1020,7 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
                 "fold_nonleading_system_messages",
                 "forward_unvalidated_reasoning_effort",
                 "translate_none_reasoning_effort",
+                "reasoning_effort_to_chat_template_kwargs",
                 "inline_tool_output_images",
                 "preserve_thinking_blocks",
                 "stream_keepalive_s",
@@ -993,6 +1036,8 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             )
         if self.translate_none_reasoning_effort and self.use_completions_api:
             raise ValueError("translate_none_reasoning_effort requires use_completions_api=false")
+        if self.reasoning_effort_to_chat_template_kwargs and self.use_completions_api:
+            raise ValueError("reasoning_effort_to_chat_template_kwargs requires use_completions_api=false")
         if self.inline_tool_output_images and self.use_completions_api:
             raise ValueError(
                 "inline_tool_output_images requires use_completions_api=false: /v1/completions takes text-only "
@@ -1543,6 +1588,15 @@ class VLLMModel(SimpleResponsesAPIModel):
 
         return tokenizer
 
+    @property
+    def template_effort_routes(self) -> frozenset[str]:
+        if self.config.use_completions_api and not self.config.render_chat_template:
+            return frozenset()
+        if self.config.is_responses_native:
+            # Only Responses and Messages bypass Gym's chat preprocessing in this mode.
+            return frozenset({"/v1/chat/completions"})
+        return frozenset({"/v1/chat/completions", "/v1/responses", "/v1/messages"})
+
     def _responses_to_chat_request(
         self, body: NeMoGymResponseCreateParamsNonStreaming, request: Request | None = None
     ) -> NeMoGymChatCompletionCreateParamsNonStreaming:
@@ -1776,10 +1830,13 @@ class VLLMModel(SimpleResponsesAPIModel):
 
         body_dict["model"] = self.config.model
 
-        chat_template_kwargs = {}
-        if self.config.chat_template_kwargs:
-            chat_template_kwargs = deepcopy(self.config.chat_template_kwargs)
-
+        metadata = body_dict.get("metadata") or {}
+        extra_body = deepcopy(self.config.extra_body or {})
+        request_extra_body = json.loads(metadata.get("extra_body") or "{}")
+        # Apply the trained agent's row after server defaults, leaving explicit per-call effort in charge.
+        # A helper (or a recovery that asks for no reasoning) may call the same model with its own effort.
+        row_effort = current_model_call_reasoning_effort()
+        chat_template_kwargs = deepcopy(self.config.chat_template_kwargs or {})
         # Precedence: config baseline -> direct request field -> metadata override.
         # The request field is always popped so it never reaches the engine
         # unmerged; it is applied only when forwarding is enabled.
@@ -1790,22 +1847,23 @@ class VLLMModel(SimpleResponsesAPIModel):
             else:
                 self._warn_request_chat_template_kwargs_dropped("forward_request_chat_template_kwargs is false")
 
-        metadata = body_dict.get("metadata") or {}
+        if self.config.reasoning_effort_to_chat_template_kwargs and body_dict.get("reasoning_effort") is not None:
+            chat_template_kwargs["reasoning_effort"] = body_dict["reasoning_effort"]
 
-        # Merge global config chat_template_kwargs with per-request overrides in metadata (e.g. per-sample reasoning on/off)
-        metadata_chat_template_kwargs_str = metadata.get("chat_template_kwargs") or "{}"
-        chat_template_kwargs.update(json.loads(metadata_chat_template_kwargs_str))
-
+        metadata_kwargs = json.loads(metadata.get("chat_template_kwargs") or "{}")
+        chat_template_kwargs.update(metadata_kwargs)
+        if row_effort is not None:
+            extra_body.pop("reasoning_effort", None)
+            row_effort = _template_effort(
+                row_effort,
+                body_dict,
+                metadata_kwargs,
+                request_extra_body,
+                request_chat_template_kwargs if self.config.forward_request_chat_template_kwargs else None,
+            )
+        extra_body.update(request_extra_body)
         if chat_template_kwargs:
             body_dict["chat_template_kwargs"] = chat_template_kwargs
-
-        # Merge global config extra_body with per-request overrides from metadata
-        extra_body = {}
-        if self.config.extra_body:
-            extra_body = deepcopy(self.config.extra_body)
-
-        metadata_extra_body_str = metadata.get("extra_body") or "{}"
-        extra_body.update(json.loads(metadata_extra_body_str))
 
         if (
             self.config.continue_final_assistant_message
@@ -1880,18 +1938,24 @@ class VLLMModel(SimpleResponsesAPIModel):
 
         if extra_body:
             body_dict = merge_chat_extra_body(body_dict, extra_body=extra_body)
+        if row_effort is not None:
+            # Only overlay effort after merge_chat_extra_body has selected the same defaults as an untagged call.
+            template = body_dict.get("chat_template_kwargs")
+            if template is not None and not isinstance(template, dict):
+                raise HTTPException(422, "extra_body.chat_template_kwargs must be an object")
+            body_dict["chat_template_kwargs"] = {**(template or {}), "reasoning_effort": row_effort}
         if self.config.priority_by_turn:
             body_dict.setdefault("priority", turn_priority(body_dict["messages"]))
 
         self._splice_audio_from_metadata(body_dict, metadata)
 
         self._apply_sampling_overrides(body_dict, api="chat")
-        if self.config.translate_none_reasoning_effort:
+        if self.config.translate_none_reasoning_effort or row_effort is not None:
             template_kwargs = dict(body_dict.get("chat_template_kwargs") or {})
             effort = body_dict.get("reasoning_effort")
             if effort is None:
                 effort = template_kwargs.get("reasoning_effort")
-            if effort == "none":
+            if effort == "none" or (row_effort is not None and template_kwargs.get("reasoning_effort") == "none"):
                 body_dict.pop("reasoning_effort", None)
                 template_kwargs.pop("reasoning_effort", None)
                 body_dict["chat_template_kwargs"] = {**template_kwargs, "enable_thinking": False}
@@ -2829,10 +2893,8 @@ class VLLMModel(SimpleResponsesAPIModel):
         Assistant and tool messages, plus any tool definitions, are passed
         through to the template unchanged.
 
-        ``chat_template_kwargs`` is merged from two sources: the
-        server-level value from config, plus an optional per-request
-        override JSON-encoded under ``metadata.chat_template_kwargs``. The
-        per-request override wins on key conflicts.
+        The per-request template arguments under ``metadata.chat_template_kwargs``
+        override the server defaults and the rollout's effort.
         """
         messages = body_dict.get("messages") or []
         tools = body_dict.get("tools") or None
@@ -2840,12 +2902,20 @@ class VLLMModel(SimpleResponsesAPIModel):
 
         # Global config baseline, per-request metadata overrides on top. Unlike the
         # chat path, a request's top-level chat_template_kwargs is never merged here.
-        chat_template_kwargs: Dict[str, Any] = {}
-        if self.config.chat_template_kwargs:
-            chat_template_kwargs.update(deepcopy(self.config.chat_template_kwargs))
         metadata = body_dict.get("metadata") or {}
-        metadata_kwargs_str = metadata.get("chat_template_kwargs") or "{}"
-        chat_template_kwargs.update(json.loads(metadata_kwargs_str))
+        row_effort = current_model_call_reasoning_effort()
+        chat_template_kwargs = deepcopy(self.config.chat_template_kwargs or {})
+        metadata_kwargs = json.loads(metadata.get("chat_template_kwargs") or "{}")
+        chat_template_kwargs.update(metadata_kwargs)
+        if row_effort is not None:
+            effort = _template_effort(
+                row_effort, body_dict, metadata_kwargs, json.loads(metadata.get("extra_body") or "{}")
+            )
+            if effort == "none":
+                chat_template_kwargs.pop("reasoning_effort", None)
+                chat_template_kwargs["enable_thinking"] = False
+            else:
+                chat_template_kwargs["reasoning_effort"] = effort
 
         return self._chat_template_tokenizer.apply_chat_template(
             messages,
@@ -2912,6 +2982,10 @@ class VLLMModel(SimpleResponsesAPIModel):
         # request-level fields.
         if self.config.extra_body:
             extra_body = deepcopy(self.config.extra_body)
+            if self.config.render_chat_template and current_model_call_reasoning_effort() is not None:
+                # The raw completion API receives rendered text and cannot apply chat-template options.
+                extra_body.pop("chat_template_kwargs", None)
+                extra_body.pop("reasoning_effort", None)
             # /v1/completions reads only max_tokens and ignores max_completion_tokens, falling back to
             # its own default of 16 tokens. Rename a chat-spelled default so it applies. A request
             # limit still wins, because the request body is merged over the defaults.

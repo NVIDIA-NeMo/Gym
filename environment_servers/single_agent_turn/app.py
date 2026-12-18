@@ -26,7 +26,6 @@ from nemo_gym.agents import (
     AGENT_OWNED_SANDBOX_ID_HEADER,
     AgentCloseSessionRequest,
     AgentCloseSessionResponse,
-    AgentOutcome,
     AgentOutcomePolicyConfig,
     AgentSeedSessionRequest,
     AgentSeedSessionResponse,
@@ -36,6 +35,7 @@ from nemo_gym.agents import (
     agent_outcome_credentials_rejected,
     agent_outcome_policy,
     confirmed_policy_response_timeout,
+    reported_agent_outcome,
     verification_failure_fields,
 )
 from nemo_gym.client import get_response_json, raise_boundary_failure, rollout_path_prefix
@@ -60,6 +60,7 @@ from nemo_gym.core import (
     AGENT_RUN_ERROR,
     MODEL_POLICY_RESPONSE_TIMEOUT,
     MODEL_REQUEST_ERROR,
+    PROVIDER_OOM_KILLED,
     SAVED_FAILURE_REPORT_KEY,
     SESSION_LOST,
     FailureBoundary,
@@ -75,6 +76,7 @@ from nemo_gym.core import (
     observe_scored_despite_failure,
     rebuild_failure,
     restore_saved_failure_report,
+    task_model_call_sampling,
     with_saved_failure_report,
 )
 from nemo_gym.core.failure_kinds import PROVIDER_CREDENTIALS_REJECTED
@@ -122,9 +124,11 @@ from nemo_gym.server_runtime import (
 )
 from nemo_gym.trajectory import (
     NG_AGENT_OBSERVATIONS_KEY,
+    NG_AGENT_SANDBOX_OBSERVATION_KEY,
     NG_TRAJECTORY_KEY,
     NG_VERIFIER_INVOCATIONS_KEY,
     AgentObservationBundle,
+    SandboxObservation,
     TrajectoryRecord,
     VerifierInvocation,
 )
@@ -250,6 +254,24 @@ class SingleAgentTurnEnvironmentServerConfig(AttemptSandboxEnvironmentServerConf
     # A pairing moved off the legacy_agent relay then keeps skipping as its agent's /run did.
     skip_verification: bool | None = None
     skip_verification_reward: float | None = None
+    seed_observation: Literal["append_to_input", "replace_input"] = Field(
+        default="append_to_input",
+        description=(
+            "What the agent receives when the resources seed returns an observation. append_to_input: the row's input "
+            "(responses_create_params.input), then the observation as one more user message. replace_input: the "
+            "observation alone, as one user message, for a resources server that builds the episode's whole prompt at "
+            "the seed while its rows carry an input of their own. The resources seed and /verify receive the row's "
+            "input either way, and so does the agent when the seed returns no observation."
+        ),
+    )
+    use_task_model_call_sampling: bool = Field(
+        default=False,
+        description=(
+            "When the episode carries model sampling, apply the task's max_output_tokens to each trained model call "
+            "and read its template effort from metadata.chat_template_kwargs.reasoning_effort. The activation "
+            "keeps its other controls. The original task is still used for verification."
+        ),
+    )
     max_episode_steps: PositiveInt | None = Field(
         default=None,
         description=(
@@ -515,9 +537,10 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
 
     def _check_mcp_server_names(self) -> None:
         """Refuse a pairing that grants two MCP endpoints listed under one name: every harness names a tool after
-        the endpoint that serves it (Pi ``mcp__<name>__<tool>``, OpenCode ``<name>_<tool>``), so the two endpoints'
-        tools would collide. Each endpoint lists itself under its ``mcp_server_name``, else its server's name.
-        Names that collide only in one harness's naming are that harness's agent's to refuse."""
+        the endpoint that serves it (Pi and OpenCode ``<name>_<tool>``, mini-SWE ``mcp__<name>__<tool>``), so the
+        two endpoints' tools would collide. Each endpoint lists itself under its ``mcp_server_name``, else its
+        server's name. Names that collide only in one harness's naming are left to that harness's agent: the
+        OpenCode and Pi agents refuse them, and not every agent checks yet."""
         granted = [self.config.resources_server.name] if "mcp" in self.config.resources_tool_transports else []
         granted += self.tool_server_names
         listed: dict[str, str] = {}
@@ -888,16 +911,6 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 self._check_tool_sidecar_agent()
             except ToolSidecarGrantError as error:
                 raise self._attempt_sandbox_refusal(str(error)) from error
-        if (
-            self.starts_attempt_sandboxes or seed.sandbox_access is not None
-        ) and self._bound_agent_type() == "nooa_agent":
-            agent_config = get_first_server_config_dict(
-                self.server_client.global_config_dict, self.config.agent_server.name
-            )
-            if agent_config.get("nooa", {}).get("execution_mode", "embedded") == "embedded":
-                raise self._attempt_sandbox_refusal(
-                    "Embedded NOOA cannot borrow a sandbox. Set nooa.execution_mode to sandboxed."
-                )
         # A model-only verifier pairing opens no tool sessions. Sandboxed agents can receive grants.
         tool_accesses = (
             []
@@ -1197,8 +1210,16 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
 
     async def _invoke_agent(self, request: SingleAgentTurnRequest, handles: "SessionHandles") -> NeMoGymResponse:
         params = request.task.task_input.responses_create_params
+        if self.config.use_task_model_call_sampling and request.model_sampling is not None:
+            try:
+                params, sampling = task_model_call_sampling(params, request.model_sampling)
+            except (TypeError, ValueError) as error:
+                raise self._failure(
+                    stage="agent", failure_reason=f"Invalid per-call task sampling: {error}", terminal=True
+                ) from error
+            request = request.model_copy(update={"model_sampling": sampling})
         if handles.observation:
-            input_items = params.input
+            input_items = [] if self.config.seed_observation == "replace_input" else params.input
             if isinstance(input_items, str):
                 input_items = [NeMoGymEasyInputMessage(role="user", content=input_items)] if input_items else []
             params = params.model_copy(
@@ -1622,16 +1643,25 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
 
     @staticmethod
     def _agent_failure(response: NeMoGymResponse) -> NgFailureEvent | None:
-        """Rebuild only the cause selected by this failed reply and matching its outcome."""
+        """Rebuild only the cause selected by this failed reply and matching its outcome.
+
+        A confirmed OOM of the agent's sandbox selects nothing, since its report is diagnostic. Its sandbox observation
+        names the canonical event instead, and that event is the cause.
+        """
         if response.status != "failed":
             return None
+        outcome = reported_agent_outcome(response)
         try:
-            outcome = AgentOutcome.model_validate_json((response.metadata or {}).get(AGENT_OUTCOME_METADATA_KEY, ""))
             report = FailureReport.model_validate((response.model_extra or {}).get("failure_report"))
         except (ValidationError, TypeError):
             return None
-        if report.omitted or report.failure_id is None:
+        if outcome is None or report.omitted:
             return None
+        if report.failure_id is None:
+            oom_id = _agent_sandbox_oom_id(response, report)
+            if oom_id is None:
+                return None
+            report = report.model_copy(update={"failure_id": oom_id})
         selected = report.events[report.failure_id]
         if selected.failure_kind != outcome.failure_kind:
             return None
@@ -1767,6 +1797,27 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 "verifier_invocations": verifier_invocations,
             },
         )
+
+
+def _agent_sandbox_oom_id(response: NeMoGymResponse, report: FailureReport) -> str | None:
+    """The event id of the agent sandbox OOM this reply's sandbox observation names, if the report holds it."""
+    raw = (response.metadata or {}).get(NG_AGENT_SANDBOX_OBSERVATION_KEY)
+    if raw is None:
+        return None
+    try:
+        observation = SandboxObservation.model_validate_json(raw)
+    except ValidationError:
+        return None
+    event = report.events.get(observation.failure_id) if observation.failure_id else None
+    if (
+        observation.role != "agent"
+        or observation.outcome != "oom"
+        or event is None
+        or event.boundary != FailureBoundary.SANDBOX
+        or event.failure_kind != PROVIDER_OOM_KILLED
+    ):
+        return None
+    return observation.failure_id
 
 
 def _cookies(response: Any) -> dict[str, str]:
