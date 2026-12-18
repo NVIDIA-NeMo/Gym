@@ -44,12 +44,39 @@ def test_mixed_probe_results_fail_p0_with_per_harness_explanation(tmp_path, monk
     for harness, code in (("pi", 0), ("codex", 1), ("hermes", 2)):
         write_probe_result(tmp_path, harness, code)
     check = checks.p0_check(["pi", "codex", "hermes", "opencode"], artifacts=tmp_path, sha="tested-sha")
-    assert check["name"] == "Harness conformance (non-blocking)"
+    assert check["name"] == "Harness conformance report (advisory)"
     assert check["head_sha"] == "tested-sha"
     assert check["conclusion"] == "failure"
     assert check["output"]["title"] == "1 passed, 1 failed, 2 unavailable"
     for harness, status in (("pi", "passed"), ("codex", "failed"), ("hermes", "unavailable")):
         assert f"| {harness} | {status} |" in check["output"]["summary"]
+
+
+@pytest.mark.parametrize(("code", "exit_status"), [(0, 0), (1, 1), (2, 1), (None, 1)])
+def test_required_gate_uses_selected_evidence_even_if_optional_probes_failed(tmp_path, monkeypatch, code, exit_status):
+    for key, value in {
+        "GITHUB_REPOSITORY": "example/Gym",
+        "GITHUB_RUN_ID": "123",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_SHA": "head",
+        "TESTED_SHA": "tested",
+        "GITHUB_SERVER_URL": "https://github.com",
+        "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+        "SELECTED_HARNESSES": '["nooa"]',
+        "PROBE_JOB_RESULT": "failure",
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    def download(harnesses, *, output, **kwargs):
+        assert harnesses == ["nooa"]
+        if code is not None:
+            write_probe_result(output, "nooa", code)
+        return {}
+
+    monkeypatch.setattr(checks, "download_artifacts", download)
+    assert checks.main(required=True) == exit_status
+    assert "| nooa |" in (tmp_path / "summary").read_text()
 
 
 def test_successful_probe_passes_p0(tmp_path, monkeypatch):
@@ -134,7 +161,7 @@ def test_publisher_downloads_retained_job_evidence_and_posts_check(
         if "/attempts/2/jobs?per_page=100" in args[0][3]:
             return json.dumps(
                 {
-                    "name": "Harness conformance (non-blocking) / pi conformance probes",
+                    "name": "Harness conformance / pi conformance probes",
                     "run_attempt": 2,
                     "status": "completed",
                     "started_at": "2026-11-06T15:00:00Z",
@@ -162,7 +189,7 @@ def test_publisher_downloads_retained_job_evidence_and_posts_check(
     assert posted[0]["external_id"] == "harness-conformance-p0-123-2"
     if not listing_failure and not download_failure:
         assert "https://github.com/example/Gym/actions/runs/123/artifacts/456" in posted[0]["output"]["summary"]
-    assert "Harness conformance (non-blocking)" in (tmp_path / "summary.md").read_text()
+    assert "Harness conformance report (advisory)" in (tmp_path / "summary.md").read_text()
 
 
 def test_actionable_summary_counts_scenarios_and_includes_rerun(tmp_path, monkeypatch):

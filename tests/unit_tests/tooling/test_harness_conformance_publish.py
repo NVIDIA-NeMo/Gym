@@ -205,7 +205,7 @@ def test_workflow_renders_in_ci_and_publishes_from_trusted_helper():
     assert len(report["steps"]) == 2
     assert "setup_dev" not in str(report["steps"]) and "ci_table" not in str(report["steps"])
     docs = probes["jobs"]["docs_table"]
-    assert docs["needs"] == ["select", "probe"]
+    assert docs["needs"] == "probe"
     assert docs["permissions"] == {"contents": "read", "actions": "read"}
     assert "always()" in docs["if"] and "schedule" in docs["if"] and "workflow_dispatch" in docs["if"]
     render = next(s for s in docs["steps"] if s.get("name") == "Download and render this attempt's measurements")
