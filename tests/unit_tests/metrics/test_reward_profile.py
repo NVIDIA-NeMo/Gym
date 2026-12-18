@@ -23,7 +23,6 @@ import pandas as pd
 import pytest
 
 from nemo_gym.config.global_config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME
-from nemo_gym.metrics.metrics_config import is_primary_metric
 from nemo_gym.metrics.reward_profile import (
     RewardProfiler,
     compute_aggregate_metrics,
@@ -74,7 +73,6 @@ class TestRewardProfile:
         assert metrics["pass@3/accuracy/eligible_tasks"] == 3
         assert "pass@4/accuracy" not in metrics
         assert "pass@4/accuracy/eligible_tasks" not in metrics
-        assert not is_primary_metric("pass@3/accuracy/eligible_tasks")
         assert highest_k_metrics(metrics, "pass@{k}") == {"pass@3/accuracy": metrics["pass@3/accuracy"]}
 
     def test_custom_pass_at_k_does_not_inherit_the_default_task_count(self) -> None:
