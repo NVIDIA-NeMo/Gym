@@ -28,7 +28,6 @@ Other row fields (dataset labels, ids) are allowed and carried into the verify r
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 from typing import Any, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
@@ -47,49 +46,6 @@ class RubricCriterion(BaseModel):
         if self.points == 0:
             raise ValueError(f"rubric criterion {self.id!r} has 0 points")
         return self
-
-
-def is_saved_judge_failure(fields: dict) -> bool:
-    # The collector can replace the producer's routing class and omit its placeholder reward.
-    return "judge_failed" in (fields.get("_ng_failure_class"), fields.get("_ng_failure_legacy_class"))
-
-
-def _grading_fields(row: dict) -> Iterator[tuple[str, dict]]:
-    """Extract grading inputs from either wrapper order without lifting routing or other extras."""
-    # The adapter and dataset tools each unwrap some containers before STEM sees the row.
-    # Flat replay can retain all of them. Copy just the paths we consume.
-    ancestors = set()
-    missing = object()
-
-    def visit(parent: dict, outer_metadata: object = missing, *, in_metadata: bool = False):
-        if outer_metadata is not missing and "verifier_metadata" in parent:
-            # The adapter keeps the outer container in its entirety, including JSON scalar types.
-            if parent.pop("verifier_metadata") != outer_metadata:
-                raise ValueError("Conflicting task field 'verifier_metadata' inside and outside task_data")
-        metadata = parent.get("verifier_metadata", outer_metadata)
-        for container in ("task_data", "verifier_metadata"):
-            source = parent.get(container)
-            if not isinstance(source, dict):
-                continue
-            if id(source) in ancestors:
-                raise ValueError(f"Circular {container}")
-            ancestors.add(id(source))
-            nested = dict(source)
-            fields = {key: nested.pop(key) for key in TaskData.model_fields if key in nested}
-            if container == "task_data" and not in_metadata and "instance_config" in nested:
-                fields["instance_config"] = nested.pop("instance_config")
-            yield container, fields
-            if container == "task_data":
-                yield from visit(nested, metadata, in_metadata=in_metadata)
-            else:
-                yield from visit(nested, in_metadata=True)
-            ancestors.remove(id(source))
-            if nested:
-                parent[container] = nested
-            else:
-                del parent[container]
-
-    yield from visit(row)
 
 
 class TaskData(BaseModel):
@@ -131,66 +87,6 @@ class TaskData(BaseModel):
         json_schema_extra={"consumed_by": ["verify"]},
     )
 
-    @model_validator(mode="before")
-    @classmethod
-    def accept_nested_grading_fields(cls, value: object) -> object:
-        # The single-agent adapter unwraps task_data. Both collection and file replay may still
-        # carry the legacy verifier_metadata container. Only task-owned grading fields move up.
-        if not isinstance(value, dict) or not ("task_data" in value or "verifier_metadata" in value):
-            return value
-        row = dict(value)
-        # Older verifier responses wrote resolved defaults beside the original nested task fields.
-        # A transport failure is also a saved verifier result. The failsafe writes the
-        # response and placeholder reward, but has no grade or evaluations to serialize.
-        saved_result = "response" in row and (
-            is_saved_judge_failure(row) or all(key in row for key in ("reward", "grading_status", "judge_evaluations"))
-        )
-        original_reference = (
-            _reference_from_fields(row.get("expected_answer"), row.get("metadata")) if saved_result else None
-        )
-        for container, fields in _grading_fields(row):
-            for key, field in fields.items():
-                if key in row and row[key] != field:
-                    if (
-                        saved_result
-                        and key == "instance_config"
-                        and row.get("mask_sample") is True
-                        and isinstance(row[key], dict)
-                        and row[key].get("mask_sample") is True
-                        and isinstance(field, dict)
-                    ):
-                        # Older masked grades echo the original task container and set an effective
-                        # instance mask at the top. Only the saved prior-mask marker may undo it.
-                        effective = row[key]
-                        if all(field[k] == effective[k] for k in (field.keys() & effective.keys()) - {"mask_sample"}):
-                            row[key] = field | effective
-                            continue
-                    if saved_result and key == "rubric" and isinstance(field, list):
-                        # Older responses echoed raw criteria in the legacy container and their
-                        # validated representation at the top level (e.g. "1" points became 1.0).
-                        canonical = [RubricCriterion.model_validate(item).model_dump() for item in field]
-                        if row[key] == canonical:
-                            continue
-                    if saved_result and key in ("answer_format", "expected_answer") and field is None:
-                        # The renderer wrote the reference or format it actually used beside a null default.
-                        continue
-                    if saved_result and row[key] is None:
-                        row[key] = field
-                        continue
-                    raise ValueError(f"Conflicting task field {key!r} inside and outside {container}")
-                # Match SingleAgentTurnTaskInput's outer value on equal duplicates. Python
-                # considers True, 1 and 1.0 equal, but their rendered references differ.
-                row.setdefault(key, field)
-        # A failed judge call serialized its request before the renderer could write its
-        # effective reference on the response. A scalar metadata fallback is still evidence
-        # of what the old grader saw, even when the top-level expected_answer was null.
-        if (
-            original_reference is not None
-            and _reference_from_fields(row.get("expected_answer"), row.get("metadata")) != original_reference
-        ):
-            raise ValueError("Conflicting task field 'expected_answer' in a saved verifier result")
-        return row
-
     @model_serializer(mode="wrap")
     def _omit_missing_question(self, handler):
         row = handler(self)
@@ -221,11 +117,7 @@ def reference_of(row: TaskData) -> str:
     Only an absent or null ``expected_answer`` falls back to metadata; a list or other container
     there counts as no reference.
     """
-    return _reference_from_fields(row.expected_answer, row.metadata) or ""
-
-
-def _reference_from_fields(expected_answer: str | None, metadata: Any) -> str | None:
-    if expected_answer is not None:
-        return expected_answer
-    value = metadata.get("expected_answer") if isinstance(metadata, dict) else None
-    return str(value) if isinstance(value, (str, int, float)) else None
+    if row.expected_answer is not None:
+        return row.expected_answer
+    value = (row.metadata or {}).get("expected_answer")
+    return str(value) if isinstance(value, (str, int, float)) else ""

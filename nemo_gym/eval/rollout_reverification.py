@@ -25,7 +25,6 @@ from asyncio import Future, Semaphore
 from collections import Counter, defaultdict
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
-from io import BytesIO
 from math import isfinite
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Literal, Optional, Tuple, Union
@@ -36,7 +35,7 @@ from pydantic import BaseModel, Field, PositiveFloat, TypeAdapter, ValidationErr
 
 from nemo_gym import _resolve_under_cwd_or_install
 from nemo_gym.artifacts.exporters import export_metrics, export_rollouts, get_exporters
-from nemo_gym.artifacts.exporters.metrics import _canonical_mlflow_key, flatten_aggregate_metrics
+from nemo_gym.artifacts.exporters.metrics import flatten_aggregate_metrics
 from nemo_gym.artifacts.rollout_rows import (
     NG_FAILURE_CLASS_KEY,
     NG_NO_PERSIST_KEY,
@@ -59,7 +58,6 @@ from nemo_gym.config.global_config import (
     AGENT_REF_KEY_NAME,
     ATTEMPT_INDEX_KEY_NAME,
     ENVIRONMENT_SERVER_STAMP_KEY_NAME,
-    ROLLOUT_ID_KEY_NAME,
     ROLLOUT_INDEX_KEY_NAME,
     SKILLS_REF_KEY_NAME,
     TASK_INDEX_KEY_NAME,
@@ -68,7 +66,7 @@ from nemo_gym.config.global_config import (
     rollout_run_key,
     rollout_run_labels,
 )
-from nemo_gym.core import VERIFIER_ERROR, is_materialized_task_row
+from nemo_gym.core import VERIFIER_ERROR
 from nemo_gym.core.failure_transport import FailureHeader, FailureReportRow
 from nemo_gym.metrics.looping import looping_metrics
 from nemo_gym.rollouts.rollout_collection import (
@@ -124,9 +122,7 @@ from nemo_gym.utils.tqdm import tqdm
 JUDGE_FAILED_FAILURE_CLASS = "judge_failed"
 ATIF_PROVENANCE_KEY = "_ng_atif_provenance"
 _SOURCE_RUN_ID_KEY = "_ng_reverification_source_run_id"
-_RECOVERY_SERVER_KEY = "_ng_reverification_server"
 _SOURCE_ANSWER_KEY = "_ng_reverification_source_answer"
-_SHARED_JUDGE_CALL_KEY = "_ng_replay_shared_judge_call_id"
 ATIF_NO_PERSIST_FAILURE_CLASS = "kill_shaped"
 _CONFIG_BOOL_ADAPTER = TypeAdapter(bool)
 
@@ -353,21 +349,17 @@ def _agent_to_rs_mapping_from_agent_blocks(
     return mapping
 
 
-def _configured_resources_server_names(global_config_dict: Union[Dict[str, Any], "DictConfig"]) -> List[str]:
-    return [
-        str(name)
-        for name, block in global_config_dict.items()
-        if isinstance(block, (dict, DictConfig)) and "resources_servers" in block
-    ]
-
-
 def _agent_to_rs_mapping_from_resources_only_config(
     global_config_dict: Union[Dict[str, Any], "DictConfig"],
 ) -> Dict[str, str]:
     # The rollout rows still carry agent names that were never started, so fall back to the
     # single resources server for EVERY requested key — loudly, since this also absorbs typos
     # and stale agent names that would otherwise be routing errors.
-    resources_server_names = _configured_resources_server_names(global_config_dict)
+    resources_server_names = [
+        str(name)
+        for name, block in global_config_dict.items()
+        if isinstance(block, (dict, DictConfig)) and "resources_servers" in block
+    ]
     if len(resources_server_names) == 1:
         only = resources_server_names[0]
         warnings.warn(
@@ -644,71 +636,18 @@ def _project_reverification_row(row: Dict) -> Dict:
     return result
 
 
-def _recovery_sources(materialized: bytes | Path) -> dict[tuple[int, int], dict]:
-    """Retain routing corrections without keeping prompt or response bodies."""
-    sources = {}
-    with BytesIO(materialized) if isinstance(materialized, bytes) else materialized.open("rb") as inputs:
-        for line in inputs:
-            if not line.strip():
-                continue
-            task = orjson.loads(line)
-            # Trust the materialized bindings, including an absent one. A clean
-            # alternate input can omit a nested field the old verifier echoed.
-            route = {
-                TASK_SOURCE_KEY_NAME: task.get(TASK_SOURCE_KEY_NAME),
-                AGENT_REF_KEY_NAME: task.get(AGENT_REF_KEY_NAME),
-            }
-            if ENVIRONMENT_SERVER_STAMP_KEY_NAME in task:
-                route[ENVIRONMENT_SERVER_STAMP_KEY_NAME] = task[ENVIRONMENT_SERVER_STAMP_KEY_NAME]
-            sources[task[TASK_INDEX_KEY_NAME], task[ROLLOUT_INDEX_KEY_NAME]] = route
-    return sources
-
-
-def _has_recovery_route(row: dict) -> bool:
-    # Plain in-place recovery leaves the old failure in its sidecar. Its presence
-    # alone cannot tell an appended regrade from a retained collection success.
-    server = row.get(_RECOVERY_SERVER_KEY)
-    return REJUDGED_FAILURE_ID_KEY in row or (isinstance(server, str) and server == row.get(TASK_SOURCE_KEY_NAME))
-
-
-def _restore_collected_source(row: dict, route: dict) -> None:
-    for key, value in route.items():
-        if key == TASK_SOURCE_KEY_NAME and _has_recovery_route(row):
-            continue  # Keep the actual verifier independently of the original agent.
-        if key == ENVIRONMENT_SERVER_STAMP_KEY_NAME:
-            row.setdefault(key, value)  # Collection owns an existing environment stamp.
-        elif value is None:
-            row.pop(key, None)
-        else:
-            row[key] = value
-
-
-def _invalidate_replay_aggregate(output: Path) -> None:
-    """A later export must never combine updated rollouts with scores from before the write."""
-    aggregate_metrics_path_for(output).unlink(missing_ok=True)
-    aggregation_sources_path_for(output).unlink(missing_ok=True)
-
-
 def _seed_output_with_successes(
-    successes_fpath: Path,
-    output_fpath: Path,
-    exclude: frozenset[tuple[int, int]] = frozenset(),
-    *,
-    sources: dict[tuple[int, int], dict] | None = None,
+    successes_fpath: Path, output_fpath: Path, exclude: frozenset[tuple[int, int]] = frozenset()
 ) -> set[tuple[int, int]]:
     """Copy the already-successful rollout rows into the output file so the final aggregate covers
     successes + recovered rows, and return the set of (task, rollout) keys ALREADY PRESENT in the output
-    afterward. Rows whose key is in ``exclude`` (saved results that are re-verified) are not seeded.
-    Routing corrections for cached rows are applied when reading the output, without rewriting the cache."""
+    afterward. Rows whose key is in ``exclude`` (saved results that are re-verified) are not seeded."""
     present: set[tuple[int, int]] = set()
     if output_fpath.exists():
         with output_fpath.open("rb") as f:
             present = {key for line in f if (key := _parse_output_line_key(line)) is not None}
     seeded = 0
     source_store = RolloutStore.read(successes_fpath, import_legacy=False)
-    if sources is None:
-        source_inputs = materialized_path_for(successes_fpath)
-        sources = _recovery_sources(source_inputs) if source_inputs.exists() else {}
     with successes_fpath.open("rb") as src, output_fpath.open("ab") as dst:
         selected = (
             (
@@ -721,21 +660,18 @@ def _seed_output_with_successes(
         for line in selected:
             if not line.strip():
                 continue
-            row = orjson.loads(line)
-            key = (row.get(TASK_INDEX_KEY_NAME), row.get(ROLLOUT_INDEX_KEY_NAME))
-            if None not in key:
+            key = _parse_output_line_key(line)
+            if key is not None:
                 if key in present or key in exclude:
                     continue
-                if key in sources:
-                    _restore_collected_source(row, sources[key])
-                    line = orjson.dumps(row) + b"\n"
                 present.add(key)
-            if NG_ROW_MEDIA_KEY in row:
+            if seeded == 0:
+                # Seeded rows are not the merged ones an aggregation's shard list names.
+                aggregation_sources_path_for(output_fpath).unlink(missing_ok=True)
+            if NG_ROW_MEDIA_KEY.encode() in line:
                 # A row that keeps its media beside the source (row_media: reference) names it relative to the
                 # source's directory, so its blobs are linked beside the output first.
-                link_row_media(row, successes_fpath.parent, output_fpath.parent)
-            if seeded == 0:
-                _invalidate_replay_aggregate(output_fpath)
+                link_row_media(orjson.loads(line), successes_fpath.parent, output_fpath.parent)
             dst.write(line if line.endswith(b"\n") else line + b"\n")
             seeded += 1
     print(f"Recovery mode: seeded {seeded} successful rollout(s) into {output_fpath}")
@@ -751,7 +687,7 @@ def _seed_output_with_successes(
 
 
 def _yield_inputs_and_rollouts_paired(
-    materialized_inputs_jsonl_fpath: Path | bytes,
+    materialized_inputs_jsonl_fpath: Path,
     rollouts_jsonl_fpath: Path,
     limit: Optional[int] = None,
     rollout_predicate: Optional[Callable[[Dict[str, Any]], bool]] = None,
@@ -759,11 +695,7 @@ def _yield_inputs_and_rollouts_paired(
     selected_rollouts: Optional[Iterable[Dict]] = None,
 ) -> "Iterator[InputRolloutPair]":
     inputs_by_key = {}
-    with (
-        BytesIO(materialized_inputs_jsonl_fpath)
-        if isinstance(materialized_inputs_jsonl_fpath, bytes)
-        else open(materialized_inputs_jsonl_fpath, "rb")
-    ) as m_f:
+    with open(materialized_inputs_jsonl_fpath) as m_f:
         for line in m_f:
             r = orjson.loads(line)
             inputs_by_key[(r[TASK_INDEX_KEY_NAME], r[ROLLOUT_INDEX_KEY_NAME])] = r
@@ -854,53 +786,6 @@ def _forwarded_evidence(row: dict[str, Any], media_dirs: tuple[list[Path], Path]
     )
 
 
-def _native_verify_input(input_row: dict, collected: dict) -> dict:
-    """Combine the materialized verifier inputs with the collector-owned identity stamps."""
-    task_input = input_row.get("task_input")
-    typed = is_materialized_task_row(input_row)
-    if not isinstance(task_input, dict):
-        if typed:
-            raise ConfigError("reverify: materialized task_input must be an object")
-        fields = input_row
-    else:
-        # Accept generic flat task input and the historical single-agent task_data container.
-        fields = dict(task_input)
-        task_data = fields.pop("task_data", {})
-        if not isinstance(task_data, dict):
-            raise ConfigError("reverify: task_input.task_data must be an object")
-        # The materialized row owns the route and group coordinates. When a
-        # collected environment is no longer configured, the outer agent routes
-        # the answer. Neither nested container can supply a fallback binding.
-        task_data = dict(task_data)
-        bindings = (
-            TASK_SOURCE_KEY_NAME,
-            AGENT_REF_KEY_NAME,
-            *_IDENTITY_KEYS,
-            TASK_INDEX_KEY_NAME,
-            ROLLOUT_INDEX_KEY_NAME,
-            ROLLOUT_ID_KEY_NAME,
-            _SOURCE_RUN_ID_KEY,
-            _SOURCE_ANSWER_KEY,
-            _RECOVERY_SERVER_KEY,
-            "_ng_group_id",
-            "_ng_group_attempt",
-        )
-        # Collection sends only task_input as the typed episode's task data.
-        # Outer dataset annotations must never become verifier inputs on replay.
-        if typed:
-            row_keys = {k: input_row[k] for k in (*bindings, SKILLS_REF_KEY_NAME) if k in input_row}
-        else:
-            row_keys = {k: v for k, v in input_row.items() if k not in ("task_id", "task_input")}
-        for key in bindings:
-            task_data.pop(key, None)
-            fields.pop(key, None)
-        for key in fields.keys() & task_data.keys():
-            if fields[key] != task_data[key]:
-                raise ConfigError(f"reverify: conflicting task field {key!r} inside and outside task_data")
-        fields = row_keys | task_data | fields
-    return fields | {key: collected[key] for key in _IDENTITY_KEYS if key in collected}
-
-
 def _build_verify_payload(
     pair: InputRolloutPair,
     *,
@@ -927,7 +812,25 @@ def _build_verify_payload(
             )
         replay_patch = True
     response = _rollout_response(pair.rollout)
-    payload = _native_verify_input(pair.input, pair.rollout) | {"response": response}
+    task_input = pair.input.get("task_input")
+    if not isinstance(task_input, dict):
+        payload = pair.input | {"response": response}
+    else:
+        # Accept generic flat task input and the historical single-agent task_data container.
+        row_keys = {k: v for k, v in pair.input.items() if k not in ("task_id", "task_input")}
+        fields = dict(task_input)
+        task_data = fields.pop("task_data", {})
+        if not isinstance(task_data, dict):
+            raise ConfigError("reverify: task_input.task_data must be an object")
+        # Nested task fields must not override the collected task source or group coordinates.
+        task_data = dict(task_data)
+        for key in (TASK_SOURCE_KEY_NAME, "_ng_group_id", "_ng_group_attempt"):
+            task_data.pop(key, None)
+            fields.pop(key, None)
+        for key in fields.keys() & task_data.keys():
+            if fields[key] != task_data[key]:
+                raise ConfigError(f"reverify: conflicting task field {key!r} inside and outside task_data")
+        payload = row_keys | task_data | fields | {"response": response}
     # File-backed verifiers need the artifact path produced by the rollout, and
     # adaptive comparison needs the exact reference subset used for that row.
     # Preserve only verifier inputs, not rewards or failure bookkeeping. SciCode's /verify grades the accumulated
@@ -955,28 +858,9 @@ def _build_verify_payload(
         payload["saved_model_patch_sha256"] = pair.rollout["model_patch_sha256"]
     # Outcome identity belongs to the collected attempt, not the materialized input.
     # Keep it for aggregation and resume without sending it to /verify (see _IDENTITY_KEYS).
-    for key in (_SOURCE_RUN_ID_KEY, _SOURCE_ANSWER_KEY, "is_looping"):
+    for key in (*_IDENTITY_KEYS, _SOURCE_RUN_ID_KEY, _SOURCE_ANSWER_KEY, "is_looping"):
         if key in pair.rollout:
             payload[key] = pair.rollout[key]
-    # Only the verifier's own evaluation can attest to the physical call. Ignore authored hints
-    # and old evaluations echoed by a failed request. The sender consumes this key after routing.
-    payload.pop(_SHARED_JUDGE_CALL_KEY, None)
-    evaluations = pair.rollout.get("judge_evaluations")
-    if (
-        "_ng_group_id" in payload
-        and not is_materialized_task_row(pair.input)
-        and pair.rollout.get("grading_status") in ("judged", "judge_unresolved", "judge_unparsed")
-        and not pair.rollout.get("verification_skipped")
-        and not pair.rollout.get("_ng_failure_class")
-        and not pair.rollout.get("_ng_failure_counts_as_zero")
-        and not _is_judge_failure(pair.rollout)
-        and isinstance(evaluations, list)
-        and len(evaluations) == 1
-        and isinstance(evaluations[0], dict)
-        and isinstance(call_id := evaluations[0].get("shared_call_id"), str)
-        and call_id
-    ):
-        payload[_SHARED_JUDGE_CALL_KEY] = call_id
     return payload
 
 
@@ -1045,7 +929,7 @@ def _validate_rescoring_cache(store: RolloutStore, output_fpaths: OutputPaths) -
 
 
 def _prepare_payloads(
-    materialized_inputs_jsonl_fpath: Path | bytes,
+    materialized_inputs_jsonl_fpath: Path,
     rollouts_jsonl_fpath: Path,
     output_fpaths: OutputPaths,
     resume_from_cache: bool,
@@ -1137,8 +1021,6 @@ def _run_verification_payloads(
     payloads: List[Dict],
     semaphore: Semaphore | nullcontext[None] | None = None,
     timeout_s: Optional[float] = None,
-    *,
-    record_recovery_route: bool = False,
 ) -> Iterator[Future]:  # pragma: no cover
     semaphore = semaphore or nullcontext[None]()
     server_client = setup_server_client()
@@ -1151,25 +1033,9 @@ def _run_verification_payloads(
             request_row = {
                 key: value
                 for key, value in row.items()
-                if key
-                not in (
-                    ATIF_PROVENANCE_KEY,
-                    _SOURCE_RUN_ID_KEY,
-                    _SOURCE_ANSWER_KEY,
-                    _SHARED_JUDGE_CALL_KEY,
-                    _RECOVERY_SERVER_KEY,
-                    AGENT_CONTEXT_KEY_NAME,
-                )
+                if key not in (ATIF_PROVENANCE_KEY, _SOURCE_RUN_ID_KEY, _SOURCE_ANSWER_KEY, AGENT_CONTEXT_KEY_NAME)
                 and key not in (*_IDENTITY_KEYS, "is_looping")
             }
-            if "_ng_group_id" in row:
-                resources = server_client.global_config_dict.get(rs_name, {}).get("resources_servers") or {}
-                if "stem_judge" in resources:
-                    request_row.pop("judge_evaluations", None)
-                    # ATIF carries the agent trajectory only. No native judge call can be attributed to it.
-                    request_row[_SHARED_JUDGE_CALL_KEY] = (
-                        None if ATIF_PROVENANCE_KEY in row else row.get(_SHARED_JUDGE_CALL_KEY)
-                    )
             # Agent context belongs only to the agent, including when a flat row keeps it in task_data.
             # Filter at the shared HTTP boundary so native and ATIF inputs preserve the same separation.
             if isinstance(request_row.get("task_data"), dict):
@@ -1200,8 +1066,6 @@ def _run_verification_payloads(
                             )
                         raise
                     result = await get_response_json(res)
-                    if not isinstance(result, dict):
-                        raise ConfigError("The verifier must return a JSON object.")
                     # As collection saves a dispatch reply's report: failures this /verify observed, such as a judge attempt
                     # a retry recovered from, are kept beside the result; a failed result keeps its own failure_id.
                     report = FailureHeader.decode(getattr(res, "headers", None))
@@ -1214,10 +1078,6 @@ def _run_verification_payloads(
                     f"The /verify call to resources server {rs_name!r} did not finish within {timeout_s} s "
                     f"(task {row.get(TASK_INDEX_KEY_NAME)}, rollout {row.get(ROLLOUT_INDEX_KEY_NAME)})"
                 ) from error
-            # Only dispatch can identify the serving verifier. Ignore any echo from task data.
-            result.pop(_RECOVERY_SERVER_KEY, None)
-            if record_recovery_route:
-                result[_RECOVERY_SERVER_KEY] = rs_name
             return row, result
 
     return tqdm.as_completed(
@@ -1271,11 +1131,7 @@ async def _guard_reverify_mode(config: RolloutReverificationConfig) -> Optional[
         return None
     server_client = setup_server_client()
     agent_to_rs = _build_agent_to_resources_server_mapping(server_client.global_config_dict)
-    # An explicit task_source or a collected environment can select a server
-    # without any agent edge. Check those destinations before touching output.
-    servers = set(_get_rs_names(agent_to_rs))
-    servers.update(_configured_resources_server_names(server_client.global_config_dict))
-    non_stateless_rs = await _check_reverify_mode(server_client, {name: name for name in servers})
+    non_stateless_rs = await _check_reverify_mode(server_client, agent_to_rs)
     if not non_stateless_rs:
         return None
     if not config.force:
@@ -1329,10 +1185,10 @@ async def _call_aggregate_metrics(
     output_fpath: Path,
     timeout_s: Optional[float] = None,
 ) -> Optional[Path]:
-    """Call /aggregate_metrics on each resources server after rollouts complete.
+    """Call /aggregate_metrics on each resource server after rollouts complete.
 
-    Writes a single _aggregate_metrics.json with one entry per agent and resources server.
-    Returns the file path. Each call may take `timeout_s` seconds, including its
+    Writes a single _aggregate_metrics.json with one entry per agent (same shape
+    as the old _agent_metrics.json). Returns the file path. Each call may take `timeout_s` seconds, including its
     retries and the read of its response; None sets no limit.
     """
     if not results:
@@ -1403,17 +1259,9 @@ async def _call_aggregate_metrics(
         }
         return agent_entry
 
-    # An explicit regrade can send one subset to a different resources server.
-    # Both servers then report under the same agent. Give each a stable prefix before
-    # flattening, so neither the file nor the exported metrics depend on completion order.
-    counts = Counter(name for name, _ in agent_results)
-    prefixes = {(name, server): name if counts[name] == 1 else f"{name}/{server}" for name, server in agent_results}
-    if len(set(prefixes.values())) != len(prefixes):
-        raise ConfigError("Ambiguous agent and resources server names in aggregate metrics.")
     all_agent_metrics: List[Dict] = []
     tasks = [
-        _fetch_agent_metrics(prefixes[name, rs_name], rs_name, results_list)
-        for (name, rs_name), results_list in agent_results.items()
+        _fetch_agent_metrics(name, rs_name, results_list) for (name, rs_name), results_list in agent_results.items()
     ]
     for coro in asyncio.as_completed(tasks):
         agent_entry = await coro
@@ -1423,25 +1271,7 @@ async def _call_aggregate_metrics(
         key_metrics = agent_entry.get("key_metrics", {})
         print(f"\nKey metrics for {agent_name}:\n" + json.dumps(key_metrics, indent=4))
 
-    all_agent_metrics.sort(key=lambda entry: entry[AGENT_REF_KEY_NAME]["name"])
-    split_labels = {prefix for (name, _), prefix in prefixes.items() if counts[name] > 1}
-    split_keys = set()
-    metrics_to_log = {}
-    for entry in all_agent_metrics:
-        # A regular metric prefix can also overlap another agent's key_metrics namespace.
-        exported = flatten_aggregate_metrics([entry])
-        if metrics_to_log.keys() & exported.keys():
-            raise ConfigError("Ambiguous exported metric names across agents and resources servers.")
-        metrics_to_log.update(exported)
-        if entry[AGENT_REF_KEY_NAME]["name"] in split_labels:
-            split_keys.update(exported)
-    if split_keys:
-        # A saved aggregate can be exported to MLflow later. Guard names introduced
-        # by splitting, including aliases with unchanged names in the same archive.
-        canonical = {_canonical_mlflow_key(key) for key in split_keys}
-        existing = {_canonical_mlflow_key(key) for key in metrics_to_log.keys() - split_keys}
-        if len(canonical) != len(split_keys) or canonical & existing:
-            raise ConfigError("Split verifier metrics have ambiguous names after MLflow normalization.")
+    metrics_to_log = flatten_aggregate_metrics(all_agent_metrics)
     export_metrics(metrics_to_log)
 
     # Write single file with all agents
@@ -1505,7 +1335,6 @@ def _prepare_output_fpaths(
             if not fpath.exists():
                 continue
             if overwrite:
-                _invalidate_replay_aggregate(destination)
                 fpath.unlink()
                 print(f"Deleted existing output file: '{fpath}'")
             else:
@@ -1513,6 +1342,8 @@ def _prepare_output_fpaths(
                     f"Output file already exists: '{fpath}'. Pass --overwrite to delete it and start fresh, "
                     "or --resume to continue from it."
                 )
+        # Nor the shard list of the merged rows it deleted. A run that appends drops it when it starts writing.
+        aggregation_sources_path_for(destination).unlink(missing_ok=True)
     return OutputPaths(output=destination, failures=failures_fpath)
 
 
@@ -1553,10 +1384,7 @@ def _source_identity_stamps(
 
 
 def _load_reverified_results(
-    output_fpath: Path,
-    identity_sources: Tuple[Path, ...] = (),
-    *,
-    cached_sources: dict[tuple[int, int], dict] | None = None,
+    output_fpath: Path, identity_sources: Tuple[Path, ...] = ()
 ) -> Tuple[List[Dict], List[Dict]]:
     """Load the full main jsonl (cached + newly re-verified successes), sorted by (task, rollout).
 
@@ -1595,13 +1423,6 @@ def _load_reverified_results(
                 "output keeps every row. Re-run with resume_from_cache=false and a fresh output against the source "
                 "rollouts that produced them, or restore that rollouts file and resume again."
             )
-    # Each cached grade owns its verifier. A later source settlement may refer
-    # to a different grade, so only restore bindings from the original inputs.
-    if cached_sources:
-        for result in results:
-            key = (result[TASK_INDEX_KEY_NAME], result[ROLLOUT_INDEX_KEY_NAME])
-            if key in cached_sources:
-                _restore_collected_source(result, cached_sources[key])
     rows = [
         {k: r[k] for k in (AGENT_REF_KEY_NAME, TASK_SOURCE_KEY_NAME, ENVIRONMENT_SERVER_STAMP_KEY_NAME) if k in r}
         for r in results
@@ -1725,7 +1546,7 @@ _COLLECTION_ONLY_KEYS = (
 )
 
 
-async def _drop_unsupported_saved_results(binding: Dict[str, Any], materialized: bytes) -> None:
+async def _drop_unsupported_saved_results(binding: Dict[str, Any]) -> None:
     """Leave out the bound saved results whose verifier is not stateless: only a ``STATELESS`` verifier grades a saved
     answer again. Judge failures stay bound as before."""
     saved = binding["saved_results"]
@@ -1734,21 +1555,10 @@ async def _drop_unsupported_saved_results(binding: Dict[str, Any], materialized:
         return
     server_client = setup_server_client()
     agent_to_rs = _build_agent_to_resources_server_mapping(server_client.global_config_dict)
-    # A saved verifier response may echo a nested task_source. Probe the same resource that the
-    # actual dispatch selects from the bound input and collected stamps. Keep only selected routes.
-    selected_by_key = {}
-    for identity in saved:
-        outcome = binding["failures"][identity]
-        selected_by_key[outcome[TASK_INDEX_KEY_NAME], outcome[ROLLOUT_INDEX_KEY_NAME]] = identity
-    routes = {}
-    for line in BytesIO(materialized):
-        row = orjson.loads(line)
-        identity = selected_by_key.get((row[TASK_INDEX_KEY_NAME], row[ROLLOUT_INDEX_KEY_NAME]))
-        if identity is not None:
-            fields = _native_verify_input(row, binding["failures"][identity])
-            routes[identity] = _rs_for_row(fields, agent_to_rs, server_client.global_config_dict)
-    if missing := saved.difference(routes):
-        raise ConfigError(f"No matching materialized input for saved rollout(s): {sorted(missing)}")
+    routes = {
+        identity: _rs_for_row(binding["failures"][identity], agent_to_rs, server_client.global_config_dict)
+        for identity in saved
+    }
     unsupported = set(await _check_reverify_mode(server_client, dict(routes)))
     skipped = sorted(identity for identity, name in routes.items() if name in unsupported)
     if skipped:
@@ -1894,9 +1704,7 @@ def settle_rejudgments(source: Path, judged: List[Dict], binding: Dict[str, Any]
         planned.append(
             (
                 failure,
-                # The working output needs its own route marker. The Store
-                # uses the predecessor ID as evidence of a settled grade.
-                {k: v for k, v in result.items() if k != _RECOVERY_SERVER_KEY}
+                result
                 | {
                     RUN_ID_KEY: failure.get(RUN_ID_KEY),
                     ATTEMPT_INDEX_KEY_NAME: failure.get(ATTEMPT_INDEX_KEY_NAME, 0),
@@ -2119,7 +1927,6 @@ class RolloutReverificationHelper(BaseModel):
 
         materialized_inputs_jsonl_fpath = _resolve_under_cwd_or_install(config.materialized_inputs_jsonl_fpath)
         identity_sources: Tuple[Path, ...] = ()
-        recovery_sources = {}
         if config.input_format == "atif":
             assert config.atif_manifest_jsonl_fpath is not None
             atif_manifest_jsonl_fpath = _resolve_under_cwd_or_install(config.atif_manifest_jsonl_fpath)
@@ -2141,7 +1948,6 @@ class RolloutReverificationHelper(BaseModel):
             assert config.rollouts_jsonl_fpath is not None
             source_path = _resolve_under_cwd_or_install(config.rollouts_jsonl_fpath)
             rollouts_jsonl_fpath = resolve_rollout_path(source_path, read_only=True)
-            native_inputs: Path | bytes = materialized_inputs_jsonl_fpath
             protected_sources = {materialized_inputs_jsonl_fpath}
             owner = resolve_rollout_owner(source_path)
             if manifest_path_for(owner).exists() or journal_path_for(owner).exists():
@@ -2189,33 +1995,14 @@ class RolloutReverificationHelper(BaseModel):
                         skip_spent=config.skip_spent_judge_failures,
                         withdraw_unresolved=config.withdraw_unresolved_admissions,
                     )
-                    # Manual settlement can supply a different inputs file. Probe and dispatch
-                    # from the same immutable bytes, even if the caller replaces that file.
-                    native_inputs = (
-                        settle_binding["materialized"]
-                        if materialized_inputs_jsonl_fpath.resolve()
-                        == materialized_path_for(rollouts_jsonl_fpath).resolve()
-                        else materialized_inputs_jsonl_fpath.read_bytes()
-                    )
-                    await _drop_unsupported_saved_results(settle_binding, native_inputs)
+                    await _drop_unsupported_saved_results(settle_binding)
                 reverify_source_fpath = failures_path_for(rollouts_jsonl_fpath)
                 saved_results = settle_binding["saved_results"] if config.settle_into_source else set()
                 # Seed the successes and dedup so the re-verification doesn't judge successes again. A saved result
                 # that is re-verified is not seeded: its re-verified row takes its place.
-                # Use one snapshot for the actors behind fresh and retained
-                # grades. Alternate inputs select a verifier, not a new actor.
-                original_inputs = materialized_path_for(rollouts_jsonl_fpath)
-                recovery_sources = _recovery_sources(
-                    settle_binding["materialized"]
-                    if config.settle_into_source
-                    else original_inputs
-                    if original_inputs.exists()
-                    else native_inputs
-                )
                 skip_keys = _seed_output_with_successes(
                     rollouts_jsonl_fpath,
                     output_fpaths.output,
-                    sources=recovery_sources,
                     exclude=frozenset(
                         (settle_binding["failures"][identity][TASK_INDEX_KEY_NAME],)
                         + (settle_binding["failures"][identity][ROLLOUT_INDEX_KEY_NAME],)
@@ -2234,7 +2021,7 @@ class RolloutReverificationHelper(BaseModel):
             identity_sources = (rollouts_jsonl_fpath, reverify_source_fpath)
 
             payloads_to_reverify = _prepare_payloads(
-                native_inputs,
+                materialized_inputs_jsonl_fpath,
                 reverify_source_fpath,
                 output_fpaths,
                 config.resume_from_cache,
@@ -2250,12 +2037,11 @@ class RolloutReverificationHelper(BaseModel):
                     identity: settle_binding["failures"][identity] for identity in settle_binding["saved_results"]
                 }
                 payloads_to_reverify += _prepare_payloads(
-                    native_inputs,
+                    materialized_inputs_jsonl_fpath,
                     rollouts_jsonl_fpath,
                     output_fpaths,
                     config.resume_from_cache,
-                    rollout_predicate=lambda row: bound_results.get(logical_rollout_id(row)) == row
-                    and (row[TASK_INDEX_KEY_NAME], row[ROLLOUT_INDEX_KEY_NAME]) not in skip_keys,
+                    rollout_predicate=lambda row: bound_results.get(logical_rollout_id(row)) == row,
                     forward_agent_evidence=config.forward_agent_evidence,
                 )
 
@@ -2309,10 +2095,7 @@ class RolloutReverificationHelper(BaseModel):
         sources_dropped = False
         try:
             for future in _run_verification_payloads(
-                payloads_to_reverify,
-                semaphore=semaphore,
-                timeout_s=config.verify_timeout_seconds,
-                record_recovery_route=config.judge_failed_only,
+                payloads_to_reverify, semaphore=semaphore, timeout_s=config.verify_timeout_seconds
             ):
                 row, result = await future
                 if _SOURCE_RUN_ID_KEY in row:
@@ -2323,19 +2106,12 @@ class RolloutReverificationHelper(BaseModel):
                 if "instance_config" in row:
                     # Preserve the materialized task's training mask when the verifier omits this field.
                     result.setdefault("instance_config", row["instance_config"])
-                # The verifier's response model excludes its capture ID.
-                result.pop(ROLLOUT_ID_KEY_NAME, None)
-                for key in (AGENT_REF_KEY_NAME, ROLLOUT_ID_KEY_NAME, *_IDENTITY_KEYS, "is_looping"):
+                for key in (AGENT_REF_KEY_NAME, *_IDENTITY_KEYS, "is_looping"):
                     if key in row:
                         result[key] = row[key]
                 # Keep task_source alongside agent_ref: aggregation routes with the same resolver
                 # as /verify (task_source authoritative), so it must survive into the output file.
-                if config.judge_failed_only and _RECOVERY_SERVER_KEY in result:
-                    result[TASK_SOURCE_KEY_NAME] = result[_RECOVERY_SERVER_KEY]
-                    key = (row[TASK_INDEX_KEY_NAME], row[ROLLOUT_INDEX_KEY_NAME])
-                    if key in recovery_sources:
-                        _restore_collected_source(result, recovery_sources[key])
-                elif TASK_SOURCE_KEY_NAME in row:
+                if TASK_SOURCE_KEY_NAME in row:
                     result[TASK_SOURCE_KEY_NAME] = row[TASK_SOURCE_KEY_NAME]
                 if SKILLS_REF_KEY_NAME in row:
                     result[SKILLS_REF_KEY_NAME] = row[SKILLS_REF_KEY_NAME]
@@ -2350,8 +2126,9 @@ class RolloutReverificationHelper(BaseModel):
 
                 # ATIF writes kill-shaped diagnostics to its sidecar too.
                 if not sources_dropped and (not no_persist or config.input_format == "atif"):
-                    # Drop derived artifacts at the first write, even if aggregation later fails.
-                    _invalidate_replay_aggregate(output_fpaths.output)
+                    # The rows this run adds are not the merged ones an aggregation's shard list names. The list goes with the
+                    # first row the run writes, so a run that writes none leaves it as it was.
+                    aggregation_sources_path_for(output_fpaths.output).unlink(missing_ok=True)
                     sources_dropped = True
                 if no_persist and config.input_format != "atif":
                     # kill_shaped: don't write anywhere. Set-difference on resume
@@ -2412,9 +2189,7 @@ class RolloutReverificationHelper(BaseModel):
 
         # Read the full main jsonl (cached + newly re-verified successes) ONCE — the source of truth,
         # reused for both the rollouts export and aggregate metrics so the file is never re-read.
-        results, agg_rows = _load_reverified_results(
-            output_fpaths.output, identity_sources, cached_sources=recovery_sources
-        )
+        results, agg_rows = _load_reverified_results(output_fpaths.output, identity_sources)
 
         if config.upload_rollouts and get_exporters():  # pragma: no cover
             print("Uploading rollouts. This may take a few minutes if your data is large.")

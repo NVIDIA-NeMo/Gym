@@ -56,7 +56,6 @@ from nemo_gym.eval.rollout_reverification import (
     _call_aggregate_metrics,
     _check_reverify_mode,
     _drop_cache_from_payloads,
-    _drop_unsupported_saved_results,
     _get_rs_names,
     _guard_atif_preflight,
     _guard_reverify_mode,
@@ -69,7 +68,6 @@ from nemo_gym.eval.rollout_reverification import (
     _prepare_payloads,
     _project_reverification_row,
     _recovery_rollout_predicate,
-    _recovery_sources,
     _reject_multistage_recovery_source,
     _resources_server_exposes_tools_over_mcp,
     _rollout_verify_debug_summary,
@@ -82,7 +80,7 @@ from nemo_gym.eval.rollout_reverification import (
 from nemo_gym.rollouts.rollout_collection import NG_OMITTED_ROLLOUT_KEY, NG_TERMINAL_KEY
 from nemo_gym.server_runtime.base_resources_server import ReverifyMode
 from nemo_gym.trajectory.atif_reverification import AtifProjectionError
-from nemo_gym.utils.path_utils import aggregate_metrics_path_for, aggregation_sources_path_for
+from nemo_gym.utils.path_utils import aggregation_sources_path_for
 from tests.helpers.reverification import build_reverification_payload
 
 
@@ -921,33 +919,6 @@ class TestBuildVerifyPayload:
             "response": {"output": "hello"},
         }
 
-    @pytest.mark.parametrize(
-        "stale",
-        [
-            {"verifier_metadata": {"expected_answer": "3"}},
-            {"task_data": {"expected_answer": "3"}},
-            {"expected_answer": "3", "question": "Stale question", "instance_config": {"mask_sample": True}},
-            {"verifier_metadata": {"rubric": [{"id": "proof", "points": 1, "criterion": "shows a proof"}]}},
-        ],
-    )
-    def test_typed_replay_ignores_grading_fields_outside_the_collected_task_input(self, stale):
-        task = {"responses_create_params": {"input": "What is 1+1?"}, "metadata": {"expected_answer": "2"}}
-        bindings = {
-            "task_source": "question_bank_math",
-            "agent_ref": {"name": "agent"},
-            "_ng_task_index": 0,
-            "_ng_rollout_id": "custom",
-        }
-        row = {"task_id": {"taskset": "qb", "task_id": "one"}, "task_input": task, **bindings, **stale}
-        saved = {"response": {"output": r"\boxed{3}"}, "_ng_environment_server": "math_env"}
-        assert build_reverification_payload(input_row=row, saved_row=saved) == task | bindings | saved
-
-    @pytest.mark.parametrize("invalid", [None, []])
-    def test_malformed_typed_task_never_falls_back_to_outer_grading_fields(self, invalid):
-        row = {"task_id": {"taskset": "qb", "task_id": "one"}, "task_input": invalid, "expected_answer": "3"}
-        with pytest.raises(ConfigError, match="materialized task_input must be an object"):
-            build_reverification_payload(input_row=row, saved_row={"response": {}})
-
     @pytest.mark.parametrize("task_data", [None, []])
     def test_materialized_task_data_must_be_an_object(self, task_data) -> None:
         pair = InputRolloutPair(
@@ -976,68 +947,23 @@ class TestBuildVerifyPayload:
         assert _build_verify_payload(pair) == {**coordinates, "answer": 42, "response": {}}
         assert pair.input["task_input"]["task_data"]["_ng_group_id"] == "nested"
 
-    @pytest.mark.parametrize("container", ["task_input", "task_data"])
-    @pytest.mark.parametrize("source_on_input", [True, False], ids=["top-level-source", "collected-environment"])
-    def test_nested_task_source_cannot_reroute_reverification(self, container, source_on_input) -> None:
-        semantic, math = "question_bank_semantic", "question_bank_math"
+    @pytest.mark.parametrize("outer", [{}, {"task_source": "question_bank_semantic"}])
+    @pytest.mark.parametrize(
+        "nested", [{"task_source": "question_bank_math"}, {"task_data": {"task_source": "question_bank_math"}}]
+    )
+    def test_nested_task_source_cannot_redirect_replay(self, outer, nested) -> None:
+        semantic = "question_bank_semantic"
         config = {
-            semantic: {"resources_servers": {"stem_judge": {}}},
-            math: {"resources_servers": {"stem_judge": {}}},
-            "semantic_env": {
-                "environment_servers": {"single_agent_turn_legacy": {"resources_server": {"name": semantic}}}
-            },
+            "question_bank_math": {"resources_servers": {}},
+            semantic: {"resources_servers": {}},
+            "env": {"environment_servers": {"single_agent_turn_legacy": {"resources_server": {"name": semantic}}}},
         }
-        fields = {"task_source": math, "expected_answer": "2"}
-        row = {"task_input": fields if container == "task_input" else {"task_data": fields}}
-        if source_on_input:
-            row["task_source"] = semantic
-        saved = {"response": {}, "mask_sample": True, "_ng_environment_server": "semantic_env"}
-
-        payload = build_reverification_payload(input_row=row, saved_row=saved)
-
+        payload = build_reverification_payload(
+            input_row={**outer, "task_input": nested},
+            saved_row={"response": {}, "mask_sample": True, "_ng_environment_server": "env"},
+        )
         assert _rs_for_row(payload, {}, config) == semantic
-        assert payload.get("task_source") == row.get("task_source")
-        assert payload["expected_answer"] == "2"
-        assert fields["task_source"] == math
-
-    @pytest.mark.parametrize("container", ["task_input", "task_data"])
-    @pytest.mark.parametrize("archived_environment", [None, "renamed_environment"])
-    @pytest.mark.parametrize("outer_agent", [True, False])
-    def test_nested_routing_cannot_change_the_agent_fallback(self, container, archived_environment, outer_agent):
-        agent = {"name": "semantic_agent"}
-        fields = {
-            "task_source": "semantic",
-            "agent_ref": {"name": "math_agent"},
-            "_ng_environment_server": "math_env",
-            "_ng_task_index": 999,
-            "_ng_rollout_id": "authored",
-            "expected_answer": "2",
-        }
-        row = {"_ng_task_index": 3, "task_input": fields if container == "task_input" else {"task_data": fields}}
-        if outer_agent:
-            row["agent_ref"] = agent
-        # Without an outer agent the collected grade may still echo the nested one.
-        saved = {"response": {}, "agent_ref": agent if outer_agent else fields["agent_ref"], "mask_sample": True}
-        if archived_environment:
-            saved["_ng_environment_server"] = archived_environment
-        config = {
-            "semantic": {"resources_servers": {"stem_judge": {}}},
-            "math": {"resources_servers": {"stem_judge": {}}},
-            "math_env": {"environment_servers": {"single_agent_turn_legacy": {"resources_server": {"name": "math"}}}},
-        }
-        payload = build_reverification_payload(input_row=row, saved_row=saved)
-        mapping = {"semantic_agent": "semantic", "math_agent": "math"}
-        if outer_agent:
-            assert _rs_for_row(payload, mapping, config) == "semantic"
-            assert payload["agent_ref"] == agent
-        else:
-            assert "agent_ref" not in payload
-            with pytest.raises(ConfigError, match="cannot find a resources server"):
-                _rs_for_row(payload, mapping, config)
-        assert payload.get("_ng_environment_server") == archived_environment
-        assert payload["_ng_task_index"] == 3 and payload["expected_answer"] == "2"
-        assert "_ng_rollout_id" not in payload
-        assert "task_source" not in payload and fields["agent_ref"]["name"] == "math_agent"
+        assert payload.get("task_source") == outer.get("task_source")
 
     def test_generic_task_input_preserves_verifier_fields(self) -> None:
         fields = {"responses_create_params": {"input": "q1"}, "instance_id": "a", "verifier_metadata": {"answer": 42}}
@@ -1235,44 +1161,10 @@ class TestSeedOutputWithSuccesses:
             b"".join(orjson.dumps({TASK_INDEX_KEY_NAME: t, ROLLOUT_INDEX_KEY_NAME: 0}) + b"\n" for t in tasks)
         )
         aggregation_sources_path_for(out).write_text("{}")
-        aggregate_metrics_path_for(out).write_text("[]")
 
         _seed_output_with_successes(src, out)
 
         assert aggregation_sources_path_for(out).exists() is not seeds
-
-        assert aggregate_metrics_path_for(out).exists() is not seeds
-
-    @pytest.mark.parametrize("cached", [False, True])
-    @pytest.mark.parametrize("outer_agent", [False, True])
-    @pytest.mark.parametrize("nested", [True, False], ids=["original", "clean-alternate"])
-    @pytest.mark.parametrize("settled", [False, True])
-    def test_retained_success_cannot_route_via_an_echoed_agent(self, tmp_path, cached, outer_agent, nested, settled):
-        key = {TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0}
-        task = key | {"task_input": {"task_data": {"agent_ref": {"name": "math"}} if nested else {}}}
-        if outer_agent:
-            task["agent_ref"] = {"name": "semantic"}
-        echoed = key | {
-            "agent_ref": {"name": "math"},
-            "task_source": "math",
-            "_ng_environment_server": "retired",
-            "reward": 1.0,
-        }
-        if settled:
-            echoed.update(_ng_rejudged_failure_id="prior", task_source="served")
-        source, out = tmp_path / "source.jsonl", tmp_path / "output.jsonl"
-        source.write_bytes(orjson.dumps(echoed) + b"\n")
-        if cached:
-            out.write_bytes(source.read_bytes())
-        corrections = _recovery_sources(orjson.dumps(task))
-        _seed_output_with_successes(source, out, sources=corrections)
-        if cached:
-            assert out.read_bytes() == source.read_bytes()
-        (retained,), (route,) = _load_reverified_results(out, cached_sources=corrections)
-        for row in (retained, route):
-            assert row.get("agent_ref") == task.get("agent_ref")
-            assert row.get("task_source") == ("served" if settled else None)
-            assert row["_ng_environment_server"] == "retired"
 
     def test_empty_source_creates_empty_output_and_returns_empty_set(self, tmp_path: Path) -> None:
         src = tmp_path / "successes.jsonl"
@@ -1671,13 +1563,7 @@ class TestPreparePayloads:
         """With an existing output file marking (0,0) done, resuming re-verifies only the missing keys."""
         paths = self._paths(tmp_path)
         paths.output.write_bytes(orjson.dumps({TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0}) + b"\n")
-        cached = self._pair(0)
-        cached.input.update(_ng_group_id="g", agent_ref={"name": "retired"})
-        self._patch_yield(monkeypatch, [cached, self._pair(1)])
-        monkeypatch.setattr(
-            "nemo_gym.eval.rollout_reverification.setup_server_client",
-            lambda: pytest.fail("cached rows must not need a current verifier route"),
-        )
+        self._patch_yield(monkeypatch, [self._pair(0), self._pair(1)])
 
         payloads = _prepare_payloads(tmp_path / "in.jsonl", tmp_path / "r.jsonl", paths, resume_from_cache=True)
 
@@ -1890,15 +1776,6 @@ class TestRunVerificationPayloads:
 
         return post
 
-    async def test_a_null_verifier_reply_preserves_the_configuration_error(self, monkeypatch):
-        client = MagicMock(global_config_dict={})
-        client.post = AsyncMock(return_value=MagicMock(headers={}))
-        self._patch(monkeypatch, client, {"agent": "server"})
-        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.get_response_json", AsyncMock(return_value=None))
-        with pytest.raises(ConfigError, match="The verifier must return a JSON object"):
-            await self._collect(_run_verification_payloads([self._make_row("agent")]))
-        client.post.assert_awaited_once()
-
     async def test_a_verify_that_outlasts_the_time_limit_fails_the_pass_without_a_resend(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1947,106 +1824,6 @@ class TestRunVerificationPayloads:
         [(_, result)] = await self._collect(_run_verification_payloads([self._make_row("agent_a")], timeout_s=5))
 
         assert result == {"reward": 1.0}
-
-    async def test_settlement_checks_the_verifier_that_receives_the_saved_answer(self, monkeypatch):
-        stem, swe = "semantic", "swe"
-        config = {
-            stem: {"resources_servers": {"stem_judge": {}}},
-            swe: {"resources_servers": {"deepswe": {}}},
-            **{
-                name + "_env": {
-                    "environment_servers": {"single_agent_turn_legacy": {"resources_server": {"name": name}}}
-                }
-                for name in (stem, swe)
-            },
-        }
-        client = MagicMock(global_config_dict=config)
-        client.get = AsyncMock(
-            side_effect=lambda server_name, url_path: {"mode": "stateless" if server_name == stem else "unsupported"}
-        )
-        client.post = AsyncMock(return_value=MagicMock(headers={}))
-        self._patch(monkeypatch, client, {})
-        monkeypatch.setattr(
-            "nemo_gym.eval.rollout_reverification.get_response_json",
-            AsyncMock(side_effect=lambda res: res["mode"] if isinstance(res, dict) else {"reward": 0.0}),
-        )
-        inputs, saved = [], {}
-        for i, (actual, echoed) in enumerate([(stem, swe), (swe, stem)]):
-            key = self._make_row("agent", i)
-            inputs.append(
-                key
-                | {
-                    "task_id": {"taskset": "qb", "task_id": str(i)},
-                    "task_input": {"task_data": {"task_source": echoed}},
-                }
-            )
-            saved[actual] = key | {"task_source": echoed, "_ng_environment_server": actual + "_env", "response": {}}
-        binding = {
-            "materialized": b"".join(orjson.dumps(row) + b"\n" for row in inputs),
-            "failures": saved.copy(),
-            "saved_results": set(saved),
-        }
-        await _drop_unsupported_saved_results(binding, binding["materialized"])
-        assert binding["unsupported"] == [swe] and binding["saved_results"] == {stem}
-        assert {call.kwargs["server_name"] for call in client.get.await_args_list} == {stem, swe}
-        payloads = [
-            _build_verify_payload(InputRolloutPair(input=inputs[row[TASK_INDEX_KEY_NAME]], rollout=row))
-            for row in binding["failures"].values()
-        ]
-        await self._collect(_run_verification_payloads(payloads))
-        client.post.assert_awaited_once()
-        assert client.post.await_args.kwargs["server_name"] == stem
-
-    async def test_shared_calls_on_native_and_atif_replay(self, monkeypatch):
-        stem, genrm = "question_bank_semantic", "genrm"
-        config = {stem: {"resources_servers": {"stem_judge": {}}}, genrm: {"resources_servers": {"genrm_compare": {}}}}
-        client = MagicMock(global_config_dict=config)
-        client.post = AsyncMock(return_value=MagicMock(headers={}))
-        self._patch(monkeypatch, client, {}, response_json={"reward": 1})
-        marker = "_ng_replay_shared_judge_call_id"
-        group = {"_ng_group_id": "g", "_ng_group_attempt": 2}
-        typed = {"task_id": {"taskset": "qb", "task_id": "one"}, "task_input": {}}
-        graded = {
-            "grading_status": "judged",
-            "judge_evaluations": [{"shared_call_id": "physical-call", "response": {"id": "prior-response"}}],
-        }
-        cases = [
-            (typed, graded, None),
-            ({marker: "authored", "judge_evaluations": graded["judge_evaluations"]}, {}, None),
-            ({}, graded, "physical-call"),
-            ({}, graded | {"_ng_failure_class": "judge_failed"}, None),
-            ({}, graded | {"verification_skipped": True}, None),
-            ({}, graded | {"_ng_failure_class": "agent_run_error", "_ng_failure_counts_as_zero": True}, None),
-            ({}, graded | {"grading_status": "math_verified"}, None),
-            ({"task_source": genrm}, graded, "absent"),
-        ]
-        payloads = [
-            _build_verify_payload(
-                InputRolloutPair(
-                    input=self._make_row("a", i) | group | {"task_source": stem} | row,
-                    rollout={"response": {}} | outcome,
-                )
-            )
-            for i, (row, outcome, _) in enumerate(cases)
-        ]
-        # External projections have no native judge, even if a materialized input includes a matching private key.
-        payloads.append(
-            self._make_row("a", len(cases))
-            | group
-            | {
-                "task_source": stem,
-                "response": {},
-                ATIF_PROVENANCE_KEY: {"trajectory_id": "external"},
-                marker: "authored",
-            }
-        )
-        await self._collect(_run_verification_payloads(payloads))
-        sent = sorted(
-            (call.kwargs["json"] for call in client.post.await_args_list), key=lambda row: row[TASK_INDEX_KEY_NAME]
-        )
-        assert [row.get(marker, "absent") for row in sent] == [expected for _, _, expected in cases] + [None]
-        assert all({k: row[k] for k in group} == group for row in sent)
-        assert all("judge_evaluations" not in row for row in sent)
 
     async def test_identity_stamps_stay_on_the_row_and_out_of_the_verify_request(
         self, monkeypatch: pytest.MonkeyPatch
@@ -2472,7 +2249,6 @@ class TestPrepareOutputFpaths:
         out = tmp_path / "out.jsonl"
         out.write_text("merged rows\n")
         aggregation_sources_path_for(out).write_text("{}")
-        aggregate_metrics_path_for(out).write_text("[]")
 
         _prepare_output_fpaths(
             "",
@@ -2483,8 +2259,6 @@ class TestPrepareOutputFpaths:
         )
 
         assert aggregation_sources_path_for(out).exists() is (mode != "overwrite")
-
-        assert aggregate_metrics_path_for(out).exists() is (mode != "overwrite")
 
     def test_keeps_existing_files_when_resuming_regardless_of_overwrite(self, tmp_path: Path) -> None:
         out = tmp_path / "out.jsonl"
@@ -2608,99 +2382,6 @@ class TestCallAggregateMetrics:
             AsyncMock(return_value=self._EMPTY_AGG),
         )
         return mock_client
-
-    @pytest.mark.parametrize("last", ["semantic", "math"])
-    async def test_distinct_verifiers_for_one_agent_keep_both_metrics(self, monkeypatch, tmp_path, last):
-        agent = {AGENT_REF_KEY_NAME: {"name": "agent"}}
-        rows = [agent | {TASK_SOURCE_KEY_NAME: name} for name in ("semantic", "math")]
-        results = [{"reward": 1.0}, {"reward": 0.0}]
-        first = asyncio.Event()
-
-        async def post(*, server_name, url_path, json):
-            assert url_path == "/aggregate_metrics"
-            if server_name == last:
-                await first.wait()
-            else:
-                first.set()
-            [row] = json.model_dump()["verify_responses"]
-            return {"agent_metrics": {"mean": row["reward"]}, "key_metrics": {"score": row["reward"]}}
-
-        client = self._patch(monkeypatch, {}, post)
-        client.global_config_dict = {name: {"resources_servers": {"stem_judge": {}}} for name in ("semantic", "math")}
-        monkeypatch.setattr(
-            "nemo_gym.eval.rollout_reverification.get_response_json", AsyncMock(side_effect=lambda r: r)
-        )
-        exported = []
-        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.export_metrics", exported.append)
-        path = await _call_aggregate_metrics(results, rows, tmp_path / "out.jsonl")
-        assert [entry[AGENT_REF_KEY_NAME]["name"] for entry in orjson.loads(path.read_bytes())] == [
-            "agent/math",
-            "agent/semantic",
-        ]
-        for server, reward in (("semantic", 1.0), ("math", 0.0)):
-            assert exported[0][f"agent/{server}/mean"] == reward
-            assert exported[0][f"key_metrics/agent/{server}/score"] == reward
-
-    async def test_conflicting_metric_prefix_is_rejected_before_export(self, monkeypatch, tmp_path):
-        rows = [
-            {AGENT_REF_KEY_NAME: {"name": name}, TASK_SOURCE_KEY_NAME: source}
-            for name, source in [("agent", "math"), ("agent", "semantic"), ("agent/math", "math")]
-        ]
-        client = self._patch(monkeypatch, {})
-        client.global_config_dict = {name: {"resources_servers": {"stem_judge": {}}} for name in ("semantic", "math")}
-        with pytest.raises(ConfigError, match="Ambiguous agent and resources server names"):
-            await _call_aggregate_metrics([{"reward": 1.0}] * len(rows), rows, tmp_path / "out.jsonl")
-        client.post.assert_not_awaited()
-
-    async def test_split_agent_cannot_overwrite_another_agents_key_metrics(self, monkeypatch, tmp_path):
-        rows = [
-            {AGENT_REF_KEY_NAME: {"name": name}, TASK_SOURCE_KEY_NAME: source}
-            for name, source in [("key_metrics", "math"), ("key_metrics", "semantic"), ("math", "semantic")]
-        ]
-        client = self._patch(monkeypatch, {})
-        client.global_config_dict = {name: {"resources_servers": {"stem_judge": {}}} for name in ("semantic", "math")}
-        monkeypatch.setattr(
-            "nemo_gym.eval.rollout_reverification.get_response_json",
-            AsyncMock(return_value={"agent_metrics": {"mean": 0.0}, "key_metrics": {"mean": 1.0}}),
-        )
-        exported = []
-        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.export_metrics", exported.append)
-        with pytest.raises(ConfigError, match="Ambiguous exported metric"):
-            await _call_aggregate_metrics([{"reward": 1.0}] * len(rows), rows, tmp_path / "out.jsonl")
-        assert not exported
-
-    @pytest.mark.parametrize("live", [True, False], ids=["live", "later-export"])
-    async def test_mlflow_cannot_collapse_a_split_prefix_onto_an_existing_agent(self, monkeypatch, tmp_path, live):
-        rows = [
-            {AGENT_REF_KEY_NAME: {"name": name}, TASK_SOURCE_KEY_NAME: server}
-            for name, server in [("agent", "math"), ("agent", "semantic"), ("agent//math", "semantic")]
-        ]
-
-        async def post(*, server_name, url_path, json):
-            [row] = json.model_dump()["verify_responses"]
-            return {"agent_metrics": {"mean": row["reward"]}, "key_metrics": {}}
-
-        client = self._patch(monkeypatch, {}, post)
-        client.global_config_dict = {name: {"resources_servers": {"stem_judge": {}}} for name in ("semantic", "math")}
-        monkeypatch.setattr(
-            "nemo_gym.eval.rollout_reverification.get_response_json", AsyncMock(side_effect=lambda result: result)
-        )
-        exported = []
-        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.export_metrics", exported.append)
-        backend = MagicMock()
-        backend.name = "mlflow"
-        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.get_exporters", lambda: [backend] if live else [])
-        results = [{"reward": score} for score in (1, 0, 0)]
-        with pytest.raises(ConfigError, match="MLflow normalization"):
-            await _call_aggregate_metrics(results, rows, tmp_path / "out.jsonl")
-        assert not exported
-        assert not (tmp_path / "out_aggregate_metrics.json").exists()
-
-        rows[2][AGENT_REF_KEY_NAME]["name"] = "other"
-        path = await _call_aggregate_metrics(results, rows, tmp_path / "out.jsonl")
-        assert path.is_file()
-        assert exported[0]["agent/math/mean"] == 1
-        assert exported[0]["other/mean"] == 0
 
     async def test_an_aggregate_call_that_outlasts_the_time_limit_raises(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -3058,38 +2739,6 @@ class TestGuardReverifyMode:
         assert "rs_a" in result
         assert "unsafe_" in result
 
-    async def test_full_replay_checks_materialized_route_without_an_agent_binding(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        config = {
-            "agent": {"responses_api_agents": {"agent": {"resources_server": {"name": "semantic"}}}},
-            "semantic": {"resources_servers": {"stem_judge": {}}},
-            "comparison": {"resources_servers": {"genrm_compare": {}}},
-        }
-        client = MagicMock(global_config_dict=config)
-        client.get = AsyncMock(side_effect=lambda server_name, url_path: server_name)
-        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.setup_server_client", lambda: client)
-        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.raise_for_status", AsyncMock())
-        monkeypatch.setattr(
-            "nemo_gym.eval.rollout_reverification.get_response_json",
-            AsyncMock(side_effect=lambda name: "unsupported" if name == "comparison" else "stateless"),
-        )
-        payload = build_reverification_payload(
-            input_row={"task_source": "comparison", "task_input": {"task_data": {"task_source": "semantic"}}},
-            saved_row={"response": {}, "agent_ref": {"name": "agent"}},
-        )
-        assert _rs_for_row(payload, {"agent": "semantic"}, config) == "comparison"
-
-        output = tmp_path / "out.jsonl"
-        output.write_text("keep this output")
-        replay = self._make_config(tmp_path)
-        replay.overwrite = True
-        with pytest.raises(ConfigError, match="comparison"):
-            await RolloutReverificationHelper().run_from_config(replay)
-        assert output.read_text() == "keep this output"
-        warning = await _guard_reverify_mode(self._make_config(tmp_path, force=True))
-        assert warning and "comparison" in warning and "unsafe_" in warning
-
     async def test_every_rs_in_config_is_checked_not_just_a_payload_subset(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
@@ -3111,7 +2760,7 @@ class TestGuardReverifyMode:
 
         await _guard_reverify_mode(self._make_config(tmp_path))
 
-        assert len(captured) == 1 and set(captured[0].values()) == {"rs_a", "rs_b"}
+        assert captured == [{"agent_a": "rs_a", "agent_b": "rs_b"}]
 
 
 class TestRolloutReverificationRunFromConfig:
@@ -3511,7 +3160,7 @@ class TestRolloutReverificationRunFromConfig:
         pairs = [(self._make_row("agent_a", task=0), {"reward": 1.0})]
         captured_semaphore: list = []
 
-        def capturing_run_verification(payloads, semaphore, timeout_s=None, **kwargs):
+        def capturing_run_verification(payloads, semaphore, timeout_s=None):
             captured_semaphore.append(semaphore)
             return []
 
@@ -3534,7 +3183,7 @@ class TestRolloutReverificationRunFromConfig:
         pairs = [(self._make_row("agent_a", task=0), {"reward": 1.0})]
         captured_semaphore: list = []
 
-        def capturing_run_verification(payloads, semaphore, timeout_s=None, **kwargs):
+        def capturing_run_verification(payloads, semaphore, timeout_s=None):
             captured_semaphore.append(semaphore)
             return []
 
@@ -3576,7 +3225,7 @@ class TestRolloutReverificationRunFromConfig:
         verify_inner = sys.modules["nemo_gym.eval.rollout_reverification"]._run_verification_payloads
         seen: dict = {}
 
-        def spy(payloads, semaphore=None, timeout_s=None, **kwargs):
+        def spy(payloads, semaphore=None, timeout_s=None):
             seen["verify"] = timeout_s
             return verify_inner(payloads, semaphore)
 
@@ -3781,7 +3430,7 @@ class TestRunFromConfigResumeFromCache:
         )
         monkeypatch.setattr("nemo_gym.eval.rollout_reverification._resolve_under_cwd_or_install", lambda p: Path(p))
 
-        def fake_run(payloads, semaphore=None, timeout_s=None, **kwargs):
+        def fake_run(payloads, semaphore=None, timeout_s=None):
             dispatched.extend(payloads)
 
             async def fut(p: dict) -> tuple[dict, dict]:
@@ -4038,7 +3687,7 @@ class TestResumeOfOutputCachedWithoutIdentityStamps:
         monkeypatch.setattr("nemo_gym.eval.rollout_reverification._guard_reverify_mode", AsyncMock(return_value=None))
         monkeypatch.setattr("nemo_gym.eval.rollout_reverification.get_exporters", list)
 
-        def fake_run(payloads, semaphore=None, timeout_s=None, **kwargs):
+        def fake_run(payloads, semaphore=None, timeout_s=None):
             dispatched.extend(p[TASK_INDEX_KEY_NAME] for p in payloads)
 
             async def fut(p: dict) -> tuple[dict, dict]:
@@ -4263,7 +3912,7 @@ class TestRunFromConfigJudgeFailedOnly:
         result (so a test can make some rows re-fail on a first pass)."""
         monkeypatch.setattr("nemo_gym.eval.rollout_reverification._resolve_under_cwd_or_install", lambda p: Path(p))
 
-        def fake_run(payloads, semaphore=None, timeout_s=None, **kwargs):
+        def fake_run(payloads, semaphore=None, timeout_s=None):
             dispatched.extend(payloads)
 
             async def fut(p: dict) -> tuple[dict, dict]:
@@ -4527,7 +4176,6 @@ class TestRunFromConfigJudgeFailedOnly:
         if case == "stops before writing":
             (tmp_path / "inputs.jsonl").unlink()
         aggregation_sources_path_for(out).write_text("{}")
-        aggregate_metrics_path_for(out).write_text("[]")
         dispatched: list = []
         self._patch(monkeypatch, dispatched)
 
@@ -4540,26 +4188,6 @@ class TestRunFromConfigJudgeFailedOnly:
 
         assert len(dispatched) == (1 if case == "writes" else 0)
         assert aggregation_sources_path_for(out).exists() is (case != "writes")
-
-        assert aggregate_metrics_path_for(out).exists() is (case != "writes")
-
-    async def test_failed_aggregation_after_in_place_append_cannot_export_stale_scores(self, monkeypatch, tmp_path):
-        self._setup_fixture(
-            tmp_path,
-            materialized=[self._mat(t) for t in range(2)],
-            successes=[self._success(0)],
-            failures=[self._failure(1)],
-        )
-        output = tmp_path / "rollouts.jsonl"
-        aggregate = aggregate_metrics_path_for(output)
-        aggregate.write_text('[{"agent_metrics":{"mean":1}}]')
-        _, aggregate_call = self._patch(monkeypatch, [])
-        aggregate_call.side_effect = ConfigError("ambiguous metric names")
-        config = self._make_config(tmp_path, append=True, output_name=output.name, disable_aggregation=False)
-        with pytest.raises(ConfigError, match="ambiguous metric names"):
-            await RolloutReverificationHelper().run_from_config(config)
-        assert [row["reward"] for row in self._read_jsonl(output)] == [1.0, 0.9]
-        assert not aggregate.exists()
 
     async def test_resume_does_not_reseed_and_reverifies_only_still_failing(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path

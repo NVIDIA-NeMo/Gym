@@ -68,9 +68,8 @@ import time
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import ClassVar, Literal, Optional
-from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_serializer, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_serializer
 
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
@@ -93,7 +92,7 @@ from nemo_gym.server_runtime import (
     observe_llm_judge_grading,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from nemo_gym.verification import JUDGE_FAILURES, JudgeError, call_judge, record_parsed_judge_verdict
+from nemo_gym.verification import JudgeError, call_judge, record_parsed_judge_verdict
 from resources_servers.stem_judge.answer_options import (
     AnswerRuleList,
     GuidelineScope,
@@ -107,7 +106,7 @@ from resources_servers.stem_judge.answer_options import (
     parse_json_judgment,
     policy_text,
 )
-from resources_servers.stem_judge.task_data import RubricCriterion, TaskData, is_saved_judge_failure, reference_of
+from resources_servers.stem_judge.task_data import RubricCriterion, TaskData, reference_of
 
 
 logger = logging.getLogger(__name__)
@@ -223,63 +222,10 @@ class StemJudgeRunRequest(TaskData, BaseRunRequest):
 
 
 class StemJudgeVerifyRequest(StemJudgeRunRequest, BaseVerifyRequest):
-    replay_shared_call_id: str | None = Field(default=None, alias="_ng_replay_shared_judge_call_id", exclude=True)
-
-    @model_validator(mode="after")
-    def consume_previous_evaluations(self) -> "StemJudgeVerifyRequest":
-        # A failed /verify serializes this request into the failure sidecar. Prior evaluations
-        # and the replay selector must never become evidence of a new call on that failure.
-        extras = self.model_extra or {}
-        saved = extras.pop("judge_evaluations", None)
-        # Invocation records belong to one verification, even when the next one is unobserved.
-        extras.pop("ng_verifier_invocations", None)
-        previous_judge_failure = is_saved_judge_failure(extras)
-        if previous_judge_failure:
-            # The original failure stays in the source record. A new success must not be sent
-            # to the failures sidecar, and a new outage must report only its own failure.
-            for key in list(extras):
-                if key.startswith("_ng_failure") or key in (
-                    *FAILURE_FIELDS,
-                    "failure_report",
-                    "error",
-                ):
-                    extras.pop(key)
-        if (
-            extras.pop("verification_skipped", False)
-            or previous_judge_failure
-            or extras.get("_ng_failure_class")
-            or extras.get("_ng_failure_counts_as_zero")
-        ):
-            self.replay_shared_call_id = None
-        elif "replay_shared_call_id" not in self.model_fields_set and (
-            saved is not None or "grading_status" in extras
-        ):
-            call_id = (
-                saved[0].get("shared_call_id")
-                if extras.get("grading_status") in ("judged", "judge_unresolved", "judge_unparsed")
-                and isinstance(saved, list)
-                and len(saved) == 1
-                and isinstance(saved[0], dict)
-                else None
-            )
-            self.replay_shared_call_id = call_id if isinstance(call_id, str) and call_id else None
-        if saved is not None or "grading_status" in extras:
-            # A subsequent outage serializes the request directly. It has no verdict yet.
-            for key in (
-                "grading_status",
-                "rubric_score",
-                "verdict",
-                "correctness",
-                "evaluation_completed",
-                "library_reward",
-            ):
-                extras.pop(key, None)
-        return self
+    pass
 
 
 class JudgeEvaluation(BaseModel):
-    # Identifies the physical model request for sharing on replay, regardless of provider response IDs.
-    shared_call_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     responses_create_params: NeMoGymResponseCreateParamsNonStreaming
     response: NeMoGymResponse
     # Answer rows record "Judgement: yes", "Judgement: no", or "Judgement: unresolved".
@@ -301,16 +247,6 @@ class PriorInstanceMask(BaseModel):
     value: JsonValue
 
 
-def _prior_instance_mask(instance: object) -> Literal["absent", "false"] | dict | None:
-    if not isinstance(instance, dict) or "mask_sample" not in instance:
-        return "absent"
-    if instance["mask_sample"] is False:
-        return "false"
-    if instance["mask_sample"] is True:
-        return None  # Already masked. Keep any earlier marker across repeated outages.
-    return {"value": instance["mask_sample"]}
-
-
 class StemJudgeVerifyResponse(BaseVerifyResponse):
     """Echoes the request's extra row fields (``id``, dataset labels) so saved rollouts keep them."""
 
@@ -329,14 +265,7 @@ class StemJudgeVerifyResponse(BaseVerifyResponse):
     judge_evaluations: list[JudgeEvaluation]
 
 
-RESPONSE_FIELDS = (
-    "reward",
-    "expected_answer",
-    "answer_format",
-    "grading_status",
-    "rubric_score",
-    "judge_evaluations",
-)
+RESPONSE_FIELDS = ("reward", "expected_answer", "answer_format", "grading_status", "rubric_score", "judge_evaluations")
 FAILURE_FIELDS = (
     "mask_sample",
     "failure_kind",
@@ -530,7 +459,6 @@ def _extract_step(req: BaseVerifyRequest) -> Optional[str]:
 
 @dataclass
 class _PendingJudgeCall:
-    call_id: str
     task: asyncio.Task[NeMoGymResponse]
     observations: RequestFailureLog
     waiters: int = 0
@@ -546,7 +474,7 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._pending_judge_calls: dict[tuple[str, int, str | None, str, str | None, bytes], _PendingJudgeCall] = {}
+        self._pending_judge_calls: dict[tuple[str, int, str, str | None, bytes], _PendingJudgeCall] = {}
 
         if self.config.judge_endpoint_max_concurrency is not None:
             self._judge_endpoint_max_concurrency = asyncio.Semaphore(value=self.config.judge_endpoint_max_concurrency)
@@ -598,7 +526,15 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
             # Only the instruction at the end of the *original message* can be template-added.
             suffix = BOXED_ANSWER_SUFFIX.search(text, start)
             if suffix:
-                raw = body.question.strip().replace("\r\n", "\n") if isinstance(body.question, str) else ""
+                original = body.question
+                if "question" not in body.model_fields_set:
+                    # A flat saved row can carry task fields in either supported container.
+                    for key in ("verifier_metadata", "task_data"):
+                        fields = (body.model_extra or {}).get(key)
+                        if isinstance(fields, dict) and "question" in fields:
+                            original = fields["question"]
+                            break
+                raw = original.strip().replace("\r\n", "\n") if isinstance(original, str) else ""
                 instruction = suffix.group().strip()
                 before = text[: suffix.start()].rstrip().replace("\r\n", "\n")
                 if not raw.endswith(instruction) or before.endswith(raw):
@@ -641,13 +577,7 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
 
         question = self._judge_question(body)
         grade = self._grade_rubric if body.rubric else self._grade_answer
-        try:
-            return await observe_llm_judge_grading(lambda: grade(body, expected, answer_format, question, solution))
-        except JUDGE_FAILURES:
-            # judge_failsafe serializes this request and sets its instance mask without going through _finish.
-            if (prior := _prior_instance_mask(getattr(body, "instance_config", None))) is not None:
-                body.prior_instance_mask = prior
-            raise
+        return await observe_llm_judge_grading(lambda: grade(body, expected, answer_format, question, solution))
 
     async def _grade_answer(
         self, body: StemJudgeVerifyRequest, expected: str, answer_format: str, question: str, solution: str
@@ -722,12 +652,12 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
         msgs.append(NeMoGymEasyInputMessage(role="user", content=prompt))
         params.input = msgs
 
-        judge_response, call_id = await self._judge_response(params, answer_row)
+        judge_response = await self._judge_response(params, answer_row)
 
         if judge_response.status == "failed" or judge_response.error is not None:
             # The judge's own failure, not a verdict on the answer: mask the row (judge_failsafe).
             raise JudgeError(f"judge response failed: {judge_response.error or judge_response.status}")
-        evaluation = JudgeEvaluation(responses_create_params=params, response=judge_response, shared_call_id=call_id)
+        evaluation = JudgeEvaluation(responses_create_params=params, response=judge_response)
         if judge_response.status == "incomplete" or (
             self.config.verdict_mode == "yes_no_unresolved"
             and (
@@ -747,7 +677,7 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
 
     async def _judge_response(
         self, params: NeMoGymResponseCreateParamsNonStreaming, row: StemJudgeVerifyRequest | None
-    ) -> tuple[NeMoGymResponse, str | None]:
+    ) -> NeMoGymResponse:
         server_name = self.config.judge_model_server.name
 
         async def fetch() -> NeMoGymResponse:
@@ -761,33 +691,30 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
                 )
 
         if not self.config.share_inflight_answer_judgments or row is None:
-            return await fetch(), None
+            return await fetch()
         extra = row.model_extra or {}
-        previous = row.replay_shared_call_id
-        if "replay_shared_call_id" in row.model_fields_set and not previous:
-            return await fetch(), None
         group = extra.get("_ng_group_id")
         attempt = extra.get("_ng_group_attempt", 0)
         if not isinstance(group, str) or not group or type(attempt) is not int or attempt < 0:
-            return await fetch(), None
+            return await fetch()
         # Gym binds observed calls and partial-rollout checkpoints to their owning rollout.
         if current_verifier_invocation_id() is not None or (
             current_rollout_id() is not None and self.server_client.checkpoint_enabled()
         ):
-            return await fetch(), None
+            return await fetch()
 
         digest = hashlib.sha256(params.model_dump_json(exclude_unset=True).encode()).digest()
-        key = (group, attempt, previous, server_name, current_model_sampling_segment(), digest)
+        key = (group, attempt, server_name, current_model_sampling_segment(), digest)
         pending = self._pending_judge_calls.get(key)
         if pending is None or pending.task.done():
             # The fetch may outlive its initiator. Each waiter receives the same physical attempt IDs.
             with RequestFailureLog.capture() as observations:
                 pending = self._pending_judge_calls[key] = _PendingJudgeCall(
-                    uuid4().hex, asyncio.create_task(fetch()), observations
+                    asyncio.create_task(fetch()), observations
                 )
         pending.waiters += 1
         try:
-            return await asyncio.shield(pending.task), pending.call_id
+            return await asyncio.shield(pending.task)
         finally:
             caller = RequestFailureLog.current()
             if caller is not None:
@@ -849,8 +776,12 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
             )
             if unknown:
                 # NeMo RL's loss mask reads this flag from the instance config.
-                if (prior := _prior_instance_mask(instance)) is not None:
-                    payload["prior_instance_mask"] = prior
+                if not isinstance(instance, dict) or "mask_sample" not in instance:
+                    payload["prior_instance_mask"] = "absent"
+                elif instance["mask_sample"] is False:
+                    payload["prior_instance_mask"] = "false"
+                elif instance["mask_sample"] is not True:
+                    payload["prior_instance_mask"] = {"value": instance["mask_sample"]}
                 payload["instance_config"] = {**(instance if isinstance(instance, dict) else {}), "mask_sample": True}
             if status == "judge_unparsed":
                 payload["failure_kind"] = JUDGE_UNPARSEABLE

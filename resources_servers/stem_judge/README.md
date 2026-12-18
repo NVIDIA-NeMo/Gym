@@ -191,34 +191,6 @@ For flat rows, use the dataset's `task_source` or the explicit agent name. For m
 tasks, map each `task_id.taskset` in `environment_server_routes` to
 `math_with_judge_environment_server` (math) or `stem_judge_environment_server` (semantic).
 
-File-backed replay uses the collected route and grading fields. For typed tasks,
-only `task_input` supplies grading data, just as in collection. A rubric inside
-`task_data` or `verifier_metadata` still requires a rubric judgment, including for
-a matching boxed answer. Both containers can be nested in either order.
-Conflicting values are rejected. When recovering failed judgments, the original
-input and collected environment determine the route for retained successes.
-Previously settled answers keep the route that produced their grade. This applies
-to managed runs and plain JSONL recovery, including resumed or appended outputs.
-When supplying alternate inputs for plain JSONL recovery, keep the original
-`<stem>_materialized_inputs.jsonl` beside the source. Otherwise Gym uses the supplied
-inputs for retained successes too. The original agent identifies who acted even
-when alternate inputs select a different verifier. New recovery outputs record
-the serving verifier in `_ng_reverification_server`. Reusing an output keeps its
-own grades and routes, even if a different output later updates the source.
-Regenerate older mixed-verifier outputs missing that marker from the original run.
-
-If you regrade a subset with a different resources server, keep aggregation enabled
-in `gym eval reverify` to see separate `<agent>/<resources server>` metric prefixes.
-Single-server labels stay unchanged. A later `gym eval aggregate` groups by the
-collected environment. Split names must remain distinct after MLflow normalizes
-the metric paths, since a saved aggregate can be exported later. If replay reports
-a collision, choose distinct agent or resources server names.
-
-New grades record a `shared_call_id` in the judge evaluation for answer judgments eligible for sharing.
-File replay can reuse a call among flat siblings carrying the same recorded ID.
-Typed episodes, external ATIF trajectories, older rows without that ID, and
-failures with only a saved answer receive independent judgments.
-
 ## Question-bank grading options
 
 The question-bank preset uses the same resources server, agent and rubric grader.
@@ -253,10 +225,7 @@ A judge reply marked incomplete or reporting more tokens than its output limit
 also leaves the answer ungraded. A completed reply exactly at the limit is eligible.
 An unparseable three-way rubric masks the rollout. When the grader sets the
 instance mask, it reserves `prior_instance_mask` to restore the previous setting
-on a successful regrade, including after a judge outage. Older exports without
-that record keep their existing mask. Direct retries of verifier replies discard
-stale top-level `ng_verifier_invocations`. For collected trajectories, use managed
-recovery to rebuild the invocation records inside `ng_trajectory`.
+on a successful regrade. Older exports without that record keep their existing mask.
 
 An omitted `math_verify` in the resolved configuration means the shortcut is disabled.
 With `math_verify: {}`, STEM checks the complete box and reference before awarding

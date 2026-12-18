@@ -1629,7 +1629,8 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 verifier_invocations=verifier_invocations,
             ) from error
 
-    def _verify_body(self, request: SingleAgentTurnRequest, agent_response: NeMoGymResponse) -> dict[str, Any]:
+    @staticmethod
+    def _verify_body(request: SingleAgentTurnRequest, agent_response: NeMoGymResponse) -> dict[str, Any]:
         """The Resources Server's own flat verify body, as an Agent's /run sends it."""
         task_input = request.task.task_input
         body = task_input.task_data | {
@@ -1638,13 +1639,6 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         }
         # Only the attempt's owner can supply verifier access, after the task fields have been assembled.
         body.pop(NG_SANDBOX_ACCESS_KEY, None)
-        if "_ng_group_id" in body or "_ng_group_attempt" in body:
-            resource = self.server_client.global_config_dict.get(self.config.resources_server.name) or {}
-            if "stem_judge" in (resource.get("resources_servers") or {}):
-                # Task fields cannot authorize STEM to share a sampled call. The legacy flat adapter
-                # can supply the collector's actual coordinates after it builds this body.
-                body.pop("_ng_group_id", None)
-                body.pop("_ng_group_attempt", None)
         return body
 
     @staticmethod

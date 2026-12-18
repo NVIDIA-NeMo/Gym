@@ -175,27 +175,6 @@ def normalize_task_fields(row: Dict[str, Any]) -> tuple[Dict[str, Any], List[str
     """
     fields = {k: v for k, v in row.items() if k not in RESERVED_ROW_KEYS}
     conflicts: List[str] = []
-    if LEGACY_METADATA_KEY in row:
-        # Match the single-agent adapter before expanding either copy. Otherwise
-        # a deep duplicate gets compared to an already unwrapped outer value.
-        # Copy only this path and remove wrappers emptied by deduplication.
-        path = [fields]
-        seen = set()
-        nested = fields.get(TASK_DATA_ROW_KEY)
-        while isinstance(nested, dict) and id(nested) not in seen:
-            seen.add(id(nested))
-            child = dict(nested)
-            path[-1][TASK_DATA_ROW_KEY] = child
-            if LEGACY_METADATA_KEY in child:
-                if child.pop(LEGACY_METADATA_KEY) != row[LEGACY_METADATA_KEY] and LEGACY_METADATA_KEY not in conflicts:
-                    conflicts.append(LEGACY_METADATA_KEY)
-                if not child:
-                    while len(path) > 1 and len(path[-1]) == 1:
-                        path.pop()
-                    del path[-1][TASK_DATA_ROW_KEY]
-                    break
-            path.append(child)
-            nested = child.get(TASK_DATA_ROW_KEY)
     for container_key in (LEGACY_METADATA_KEY, TASK_DATA_ROW_KEY):
         container = fields.pop(container_key, None)
         if isinstance(container, dict):
@@ -206,9 +185,7 @@ def normalize_task_fields(row: Dict[str, Any]) -> tuple[Dict[str, Any], List[str
                 if key in fields and fields[key] != value:
                     conflicts.append(key)
                     continue
-                # Keep the outer value just as the single-agent adapter does. Equal JSON
-                # numbers and booleans can have different textual representations.
-                fields.setdefault(key, value)
+                fields[key] = value
         elif container is not None:
             # A non-dict container is malformed; surface it to the schema as-is.
             fields[container_key] = container
