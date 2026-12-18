@@ -115,6 +115,32 @@ def test_prepared_rows_match_the_full_version(example: str, tmp_path: Path) -> N
         _check_checkout_indexes(tmp_path)
 
 
+def test_index_after_removing_a_prepared_local_task(dataset: Path, tmp_path: Path) -> None:
+    prepare_target(str(dataset), output_root=tmp_path / "results")
+    record = dataset / "manifest.toml"
+    previous = record.read_bytes()
+    shutil.rmtree(dataset / "hello")
+    _catalog(dataset, "2.0.1")
+    output = tmp_path / "updated.json"
+    index_taskset(dataset, output)
+    index_taskset(dataset, output, check=True)
+    updated = json.loads(output.read_text())
+    assert updated["taskset_version"] == "2.0.1"
+    assert [row["gym_task_id"] for row in updated["tasks"]] == ["goodbye"]
+    assert updated["dataset_digest"] == Manifest.build(dataset, source="local").digest
+    assert record.read_bytes() == previous
+
+
+def test_index_still_rejects_a_missing_fetched_task(dataset: Path, tmp_path: Path) -> None:
+    Manifest.build(dataset, source="harbor-package-store").write(dataset)
+    shutil.rmtree(dataset / "hello")
+    _catalog(dataset, "2.0.1")
+    output = tmp_path / "updated.json"
+    with pytest.raises(ValueError, match="missing: hello"):
+        index_taskset(dataset, output)
+    assert not output.exists()
+
+
 def test_shared_verifier_digest_matches_rows(dataset: Path, tmp_path: Path) -> None:
     shutil.rmtree(dataset / "hello/tests")
     (dataset / "verifier.py").write_text("def verify():\n    return 1.0\n")

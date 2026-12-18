@@ -49,9 +49,10 @@ names and source information are shareable. Keep a retrievable copy of the input
 | A Harbor package | `task_id` comes from `[task].name` or the folder name if the table is absent. `task_version` appears only when Harbor declares a version. Use `digest` for content checks. |
 
 Use a new taskset version and regenerate the index when the tasks change. A shared verifier fix can change
-Gym scores while the upstream dataset version stays the same. Pre-commit checks changes to source pins,
-task overrides, timeout and resource multipliers, dataset-level `task_data.py` and `verifier.py`, and saved
-indexes against the base revision. Changing only the repeat count or a catalog label leaves the tasks unchanged.
+Gym scores while the upstream dataset version stays the same. Pre-commit checks tracked task folders and
+templates (including `tasks.jsonl`) even when there is no saved index. It also checks source pins, task overrides,
+timeout and resource multipliers, dataset-level `task_data.py` and `verifier.py`, and saved indexes.
+Changing only the repeat count or a catalog label leaves the tasks unchanged.
 
 The unit tests verify saved indexes against task folders and templates in the checkout. For externally
 stored tasks, pull or generate the inputs and run `--check` where the files are available.

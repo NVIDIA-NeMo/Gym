@@ -23,34 +23,65 @@ def _base() -> str:
     return "HEAD"
 
 
-def _files(base: str | None) -> dict[Path, bytes]:
-    # Only tracked entry metadata, never files under downloaded task folders.
-    args = ["ls-tree", "-r", "-z", "--name-only", base] if base else ["ls-files", "-z"]
-    names = subprocess.check_output(["git", *args, "--", "environments/"]).decode().split("\0")
-    tracked = {Path(name) for name in names}
-    files = {}
-    for path in sorted(tracked):
-        if path.name != "taskset.yaml" or len(path.parts) != (4 if path.parts[1] == "harbor" else 3):
+def _entries(base: str | None) -> dict[Path, dict[Path, bytes]]:
+    # Compare Git object IDs and modes so even large task inputs never need to be read into memory.
+    fmt = "--format=%(objectmode) %(objectname)%x09%(path)"
+    args = ["ls-tree", "-r", "-z", fmt, base] if base else ["ls-files", "-z", fmt]
+    tracked = subprocess.check_output(["git", *args, "--", "environments/"])
+    entries: dict[Path, dict[Path, bytes]] = {}
+    for record in tracked.split(b"\0"):
+        if not record:
             continue
-        for filename in ("taskset.yaml", "dataset.toml", "task_data.py", "verifier.py", "taskset-index.json"):
-            entry_file = path.with_name(filename)
-            if entry_file in tracked:
-                files[entry_file] = subprocess.check_output(["git", "show", f"{base or ''}:{entry_file}"])
-    return files
+        identity, name = record.split(b"\t", 1)
+        path = Path(os.fsdecode(name))
+        depth = 3 if path.parts[1] == "harbor" else 2
+        if len(path.parts) > depth:
+            root = Path(*path.parts[:depth])
+            entries.setdefault(root, {})[path.relative_to(root)] = identity
+    return entries
 
 
-def _pins(files: dict[Path, bytes]) -> dict[str, tuple[str, object, object, Path]]:
+def _task_inputs(files: dict[Path, bytes]) -> dict[Path, bytes]:
+    """Tracked tasks, template inputs and shared Gym code, relative to the catalog entry."""
+    roots = {path.parent for path in files if path.name == "task.toml"}
+    # The template renderer skips these at the root. Source pins and overrides are compared separately.
+    excluded = {
+        "dataset.toml",
+        "taskset.yaml",
+        "taskset-index.json",
+        "README.md",
+        "manifest.toml",
+        "compose-images.json",
+        "built-images.json",
+    }
+    inputs = {}
+    for path, identity in files.items():
+        if path.parent == Path(".") and path.name in excluded:
+            continue
+        if path.parts[0].startswith(".") and path.name != ".gitignore":
+            continue
+        if path in (Path("task_data.py"), Path("verifier.py")) or any(parent in roots for parent in path.parents):
+            inputs[path] = identity
+    return inputs
+
+
+def _read(base: str | None, path: Path) -> bytes:
+    return subprocess.check_output(["git", "show", f"{base or ''}:{path}"])
+
+
+def _pins(base: str | None) -> dict[str, tuple[str, object, object, Path]]:
     pins: dict[str, tuple[str, object, object, Path]] = {}
-    for path, data in files.items():
-        if path.name != "taskset.yaml":
+    for root, files in _entries(base).items():
+        if Path("taskset.yaml") not in files:
             continue
-        fields = yaml.safe_load(data)
+        path = root / "taskset.yaml"
+        fields = yaml.safe_load(_read(base, path))
         if not isinstance(fields, dict) or not all(isinstance(fields.get(k), str) for k in ("name", "version")):
             raise ValueError(f"{path}: name and version must be strings")
         name, version = fields["name"].strip(), fields["version"].strip()
         if name in pins:
             raise ValueError(f"{path}: duplicate taskset name {name!r}")
-        config = tomllib.loads(files.get(path.with_name("dataset.toml"), b"").decode())
+        config = tomllib.loads(_read(base, root / "dataset.toml").decode()) if Path("dataset.toml") in files else {}
         upstream = config.get("dataset", {})
         gym = config.get("gym", {})
         # Match GymDatasetConfig.shapes_tasks. A run's repeat count and catalog labels do not change a task.
@@ -59,13 +90,12 @@ def _pins(files: dict[Path, bytes]) -> dict[str, tuple[str, object, object, Path
             gym.get("source"),
             defaults,
             gym.get("tasks", {}),
-            files.get(path.with_name("task_data.py")),
-            files.get(path.with_name("verifier.py")),
+            _task_inputs(files),
             fields.get("source_revision"),
             upstream.get("name"),
             upstream.get("version"),
         )
-        saved = files.get(path.with_name("taskset-index.json"))
+        saved = _read(base, root / "taskset-index.json") if Path("taskset-index.json") in files else None
         index = json.loads(saved) if saved is not None else None
         if saved is not None and (
             not isinstance(index, dict) or (index.get("taskset_id"), index.get("taskset_version")) != (name, version)
@@ -77,8 +107,8 @@ def _pins(files: dict[Path, bytes]) -> dict[str, tuple[str, object, object, Path
 
 def check_versions(base: str) -> None:
     """Compare tracked entries by catalog name, including entries moved between directories."""
-    previous = _pins(_files(base))
-    for name, (version, inputs, index, path) in _pins(_files(None)).items():
+    previous = _pins(base)
+    for name, (version, inputs, index, path) in _pins(None).items():
         if name not in previous:
             continue
         old_version, old_inputs, old_index, _ = previous[name]

@@ -599,7 +599,8 @@ def check_manifest(folder: Path, *, digests: dict[str, str] | None = None, write
                 f"{folder} out of {above}"
             )
     source = previous.source if previous is not None else LOCAL_SOURCE
-    pins = previous.pins if previous is not None else None
+    # Only a fetch can have outstanding pins. A deleted local folder no longer belongs to the dataset.
+    pins = previous.pins if previous is not None and source != LOCAL_SOURCE else None
     ref = previous.ref if previous is not None else None
     if previous is not None and source != LOCAL_SOURCE and previous.records_content:
         # A pin without a digest in a manifest that records digests is a task the fetch never finished:
