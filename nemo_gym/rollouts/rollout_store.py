@@ -37,7 +37,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from nemo_gym.artifacts.rollout_rows import _without_inline_media
 from nemo_gym.config.config_types import ConfigError
-from nemo_gym.config.global_config import ATTEMPT_INDEX_KEY_NAME
+from nemo_gym.config.global_config import AGENT_REF_KEY_NAME, ATTEMPT_INDEX_KEY_NAME
 from nemo_gym.core.failure_kinds import ROLLOUT_ALLOCATION_ENDED
 from nemo_gym.rollouts.rollout_records import (
     REJUDGE_OPERATION_ID_KEY,
@@ -495,6 +495,13 @@ class RolloutStore:
         if failure.get("mask_sample") is True and isinstance(instance, dict) and instance.get("mask_sample") is True:
             carried["instance_config"] = {k: v for k, v in instance.items() if k != "mask_sample"}
         settled = carried | result | {REJUDGED_OBSERVATIONS_KEY: {k: v for k, v in failure.items() if k != "response"}}
+        # A typed verifier can echo an agent from task_data. The materialized
+        # outer binding identifies the actor even when a different server graded it.
+        original = self._state.expected[key[0]]
+        if "task_input" in original:
+            settled.pop(AGENT_REF_KEY_NAME, None)
+            if original.get(AGENT_REF_KEY_NAME) is not None:
+                settled[AGENT_REF_KEY_NAME] = original[AGENT_REF_KEY_NAME]
         if "ng_trajectory" in failure:
             from nemo_gym.trajectory.trajectory_record import TrajectoryRecord, VerifierInvocation
 

@@ -283,6 +283,9 @@ def _run(tmp_path: Path, outcomes: list[dict], *, not_started: int = 0, task_fie
         {"_ng_task_index": i, "_ng_rollout_index": 0, "agent_ref": {"name": "agent"}, **(task_fields or {})}
         for i in range(len(outcomes) + not_started)
     ]
+    for row in rows:
+        if row.get("agent_ref") is None:
+            row.pop("agent_ref", None)
     source = tmp_path / "source.jsonl"
     source.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
     prepare = Mock(
@@ -742,7 +745,11 @@ async def test_manual_settlement_probes_and_dispatches_the_same_input_snapshot(t
     import nemo_gym.eval.rollout_reverification as reverify
     from nemo_gym.rollouts.rollout_records import materialized_path_for
 
-    output = _run(tmp_path, [verify_transport_masked()], task_fields={"task_source": "original"})
+    output = _run(
+        tmp_path, [verify_transport_masked()], task_fields={"task_source": "original", "_ng_rollout_id": "custom"}
+    )
+    # BaseRunRequest excludes the capture ID from replies.
+    verifier["grade"] = lambda row: {k: v for k, v in row.items() if k != "_ng_rollout_id"} | {"reward": 1.0}
     aggregate = reverify.aggregate_metrics_path_for(output)
     shards = reverify.aggregation_sources_path_for(output)
     aggregate.write_text("[]")
@@ -777,6 +784,80 @@ async def test_manual_settlement_probes_and_dispatches_the_same_input_snapshot(t
     assert aggregate.exists() is (alternate_mode == "unsupported")
     assert shards.exists() is (alternate_mode == "unsupported")
     assert verifier["posted"] == ([("alternate", "/verify")] if alternate_mode == "stateless" else [])
+    if alternate_mode == "stateless":
+        assert _selected(output)[0]["custom"]["task_source"] == "alternate"
+
+
+async def test_append_skips_existing_saved_result_after_verifier_becomes_available(tmp_path, verifier):
+    import nemo_gym.eval.rollout_reverification as reverify
+    from nemo_gym.rollouts.rollout_records import materialized_path_for
+
+    source = _run(tmp_path, [ungraded()])
+    target = tmp_path / "rejudged.jsonl"
+    original = orjson.loads(materialized_path_for(source).read_bytes())
+    alternate = tmp_path / "alternate.jsonl"
+    alternate.write_bytes(orjson.dumps(original | {"task_source": "alternate"}) + b"\n")
+    reverify.setup_server_client().global_config_dict.update({"alternate": {"resources_servers": {"test": {}}}})
+    config = reverify.RolloutReverificationConfig(
+        materialized_inputs_jsonl_fpath=str(alternate),
+        rollouts_jsonl_fpath=str(source),
+        output_jsonl_fpath=str(target),
+        judge_failed_only=True,
+        settle_into_source=True,
+        disable_aggregation=True,
+        upload_rollouts=False,
+        append=True,
+    )
+    verifier["mode"] = "unsupported"
+    await reverify.RolloutReverificationHelper().run_from_config(config)
+    seeded = target.read_bytes()
+    assert orjson.loads(seeded)["reward"] == 1.0
+    verifier.update(mode="stateless", grade=lambda row: row | {"reward": 0.0})
+    await reverify.RolloutReverificationHelper().run_from_config(config)
+    assert verifier["posted"] == []
+    assert target.read_bytes() == seeded
+    assert len(due_judge_failures(source)) == 1
+    assert _selected(source)[1].manifest.pending_rejudge == {}
+
+
+async def test_typed_settlement_does_not_carry_an_echoed_agent_into_the_next_pass(tmp_path, verifier):
+    import nemo_gym.eval.rollout_reverification as reverify
+    from nemo_gym.rollouts.rollout_records import materialized_path_for
+
+    echoed = {"name": "math"}
+    source = _run(
+        tmp_path,
+        [verify_transport_masked() | {"agent_ref": echoed}],
+        task_fields={
+            "task_id": {"taskset": "qb", "task_id": "one"},
+            "task_input": {"task_data": {"agent_ref": echoed}},
+            "task_source": "semantic",
+            "agent_ref": None,
+        },
+    )
+    reverify.setup_server_client().global_config_dict.update({"semantic": {"resources_servers": {"test": {}}}})
+    verifier["grade"] = lambda row: {"response": row["response"], "reward": 1.0}
+    assert await rejudge_saved_judge_failures({"output_jsonl_fpath": str(source)}, source) == 1
+    (result,) = _selected(source)[0].values()
+    assert result["task_source"] == "semantic"
+    assert not result.get("agent_ref")
+    assert result["_ng_rejudged_failure_observations"]["agent_ref"] == echoed
+    target = tmp_path / "rejudged.jsonl"
+    await reverify.RolloutReverificationHelper().run_from_config(
+        reverify.RolloutReverificationConfig(
+            materialized_inputs_jsonl_fpath=str(materialized_path_for(source)),
+            rollouts_jsonl_fpath=str(source),
+            output_jsonl_fpath=str(target),
+            judge_failed_only=True,
+            settle_into_source=True,
+            disable_aggregation=True,
+            upload_rollouts=False,
+        )
+    )
+    retained = orjson.loads(target.read_bytes())
+    assert retained["task_source"] == "semantic"
+    assert not retained.get("agent_ref")
+    assert verifier["posted"] == [("semantic", "/verify")]
 
 
 def test_a_settled_grade_that_does_not_bind_the_saved_answer_is_refused(tmp_path) -> None:

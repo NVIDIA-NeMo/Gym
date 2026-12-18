@@ -652,17 +652,15 @@ def _recovery_sources(materialized: bytes | Path) -> dict[tuple[int, int], dict]
             if not line.strip():
                 continue
             task = orjson.loads(line)
-            task_input = task.get("task_input") or task
-            nested = task_input.get("task_data") if isinstance(task_input, dict) else None
-            route = {}
-            if any(isinstance(part, dict) and TASK_SOURCE_KEY_NAME in part for part in (task, task_input, nested)):
-                route[TASK_SOURCE_KEY_NAME] = task.get(TASK_SOURCE_KEY_NAME)
-            # A typed result may echo the task's agent when the outer row has none.
-            # Only the outer binding can stand in for an unavailable environment.
-            if any(isinstance(part, dict) and AGENT_REF_KEY_NAME in part for part in (task.get("task_input"), nested)):
-                route[AGENT_REF_KEY_NAME] = task.get(AGENT_REF_KEY_NAME)
-            if route:
-                sources[task[TASK_INDEX_KEY_NAME], task[ROLLOUT_INDEX_KEY_NAME]] = route
+            # Trust the materialized bindings, including an absent one. A clean
+            # alternate input can omit a nested field the old verifier echoed.
+            route = {
+                TASK_SOURCE_KEY_NAME: task.get(TASK_SOURCE_KEY_NAME),
+                AGENT_REF_KEY_NAME: task.get(AGENT_REF_KEY_NAME),
+            }
+            if ENVIRONMENT_SERVER_STAMP_KEY_NAME in task:
+                route[ENVIRONMENT_SERVER_STAMP_KEY_NAME] = task[ENVIRONMENT_SERVER_STAMP_KEY_NAME]
+            sources[task[TASK_INDEX_KEY_NAME], task[ROLLOUT_INDEX_KEY_NAME]] = route
     return sources
 
 
@@ -674,10 +672,12 @@ def _has_recovery_route(row: dict) -> bool:
 
 
 def _restore_collected_source(row: dict, route: dict) -> None:
-    if _has_recovery_route(row):
-        return
     for key, value in route.items():
-        if value is None:
+        if key == TASK_SOURCE_KEY_NAME and _has_recovery_route(row):
+            continue  # Keep the actual verifier independently of the original agent.
+        if key == ENVIRONMENT_SERVER_STAMP_KEY_NAME:
+            row.setdefault(key, value)  # Collection owns an existing environment stamp.
+        elif value is None:
             row.pop(key, None)
         else:
             row[key] = value
@@ -726,11 +726,14 @@ def _seed_output_with_successes(
             row = orjson.loads(line)
             key = (row.get(TASK_INDEX_KEY_NAME), row.get(ROLLOUT_INDEX_KEY_NAME))
             if None not in key:
-                if key in exclude:
-                    continue
                 if key in present:
-                    if cached_sources is not None and key in sources and not _has_recovery_route(row):
-                        cached_sources[key] = sources[key]
+                    if cached_sources is not None and key in sources:
+                        route = sources[key]
+                        if _has_recovery_route(row):
+                            route = route | {TASK_SOURCE_KEY_NAME: row.get(TASK_SOURCE_KEY_NAME)}
+                        cached_sources[key] = route
+                    continue
+                if key in exclude:
                     continue
                 if key in sources:
                     _restore_collected_source(row, sources[key])
@@ -1550,7 +1553,10 @@ def _source_identity_stamps(
 
 
 def _load_reverified_results(
-    output_fpath: Path, identity_sources: Tuple[Path, ...] = ()
+    output_fpath: Path,
+    identity_sources: Tuple[Path, ...] = (),
+    *,
+    cached_sources: dict[tuple[int, int], dict] | None = None,
 ) -> Tuple[List[Dict], List[Dict]]:
     """Load the full main jsonl (cached + newly re-verified successes), sorted by (task, rollout).
 
@@ -1589,6 +1595,12 @@ def _load_reverified_results(
                 "output keeps every row. Re-run with resume_from_cache=false and a fresh output against the source "
                 "rollouts that produced them, or restore that rollouts file and resume again."
             )
+    # Correct old cached successes before projecting the aggregate route.
+    if cached_sources:
+        for result in results:
+            key = (result[TASK_INDEX_KEY_NAME], result[ROLLOUT_INDEX_KEY_NAME])
+            if key in cached_sources:
+                _restore_collected_source(result, cached_sources[key])
     rows = [
         {k: r[k] for k in (AGENT_REF_KEY_NAME, TASK_SOURCE_KEY_NAME, ENVIRONMENT_SERVER_STAMP_KEY_NAME) if k in r}
         for r in results
@@ -2230,7 +2242,8 @@ class RolloutReverificationHelper(BaseModel):
                     rollouts_jsonl_fpath,
                     output_fpaths,
                     config.resume_from_cache,
-                    rollout_predicate=lambda row: bound_results.get(logical_rollout_id(row)) == row,
+                    rollout_predicate=lambda row: bound_results.get(logical_rollout_id(row)) == row
+                    and (row[TASK_INDEX_KEY_NAME], row[ROLLOUT_INDEX_KEY_NAME]) not in skip_keys,
                     forward_agent_evidence=config.forward_agent_evidence,
                 )
 
@@ -2298,7 +2311,9 @@ class RolloutReverificationHelper(BaseModel):
                 if "instance_config" in row:
                     # Preserve the materialized task's training mask when the verifier omits this field.
                     result.setdefault("instance_config", row["instance_config"])
-                for key in (AGENT_REF_KEY_NAME, *_IDENTITY_KEYS, "is_looping"):
+                # The verifier's response model excludes its capture ID.
+                result.pop(ROLLOUT_ID_KEY_NAME, None)
+                for key in (AGENT_REF_KEY_NAME, ROLLOUT_ID_KEY_NAME, *_IDENTITY_KEYS, "is_looping"):
                     if key in row:
                         result[key] = row[key]
                 # Keep task_source alongside agent_ref: aggregation routes with the same resolver
@@ -2385,14 +2400,9 @@ class RolloutReverificationHelper(BaseModel):
 
         # Read the full main jsonl (cached + newly re-verified successes) ONCE — the source of truth,
         # reused for both the rollouts export and aggregate metrics so the file is never re-read.
-        results, agg_rows = _load_reverified_results(output_fpaths.output, identity_sources)
-        # A resumed output can already contain successes copied before routing was corrected.
-        if cached_sources:
-            for result, route in zip(results, agg_rows):
-                key = (result[TASK_INDEX_KEY_NAME], result[ROLLOUT_INDEX_KEY_NAME])
-                if key in cached_sources and not _has_recovery_route(result):
-                    _restore_collected_source(result, cached_sources[key])
-                    _restore_collected_source(route, cached_sources[key])
+        results, agg_rows = _load_reverified_results(
+            output_fpaths.output, identity_sources, cached_sources=cached_sources
+        )
 
         if config.upload_rollouts and get_exporters():  # pragma: no cover
             print("Uploading rollouts. This may take a few minutes if your data is large.")

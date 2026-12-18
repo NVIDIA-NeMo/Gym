@@ -1217,12 +1217,21 @@ class TestSeedOutputWithSuccesses:
 
     @pytest.mark.parametrize("cached", [False, True])
     @pytest.mark.parametrize("outer_agent", [False, True])
-    def test_retained_success_cannot_route_via_an_echoed_agent(self, tmp_path, cached, outer_agent):
+    @pytest.mark.parametrize("nested", [True, False], ids=["original", "clean-alternate"])
+    @pytest.mark.parametrize("settled", [False, True])
+    def test_retained_success_cannot_route_via_an_echoed_agent(self, tmp_path, cached, outer_agent, nested, settled):
         key = {TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0}
-        task = key | {"task_input": {"task_data": {"agent_ref": {"name": "math"}}}}
+        task = key | {"task_input": {"task_data": {"agent_ref": {"name": "math"}} if nested else {}}}
         if outer_agent:
             task["agent_ref"] = {"name": "semantic"}
-        echoed = key | {"agent_ref": {"name": "math"}, "_ng_environment_server": "retired", "reward": 1.0}
+        echoed = key | {
+            "agent_ref": {"name": "math"},
+            "task_source": "math",
+            "_ng_environment_server": "retired",
+            "reward": 1.0,
+        }
+        if settled:
+            echoed.update(_ng_rejudged_failure_id="prior", task_source="served")
         source, out = tmp_path / "source.jsonl", tmp_path / "output.jsonl"
         source.write_bytes(orjson.dumps(echoed) + b"\n")
         if cached:
@@ -1230,12 +1239,12 @@ class TestSeedOutputWithSuccesses:
         corrections = {}
         _seed_output_with_successes(source, out, materialized=orjson.dumps(task), cached_sources=corrections)
         if cached:
-            assert corrections[(0, 0)] == {"agent_ref": task.get("agent_ref")}
             assert out.read_bytes() == source.read_bytes()
-        else:
-            retained = orjson.loads(out.read_bytes())
-            assert retained.get("agent_ref") == task.get("agent_ref")
-            assert retained["_ng_environment_server"] == "retired"
+        (retained,), (route,) = _load_reverified_results(out, cached_sources=corrections)
+        for row in (retained, route):
+            assert row.get("agent_ref") == task.get("agent_ref")
+            assert row.get("task_source") == ("served" if settled else None)
+            assert row["_ng_environment_server"] == "retired"
 
     def test_empty_source_creates_empty_output_and_returns_empty_set(self, tmp_path: Path) -> None:
         src = tmp_path / "successes.jsonl"
