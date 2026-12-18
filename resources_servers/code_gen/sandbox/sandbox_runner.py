@@ -17,10 +17,11 @@
 
 Usage: ``python sandbox_runner.py REQUEST_JSON RESULT_JSON``
 
-Grades one candidate with ``check_correctness``, so the time,
-memory and process limits come from the harness itself rather than from the provider. A
-candidate failure is a normal result; the runner exits nonzero only when grading itself
-could not run, which the server treats as an infrastructure failure.
+Runs one candidate on its unit tests' inputs with ``run_tests``, or on the candidate's side of its assertion tests
+with ``check_assertions``, and writes what each test produced for the server to grade: the request carries no
+expected values. The time, memory and process limits come from the harnesses rather than from the provider.
+A candidate failure is a normal result; the runner exits nonzero only when the tests themselves could not run,
+which the server treats as an infrastructure failure.
 """
 
 import json
@@ -29,23 +30,8 @@ import resource
 import sys
 from pathlib import Path
 
-import numpy as np
 from assertion_harness.check import check_assertions
-from lcb_integration.correctness import check_correctness
-
-
-def _normalize_result_entry(entry: object) -> bool | int:
-    # run_test can append numpy scalars or one-element arrays (call-based `prediction == gt_out`).
-    if isinstance(entry, np.ndarray):
-        entry = entry.item(0)
-    if isinstance(entry, np.generic):
-        entry = entry.item()
-    # Anything else cannot equal True for reward purposes, so it scores as a failed test.
-    return entry if isinstance(entry, (bool, int)) else False
-
-
-def _jsonable_metadata(value: object) -> object:
-    return value.item() if isinstance(value, np.generic) else repr(value)
+from lcb_integration.correctness import run_tests
 
 
 def _disable_core_dumps() -> None:
@@ -58,29 +44,29 @@ def _disable_core_dumps() -> None:
 
 def main(request_path: Path, result_path: Path) -> None:
     request = json.loads(request_path.read_text(encoding="utf-8"))
-    # The request holds every expected output, and candidates run in this directory with a real open().
+    # Candidates run in this directory with a real open().
     request_path.unlink()
     if request.get("format") == "assertions":
-        result, metadata = check_assertions(
+        payload = check_assertions(
             request["generation"],
-            request["tests"],
+            request["steps"],
             time_limit_s=request["time_limit_s"],
-            memory_limit_mb=request["memory_limit_mb"],
+            memory_limit_mb=request.get("memory_limit_mb"),
             deadline_s=request["deadline_s"],
         )
     else:
-        result, metadata = check_correctness(
-            request["sample"],
+        payload = run_tests(
             request["generation"],
+            request["inputs"],
+            request["fn_name"],
             timeout=request["timeout"],
             debug=request["debug"],
             memory_limit_mb=request.get("memory_limit_mb"),
             deadline_s=request.get("deadline_s"),
         )
-    payload = {"result": [_normalize_result_entry(entry) for entry in result], "metadata": metadata}
     # Publish atomically so the server never reads a partially written result.
     pending = result_path.with_name(result_path.name + ".pending")
-    pending.write_text(json.dumps(payload, default=_jsonable_metadata), encoding="utf-8")
+    pending.write_text(json.dumps(payload), encoding="utf-8")
     os.replace(pending, result_path)
 
 

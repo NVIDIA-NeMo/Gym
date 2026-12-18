@@ -16,19 +16,27 @@
 """Grade a candidate in a sandbox: the one lent to ``/verify``, or a fresh one.
 
 This module runs in the Gym server. Each verification uploads ``sandbox/sandbox_runner.py``, which
-runs only in the sandbox, and the unchanged grading harness from ``lcb_integration/``, the same
-grading code used for every candidate; nothing else from this server is uploaded. The upload and run go through
+runs only in the sandbox, and the harness files it runs (``_HARNESS_FILES``), the same code for every candidate;
+nothing else from this server is uploaded. For unit tests the request carries the candidate and the test inputs
+but no expected outputs: the sandbox returns each test's output, and ``lcb_integration/grading.py`` grades it here,
+out of the candidate's reach. Assertion tests are split the same way: the request carries the candidate's side of
+each ``assert``, and ``assertion_harness/grading.py`` judges the reported values here. The upload and run go through
 ``run_verification_in_sandbox`` for a lent sandbox and ``run_verification_sandbox`` for a fresh one; both raise
-``SandboxVerificationError`` on a sandbox or runner failure so the caller can mask the sample.
-Candidate failures (wrong answer, timeout, crash) come back as normal harness results.
+``SandboxVerificationError`` on a sandbox or runner failure so the caller can mask the sample. Candidate failures
+(wrong answer, timeout, crash) come back as normal results.
 """
 
+import asyncio
 import dataclasses
-from collections.abc import Mapping
+import functools
+import json
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
-from pydantic import BaseModel, StrictBool, StrictInt
+from assertion_harness.grading import grade_assertion_run, parse_assertion_run
+from lcb_integration.grading import grade_outcomes, parse_unit_test_run
+from task_data import AssertionCheck
 
 from nemo_gym.sandbox import AsyncSandbox, SandboxProvider, cpu_cap_env
 from nemo_gym.verification import (
@@ -41,30 +49,28 @@ from nemo_gym.verification import (
 
 _CODE_GEN_DIR = Path(__file__).parent
 _RUNNER = _CODE_GEN_DIR / "sandbox" / RUNNER_FILE
-# The grading harnesses, uploaded under the same relative paths so the runner can import them.
+# The harnesses, uploaded under the same relative paths so the runner can import them. lcb_integration/grading.py and
+# assertion_harness/grading.py, which compare the candidate's outputs with the expected ones, stay on the server.
 _HARNESS_FILES = (
     "lcb_integration/__init__.py",
     "lcb_integration/correctness.py",
     "lcb_integration/testing_util.py",
     "assertion_harness/__init__.py",
     "assertion_harness/check.py",
+    "plain_values.py",
     "sandbox_limits.py",
 )
 DEFAULT_WORK_DIR = "/tmp/code_gen_verify"
-# Interpreter start-up, Manager start/stop and result serialization on top of the
+_T = TypeVar("_T")
+# Interpreter start-up, process start/stop and result serialization on top of the
 # harness's own global deadline.
 _EXEC_OVERHEAD_S = 60
 # Sandbox memory on top of a task's own limit, for the runner, the harness and the tests.
 _SANDBOX_MEMORY_HEADROOM_MIB = 2048
 
 
-class _RunnerResult(BaseModel):
-    result: list[StrictBool | StrictInt]
-    metadata: dict[str, Any] | None = None
-
-
 def exec_timeout_s(timeout: float, num_tests: int, *, deadline_s: float | None = None) -> float:
-    """The deadline ``check_correctness`` enforces on its child (its own, or *deadline_s*), plus runner overhead."""
+    """The deadline ``run_tests`` enforces on the tests (its own, or *deadline_s*), plus runner overhead."""
     grading_deadline_s = deadline_s if deadline_s is not None else (timeout + 1) * num_tests + 5
     return grading_deadline_s + _EXEC_OVERHEAD_S
 
@@ -103,22 +109,36 @@ async def check_correctness_in_sandbox(
     memory_limit_mb: int | None = None,
     deadline_s: float | None = None,
 ) -> tuple[list[bool | int], dict[str, Any] | None]:
-    """Sandboxed equivalent of ``check_correctness``; raises ``SandboxVerificationError`` on infra failure.
+    """Run *generation* on the unit tests in ``sample["input_output"]`` in a sandbox, and grade the outputs here.
+
+    Returns the result list and metadata of ``grading.grade_outcomes``; raises ``SandboxVerificationError`` on
+    infra failure. Only the inputs reach the sandbox: the expected outputs stay in this process.
 
     Exactly one of ``sandbox`` and ``provider`` is given. ``sandbox`` is one the caller holds, such as the attempt's
     sandbox lent to ``/verify``: the tests run in it with ``config.python``, and it is left running for its owner.
     ``provider`` starts a fresh sandbox from ``config`` for this one grade, with ``metadata``, and stops it after.
     ``memory_limit_mb`` caps the grading process inside either sandbox. Only a fresh sandbox can also increase its
     allocation for the task. A lent group's memory was set by the Environment Server when it started the group.
-    ``deadline_s`` replaces ``check_correctness``'s own deadline.
+    ``deadline_s`` replaces ``run_tests``'s own deadline.
     """
-    request: dict[str, Any] = {"sample": sample, "generation": generation, "timeout": timeout, "debug": debug}
+    try:
+        in_outs = json.loads(sample["input_output"])
+    except (ValueError, MemoryError):
+        return [-1], None
+    request: dict[str, Any] = {
+        "generation": generation,
+        "inputs": in_outs["inputs"],
+        "fn_name": in_outs.get("fn_name"),
+        "timeout": timeout,
+        "debug": debug,
+    }
     if memory_limit_mb is not None:
         request["memory_limit_mb"] = memory_limit_mb
     if deadline_s is not None:
         request["deadline_s"] = deadline_s
-    return await _grade(
+    run = await _run(
         request,
+        parse_result=functools.partial(parse_unit_test_run, num_tests=len(in_outs["inputs"])),
         exec_timeout=exec_timeout_s(timeout, num_tests, deadline_s=deadline_s),
         config=config,
         sandbox=sandbox,
@@ -126,55 +146,67 @@ async def check_correctness_in_sandbox(
         metadata=metadata,
         work_dir=work_dir,
     )
+    # Large outputs take a while to compare; keep the event loop serving other requests meanwhile.
+    return await asyncio.to_thread(grade_outcomes, in_outs, run.outcomes, memory=run.memory)
 
 
 async def check_assertions_in_sandbox(
     generation: str,
-    tests: list[str],
+    checks: tuple[AssertionCheck, ...],
     *,
     time_limit_s: float,
-    memory_limit_mb: int,
+    memory_limit_mb: int | None,
     config: SandboxVerificationConfig,
     sandbox: AsyncSandbox | None = None,
     provider: Mapping[str, Any] | SandboxProvider | None = None,
     metadata: Mapping[str, str] | None = None,
     work_dir: str = DEFAULT_WORK_DIR,
 ) -> tuple[list[bool | int], dict[str, Any] | None]:
-    """Sandboxed equivalent of ``check_assertions``; raises ``SandboxVerificationError`` on infra failure.
+    """Run *generation* and the sandbox side of the assertion *checks* in a sandbox, and judge the values here.
 
-    ``sandbox``, ``provider`` and ``metadata`` are as for ``check_correctness_in_sandbox``.
+    *checks* are the split tests (``AssertionTests.checks``): only each test's step reaches the sandbox, and the
+    expected values stay in this process. Returns the result list and metadata of
+    ``assertion_harness.grading.grade_assertion_run``; raises ``SandboxVerificationError`` on infra failure.
+    ``sandbox``, ``provider`` and ``metadata`` are as for ``check_correctness_in_sandbox``; *memory_limit_mb* None
+    applies no address-space cap.
     """
-    # One time limit covers the candidate and all its tests; the 5 s slack matches check_correctness's.
+    # One time limit covers the candidate and all its tests; the 5 s slack matches run_tests's.
     deadline_s = time_limit_s + 5
-    return await _grade(
-        {
-            "format": "assertions",
-            "generation": generation,
-            "tests": tests,
-            "time_limit_s": time_limit_s,
-            "memory_limit_mb": memory_limit_mb,
-            "deadline_s": deadline_s,
-        },
-        exec_timeout=exec_timeout_s(time_limit_s, len(tests), deadline_s=deadline_s),
+    request: dict[str, Any] = {
+        "format": "assertions",
+        "generation": generation,
+        "steps": [[check.step, check.source] for check in checks],
+        "time_limit_s": time_limit_s,
+        "deadline_s": deadline_s,
+    }
+    if memory_limit_mb is not None:
+        request["memory_limit_mb"] = memory_limit_mb
+    run = await _run(
+        request,
+        parse_result=functools.partial(parse_assertion_run, checks=checks),
+        exec_timeout=exec_timeout_s(time_limit_s, len(checks), deadline_s=deadline_s),
         config=config,
         sandbox=sandbox,
         provider=provider,
         metadata=metadata,
         work_dir=work_dir,
     )
+    return await asyncio.to_thread(grade_assertion_run, checks, run)
 
 
-async def _grade(
+async def _run(
     request: dict[str, Any],
     *,
+    parse_result: Callable[[str], _T],
     exec_timeout: float,
     config: SandboxVerificationConfig,
     sandbox: AsyncSandbox | None,
     provider: Mapping[str, Any] | SandboxProvider | None,
     metadata: Mapping[str, str] | None,
     work_dir: str,
-) -> tuple[list[bool | int], dict[str, Any] | None]:
-    """Run the grading harness on ``request`` in the lent ``sandbox``, or in a fresh one from ``provider``."""
+) -> _T:
+    """Run the harness on ``request`` in the lent ``sandbox``, or in a fresh one from ``provider``, and parse its
+    result with ``parse_result``."""
     if (sandbox is None) == (provider is None):
         raise ValueError("pass exactly one of sandbox and provider")
     if sandbox is not None:
@@ -184,7 +216,7 @@ async def _grade(
             files=_runner_files(),
             request=request,
             exec_timeout_s=exec_timeout,
-            parse_result=_RunnerResult.model_validate_json,
+            parse_result=parse_result,
             work_dir=work_dir,
             python=config.python,
             # The same thread caps a fresh sandbox of config.resources gets.
@@ -199,8 +231,8 @@ async def _grade(
             files=_runner_files(),
             request=request,
             exec_timeout_s=exec_timeout,
-            parse_result=_RunnerResult.model_validate_json,
+            parse_result=parse_result,
             metadata=metadata or {},
             work_dir=work_dir,
         )
-    return parsed.result, parsed.metadata
+    return parsed

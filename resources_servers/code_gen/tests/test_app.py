@@ -38,7 +38,7 @@ from fastapi.testclient import TestClient
 from lcb_integration.testing_util import MockStdinWithBuffer
 from omegaconf import OmegaConf
 from pydantic import ValidationError
-from task_data import TaskData
+from task_data import AssertionTests, TaskData
 
 from environment_servers.single_agent_turn_legacy.app import SingleAgentTurnLegacyEnvironmentServerConfig
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
@@ -56,6 +56,10 @@ from nemo_gym.server_runtime import (
 )
 from nemo_gym.trajectory import VerifierInvocation
 from nemo_gym.verification import SandboxVerificationError
+
+
+# Assertion runs measure the candidate's memory in /proc.
+_MEASURES_MEMORY = pytest.mark.skipif(not Path("/proc/self/statm").exists(), reason="measures memory in /proc")
 
 
 class TestApp:
@@ -298,6 +302,76 @@ class TestApp:
         res = CompCodingVerifyResponse.model_validate(response.json())
         assert res.reward == 0.0 and res.metadata["error_message"] == "Runtime Error"
 
+    @pytest.mark.parametrize(
+        "code, unit_tests, reward, error_message",
+        [
+            # An int key and a str key of the same text are two entries, so this is not the expected dict.
+            (
+                "def f(x):\n    return {1: 0, '1': 2}",
+                {"inputs": ["1"], "outputs": ['{"1": 2}'], "fn_name": "f"},
+                0.0,
+                "Wrong Answer",
+            ),
+            (
+                "import numpy as np\ndef f(x):\n    return np.array([1])",
+                {"inputs": ["1"], "outputs": ["[1]"], "fn_name": "f"},
+                1.0,
+                None,
+            ),
+            # Printed numbers that the decimal comparison cannot handle fail the test, as an error during testing.
+            ("print('1e1000000')", {"inputs": ["\n"], "outputs": ["1\n"]}, 0.0, "Error during testing: "),
+            ("print('sNaN')", {"inputs": ["\n"], "outputs": ["1\n"]}, 0.0, "Error during testing: "),
+            # A masked value is missing, so it equals nothing, whatever number is stored under it.
+            pytest.param(
+                "import numpy as np\ndef f():\n    return np.ma.masked",
+                {"type": "assertions", "tests": ["assert f() == 0"]},
+                0.0,
+                "Assertion Failed",
+                marks=_MEASURES_MEMORY,
+            ),
+            (
+                "import numpy as np\ndef f(x):\n    return np.ma.masked",
+                {"inputs": ["1"], "outputs": ["0"], "fn_name": "f"},
+                0.0,
+                "Wrong Answer",
+            ),
+            # A value that cannot be displayed still gets a grade.
+            pytest.param(
+                "import numpy as np\ndef f():\n    return np.array([0x110000], dtype=np.uint32).view('U1')",
+                {"type": "assertions", "tests": ["assert f() == ['a']"]},
+                0.0,
+                "Assertion Failed",
+                marks=_MEASURES_MEMORY,
+            ),
+            (
+                "import numpy as np\ndef f(x):\n    return np.array([0x110000], dtype=np.uint32).view('U1')",
+                {"inputs": ["1"], "outputs": ['["a"]'], "fn_name": "f"},
+                0.0,
+                "Error during testing: ",
+            ),
+            pytest.param(
+                "def f():\n    return 2",
+                {"type": "assertions", "tests": ["import math as m", "assert not m.isclose(f(), 4.5)"]},
+                1.0,
+                None,
+                marks=_MEASURES_MEMORY,
+            ),
+        ],
+    )
+    async def test_returned_and_printed_values_are_graded(
+        self, code_gen_resources_server_client: TestClient, code, unit_tests, reward, error_message
+    ) -> None:
+        request = _verify_request(code)
+        request.verifier_metadata["unit_tests"] = unit_tests
+        response = code_gen_resources_server_client.post(url="/verify", json=request.model_dump())
+        assert response.status_code == 200, response.text
+        res = CompCodingVerifyResponse.model_validate(response.json())
+        assert res.reward == reward
+        # A wrong answer is the candidate's failure, so the sample still counts.
+        assert res.mask_sample is False and res.failure_kind is None
+        assert (res.metadata or {}).get("error_message", "").startswith(error_message or "")
+        assert (error_message is None) == ("error_message" not in (res.metadata or {}))
+
 
 def _make_server(**config_overrides):
     config_overrides = {
@@ -505,7 +579,9 @@ class TestSandboxVerify:
         res = await self._sandbox_server().verify(request)
 
         ((tests, kwargs),) = calls
-        assert tests == ["assert f(1) == 1"]
+        # The harness gets the tests split, so the expected values stay on the server.
+        assert tests == AssertionTests(type="assertions", tests=["assert f(1) == 1"]).checks
+        assert tests[0].source == "f(1)"
         assert (kwargs["time_limit_s"], kwargs["memory_limit_mb"]) == (time_limit_s, memory_limit_mb)
         assert res.reward == 1.0
         assert res.limits.model_dump() == {"time_limit_s": time_limit_s, "memory_limit_mb": memory_limit_mb}
@@ -534,17 +610,33 @@ class TestSandboxVerify:
             await self._sandbox_server().verify(request)
         assert calls == []
 
-    async def test_invalid_assertion_syntax_masks_the_sample(self, tmp_path) -> None:
-        # Exercise the actual local provider, runner, and server error translation.
-        server = self._sandbox_server()
-        server._sandbox_target = ({"local": {}}, {})
-        server.config.sandbox_config.python = sys.executable
+    @pytest.mark.parametrize(
+        "tests, reason",
+        [
+            (["assert False", "assert answer =="], "does not parse"),
+            # The expected value is not a constant the server can keep.
+            (["assert answer == 42", "assert answer == expected"], "a comparison needs"),
+            (["assert answer == 42", "for i in range(3):\n    assert answer == 42"], "only asserts"),
+        ],
+    )
+    async def test_an_unsupported_assertion_test_masks_the_sample(self, monkeypatch, tests, reason) -> None:
+        calls = []
+
+        async def _passing(generation, tests, **kwargs):
+            calls.append(tests)
+            return [True, True], None
+
+        monkeypatch.setattr(code_gen_app, "check_assertions_in_sandbox", _passing)
         request = _verify_request("answer = 42")
-        request.verifier_metadata["unit_tests"] = {"type": "assertions", "tests": ["assert False", "assert answer =="]}
-        response = await server.verify(request)
+        request.verifier_metadata["unit_tests"] = {"type": "assertions", "tests": tests}
+        response = await self._sandbox_server().verify(request)
         assert response.mask_sample is True
         assert response.failure_kind == VERIFIER_ERROR
-        assert "Invalid assertion test at index 1" in response.failure_reason
+        assert response.reward == 0.0
+        assert response.failure_reason.startswith("Invalid assertion test at index 1: ")
+        assert reason in response.failure_reason
+        # Rejected before any sandbox starts, never run the old way.
+        assert calls == []
 
     @pytest.mark.parametrize("test_format", ["unit-tests", "assertions"])
     async def test_infrastructure_failure_masks_the_sample(self, monkeypatch, test_format) -> None:

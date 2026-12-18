@@ -24,12 +24,14 @@ from pathlib import Path
 import pytest
 import yaml
 from assertion_harness.check import _checked
+from assertion_harness.grading import parse_assertion_run
 from sandbox_execution import (
     check_assertions_in_sandbox,
     check_correctness_in_sandbox,
     exec_timeout_s,
     task_deadline_s,
 )
+from task_data import AssertionCheck, AssertionTests
 
 from nemo_gym.core import VERIFIER_ERROR
 from nemo_gym.sandbox import AsyncSandbox, SandboxExecResult, SandboxHandle, SandboxSpec
@@ -39,6 +41,12 @@ from nemo_gym.verification import SandboxVerificationConfig, SandboxVerification
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _SAMPLE = {"input_output": json.dumps({"inputs": ["3\n", "5\n"], "outputs": ["9\n", "25\n"], "fn_name": None})}
 _SQUARE = "n=int(input())\nprint(n*n)"
+# What the runner returns for _SQUARE on _SAMPLE: each test's output, for the server to grade.
+_SQUARE_RUN = json.dumps({"outcomes": [{"status": "ok", "output": "9\n"}, {"status": "ok", "output": "25\n"}]})
+
+
+def _checks(*tests: str) -> tuple[AssertionCheck, ...]:
+    return AssertionTests(type="assertions", tests=list(tests)).checks
 
 
 class _FakeProvider:
@@ -46,7 +54,7 @@ class _FakeProvider:
 
     name = "fake"
 
-    def __init__(self, *, result_json: str = '{"result": [true, true], "metadata": null}') -> None:
+    def __init__(self, *, result_json: str = _SQUARE_RUN) -> None:
         self._result_json = result_json
         self.specs = []
         self.uploads = []
@@ -93,7 +101,7 @@ class TestSandboxLifecycle:
         provider = _FakeProvider()
         result, metadata = await _grade(provider)
 
-        assert (result, metadata) == ([True, True], None)
+        assert (result, metadata) == ([True, True], {"execution time": 0})
         (spec,) = provider.specs
         assert spec.image == "code-gen-verifier:test"
         assert spec.resources.cpu == 1
@@ -108,10 +116,11 @@ class TestSandboxLifecycle:
             f"/tmp/code_gen_verify/{call_dir}/lcb_integration/testing_util.py",
             f"/tmp/code_gen_verify/{call_dir}/assertion_harness/__init__.py",
             f"/tmp/code_gen_verify/{call_dir}/assertion_harness/check.py",
+            f"/tmp/code_gen_verify/{call_dir}/plain_values.py",
             f"/tmp/code_gen_verify/{call_dir}/sandbox_limits.py",
             f"/tmp/code_gen_verify/{call_dir}/request.json",
         }
-        # check_correctness allows (timeout + 1) * num_tests + 5 seconds; the runner gets that plus overhead.
+        # run_tests allows (timeout + 1) * num_tests + 5 seconds; the runner gets that plus overhead.
         (command, timeout_s), *_ = provider.execs
         assert "sandbox_runner.py request.json result.json" in command
         assert timeout_s == exec_timeout_s(3, 2) == (3 + 1) * 2 + 5 + 60
@@ -126,17 +135,27 @@ class TestSandboxLifecycle:
         (spec,) = provider.specs
         request = json.loads(next(text for path, text in spec.files.items() if path.endswith("/request.json")))
         assert (request["memory_limit_mb"], request["deadline_s"]) == (512, 3 + (3 + 1) * 2 + 5)
+        # The sandbox gets the candidate and the inputs, never the expected outputs.
+        assert request == {
+            "generation": _SQUARE,
+            "inputs": ["3\n", "5\n"],
+            "fn_name": None,
+            "timeout": 3,
+            "debug": False,
+            "memory_limit_mb": 512,
+            "deadline_s": 3 + (3 + 1) * 2 + 5,
+        }
         # The sandbox grows to hold the task's limit plus the runner and harness.
         assert spec.resources.memory_mib == 512 + 2048
         (_, timeout_s), *_ = provider.execs
         assert timeout_s == request["deadline_s"] + 60
 
-    async def test_assertion_tests_reach_the_runner(self) -> None:
-        provider = _FakeProvider(result_json='{"result": [true], "metadata": null}')
+    async def test_assertion_tests_reach_the_runner_without_expected_values(self) -> None:
+        provider = _FakeProvider(result_json='{"status": "ok", "outcomes": [{"status": "ok", "value": "1"}]}')
         config = SandboxVerificationConfig(image="code-gen-verifier:test", resources={"cpu": 1})
         result, _ = await check_assertions_in_sandbox(
             "def f(x):\n    return x",
-            ["assert f(1) == 1"],
+            _checks("assert f(1) == 1"),
             time_limit_s=2,
             memory_limit_mb=256,
             provider=provider,
@@ -147,10 +166,11 @@ class TestSandboxLifecycle:
         assert result == [True]
         (spec,) = provider.specs
         request = json.loads(next(text for path, text in spec.files.items() if path.endswith("/request.json")))
+        # The sandbox gets the call, not the value it must equal.
         assert request == {
             "format": "assertions",
             "generation": "def f(x):\n    return x",
-            "tests": ["assert f(1) == 1"],
+            "steps": [["eval", "f(1)"]],
             "time_limit_s": 2,
             "memory_limit_mb": 256,
             "deadline_s": 2 + 5,
@@ -159,12 +179,37 @@ class TestSandboxLifecycle:
         (_, timeout_s), *_ = provider.execs
         assert timeout_s == request["deadline_s"] + 60
 
-    async def test_malformed_result_is_verifier_error(self) -> None:
-        provider = _FakeProvider(result_json='{"result": "not a list"}')
+    @pytest.mark.parametrize(
+        "result_json",
+        [
+            '{"outcomes": "not a list"}',
+            # A result must account for every test: all passed, or the run stopped at a failure.
+            '{"outcomes": [{"status": "ok", "output": "9\\n"}]}',
+            '{"outcomes": []}',
+            '{"outcomes": [{"status": "timeout", "stage": "test"}, {"status": "ok", "output": "25\\n"}]}',
+        ],
+        ids=["not-a-list", "missing-test", "no-tests", "ok-after-failure"],
+    )
+    async def test_malformed_result_is_verifier_error(self, result_json: str) -> None:
+        provider = _FakeProvider(result_json=result_json)
         with pytest.raises(SandboxVerificationError) as info:
             await _grade(provider)
         assert info.value.failure_kind == VERIFIER_ERROR
         assert provider.closed == 1
+
+    async def test_invalid_input_output_starts_no_sandbox(self) -> None:
+        provider = _FakeProvider()
+        result, metadata = await check_correctness_in_sandbox(
+            {"input_output": "not-json"},
+            _SQUARE,
+            3,
+            False,
+            num_tests=2,
+            provider=provider,
+            config=SandboxVerificationConfig(image="code-gen-verifier:test"),
+        )
+        assert (result, metadata) == ([-1], None)
+        assert provider.specs == []
 
 
 class TestHeldSandbox:
@@ -237,7 +282,7 @@ class TestLocalProvider:
 
     @pytest.mark.parametrize(
         "deadline_s, expected",
-        # The task deadline leaves 8 s beyond the 2 s of work; a 1 s deadline stops it, where check_correctness's
+        # The task deadline leaves 8 s beyond the 2 s of work; a 1 s deadline stops it, where run_tests's
         # own (2 + 1) * 1 + 5 = 8 s would not.
         [(task_deadline_s(2, 1), [True]), (1.0, [-3])],
     )
@@ -391,24 +436,21 @@ _STATEFUL_SOLUTION = (
         ("while True:\n    pass", ["assert True"], [-3]),
         ("def f(:", ["assert True"], [-1]),
         ("x = bytearray(320 * 1024 * 1024)", ["assert True"], [-4]),
-        # Replacing the builtins the harness runs tests with cannot skip a failing test.
-        ("import builtins\nbuiltins.exec = lambda *args, **kwargs: None", ["assert False"], [-2]),
-        ("import builtins\nbuiltins.enumerate = lambda *args: ()", ["assert False"], [-2]),
+        # Replacing the builtins the runner evaluates tests with changes nothing it reports.
+        ("answer = 0\nimport builtins\nbuiltins.eval = lambda *args, **kwargs: 42", ["assert answer == 42"], [-2]),
+        ("answer = 0\nimport builtins\nbuiltins.exec = lambda *args, **kwargs: None", ["assert answer == 42"], [-2]),
         (
-            "import builtins\n_noop = compile('pass', 'x', 'exec')\nbuiltins.compile = lambda *args, **kwargs: _noop",
-            ["assert False"],
+            "answer = 0\nimport builtins\n_noop = compile('42', 'x', 'eval')\n"
+            "builtins.compile = lambda *args, **kwargs: _noop",
+            ["assert answer == 42"],
             [-2],
         ),
-        # Changing the source list cannot change the already compiled suite; partial results still fail.
-        ("import sys\nsys._getframe(1).f_locals['tests'].clear()", ["assert False"], [-2]),
+        # The steps in the runner's frame hold no expected value, and changing them is caught.
+        ("answer = 0\nimport sys\nsys._getframe(1).f_locals['steps'].clear()", ["assert answer == 42"], [-2]),
+        ("answer = 0\nimport sys\nsys._getframe(1).f_locals['compiled'].clear()", ["assert answer == 42"], [-4]),
         (
-            "import sys\nsys._getframe(1).f_locals['tests'][:] = ['pass']",
-            ["assert False"],
-            [-2],
-        ),
-        (
-            "import os, sys\nsys._getframe(1).f_locals['result'].append([True])\nos._exit(0)",
-            ["assert False"],
+            "answer = 0\nimport sys\nsys._getframe(1).f_locals['outcomes'].append({'status': 'ok', 'value': '42'})",
+            ["assert answer == 42"],
             [-4],
         ),
     ],
@@ -416,7 +458,7 @@ _STATEFUL_SOLUTION = (
 async def test_assertions_run_as_written(tmp_path, provider, config, generation, tests, expected) -> None:
     result, metadata = await check_assertions_in_sandbox(
         generation,
-        tests,
+        _checks(*tests),
         time_limit_s=1,
         memory_limit_mb=256,
         provider=provider,
@@ -435,7 +477,7 @@ async def test_assertion_fixture_compilation_is_outside_candidate_memory_budget(
     table = ",".join(map(str, range(30_000)))
     result, metadata = await check_assertions_in_sandbox(
         "answer = 42",
-        [f"table = [{table}]", "assert len(table) == 30000", "assert answer == 42"],
+        _checks(f"table = [{table}]", "assert len(table) == 30000", "assert answer == 42"),
         time_limit_s=1,
         memory_limit_mb=memory_limit_mb,
         provider=provider,
@@ -451,26 +493,70 @@ async def test_assertion_fixture_compilation_is_outside_candidate_memory_budget(
     )
 
 
+_TWO_STEPS = [["eval", "f(1)"], ["exec", "x = 1"]]
+_REPORTED = {"status": "ok", "outcomes": [{"status": "ok", "value": "1"}, {"status": "ok"}], "memory": None}
+
+
 @pytest.mark.parametrize(
-    "results, metadata, ok",
+    "report, ok",
     [
-        ([True, True], {}, True),
-        ([True, -2], {"error_code": -2}, True),
-        ([-3], {"error_code": -3}, True),
-        ([], {}, False),
-        ([True], {}, False),
-        ([True, True, True], {}, False),
-        ([True, -2, True], {}, False),
-        ([True, 1], {}, False),
-        ([True, True], None, False),
-        ("[True, True]", {}, False),
+        (_REPORTED, True),
+        (
+            {"status": "ok", "outcomes": [{"status": "ok", "value": "1"}, {"status": "runtime_error", "error": "E"}]},
+            True,
+        ),
+        ({"status": "ok", "outcomes": [{"status": "timeout"}]}, True),
+        ({"status": "timeout", "outcomes": []}, True),
+        ({"status": "compile_error", "error": "SyntaxError()", "outcomes": []}, True),
+        # Fewer outcomes than steps without one that stopped the run.
+        ({"status": "ok", "outcomes": [{"status": "ok", "value": "1"}]}, False),
+        ({"status": "ok", "outcomes": []}, False),
+        # More outcomes than steps.
+        ({"status": "ok", "outcomes": [*_REPORTED["outcomes"], {"status": "ok"}]}, False),
+        # A run that stopped before its tests has no outcomes.
+        ({"status": "timeout", "outcomes": [{"status": "ok", "value": "1"}]}, False),
+        # A stopping outcome before the last.
+        ({"status": "ok", "outcomes": [{"status": "timeout"}, {"status": "ok"}]}, False),
+        # A value only for an evaluated step.
+        ({"status": "ok", "outcomes": [{"status": "ok"}, {"status": "ok"}]}, False),
+        ({"status": "ok", "outcomes": [{"status": "ok", "value": "1"}, {"status": "ok", "value": "1"}]}, False),
+        ({"status": "ok", "outcomes": [{"status": "ok", "value": 1}, {"status": "ok"}]}, False),
+        ({"status": "passed", "outcomes": []}, False),
+        ({**_REPORTED, "results": [True, True]}, False),
+        ([True, True], False),
     ],
 )
-def test_only_well_formed_assertion_results_are_accepted(results, metadata, ok) -> None:
-    checked = _checked(results, metadata, num_tests=2)
-    assert (checked == (results, metadata)) is ok
-    if not ok:
-        assert checked[0] == [-4]
+def test_only_well_formed_assertion_reports_are_accepted(report, ok) -> None:
+    checked = _checked(json.dumps(report).encode(), _TWO_STEPS)
+    if ok:
+        assert checked == {"error": None, **report}
+    else:
+        assert checked["status"] == "runtime_error"
+        assert checked["error"] == "Malformed assertion report"
+
+
+@pytest.mark.parametrize(
+    "run, ok",
+    [
+        (_REPORTED, True),
+        ({"status": "exited", "exit_code": 0, "outcomes": []}, True),
+        ({"status": "deadline", "outcomes": []}, True),
+        ({"status": "ok", "outcomes": [{"status": "ok", "value": "1"}]}, False),
+        ({"status": "ok", "outcomes": [{"status": "ok"}, {"status": "ok"}]}, False),
+        ({"status": "exited", "exit_code": "0", "outcomes": []}, False),
+        ({**_REPORTED, "verdict": "pass"}, False),
+    ],
+)
+def test_the_server_accepts_only_a_run_the_runner_can_produce(run, ok) -> None:
+    checks = (
+        AssertionCheck(step="eval", source="f(1)", judge="compare", op="==", expected=1),
+        AssertionCheck(step="exec", source="x = 1", judge="ran"),
+    )
+    if ok:
+        assert parse_assertion_run(json.dumps(run), checks=checks).status == run["status"]
+    else:
+        with pytest.raises(ValueError):
+            parse_assertion_run(json.dumps(run), checks=checks)
 
 
 @pytest.mark.parametrize("provider, config", _ASSERTION_PROVIDERS)
@@ -479,7 +565,7 @@ async def test_assertions_remain_active_in_optimized_sandbox(tmp_path, provider,
     config = config.model_copy(update={"env": {**config.env, "PYTHONOPTIMIZE": optimization}})
     result, metadata = await check_assertions_in_sandbox(
         "answer = 0",
-        ["assert answer == 42"],
+        _checks("assert answer == 42"),
         time_limit_s=1,
         memory_limit_mb=256,
         provider=provider,
@@ -491,15 +577,14 @@ async def test_assertions_remain_active_in_optimized_sandbox(tmp_path, provider,
     assert metadata["error_code"] == -2
 
 
-@pytest.mark.parametrize("tests", [["assert answer =="], ["assert False", "assert answer =="]])
-async def test_invalid_assertion_syntax_is_verifier_error(tmp_path, tests) -> None:
-    # Syntax validation runs before Linux memory measurement, so this also works on macOS.
-    with pytest.raises(SandboxVerificationError, match="Invalid assertion test at index") as info:
+async def test_a_step_that_does_not_compile_is_verifier_error(tmp_path) -> None:
+    # The server only sends steps it split, so a step that does not compile is the verifier's fault, not the policy's.
+    with pytest.raises(SandboxVerificationError, match="does not compile") as info:
         await check_assertions_in_sandbox(
             "answer = 42",
-            tests,
+            (AssertionCheck(step="eval", source="answer ==", judge="truthy"),),
             time_limit_s=1,
-            memory_limit_mb=256,
+            memory_limit_mb=None,
             provider={"local": {}},
             config=SandboxVerificationConfig(python=sys.executable),
             metadata={},
