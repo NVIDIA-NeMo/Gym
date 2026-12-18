@@ -16,6 +16,7 @@
 from pathlib import Path
 
 import orjson
+import pytest
 
 from nemo_gym.eval.comparison.report import render_markdown
 from nemo_gym.eval.comparison.runner import build_comparison_result
@@ -108,6 +109,28 @@ def test_pooled_notes_identify_the_side_of_each_observation(tmp_path: Path) -> N
     assert sum(note.startswith("Candidate: Pooled 2 independent sources") for note in notes) == 1
     assert all(note.startswith(("Baseline:", "Candidate:")) for note in notes)
     assert len(notes) == len(set(notes))
+
+
+@pytest.mark.parametrize(
+    ("whole_run_metrics", "expected_list"),
+    [
+        (("e", "d", "c", "b", "a"), "`a`, `b`, `c`, `d`, `e`."),
+        (("f", "e", "d", "c", "b", "a"), "`a`, `b`, `c`, `d`, `e`, ..."),
+    ],
+)
+def test_pooled_omission_note_shows_at_most_five_names(
+    tmp_path: Path, whole_run_metrics: tuple[str, ...], expected_list: str
+) -> None:
+    entry = _entry("agent", with_perf=False)
+    entry["key_metrics"] = {"mean/reward": 0.5}
+    entry["agent_metrics"] = {name: 1.0 for name in whole_run_metrics}
+    result = _compare(tmp_path, [entry])
+
+    omission = "Metrics without complete observations or required counts were omitted from the pooled side"
+    assert [note for note in result.comparisons[0].notes if omission in note] == [
+        f"Baseline: {omission}: {expected_list}",
+        f"Candidate: {omission}: {expected_list}",
+    ]
 
 
 def test_whole_run_key_metrics_are_reported_as_unpoolable(tmp_path: Path) -> None:
