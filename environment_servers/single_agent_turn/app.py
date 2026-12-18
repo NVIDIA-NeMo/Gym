@@ -41,7 +41,6 @@ from nemo_gym.agents import (
 from nemo_gym.client import get_response_json, raise_boundary_failure, rollout_path_prefix
 from nemo_gym.config import (
     AGENT_SESSION_AGENT_TYPES,
-    OBSERVABILITY_ENABLED_KEY_NAME,
     ROLLOUT_STOP_AGENT_TYPES,
     SKIP_VERIFICATION_KEY_NAME,
     SKIP_VERIFICATION_REWARD_KEY_NAME,
@@ -1149,16 +1148,13 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             )
         elif "direct_http" in resources_tool_transports:
             # The grant carries this attempt's rollout prefix whenever this server's own Resources Server calls do
-            # (`ServerClient`: observability or checkpointing on), so the agent's tool calls are attributed to the
-            # rollout as well, including the telemetry of work done in them. With checkpointing on, the Resources
-            # Server also refuses a tool call that does not name its attempt; an agent that continues the session
-            # after a restore sends its calls under the replacement's prefix.
-            attribute_rollout = self._checkpoint is not None or bool(
-                self.server_client.global_config_dict.get(OBSERVABILITY_ENABLED_KEY_NAME, False)
-            )
+            # (`ServerClient.rollout_path_prefix_enabled`: observability or checkpointing on), so the agent's tool
+            # calls are attributed to the rollout as well, including the telemetry of work done in them. With
+            # checkpointing on, the Resources Server also refuses a tool call that does not name its attempt; an
+            # agent that continues the session after a restore sends its calls under the replacement's prefix.
             tools_base_url = (
                 f"{resources_base_url}{rollout_path_prefix(request.episode_id.capture_key)}"
-                if attribute_rollout
+                if self.server_client.rollout_path_prefix_enabled()
                 else resources_base_url
             )
             tool_accesses.append(
