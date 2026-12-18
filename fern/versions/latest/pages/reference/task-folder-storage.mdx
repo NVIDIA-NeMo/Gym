@@ -54,7 +54,7 @@ names and source information are shareable. Keep a retrievable copy of the input
 | --- | --- |
 | The version a result came from | Match `_ng_taskset`, `_ng_taskset_version` and `_ng_dataset_digest` to `taskset_id`, `taskset_version` and `dataset_digest` in the index. |
 | A specific task | Match `_ng_task_id.task_id` in the result to `task_id` in the index. For example, both record `terminal-bench/fix-git`. |
-| A task change | Compare `digest` with the result's `_ng_digest`. It covers applicable dataset settings and shared verifier code. `folder_digest` covers the task files. The index separately lists executable files. |
+| A task change | Compare `digest` with the result's `_ng_digest`. It covers the task files, settings that apply to that task and any shared verifier it uses. `folder_digest` covers the task files alone. The index separately lists executable files. |
 | The task folder | To match a log line, look up `folder` (for example, `fix-git`). If the field is absent, use `task_id`. For a conversion, `original_task_id` records an earlier ID that could not be kept as the folder name. |
 | A Harbor package | `task_id` comes from `[task].name` or the folder name if the table is absent. `task_version` appears only when Harbor declares a version. Use `digest` for content checks. |
 
@@ -64,6 +64,11 @@ templates (including `tasks.jsonl`) even when there is no saved index. It also c
 timeout and resource multipliers, dataset-level `task_data.py` and `verifier.py`, and saved indexes.
 Changing only the repeat count or a catalog label leaves the tasks unchanged.
 
+For example, increasing the verifier timeout for `fix-git` in `dataset.toml` changes that task's
+`digest` and the `dataset_digest`. All 89 task folders stay the same, so their `folder_digest` values
+stay the same too. The index covers image references in task files. To reproduce the container,
+also record the image digest resolved by the build or the run.
+
 The unit tests verify saved indexes against task folders and templates in the checkout. For externally
 stored tasks, pull or generate the inputs and run `--check` where the files are available.
 
@@ -71,6 +76,9 @@ The dataset digest covers the bytes of `dataset.toml`, including comments and li
 Gym compares the selected tasks' digests and any taskset version recorded on both sides. It accepts older
 caches without a version. A run that started with folder IDs keeps those IDs when resumed, including on
 the remaining tasks. Start a fresh run to switch to Harbor names or a different taskset version.
+Earlier runs could include an empty override in a task's digest because another task had an override.
+On resume, NeMo Gym verifies that earlier digest against the current files and preserves it for the run.
+A fresh run uses the folder digest when no settings or shared verifier apply.
 Select one task with `--only-tasks` on the dataset to retain the full dataset identity.
 
 ## Pulled datasets

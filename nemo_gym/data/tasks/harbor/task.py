@@ -15,6 +15,7 @@ from typing import Any
 
 from nemo_gym.data.tasks.harbor.dataset_config import (
     GymDatasetConfig,
+    GymDatasetDefaults,
     GymTaskOverride,
     apply_dataset_config,
     read_dataset_config,
@@ -151,7 +152,7 @@ class HarborTask:
     (:func:`~nemo_gym.data.tasks.harbor.digest.content_hash`, what ``manifest.toml`` records per task and
     a fetch verifies); ``digest`` is the one rows carry and the server checks, that hash plus the
     ``dataset.toml`` settings applied to the task (:func:`task_digest`), equal to ``folder_digest``
-    when the dataset has no ``[gym]`` table. ``image`` is the prebuilt image when the task
+    when no settings or shared verifier apply. ``image`` is the prebuilt image when the task
     declares one, else the base image of a pull-mode or overlay-mode Dockerfile pinned to
     the digest its recorded configuration was read at (the multi-arch index behind the
     written tag, see :mod:`nemo_gym.data.tasks.harbor.image_configs`; the written reference
@@ -275,6 +276,16 @@ class HarborTask:
     python_verifier: Path | None = None
     # Harbor's seed trajectory, relative to the task folder, when the task ships one (see the class docstring).
     seed_trajectory: Path | None = None
+
+    def matches_digest(self, expected: str) -> bool:
+        """Check a saved digest against the current task, including rows written with an empty override."""
+        if self.digest == expected:
+            return True
+        # Earlier runs hashed default settings even for an unaffected task when a sibling had an override.
+        # Only a task whose folder fully determines its digest can match that representation.
+        return self.digest == self.folder_digest and expected == _configured_task_digest(
+            self.folder_digest, GymDatasetDefaults(), GymTaskOverride()
+        )
 
     @property
     def needs_sandbox(self) -> bool:
@@ -836,24 +847,34 @@ def effective_task_digest(
 def task_digest(
     folder_digest: str, dataset: GymDatasetConfig, task_id: str, *, shared_verifier_digest: str | None = None
 ) -> str:
-    """The digest a task is materialized and served under: its folder's content hash plus the dataset slice applied to it.
+    """Hash only the settings applied to this task, using its folder name to find overrides.
 
-    ``dataset.toml``'s ``[gym]`` table can change the effective task without touching the folder, so the
-    defaults and the task's own override are folded in whenever the table shapes tasks
-    (:attr:`GymDatasetConfig.shapes_tasks`). A dataset whose table shapes none, because it has no table or
-    declares only identity, run and catalog keys (``license``, ``type``, ``allowed_agents``, ``domain``,
-    ``verified``, ``[gym.defaults].num_repeats``), keeps the plain folder hash, which is also what the
-    package store checks: none of those keys says what the task is, so none enters its digest.
-    ``shared_verifier_digest`` is the digest of the dataset root's ``verifier.py`` when it grades the task:
-    grading code outside the folder is part of the task's identity too.
+    A task with no adjustments keeps the folder digest verified by the package store, even if
+    another task has an override. A shared verifier contributes only when it grades this task.
     """
-    if not dataset.shapes_tasks and shared_verifier_digest is None:
+    override = dataset.tasks.get(task_id)
+    if (
+        shared_verifier_digest is None
+        and not dataset.defaults.scales_tasks
+        and (override is None or override == GymTaskOverride())
+    ):
         return folder_digest
-    # `num_repeats` is how often a run plays the task, not what the task is: left out of the slice too, so a
-    # shaping table with a repeat count hashes the same as one without.
+    return _configured_task_digest(
+        folder_digest, dataset.defaults, override or GymTaskOverride(), shared_verifier_digest=shared_verifier_digest
+    )
+
+
+def _configured_task_digest(
+    folder_digest: str,
+    defaults: GymDatasetDefaults,
+    override: GymTaskOverride,
+    *,
+    shared_verifier_digest: str | None = None,
+) -> str:
+    # The repeat count belongs to a run. Keep the serialized settings stable for existing rows.
     applied: dict[str, Any] = {
-        "defaults": dataset.defaults.model_dump(mode="json", exclude={"num_repeats"}),
-        "task": (dataset.tasks.get(task_id) or GymTaskOverride()).model_dump(mode="json"),
+        "defaults": defaults.model_dump(mode="json", exclude={"num_repeats"}),
+        "task": override.model_dump(mode="json"),
     }
     if shared_verifier_digest is not None:
         applied[VERIFIER_FILE] = shared_verifier_digest

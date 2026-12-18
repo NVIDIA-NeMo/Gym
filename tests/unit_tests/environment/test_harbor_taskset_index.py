@@ -116,6 +116,35 @@ def test_prepared_rows_match_the_full_version(example: str, tmp_path: Path) -> N
         _check_checkout_indexes(tmp_path)
 
 
+def test_first_override_and_its_removal_only_change_the_target_task(dataset: Path, tmp_path: Path) -> None:
+    before = tmp_path / "before.json"
+    index_taskset(dataset, before)
+    original = json.loads(before.read_text())
+
+    config = dataset / "dataset.toml"
+    config.write_text('[gym.tasks."hello".verifier]\ntimeout_sec = 30\n')
+    _catalog(dataset, "2.0.1")
+    after = tmp_path / "after.json"
+    index_taskset(dataset, after)
+    edited = json.loads(after.read_text())
+    assert edited["dataset_digest"] != original["dataset_digest"]
+    previous = {row["folder"]: row for row in original["tasks"]}
+    current = {row["folder"]: row for row in edited["tasks"]}
+    assert current["goodbye"] == previous["goodbye"]
+    assert current["hello"]["folder_digest"] == previous["hello"]["folder_digest"]
+    assert current["hello"]["digest"] != previous["hello"]["digest"]
+
+    prepared = prepare_target(str(dataset), output_root=tmp_path / "results")
+    assert {task.task_id: task.digest for task in prepared.tasks} == {
+        row["task_id"]: row["digest"] for row in edited["tasks"]
+    }
+    config.unlink()
+    _catalog(dataset, "2.0.2")
+    restored = tmp_path / "restored.json"
+    index_taskset(dataset, restored)
+    assert json.loads(restored.read_text())["tasks"] == original["tasks"]
+
+
 def test_index_after_removing_a_prepared_local_task(dataset: Path, tmp_path: Path) -> None:
     prepare_target(str(dataset), output_root=tmp_path / "results")
     record = dataset / "manifest.toml"

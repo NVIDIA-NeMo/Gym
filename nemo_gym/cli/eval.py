@@ -122,6 +122,7 @@ from nemo_gym.data.tasks.harbor.registry import (
 )
 from nemo_gym.data.tasks.harbor.run_summary import NO_REFERENCE_SOLUTION, output_signatures, write_run_summary
 from nemo_gym.data.tasks.harbor.validation_report import (
+    _task_digests,
     _validation_key,
     _validation_rows,
     resume_differences,
@@ -1560,7 +1561,7 @@ def run_target(args: argparse.Namespace, overrides: list[str], *, benchmark: Har
     if cache is not None:
         # Check the selection and digests before replacing the saved run's rows and metrics.
         expected = _validation_rows(cache)
-        selected = _resume_task_ids(prepared, expected)
+        selected = _resume_tasks(prepared, expected)
         candidates = _resume_candidates(selected, collection)
         conflict = _resume_conflict(cache, candidates, cached=expected)
         if conflict:
@@ -1614,25 +1615,30 @@ def _cached_task_data(cached: list[dict[str, object]]) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def _resume_task_ids(prepared: PreparedTaskset, cached: list[dict[str, object]]) -> PreparedTaskset:
-    """Resume a folder-keyed run with its original IDs in both rows and server config.
-
-    Only the actual folders in this selection qualify. The regular checks still compare the taskset,
-    selection, digests and version before dispatch.
-    """
+def _resume_tasks(prepared: PreparedTaskset, cached: list[dict[str, object]]) -> PreparedTaskset:
+    """Preserve saved folder IDs and verified digests in both the rows and the server mapping."""
     from nemo_gym.data.tasks.harbor.digest import TASKSET_VERSION_KEY
 
     data = _cached_task_data(cached)
-    if data is None or prepared.taskset_version is None:
+    if data is None:
         return prepared
-    saved = {_validation_key(row)[1] for row in cached}
-    if not saved <= {task.path.name for task in prepared.tasks}:
-        return prepared
-    # A limit can leave only unnamed tasks in the cache. A run from before registration still used
-    # folders for the entire server mapping, including tasks beyond the limit.
-    if data.get(TASKSET_VERSION_KEY) and saved <= {task.task_id for task in prepared.tasks}:
-        return prepared
-    return replace(prepared, tasks=[replace(task, task_id=task.path.name) for task in prepared.tasks])
+    saved = _task_digests(cached, lambda row: _validation_key(row)[1])
+    # A limit can leave only unnamed tasks in the cache. Before registration the entire mapping
+    # used folder names, including tasks beyond the limit.
+    use_folders = (
+        prepared.taskset_version is not None
+        and saved.keys() <= {task.path.name for task in prepared.tasks}
+        and (not data.get(TASKSET_VERSION_KEY) or not saved.keys() <= {task.task_id for task in prepared.tasks})
+    )
+    tasks = []
+    for task in prepared.tasks:
+        task_id = task.path.name if use_folders else task.task_id
+        digest = saved.get(task_id)
+        # Leave mismatches in place for the selection, digest and version checks before dispatch.
+        if isinstance(digest, str) and digest != task.digest and task.matches_digest(digest):
+            task = replace(task, digest=digest)
+        tasks.append(replace(task, task_id=task_id) if use_folders else task)
+    return prepared if tasks == prepared.tasks else replace(prepared, tasks=tasks)
 
 
 def _resume_candidates(prepared: PreparedTaskset, collection: "RolloutCollectionConfig") -> list[dict[str, Any]]:
@@ -2073,7 +2079,7 @@ def validate_target(
         if cache is not None:
             # Reject a stale selection or digest so a saved reward cannot validate a changed solution.
             cached_rows = _validation_rows(cache)
-            selected = _resume_task_ids(prepared, cached_rows)
+            selected = _resume_tasks(prepared, cached_rows)
             candidates = _resume_candidates(selected, collection)
             detail = resume_differences(cached_rows, candidates, validation=True)
             if detail:

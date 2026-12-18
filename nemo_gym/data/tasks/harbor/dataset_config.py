@@ -58,6 +58,11 @@ class GymDatasetDefaults(BaseModel):
     # `+num_repeats=` on the command line replaces it. A run fact, not a task fact: it never enters a task's digest.
     num_repeats: int = Field(default=1, ge=1, strict=True)
 
+    @property
+    def scales_tasks(self) -> bool:
+        """Whether any multiplier changes task limits or resources."""
+        return bool(self.model_dump(exclude_defaults=True, exclude={"num_repeats"}))
+
 
 class GymTaskOverride(BaseModel):
     """``[gym.tasks."<task_id>"]``: per-task overrides, written with Harbor's own fields.
@@ -171,16 +176,14 @@ class GymDatasetConfig(BaseModel):
     @property
     def shapes_tasks(self) -> bool:
         """Whether any setting changes the effective ``task.toml`` (identity and run fields never do)."""
-        return bool(self.tasks) or self.defaults.model_dump(
-            exclude={"num_repeats"}
-        ) != GymDatasetDefaults().model_dump(exclude={"num_repeats"})
+        return bool(self.tasks) or self.defaults.scales_tasks
 
     @property
     def is_empty(self) -> bool:
         """Whether the ``[gym]`` table says nothing at all: every key at its default.
 
-        What a scaffolded ``dataset.toml`` reads as (its keys are comments). Nothing branches on it: a task's
-        digest folds the table in by :attr:`shapes_tasks`, and the entry and run defaults read each key.
+        A scaffolded ``dataset.toml`` has only comments. Each task's digest includes the settings
+        that apply to that task, while the entry and run defaults read their own keys.
         """
         return (
             not self.shapes_tasks

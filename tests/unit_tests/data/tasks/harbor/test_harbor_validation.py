@@ -12,6 +12,8 @@ import yaml
 import nemo_gym.cli.main as main_module
 import nemo_gym.config.global_config as global_config
 import nemo_gym.server_runtime.supervisor.server_supervisor
+from nemo_gym.data.tasks.harbor.dataset_config import GymDatasetDefaults
+from nemo_gym.data.tasks.harbor.digest import content_hash
 from nemo_gym.data.tasks.harbor.prepare import build_run, prepare_target, resolve_agent
 from nemo_gym.data.tasks.harbor.validation_report import summarize_validation
 from nemo_gym.utils.path_utils import failures_path_for, materialized_path_for
@@ -830,6 +832,34 @@ def eval_resume(tmp_path, monkeypatch, oracle_collection):
         main_module.main()
 
     return invoke
+
+
+def test_eval_resumes_empty_override_digest_but_rejects_a_real_change(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, oracle_collection, eval_resume
+) -> None:
+    config = tmp_path / "ds/dataset.toml"
+    config.write_text("[gym.tasks.b.verifier]\ntimeout_sec = 30\n")
+    output = tmp_path / "results/harbor/ds/rollouts.jsonl"
+    # Reproduce the previous materialization, including the collector's saved input checks.
+    with monkeypatch.context() as patch:
+        patch.setattr(GymDatasetDefaults, "scales_tasks", property(lambda _: True))
+        eval_resume()
+    saved = oracle_collection.dispatched[0]["task_input"]["task_data"]["_ng_digest"]
+    assert saved != content_hash(tmp_path / "ds/a")
+    output.write_bytes(b"")
+
+    eval_resume()
+    assert len(oracle_collection.dispatched) == 2
+    assert oracle_collection.dispatched[-1]["task_input"]["task_data"]["_ng_digest"] == saved
+    run_config = yaml.safe_load((output.parent / "run_config_hermes_agent.yaml").read_text())
+    server = run_config["environment_server_routes"]["ds"]
+    assert run_config[server]["environment_servers"]["harbor"]["tasksets"]["ds"]["tasks"] == {"a": saved}
+
+    config.write_text("[gym.tasks.a.verifier]\ntimeout_sec = 30\n")
+    with pytest.raises(SystemExit) as exc:
+        eval_resume()
+    assert exc.value.code == 2 and "changed digest" in capsys.readouterr().err
+    assert len(oracle_collection.dispatched) == 2
 
 
 def test_eval_rejected_version_leaves_run_files_unchanged(tmp_path, capsys, oracle_collection, eval_resume):
