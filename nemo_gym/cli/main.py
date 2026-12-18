@@ -1190,6 +1190,23 @@ def _dataset_init(args: argparse.Namespace, overrides: list[str]) -> None:
     print(f"      gym eval run {quoted} --agent <harness> --model-type openai_model --model <model> --model-url <url>")
 
 
+def _register_dataset_index(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("folder", type=Path, help="Taskset folder containing taskset.yaml.")
+    parser.add_argument("--output", type=Path, required=True, help="Release index file outside the taskset.")
+    parser.add_argument("--check", action="store_true", help="Verify the saved index instead of writing it.")
+
+
+def _dataset_index(args: argparse.Namespace, overrides: list[str]) -> None:
+    from nemo_gym.environment.taskset_index import index_taskset
+
+    _reject_overrides(args, overrides, "gym dataset index")
+    try:
+        index_taskset(args.folder, args.output, check=args.check)
+    except (OSError, ValueError) as error:
+        args._parser.error(str(error))
+    print(f"{'Verified' if args.check else 'Wrote'} {args.output}")
+
+
 def _register_taskset(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("folder", type=Path, help="Folder containing the taskset.")
     parser.add_argument("--from-manifest", type=Path, help="Create taskset.yaml from this environment manifest.")
@@ -1443,6 +1460,11 @@ COMMANDS = {
                 )
             ),
         ),
+    ),
+    "dataset index": Command(
+        target=_dataset_index,
+        summary="Record or verify task IDs, versions and checksums for a complete taskset release.",
+        flags=(Flag(register=_register_dataset_index),),
     ),
     "dataset manifest": Command(
         target=_dataset_manifest,

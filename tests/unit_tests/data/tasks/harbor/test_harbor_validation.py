@@ -458,6 +458,23 @@ def oracle_collection(monkeypatch, validation_cli):
     return collection
 
 
+def test_validate_preserves_release_and_refuses_to_resume_another_version(tmp_path, capsys, oracle_collection):
+    write_task(tmp_path / "ds" / "a")
+    catalog = tmp_path / "ds/taskset.yaml"
+    catalog.write_text("name: demo/tasks\nversion: v1\n")
+    oracle_collection.invoke()
+    rollouts = tmp_path / "results/harbor/validation/ds/rollouts.jsonl"
+    result = json.loads(rollouts.read_text())
+    assert result["_ng_taskset_id"] == "demo/tasks" and result["_ng_taskset_version"] == "v1"
+    oracle_collection.invoke()
+    assert len(oracle_collection.dispatched) == 1
+    catalog.write_text("name: demo/tasks\nversion: v2\n")
+    with pytest.raises(SystemExit, match="1"):
+        oracle_collection.invoke()
+    assert "Cannot resume Harbor validation" in capsys.readouterr().out
+    assert json.loads(rollouts.read_text()) == result
+
+
 def test_validate_resume_rejects_changed_digest_and_preserves_unchanged_retries(
     tmp_path, monkeypatch, validation_cli, capsys, oracle_collection
 ):

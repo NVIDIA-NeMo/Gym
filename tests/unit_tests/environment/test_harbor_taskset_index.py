@@ -1,0 +1,168 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Release indexing, run provenance and compatibility with unregistered Harbor folders."""
+
+import json
+import shutil
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+from nemo_gym.cli.main import main
+from nemo_gym.data.tasks.harbor import entries
+from nemo_gym.data.tasks.harbor.manifest import Manifest
+from nemo_gym.data.tasks.harbor.prepare import prepare_target, resolve_agent
+from nemo_gym.data.tasks.harbor.run_summary import build_run_summary
+from nemo_gym.environment.taskset_index import index_taskset
+from tests.unit_tests.data.tasks.harbor.test_harbor_tasks import write_task
+
+
+ROOT = Path(__file__).resolve().parents[3]
+
+
+def _catalog(folder: Path, version: str = "2.0.0") -> None:
+    fields = yaml.safe_load((ROOT / "environments/harbor/terminal_bench_2_1/taskset.yaml").read_text())
+    fields.update(name="examples/greetings", version=version, licensing="Apache-2.0")
+    (folder / "taskset.yaml").write_text(yaml.safe_dump(fields))
+
+
+@pytest.fixture
+def dataset(tmp_path: Path) -> Path:
+    folder = shutil.copytree(ROOT / "environments/hello_dataset", tmp_path / "greetings")
+    _catalog(folder)
+    return folder
+
+
+def test_index_roundtrip_and_verifier_change(dataset: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    output = tmp_path / "release.json"
+    command = ["gym", "dataset", "index", str(dataset), "--output", str(output)]
+    monkeypatch.setattr(sys, "argv", command)
+    main()
+    saved = output.read_bytes()
+    first = json.loads(saved)
+    assert first["taskset_id"] == "examples/greetings"
+    assert first["taskset_version"] == "2.0.0"
+    assert [(row["task_id"], row["gym_task_id"], row["task_version"]) for row in first["tasks"]] == [
+        ("nemo-gym/hello-dataset-goodbye", "goodbye", "1.0.0"),
+        ("nemo-gym/hello-dataset-hello", "hello", "1.0.0"),
+    ]
+    with pytest.raises(SystemExit, match="2"):
+        main()
+    monkeypatch.setattr(sys, "argv", [*command, "--check"])
+    main()
+    moved = dataset.rename(tmp_path / "moved")
+    index_taskset(moved, output, check=True)
+    (moved / "hello/tests/test.sh").write_text("exit 1\n")
+    with pytest.raises(ValueError, match="differs"):
+        index_taskset(moved, output, check=True)
+    assert output.read_bytes() == saved
+    _catalog(moved, "2.0.1")
+    updated = tmp_path / "updated.json"
+    index_taskset(moved, updated)
+    second = json.loads(updated.read_text())
+    assert second["taskset_version"] == "2.0.1"
+    assert second["dataset_digest"] != first["dataset_digest"]
+    assert first["tasks"][0] == second["tasks"][0]
+    assert first["tasks"][1]["digest"] != second["tasks"][1]["digest"]
+
+
+@pytest.mark.parametrize("example", ["hello_dataset", "hello_parameterized_tasks"])
+def test_prepared_rows_match_the_full_release(example: str, tmp_path: Path) -> None:
+    folder = shutil.copytree(ROOT / "environments" / example, tmp_path / "local")
+    _catalog(folder)
+    output = tmp_path / "index.json"
+    index_taskset(folder, output)
+    index = json.loads(output.read_text())
+    tasks = {task["gym_task_id"]: task for task in index["tasks"]}
+    assert len(tasks) == 2
+    if example == "hello_parameterized_tasks":
+        assert index["harbor_dataset"] == {"name": "nemo-gym/hello-parameterized-tasks", "version": "1.0.0"}
+        assert tasks["addition"]["task_id"] == "addition"
+        assert tasks["addition"]["task_version"] == "sha256:" + tasks["addition"]["digest"]
+    prepared = prepare_target(str(folder), output_root=tmp_path / "results", only=[next(iter(tasks))])
+    [row] = [json.loads(line) for line in prepared.rows_path.read_text().splitlines()]
+    assert row["task_id"] == {"taskset": "local", "task_id": next(iter(tasks))}
+    data = row["task_input"]["task_data"]
+    assert data["_ng_taskset_id"] == index["taskset_id"] == "examples/greetings"
+    assert data["_ng_taskset_version"] == index["taskset_version"] == "2.0.0"
+    assert data["_ng_dataset_digest"] == index["dataset_digest"]
+    assert data["_ng_digest"] == tasks[row["task_id"]["task_id"]]["digest"]
+    summary = build_run_summary(
+        prepared.output_dir / "rollouts.jsonl",
+        command="gym eval run",
+        target=str(folder),
+        prepared=prepared,
+        agent=resolve_agent("hermes_agent"),
+        run_config=None,
+        expected=None,
+    )
+    assert summary["taskset"] == "local"
+    assert summary["taskset_id"] == index["taskset_id"]
+    assert summary["taskset_version"] == index["taskset_version"]
+
+
+def test_shared_verifier_digest_matches_rows(dataset: Path, tmp_path: Path) -> None:
+    shutil.rmtree(dataset / "hello/tests")
+    (dataset / "verifier.py").write_text("def verify():\n    return 1.0\n")
+    output = tmp_path / "release.json"
+    index_taskset(dataset, output)
+    index = json.loads(output.read_text())
+    prepared = prepare_target(str(dataset), output_root=tmp_path / "results")
+    assert {task.task_id: task.digest for task in prepared.tasks} == {
+        row["gym_task_id"]: row["digest"] for row in index["tasks"]
+    }
+    goodbye, hello = index["tasks"]
+    assert hello["digest"] != hello["folder_digest"]
+    assert goodbye["digest"] == goodbye["folder_digest"]
+
+
+def test_pulled_data_uses_entry_metadata_and_checks_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    folder = tmp_path / "environments/harbor/example"
+    folder.mkdir(parents=True)
+    monkeypatch.setattr(entries, "_roots", lambda: [tmp_path])
+    monkeypatch.setenv("NEMO_GYM_DATASETS_DIR", str(tmp_path / "pulls"))
+    source = "harbor:org/demo@v1"
+    (folder / "dataset.toml").write_text(f'[gym]\nsource = "{source}"\n')
+    _catalog(folder)
+    destination = entries.prepare_destination(entries.find_entry("example"))
+    write_task(destination / "hello")
+    output = tmp_path / "release.json"
+    with pytest.raises(ValueError, match="no fetch record"):
+        index_taskset(folder, output)
+    with pytest.raises(ValueError, match="no fetch record"):
+        prepare_target(str(destination), output_root=tmp_path / "results")
+    Manifest.build(destination, source="harbor-package-store", ref=source).write(destination)
+    index_taskset(folder, output)
+    index = json.loads(output.read_text())
+    assert index["source"] == source
+    prepared = prepare_target("example", output_root=tmp_path / "results")
+    assert prepared.folder == destination
+    assert prepared.release.name == index["taskset_id"]
+    assert prepared.dataset_digest == index["dataset_digest"]
+    (destination / "hello/instruction.md").write_text("edited")
+    with pytest.raises(ValueError, match="hello"):
+        index_taskset(folder, output, check=True)
+
+
+def test_index_rejects_ambiguous_tasks_or_output_inside_inputs(dataset: Path, tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="outside"):
+        index_taskset(dataset, dataset / "hello/release.json")
+    shutil.copyfile(dataset / "hello/task.toml", dataset / "goodbye/task.toml")
+    output = tmp_path / "release.json"
+    with pytest.raises(ValueError, match="duplicate Harbor task ID"):
+        index_taskset(dataset, output)
+    assert not output.exists()
+
+
+def test_plain_folder_has_no_release_and_invalid_release_is_refused(dataset: Path, tmp_path: Path) -> None:
+    path = dataset / "taskset.yaml"
+    path.unlink()
+    prepared = prepare_target(str(dataset), output_root=tmp_path / "results")
+    assert prepared.release is None
+    for line in prepared.rows_path.read_text().splitlines():
+        assert not {"_ng_taskset_id", "_ng_taskset_version"} & json.loads(line)["task_input"]["task_data"].keys()
+    path.write_text("name: demo\nversion: one\nversion: two\n")
+    with pytest.raises(ValueError, match="duplicate field"):
+        prepare_target(str(dataset), output_root=tmp_path / "results")

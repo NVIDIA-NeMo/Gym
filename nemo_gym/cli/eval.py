@@ -1931,7 +1931,7 @@ def _resume_conflict(materialized: Path, expected: list[dict[str, object]]) -> s
         if part
     )
     return (
-        f"Cannot resume from {materialized}: the task selection or task digests differ from the cached run "
+        f"Cannot resume from {materialized}: the release, task selection or task digests differ from the cached run "
         f"({detail}). Rerun with the same --only-tasks/--exclude-tasks, or pass +resume_from_cache=false to "
         f"start over, or a new +output_jsonl_fpath to keep the old results"
     )
@@ -1995,6 +1995,7 @@ def validate_target(
         prepared.rows_path,
         dataset_digest=prepared.dataset_digest,
         task_source=prepared.task_source,
+        release=prepared.release,
     )
     rollouts = prepared.output_dir / "rollouts.jsonl"
     expected = []
@@ -2020,7 +2021,7 @@ def validate_target(
             if cached_digests != _task_digests(expected, _validation_key):
                 raise ConfigError(
                     f"Cannot resume Harbor validation from {cache}: "
-                    "the selected tasks or task digests have changed. Use +resume_from_cache=false "
+                    "the release, selected tasks or task digests have changed. Use +resume_from_cache=false "
                     "to validate the current tasks, or choose a new +output_jsonl_fpath to keep the old results."
                 )
             # Only the oracle agent stamps `response.metadata.oracle`. Cached results without it were written by

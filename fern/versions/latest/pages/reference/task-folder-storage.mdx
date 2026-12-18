@@ -25,6 +25,37 @@ An optional `[gym] name` in `dataset.toml` sets the dataset identity in generate
 `name = "terminal_bench_4_1"` in `environments/harbor/terminal_bench_4/dataset.toml`. It changes no task routing,
 output directory or executable task digest. Without it, the existing folder-based labels apply.
 
+## Taskset releases
+
+A taskset owner can record exactly which tasks a release contains. For example, after pulling Terminal-Bench 2.1,
+save the index beside the release artifacts. Use `--check` on another checkout after pulling the tasks there.
+
+```bash
+gym dataset pull terminal_bench_2_1
+gym dataset index environments/harbor/terminal_bench_2_1 --output tb-2.1.0.json
+gym dataset index environments/harbor/terminal_bench_2_1 --output tb-2.1.0.json --check
+```
+
+The index covers every task, including those you leave out of a run. It records the taskset name and version
+from `taskset.yaml`, the dataset digest and the upstream reference when available. Keep the input files or a
+retrievable snapshot alongside the index so you can restore the release. The index contains no task files.
+
+| To find | Look for |
+| --- | --- |
+| The release a result came from | Match `_ng_taskset_id`, `_ng_taskset_version` and `_ng_dataset_digest` to the index. |
+| The task an earlier Gym run used | Match the task's folder name or template row ID to `gym_task_id`. The index also records Harbor's `[task].name` as `task_id`, falling back to the folder name. |
+| A change to a task | Compare `digest` with the result's `_ng_digest`. This includes applicable dataset settings and a shared verifier. `folder_digest` covers only the task files. |
+| The upstream version | `task_version` uses `[task].version` when supplied and the task digest otherwise. `harbor_dataset` records the upstream dataset name and version when supplied. |
+
+Use a fresh taskset version and save a new index when the inputs change. For example, fixing a shared verifier
+can change what Gym grades even when the upstream Harbor dataset version stays the same. The saved index
+lets you detect that change with `--check`. A run records its local inputs without requiring a saved index.
+
+A run targeting an entry or dataset with `taskset.yaml` also records `taskset_id` and `taskset_version` in its
+summary. A different release requires a fresh run. The folder still determines routing and output paths.
+For one task from a release, target the dataset with `--only-tasks` so the run keeps the full dataset digest.
+A standalone task path has its own digest.
+
 ## Pulled datasets
 
 Pulled datasets live in the **datasets folder**: `environments/harbor/` in the Gym checkout, or under the working

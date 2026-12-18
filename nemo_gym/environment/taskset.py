@@ -5,7 +5,7 @@
 import re
 import tomllib
 from pathlib import Path
-from typing import Annotated, Literal, Self
+from typing import Literal, Self
 
 import yaml
 from pydantic import Field, ValidationError, model_validator
@@ -13,6 +13,7 @@ from pydantic import Field, ValidationError, model_validator
 from nemo_gym.data.tasks.harbor.dataset_config import DATASET_FILE, TASKSET_FILE, read_dataset_config
 from nemo_gym.data.tasks.harbor.hub import HubRef
 from nemo_gym.data.tasks.harbor.parameterized import is_harbor_name, is_template_folder
+from nemo_gym.data.tasks.harbor.release import TasksetRelease
 from nemo_gym.data.tasks.harbor.task import iter_task_folders
 from nemo_gym.environment.manifest import (
     CatalogManifest,
@@ -26,14 +27,9 @@ from nemo_gym.environment.manifest import (
 )
 
 
-_SEGMENT = r"[a-zA-Z0-9][a-zA-Z0-9._-]*"
-
-
-class TasksetManifest(CatalogManifest):
+class TasksetManifest(TasksetRelease, CatalogManifest):
     """One release of a named taskset, independent of its checkout, agent and deployment."""
 
-    name: Annotated[NonEmptyString, Field(pattern=rf"^{_SEGMENT}(/{_SEGMENT})*$")]
-    version: Annotated[NonEmptyString, Field(pattern=rf"^{_SEGMENT}$")]
     kind: Literal["environment", "benchmark"]
     description: NonEmptyString
     maintainers: list[GitHubLogin] = Field(min_length=1)
@@ -48,8 +44,6 @@ class TasksetManifest(CatalogManifest):
 
     @model_validator(mode="after")
     def check_selection(self) -> Self:
-        if self.version.lower() == "latest":
-            raise ValueError("Give the taskset a fixed release version")
         if self.requirements.gpu is None or self.requirements.network is None:
             raise ValueError("Specify requirements.gpu and requirements.network, or use unknown")
         if self.intended_use != "training" and self.primary_metric is None:
@@ -93,27 +87,13 @@ def _check_source(folder: Path, manifest: TasksetManifest) -> None:
         raise ValueError("Include the task folders, pin [gym].source, or supply source_revision for generated tasks")
 
 
-def _read_fields(path: Path) -> object:
-    # PyYAML otherwise keeps the last value, silently changing an access label or release.
-    text = path.read_text(encoding="utf-8")
-    node = yaml.compose(text, Loader=yaml.SafeLoader)
-    if isinstance(node, yaml.MappingNode):
-        keys: set[str] = set()
-        for key, _ in node.value:
-            if not isinstance(key, yaml.ScalarNode) or key.tag != "tag:yaml.org,2002:str" or key.value in keys:
-                raise ValueError(f"Invalid or duplicate field on line {key.start_mark.line + 1}")
-            keys.add(key.value)
-    return yaml.safe_load(text)
-
-
 def read_taskset(folder: Path) -> TasksetManifest:
     """Read and validate a taskset entry without preparing its tasks."""
-    path = folder / TASKSET_FILE
+    manifest = TasksetManifest.read(folder)
     try:
-        manifest = TasksetManifest.model_validate(_read_fields(path))
         _check_source(folder, manifest)
-    except (ValueError, yaml.YAMLError) as error:
-        raise ValueError(f"{path}: {error}") from error
+    except ValueError as error:
+        raise ValueError(f"{folder / TASKSET_FILE}: {error}") from error
     return manifest
 
 

@@ -496,6 +496,11 @@ def build_run_summary(
         "command": command,
         "target": target,
         "taskset": prepared.taskset,
+        **(
+            {"taskset_id": prepared.release.name, "taskset_version": prepared.release.version}
+            if prepared.release is not None
+            else {}
+        ),
         "agent": {"instance": agent.instance_name, "implementation": agent.impl_name},
         "dataset": {
             "folder": str(Path(prepared.folder).resolve()),

@@ -17,7 +17,8 @@ from pathlib import Path
 from typing import Any
 
 from nemo_gym.config.config_types import ConfigError
-from nemo_gym.data.tasks.harbor.digest import DIGEST_KEY
+from nemo_gym.data.tasks.harbor.digest import DATASET_DIGEST_KEY, DIGEST_KEY
+from nemo_gym.data.tasks.harbor.release import TASKSET_ID_KEY, TASKSET_VERSION_KEY
 from nemo_gym.utils.path_utils import failures_path_for
 
 
@@ -161,5 +162,17 @@ def summarize_validation(
 
 
 def _task_digests(rows: list[dict[str, object]], key: Any) -> dict[Any, object]:
-    """``key(row) -> task digest`` for materialized rows; shared by the eval and validation resume checks."""
-    return {key(row): _dig(row, "task_input", "task_data", DIGEST_KEY) for row in rows}
+    """Compare task content on resume, including the full release identity for catalog entries."""
+    identities = {}
+    for row in rows:
+        data = _dig(row, "task_input", "task_data")
+        digest = _dig(data, DIGEST_KEY)
+        if _dig(data, TASKSET_ID_KEY) is not None:
+            digest = (
+                digest,
+                _dig(data, TASKSET_ID_KEY),
+                _dig(data, TASKSET_VERSION_KEY),
+                _dig(data, DATASET_DIGEST_KEY),
+            )
+        identities[key(row)] = digest
+    return identities

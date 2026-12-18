@@ -758,13 +758,7 @@ def load_task(path: Path, *, root: Path | None = None, image_configs: Mapping[st
         folder_digest = content_hash(path)
     except (OSError, ValueError) as exc:
         raise HarborTaskError(f"{path}: {exc}") from exc
-    # A dataset-level verifier grades the task from outside its folder, so its content enters the task's digest.
-    shared_verifier = python_verifier if python_verifier is not None and python_verifier.parent == root else None
-    try:
-        verifier_digest = hashlib.sha256(shared_verifier.read_bytes()).hexdigest() if shared_verifier else None
-    except OSError as exc:
-        raise HarborTaskError(f"{shared_verifier}: {exc}") from exc
-    digest = task_digest(folder_digest, dataset, path.name, shared_verifier_digest=verifier_digest)
+    digest = effective_task_digest(path, folder_digest, dataset, root=root, python_verifier=python_verifier)
     task_data = read_task_fields(path)
 
     return HarborTask(
@@ -796,6 +790,19 @@ def load_task(path: Path, *, root: Path | None = None, image_configs: Mapping[st
         python_verifier=python_verifier,
         seed_trajectory=seed_trajectory,
     )
+
+
+def effective_task_digest(
+    path: Path, folder_digest: str, dataset: GymDatasetConfig, *, root: Path, python_verifier: Path | None
+) -> str:
+    """Compute a row's digest from the same inputs during loading and offline indexing."""
+    # A dataset-level verifier grades the task from outside its folder, so its content enters the task's digest.
+    shared_verifier = python_verifier if python_verifier is not None and python_verifier.parent == root else None
+    try:
+        verifier_digest = hashlib.sha256(shared_verifier.read_bytes()).hexdigest() if shared_verifier else None
+    except OSError as exc:
+        raise HarborTaskError(f"{shared_verifier}: {exc}") from exc
+    return task_digest(folder_digest, dataset, path.name, shared_verifier_digest=verifier_digest)
 
 
 def task_digest(

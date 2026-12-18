@@ -43,7 +43,7 @@ from nemo_gym.data.tasks.harbor.build_plan import (
     DEFAULT_PLATFORM,
 )
 from nemo_gym.data.tasks.harbor.compose_overlay import HarborComposeOverlay
-from nemo_gym.data.tasks.harbor.dataset_config import DATASET_FILE, GymDatasetConfig, read_dataset_config
+from nemo_gym.data.tasks.harbor.dataset_config import DATASET_FILE, TASKSET_FILE, GymDatasetConfig, read_dataset_config
 from nemo_gym.data.tasks.harbor.entries import (
     DatasetEntry,
     PullPlan,
@@ -96,6 +96,7 @@ from nemo_gym.data.tasks.harbor.registry import (
     RegistryClient,
     platform_pair,
 )
+from nemo_gym.data.tasks.harbor.release import TasksetRelease
 from nemo_gym.data.tasks.harbor.task import HarborTask, discover_tasks, is_task_folder, iter_task_folders
 from nemo_gym.data.tasks.harbor.task_data import check_task_folders, check_tasks, load_task_data_schema
 from nemo_gym.sandbox.compose_fields import DEFAULT_PLATFORM
@@ -183,6 +184,7 @@ class PreparedTaskset:
     # Where the dataset came from (``manifest.toml``'s ``[dataset].source``: ``harbor-registry``,
     # ``harbor-package-store``, ``git`` or ``local``), for the run summary.
     dataset_source: str | None = None
+    release: TasksetRelease | None = None
 
 
 @dataclass(frozen=True)
@@ -288,6 +290,7 @@ def prepare_target(
     """
     build = build or BuildOptions()
     entry: DatasetEntry | None = None
+    direct_path = False
     if is_hub_ref(target):
         pulled = pull_dataset(target, refresh_registry=refresh_registry)
         print(pulled.fetched_line())
@@ -297,6 +300,7 @@ def prepare_target(
     elif (entry := entry_target(target)) is not None:
         folder = entry_folder(entry)
     else:
+        direct_path = True
         folder = Path(target).expanduser().resolve()
         entry = entry_at(folder)
         if entry is not None:
@@ -307,6 +311,9 @@ def prepare_target(
             # file.
             prepare_destination(entry, create=False)
     taskset = folder.name
+    # Keep routing and output paths local. A moved pull takes its catalog identity from the committed entry.
+    catalog = entry.folder if entry is not None else folder
+    release = TasksetRelease.read(catalog) if (catalog / TASKSET_FILE).is_file() else None
     template = folder if folder.is_dir() and is_template_folder(folder) else None
     if template is not None:
         # A parameterized dataset: the template and its rows become plain task folders under the taskset's output
@@ -323,6 +330,9 @@ def prepare_target(
     # Both refusals come here, where the table is first in hand: before the manifest check, the image records,
     # the builds and the rows file, so a run that cannot happen leaves nothing behind.
     if dataset is not None:
+        # A path bypasses entry_folder. Check its pull before labeling the local files with a release.
+        if direct_path and release is not None and dataset.source:
+            _check_fetch_record(DatasetEntry(name=catalog.name, folder=catalog, source=dataset.source), folder)
         refuse_example_dataset(dataset)
         if agent is not None and not allow_unsupported_pairing:
             refuse_disallowed_agent(dataset, agent)
@@ -448,7 +458,7 @@ def prepare_target(
     # A template's rows are labelled by the template (the taskset), not by the `rendered` folder they were loaded
     # from, which every parameterized dataset shares: the label is what groups and filters rows and results.
     task_source = dataset.name or (taskset if template is not None else _dataset_label(folder, dataset_root))
-    write_rows(tasks, taskset, rows_path, dataset_digest=identity.digest, task_source=task_source)
+    write_rows(tasks, taskset, rows_path, dataset_digest=identity.digest, task_source=task_source, release=release)
     skipped_note = f", skipped {len(errors)}" if errors else ""
     print(f"Materialized {len(tasks)} task(s) from {folder} into {rows_path}{skipped_note}")
     print(f"Dataset digest {identity.digest} ({identity.source})")
@@ -473,6 +483,7 @@ def prepare_target(
         dataset=dataset or GymDatasetConfig(),
         task_source=task_source,
         dataset_source=identity.source,
+        release=release,
     )
 
 

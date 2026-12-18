@@ -182,5 +182,6 @@ policy. Storage permissions and job controls must enforce it.
 
 Pin a Harbor source in `dataset.toml` with a version or digest. For generated tasks, record the input commit
 or SHA-256 in `source_revision` and the exact preparation command and dependencies in the README. Keep the
-entry usable from a fresh checkout. Compare scores on the same tasks before and after conversion, including
+entry usable from a fresh checkout. Once the tasks are available, [save a release index](/main/reference/task-folder-storage#taskset-releases)
+so another checkout can verify the same inputs. Compare scores on the same tasks before and after conversion, including
 an incorrect answer. Run the validation and smoke checks above before switching users to the converted entry.

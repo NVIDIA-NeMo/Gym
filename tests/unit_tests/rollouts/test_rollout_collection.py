@@ -14505,10 +14505,10 @@ class TestEnvironmentServerRouting:
         with pytest.raises(ValueError, match=r"reserved for rollout collection: \['ng_perf'\]"):
             nemo_gym.rollouts.rollout_collection._episode_record(reply)
 
-    async def test_task_data_provenance_copies_only_the_digest_keys(
+    async def test_task_data_provenance_copies_only_digests_and_release(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A dataset's task_data may not steer the collector: only the two digests reach the record.
+        """A dataset's task_data may not steer the collector: only the digests and release reach the record.
 
         task_data is dataset-controlled (a hub dataset is untrusted) and the collector reads ``_ng_*``
         keys a success record does not carry, so copying every ``_ng_*`` key would let a row send a
@@ -14516,12 +14516,15 @@ class TestEnvironmentServerRouting:
         (``_ng_no_persist``) or relabel its type (``_ng_result_type``).
         """
         from nemo_gym.data.tasks.harbor.digest import DATASET_DIGEST_KEY, DIGEST_KEY
+        from nemo_gym.data.tasks.harbor.release import TASKSET_ID_KEY, TASKSET_VERSION_KEY
 
-        assert PROVENANCE_KEYS == (DIGEST_KEY, DATASET_DIGEST_KEY)
+        assert PROVENANCE_KEYS == (DIGEST_KEY, DATASET_DIGEST_KEY, TASKSET_ID_KEY, TASKSET_VERSION_KEY)
         monkeypatch.setattr(nemo_gym.rollouts.rollout_collection, "get_global_config_dict", lambda: {})
         task_data = {
             NG_DIGEST_KEY: "a" * 64,
             NG_DATASET_DIGEST_KEY: "b" * 64,
+            TASKSET_ID_KEY: "swebench/verified",
+            TASKSET_VERSION_KEY: "1.0.0",
             NG_NO_PERSIST_KEY: True,
             NG_FAILURE_CLASS_KEY: "x",
             NG_RESULT_TYPE_KEY: "spoof",
@@ -14577,6 +14580,7 @@ class TestEnvironmentServerRouting:
         [record] = [orjson.loads(line) for line in output_fpath.read_bytes().splitlines()]
         assert record["reward"] == 1.0
         assert (record[NG_DIGEST_KEY], record[NG_DATASET_DIGEST_KEY]) == ("a" * 64, "b" * 64)
+        assert (record[TASKSET_ID_KEY], record[TASKSET_VERSION_KEY]) == ("swebench/verified", "1.0.0")
         assert not {NG_NO_PERSIST_KEY, NG_FAILURE_CLASS_KEY, NG_RESULT_TYPE_KEY, "_ng_other"} & record.keys()
         failures_fpath = _failures_path_for(output_fpath)
         assert not failures_fpath.exists() or failures_fpath.read_bytes() == b""
