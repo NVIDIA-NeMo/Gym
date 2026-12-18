@@ -37,6 +37,9 @@ officeenv_sandbox_codex_agent:
       # Only on 127.0.0.1, also under an explicit default_host (NeMo RL sets one): no sandbox calls this server.
       host: 127.0.0.1
       timeout: 1800
+      # State the date of the time the row's system prompt states ("It is now <time>;") where Codex states the
+      # sandbox's, as README.md's "What a sandbox still reads of Gym" explains.
+      pin_task_date: true
 
 officeenv_sandbox_codex_environment_server:
   _inherit_from: single_agent_turn_legacy
