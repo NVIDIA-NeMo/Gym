@@ -296,6 +296,7 @@ async def call_judge(
     response_model: Type[ResponseT],
     timeout: ClientTimeout | None = None,
     max_attempts: int = JUDGE_CALL_MAX_ATTEMPTS,
+    transport_single_attempt: bool = False,
 ) -> ResponseT:
     """POST to a judge model server and parse the reply; report failure as a ``judge_failed`` event.
 
@@ -313,6 +314,9 @@ async def call_judge(
     attempt is observed as its own ``judge_failed`` event (one ``operation_id`` per call, the
     attempt in ``attempt_id``, the reply's ``http_status``), so a row a retry scored and a row a
     final failure masked both keep every attempt.
+
+    Set ``transport_single_attempt=True`` to disable transport retries, disconnect resends, and
+    redirects within each judge attempt. Use ``max_attempts=1`` as well when the caller owns retries.
     """
 
     async def _call() -> ResponseT:
@@ -324,6 +328,11 @@ async def call_judge(
             json=json,
             **({"timeout": timeout} if timeout is not None else {}),
             **({"headers": {VERIFIER_INVOCATION_HEADER: invocation_id}} if invocation_id else {}),
+            **(
+                {"_max_num_tries": 1, "_resend_after_disconnect": False, "allow_redirects": False}
+                if transport_single_attempt
+                else {}
+            ),
         )
         await raise_for_status(http_response)
         parsed = response_model.model_validate(await get_response_json(http_response))
