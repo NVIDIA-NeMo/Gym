@@ -30,6 +30,7 @@ from nemo_gym.data.tasks.harbor.models import HarborArtifact, HarborEnvironment,
 
 
 DATASET_FILE = "dataset.toml"
+TASKSET_FILE = "taskset.yaml"
 GYM_TABLE = "gym"
 # Gym's existing dataset splits, plus `benchmark`: evaluates, never enters a training split.
 DatasetSplit = Literal["train", "validation", "example", "benchmark"]

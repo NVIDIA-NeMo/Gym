@@ -143,7 +143,7 @@ For workloads with a verifier fixture, finish the local onboarding checks with `
 
 ## Task-folder benchmarks
 
-A benchmark made of task folders carries its own verifiers and runs on the `harbor` Environment Server, so it needs no Resources Server, `manifest.yaml`, or `gym env` checks (see [Author Task Folders](/main/data/task-folders/harbor-tasks)):
+A benchmark made of task folders carries its own verifiers and runs on the `harbor` Environment Server, so it can run without a resources server, `manifest.yaml`, or `gym env` checks (see [Author Task Folders](/main/data/task-folders/harbor-tasks)):
 
 1. **Place it.** For a dataset on Harbor's package store or registry, commit `environments/harbor/<name>/` with a `README.md`, any deployment YAML overlays, and a `dataset.toml` whose `[gym] source` pins the reference by tag, version, or `sha256:` digest. Git ignores the pulled task folders there. Commit task folders you wrote, with any `dataset.toml`, in their own folder outside `environments/harbor/`, like the `environments/hello_*` examples. Leave out the records validating writes at that folder's root (`compose-images.json`, `built-images.json`, their `.lock` files and `manifest.toml`).
 2. **Name it** in snake_case, like `terminal_bench_4`. The name is the taskset that labels the rows and names `results/harbor/<name>/`.
@@ -153,3 +153,34 @@ A benchmark made of task folders carries its own verifiers and runs on the `harb
 6. **Run the checks:** `pre-commit run --files <your files>`, plus unit tests for any Python you add, such as `task_data.py`.
 
 `<target>` is the entry name or your folder's path. The root README table needs no row: the `update-readme-table` hook does not read task folders. For a full run, see [Evaluate Terminal-Bench 2.1 on the Harbor Path](/main/tutorials/evaluation-tutorials/terminal-bench-2-1-harbor).
+
+### Contribute a taskset
+
+Include one `taskset.yaml` in each new entry under `environments/harbor/`. You can still run any local Harbor
+dataset without this file. Keep the existing environment or benchmark manifest while its config is supported.
+The command below copies the selection fields from the current manifest. Run it once from the repository
+root with a converted Wordle training set in `$FOLDER` and the SHA-256 of the input rows in `$SHA256`.
+
+```bash
+gym dataset manifest "$FOLDER" --from-manifest environments/wordle/manifest.yaml \
+    --version 1.0.0 --data-access internal --intended-use training --source-revision "sha256:$SHA256"
+gym dataset manifest "$FOLDER"
+```
+
+Review the generated labels. Keep the catalog name for an equivalent conversion. If multiple harnesses use
+the same tasks, tools, limits and verifier, choose one name with `--name` and document the previous names,
+splits and task ID mapping in the README. Keep Harbor package names in `org/name` form. The taskset name can
+include nested segments such as `swebench/verified`. For a single segment, use it as the entry folder name.
+`gym list` shows one entry during conversion and keeps it when the config is retired. Keep the original
+task IDs where possible. Attach evidence comparing both implementations on the same tasks to the pull request.
+
+For a dataset without a previous manifest, start from
+[Terminal-Bench 2.1](https://github.com/NVIDIA-NeMo/Gym/blob/main/environments/harbor/terminal_bench_2_1/taskset.yaml).
+Set `data_access` to `public`, `internal` or `restricted` and `intended_use` to `training`, `evaluation` or
+`both` after checking permissions. Only submit public material to a public repository. Labels describe the
+policy. Storage permissions and job controls must enforce it.
+
+Pin a Harbor source in `dataset.toml` with a version or digest. For generated tasks, record the input commit
+or SHA-256 in `source_revision` and the exact preparation command and dependencies in the README. Keep the
+entry usable from a fresh checkout. Compare scores on the same tasks before and after conversion, including
+an incorrect answer. Run the validation and smoke checks above before switching users to the converted entry.

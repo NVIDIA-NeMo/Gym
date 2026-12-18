@@ -10,8 +10,7 @@ every dataset and route it declares names that entry's taskset, `<catalog name>`
 `gym list` shows it with no selection details.
 
 Which entry a config's tasksets must name is `tests/unit_tests/test_taskset_names.py`'s check; this one asks only
-that they name an entry that has a manifest. A task-folder dataset committed under `environments/harbor/` needs no
-manifest, so it is not checked here.
+that they name an entry that has a manifest. A taskset can supply the target directly from its own `taskset.yaml`.
 """
 
 from functools import cache
@@ -27,6 +26,7 @@ from nemo_gym.environment.registry import (
     EnvironmentCatalogEntry,
     _manifest_entry,
     _manifest_paths,
+    _taskset_entries,
 )
 from tests.unit_tests.test_taskset_names import (
     REPO_ROOT,
@@ -102,7 +102,8 @@ def _manifest_configs() -> frozenset[Path]:
 
 @cache
 def _manifest_harbor_targets() -> frozenset[str]:
-    return frozenset(entry.harbor_target for entry in _manifest_entries() if entry.harbor_target is not None)
+    entries = (*_manifest_entries(), *_taskset_entries(REPO_ROOT))
+    return frozenset(entry.harbor_target for entry in entries if entry.harbor_target is not None)
 
 
 def _taskset_problem(taskset: str) -> str | None:

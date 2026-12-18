@@ -369,7 +369,47 @@ def _profile_schema_conditions() -> list[dict[str, Any]]:
     ]
 
 
-class EnvironmentManifest(_ManifestModel):
+class CatalogManifest(_ManifestModel):
+    """Shared validation for selection fields on environments and tasksets."""
+
+    @field_validator(
+        "authors", "maintainers", "capabilities", "domains", "overlaps_with", "modality", check_fields=False
+    )
+    @classmethod
+    def validate_unique_items(cls, value: list[str] | str | None, info: ValidationInfo) -> list[str] | str | None:
+        if isinstance(value, list) and len(value) != len(set(value)):
+            raise ValueError(f"{info.field_name} must be unique")
+        return value
+
+    @field_validator("capabilities", "domains", check_fields=False)
+    @classmethod
+    def validate_listed_values(cls, value: list[str] | str | None, info: ValidationInfo) -> list[str] | str | None:
+        if not isinstance(value, list):
+            return value
+        check = _check_capability if info.field_name == "capabilities" else _check_domain
+        for item in value:
+            if item == "unknown":
+                raise ValueError(
+                    f"unknown is the whole value, as in `{info.field_name}: unknown`, not an item in a list; "
+                    "an empty list means none applies"
+                )
+            check(item)
+        return value
+
+    @field_validator("licensing", check_fields=False)
+    @classmethod
+    def validate_licensing(cls, value: str) -> str:
+        if value in _PRIVATE_LICENSE_VALUES:
+            return value
+        try:
+            return canonicalize_license_expression(value)
+        except InvalidLicenseExpression as error:
+            raise ValueError(
+                "licensing must be an SPDX license expression, internal, proprietary, or unknown"
+            ) from error
+
+
+class EnvironmentManifest(CatalogManifest):
     """Authored metadata plus a read-only mirror of the resolved Gym composition."""
 
     model_config = ConfigDict(
@@ -480,40 +520,6 @@ class EnvironmentManifest(_ManifestModel):
         """Read a manifest written before ``modality`` was a list; ``gym env validate`` asks for the list."""
         legacy = legacy_modality(value)
         return value if legacy is None else legacy
-
-    @field_validator("authors", "maintainers", "capabilities", "domains", "overlaps_with", "modality")
-    @classmethod
-    def validate_unique_items(cls, value: list[str] | str | None, info: ValidationInfo) -> list[str] | str | None:
-        if isinstance(value, list) and len(value) != len(set(value)):
-            raise ValueError(f"{info.field_name} must be unique")
-        return value
-
-    @field_validator("capabilities", "domains")
-    @classmethod
-    def validate_listed_values(cls, value: list[str] | str | None, info: ValidationInfo) -> list[str] | str | None:
-        if not isinstance(value, list):
-            return value
-        check = _check_capability if info.field_name == "capabilities" else _check_domain
-        for item in value:
-            if item == "unknown":
-                raise ValueError(
-                    f"unknown is the whole value, as in `{info.field_name}: unknown`, not an item in a list; "
-                    "an empty list means none applies"
-                )
-            check(item)
-        return value
-
-    @field_validator("licensing")
-    @classmethod
-    def validate_licensing(cls, value: str) -> str:
-        if value in _PRIVATE_LICENSE_VALUES:
-            return value
-        try:
-            return canonicalize_license_expression(value)
-        except InvalidLicenseExpression as error:
-            raise ValueError(
-                "licensing must be an SPDX license expression, internal, proprietary, or unknown"
-            ) from error
 
     @model_validator(mode="after")
     def validate_contract(self) -> "EnvironmentManifest":

@@ -16,7 +16,7 @@
 
 import logging
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Dict, Iterable, List, Literal, Optional
 
@@ -25,6 +25,8 @@ from omegaconf import DictConfig, ListConfig, OmegaConf
 
 from nemo_gym import PARENT_DIR, component_search_roots
 from nemo_gym.config.config_types import ConfigError
+from nemo_gym.data.tasks.harbor.dataset_config import TASKSET_FILE
+from nemo_gym.data.tasks.harbor.entries import ENTRIES_SUBDIR
 from nemo_gym.environment.benchmarks import MANIFEST_FILENAME, _benchmark_config_name, _benchmark_config_paths
 from nemo_gym.environment.catalog_renames import renamed_catalog_name, renamed_catalog_name_warning
 from nemo_gym.environment.discovery import iter_server_configs, read_config_metadata
@@ -34,6 +36,7 @@ from nemo_gym.environment.manifest import (
     load_manifest,
     resolve_manifest_config_path,
 )
+from nemo_gym.environment.taskset import read_taskset
 
 
 logger = logging.getLogger(__name__)
@@ -80,6 +83,8 @@ class EnvironmentCatalogEntry:
     # The Harbor target a Harbor-backed workload runs (the manifest's `harbor_target`); `gym eval run` composes its
     # environment server, `gym env start` does not.
     harbor_target: Optional[str] = None
+    taskset_path: Path | None = None
+    taskset_version: str | None = None
 
 
 @dataclass(frozen=True)
@@ -352,6 +357,35 @@ def discover_environments() -> Dict[str, EnvironmentEntry]:
     return environments
 
 
+def _taskset_entries(root: Path) -> Iterable[EnvironmentCatalogEntry]:
+    """Only read the entry root. Pulled task folders may themselves contain YAML files."""
+    seen: set[str] = set()
+    for path in sorted((root / ENTRIES_SUBDIR).glob(f"*/{TASKSET_FILE}")):
+        if path.parent.name.startswith(".") or path.is_symlink() or path.parent.is_symlink():
+            continue
+        try:
+            taskset = read_taskset(path.parent)
+        except (ValueError, OSError) as error:
+            logger.warning("Skipping invalid taskset %s: %s", path, error)
+            continue
+        if taskset.name in seen:
+            raise RegistryError(f"Duplicate taskset {taskset.name!r} under {root / ENTRIES_SUBDIR}")
+        seen.add(taskset.name)
+        yield EnvironmentCatalogEntry(
+            name=taskset.name,
+            kind=taskset.kind,
+            path=path.parent,
+            config_path=path,
+            description=taskset.description,
+            version=taskset.version,
+            licensing=taskset.licensing,
+            status=None,
+            taskset_path=path,
+            taskset_version=taskset.version,
+            harbor_target=path.parent.name,
+        )
+
+
 def discover_environment_catalog() -> tuple[EnvironmentCatalogEntry, ...]:
     """Discover manifest and legacy runnable units across all workload locations."""
     entries: Dict[tuple[CatalogKind, str], EnvironmentCatalogEntry] = {}
@@ -360,6 +394,14 @@ def discover_environment_catalog() -> tuple[EnvironmentCatalogEntry, ...]:
             discovered = _discover_registry_tree(root / subdir, kind, claimed=frozenset(entries))
             entries.update(discovered)
         entries.update(_discover_resource_workloads(root / RESOURCES_SERVERS_SUBDIR, claimed=frozenset(entries)))
+        # While a workload still has a config, keep its selector and composition version.
+        for taskset in _taskset_entries(root):
+            key = (taskset.kind, taskset.name)
+            previous = entries.get(key)
+            if previous is None:
+                entries[key] = taskset
+            elif previous.taskset_path is None and previous.path.is_relative_to(root):
+                entries[key] = replace(previous, taskset_path=taskset.taskset_path, taskset_version=taskset.version)
     return tuple(sorted(entries.values(), key=lambda entry: (entry.name.casefold(), entry.name, entry.kind)))
 
 

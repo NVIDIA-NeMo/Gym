@@ -1190,6 +1190,56 @@ def _dataset_init(args: argparse.Namespace, overrides: list[str]) -> None:
     print(f"      gym eval run {quoted} --agent <harness> --model-type openai_model --model <model> --model-url <url>")
 
 
+def _register_taskset(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("folder", type=Path, help="Folder containing the taskset.")
+    parser.add_argument("--from-manifest", type=Path, help="Create taskset.yaml from this environment manifest.")
+    parser.add_argument("--name", help="Catalog name when creating an entry. Defaults to the source manifest's name.")
+    parser.add_argument(
+        "--version", dest="taskset_version", help="Taskset release version, required when creating an entry."
+    )
+    parser.add_argument(
+        "--data-access", choices=("public", "internal", "restricted"), help="Who may read this release."
+    )
+    parser.add_argument("--intended-use", choices=("training", "evaluation", "both"), help="Permitted use.")
+    parser.add_argument("--source-revision", help="Input commit or sha256 digest for generated tasks.")
+
+
+def _dataset_manifest(args: argparse.Namespace, overrides: list[str]) -> None:
+    from nemo_gym.environment.manifest import ManifestError
+    from nemo_gym.environment.taskset import create_taskset, read_taskset
+
+    _reject_overrides(args, overrides, "gym dataset manifest")
+    try:
+        if args.from_manifest is None:
+            if any(
+                value is not None
+                for value in (
+                    args.taskset_version,
+                    args.data_access,
+                    args.intended_use,
+                    args.name,
+                    args.source_revision,
+                )
+            ):
+                args._parser.error("Creation options require --from-manifest")
+            manifest = read_taskset(args.folder)
+        else:
+            if not (args.taskset_version and args.data_access and args.intended_use):
+                args._parser.error("Specify --version, --data-access and --intended-use with --from-manifest")
+            manifest = create_taskset(
+                args.folder,
+                args.from_manifest,
+                name=args.name,
+                version=args.taskset_version,
+                data_access=args.data_access,
+                intended_use=args.intended_use,
+                source_revision=args.source_revision,
+            )
+    except (ManifestError, OSError, ValueError) as error:
+        args._parser.error(str(error))
+    print(f"{args.folder / 'taskset.yaml'}: {manifest.name}@{manifest.version}")
+
+
 def _dataset_validate(args: argparse.Namespace, overrides: list[str]) -> None:
     from nemo_gym.cli.eval import validate_target
 
@@ -1393,6 +1443,11 @@ COMMANDS = {
                 )
             ),
         ),
+    ),
+    "dataset manifest": Command(
+        target=_dataset_manifest,
+        summary="Check taskset.yaml or create it from an environment or benchmark manifest.",
+        flags=(Flag(register=_register_taskset),),
     ),
     "dataset publish": Command(
         target=_dataset_publish,
