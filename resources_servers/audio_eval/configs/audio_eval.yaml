@@ -11,6 +11,8 @@ audio_eval:
       - vllm_model
       - local_vllm_model
       - local_vllm_model_proxy
+      - audio_transcription_model
+      - local_nemo_asr_model
 
 audio_eval_simple_agent:
   responses_api_agents:

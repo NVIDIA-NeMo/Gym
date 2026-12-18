@@ -207,6 +207,12 @@
       "torchvision==0.29.0; sys_platform != 'darwin'"
     ]
   },
+  "responses_api_models/local_nemo_asr_model": {
+    "override-dependencies": [
+      "hydra-core>=1.4.0rc3",
+      "omegaconf>=2.4.1rc2"
+    ]
+  },
   "responses_api_models/local_vllm_model": {
     "constraint-dependencies": [
       "prometheus-fastapi-instrumentator>=8.0.2"

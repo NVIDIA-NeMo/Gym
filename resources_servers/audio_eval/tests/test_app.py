@@ -197,6 +197,7 @@ def test_verify_returns_placeholder_reward_and_raw_generation(tmp_path):
     server = make_server(tmp_path)
     result = verify(server, request("wer", ASR_SOURCE, generated="hello world"))
     assert result["reward"] == 0.0 and not result["mask_sample"]
+    assert result["evaluation_completed"] is True  # TE-6 of the gym-p0/v1 evidence profile
     assert result["generation"] == "hello world" and result["audio_judge"] == {}
 
 
@@ -225,7 +226,7 @@ def test_a_judge_template_naming_a_field_the_row_lacks_answers_422(tmp_path):
 def test_truncated_generation_is_measured_but_other_failures_are_masked(tmp_path):
     server = make_server(tmp_path)
     truncated = verify(server, request("wer", ASR_SOURCE, status="incomplete", reason="max_output_tokens"))
-    assert not truncated["mask_sample"]
+    assert not truncated["mask_sample"] and truncated["evaluation_completed"] is True
     for kwargs in (
         {"status": "incomplete", "reason": "content_filter"},
         {"status": "failed"},
@@ -234,6 +235,7 @@ def test_truncated_generation_is_measured_but_other_failures_are_masked(tmp_path
         masked = verify(server, request("wer", ASR_SOURCE, **kwargs))
         assert masked["mask_sample"] and masked["failure_kind"] == GENERATION_FAILED
         assert masked["failure_reason"] and masked["reward"] == 0.0
+        assert masked["evaluation_completed"] is False
 
 
 REASONING_ONLY = [{"id": "rs", "type": "reasoning", "summary": []}]
@@ -255,6 +257,7 @@ def test_a_model_that_answers_with_reasoning_only_or_nothing_is_scored_as_an_emp
         ),
     )
     assert not silent["mask_sample"] and silent["generation"] == ""
+    assert silent["evaluation_completed"] is True  # scored as an empty hypothesis
     metrics = server.compute_metrics([[good], [silent]])
     assert metrics["audio/wer/pass@1/num_entries"] == 2
     assert metrics["audio/wer/pass@1/wer"] == pytest.approx(50.0)  # 0% and 100%
