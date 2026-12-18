@@ -1,0 +1,2 @@
+config_paths:
+  - benchmarks/benchcad_v2_1/config.yaml
