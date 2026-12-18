@@ -156,23 +156,28 @@ A benchmark made of task folders carries its own verifiers and runs on the `harb
 
 ### Contribute a taskset
 
-Include one `taskset.yaml` in each new entry under `environments/harbor/`. You can still run any local Harbor
-dataset without this file. Keep the existing environment or benchmark manifest while its config is supported.
+For a pulled dataset, add `taskset.yaml` under `environments/harbor/<name>/`. For tasks you commit to Git,
+put it in `environments/<name>/` beside the task folders or template. Gym lists entries in both locations.
+You can still run a local Harbor dataset without this file. Keep the existing environment or benchmark
+manifest while its config is supported.
 The command below copies the selection fields from the current manifest. Run it once from the repository
 root with a converted Wordle training set in `$FOLDER` and the SHA-256 of the input rows in `$SHA256`.
 
 ```bash
-gym dataset manifest "$FOLDER" --from-manifest environments/wordle/manifest.yaml \
+gym dataset taskset "$FOLDER" --from-manifest environments/wordle/manifest.yaml \
     --version 1.0.0 --data-access internal --intended-use training --source-revision "sha256:$SHA256"
-gym dataset manifest "$FOLDER"
+gym dataset taskset "$FOLDER"
 ```
 
-Review the generated labels. Keep the catalog name for an equivalent conversion. If multiple harnesses use
-the same tasks, tools, limits and verifier, choose one name with `--name` and document the previous names,
-splits and task ID mapping in the README. Keep Harbor package names in `org/name` form. The taskset name can
-include nested segments such as `swebench/verified`. For a single segment, use it as the entry folder name.
-`gym list` shows one entry during conversion and keeps it when the config is retired. Keep the original
-task IDs where possible. Attach evidence comparing both implementations on the same tasks to the pull request.
+Review the generated labels. Keep the catalog name and kind for an equivalent conversion. The catalog name
+can include segments such as `swebench/verified`. Use a single folder for the Harbor entry. For a one-part
+name, match the folder to the name. Keep Harbor package names in `org/name` form. Gym uses the catalog name
+for routing, output paths and `_ng_taskset`. An explicit `[gym].name` labels the dataset in `task_source`.
+Use `--name` only when defining a distinct taskset. While both formats are supported, `gym list` shows one entry.
+
+**Preserve each Gym task ID.** Use the original ID as the task folder name or the template row's `task_id`.
+If an ID cannot be represented, document the reason and a one-to-one mapping in the README. Apply that
+mapping before comparing results. `gym eval compare` joins the IDs on the rows directly.
 
 For a dataset without a previous manifest, start from
 [Terminal-Bench 2.1](https://github.com/NVIDIA-NeMo/Gym/blob/main/environments/harbor/terminal_bench_2_1/taskset.yaml).
@@ -180,7 +185,11 @@ Set `data_access` to `public`, `internal` or `restricted` and `intended_use` to 
 `both` after checking permissions. Only submit public material to a public repository. Labels describe the
 policy. Storage permissions and job controls must enforce it.
 
+Check the effective split. Training-only entries need `kind: environment` and a licensed `train` or
+`validation` split. A benchmark or evaluation-only entry should set `[gym].type = "benchmark"` explicitly
+if it declares a license. Without a type, a license selects `validation` and no license selects `benchmark`.
+
 Pin a Harbor source in `dataset.toml` with a version or digest. For generated tasks, record the input commit
 or SHA-256 in `source_revision` and the exact preparation command and dependencies in the README. Keep the
 entry usable from a fresh checkout. Compare scores on the same tasks before and after conversion, including
-an incorrect answer. Run the validation and smoke checks above before switching users to the converted entry.
+an incorrect answer. Attach the comparison to the pull request. Run the validation and smoke checks above before switching users to the converted entry.

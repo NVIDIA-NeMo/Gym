@@ -27,6 +27,7 @@ from nemo_gym import PARENT_DIR, component_search_roots
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.data.tasks.harbor.dataset_config import TASKSET_FILE
 from nemo_gym.data.tasks.harbor.entries import ENTRIES_SUBDIR
+from nemo_gym.data.tasks.harbor.taskset import read_taskset
 from nemo_gym.environment.benchmarks import MANIFEST_FILENAME, _benchmark_config_name, _benchmark_config_paths
 from nemo_gym.environment.catalog_renames import renamed_catalog_name, renamed_catalog_name_warning
 from nemo_gym.environment.discovery import iter_server_configs, read_config_metadata
@@ -36,7 +37,6 @@ from nemo_gym.environment.manifest import (
     load_manifest,
     resolve_manifest_config_path,
 )
-from nemo_gym.environment.taskset import read_taskset
 
 
 logger = logging.getLogger(__name__)
@@ -360,16 +360,17 @@ def discover_environments() -> Dict[str, EnvironmentEntry]:
 def _taskset_entries(root: Path) -> Iterable[EnvironmentCatalogEntry]:
     """Only read the entry root. Pulled task folders may themselves contain YAML files."""
     seen: set[str] = set()
-    for path in sorted((root / ENTRIES_SUBDIR).glob(f"*/{TASKSET_FILE}")):
-        if path.parent.name.startswith(".") or path.is_symlink() or path.parent.is_symlink():
+    pulled = root / ENTRIES_SUBDIR
+    authored = root / ENVIRONMENTS_SUBDIR
+    for path in sorted([*pulled.glob(f"*/{TASKSET_FILE}"), *authored.glob(f"*/{TASKSET_FILE}")]):
+        if path.parent == pulled or path.parent.name.startswith(".") or path.is_symlink() or path.parent.is_symlink():
             continue
         try:
             taskset = read_taskset(path.parent)
         except (ValueError, OSError) as error:
-            logger.warning("Skipping invalid taskset %s: %s", path, error)
-            continue
+            raise RegistryError(f"Invalid taskset {path}: {error}") from error
         if taskset.name in seen:
-            raise RegistryError(f"Duplicate taskset {taskset.name!r} under {root / ENTRIES_SUBDIR}")
+            raise RegistryError(f"Duplicate taskset {taskset.name!r} under {authored}")
         seen.add(taskset.name)
         yield EnvironmentCatalogEntry(
             name=taskset.name,
@@ -382,7 +383,7 @@ def _taskset_entries(root: Path) -> Iterable[EnvironmentCatalogEntry]:
             status=None,
             taskset_path=path,
             taskset_version=taskset.version,
-            harbor_target=path.parent.name,
+            harbor_target=path.parent.name if path.parent.parent == pulled else str(path.parent.resolve()),
         )
 
 
@@ -397,10 +398,22 @@ def discover_environment_catalog() -> tuple[EnvironmentCatalogEntry, ...]:
         # While a workload still has a config, keep its selector and composition version.
         for taskset in _taskset_entries(root):
             key = (taskset.kind, taskset.name)
+            # A config and its converted tasks may coexist, but they must identify the same catalog entry.
+            for existing in entries.values():
+                if existing.manifest_path is None or not existing.path.is_relative_to(root):
+                    continue
+                if existing.harbor_target == taskset.harbor_target or existing.path == taskset.path:
+                    if (existing.kind, existing.name) != key:
+                        raise RegistryError(
+                            f"{taskset.taskset_path} must keep {existing.kind} name {existing.name!r} "
+                            f"from {existing.manifest_path}"
+                        )
             previous = entries.get(key)
             if previous is None:
                 entries[key] = taskset
             elif previous.taskset_path is None and previous.path.is_relative_to(root):
+                if previous.harbor_target and previous.harbor_target != taskset.harbor_target:
+                    raise RegistryError(f"{previous.manifest_path} selects a different target for {taskset.name!r}")
                 entries[key] = replace(previous, taskset_path=taskset.taskset_path, taskset_version=taskset.version)
     return tuple(sorted(entries.values(), key=lambda entry: (entry.name.casefold(), entry.name, entry.kind)))
 
