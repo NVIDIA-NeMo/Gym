@@ -193,8 +193,14 @@ def normalize_task_fields(row: Dict[str, Any]) -> tuple[Dict[str, Any], List[str
                 if container_key == TASK_DATA_ROW_KEY and key == AGENT_CONTEXT_KEY_NAME:
                     # single_agent_turn also accepts the context here; its TaskData excludes it in either place.
                     continue
-                if container_key == TASK_DATA_ROW_KEY and key == LEGACY_METADATA_KEY and key in row:
-                    # The outer container was already checked and expanded.
+                if (
+                    container_key == TASK_DATA_ROW_KEY
+                    and key == LEGACY_METADATA_KEY
+                    and TASK_DATA_ROW_KEY in row
+                    and key in row
+                ):
+                    # Only skip a duplicate in the original task_data. A task_data promoted
+                    # from inside verifier_metadata may contain its own grading inputs.
                     continue
                 if key in fields and fields[key] != value:
                     conflicts.append(key)

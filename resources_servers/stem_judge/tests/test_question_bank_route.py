@@ -283,15 +283,17 @@ def test_duplicate_legacy_containers_match_dataset_and_runtime_validation(same, 
         ("verifier_metadata", "task_data"),
         ("verifier_metadata", "verifier_metadata"),
         ("verifier_metadata", "task_data", "task_data"),
+        ("verifier_metadata", "task_data", "verifier_metadata"),
     ],
 )
 async def test_wrapped_proof_requires_judgment_on_collection_and_replay(wrappers):
     task = {"rubric": [{"id": "proof", "points": 1, "criterion": "shows a proof"}]}
     for wrapper in reversed(wrappers):
         task = {wrapper: task}
-    task[wrappers[0]]["expected_answer"] = "2"
+    # Validate a proof without a scalar fallback so a dropped rubric fails strict preparation.
     report = validate_jsonl_rows("stem_judge", load_task_data_schema(SERVER_DIR), "train.jsonl", [json.dumps(task)])
     assert report.clean, report.summary()
+    task[wrappers[0]]["expected_answer"] = "2"
     config = OmegaConf.load(SERVER_DIR / "configs/question_bank_training.yaml")
     answer = _split(r"\boxed{2}")
     request = {"responses_create_params": {"input": "Prove the claim."}, **task}
@@ -356,12 +358,13 @@ async def test_nested_grading_fields_match_collection_on_replay(rubric, containe
 
 
 @pytest.mark.parametrize("outer,inner", [(True, 1), (1, True), (1.0, 1), (False, 0)])
-def test_equal_metadata_values_keep_the_collected_reference_spelling(outer, inner):
-    row = {
-        "metadata": {"expected_answer": outer},
-        "task_data": {"metadata": {"expected_answer": inner}},
-        "responses_create_params": {"input": "Q?"},
-    }
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_equal_metadata_values_keep_the_collected_reference_spelling(outer, inner, wrapped):
+    def fields(value):
+        metadata = {"metadata": {"expected_answer": value}}
+        return {"verifier_metadata": metadata} if wrapped else metadata
+
+    row = {**fields(outer), "task_data": fields(inner), "responses_create_params": {"input": "Q?"}}
     report = validate_jsonl_rows("stem_judge", load_task_data_schema(SERVER_DIR), "train.jsonl", [json.dumps(row)])
     assert report.clean, report.summary()
     collected = SingleAgentTurnTaskInput.model_validate(row).task_data

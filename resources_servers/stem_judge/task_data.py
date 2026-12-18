@@ -62,9 +62,11 @@ def _grading_fields(row: dict) -> Iterator[tuple[str, dict]]:
     missing = object()
 
     def visit(parent: dict, outer_metadata: object = missing, *, in_metadata: bool = False):
+        if outer_metadata is not missing and "verifier_metadata" in parent:
+            # The adapter keeps the outer container in its entirety, including JSON scalar types.
+            if parent.pop("verifier_metadata") != outer_metadata:
+                raise ValueError("Conflicting task field 'verifier_metadata' inside and outside task_data")
         metadata = parent.get("verifier_metadata", outer_metadata)
-        if outer_metadata is not missing and metadata != outer_metadata:
-            raise ValueError("Conflicting task field 'verifier_metadata' inside and outside task_data")
         for container in ("task_data", "verifier_metadata"):
             source = parent.get(container)
             if not isinstance(source, dict):
