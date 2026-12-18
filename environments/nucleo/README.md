@@ -38,7 +38,7 @@ staged inputs the paper's cells ran on (`/opt/nucleo_inputs/<target>/`: the inpu
 candidates). It ships its bundle under `/workspace/run/bundle`: five models `expert/rank_01.pdb` to `rank_05.pdb`
 or, when the workflow ships no expert bundle, the same under `base/`.
 
-The agent image (`environment/Dockerfile`, about 30 GB) holds Nucleo, its three conda environments (`nucleo`,
+The agent image (`environment/Dockerfile`, 39 GB on disk) holds Nucleo, its three conda environments (`nucleo`,
 `nucleo_ost`, `nucleo_openmm`), the released weights and the staged inputs. The run is blind: everything that carries
 a reference structure (`benchmark/data`, `evals`, `casp17`, the benchmark's results, the tutorial ground truths, the
 evaluation data and `.git`) is removed in the layer that fetches it. The verifier's reference structures live only in
@@ -100,24 +100,43 @@ Checked without a GPU:
 - The unit tests (`tests/unit_tests/benchmarks/test_nucleo_*.py`), and both Dockerfiles pass `docker build --check`.
 - All 32 rendered tasks load with Gym's loader: the two images resolve from one build context each, every task gets
   its own reference, the verifier is separate, and the digests are distinct.
-- The verifier image built for linux/amd64 (under emulation, on an arm64 Mac; 1.4 GB). Its build-time check prints
-  `('20241108', 'OpenStructure 2.11.1')`. In that image, `/tests/test.sh` scored the oracle bundle of each of the 32
-  targets at reward 1.0000 in 8 to 33 seconds, with the task's own `[verifier.env]`; the bundles came from the 32
-  rendered oracles run against a local checkout of the pinned commit with gemmi 0.6.7, so the seven mmCIF
-  conversions are covered. The negative cases behave as described under Scoring: no bundle scores 0 and is not masked,
-  unreadable or wrong-target models score 0 with exit 0, one good model among junk keeps its score, and a reference
-  that is not the pinned file exits 75 without a reward file.
+- The verifier image built for linux/amd64 (under emulation, on an arm64 Mac). In that image, `/tests/test.sh` scored
+  the oracle bundle of each of the 32 targets at reward 1.0000, and the negative cases behave as described under
+  Scoring: no bundle scores 0 and is not masked, unreadable or wrong-target models score 0 with exit 0, one good model
+  among junk keeps its score, and a reference that is not the pinned file exits 75 without a reward file.
 
-Not yet done: building the agent image (it needs a Linux x86-64 host), `gym dataset validate` on a GPU host (it also
-covers what the checks above could not: Gym's separate verifier and artifact copy at run time, and the oracle's fetch
-from GitHub inside a sandbox; every oracle must score 1, and a target that does not is listed in `--exclude-tasks` and
-here), and a smoke rollout with a harness. `allowed_agents` in `dataset.toml` stays unset until a rollout has worked.
-The `cpus`, `memory_mb`, `storage_mb` and timeout values are estimates to tune from the first runs.
+Checked on a GPU host (one NVIDIA H100 80 GB, driver 580, Ubuntu 24.04, Docker 29 with the NVIDIA Container Toolkit,
+Docker sandbox):
+
+- Both images build from the Dockerfiles: the agent image is 39 GB and the verifier image 3.8 GB.
+- `gym dataset validate environments/nucleo --sandbox docker` solves all 32 tasks with reward 1.0 (the verifier takes
+  21 to 52 seconds per task). That covers Gym's separate verifier sandbox with the bundle copied across as an
+  artifact, the oracle's fetch from GitHub inside the sandbox, and the seven mmCIF conversions.
+- The first run over all 32 tasks failed at start-up: the ids `9e74` and `9e75` were read back as the floats `9e+74`
+  and `9e+75` (Gym writes its run config with PyYAML and reads it with OmegaConf). Every task id now carries the
+  prefix `nucleo-`, and a test pushes the ids through the same round trip. A run of one task, `9e9q`, does not show it.
+- In the agent image, Nucleo's `nucleo` environment sees the H100 (PyTorch 2.7.1, CUDA 12.8, compute capability 9.0)
+  and the 12 GB of checkpoints are there. None of the paths the Dockerfile prunes exists, `/opt/nucleo_data` holds only
+  the chemical component dictionary cache, and `/opt/nucleo_inputs` holds the 32 target folders and `targets.tsv`
+  (input paths, cutoff and description, no reference or score). None of the 697 structure files in the image has the
+  checksum of a reference, and none is named like a target outside the staged inputs.
+- One real prediction: the `smoke.yaml` fleet spec (one checkpoint, PDB-1) on the staged 9E9Q inputs, 1 seed, 5
+  samples, took about 90 seconds on the H100. Scored by the verifier image's own `/tests/test.sh`, the five models give
+  best-of-5 TM 0.387 and lDDT 0.766. That is one checkpoint, with no templates and no curation, so it is a check of the
+  path from the agent image to the verifier and not a baseline. For comparison the paper's five-member fleet reaches
+  0.597 TM on this target.
+
+Not yet done: a smoke rollout with a harness and a model, which is the only check that sees an agent follow the
+playbook inside the sandbox (and that Gym's `gpus = 1` reaches the agent's sandbox; the Docker provider turns it into
+`--gpus 1`, which works on this host when given by hand). `allowed_agents` in `dataset.toml` stays unset until a
+rollout has worked. The `cpus`, `memory_mb`, `storage_mb` and timeout values are estimates to tune from the first
+rollouts.
 
 ## Run it
 
 Needs a Linux x86-64 host with an NVIDIA GPU, Docker and the NVIDIA Container Toolkit for the Docker sandbox. Gym
-builds each image once on first use (the agent image takes a few hours and about 30 GB); with
+builds each image once on first use (on an H100 host the first build, both images and one oracle run, took about
+17 minutes and 33 GB of disk beyond the 8 GB CUDA base image); with
 `NEMO_GYM_BUILD_REPOSITORY` set it pushes them to that registry, which OpenSandbox needs.
 
 ```bash
