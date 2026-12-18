@@ -41,6 +41,7 @@ from responses_api_agents.codex_agent.app import (
     CodexAgentRunRequest,
     ModelServerRef,
     ResourcesServerRef,
+    _executed_command,
     _extract_instruction,
     parse_exec_jsonl,
     toml_dumps,
@@ -969,6 +970,33 @@ class TestParseExecJsonl:
         items, _ = parse_exec_jsonl(line)
         assert items[1].output == "error: boom"
 
+    @pytest.mark.parametrize(
+        ("error", "text"),
+        [
+            # What Codex's CLI sends: McpToolCallItemError, an object with the message.
+            ({"message": "tool call timed out"}, "error: tool call timed out"),
+            # An error of another shape has no message to take, so it is shown whole.
+            ({"message": {"detail": "nested"}}, "error: {'message': {'detail': 'nested'}}"),
+            ({"code": -32000}, "error: {'code': -32000}"),
+        ],
+        ids=["object-with-message", "message-not-text", "object-without-message"],
+    )
+    def test_mcp_tool_call_error_object_shows_its_message(self, error: dict, text: str) -> None:
+        line = _item_completed(
+            {
+                "id": "item_1",
+                "type": "mcp_tool_call",
+                "server": "s",
+                "tool": "t",
+                "arguments": {},
+                "result": None,
+                "error": error,
+                "status": "failed",
+            }
+        )
+        items, _ = parse_exec_jsonl(line)
+        assert items[1].output == text
+
     def test_message_then_command(self) -> None:
         lines = "\n".join(
             [
@@ -1099,3 +1127,19 @@ async def test_task_timeout_reaches_local_subprocess_wait(tmp_path: Path, budget
     assert wait.await_args.kwargs["timeout"] == expected
     assert response.metadata == {"agent_timeout_sec": str(float(expected))}
     assert agent.config.timeout == 1800
+
+
+@pytest.mark.parametrize(
+    ("command", "executed"),
+    [
+        ("/bin/bash -lc 'cat a.txt'", "cat a.txt"),
+        ("/bin/zsh -c \"python3 -c 'print(1)'\"", "python3 -c 'print(1)'"),
+        ("bash -lc 'echo '\"'\"'hi'\"'\"''", "echo 'hi'"),
+        ("pwd", None),
+        ("/bin/bash -x -lc ls", None),
+        ("/bin/bash -lc 'unterminated", None),
+        (None, None),
+    ],
+)
+def test_the_command_a_cli_item_ran_is_read_from_the_shell_wrapped_form_only(command, executed):
+    assert _executed_command({"type": "command_execution", "command": command}) == executed

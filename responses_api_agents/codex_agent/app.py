@@ -23,6 +23,7 @@ import shutil
 import signal
 import tempfile
 from asyncio import Semaphore
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from contextlib import AsyncExitStack
 from copy import deepcopy
@@ -98,8 +99,10 @@ from nemo_gym.trajectory import AgentInvocation, AgentObservationBundle, Observa
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.codex_agent.observability import (
     TESTED_CODEX_VERSION,
+    CodexOutputUnavailable,
     associate_codex_compaction_calls,
     parse_codex_observations,
+    parse_codex_output,
     parse_codex_usage,
     read_codex_observations,
 )
@@ -122,6 +125,9 @@ _SANDBOX_SESSION_KEY = "nemo_gym_codex_sandbox_session"
 # The provider keeps a key variable: without one, Codex 0.144.4 sends CODEX_API_KEY from the inherited environment.
 MODEL_API_KEY_ENV = "NEMO_GYM_CODEX_API_KEY"
 _MODEL_CALL_JOIN_GAP = "model_call_join_key_unavailable"
+_EXECUTED_FORM_GAP = "tool_calls_in_executed_form"
+_CLI_RESULT_GAP = "tool_results_from_cli_events"
+_UNKNOWN_RECORDS_GAP = "unknown_session_records_skipped"
 _PROVIDER_ERROR = "provider_error"
 _CONTEXT_LIMIT = "context_limit"
 # Codex's final error when a model response ends at its output-token limit (the output cap), a gradable outcome.
@@ -388,8 +394,12 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
 
 
 def _mcp_result_text(item: dict[str, Any]) -> str:
-    if item.get("error"):
-        return f"error: {item['error']}"
+    error = item.get("error")
+    if error:
+        # The CLI reports a failed call's error as an object with a message (McpToolCallItemError in Codex 0.144.4,
+        # 0.154.0 and 0.155.1). An error of any other shape is shown as it is.
+        message = error.get("message") if isinstance(error, dict) else None
+        return f"error: {message if isinstance(message, str) else error}"
     result = item.get("result")
     if isinstance(result, dict):
         content = result.get("content")
@@ -418,6 +428,10 @@ def parse_exec_jsonl(
     message inside ``<think>`` tags (mirroring the Claude Code agent). The pinned CLI defaults absent
     backend cache/reasoning counters to zero, so only positive integers establish measured details;
     otherwise ``cached_input_tokens`` and ``reasoning_tokens`` are None.
+
+    The tool items show each tool as the command Codex executed, not as the model called it. A sandbox session builds
+    its output from Codex's session record instead (``parse_codex_output``) and uses this one for the usage, the
+    errors, and the output only when that record cannot stand in.
     """
     output_items: list[Any] = []
     buffered_think: Optional[str] = None
@@ -571,6 +585,204 @@ def parse_exec_jsonl(
     if errors:
         metadata["errors"] = errors
     return output_items, metadata
+
+
+def _executed_command(item: dict[str, Any]) -> str | None:
+    """The command a CLI ``command_execution`` item ran. Codex runs a command as ``<shell> -lc <command>`` (``-c``
+    without a login shell) and shows that argv joined with shell quoting; any other form gives None."""
+    try:
+        argv = shlex.split(item["command"])
+    except (KeyError, TypeError, AttributeError, ValueError):
+        return None
+    return argv[2] if len(argv) == 3 and argv[1] in ("-lc", "-c") else None
+
+
+def _mcp_callable_name(name: str) -> str:
+    """An MCP server or tool name as Codex shows it to the model: each character other than an ASCII letter, digit
+    or ``_`` becomes ``_``."""
+    return re.sub(r"[^A-Za-z0-9_]", "_", name)
+
+
+def _cli_result_key(item: dict[str, Any]) -> tuple[str, ...] | None:
+    """What a finished CLI tool item is joined to a model call by: a shell command's text, or an MCP call's
+    namespace, tool name and arguments in the form the model called them. None for any other item.
+
+    Codex calls an MCP tool ``<tool>`` in the namespace ``mcp__<server>``, both with :func:`_mcp_callable_name`
+    applied (Codex 0.144.4, 0.154.0 and 0.155.1). It names a tool otherwise only to tell two names apart, to fit a
+    length limit, or when configured to leave out the prefix; a call under such a name has no key equal to one of
+    these, so it is not joined.
+    """
+    if item.get("type") == "command_execution":
+        command = _executed_command(item)
+        return None if command is None else ("exec_command", command)
+    server, tool = item.get("server"), item.get("tool")
+    if item.get("type") != "mcp_tool_call" or not isinstance(server, str) or not isinstance(tool, str):
+        return None
+    namespace = _mcp_callable_name(server)
+    if not namespace.startswith("mcp__"):
+        namespace = f"mcp__{namespace}"
+    return ("mcp", namespace, _mcp_callable_name(tool), json.dumps(item.get("arguments"), sort_keys=True))
+
+
+def _call_key(item: Any) -> tuple[str, ...] | None:
+    """The :func:`_cli_result_key` of a call the model made: an ``exec_command`` call's ``cmd``, or an MCP call's
+    namespace, name and arguments. None for any other item."""
+    if getattr(item, "type", None) != "function_call":
+        return None
+    try:
+        arguments = json.loads(item.arguments)
+        canonical_arguments = json.dumps(arguments, sort_keys=True)
+    except (ValueError, RecursionError):
+        return None
+    if item.name == "exec_command" and not item.namespace:
+        command = arguments.get("cmd") if isinstance(arguments, dict) else None
+        return ("exec_command", command) if isinstance(command, str) else None
+    if item.namespace and item.namespace.startswith("mcp__"):
+        return ("mcp", item.namespace, item.name, canonical_arguments)
+    return None
+
+
+def _with_cli_results(output: list[Any], events: list[tuple[float, dict[str, Any]]]) -> tuple[list[Any], list[Any]]:
+    """Add the CLI's result for each shell command or MCP call the session record has a call for but no result,
+    where the CLI events show that call finished, or show output of a command still running. Returns the output and
+    the results added.
+
+    Codex starts each call while the model's response streams, and runs the calls of a batch at once where the tool
+    allows it (a shell command; an MCP tool marked read-only or on a server configured for parallel calls), but it
+    writes their results to the record only after the response ends, in call order. The CLI reports each tool when
+    it ends. So a run stopped before a result was written can have it in the CLI events and not in the record.
+    A CLI item and a call are joined only when their :func:`_cli_result_key` is the same and no other call or CLI
+    item, finished or not, has it; display IDs are never matched to calls by position. The result is the CLI's (a
+    command's output, and its exit code when not 0; an MCP tool's text or error), not the text Codex would have
+    given the model.
+
+    A command the CLI shows still running gets the output of its latest ``item.updated`` snapshot, as a result with
+    the status ``incomplete``; one that showed no output gets none. Codex 0.144.4, 0.154.0 and 0.155.1 send no such
+    snapshot (their only ``item.updated`` is the plan's), so with them a running command stays without a result.
+    They send none for an MCP call either, whose result arrives whole, so only a finished MCP call is joined.
+
+    Other calls stay without a result: the CLI shows an ``apply_patch`` only as the paths it changed, which does not
+    identify the call, and an ``update_plan`` without a result.
+    """
+    answered = {item.call_id for item in output if item.type in ("function_call_output", "custom_tool_call_output")}
+    unanswered = [
+        item for item in output if item.type in ("function_call", "custom_tool_call") and item.call_id not in answered
+    ]
+    if not unanswered:
+        return output, []
+    # Each CLI item by display ID: the item it completed with, or else the latest snapshot of it.
+    latest: dict[str | int, tuple[dict[str, Any], bool]] = {}
+    for index, (_, event) in enumerate(events):
+        kind, item = event.get("type"), event.get("item")
+        if kind not in ("item.started", "item.updated", "item.completed") or not isinstance(item, dict):
+            continue
+        item_id = item.get("id")
+        if not isinstance(item_id, str) or not item_id:
+            if kind == "item.completed":
+                latest[index] = (item, True)  # A finished item without an ID stands alone.
+            continue
+        snapshot, finished = latest.get(item_id, ({}, False))
+        if not finished:
+            latest[item_id] = (item, True) if kind == "item.completed" else (snapshot | item, False)
+    cli_items: dict[tuple[str, ...], list[tuple[dict[str, Any], bool]]] = {}
+    for item, finished in latest.values():
+        key = _cli_result_key(item)
+        if key is not None:
+            cli_items.setdefault(key, []).append((item, finished))
+    calls_per_key = Counter(_call_key(item) for item in output)
+    results = []
+    for call in unanswered:
+        key = _call_key(call)
+        if key is None or calls_per_key[key] != 1 or len(cli_items.get(key, ())) != 1:
+            continue
+        [(item, finished)] = cli_items[key]
+        # Only a command shows output before it ends; an MCP call's snapshot has none.
+        output_so_far = item.get("aggregated_output")
+        if not finished and not (isinstance(output_so_far, str) and output_so_far):
+            continue
+        cli_output, _ = parse_exec_jsonl(json.dumps({"type": "item.completed", "item": item}))
+        update = {"call_id": call.call_id} | ({} if finished else {"status": "incomplete"})
+        results.append(cli_output[-1].model_copy(update=update))
+    return [*output, *results], results
+
+
+# The kinds of work compared between the CLI events and the session record (a command and an MCP call under the
+# first part of their :func:`_cli_result_key`), and what a gap calls each.
+_COUNTED_WORK = {"exec_command": "finished command", "mcp": "finished MCP call", "message": "agent message"}
+# Codex's own tools whose calls the CLI shows as neither a command nor an MCP call (Codex 0.144.4, 0.154.0 and
+# 0.155.1): a poll is merged into its command's item, a plan is a to-do list, a patch a file change, a web search an
+# item of its own, and an image view is not shown.
+_TOOLS_SHOWN_AS_NO_COMMAND = frozenset({"write_stdin", "update_plan", "apply_patch", "view_image", "web_search_call"})
+
+
+def _finished_work_missing_from_record(output: list[Any], events: list[tuple[float, dict[str, Any]]]) -> list[str]:
+    """What the CLI events show finished that the session record lacks, as counts such as ``1 finished command``;
+    nothing when the record holds as much as the CLI shows.
+
+    Codex hands each record line to a writer task, so a run that is killed can end with lines unwritten for work the
+    CLI has already reported. Output built from such a record ends before the run did.
+
+    The CLI and the record do not match item for item: the CLI merges a command's polls into its item, shows a plan
+    or a patch in its own form, and keeps no call ID. Three kinds do match. For the run's own thread, Codex 0.144.4,
+    0.154.0 and 0.155.1 report at most one ``agent_message`` for each assistant message, one shell-wrapped
+    ``command_execution`` for each ``exec_command`` call, with the call's ``cmd`` as its command, and one
+    ``mcp_tool_call`` for each MCP call.
+
+    - A finished command is missing when the record has no ``exec_command`` call of its text left for it: each call
+      stands for one finished command of the same text. An ``exec_command`` call that the CLI shows as no command
+      (a patch sent through it) therefore hides no command, whatever else the record holds. The CLI prints a
+      command as its argv joined with shell quoting, which :func:`_executed_command` reverses exactly, so a
+      finished command of a complete record always has the text of its call.
+    - Messages and MCP calls are counted: the record lacks one when the CLI shows more of the kind than it holds.
+      An MCP call is not matched by :func:`_cli_result_key`, since a call under a name Codex changed has no equal
+      key. So a missing MCP call goes unnoticed when the record also holds an MCP call the CLI shows as unfinished.
+
+    A command or MCP call that had not ended is not counted; :func:`_with_cli_results` gives its call the output so
+    far. Commands and MCP calls are not compared when the record has a call of a tool that is neither of those nor
+    one of ``_TOOLS_SHOWN_AS_NO_COMMAND``, such as another shell tool or a tool that runs tools: the CLI can show
+    that call's work as commands or MCP calls. A record that holds more than the CLI shows (the CLI's events were
+    cut) lacks nothing.
+    """
+    finished: dict[str | int, dict[str, Any]] = {}
+    for index, (_, event) in enumerate(events):
+        item = event.get("item")
+        if event.get("type") == "item.completed" and isinstance(item, dict):
+            item_id = item.get("id")
+            # Each display ID once; a finished item without an ID stands alone.
+            finished.setdefault(item_id if isinstance(item_id, str) and item_id else index, item)
+    shown: Counter[str] = Counter()
+    shown_commands: Counter[tuple[str, ...]] = Counter()
+    for item in finished.values():
+        key = _cli_result_key(item)
+        if key is None:
+            shown["message"] += item.get("type") == "agent_message"
+        elif key[0] == "exec_command":
+            shown_commands[key] += 1
+        else:
+            shown[key[0]] += 1
+    held: Counter[str] = Counter()
+    held_commands: Counter[tuple[str, ...]] = Counter()
+    for item in output:
+        if item.type == "message":
+            held["message"] += 1
+        elif item.type in ("function_call", "custom_tool_call"):
+            key = _call_key(item)
+            if key is None:
+                if item.name not in _TOOLS_SHOWN_AS_NO_COMMAND or getattr(item, "namespace", None):
+                    # The CLI can show this call's work as commands or MCP calls, so neither kind can be compared.
+                    shown_commands.clear()
+                    del shown["mcp"]
+            elif key[0] == "exec_command":
+                held_commands[key] += 1
+            else:
+                held[key[0]] += 1
+    missing = shown - held
+    missing["exec_command"] = (shown_commands - held_commands).total()
+    return [
+        f"{missing[kind]} {name}{'s' if missing[kind] > 1 else ''}"
+        for kind, name in _COUNTED_WORK.items()
+        if missing[kind]
+    ]
 
 
 def _is_error_event(event: dict[str, Any]) -> bool:
@@ -1356,6 +1568,37 @@ class CodexAgent(SimpleResponsesAPIAgent):
             structured_reasoning=True,
             include_partial=True,
         )
+        # The CLI's events show each tool as the command Codex executed (a shell-wrapped string, without the model's
+        # other arguments, merged results, display IDs). The session record holds what the model called, so the
+        # output comes from it, and from the events only when it cannot stand in: it is unusable, or a killed run
+        # left it behind the events, so that output built from it would end before the run did.
+        # The exported trajectory carries no mark of any of these gaps, so the server log says each next to its gap.
+        output_gaps = []
+        try:
+            session_output = parse_codex_output(state.native_transcript)
+            missing = _finished_work_missing_from_record(session_output.items, events)
+            if missing:
+                raise CodexOutputUnavailable(
+                    f"the session record is behind the CLI events: it lacks {', '.join(missing)}"
+                )
+        except CodexOutputUnavailable as exc:
+            if any(getattr(item, "type", None) == "function_call" for item in output):
+                output_gaps.append(ObservationGap(code=_EXECUTED_FORM_GAP, detail=str(exc)))
+                LOG.warning("Codex tool calls are kept in the executed form the CLI shows: %s", exc)
+        else:
+            output, cli_results = _with_cli_results(session_output.items, events)
+            if cli_results:
+                # A partial result holds a running command's output so far, not a result the model received.
+                detail = "the session record has no result for " + ", ".join(
+                    f"{result.call_id} (partial)" if result.status == "incomplete" else result.call_id
+                    for result in cli_results
+                )
+                output_gaps.append(ObservationGap(code=_CLI_RESULT_GAP, detail=detail))
+                LOG.warning("Codex tool results are kept as the CLI events show them: %s", detail)
+            if session_output.unknown_records:
+                detail = ", ".join(f"{kind} {count}" for kind, count in sorted(session_output.unknown_records.items()))
+                output_gaps.append(ObservationGap(code=_UNKNOWN_RECORDS_GAP, detail=detail))
+                LOG.warning("Codex session records of unknown kinds are left out of the output: %s", detail)
         error = cleanup["error"] if cleanup else "Codex runner result unavailable"
         errors = usage.get("errors") or []
         output_limited = (
@@ -1453,6 +1696,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
             conversation.insert(0, NeMoGymEasyInputMessage(role="system", content=system))
         gaps = [
             ObservationGap(code="subagent_hierarchy_unavailable"),
+            *output_gaps,
             *(ObservationGap(code="config_key_deprecated", detail=warning) for warning in deprecation_warnings),
             *(ObservationGap(code="model_metadata_fallback", detail=warning) for warning in startup_warnings),
             *(ObservationGap(code="compaction_accuracy_advisory", detail=warning) for warning in compaction_warnings),
