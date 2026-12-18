@@ -3,10 +3,15 @@
 
 """Run single tasks of planned rows against Gym servers that are already running."""
 
+import asyncio
 import math
 import uuid
+import weakref
 from collections.abc import Mapping, Sequence
+from functools import cached_property
 from typing import Any, Optional
+
+from pydantic import TypeAdapter
 
 from nemo_gym.config.config_types import BaseServerConfig, ConfigError, ignoring_command_line
 from nemo_gym.config.global_config import (
@@ -15,6 +20,7 @@ from nemo_gym.config.global_config import (
 from nemo_gym.core.episode_types import is_materialized_task_row
 from nemo_gym.data.task_selection import row_task_id, select_tasks
 from nemo_gym.environment.in_process.outcomes import RolloutOutcome, _outcome
+from nemo_gym.rollouts.looping import LoopingAssessmentConfig, LoopingAssessor
 from nemo_gym.rollouts.rollout_collection import (
     NG_ENVIRONMENT_SERVER_KEY,
     RolloutCollectionHelper,
@@ -32,6 +38,30 @@ _MAX_RUN_TRIES = 2
 _CONNECT_GRACE_S = 60.0
 
 
+class _LoopingPool:
+    """Keep the assessor alive until the last runner using it goes away."""
+
+    def __init__(self, workers: int) -> None:
+        self.assessor = LoopingAssessor(max_workers=workers)
+        weakref.finalize(self, self.assessor.close)
+
+
+_looping_pools: weakref.WeakValueDictionary[tuple[asyncio.AbstractEventLoop, int, int], _LoopingPool] = (
+    weakref.WeakValueDictionary()
+)
+
+
+def _looping_pool(registry_server: BaseServerConfig, workers: int) -> _LoopingPool:
+    # Runners retain the registry object. A later deployment can reuse its address with a different object.
+    # The assessor's semaphore belongs to one event loop.
+    key = (asyncio.get_running_loop(), id(registry_server), workers)
+    pool = _looping_pools.get(key)
+    if pool is None:
+        pool = _LoopingPool(workers)
+        _looping_pools[key] = pool
+    return pool
+
+
 class TaskRunner:
     """Runs single tasks of collated rows, flat or materialized, against Gym servers that are already running.
 
@@ -39,7 +69,9 @@ class TaskRunner:
     through the agent's `/run`, or a materialized row through the environment server its taskset routes to, and
     returns the rollout's outcome. The running servers' configuration is read from the registry server once and shared
     by every call, flat or materialized, so build a new `TaskRunner` after the deployment's servers change.
-    Concurrent calls in one event loop are supported.
+    Concurrent calls in one event loop are supported. When the served configuration enables `assess_looping`,
+    completed rollouts include `is_looping` in `raw`. Runners using the same registry object in one event loop
+    share `looping_workers` CPU processes.
     """
 
     @experimental(once=True)
@@ -47,9 +79,17 @@ class TaskRunner:
         self._helper = RolloutCollectionHelper(reuse_server_client=True)
         self._registry_server = registry_server
         self._row_of_task = _first_row_of_each_task(rows)
+        self._looping_pool: _LoopingPool | None = None
 
     def task_ids(self) -> list[str]:
         return list(self._row_of_task)
+
+    @cached_property
+    def _looping_workers(self) -> int | None:
+        config = self._helper.setup_server_client(self._registry_server).global_config_dict
+        if not TypeAdapter(bool).validate_python(config.get("assess_looping", False)):
+            return None
+        return LoopingAssessmentConfig.model_validate(config).looping_workers
 
     @experimental(once=True)
     async def run_task(self, task_id: str, *, rollout_id: Optional[str] = None) -> RolloutOutcome:
@@ -66,6 +106,8 @@ class TaskRunner:
         if task_id not in self._row_of_task:
             raise ConfigError(f"No input rows for task ids {[task_id]}")
         task_row = self._row_of_task[task_id]
+        if (workers := self._looping_workers) is not None:
+            self._looping_pool = _looping_pool(self._registry_server, workers)
         global_config_dict = (
             self._helper.setup_server_client(self._registry_server).global_config_dict
             if is_materialized_task_row(task_row)
@@ -81,6 +123,7 @@ class TaskRunner:
             head_server_config=self._registry_server,
             max_num_tries=_MAX_RUN_TRIES,
             connect_grace_s=_CONNECT_GRACE_S,
+            looping_assessor=self._looping_pool.assessor if self._looping_pool else None,
         )
         try:
             (completion,) = completions
@@ -88,6 +131,8 @@ class TaskRunner:
         finally:
             await completions.aclose()
         outcome = _outcome(result)
+        if self._looping_pool is not None:
+            outcome.raw["is_looping"] = resolved_row["is_looping"]
         _record_outcome(outcome, _dispatch_label(self._helper, resolved_row))
         return outcome
 
