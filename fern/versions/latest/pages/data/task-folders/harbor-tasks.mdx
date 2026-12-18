@@ -110,8 +110,9 @@ seed, but Harbor's Docker environment does not, so to run the task under Harbor 
 Without `workdir`, the task runs in the image's `WORKDIR`, which is `/` for an image that sets none, such as
 `python:3.12-slim`. Claude Code and several other harnesses refuse to work in `/`. `timeout_multiplier` and
 `resource_multiplier` under `[gym.defaults]` in `dataset.toml` scale every task's time limits and its cpus, memory
-and storage. Gym takes the task ID from the folder name, not from `[task].name`. Harbor keys a dataset on
-`[task].name`, so give every task its own name if you plan to publish.
+and storage. A local dataset without `taskset.yaml` uses folder names as task IDs.
+When you [contribute a taskset](/main/contribute/environments/adding-a-benchmark#contribute-a-taskset),
+give each task a unique `[task].name`. NeMo Gym uses that name in the index and results.
 
 ### The environment
 

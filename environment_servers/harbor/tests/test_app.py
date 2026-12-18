@@ -5789,6 +5789,20 @@ class TestGeneralization:
         assert len(uploaded_file(verifier, "trajectory.json")) == 1
         assert agent.stopped and verifier.stopped and not server._sandboxes
 
+    async def test_catalog_id_uses_the_mapped_folder_and_labels_the_score(self, tmp_path, monkeypatch):
+        server, task, _, _ = make_server(tmp_path, monkeypatch, toml=TASK_TOML + '\n[task]\nname = "org/greeting"\n')
+        mapping = server.config.tasksets["ds"]
+        mapping.tasks = {"org/greeting": task.digest}
+        mapping.paths = {"org/greeting": "hello"}
+        scored = []
+        monkeypatch.setattr(server, "_trace_score", lambda task_id, key, result: scored.append(task_id))
+
+        response = await run_episode(server, task, task_id="org/greeting")
+
+        assert response.failure is None, response.failure
+        assert response.task_id.task_id == "org/greeting"
+        assert scored == ["org/greeting"]
+
     async def test_nested_tasks_resolve_through_the_mapping_path_and_the_dataset_root(self, tmp_path, monkeypatch):
         server, _, _, _ = make_server(tmp_path, monkeypatch)
         root = tmp_path / "datasets" / "ds"

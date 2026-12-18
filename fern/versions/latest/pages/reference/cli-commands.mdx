@@ -399,6 +399,12 @@ Run `gym dataset index FOLDER --output FILE` after pulling or generating the tas
 Add `--check` to compare the local tasks with an existing index without updating any input files.
 Both commands work offline and require no image builds.
 
+For a taskset with `taskset.yaml`, the index and results share the same task ID. For example, when
+running `gym eval run` or `gym dataset validate`, both `--only-tasks fix-git` and
+`--only-tasks terminal-bench/fix-git` select the Terminal-Bench 2.1 task whose ID is
+`terminal-bench/fix-git`. `--exclude-tasks` follows the same rule. Patterns containing `/` match
+the full ID. Other patterns match folder names, so `fix-*` still selects the same folders.
+
 ### `gym dataset init`
 
 Scaffold a dataset in the Harbor task format: `dataset.toml` with a `[gym]` table and one task with an

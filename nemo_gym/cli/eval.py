@@ -1559,17 +1559,18 @@ def run_target(args: argparse.Namespace, overrides: list[str], *, benchmark: Har
     cache = _resumable_cache(collection)
     if cache is not None:
         # Check the selection and digests before replacing the saved run's rows and metrics.
-        expected = _resume_candidates(prepared, collection)
-        conflict = _resume_conflict(cache, expected)
+        expected = _validation_rows(cache)
+        selected = _resume_task_ids(prepared, expected)
+        candidates = _resume_candidates(selected, collection)
+        conflict = _resume_conflict(cache, candidates, cached=expected)
         if conflict:
             args._parser.error(conflict)
         # The collector resumes the schedule it saved (the materialized inputs: every task and repeat as that run
         # expanded them, with the input each carried), not the rows the current config expands: a resume with
         # another `num_repeats` passes the check above and dispatches no further attempts, so the summary's
         # expected attempts and input echo are the saved ones, not a missing attempt the run never owed.
-        expected = _validation_rows(cache)
-        resumed = _resume_metadata(prepared, expected, Path(collection.output_jsonl_fpath))
-        if resumed.dataset_digest != prepared.dataset_digest:
+        resumed = _resume_metadata(selected, expected, Path(collection.output_jsonl_fpath))
+        if selected is not prepared or resumed.dataset_digest != prepared.dataset_digest:
             build_run(resumed, agent, sandbox=sandbox, overrides=overrides, benchmark_run=benchmark is not None)
             _resolved_collection(tokens, resumed)
         prepared = resumed
@@ -1607,6 +1608,33 @@ def _collector_split() -> str | None:
     return str(split) if split else None
 
 
+def _cached_task_data(cached: list[dict[str, object]]) -> dict[str, Any] | None:
+    task_input = cached[0].get("task_input") if cached else None
+    data = task_input.get("task_data") if isinstance(task_input, dict) else None
+    return data if isinstance(data, dict) else None
+
+
+def _resume_task_ids(prepared: PreparedTaskset, cached: list[dict[str, object]]) -> PreparedTaskset:
+    """Resume a folder-keyed run with its original IDs in both rows and server config.
+
+    Only the actual folders in this selection qualify. The regular checks still compare the taskset,
+    selection, digests and version before dispatch.
+    """
+    from nemo_gym.data.tasks.harbor.digest import TASKSET_VERSION_KEY
+
+    data = _cached_task_data(cached)
+    if data is None or prepared.taskset_version is None:
+        return prepared
+    saved = {_validation_key(row)[1] for row in cached}
+    if not saved <= {task.path.name for task in prepared.tasks}:
+        return prepared
+    # A limit can leave only unnamed tasks in the cache. A run from before registration still used
+    # folders for the entire server mapping, including tasks beyond the limit.
+    if data.get(TASKSET_VERSION_KEY) and saved <= {task.task_id for task in prepared.tasks}:
+        return prepared
+    return replace(prepared, tasks=[replace(task, task_id=task.path.name) for task in prepared.tasks])
+
+
 def _resume_candidates(prepared: PreparedTaskset, collection: "RolloutCollectionConfig") -> list[dict[str, Any]]:
     """Apply the collector's selection and repeats without replacing saved rows or deleting their metrics."""
     from tempfile import TemporaryDirectory
@@ -1626,11 +1654,8 @@ def _resume_metadata(prepared: PreparedTaskset, cached: list[dict[str, object]],
     from nemo_gym.data.tasks.harbor.materialize import environment_server_instance
     from nemo_gym.rollouts.rollout_recovery import config_identity_path_for, manifest_path_for
 
-    if not cached:
-        return prepared
-    task_input = cached[0].get("task_input")
-    data = task_input.get("task_data") if isinstance(task_input, dict) else None
-    if not isinstance(data, dict):
+    data = _cached_task_data(cached)
+    if data is None:
         return prepared
     version = data.get(TASKSET_VERSION_KEY)
     digest = data.get(DATASET_DIGEST_KEY)
@@ -1959,11 +1984,15 @@ def _resumable_cache(collection: "RolloutCollectionConfig") -> Path | None:
     return materialized
 
 
-def _resume_conflict(materialized: Path, expected: list[dict[str, object]]) -> str | None:
+def _resume_conflict(
+    materialized: Path, expected: list[dict[str, object]], *, cached: list[dict[str, object]] | None = None
+) -> str | None:
     """Why ``--resume`` cannot go ahead: the cached rows name other tasks or digests than the rows the collector
     would run now (``expected``, after ``limit``)."""
 
-    detail = resume_differences(_validation_rows(materialized), expected, validation=False)
+    detail = resume_differences(
+        _validation_rows(materialized) if cached is None else cached, expected, validation=False
+    )
     if not detail:
         return None
     return (
@@ -2044,7 +2073,8 @@ def validate_target(
         if cache is not None:
             # Reject a stale selection or digest so a saved reward cannot validate a changed solution.
             cached_rows = _validation_rows(cache)
-            candidates = _resume_candidates(prepared, collection)
+            selected = _resume_task_ids(prepared, cached_rows)
+            candidates = _resume_candidates(selected, collection)
             detail = resume_differences(cached_rows, candidates, validation=True)
             if detail:
                 raise ConfigError(
@@ -2069,8 +2099,8 @@ def validate_target(
             # What the collector resumes is its saved schedule (see run_target): the report and the summary
             # expect the saved attempts, with the input each carried.
             expected = cached_rows
-            resumed = _resume_metadata(prepared, expected, rollouts)
-            if resumed.dataset_digest != prepared.dataset_digest:
+            resumed = _resume_metadata(selected, expected, rollouts)
+            if selected is not prepared or resumed.dataset_digest != prepared.dataset_digest:
                 build_run(resumed, agent, sandbox=sandbox, overrides=overrides)
                 _resolved_collection(tokens, resumed)
             prepared = resumed

@@ -19,6 +19,7 @@ from nemo_gym.config.global_config import (
 )
 from nemo_gym.core.episode_types import is_materialized_task_row
 from nemo_gym.data.task_selection import row_task_id, select_tasks
+from nemo_gym.environment.in_process.harbor import HARBOR_TASK_FOLDER
 from nemo_gym.environment.in_process.outcomes import RolloutOutcome, _outcome
 from nemo_gym.rollouts.looping import LoopingAssessmentConfig, LoopingAssessor
 from nemo_gym.rollouts.rollout_collection import (
@@ -79,6 +80,12 @@ class TaskRunner:
         self._helper = RolloutCollectionHelper(reuse_server_client=True)
         self._registry_server = registry_server
         self._row_of_task = _first_row_of_each_task(rows)
+        self._harbor_folders: dict[str, str] = {}
+        for task_id, row in self._row_of_task.items():
+            if is_materialized_task_row(row) and (folder := row.get(HARBOR_TASK_FOLDER)):
+                if folder in self._harbor_folders or folder in self._row_of_task:
+                    raise ConfigError(f"Ambiguous Harbor task folder {folder!r}")
+                self._harbor_folders[folder] = task_id
         self._looping_pool: _LoopingPool | None = None
 
     def task_ids(self) -> list[str]:
@@ -103,6 +110,7 @@ class TaskRunner:
         twice, as `gym eval run` does. Any other exception, such as a programming error, and cancellation
         propagate.
         """
+        task_id = self._harbor_folders.get(task_id, task_id)
         if task_id not in self._row_of_task:
             raise ConfigError(f"No input rows for task ids {[task_id]}")
         task_row = self._row_of_task[task_id]

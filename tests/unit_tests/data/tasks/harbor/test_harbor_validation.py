@@ -16,7 +16,7 @@ from nemo_gym.data.tasks.harbor.prepare import build_run, prepare_target, resolv
 from nemo_gym.data.tasks.harbor.validation_report import summarize_validation
 from nemo_gym.utils.path_utils import failures_path_for, materialized_path_for
 from tests.helpers.harbor_taskset import write_taskset
-from tests.unit_tests.data.tasks.harbor.test_harbor_tasks import write_task
+from tests.unit_tests.data.tasks.harbor.test_harbor_tasks import HELLO_TOML, write_task
 
 
 def result(task="a", *, index=0, repeat=0, **fields):
@@ -466,10 +466,12 @@ def _saved_results(folder: Path) -> dict[str, bytes]:
 def test_validate_preserves_version_and_refuses_to_resume_another_version(tmp_path, capsys, oracle_collection):
     write_task(tmp_path / "ds" / "a")
     write_taskset(tmp_path / "ds", name="ds", version="v1")
+    oracle_collection.payload = lambda row: result(row["task_id"]["task_id"])
     oracle_collection.invoke()
     rollouts = tmp_path / "results/harbor/validation/ds/rollouts.jsonl"
-    result = json.loads(rollouts.read_text())
-    assert result["_ng_taskset"] == "ds" and result["_ng_taskset_version"] == "v1"
+    row = json.loads(rollouts.read_text())
+    assert row["_ng_task_id"]["task_id"] == "harbor/hello-world"
+    assert row["_ng_taskset"] == "ds" and row["_ng_taskset_version"] == "v1"
     oracle_collection.invoke()
     assert len(oracle_collection.dispatched) == 1
     saved = _saved_results(rollouts.parent)
@@ -478,7 +480,7 @@ def test_validate_preserves_version_and_refuses_to_resume_another_version(tmp_pa
     with pytest.raises(SystemExit, match="1"):
         oracle_collection.invoke()
     assert "changed taskset version: v1 -> v2" in " ".join(capsys.readouterr().out.split())
-    assert json.loads(rollouts.read_text()) == result
+    assert json.loads(rollouts.read_text()) == row
     assert len(oracle_collection.dispatched) == 1
     assert _saved_results(rollouts.parent) == saved
 
@@ -752,11 +754,47 @@ def test_validate_resumes_unversioned_cache_without_relabeling_it(tmp_path, orac
     assert "taskset_version" not in summary
 
 
+def test_limited_run_keeps_folder_mapping_for_tasks_beyond_the_limit(tmp_path, oracle_collection):
+    folder = tmp_path / "ds"
+    write_task(folder / "a", toml=HELLO_TOML.replace('[task]\nname = "harbor/hello-world"', ""))
+    write_task(folder / "b")
+    oracle_collection.invoke("--limit", "1")
+    write_taskset(folder, name="ds", version="v1")
+    oracle_collection.invoke("--limit", "1")
+    assert [row["task_id"]["task_id"] for row in oracle_collection.dispatched] == ["a"]
+
+
+def test_interrupted_folder_run_keeps_the_same_ids_when_cataloged(tmp_path, oracle_collection):
+    folder = tmp_path / "ds"
+    write_task(folder / "a")
+    write_task(folder / "b", toml=HELLO_TOML.replace("hello-world", "second"))
+    oracle_collection.payload = lambda row: result(row["task_id"]["task_id"], index=row["_ng_task_index"])
+    oracle_collection.invoke()
+    output = tmp_path / "results/harbor/validation/ds"
+    rollouts = output / "rollouts.jsonl"
+    first, second = rollouts.read_bytes().splitlines(keepends=True)
+    rollouts.write_bytes(first + second[:10])
+
+    write_taskset(folder, name="ds", version="v1")
+    oracle_collection.invoke("--only-tasks", "harbor/hello-world,harbor/second")
+
+    assert [row["task_id"]["task_id"] for row in oracle_collection.dispatched] == ["a", "b", "b"]
+    assert rollouts.read_bytes().startswith(first)
+    rows = [json.loads(line) for line in rollouts.read_text().splitlines()]
+    assert [row["_ng_task_id"]["task_id"] for row in rows] == ["a", "b"]
+    assert all("_ng_taskset_version" not in row for row in rows)
+    config = yaml.safe_load((output / "run_config_harbor_oracle_agent.yaml").read_text())
+    server = config["environment_server_routes"]["ds"]
+    mapping = config[server]["environment_servers"]["harbor"]["tasksets"]["ds"]
+    assert set(mapping["tasks"]) == {"a", "b"}
+
+
 def test_validation_can_resume_after_an_unselected_task_changes(tmp_path, oracle_collection):
     folder = tmp_path / "ds"
     write_task(folder / "a")
-    write_task(folder / "b")
+    write_task(folder / "b", toml=HELLO_TOML.replace("hello-world", "b"))
     write_taskset(folder, name="ds", version="v1")
+    oracle_collection.payload = lambda row: result(row["task_id"]["task_id"])
     oracle_collection.invoke("--only-tasks", "a")
     summary = tmp_path / "results/harbor/validation/ds/rollouts_run_summary.json"
     before = json.loads(summary.read_text())
@@ -774,9 +812,9 @@ def eval_resume(tmp_path, monkeypatch, oracle_collection):
     """Run a model evaluation through the real CLI and collector with simulated server responses."""
     folder = tmp_path / "ds"
     write_task(folder / "a")
-    write_task(folder / "b")
+    write_task(folder / "b", toml=HELLO_TOML.replace("hello-world", "b"))
     monkeypatch.setattr(global_config, "gethostbyname", lambda _: "192.0.2.20")
-    oracle_collection.payload = lambda row: result(response={"metadata": {}})
+    oracle_collection.payload = lambda row: result(row["task_id"]["task_id"], response={"metadata": {}})
 
     def invoke():
         monkeypatch.setattr(global_config, "_GLOBAL_CONFIG_DICT", None)

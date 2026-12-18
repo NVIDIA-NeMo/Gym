@@ -44,8 +44,9 @@ names and source information are shareable. Keep a retrievable copy of the input
 | To find | Look for |
 | --- | --- |
 | The version a result came from | Match `_ng_taskset`, `_ng_taskset_version` and `_ng_dataset_digest` to `taskset_id`, `taskset_version` and `dataset_digest` in the index. |
-| A specific task | Match the result's task ID to `gym_task_id`. Where a conversion changed the ID, `original_task_id` records the previous value. |
+| A specific task | Match `_ng_task_id.task_id` in the result to `task_id` in the index. For example, both record `terminal-bench/fix-git`. |
 | A task change | Compare `digest` with the result's `_ng_digest`. It covers applicable dataset settings and shared verifier code. `folder_digest` covers the task files. The index separately lists executable files. |
+| The task folder | `folder` records the folder name when it differs from `task_id`. For a conversion, `original_task_id` records an earlier ID that could not be kept as the folder name. |
 | A Harbor package | `task_id` comes from `[task].name` or the folder name if the table is absent. `task_version` appears only when Harbor declares a version. Use `digest` for content checks. |
 
 Use a new taskset version and regenerate the index when the tasks change. A shared verifier fix can change
@@ -59,8 +60,9 @@ stored tasks, pull or generate the inputs and run `--check` where the files are 
 
 The dataset digest covers the bytes of `dataset.toml`, including comments and line endings. When resuming,
 Gym compares the selected tasks' digests and any taskset version recorded on both sides. It accepts older
-caches without a version and keeps the provenance of the original rows. If the recorded version changed,
-start a fresh run. Select one task with `--only-tasks` on the dataset to retain the full dataset identity.
+caches without a version. A run that started with folder IDs keeps those IDs when resumed, including on
+the remaining tasks. Start a fresh run to switch to Harbor names or a different taskset version.
+Select one task with `--only-tasks` on the dataset to retain the full dataset identity.
 
 ## Pulled datasets
 

@@ -47,7 +47,7 @@ def test_index_roundtrip_and_verifier_change(dataset: Path, tmp_path: Path, monk
     first = json.loads(saved)
     assert first["taskset_id"] == "examples/greetings"
     assert first["taskset_version"] == "2.0.0"
-    assert [(row["task_id"], row["gym_task_id"], row["task_version"]) for row in first["tasks"]] == [
+    assert [(row["task_id"], row["folder"], row["task_version"]) for row in first["tasks"]] == [
         ("nemo-gym/hello-dataset-goodbye", "goodbye", "1.0.0"),
         ("nemo-gym/hello-dataset-hello", "hello", "1.0.0"),
     ]
@@ -81,11 +81,12 @@ def test_prepared_rows_match_the_full_version(example: str, tmp_path: Path) -> N
     output = folder / "taskset-index.json"
     index_taskset(folder, output)
     index = json.loads(output.read_text())
-    tasks = {task["gym_task_id"]: task for task in index["tasks"]}
+    tasks = {task["task_id"]: task for task in index["tasks"]}
+    assert all("gym_task_id" not in task for task in index["tasks"])
     assert len(tasks) == 2
     if example == "hello_parameterized_tasks":
         assert index["harbor_dataset"] == {"name": "nemo-gym/hello-parameterized-tasks", "version": "1.0.0"}
-        assert tasks["addition"]["task_id"] == "addition"
+        assert "folder" not in tasks["addition"]
         assert "task_version" not in tasks["addition"]
         assert len(tasks["addition"]["digest"]) == 64
     assert _check_checkout_indexes(tmp_path) == [output]
@@ -126,7 +127,7 @@ def test_index_after_removing_a_prepared_local_task(dataset: Path, tmp_path: Pat
     index_taskset(dataset, output, check=True)
     updated = json.loads(output.read_text())
     assert updated["taskset_version"] == "2.0.1"
-    assert [row["gym_task_id"] for row in updated["tasks"]] == ["goodbye"]
+    assert [row["task_id"] for row in updated["tasks"]] == ["nemo-gym/hello-dataset-goodbye"]
     assert updated["dataset_digest"] == Manifest.build(dataset, source="local").digest
     assert record.read_bytes() == previous
 
@@ -149,7 +150,7 @@ def test_shared_verifier_digest_matches_rows(dataset: Path, tmp_path: Path) -> N
     index = json.loads(output.read_text())
     prepared = prepare_target(str(dataset), output_root=tmp_path / "results")
     assert {task.task_id: task.digest for task in prepared.tasks} == {
-        row["gym_task_id"]: row["digest"] for row in index["tasks"]
+        row["task_id"]: row["digest"] for row in index["tasks"]
     }
     goodbye, hello = index["tasks"]
     assert hello["digest"] != hello["folder_digest"]
@@ -239,7 +240,7 @@ def test_original_id_exceptions_are_explicit_and_one_to_one(dataset: Path) -> No
     index_taskset(dataset, output)
     goodbye, hello = json.loads(output.read_text())["tasks"]
     assert "original_task_id" not in goodbye
-    assert (hello["gym_task_id"], hello["original_task_id"]) == ("hello", "suite/hello")
+    assert (hello["folder"], hello["original_task_id"]) == ("hello", "suite/hello")
 
 
 def _check_checkout_indexes(root: Path) -> list[Path]:

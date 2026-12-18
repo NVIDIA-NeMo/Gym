@@ -224,7 +224,7 @@ def taskset_mapping(tasks: list[HarborTask], folder: Path) -> dict[str, Any]:
     """Where a taskset's folders live and which digest each task had at materialization.
 
     Servers resolve a task as ``<folder>/<task_id>``, or ``<folder>/<paths[task_id]>`` for a task
-    found below the first level (see :func:`nemo_gym.data.tasks.harbor.task.discover_tasks`). For a
+    whose relative path differs from its ID (a nested folder or a task named in ``task.toml``). For a
     folder of task folders ``folder`` is the folder itself; for a single task folder it is the
     task's parent, so ``folder`` is always the root the tasks were discovered under.
     """

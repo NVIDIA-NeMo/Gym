@@ -17,7 +17,12 @@ from nemo_gym.data.tasks.harbor.hub import DATASETS_DIR_ENV
 from nemo_gym.environment.in_process import PlannedBenchmark, TaskRunner, plan_benchmark, serve_benchmark
 from nemo_gym.environment.in_process import harbor as harbor_module
 from tests.helpers.harbor_taskset import write_taskset
-from tests.unit_tests.data.tasks.harbor.harbor_build_helpers import PULL_DOCKERFILE, write_base_record, write_task
+from tests.unit_tests.data.tasks.harbor.harbor_build_helpers import (
+    PULL_DOCKERFILE,
+    TOML,
+    write_base_record,
+    write_task,
+)
 
 
 AGENT_CONFIG = "responses_api_agents/harbor_oracle_agent/configs/harbor_oracle_agent.yaml"
@@ -34,7 +39,9 @@ def harbor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     settings (`fixture_harbor_slow`)."""
     dataset = tmp_path / "datasets" / "fixture_ds"
     for name in ("alpha", "beta"):
-        write_task(dataset / name, dockerfile=PULL_DOCKERFILE, extra={})
+        write_task(
+            dataset / name, dockerfile=PULL_DOCKERFILE, toml=TOML.replace("org/hello", f"org/task-{name}"), extra={}
+        )
     write_base_record(dataset)
     presets = {
         "fixture_harbor": {"config_paths": [AGENT_CONFIG], "num_repeats": 8},
@@ -64,6 +71,32 @@ class TestPlanHarborBenchmark:
         (row,) = planned.rows
         assert row["task_id"] == {"taskset": "fixture_ds", "task_id": "alpha"}
         assert row["task_input"]["responses_create_params"]["input"][0]["content"] == "Do it.\n"
+
+    @pytest.mark.parametrize("selector", ["alpha", "org/task-alpha"])
+    async def test_catalog_selection_and_dispatch_use_the_same_task_id(
+        self, harbor: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selector: str
+    ) -> None:
+        from tests.unit_tests.environment.test_in_process import TestTaskRunner, _FakeRuns
+
+        write_taskset(harbor, name="suite/fixture", version="v1")
+        planned = PlannedBenchmark.from_json(_plan(tmp_path / "work", [selector]).to_json())
+        assert planned.task_ids() == planned.plan.selected_task_ids == ["org/task-alpha"]
+        config = yaml.safe_load(Path(planned.harbor.config_paths[0]).read_text())
+        server = config["environment_server_routes"]["suite/fixture"]
+        mapping = config[server]["environment_servers"]["harbor"]["tasksets"]["suite/fixture"]
+        assert mapping["paths"] == {"org/task-alpha": "alpha"}
+        assert list(mapping["tasks"]) == ["org/task-alpha"]
+
+        runs = _FakeRuns()
+        TestTaskRunner._serve(monkeypatch, runs)
+        TestTaskRunner._registry_config(monkeypatch, config)
+        runner = TaskRunner(planned.rows, registry_server=HEAD)
+        assert runner.task_ids() == ["org/task-alpha"]
+        await runner.run_task(selector)
+        (sent,) = runs.sent[0]
+        assert sent["task_id"] == {"taskset": "suite/fixture", "task_id": "org/task-alpha"}
+        with pytest.raises(ConfigError, match="No input rows"):
+            await runner.run_task("task-alpha")
 
     def test_plans_every_task_once_whatever_the_benchmarks_repeats(self, harbor: Path, tmp_path: Path) -> None:
         planned = _plan(tmp_path / "work")

@@ -12,11 +12,11 @@ from nemo_gym.data.tasks.harbor.digest import executable_files
 from nemo_gym.data.tasks.harbor.entries import DatasetEntry
 from nemo_gym.data.tasks.harbor.manifest import check_manifest
 from nemo_gym.data.tasks.harbor.models import HarborTaskConfig
-from nemo_gym.data.tasks.harbor.parameterized import is_harbor_name, is_template_folder, render_template_folder
+from nemo_gym.data.tasks.harbor.parameterized import is_template_folder, render_template_folder
 from nemo_gym.data.tasks.harbor.prepare import entry_folder
 from nemo_gym.data.tasks.harbor.python_verifier import python_verifier_for
 from nemo_gym.data.tasks.harbor.task import TASK_FILE, effective_task_digest, iter_task_folders
-from nemo_gym.data.tasks.harbor.taskset import TasksetMetadata, read_taskset
+from nemo_gym.data.tasks.harbor.taskset import TasksetMetadata, read_taskset, taskset_task_id
 
 
 def _index(root: Path, metadata: TasksetMetadata) -> dict[str, object]:
@@ -28,7 +28,7 @@ def _index(root: Path, metadata: TasksetMetadata) -> dict[str, object]:
 
     unknown = metadata.original_task_ids.keys() - digests.keys()
     if unknown:
-        raise ValueError(f"Unknown converted task IDs in original_task_ids: {sorted(unknown)}")
+        raise ValueError(f"Unknown task folders in original_task_ids: {sorted(unknown)}")
     originals = {metadata.original_task_ids.get(key, key) for key in digests}
     if len(originals) != len(digests):
         raise ValueError("original_task_ids must identify a unique original ID for each task")
@@ -39,9 +39,7 @@ def _index(root: Path, metadata: TasksetMetadata) -> dict[str, object]:
             raise ValueError(f"Task folder must not be a symlink: {folder}")
         raw = tomllib.loads(path.read_text(encoding="utf-8"))
         config = HarborTaskConfig.model_validate(raw)
-        name = config.task.get("name") if "task" in raw else folder.name
-        if not isinstance(name, str) or ("task" in raw and not is_harbor_name(name)):
-            raise ValueError(f"{path}: [task].name must be org/name")
+        name = taskset_task_id(folder, raw)
         if name in tasks:
             raise ValueError(f"{path}: duplicate Harbor task ID {name!r}")
         version = config.task.get("version")
@@ -53,7 +51,7 @@ def _index(root: Path, metadata: TasksetMetadata) -> dict[str, object]:
         verifier = python_verifier_for(folder, root) if not config.steps else None
         digest = effective_task_digest(folder, folder_digest, dataset, root=root, python_verifier=verifier)
         tasks[name] = {
-            "gym_task_id": folder.name,
+            **({"folder": folder.name} if name != folder.name else {}),
             **({"task_version": version} if version is not None else {}),
             "executable_files": executable_files(folder),
             "digest": digest,

@@ -2172,6 +2172,72 @@ class TestInstruction:
 
 @pytest.mark.usefixtures("fake_registry")
 class TestCli:
+    @pytest.mark.parametrize(
+        "selection",
+        [
+            {"only": ["old-id"]},
+            {"only": ["org/greeting"]},
+            {"exclude": ["org*", "oth*"]},
+            {"only": ["org/*"], "exclude": ["other"]},
+            {"exclude": ["org/other"]},
+        ],
+    )
+    def test_catalog_task_name_for_rows_and_server_mapping(self, tmp_path, selection):
+        folder = tmp_path / "ds"
+        task = write_task(folder / "nested" / "old-id", toml=HELLO_TOML.replace("harbor/hello-world", "org/greeting"))
+        write_taskset(folder, name="suite/example", version="v1")
+        write_task(
+            folder / "other", toml=HELLO_TOML.replace("harbor/hello-world", "org/other"), dockerfile="FROM other:1"
+        )
+        (folder / "dataset.toml").write_text('[gym.tasks."old-id".environment]\nenv = { A = "1" }\n')
+        prepared = prepare_target(str(folder), output_root=tmp_path / "out", **selection)
+        assert FakeRegistryClient.resolved == ["ubuntu:24.04"]
+        [loaded] = prepared.tasks
+        assert loaded.task_id == "org/greeting" and loaded.path == task
+        assert loaded.env == {"A": "1"}
+        assert loaded.digest == load_task(task, root=folder).digest
+        row = json.loads(prepared.rows_path.read_text())
+        assert row["task_id"] == {"taskset": "suite/example", "task_id": "org/greeting"}
+        assert materialize_module.taskset_mapping(prepared.tasks, prepared.folder) == {
+            "folder": str(folder.resolve()),
+            "tasks": {"org/greeting": row["task_input"]["task_data"][DIGEST_KEY]},
+            "paths": {"org/greeting": "nested/old-id"},
+        }
+
+    def test_catalog_rejects_duplicate_names_before_selection_and_image_work(self, tmp_path):
+        folder = tmp_path / "ds"
+        write_task(folder / "a")
+        write_task(folder / "b")
+        write_taskset(folder, name="ds", version="v1")
+        with pytest.raises(HarborTaskError, match="duplicate Harbor task ID 'harbor/hello-world'"):
+            prepare_target(str(folder), output_root=tmp_path / "out", only=["a"])
+        assert FakeRegistryClient.resolved == []
+        # A local, unregistered dataset can still run tasks that share a label.
+        (folder / "taskset.yaml").unlink()
+        assert [task.task_id for task in prepare_target(str(folder), output_root=tmp_path / "out").tasks] == ["a", "b"]
+
+    def test_catalog_skipped_tasks_use_the_same_ids_as_rows(self, tmp_path):
+        folder = tmp_path / "ds"
+        write_task(folder / "a")
+        broken = write_task(folder / "b", toml=HELLO_TOML.replace("harbor/hello-world", "org/missing"))
+        (broken / "instruction.md").unlink()
+        write_taskset(folder, name="ds", version="v1")
+        prepared = prepare_target(str(folder), output_root=tmp_path / "out")
+        assert list(prepared.skipped) == ["org/missing"]
+        assert json.loads((prepared.output_dir / "skipped.json").read_text()) == prepared.skipped
+        filtered = prepare_target(str(folder), output_root=tmp_path / "out", exclude=["org/missing"])
+        assert filtered.skipped == {}
+
+    def test_catalog_folder_fallback_requires_absent_task_table(self, tmp_path):
+        folder = tmp_path / "ds"
+        task = write_task(folder / "a", toml=HELLO_TOML.replace('name = "harbor/hello-world"', ""))
+        write_taskset(folder, name="ds", version="v1")
+        with pytest.raises(HarborTaskError, match=r"\[task\].name must be org/name"):
+            prepare_target(str(folder), output_root=tmp_path / "out")
+        (task / "task.toml").write_text(HELLO_TOML.replace('[task]\nname = "harbor/hello-world"', ""))
+        prepared = prepare_target(str(folder), output_root=tmp_path / "out")
+        assert json.loads(prepared.rows_path.read_text())["task_id"] == {"taskset": "ds", "task_id": "a"}
+
     def test_prepare_local_folder(self, tmp_path):
         folder = tmp_path / "ds"
         write_task(folder / "a")
@@ -4089,8 +4155,8 @@ def test_eval_run_resume_refuses_a_changed_selection_or_digest(tmp_path, monkeyp
 
     monkeypatch.chdir(tmp_path)
     folder = tmp_path / "ds"
-    write_task(folder / "alpha")
-    beta = write_task(folder / "beta")
+    write_task(folder / "alpha", toml=HELLO_TOML.replace('[task]\nname = "harbor/hello-world"', ""))
+    beta = write_task(folder / "beta", toml=HELLO_TOML.replace("harbor/hello-world", "org/beta"))
     dispatched = []
     monkeypatch.setattr(main_module, "dispatch", lambda target, overrides: dispatched.append(overrides))
     # A fixed address: use_absolute_ip resolves the host name, which a stock Ubuntu box answers with 127.0.1.1.

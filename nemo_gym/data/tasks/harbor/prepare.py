@@ -25,6 +25,7 @@ import fnmatch
 import json
 import logging
 import shlex
+import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -97,9 +98,9 @@ from nemo_gym.data.tasks.harbor.registry import (
     RegistryClient,
     platform_pair,
 )
-from nemo_gym.data.tasks.harbor.task import HarborTask, discover_tasks, is_task_folder, iter_task_folders
+from nemo_gym.data.tasks.harbor.task import TASK_FILE, HarborTask, discover_tasks, is_task_folder, iter_task_folders
 from nemo_gym.data.tasks.harbor.task_data import check_task_folders, check_tasks, load_task_data_schema
-from nemo_gym.data.tasks.harbor.taskset import read_taskset
+from nemo_gym.data.tasks.harbor.taskset import read_taskset, taskset_task_id
 from nemo_gym.sandbox.compose_fields import DEFAULT_PLATFORM
 
 
@@ -221,6 +222,27 @@ def _write_skipped(output_dir: Path, errors: dict[str, HarborTaskError]) -> None
     )
 
 
+def _catalog_task_ids(root: Path) -> dict[str, str]:
+    """Resolve the entire taskset before selectors decide which images to record or build."""
+    ids: dict[str, str] = {}
+    seen: dict[str, Path] = {}
+    folders = [root] if is_task_folder(root) else iter_task_folders(root)
+    for folder in folders:
+        path = folder / TASK_FILE
+        if folder.is_symlink() or (path.is_symlink() and not path.resolve().is_relative_to(folder.resolve())):
+            raise HarborTaskError(f"Cannot read task ID through a link outside {folder}")
+        try:
+            raw = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise HarborTaskError(f"{path}: {exc}") from exc
+        task_id = taskset_task_id(folder, raw)
+        if task_id in seen:
+            raise HarborTaskError(f"{path}: duplicate Harbor task ID {task_id!r}, also declared in {seen[task_id]}")
+        seen[task_id] = path
+        ids[folder.name] = task_id
+    return ids
+
+
 def prepare_target(
     target: str,
     *,
@@ -257,6 +279,8 @@ def prepare_target(
     not import (:mod:`nemo_gym.data.tasks.harbor.task_data`); both are checked before any image is
     recorded or built, and the loaded tasks are checked again before a row is written.
 
+    In a cataloged taskset, ``[task].name`` supplies the row ID when present. It must be unique across the
+    taskset. Selection accepts both this ID and the folder name. Other targets keep their folder IDs.
     Tasks matching an ``exclude`` glob, or not matching an ``only`` glob, are left out of the
     rows and listed on stdout. Dockerfiles outside pull and overlay mode are built once and
     recorded before the tasks load, as ``build`` (the ``builds:`` configuration block) says; the
@@ -369,8 +393,13 @@ def prepare_target(
     if task_data_schema is not None and folder.is_dir():
         check_task_folders(task_data_schema, [folder] if is_task_folder(folder) else iter_task_folders(folder))
 
-    def selected(task_id: str) -> bool:
-        return selection_reason(task_id, exclude, only) is None
+    task_ids = _catalog_task_ids(folder) if metadata is not None else {}
+
+    def skip_reason(folder_name: str) -> str | None:
+        return selection_reason(task_ids.get(folder_name, folder_name), exclude, only, folder_name=folder_name)
+
+    def selected(folder_name: str) -> bool:
+        return skip_reason(folder_name) is None
 
     # A single task folder inside a fetched dataset is held here to the manifest its dataset folder's check holds it
     # to (the nearest fetched one within that check's discovery range: at most MAX_DISCOVERY_DEPTH levels up, through
@@ -426,11 +455,19 @@ def prepare_target(
     _write_skipped(output_dir, errors)
     _check_dataset_task_keys(folder, loaded, errors)
     identity = _dataset_identity(folder, loaded, identity, digests, parent=parent)
+    # Overrides, builds and manifest hashes use folders. Rows, the server mapping and reports use task IDs.
+    if metadata is not None:
+        for task in loaded:
+            if task_ids.get(task.path.name) != task.config.task.get("name", task.path.name):
+                raise HarborTaskError(f"Task ID changed during preparation: {task.path}")
+        loaded = [replace(task, task_id=task_ids[task.path.name]) for task in loaded]
     tasks, skipped = select_tasks(loaded, exclude, only)
     # A left-out task that did not load (its base image was not recorded) is left out, not reported as broken.
-    for task_id in [task_id for task_id in errors if not selected(task_id)]:
-        skipped.append((task_id, selection_reason(task_id, exclude, only)))
-        del errors[task_id]
+    for name in list(errors):
+        if (reason := skip_reason(name)) is not None:
+            skipped.append((task_ids.get(name, name), reason))
+            del errors[name]
+    errors = {task_ids.get(name, name): error for name, error in errors.items()}
     _write_skipped(output_dir, errors)
     for task_id, error in errors.items():
         logger.warning("Skipping task %s: %s", task_id, error)
@@ -988,7 +1025,7 @@ def select_tasks(
     kept: list[HarborTask] = []
     skipped: list[tuple[str, str]] = []
     for task in tasks:
-        reason = selection_reason(task.task_id, exclude, only)
+        reason = selection_reason(task.task_id, exclude, only, folder_name=task.path.name)
         if reason is None:
             kept.append(task)
         else:
@@ -996,11 +1033,19 @@ def select_tasks(
     return kept, skipped
 
 
-def selection_reason(task_id: str, exclude: list[str], only: list[str] | None = None) -> str | None:
+def selection_reason(
+    task_id: str, exclude: list[str], only: list[str] | None = None, *, folder_name: str | None = None
+) -> str | None:
     """Why ``--only-tasks``/``--exclude-tasks`` leave ``task_id`` out, or ``None`` when they keep it."""
-    if only and not any(fnmatch.fnmatchcase(task_id, pattern) for pattern in only):
+
+    def matches(pattern: str) -> bool:
+        # Keep a folder glob such as "t*" from matching every task under "terminal-bench/".
+        target = task_id if "/" in pattern or folder_name is None else folder_name
+        return fnmatch.fnmatchcase(target, pattern)
+
+    if only and not any(matches(pattern) for pattern in only):
         return "not in --only-tasks"
-    pattern = next((pattern for pattern in exclude if fnmatch.fnmatchcase(task_id, pattern)), None)
+    pattern = next((pattern for pattern in exclude if matches(pattern)), None)
     if pattern is not None:
         return f"excluded by --exclude-tasks {pattern!r}"
     return None
