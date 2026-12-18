@@ -27,6 +27,7 @@ frontierscience_research_frontierscience_judge_simple_agent:
       datasets:
       - name: frontierscience_research
         type: benchmark
+        taskset: frontierscience_research
         jsonl_fpath: benchmarks/frontierscience_research/data/frontierscience_research_benchmark.jsonl
         prompt_config: benchmarks/prompts/generic/default.yaml
         prepare_script: benchmarks/frontierscience_research/prepare.py

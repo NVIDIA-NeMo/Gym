@@ -36,6 +36,7 @@ aci_bench_resources_server:
       datasets:
       - name: aci_bench
         type: benchmark
+        taskset: aci_bench
         jsonl_fpath: benchmarks/aci_bench/data/aci_bench_benchmark.jsonl
         prepare_script: benchmarks/aci_bench/prepare.py
         prompt_config: benchmarks/aci_bench/prompt.yaml

@@ -20,6 +20,7 @@ indic_math_500_math_with_judge_simple_agent:
       datasets:
         - name: indic_math_500
           type: benchmark
+          taskset: indic/math_500
           jsonl_fpath: benchmarks/indic/math_500/data/math_500_benchmark.jsonl
           prompt_config: benchmarks/prompts/generic/math.yaml
           prepare_script: benchmarks/indic/math_500/prepare.py

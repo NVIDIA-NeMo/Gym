@@ -13,6 +13,7 @@ visual_coding_opencode_agent:
       datasets:
       - name: babyvision_opencode
         type: benchmark
+        taskset: babyvision_opencode
         jsonl_fpath: benchmarks/babyvision_opencode/data/babyvision_opencode_benchmark.jsonl
         prepare_script: benchmarks/babyvision_opencode/prepare.py
         # prepare.py saves every image as a PNG with Pillow, which a dev install of Gym lacks.

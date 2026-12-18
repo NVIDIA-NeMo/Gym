@@ -17,6 +17,7 @@ indic_aime_2026_math_with_judge_simple_agent:
       datasets:
         - name: indic_aime_2026
           type: benchmark
+          taskset: indic/aime_2026
           jsonl_fpath: benchmarks/indic/aime_2026/data/aime_2026_benchmark.jsonl
           prepare_script: benchmarks/indic/aime_2026/prepare.py
           prompt_config: benchmarks/prompts/generic/math.yaml
