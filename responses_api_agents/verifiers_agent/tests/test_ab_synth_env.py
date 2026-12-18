@@ -260,7 +260,9 @@ class LoadEnvironmentTest(unittest.TestCase):
             self.assertEqual(tuple(getattr(env, n)(state) for n in names), counts)
             self.assertEqual(env.reward(state), reward)
             self.assertEqual(tuple(getattr(bench, n)(state) for n in names), counts)
-        self.assertEqual([f.__name__ for f in vf_env.rubric.funcs[1:5]], list(names))
+        # The env wraps its rubric in a RubricGroup, so read the functions from the plain Rubric inside it.
+        [reward_rubric] = [r for r in vf_env.rubric.rubrics if type(r).__name__ == "Rubric"]
+        self.assertEqual([f.__name__ for f in reward_rubric.funcs[1:5]], list(names))
 
     def test_a_bad_per_row_setting_refuses_the_row(self):
         for row in ({"max_turns": 0}, {"max_turns": True}, {"max_turns": "50"}, {"unavailable_call_break": "yes"}):
