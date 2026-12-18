@@ -101,15 +101,19 @@ def _manifest_configs() -> frozenset[Path]:
 
 
 @cache
+def _catalog_entries() -> tuple[EnvironmentCatalogEntry, ...]:
+    return (*_manifest_entries(), *_taskset_entries(REPO_ROOT))
+
+
+@cache
 def _manifest_harbor_targets() -> frozenset[str]:
-    entries = (*_manifest_entries(), *_taskset_entries(REPO_ROOT))
-    return frozenset(entry.harbor_target for entry in entries if entry.harbor_target is not None)
+    return frozenset(entry.harbor_target for entry in _catalog_entries() if entry.harbor_target is not None)
 
 
 def _taskset_problem(taskset: str) -> str | None:
     """Why ``taskset`` does not name an entry that has a manifest, or None when it does."""
     catalog_name = taskset.partition(":")[0]
-    if catalog_name not in {entry.name for entry in _manifest_entries()}:
+    if catalog_name not in {entry.name for entry in _catalog_entries()}:
         return f"names `{catalog_name}`, which has no manifest"
     return taskset_problem(taskset, catalog_name)
 

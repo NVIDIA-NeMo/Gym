@@ -1258,7 +1258,7 @@ def _inspect_usage(name: str, entry: EnvironmentCatalogEntry) -> str:
     if entry.harbor_target and entry.kind == "benchmark" and entry.config_path != entry.taskset_path:
         return f"gym eval run --benchmark {name} --sandbox <provider> --model-type vllm_model"
     if entry.harbor_target:
-        return f"gym eval run {entry.harbor_target} --agent <harness> --sandbox <provider> --model-type vllm_model"
+        return f"gym eval run {shlex.quote(entry.harbor_target)} --agent <harness> --sandbox <provider> --model-type vllm_model"
     if entry.resources_server_selector:
         return f"gym env start --resources-server {entry.resources_server_selector} --model-type vllm_model"
     return f"gym env start --{entry.kind} {name} --model-type vllm_model"

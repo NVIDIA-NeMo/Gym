@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Release indexing, run provenance and compatibility with unregistered Harbor folders."""
+"""Taskset indexing, run provenance and compatibility with unregistered Harbor folders."""
 
 import json
 import shutil
@@ -16,6 +16,7 @@ from nemo_gym.data.tasks.harbor.manifest import Manifest
 from nemo_gym.data.tasks.harbor.prepare import prepare_target, resolve_agent
 from nemo_gym.data.tasks.harbor.run_summary import build_run_summary
 from nemo_gym.environment.taskset_index import index_taskset
+from tests.helpers.harbor_taskset import write_taskset
 from tests.unit_tests.data.tasks.harbor.test_harbor_tasks import write_task
 
 
@@ -23,9 +24,7 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 def _catalog(folder: Path, version: str = "2.0.0") -> None:
-    fields = yaml.safe_load((ROOT / "environments/harbor/terminal_bench_2_1/taskset.yaml").read_text())
-    fields.update(name="examples/greetings", version=version, licensing="Apache-2.0")
-    (folder / "taskset.yaml").write_text(yaml.safe_dump(fields))
+    write_taskset(folder, name="examples/greetings", version=version)
 
 
 @pytest.fixture
@@ -36,7 +35,7 @@ def dataset(tmp_path: Path) -> Path:
 
 
 def test_index_roundtrip_and_verifier_change(dataset: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    output = tmp_path / "release.json"
+    output = tmp_path / "version.json"
     command = ["gym", "dataset", "index", str(dataset), "--output", str(output)]
     monkeypatch.setattr(sys, "argv", command)
     main()
@@ -69,10 +68,13 @@ def test_index_roundtrip_and_verifier_change(dataset: Path, tmp_path: Path, monk
 
 
 @pytest.mark.parametrize("example", ["hello_dataset", "hello_parameterized_tasks"])
-def test_prepared_rows_match_the_full_release(example: str, tmp_path: Path) -> None:
+def test_prepared_rows_match_the_full_version(example: str, tmp_path: Path) -> None:
     folder = shutil.copytree(ROOT / "environments" / example, tmp_path / "local")
     _catalog(folder)
-    output = tmp_path / "index.json"
+    if example == "hello_parameterized_tasks":
+        path = folder / "dataset.toml"
+        path.write_text(path.read_text().replace("\n[gym]", '\n[gym]\ntype = "benchmark"'))
+    output = folder / "taskset-index.json"
     index_taskset(folder, output)
     index = json.loads(output.read_text())
     tasks = {task["gym_task_id"]: task for task in index["tasks"]}
@@ -80,12 +82,14 @@ def test_prepared_rows_match_the_full_release(example: str, tmp_path: Path) -> N
     if example == "hello_parameterized_tasks":
         assert index["harbor_dataset"] == {"name": "nemo-gym/hello-parameterized-tasks", "version": "1.0.0"}
         assert tasks["addition"]["task_id"] == "addition"
-        assert tasks["addition"]["task_version"] == "sha256:" + tasks["addition"]["digest"]
+        assert "task_version" not in tasks["addition"]
+        assert len(tasks["addition"]["digest"]) == 64
+    index_taskset(folder, output, check=True)
     prepared = prepare_target(str(folder), output_root=tmp_path / "results", only=[next(iter(tasks))])
     [row] = [json.loads(line) for line in prepared.rows_path.read_text().splitlines()]
-    assert row["task_id"] == {"taskset": "local", "task_id": next(iter(tasks))}
+    assert row["task_id"] == {"taskset": "examples/greetings", "task_id": next(iter(tasks))}
     data = row["task_input"]["task_data"]
-    assert data["_ng_taskset_id"] == index["taskset_id"] == "examples/greetings"
+    assert "_ng_taskset_id" not in data
     assert data["_ng_taskset_version"] == index["taskset_version"] == "2.0.0"
     assert data["_ng_dataset_digest"] == index["dataset_digest"]
     assert data["_ng_digest"] == tasks[row["task_id"]["task_id"]]["digest"]
@@ -98,15 +102,14 @@ def test_prepared_rows_match_the_full_release(example: str, tmp_path: Path) -> N
         run_config=None,
         expected=None,
     )
-    assert summary["taskset"] == "local"
-    assert summary["taskset_id"] == index["taskset_id"]
+    assert summary["taskset"] == index["taskset_id"]
     assert summary["taskset_version"] == index["taskset_version"]
 
 
 def test_shared_verifier_digest_matches_rows(dataset: Path, tmp_path: Path) -> None:
     shutil.rmtree(dataset / "hello/tests")
     (dataset / "verifier.py").write_text("def verify():\n    return 1.0\n")
-    output = tmp_path / "release.json"
+    output = tmp_path / "version.json"
     index_taskset(dataset, output)
     index = json.loads(output.read_text())
     prepared = prepare_target(str(dataset), output_root=tmp_path / "results")
@@ -128,7 +131,7 @@ def test_pulled_data_uses_entry_metadata_and_checks_source(tmp_path: Path, monke
     _catalog(folder)
     destination = entries.prepare_destination(entries.find_entry("example"))
     write_task(destination / "hello")
-    output = tmp_path / "release.json"
+    output = tmp_path / "version.json"
     with pytest.raises(ValueError, match="no fetch record"):
         index_taskset(folder, output)
     with pytest.raises(ValueError, match="no fetch record"):
@@ -139,8 +142,15 @@ def test_pulled_data_uses_entry_metadata_and_checks_source(tmp_path: Path, monke
     assert index["source"] == source
     prepared = prepare_target("example", output_root=tmp_path / "results")
     assert prepared.folder == destination
-    assert prepared.release.name == index["taskset_id"]
+    assert prepared.taskset == index["taskset_id"]
     assert prepared.dataset_digest == index["dataset_digest"]
+    table = folder / "dataset.toml"
+    original = table.read_bytes()
+    table.write_bytes(original + b"# changed\n")
+    with pytest.raises(ValueError, match="entry files differ"):
+        index_taskset(folder, output, check=True)
+    assert (destination / "dataset.toml").read_bytes() == original
+    table.write_bytes(original)
     (destination / "hello/instruction.md").write_text("edited")
     with pytest.raises(ValueError, match="hello"):
         index_taskset(folder, output, check=True)
@@ -148,21 +158,50 @@ def test_pulled_data_uses_entry_metadata_and_checks_source(tmp_path: Path, monke
 
 def test_index_rejects_ambiguous_tasks_or_output_inside_inputs(dataset: Path, tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="outside"):
-        index_taskset(dataset, dataset / "hello/release.json")
+        index_taskset(dataset, dataset / "hello/version.json")
     shutil.copyfile(dataset / "hello/task.toml", dataset / "goodbye/task.toml")
-    output = tmp_path / "release.json"
+    output = tmp_path / "version.json"
     with pytest.raises(ValueError, match="duplicate Harbor task ID"):
         index_taskset(dataset, output)
     assert not output.exists()
 
 
-def test_plain_folder_has_no_release_and_invalid_release_is_refused(dataset: Path, tmp_path: Path) -> None:
+def test_plain_folder_has_no_version_and_invalid_metadata_is_refused(dataset: Path, tmp_path: Path) -> None:
     path = dataset / "taskset.yaml"
     path.unlink()
     prepared = prepare_target(str(dataset), output_root=tmp_path / "results")
-    assert prepared.release is None
+    assert prepared.taskset_version is None
     for line in prepared.rows_path.read_text().splitlines():
         assert not {"_ng_taskset_id", "_ng_taskset_version"} & json.loads(line)["task_input"]["task_data"].keys()
     path.write_text("name: demo\nversion: one\nversion: two\n")
     with pytest.raises(ValueError, match="duplicate field"):
         prepare_target(str(dataset), output_root=tmp_path / "results")
+
+
+def test_check_is_read_only_and_detects_executable_changes(dataset: Path) -> None:
+    output = dataset / "taskset-index.json"
+    index_taskset(dataset, output)
+    record = dataset / "manifest.toml"
+    assert not record.exists()
+    index_taskset(dataset, output, check=True)
+    assert not record.exists()
+    script = dataset / "hello/tests/test.sh"
+    script.chmod(script.stat().st_mode ^ 0o100)
+    with pytest.raises(ValueError, match="differs"):
+        index_taskset(dataset, output, check=True)
+    assert not record.exists()
+
+
+def test_original_id_exceptions_are_explicit_and_one_to_one(dataset: Path) -> None:
+    path = dataset / "taskset.yaml"
+    fields = yaml.safe_load(path.read_text())
+    output = dataset / "taskset-index.json"
+    for mapping in ({"hello": "goodbye"}, {"missing": "unmapped"}):
+        path.write_text(yaml.safe_dump(fields | {"original_task_ids": mapping}))
+        with pytest.raises(ValueError, match="original_task_ids"):
+            index_taskset(dataset, output)
+    path.write_text(yaml.safe_dump(fields | {"original_task_ids": {"hello": "suite/hello"}}))
+    index_taskset(dataset, output)
+    goodbye, hello = json.loads(output.read_text())["tasks"]
+    assert "original_task_id" not in goodbye
+    assert (hello["gym_task_id"], hello["original_task_id"]) == ("hello", "suite/hello")

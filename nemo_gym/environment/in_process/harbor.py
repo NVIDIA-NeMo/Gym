@@ -63,10 +63,14 @@ class HarborRun:
     images: tuple[str, ...]
     config_paths: tuple[str, ...]
     skipped: Mapping[str, str] = field(default_factory=dict)
+    taskset: str | None = None
+    taskset_version: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "target": self.target,
+            "taskset": self.taskset,
+            "taskset_version": self.taskset_version,
             "agent": self.agent,
             "sandbox": self.sandbox,
             "dataset_digest": self.dataset_digest,
@@ -80,6 +84,8 @@ class HarborRun:
     def from_dict(cls, saved: Mapping[str, Any]) -> "HarborRun":
         return cls(
             target=saved["target"],
+            taskset=saved.get("taskset"),
+            taskset_version=saved.get("taskset_version"),
             agent=saved["agent"],
             sandbox=saved["sandbox"],
             dataset_digest=saved["dataset_digest"],
@@ -147,6 +153,8 @@ def prepare_harbor_run(
         raise ConfigError(f"Harbor target {benchmark.target!r}: {error}") from error
     run = HarborRun(
         target=benchmark.target,
+        taskset=prepared.taskset,
+        taskset_version=prepared.taskset_version,
         agent=agent.instance_name,
         sandbox=sandbox,
         dataset_digest=prepared.dataset_digest,

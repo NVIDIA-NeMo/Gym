@@ -1192,7 +1192,12 @@ def _dataset_init(args: argparse.Namespace, overrides: list[str]) -> None:
 
 def _register_dataset_index(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("folder", type=Path, help="Taskset folder containing taskset.yaml.")
-    parser.add_argument("--output", type=Path, required=True, help="Release index file outside the taskset.")
+    parser.add_argument(
+        "--output",
+        type=Path,
+        required=True,
+        help="Taskset index file. Use taskset-index.json to keep it in the entry.",
+    )
     parser.add_argument("--check", action="store_true", help="Verify the saved index instead of writing it.")
 
 
@@ -1211,21 +1216,20 @@ def _register_taskset(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("folder", type=Path, help="Folder containing the taskset.")
     parser.add_argument("--from-manifest", type=Path, help="Create taskset.yaml from this environment manifest.")
     parser.add_argument("--name", help="Catalog name when creating an entry. Defaults to the source manifest's name.")
+    parser.add_argument("--version", dest="taskset_version", help="Taskset version, required when creating an entry.")
     parser.add_argument(
-        "--version", dest="taskset_version", help="Taskset release version, required when creating an entry."
-    )
-    parser.add_argument(
-        "--data-access", choices=("public", "internal", "restricted"), help="Who may read this release."
+        "--data-access", choices=("public", "internal", "restricted"), help="Who may read this version."
     )
     parser.add_argument("--intended-use", choices=("training", "evaluation", "both"), help="Permitted use.")
     parser.add_argument("--source-revision", help="Input commit or sha256 digest for generated tasks.")
 
 
-def _dataset_manifest(args: argparse.Namespace, overrides: list[str]) -> None:
+def _dataset_taskset(args: argparse.Namespace, overrides: list[str]) -> None:
+    from nemo_gym.data.tasks.harbor.taskset import read_taskset
     from nemo_gym.environment.manifest import ManifestError
-    from nemo_gym.environment.taskset import create_taskset, read_taskset
+    from nemo_gym.environment.taskset import create_taskset
 
-    _reject_overrides(args, overrides, "gym dataset manifest")
+    _reject_overrides(args, overrides, "gym dataset taskset")
     try:
         if args.from_manifest is None:
             if any(
@@ -1463,11 +1467,11 @@ COMMANDS = {
     ),
     "dataset index": Command(
         target=_dataset_index,
-        summary="Record or verify task IDs, versions and checksums for a complete taskset release.",
+        summary="Record or verify task IDs, versions and checksums for a complete taskset version.",
         flags=(Flag(register=_register_dataset_index),),
     ),
-    "dataset manifest": Command(
-        target=_dataset_manifest,
+    "dataset taskset": Command(
+        target=_dataset_taskset,
         summary="Check taskset.yaml or create it from an environment or benchmark manifest.",
         flags=(Flag(register=_register_taskset),),
     ),

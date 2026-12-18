@@ -34,8 +34,8 @@ gym dataset rm                # delete a dataset from GitLab
 gym dataset migrate           # move a dataset from GitLab to HF
 gym dataset render            # generate a dataset preview (materialize prompts)
 gym dataset collate           # validate and collate a dataset
-gym dataset manifest <folder> # check taskset.yaml or generate it with --from-manifest
-gym dataset index <folder> --output FILE  # record the release or verify it with --check
+gym dataset index <folder> --output FILE  # record a version or verify it with --check
+gym dataset taskset <folder> # check taskset.yaml or generate it with --from-manifest
 gym dataset init <name>       # scaffold a Harbor-format dataset (dataset.toml plus one task; --parameterized for a template)
 gym dataset publish --harbor <target> --output <dir>  # write a Gym-authored dataset as plain Harbor task folders
 gym dataset pull <target>     # fetch a Harbor dataset (hub reference or committed entry) into environments/harbor/
@@ -385,17 +385,18 @@ Commands for preparing, previewing, and managing datasets. By default dataset tr
 HuggingFace commands require an `HF_TOKEN` environment variable (or `huggingface-cli login`). GitLab commands authenticate via `mlflow_tracking_token` in your YAML config (or the `MLFLOW_TRACKING_TOKEN` environment variable). See [Downloading from HuggingFace](/data/jsonl/download-huggingface) for HF authentication details.
 </Note>
 
-### `gym dataset manifest`
+### `gym dataset taskset`
 
-`gym dataset manifest FOLDER` checks portable taskset metadata and source pins without downloading data.
+`gym dataset taskset FOLDER` checks portable taskset metadata and source pins without downloading data.
 Use `--from-manifest FILE --version VERSION --data-access ACCESS --intended-use USE` to generate the file
 once. See [Add a Benchmark](/main/contribute/environments/adding-a-benchmark#contribute-a-taskset).
 
 ### `gym dataset index`
 
 Run `gym dataset index FOLDER --output FILE` after pulling or generating the tasks. Pass the folder containing
-`taskset.yaml` and a file outside the taskset. The command writes a [release index](/main/reference/task-folder-storage#taskset-releases)
-and refuses to overwrite an existing file. Add `--check` to compare the local tasks with a saved index.
+`taskset.yaml`. Save the [taskset index](/main/reference/task-folder-storage#taskset-versions) as
+`FOLDER/taskset-index.json` or outside the dataset. Gym refuses to overwrite a file.
+Add `--check` to compare the local tasks with an existing index without updating any input files.
 Both commands work offline and require no image builds.
 
 ### `gym dataset init`

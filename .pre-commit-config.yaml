@@ -69,6 +69,13 @@ repos:
         additional_dependencies: [pyyaml]
         files: ^(benchmarks|environments)/.*manifest\.yaml$
         pass_filenames: true
+      - id: check-taskset-versions
+        name: Require a version change for a changed taskset source or index
+        language: python
+        entry: python scripts/check_taskset_versions.py
+        additional_dependencies: [pyyaml]
+        files: ^environments/(harbor/)?[^/]+/(taskset\.yaml|dataset\.toml|taskset-index\.json)$
+        pass_filenames: false
       - id: update-readme-table
         name: Update environment list in README
         language: python

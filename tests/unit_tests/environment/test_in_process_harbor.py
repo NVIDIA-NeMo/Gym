@@ -16,6 +16,7 @@ from nemo_gym.data.tasks.harbor import build_options
 from nemo_gym.data.tasks.harbor.hub import DATASETS_DIR_ENV
 from nemo_gym.environment.in_process import PlannedBenchmark, TaskRunner, plan_benchmark, serve_benchmark
 from nemo_gym.environment.in_process import harbor as harbor_module
+from tests.helpers.harbor_taskset import write_taskset
 from tests.unit_tests.data.tasks.harbor.harbor_build_helpers import PULL_DOCKERFILE, write_base_record, write_task
 
 
@@ -235,11 +236,18 @@ class TestPlanHarborBenchmark:
             plan_benchmark("aime24", sandbox="docker")
 
     def test_the_planned_benchmark_survives_json(self, harbor: Path, tmp_path: Path) -> None:
+        write_taskset(harbor, name="suite/fixture", version="v1")
         planned = _plan(tmp_path / "work", ["alpha"])
 
         restored = PlannedBenchmark.from_json(planned.to_json())
 
         assert restored.harbor == planned.harbor
+        assert (restored.harbor.taskset, restored.harbor.taskset_version) == ("suite/fixture", "v1")
+        saved = json.loads(planned.to_json())
+        for field in ("taskset", "taskset_version"):
+            del saved["harbor"][field]
+        earlier = PlannedBenchmark.from_json(json.dumps(saved))
+        assert earlier.harbor.taskset_version is None
         assert restored.plan == planned.plan
         assert restored.rows == planned.rows
 

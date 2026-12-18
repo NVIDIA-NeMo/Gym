@@ -14,9 +14,8 @@ from typing_extensions import Self
 from nemo_gym.core.episode_types import MaterializedTask, TaskId
 from nemo_gym.core.responses_api_types import NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.data.tasks.harbor.dataset_config import GymDatasetConfig
-from nemo_gym.data.tasks.harbor.digest import DATASET_DIGEST_KEY, DIGEST_KEY
+from nemo_gym.data.tasks.harbor.digest import DATASET_DIGEST_KEY, DIGEST_KEY, TASKSET_VERSION_KEY
 from nemo_gym.data.tasks.harbor.errors import HarborTaskError
-from nemo_gym.data.tasks.harbor.release import TASKSET_ID_KEY, TASKSET_VERSION_KEY, TasksetRelease
 from nemo_gym.data.tasks.harbor.task import HarborTask, is_task_folder
 from nemo_gym.server_runtime.agent_context import AGENT_CONTEXT_KEY_NAME
 
@@ -119,7 +118,7 @@ def environment_server_instance(taskset: str) -> str:
 
 
 def materialize_task(
-    task: HarborTask, taskset: str, *, dataset_digest: str | None = None, release: TasksetRelease | None = None
+    task: HarborTask, taskset: str, *, dataset_digest: str | None = None, taskset_version: str | None = None
 ) -> MaterializedTask[HarborTaskInput]:
     """One row: the instruction as a user message, the folder digest and the task's fields in ``task_data``.
 
@@ -135,15 +134,14 @@ def materialize_task(
     shapes rewritten) without changing what any verifier sees.
 
     With ``dataset_digest``, the row also carries the dataset's digest (``manifest.toml``'s
-    ``[dataset].digest``). Rollout collection copies the digests and optional release from ``task_data`` onto every
+    ``[dataset].digest``). Rollout collection copies the digests and optional version from ``task_data`` onto every
     results row it writes, so each row then says which task folder and which dataset it ran.
     """
     task_data: dict[str, JsonValue] = {**task.task_data, DIGEST_KEY: task.digest}
     if dataset_digest is not None:
         task_data[DATASET_DIGEST_KEY] = dataset_digest
-    if release is not None:
-        task_data[TASKSET_ID_KEY] = release.name
-        task_data[TASKSET_VERSION_KEY] = release.version
+    if taskset_version is not None:
+        task_data[TASKSET_VERSION_KEY] = taskset_version
     if task.turns:
         task_input = HarborTaskInput(
             task_data=task_data,
@@ -180,7 +178,7 @@ def write_rows(
     *,
     dataset_digest: str | None = None,
     task_source: str | None = None,
-    release: TasksetRelease | None = None,
+    taskset_version: str | None = None,
 ) -> list[dict[str, Any]]:
     """Write one materialized row per task as JSONL and return the rows.
 
@@ -200,7 +198,7 @@ def write_rows(
     _validate_task_ids(tasks)
     label = task_source or taskset
     rows = [
-        materialize_task(task, taskset, dataset_digest=dataset_digest, release=release).model_dump(
+        materialize_task(task, taskset, dataset_digest=dataset_digest, taskset_version=taskset_version).model_dump(
             mode="json", exclude_unset=True
         )
         | {TASK_SOURCE_KEY: label}

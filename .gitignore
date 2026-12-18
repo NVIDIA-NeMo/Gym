@@ -269,6 +269,7 @@ environments/harbor/*/*
 !environments/harbor/*/README.md
 !environments/harbor/*/*.yaml
 !environments/harbor/*/dataset.toml
+!environments/harbor/*/taskset-index.json
 !environments/harbor/*/task_data.py
 environments/harbor/.harbor/
 

@@ -550,7 +550,7 @@ def check_task_manifest(task: Path, *, digests: dict[str, str] | None = None) ->
     return previous
 
 
-def check_manifest(folder: Path, *, digests: dict[str, str] | None = None) -> Manifest:
+def check_manifest(folder: Path, *, digests: dict[str, str] | None = None, write: bool = True) -> Manifest:
     """Recompute the manifest of ``folder`` from disk and reconcile it with the one on disk.
 
     - No manifest: the folder is a local dataset; one is written with source ``local``, unless git
@@ -578,7 +578,7 @@ def check_manifest(folder: Path, *, digests: dict[str, str] | None = None) -> Ma
       and the rewrite says which.
 
     ``digests`` are folder digests a loader already computed, extended in place with the rest.
-    Returns the manifest now on disk.
+    With write=False, perform all checks in memory and leave the on-disk record untouched.
     """
     folder = Path(folder)
     previous = Manifest.read(folder)
@@ -612,6 +612,8 @@ def check_manifest(folder: Path, *, digests: dict[str, str] | None = None) -> Ma
             )
     fresh = Manifest.build(folder, source=source, pins=pins, digests=digests, ref=ref)
     if previous is None:
+        if not write:
+            return fresh
         if tracked_by_git(folder):
             print(
                 f"Dataset digest {fresh.digest[:12]} computed in memory: git tracks {folder}, no {MANIFEST_FILE} written"
@@ -638,7 +640,7 @@ def check_manifest(folder: Path, *, digests: dict[str, str] | None = None) -> Ma
         why = f"task folders changed ({differences})"
     else:
         why = gym_layer_change(previous, fresh)
-    if _write_or_warn(fresh, folder):
+    if write and _write_or_warn(fresh, folder):
         report_rewrite(folder, previous, fresh, why)
     return fresh
 

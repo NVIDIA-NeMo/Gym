@@ -389,14 +389,13 @@ NG_ENVIRONMENT_SERVER_KEY = ENVIRONMENT_SERVER_STAMP_KEY_NAME
 NG_RESULT_TYPE_KEY = "_ng_result_type"
 NG_TASK_ID_KEY = "_ng_task_id"
 # Provenance stamps preparation writes into a materialized row's task_data (the same strings as
-# the digest and release keys in nemo_gym.data.tasks.harbor, which this module does not import).
+# the digest and version keys in nemo_gym.data.tasks.harbor, which this module does not import).
 # The collector copies only these from a row onto its record: task_data is dataset-controlled, and any
 # other `_ng_*` key there (`_ng_no_persist`, `_ng_failure_class`, ...) would steer the collector.
 NG_DIGEST_KEY = "_ng_digest"
 NG_DATASET_DIGEST_KEY = "_ng_dataset_digest"
-NG_TASKSET_ID_KEY = "_ng_taskset_id"
 NG_TASKSET_VERSION_KEY = "_ng_taskset_version"
-PROVENANCE_KEYS = (NG_DIGEST_KEY, NG_DATASET_DIGEST_KEY, NG_TASKSET_ID_KEY, NG_TASKSET_VERSION_KEY)
+PROVENANCE_KEYS = (NG_DIGEST_KEY, NG_DATASET_DIGEST_KEY, NG_TASKSET_VERSION_KEY)
 _NO_RESULT_FAILURE_CLASSES = frozenset(
     {
         AGENT_REQUEST_FAILED_FAILURE_CLASS,
@@ -679,7 +678,7 @@ def _sanitize_legacy_result(result: Dict) -> None:
 def _task_data_provenance(row: Mapping[str, Any]) -> Dict[str, Any]:
     """The :data:`PROVENANCE_KEYS` of a materialized row's ``task_data``: provenance stamps for the record.
 
-    Preparation writes the task and dataset digests and, for a catalog entry, its name and release.
+    Preparation writes the task and dataset digests and, for a catalog entry, its version.
     Results identify those inputs without the materialized-inputs sidecar. An Environment Server never
     returns them (``_ng_*`` is the collector's namespace), so the collector copies them from the row.
     Only allowlisted keys are copied: ``task_data`` comes from the dataset, and the collector reads other
@@ -1318,7 +1317,7 @@ def _collected_outcome(
             compatibility.pop("error")
         result = diagnostics | compatibility
     if _materialized_taskset(row) is not None and isinstance(result, dict):
-        # Preserve input digests and the optional taskset release on results and failures.
+        # Preserve input digests and the optional taskset version on results and failures.
         for key, value in _task_data_provenance(row).items():
             result.setdefault(key, value)
     _stamp_collector_fields(completed, result)

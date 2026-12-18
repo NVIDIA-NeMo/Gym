@@ -69,6 +69,7 @@ from nemo_gym.data.tasks.harbor.prepare import (
 )
 from nemo_gym.data.tasks.harbor.records import BUILT_IMAGES_FILE, IMAGE_CONFIGS_FILE
 from nemo_gym.data.tasks.harbor.task import discover_tasks, load_task, task_digest
+from tests.helpers.harbor_taskset import write_taskset
 from tests.unit_tests.data.tasks.harbor.harbor_registry_fakes import IMAGE_PATH, FakeRegistryClient
 
 
@@ -4048,6 +4049,22 @@ def test_eval_run_resume_refuses_a_changed_selection_or_digest(tmp_path, monkeyp
     assert len(dispatched) == 6 and "+limit=1" in dispatched[-1]
     assert "newly selected: beta" in refused("--resume")
     assert len(dispatched) == 6
+
+    # A cache from before catalog adoption remains usable. Save a versioned selection for the next resumes.
+    write_taskset(folder, name="ds", version="v1")
+    invoke("--resume", "--limit", "1")
+    assert len(dispatched) == 7
+    assert "_ng_taskset_version" not in rows.read_text()
+    invoke("--limit", "1")
+    materialized_path_for(rollouts).write_text(rows.read_text().splitlines(keepends=True)[0])
+    (beta / "instruction.md").write_text("An unrelated correction")
+    (folder / "dataset.toml").write_text("# comment only\n")
+    invoke("--resume", "--limit", "1")
+    assert len(dispatched) == 9
+    write_taskset(folder, name="ds", version="v2")
+    message = refused("--resume", "--limit", "1")
+    assert "changed taskset version: v1 -> v2" in message and "changed digest" not in message
+    assert len(dispatched) == 9
 
 
 def test_eval_run_resume_reports_a_config_error_cleanly(tmp_path, monkeypatch, capsys):

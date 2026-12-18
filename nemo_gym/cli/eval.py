@@ -125,9 +125,9 @@ from nemo_gym.data.tasks.harbor.registry import (
 )
 from nemo_gym.data.tasks.harbor.run_summary import NO_REFERENCE_SOLUTION, output_signatures, write_run_summary
 from nemo_gym.data.tasks.harbor.validation_report import (
-    _task_digests,
     _validation_key,
     _validation_rows,
+    resume_differences,
     summarize_validation,
 )
 from nemo_gym.environment.benchmark_preparation import (
@@ -1572,6 +1572,11 @@ def run_target(args: argparse.Namespace, overrides: list[str], *, benchmark: Har
         # another `num_repeats` passes the check above and dispatches no further attempts, so the summary's
         # expected attempts and input echo are the saved ones, not a missing attempt the run never owed.
         expected = _validation_rows(cache)
+        resumed = _resume_metadata(prepared, expected, Path(collection.output_jsonl_fpath))
+        if resumed.dataset_digest != prepared.dataset_digest:
+            build_run(resumed, agent, sandbox=sandbox, overrides=overrides, benchmark_run=benchmark is not None)
+            _resolved_collection(tokens, resumed)
+        prepared = resumed
     else:
         # A fresh start clears its output files only once the servers are up: what sits under those names now
         # is an earlier run's, and the summary must not report it as this run's if the collector never gets there.
@@ -1603,6 +1608,48 @@ def _collector_split() -> str | None:
 
     split = get_global_config_dict().get("split")
     return str(split) if split else None
+
+
+def _resume_metadata(prepared: PreparedTaskset, cached: list[dict[str, object]], rollouts: Path) -> PreparedTaskset:
+    """Keep the saved run's provenance once the selected tasks and their digests match."""
+    from nemo_gym.data.tasks.harbor.digest import DATASET_DIGEST_KEY, TASKSET_VERSION_KEY
+    from nemo_gym.data.tasks.harbor.materialize import environment_server_instance
+    from nemo_gym.rollouts.rollout_recovery import config_identity_path_for, manifest_path_for
+
+    if not cached:
+        return prepared
+    task_input = cached[0].get("task_input")
+    data = task_input.get("task_data") if isinstance(task_input, dict) else None
+    if not isinstance(data, dict):
+        return prepared
+    version = data.get(TASKSET_VERSION_KEY)
+    digest = data.get(DATASET_DIGEST_KEY)
+    if version == prepared.taskset_version and digest == prepared.dataset_digest:
+        return prepared
+
+    toml_digest = prepared.dataset_toml_digest
+    if digest != prepared.dataset_digest:
+        # A comment in dataset.toml changes both provenance fields. The collector still checks every
+        # resolved setting, the saved manifest, and the complete generated input against the original run.
+        try:
+            identity = json.loads(config_identity_path_for(manifest_path_for(rollouts)).read_bytes())
+            server = identity["servers"][environment_server_instance(prepared.taskset)]
+            mapping = server["environment_servers"]["harbor"]["tasksets"][prepared.taskset]
+            if isinstance(mapping, dict) and mapping.get("dataset_digest") == digest:
+                toml_digest = mapping.get("dataset_toml_digest")
+        except (KeyError, OSError, TypeError, ValueError):
+            pass  # The collector handles missing or unreadable recovery records.
+    # Regenerate from the current tasks, preserving only the saved version and dataset metadata. Never
+    # substitute cached instructions or task digests, or opt out of the collector's input checks.
+    write_rows(
+        prepared.tasks,
+        prepared.taskset,
+        prepared.rows_path,
+        dataset_digest=digest,
+        task_source=prepared.task_source,
+        taskset_version=version,
+    )
+    return replace(prepared, taskset_version=version, dataset_digest=digest, dataset_toml_digest=toml_digest)
 
 
 def _clear_collector_metrics(rollouts: Path, *, split: str | None) -> None:
@@ -1909,31 +1956,12 @@ def _resume_conflict(materialized: Path, expected: list[dict[str, object]]) -> s
     """Why ``--resume`` cannot go ahead: the cached rows name other tasks or digests than the rows the collector
     would run now (``expected``, after ``limit``)."""
 
-    def identity(row: dict[str, object]) -> tuple[str, str]:
-        return _validation_key(row)[:2]
-
-    cached = _task_digests(_validation_rows(materialized), identity)
-    current = _task_digests(expected, identity)
-    if cached == current:
+    detail = resume_differences(_validation_rows(materialized), expected, validation=False)
+    if not detail:
         return None
-    dropped = sorted(name for taskset, name in cached if (taskset, name) not in current)
-    added = sorted(name for taskset, name in current if (taskset, name) not in cached)
-    changed = sorted(
-        name for key, digest in current.items() if key in cached and cached[key] != digest for name in [key[1]]
-    )
-    detail = ", ".join(
-        part
-        for part in (
-            f"no longer selected: {', '.join(dropped)}" if dropped else "",
-            f"newly selected: {', '.join(added)}" if added else "",
-            f"changed digest: {', '.join(changed)}" if changed else "",
-        )
-        if part
-    )
     return (
-        f"Cannot resume from {materialized}: the release, task selection or task digests differ from the cached run "
-        f"({detail}). Rerun with the same --only-tasks/--exclude-tasks, or pass +resume_from_cache=false to "
-        f"start over, or a new +output_jsonl_fpath to keep the old results"
+        f"Cannot resume from {materialized} ({detail}). Rerun with the same --only-tasks/--exclude-tasks, "
+        "or pass +resume_from_cache=false to start over, or a new +output_jsonl_fpath to keep the old results"
     )
 
 
@@ -1995,7 +2023,7 @@ def validate_target(
         prepared.rows_path,
         dataset_digest=prepared.dataset_digest,
         task_source=prepared.task_source,
-        release=prepared.release,
+        taskset_version=prepared.taskset_version,
     )
     rollouts = prepared.output_dir / "rollouts.jsonl"
     expected = []
@@ -2017,11 +2045,12 @@ def validate_target(
         if cache is not None:
             # The collector resumes its saved inputs, not the just-prepared task rows. Reject a stale
             # selection or digest before startup so an old reward cannot validate a changed solution.
-            cached_digests = _task_digests(_validation_rows(cache), _validation_key)
-            if cached_digests != _task_digests(expected, _validation_key):
+            cached_rows = _validation_rows(cache)
+            detail = resume_differences(cached_rows, expected, validation=True)
+            if detail:
                 raise ConfigError(
                     f"Cannot resume Harbor validation from {cache}: "
-                    "the release, selected tasks or task digests have changed. Use +resume_from_cache=false "
+                    f"{detail}. Use +resume_from_cache=false "
                     "to validate the current tasks, or choose a new +output_jsonl_fpath to keep the old results."
                 )
             # Only the oracle agent stamps `response.metadata.oracle`. Cached results without it were written by
@@ -2040,7 +2069,12 @@ def validate_target(
                 )
             # What the collector resumes is its saved schedule (see run_target): the report and the summary
             # expect the saved attempts, with the input each carried.
-            expected = _validation_rows(cache)
+            expected = cached_rows
+            resumed = _resume_metadata(prepared, expected, rollouts)
+            if resumed.dataset_digest != prepared.dataset_digest:
+                build_run(resumed, agent, sandbox=sandbox, overrides=overrides)
+                _resolved_collection(tokens, resumed)
+            prepared = resumed
         else:
             # See run_target: a fresh start's files under the output names are an earlier run's until the
             # collector clears them, which happens only once the servers are up; the collated metrics of an

@@ -34,6 +34,7 @@ from nemo_gym.data.tasks.harbor.harbor_compat import environment_content_hash
 
 DIGEST_KEY = "_ng_digest"
 DATASET_DIGEST_KEY = "_ng_dataset_digest"
+TASKSET_VERSION_KEY = "_ng_taskset_version"
 
 _SINGLE_FILES = ("task.toml", "instruction.md", "README.md", "trajectory.json", "task_data.json")
 _DIRECTORIES = ("environment", "tests", "solution", "steps")
@@ -68,6 +69,15 @@ def _covered_files(path: Path) -> list[Path]:
     for name in _DIRECTORIES:
         files.extend(p for p in (path / name).rglob("*") if p.is_file())
     return sorted(files, key=lambda p: p.relative_to(path).as_posix())
+
+
+def executable_files(path: Path) -> list[str]:
+    """Covered task files with the Git executable bit set, in the same order as the content hash."""
+    return [
+        relative
+        for file in _covered_files(path)
+        if not is_ignored(relative := file.relative_to(path).as_posix()) and file.stat().st_mode & 0o100
+    ]
 
 
 def _covered_paths(path: Path) -> list[Path]:

@@ -15,46 +15,47 @@ the system temp folder until it shuts down. This page lists what each file is fo
 | `results/harbor/<taskset>/` | Rows, run config, rollouts, run summary and verifier logs of `gym eval run` |
 | `results/harbor/validation/<taskset>/` | The same, for `gym dataset validate`, but a parameterized dataset still renders into `results/harbor/<taskset>/rendered/` |
 
-`<taskset>` is the name of the target's folder: the dataset folder (for an entry or `harbor:` reference, the folder
-it was pulled into), or the task folder for a single task. `results/harbor/` is relative to the directory you run
-`gym` from; `+harbor_output_root=DIR` on `gym eval run` puts the taskset's folder under `DIR` instead (a parameterized
-dataset then also renders under `DIR`, not where `gym dataset validate` renders it).
+`<taskset>` comes from `taskset.yaml` when present, including nested names such as `swebench/verified`.
+Otherwise Gym uses the target folder's name. Paths under `results/harbor/` are relative to the directory
+where you run `gym`. Set `+harbor_output_root=DIR` on `gym eval run` to change that root. A parameterized
+dataset then also renders under `DIR`.
 
 An optional `[gym] name` in `dataset.toml` sets the dataset identity in generated `datasets` entries and rollout
 `task_source`. Use it when a versioned dataset keeps a stable entry folder, for example
 `name = "terminal_bench_4_1"` in `environments/harbor/terminal_bench_4/dataset.toml`. It changes no task routing,
-output directory or executable task digest. Without it, the existing folder-based labels apply.
+output directory or executable task digest. Without it, catalog entries use their taskset name.
 
-## Taskset releases
+## Taskset versions
 
-A taskset owner can record exactly which tasks a release contains. For example, after pulling Terminal-Bench 2.1,
-save the index beside the release artifacts. Use `--check` on another checkout after pulling the tasks there.
+Record the full taskset after pulling or generating it. This example saves the index beside the
+Terminal-Bench 2.1 entry. Run the last command in any checkout with the same inputs to verify the
+version without changing the files.
 
 ```bash
 gym dataset pull terminal_bench_2_1
-gym dataset index environments/harbor/terminal_bench_2_1 --output tb-2.1.0.json
-gym dataset index environments/harbor/terminal_bench_2_1 --output tb-2.1.0.json --check
+folder=environments/harbor/terminal_bench_2_1
+gym dataset index "$folder" --output "$folder/taskset-index.json"
+gym dataset index "$folder" --output "$folder/taskset-index.json" --check
 ```
 
-The index covers every task, including those you leave out of a run. It records the taskset name and version
-from `taskset.yaml`, the dataset digest and the upstream reference when available. Keep the input files or a
-retrievable snapshot alongside the index so you can restore the release. The index contains no task files.
+The index covers every task, including those a run leaves out. You can commit it with an entry when the task
+names and source information are shareable. Keep a retrievable copy of the inputs for rollback.
 
 | To find | Look for |
 | --- | --- |
-| The release a result came from | Match `_ng_taskset_id`, `_ng_taskset_version` and `_ng_dataset_digest` to the index. |
-| The task an earlier Gym run used | Match the task's folder name or template row ID to `gym_task_id`. The index also records Harbor's `[task].name` as `task_id`, falling back to the folder name. |
-| A change to a task | Compare `digest` with the result's `_ng_digest`. This includes applicable dataset settings and a shared verifier. `folder_digest` covers only the task files. |
-| The upstream version | `task_version` uses `[task].version` when supplied and the task digest otherwise. `harbor_dataset` records the upstream dataset name and version when supplied. |
+| The version a result came from | Match `_ng_taskset`, `_ng_taskset_version` and `_ng_dataset_digest` to `taskset_id`, `taskset_version` and `dataset_digest` in the index. |
+| A specific task | Match the result's task ID to `gym_task_id`. Where a conversion changed the ID, `original_task_id` records the previous value. |
+| A task change | Compare `digest` with the result's `_ng_digest`. It covers applicable dataset settings and shared verifier code. `folder_digest` covers the task files. The index separately lists executable files. |
+| A Harbor package | `task_id` comes from `[task].name` or the folder name if the table is absent. `task_version` appears only when Harbor declares a version. Use `digest` for content checks. |
 
-Use a fresh taskset version and save a new index when the inputs change. For example, fixing a shared verifier
-can change what Gym grades even when the upstream Harbor dataset version stays the same. The saved index
-lets you detect that change with `--check`. A run records its local inputs without requiring a saved index.
+Use a new taskset version and regenerate the index when the tasks change. A shared verifier fix can change
+Gym scores while the upstream dataset version stays the same. The pre-commit check compares source pins
+and committed indexes with the base revision. For data outside Git, run `--check` where the tasks are available.
 
-A run targeting an entry or dataset with `taskset.yaml` also records `taskset_id` and `taskset_version` in its
-summary. A different release requires a fresh run. The folder still determines routing and output paths.
-For one task from a release, target the dataset with `--only-tasks` so the run keeps the full dataset digest.
-A standalone task path has its own digest.
+The dataset digest covers the bytes of `dataset.toml`, including comments and line endings. When resuming,
+Gym compares the selected tasks' digests and any taskset version recorded on both sides. It accepts older
+caches without a version and keeps the provenance of the original rows. If the recorded version changed,
+start a fresh run. Select one task with `--only-tasks` on the dataset to retain the full dataset identity.
 
 ## Pulled datasets
 
