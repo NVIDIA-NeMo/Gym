@@ -312,7 +312,10 @@ class CodexSandboxSession(AgentSessionState):
             LOG.warning("Codex native session transcript unavailable", exc_info=True)
         try:
             attempts = await self.read_text("model_attempts.jsonl")
-            self.model_attempts = [json.loads(line) for line in attempts.splitlines()]
+            # JSON.stringify can emit Unicode line separators inside a JSON string.
+            self.model_attempts = (
+                [json.loads(line) for line in attempts.removesuffix("\n").split("\n")] if attempts else []
+            )
         except Exception:
             LOG.warning("Codex model attempt statuses unavailable", exc_info=True)
         # The optional copy of Codex's session rollouts (CODEX_HOME/sessions) goes last and ends before the capture
