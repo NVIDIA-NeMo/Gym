@@ -368,6 +368,17 @@ class HarborSandboxMixin:
         provider_config = resolve_provider_config(self._provider_ref(task), global_config_dict)
         return _provider_name(provider_config) or getattr(provider_config, "name", None)
 
+    def _provider_environment_unknown(self, task: HarborTask) -> bool:
+        """Whether the provider that runs ``task``'s sandboxes may give them environment the task does not set, such
+        as a judge's key: ECS Fargate puts a nonempty ``extra_env`` in every container's environment, and a base
+        ``task_definition`` passes on its container's environment, which Gym cannot read. Both sandbox roles, the
+        agent's and a separate verifier's, start through :meth:`_provider_ref`, so one answer covers both."""
+        provider_config = resolve_provider_config(self._provider_ref(task), get_global_config_dict())
+        if _provider_name(provider_config) != "ecs_fargate":
+            return False
+        options = provider_config["ecs_fargate"] or {}
+        return bool(options.get("extra_env")) or bool(options.get("task_definition"))
+
     async def _create_sandbox(self, task: HarborTask, workdir: str | None, *, episode_key: str) -> AsyncSandbox:
         """Start the agent's sandbox, with the in-server image pull retries."""
         provider_config = resolve_provider_config(self._provider_ref(task), get_global_config_dict())

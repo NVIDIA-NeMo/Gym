@@ -196,6 +196,36 @@ async def test_a_shared_verifier_records_no_grade_when_a_sidecar_it_can_call_hol
     assert len(result.ng_verifier_invocations) == int(separate)
 
 
+@pytest.mark.parametrize(
+    ("provider", "recorded"),
+    [
+        ({"cluster": "c"}, True),
+        ({"cluster": "c", "extra_env": {"JUDGE_KEY": "marker"}}, False),
+        # A base task definition's container environment is inherited and unknown to Gym.
+        ({"cluster": "c", "task_definition": "base:3"}, False),
+    ],
+)
+@pytest.mark.parametrize("separate", [False, True])
+async def test_a_provider_that_may_add_environment_records_no_grade(
+    tmp_path, monkeypatch, provider, recorded, separate
+):
+    monkeypatch.setattr(
+        "environment_servers.harbor.sandboxes.get_global_config_dict", lambda: {"sandbox": {"ecs_fargate": provider}}
+    )
+    separate_toml = SEPARATE_IN_TASK_IMAGE_TOML + '\n[verifier.environment]\ndocker_image = "org/verifier:1"\n'
+    toml = separate_toml if separate else TASK_TOML
+    server, task, _, _ = make_server(tmp_path, monkeypatch, AgentSandbox() if separate else FakeSandbox(), toml=toml)
+
+    async def create_verifier(task, *, episode_key=None):
+        server._sandboxes[f"{episode_key}/verifier"] = verifier = FakeSandbox()
+        return verifier
+
+    monkeypatch.setattr(server, "_create_verifier_sandbox", create_verifier)
+    result = (await run_episode(server, task)).result
+    assert result.verifier_mode == ("separate" if separate else "shared") and result.reward == 1.0
+    assert len(result.ng_verifier_invocations) == int(recorded)
+
+
 async def test_a_compose_check_that_fails_leaves_the_grade_unrecorded(tmp_path, monkeypatch):
     # Normal substitution skips the unset alternative; the check, reading every name as set, recurses past the limit.
     environment_dir = tmp_path / "datasets" / "ds" / "hello" / "environment"
