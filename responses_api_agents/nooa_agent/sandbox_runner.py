@@ -3,6 +3,7 @@
 """Borrow a task sandbox and supervise one whole NOOA activation."""
 
 import asyncio
+import json
 import logging
 from dataclasses import replace
 from pathlib import Path
@@ -21,9 +22,12 @@ from responses_api_agents.nooa_agent.result import is_transient_infrastructure_e
 from responses_api_agents.nooa_agent.runner import NOOARunFailure, NOOARunRequest, NOOARunResult
 from responses_api_agents.nooa_agent.sandbox_entrypoint import SandboxCheckpoint, SandboxInput, SandboxResult
 from responses_api_agents.nooa_agent.termination import NOOATerminationReason
+from responses_api_agents.nooa_agent.window_gate import WindowFiles, cut_path, go_path
 
 
 LOGGER = logging.getLogger(__name__)
+# How often an activation of a window session looks for the worker's next cut.
+WINDOW_POLL_SECONDS = 2.0
 
 
 class NOOAWorkerDeadlineExceeded(RuntimeError):
@@ -51,6 +55,7 @@ class SandboxNOOARunner:
         close_timeout: float = 30,
         artifacts_dir: Path | None = None,
         owns_sandbox: bool = False,
+        window_file: str | None = None,
     ) -> None:
         self.sandbox = sandbox
         self.python = python
@@ -76,6 +81,12 @@ class SandboxNOOARunner:
         self.checkpoint: SandboxCheckpoint | None = None
         self.observations: AgentObservationBundle | None = None
         self.diagnostics = ""
+        # A window session's gate files: the worker cuts an activation when this file, relative to the workdir, changed.
+        self.window = (
+            WindowFiles(directory=f"{self.directory}/windows", watched_file=f"{workdir.rstrip('/')}/{window_file}")
+            if window_file is not None
+            else None
+        )
 
     @property
     def directory(self) -> str:
@@ -84,7 +95,8 @@ class SandboxNOOARunner:
 
     async def prepare(self) -> None:
         """Create session files outside the graded repository."""
-        result = await self.sandbox.exec(f"mkdir -p {quote(self.directory)}", cwd="/", timeout_s=30)
+        directory = self.window.directory if self.window is not None else self.directory
+        result = await self.sandbox.exec(f"mkdir -p {quote(directory)}", cwd="/", timeout_s=30)
         if result.return_code != 0 or result.error_type:
             raise RuntimeError("Could not prepare NOOA session directory")
 
@@ -98,6 +110,7 @@ class SandboxNOOARunner:
             max_policy_calls=self.max_policy_calls,
             policy=self.policy,
             trace_dir=f"{self.directory}/traces",
+            window=self.window,
         )
         await upload_text(self.sandbox, path=f"{self.directory}/input.json", text=payload.model_dump_json())
         return SandboxCommand(
@@ -202,6 +215,27 @@ class SandboxNOOARunner:
                     stage="agent",
                 ) from error
             raise
+
+    async def next_window(self, index: int, execution: asyncio.Task[object]) -> list[str] | None:
+        """Wait for the worker to cut activation ``index``: the response ids of its policy calls since the last cut.
+
+        None when the run ended first; the caller then reads the run's own result.
+        """
+        assert self.window is not None
+        while True:
+            try:
+                cut = json.loads(await read_text(self.sandbox, path=cut_path(self.window.directory, index)))
+            except FileNotFoundError:
+                if execution.done():
+                    return None
+                await asyncio.wait({execution}, timeout=WINDOW_POLL_SECONDS)
+                continue
+            return [str(call_id) for call_id in cut["call_ids"]]
+
+    async def release_window(self, index: int) -> None:
+        """Let the worker's held policy call run as activation ``index``."""
+        assert self.window is not None
+        await upload_text(self.sandbox, path=go_path(self.window.directory, index), text="")
 
     async def _collect_diagnostics(self) -> None:
         """Retain a bounded log tail only after the important evidence is captured."""

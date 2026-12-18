@@ -196,6 +196,24 @@ that dies before flushing leaves no file: the rollout is collected as usual and 
 `trace_unavailable` gap. Embedded runs enable the same exporter once in the agent server process and write under
 `<artifacts_dir>/embedded/`.
 
+## Window sessions
+
+With `window_file` set (a path relative to the sandbox workdir), NOOA offers multi-turn continuation: an
+environment server can seed a session with `continuation` and activate it several times, and each activation runs one
+window of the same NOOA run. Only `execution_mode: sandboxed` supports this. The
+[`kaggle_nooa_rl` environment server](../../environment_servers/kaggle_nooa_rl/README.md) uses it for window-level RL.
+
+- Activation 1 starts the worker and ends before its first policy call.
+- Before each later policy call, the worker checks `window_file` (size and modification time; a symlink counts as no
+  file). When it changed, the worker waits and the activation ends. Its reply has `nooa_window: {"end": "cut",
+  "call_ids": [...]}`: the response ids of the policy calls since the last cut.
+- The next activation lets the worker go on. When the run finishes, the activation returns NOOA's final response
+  with `nooa_window: {"end": "finished"}`. The calls after the last cut are in the close evidence.
+- Every activation repeats the first one's request. A retried activation gets its earlier reply. Closing the session
+  stops the run.
+
+The cut and go signals are files under the worker's session directory in the sandbox. Code the agent runs can touch
+them; that only moves where a window ends, as rewards come from the resources server's grades.
 
 ## Sandbox worker supervision
 

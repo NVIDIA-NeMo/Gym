@@ -1,0 +1,69 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Kaggle-style tasks with the NOOA agent, through the single_agent_turn Environment Server. The resources server lends
+# each episode a task sandbox with the task's public data, and grades the episode's final submission.csv against the
+# hidden answers, which stay on its own host. Fill every ??? per deployment, and add a policy model config and a
+# sandbox provider block named `sandbox` (for example nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml).
+config_paths:
+  - responses_api_agents/nooa_agent/configs/nooa_agent.yaml
+
+# This config binds the agent through its own Environment Server below.
+nooa_environment_server: null
+
+# The Environment Server takes episode requests: collation turns this taskset's flat rows into task rows routed here.
+environment_server_routes:
+  kaggle_nooa_rl: kaggle_nooa_rl_environment_server
+
+kaggle_nooa_rl:
+  resources_servers:
+    kaggle_nooa_rl:
+      entrypoint: app.py
+      domain: agent
+      verified: false
+      description: >-
+        Kaggle-style tasks: lends a sandbox with the task's public data and grades the final submission.csv against
+        hidden answers and anchor scores.
+      value: Train and evaluate agents on end-to-end machine learning tasks scored by Kaggle metrics
+      public_root: ???  # <public_root>/<task_id>/: the public files and the sample submission
+      descriptions_root: ???  # <descriptions_root>/<task_id>.md
+      private_root: ???  # hidden answers; only this server reads it
+      anchors_file: anchors.json  # read from <private_root>/<task_id>/
+      sandbox_provider: sandbox
+      sandbox_config:
+        image: ???  # the task image: Python and the Kaggle ML packages
+        # Above the episode timeout plus grading and cleanup.
+        ttl_s: 25200
+      sandbox_network_access: model_only
+      sandbox_model_server:
+        type: responses_api_models
+        name: policy_model
+
+kaggle_nooa_rl_agent:
+  _inherit_from: nooa_agent
+  responses_api_agents:
+    nooa_agent:
+      resources_server:
+        type: resources_servers
+        name: kaggle_nooa_rl
+      nooa:
+        execution_mode: sandboxed
+      # The lent sandbox reaches only the model server, so NOOA installs from an offline runtime bundle.
+      runtime_wheelhouse: ???
+      datasets:
+        - name: example
+          type: example
+          jsonl_fpath: resources_servers/kaggle_nooa_rl/data/example.jsonl
+          taskset: kaggle_nooa_rl
+
+kaggle_nooa_rl_environment_server:
+  environment_servers:
+    single_agent_turn:
+      entrypoint: app.py
+      resources_server:
+        type: resources_servers
+        name: kaggle_nooa_rl
+      agent_server:
+        type: responses_api_agents
+        name: kaggle_nooa_rl_agent
+      default_episode_timeout_seconds: 21600
+      cleanup_timeout_seconds: 180

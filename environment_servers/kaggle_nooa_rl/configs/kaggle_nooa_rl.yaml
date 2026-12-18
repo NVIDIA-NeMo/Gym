@@ -1,0 +1,48 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Window RL for NOOA on Kaggle-style tasks: one /run result per window of a long episode (README.md). Builds on the
+# kaggle_nooa_rl resources server config; fill its ??? values, and set the policy model and sandbox provider as it says.
+config_paths:
+  - resources_servers/kaggle_nooa_rl/configs/kaggle_nooa_rl.yaml
+  - responses_api_models/vllm_model/configs/vllm_model.yaml
+
+# The agent runs through the window environment server below.
+kaggle_nooa_rl_environment_server: null
+
+kaggle_nooa_rl_agent:
+  responses_api_agents:
+    nooa_agent:
+      token_id_capture: true
+      # A change of this file (relative to the sandbox workdir) ends a window.
+      window_file: submission/submission.csv
+
+kaggle_nooa_rl_window_environment_server:
+  environment_servers:
+    kaggle_nooa_rl:
+      entrypoint: app.py
+      resources_server:
+        type: resources_servers
+        name: kaggle_nooa_rl
+      agent_server:
+        type: responses_api_agents
+        name: kaggle_nooa_rl_agent
+      max_concurrent_episodes: null
+      queue_timeout_seconds: null
+      # Bounds one window request's wait; a timed-out request is retried and gets the same window.
+      default_episode_timeout_seconds: 21600
+      cleanup_timeout_seconds: 180
+      # An episode no window request asked for in this long is ended.
+      idle_timeout_seconds: 3600
+      # Window level bonus; 0 is off.
+      level_weight: 0.0
+      level_min_turns: 5
+      level_max_windows: 8
+
+# Every window is trained from the episode's captured model calls, which NOOA's growing context chains by prefix.
+token_id_capture:
+  enabled: true
+  parent_resolution: source_history
+  external_staging: true
+  # dynamo_worker for a policy served behind Dynamo.
+  external_staging_backend: vllm_worker
+  rebuild_response: false

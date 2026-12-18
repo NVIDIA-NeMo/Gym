@@ -42,6 +42,7 @@ from responses_api_agents.nooa_agent.policy_settings import PolicySettings
 from responses_api_agents.nooa_agent.result import finalize_run_result, is_transient_infrastructure_error
 from responses_api_agents.nooa_agent.runner import InProcessNOOARunner, NOOARunFailure, NOOARunRequest, NOOARunResult
 from responses_api_agents.nooa_agent.termination import NOOATerminationReason
+from responses_api_agents.nooa_agent.window_gate import FileWindowGate, WindowFiles
 
 
 logger = logging.getLogger(__name__)
@@ -59,6 +60,9 @@ class SandboxInput(BaseModel):
     policy: PolicySettings | None = None
     trace_dir: str | None = Field(
         default=None, description="Sandbox directory for NOOA's OTLP JSONL trace files; None disables tracing."
+    )
+    window: WindowFiles | None = Field(
+        default=None, description="A window session's gate files; None runs the invocation as one activation."
     )
 
 
@@ -236,6 +240,7 @@ async def execute(
             max_policy_calls=payload.max_policy_calls,
             on_progress=on_progress,
             policy=payload.policy,
+            before_call=FileWindowGate(payload.window).before_call if payload.window is not None else None,
         )
         with rollout_context(payload.request.rollout_id):
             result = await runner.run(payload.request)

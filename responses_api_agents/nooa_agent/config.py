@@ -124,6 +124,21 @@ class NOOAAgentConfig(BaseResponsesAPIAgentConfig):
         description="Budget in seconds for each sandbox close phase and for joining the remaining activation.",
     )
 
+    window_file: str | None = Field(
+        default=None,
+        description=(
+            "Window sessions: the file, relative to the sandbox workdir, whose change ends an activation before the "
+            "next policy call (for example submission/submission.csv). None refuses window sessions."
+        ),
+    )
+
+    @field_validator("window_file")
+    @classmethod
+    def require_relative_window_file(cls, value: str | None) -> str | None:
+        if value is not None and (value.startswith("/") or ".." in value.split("/") or not value.strip("/")):
+            raise ValueError("window_file must be a path relative to the sandbox workdir, without '..'")
+        return value
+
     @field_validator("runtime_wheelhouse", "runtime_wheelhouse_musl")
     @classmethod
     def normalize_runtime_wheelhouse(cls, value: Path | None) -> Path | None:

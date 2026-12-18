@@ -149,9 +149,11 @@ handle, not a lease: either side can stop the sandbox. A borrower should
 | `probe_on_create`, `probe_timeout_s` | `true`, `30` | Run `true` once in each new sandbox. |
 
 These `SandboxSpec` fields are unsupported and raise an error: `entrypoint`, `resources.gpu`,
-any `provider_options` key other than `mounts`, and `user` on `exec`. These are ignored
+and any `provider_options` key other than `mounts`. These are ignored
 with a warning: `ttl_s`, cpu/memory/disk, `ports`, and `image`. The image is the Gym
-process's own filesystem.
+process's own filesystem. An `exec` with a `user` starts no process and returns
+`error_type="user_switch_unavailable"` (return code 125), so helpers that accept the default
+user, such as `exec_as_root`, run the command as the Gym process's user.
 
 ## Limits
 

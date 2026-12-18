@@ -361,8 +361,8 @@ async def test_exec_runs_and_classifies_failures(system) -> None:
     sandbox = await start(provider)
     result = await sandbox.exec("printf out; printf err >&2; exit 3")
     assert (result.stdout, result.stderr, result.return_code, result.error_type) == ("out", "err", 3, None)
-    with pytest.raises(ValueError, match="user"):
-        await sandbox.exec("true", user="root")
+    refused = await sandbox.exec("true", user="root")
+    assert (refused.return_code, refused.error_type) == (125, "user_switch_unavailable")
     timed_out = await sandbox.exec("sleep 30", timeout_s=0.3)
     assert timed_out.error_type == "timeout" and timed_out.return_code == 125
     assert not provider._processes and not list(sandbox._handle.raw.run_dir.iterdir())
