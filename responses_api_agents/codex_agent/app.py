@@ -32,10 +32,9 @@ from typing import Any, ClassVar, Literal, Mapping, Optional
 from uuid import uuid4
 
 from fastapi import HTTPException, Request
-from pydantic import ConfigDict, Field, PrivateAttr, field_validator, model_validator
+from pydantic import ConfigDict, Field, JsonValue, PrivateAttr, model_validator
 
 from nemo_gym.agents import (
-    AGENT_OUTCOME_METADATA_KEY,
     AGENT_TIMEOUT_METADATA_KEY,
     HARNESS_RUNNER_FILE,
     HARNESS_RUNNER_SCRIPT,
@@ -48,9 +47,11 @@ from nemo_gym.agents import (
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     Body,
+    SandboxLogsDir,
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
+    check_sandbox_access_env,
     resolve_agent_timeout,
     restrict_sandbox_network,
     stage_skills,
@@ -80,6 +81,7 @@ from nemo_gym.core import (
     NeMoGymResponseReasoningItem,
     NeMoGymResponseUsage,
     UnsupportedContentError,
+    current_model_call_reasoning_effort,
     split_text_and_media,
 )
 from nemo_gym.models.token_capture import CONTEXT_LENGTH_EXCEEDED_ERROR_CODE
@@ -111,11 +113,15 @@ from responses_api_agents.codex_agent.tool_host import (
     tool_host_paths,
     tool_host_setup_command,
 )
-from responses_api_agents.codex_agent.transport import rate_limit_proxy
+from responses_api_agents.codex_agent.transport import rate_limit_proxy, served_terminal_response_id
 
 
 LOG = logging.getLogger(__name__)
 _SANDBOX_SESSION_KEY = "nemo_gym_codex_sandbox_session"
+# The variable the Gym provider reads its placeholder key from in sandbox sessions. Codex's shell tools inherit
+# Codex's environment, so a Gym name, unlike OPENAI_API_KEY, leaves a task's own OPENAI_API_KEY to its commands.
+# The provider keeps a key variable: without one, Codex 0.144.4 sends CODEX_API_KEY from the inherited environment.
+MODEL_API_KEY_ENV = "NEMO_GYM_CODEX_API_KEY"
 _MODEL_CALL_JOIN_GAP = "model_call_join_key_unavailable"
 _PROVIDER_ERROR = "provider_error"
 _CONTEXT_LIMIT = "context_limit"
@@ -677,6 +683,7 @@ class CodexAgentConfig(BaseResponsesAPIAgentConfig):
     model: Optional[str] = None
     model_context_window: Optional[int] = Field(default=None, gt=0, strict=True)
     model_auto_compact_token_limit: Optional[int] = Field(default=None, gt=0, strict=True)
+    tool_output_token_limit: int | None = Field(default=None, gt=0, strict=True)
     openai_api_key: str = ""  # pragma: allowlist secret
     openai_base_url: Optional[str] = None
     sandbox_mode: Literal["read-only", "workspace-write", "danger-full-access"] = "danger-full-access"
@@ -691,8 +698,9 @@ class CodexAgentConfig(BaseResponsesAPIAgentConfig):
     # Sandbox sessions start Codex with only PATH, LANG, LC_ALL, HOME and the XDG directories
     # from the sandbox. Set true to give Codex (and so its shell tools) the sandbox's full
     # environment, as a harness launched directly in the task container sees it, keeping only
-    # CODEX_HOME private. Use only when the sandbox environment is the task's own (remote
-    # providers), not a local provider that inherits the agent host's environment.
+    # CODEX_HOME and the Gym provider key (MODEL_API_KEY_ENV) private. Use only when the
+    # sandbox environment is the task's own (remote providers), not a local provider that inherits
+    # the agent host's environment.
     inherit_sandbox_environment: bool = False
     # Sandbox sessions: return a failed run (nonzero or signalled exit, failed turn, missing
     # turn.completed) as a `failed` response so Resources still grades it, as Harbor grades after
@@ -742,8 +750,8 @@ class CodexAgentConfig(BaseResponsesAPIAgentConfig):
     # Sandbox sessions, which run without --ephemeral: copy Codex's session rollouts (CODEX_HOME/sessions, with
     # per-call token counts and timestamps) into <sandbox_logs_dir>/sessions after Codex stops, before the session
     # directory is removed. Point it at a directory the resources server collects, such as /logs/agent for
-    # Harbor-format tasks.
-    sandbox_logs_dir: Optional[str] = None
+    # Harbor-format tasks. The sandbox image must provide timeout(1), which ends the copy at its limit.
+    sandbox_logs_dir: SandboxLogsDir | None = None
     # Per-call timeout Codex applies to Gym MCP tools (`tool_timeout_sec`); None leaves the CLI default.
     mcp_tool_timeout_seconds: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
     sandbox_provider: str | None = None
@@ -777,16 +785,6 @@ class CodexAgentConfig(BaseResponsesAPIAgentConfig):
     # Agent-host path of the bwrap binary uploaded for that namespace. None: the bwrap sandbox
     # provider's own bwrap_path.
     tool_pid_namespace_bwrap_path: Optional[str] = None
-
-    @field_validator("sandbox_logs_dir")
-    @classmethod
-    def _absolute_logs_dir(cls, value: Optional[str]) -> Optional[str]:
-        if value is None:
-            return None
-        path = PurePosixPath(value)
-        if not path.is_absolute() or ".." in path.parts or path == PurePosixPath("/"):
-            raise ValueError("sandbox_logs_dir must be an absolute sandbox directory other than /")
-        return str(path)
 
     @model_validator(mode="after")
     def validate_context_budget(self) -> "CodexAgentConfig":
@@ -870,6 +868,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
     config: CodexAgentConfig
     # Sandbox sessions run the CLI inside the task sandbox, which calls the model server from there.
     calls_model_from_sandbox: ClassVar[bool] = True
+    supports_row_reasoning_effort: ClassVar[bool] = True
     sem: Semaphore = None
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -918,16 +917,9 @@ class CodexAgent(SimpleResponsesAPIAgent):
                 raise AgentSeedRejectedError(
                     "Codex network_access applies only to a sandbox it creates, not a borrowed one"
                 )
-            # CODEX_* and OPENAI_* variables could redirect Codex's configuration or model calls, and Gym sets
-            # NEMO_GYM_* variables for the harness itself. The refusal lists names only: a value can be a credential.
-            reserved = sorted(
-                name for name in body.sandbox_access.env if name.startswith(("CODEX_", "OPENAI_", "NEMO_GYM_"))
-            )
-            if reserved:
-                raise AgentSeedRejectedError(
-                    "Codex does not accept SandboxAccess.env variables named CODEX_*, OPENAI_* or NEMO_GYM_*: "
-                    + ", ".join(reserved)
-                )
+            # CODEX_* variables configure Codex itself, and so do some OPENAI_* ones: with OPENAI_FEDERATION_RULE_ID,
+            # Codex 0.154.0 and later sign in with workload identity and exit before any model call.
+            check_sandbox_access_env(body.sandbox_access, harness="Codex", reserved_prefixes=("CODEX_", "OPENAI_"))
             workdir = body.sandbox_access.workdir
             provider_ref = body.sandbox_access.connection.provider_config_ref
         if not isinstance(workdir, str) or not workdir.startswith("/") or ".." in PurePosixPath(workdir).parts:
@@ -1246,6 +1238,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
         base_url = self._resolve_call_base_url(invocation_id)
         config = self._build_config(base_url, developer_instructions=system, mcp_servers=mcp_servers or None)
         config["model_providers"]["gym"]["http_headers"] = {"x-session-id": invocation_id}
+        config["model_providers"]["gym"]["env_key"] = MODEL_API_KEY_ENV
         timeout = resolve_agent_timeout(body.metadata, ceiling=self.config.timeout)
         if self.config.tool_pid_namespace:
             config = _deep_merge(config, codex_config_overrides())
@@ -1269,11 +1262,11 @@ class CodexAgent(SimpleResponsesAPIAgent):
             "prompt": prompt,
             "cwd": state.session.workdir,
             "env": {
-                # SandboxAccess.env; the seed refuses one that holds a CODEX_*, OPENAI_* or NEMO_GYM_* variable.
+                # SandboxAccess.env, which the seed has checked with check_sandbox_access_env.
                 **(access.env if access else {}),
                 "CODEX_HOME": f"{state.session.session_dir}/home/.codex",
                 # Gym receives the calls; never copy the direct OpenAI credential into this path.
-                "OPENAI_API_KEY": "gym",  # pragma: allowlist secret
+                MODEL_API_KEY_ENV: "gym",  # pragma: allowlist secret
             },
             "inherit_env": self.config.inherit_sandbox_environment,
             "raise_oom_score_adj": self.config.raise_oom_score_adj,
@@ -1673,8 +1666,14 @@ class CodexAgent(SimpleResponsesAPIAgent):
             raise failure
         if error and not reported_model_error:
             raise HTTPException(502, f"Codex execution failed: {error}")
+        # Under capture, name the response by the root thread's last served call, so terminal attribution can match it.
+        terminal_response_id = (
+            served_terminal_response_id(state.model_attempts or [], invocation_id)
+            if self._token_id_capture_enabled()
+            else None
+        )
         response = NeMoGymResponse(
-            id=f"resp_{uuid4().hex}",
+            id=terminal_response_id or f"resp_{uuid4().hex}",
             created_at=int(time()),
             model=self._effective_model(),
             object="response",
@@ -1697,10 +1696,6 @@ class CodexAgent(SimpleResponsesAPIAgent):
                 "codex_version": self.config.codex_version,
                 AGENT_TIMEOUT_METADATA_KEY: str(timeout),
                 **({"graded_agent_error": graded_error[:500]} if graded_error else {}),
-                # report_outcome states the cause of a failed response only.
-                **(
-                    {AGENT_OUTCOME_METADATA_KEY: outcome.model_dump_json(exclude_none=True)} if context_limited else {}
-                ),
             },
         )
 
@@ -1708,6 +1703,8 @@ class CodexAgent(SimpleResponsesAPIAgent):
         if graded_error:
             # Unclassified, so the Environment Server's outcome policy verifies it, as the setting asks.
             return response
+        if context_limited:
+            return self.report_context_limit(response)
         return self.report_outcome(response, terminal)
 
     async def _startup_stderr_tail(self, state: CodexSandboxSession) -> str:
@@ -1832,7 +1829,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
                     "base_url": base_url,
                     # A custom provider reads its API key only from the env var named here; the
                     # agent sets it on the codex subprocess from `openai_api_key` (see _run_codex),
-                    # so no `codex login` is ever needed.
+                    # so no `codex login` is ever needed. Sandbox sessions name MODEL_API_KEY_ENV.
                     "env_key": "OPENAI_API_KEY",
                     "wire_api": "responses",
                     "stream_idle_timeout_ms": self.config.stream_idle_timeout_ms or self.config.timeout * 1000,
@@ -1847,7 +1844,12 @@ class CodexAgent(SimpleResponsesAPIAgent):
         model = self._effective_model()
         if model:
             config["model"] = model
-        for name in ("model_context_window", "model_auto_compact_token_limit", "model_catalog_json"):
+        for name in (
+            "model_context_window",
+            "model_auto_compact_token_limit",
+            "tool_output_token_limit",
+            "model_catalog_json",
+        ):
             value = getattr(self.config, name)
             if value is not None:
                 config[name] = value
@@ -1859,6 +1861,9 @@ class CodexAgent(SimpleResponsesAPIAgent):
             config["developer_instructions"] = developer_instructions
         if self.config.extra_config:
             config = _deep_merge(config, deepcopy(self.config.extra_config))
+        row_effort = current_model_call_reasoning_effort()
+        if row_effort:
+            config["model_reasoning_effort"] = row_effort
         if mcp_servers:
             config["mcp_servers"] = {**config.get("mcp_servers", {}), **mcp_servers}
         return config
@@ -1913,12 +1918,13 @@ class CodexAgent(SimpleResponsesAPIAgent):
         rollout_id: Optional[str] = None,
         *,
         timeout: float | None = None,
+        model_attempts: list[dict[str, JsonValue]] | None = None,
     ) -> tuple[str, str, Optional[AgentObservationBundle], bool]:
         """Run ``codex exec --json`` and return (stdout, model_name, observations, timed_out).
 
         When ``rollout_id`` is set and a model server is configured, the per-rollout capture prefix
         is applied to the provider base_url so the CLI's streaming /v1/responses calls correlate to
-        this rollout.
+        this rollout, and ``model_attempts`` receives the forwarder's record of each model call.
         """
         timeout = self.config.timeout if timeout is None else timeout
         await self._ensure_local_runtime()
@@ -1940,7 +1946,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
         try:
             if rollout_id is not None and self.config.model_server is not None:
                 config["model_providers"]["gym"]["base_url"] = await stack.enter_async_context(
-                    rate_limit_proxy(base_url, rollout_id)
+                    rate_limit_proxy(base_url, rollout_id, attempts=model_attempts)
                 )
             # Inside the try so a bad skills_path (raising in stage_skills) still cleans up the
             # partially-created home in the finally rather than leaking it per failing request.
@@ -2097,6 +2103,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
         system_prompt = "\n\n".join(system_parts) if system_parts else None
         timeout = resolve_agent_timeout(body.metadata, ceiling=self.config.timeout)
 
+        model_attempts: list[dict[str, JsonValue]] = []
         stdout, model_name, observations, timed_out = await self._run_codex(
             user_message,
             system_prompt=system_prompt,
@@ -2104,6 +2111,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
             skills_path=skills_path,
             rollout_id=rollout_id,
             timeout=timeout,
+            model_attempts=model_attempts,
         )
         output_items, usage = parse_exec_jsonl(stdout)
 
@@ -2127,9 +2135,15 @@ class CodexAgent(SimpleResponsesAPIAgent):
 
         input_tokens = usage.get("input_tokens", 0)
         output_tokens = usage.get("output_tokens", 0)
+        # Under capture, name the response by the root thread's last served call, so terminal attribution can match it.
+        terminal_response_id = (
+            served_terminal_response_id(model_attempts, rollout_id)
+            if rollout_id is not None and self._token_id_capture_enabled()
+            else None
+        )
 
         response = NeMoGymResponse(
-            id=f"resp_{uuid4().hex}",
+            id=terminal_response_id or f"resp_{uuid4().hex}",
             created_at=int(time()),
             model=model_name,
             object="response",

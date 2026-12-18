@@ -19,6 +19,7 @@ from nemo_gym.config.global_config import (
     ROLLOUT_INDEX_KEY_NAME,
     TASK_INDEX_KEY_NAME,
 )
+from nemo_gym.core.failure_kinds import FAILURE_KINDS
 from nemo_gym.rollouts.health.timeouts import RolloutTiming
 
 
@@ -177,6 +178,9 @@ class RolloutDigest(BaseModel):
     # Whether a sub-step of the row's `step_usage` (scicode_agent) has status `context_window_exceeded`, a
     # signal, not proof of input clipping; None when the row has no well-formed `step_usage`.
     context_window_exceeded: bool | None = None
+    # The failure kind in the rollout's agent outcome: a registered kind or "unknown", as `AgentOutcome` accepts.
+    # None when its response states none or a malformed one.
+    agent_outcome_kind: str | None = None
     duplicated_calls: int = 0
     transcript_prompt_tokens: int = 0
     transcript_completion_tokens: int = 0
@@ -186,6 +190,14 @@ class RolloutDigest(BaseModel):
     scored: bool = False
     # What this rollout contributes to `run.stats.timeouts`.
     timing: RolloutTiming | None = None
+
+    @field_validator("agent_outcome_kind")
+    @classmethod
+    def require_registered_kind(cls, value: str | None) -> str | None:
+        """Accept only what an agent outcome can state: a kind of the shared vocabulary, or an undetermined cause."""
+        if value is not None and value != "unknown" and value not in FAILURE_KINDS:
+            raise ValueError(f"Unregistered failure kind: {value}")
+        return value
 
 
 class HealthCheckResult(BaseModel):

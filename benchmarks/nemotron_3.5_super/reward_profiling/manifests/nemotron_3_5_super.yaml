@@ -1,7 +1,7 @@
 
 
 # The reward-profiling sweep: every environment, one Gym deployment, one input file.
-# Needs SANDBOX_CONTAINER (ns_tools, math_formal_lean) and env.yaml (the judge entries).
+# Needs env.yaml (the judge entries).
 # See README "Why these settings" for the reasoning behind the values below.
 #
 # Provenance: data_gym/ultra_v3_sets/260603_ultra_v3_set_final.
@@ -41,10 +41,6 @@ sbatch:
   timelimit: "04:00:00"
 
 srun:
-  # Only one arm64 build exists. ns_tools and math_formal_lean fail per rollout without it.
-  sandbox_container: /lustre/fsw/portfolios/llmservice/users/igitman/images/nemo-skills-sandbox-0.7.1-arm64.sqsh
-  # Concurrent code executions per node. sandbox_nodes is unset, so every node in the job runs one.
-  sandbox_workers: 64
   # Built from this manifest's entries. A mismatched image hangs rather than erroring.
   container: "/lustre/fsw/portfolios/llmservice/users/jkyi/current/nemo/Gym-github_worktrees/reward-profiling/results/vllm/vllm-openai:v0.27.1___tomer_with_gym_all.sqsh"
 
@@ -144,27 +140,6 @@ gym_env_start:
         judge_model_server:
           type: responses_api_models
           name: nl2bash_judge_model
-
-  # The shipped ns_tools.yaml registers only math_with_judge. Our rows carry per-row verifier_type
-  # of mcqa and equivalence_llm_judge, and an unregistered name is a hard failure --
-  # "ValueError: Unknown verifier: mcqa" surfaces to the driver as a bare 500 from the agent.
-  # Registering all three is what lets the three ns_tools entries share one agent.
-  ns_tools:
-    resources_servers:
-      ns_tools:
-        verifiers:
-          math_with_judge:
-            type: resources_servers
-            name: math_with_judge
-          mcqa:
-            type: resources_servers
-            name: mcqa
-          equivalence_llm_judge:
-            type: resources_servers
-            name: equivalence_llm_judge
-        # Carried over from the pre-sweep configs, which note it improves stability: after a
-        # sandbox worker restarts, replaying the session is what tends to wedge the tool call.
-        disable_session_restore: true
 
 entries:
 
@@ -417,38 +392,3 @@ entries:
       - resources_servers/inverse_if/configs/inverse_if.yaml
     data: /lustre/fsw/portfolios/llmservice/users/jkyi/current/nemo/data_gym/ultra_v3_sets/260501_ultra_v3_set/inverse_if/inverse_if.jsonl
     owner: ???
-
-  # --- sandbox-backed ----------------------------------------------------------------------
-
-  - label: math_tir
-    agent: ns_tools_simple_agent
-    configs:
-      - resources_servers/ns_tools/configs/ns_tools.yaml
-      - resources_servers/math_with_judge/configs/math_with_judge.yaml
-    data: /lustre/fsw/portfolios/llmservice/users/jkyi/current/nemo/data_gym/ultra_v3_sets/260501_ultra_v3_set/math_tir/math_tir_260501.jsonl
-    owner: igitman
-
-  - label: stem_mcqa_tools_ultra_0
-    agent: ns_tools_simple_agent
-    configs:
-      - resources_servers/ns_tools/configs/ns_tools.yaml
-      - resources_servers/equivalence_llm_judge/configs/equivalence_llm_judge.yaml
-      - resources_servers/mcqa/configs/mcqa.yaml
-    data: /lustre/fsw/portfolios/llmservice/users/jkyi/current/nemo/data_gym/science_rl_rima/subsampled/stem0417_tools_mcq_converted_subsampled_20k.jsonl
-    owner: ???
-
-  - label: stem_openqa_tools_ultra_0
-    agent: ns_tools_simple_agent
-    configs:
-      - resources_servers/ns_tools/configs/ns_tools.yaml
-      - resources_servers/equivalence_llm_judge/configs/equivalence_llm_judge.yaml
-      - resources_servers/mcqa/configs/mcqa.yaml
-    data: /lustre/fsw/portfolios/llmservice/users/jiaqiz/data/gym/science_rl_rima/subsampled/openq-hard-moderate-tools.jsonl
-    owner: ???
-
-  - label: lean
-    agent: math_formal_lean_refinement_agent
-    configs:
-      - resources_servers/math_formal_lean/configs/math_formal_lean_multi_turn.yaml
-    data: /lustre/fs1/portfolios/llmservice/projects/llmservice_modelalignment_ppo/users/jiaqiz/data/gym/all_super_env/lean/nemotron_math_proofs_10k_with_pass_rate_1000.jsonl
-    owner: igitman

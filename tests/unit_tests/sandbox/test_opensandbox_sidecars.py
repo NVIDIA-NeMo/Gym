@@ -29,6 +29,7 @@ pytestmark = pytest.mark.sandbox
 pytest.importorskip("tenacity", reason="tenacity optional sandbox dependency is not installed")
 pytest.importorskip("opensandbox", reason="opensandbox optional sandbox dependency is not installed")
 
+from nemo_gym.agents.utils.model_sidecar import ModelSidecarConfig
 from nemo_gym.core.failure_kinds import PROVIDER_SETUP_FAILED
 from nemo_gym.core.typed_exceptions import NgFailureEvent
 from nemo_gym.sandbox.api import AsyncSandbox
@@ -55,6 +56,7 @@ class FakeSandbox:
 
     created: list[dict[str, Any]] = []
     killed: list[str] = []
+    written: list[tuple[str, str, bytes]] = []
     closed: list[str] = []
     renewed: list[tuple[str, float]] = []
     ran: list[tuple[str, Any]] = []
@@ -77,7 +79,7 @@ class FakeSandbox:
             get_background_command_logs=self._logs,
             interrupt=self._interrupt,
         )
-        self.files = SimpleNamespace(read_bytes_stream=self._read)
+        self.files = SimpleNamespace(read_bytes_stream=self._read, write_file=self._write)
 
     @classmethod
     async def create(cls, **kwargs: Any) -> "FakeSandbox":
@@ -146,6 +148,9 @@ class FakeSandbox:
 
         return chunks()
 
+    async def _write(self, path: str, stream: Any) -> None:
+        type(self).written.append((self.id, path, stream.read()))
+
     async def kill(self) -> None:
         # A closed SDK handle has no client left to send the delete with.
         if self.id == type(self).fail_kill or self.id in type(self).closed:
@@ -169,7 +174,7 @@ class FakeConnectionConfig:
 
 @pytest.fixture
 def provider(monkeypatch: pytest.MonkeyPatch) -> opensandbox_provider.OpenSandboxProvider:
-    FakeSandbox.created, FakeSandbox.killed, FakeSandbox.closed = [], [], []
+    FakeSandbox.created, FakeSandbox.killed, FakeSandbox.closed, FakeSandbox.written = [], [], [], []
     FakeSandbox.renewed, FakeSandbox.ran, FakeSandbox.interrupted = [], [], []
     FakeSandbox.fail_image = FakeSandbox.fail_kill = FakeSandbox.fail_connect = FakeSandbox.gone = None
     FakeSandbox.exits_image, FakeSandbox.exited = None, 0
@@ -279,18 +284,22 @@ async def test_a_sandbox_without_sidecars_gets_no_placement_group(provider) -> N
     assert PLACEMENT_GROUP_KEY not in FakeSandbox.created[0]["metadata"]
 
 
-async def test_sidecar_commands_and_downloads_go_to_the_sidecars_sandbox(provider, tmp_path: Path) -> None:
+async def test_sidecar_commands_and_file_transfers_go_to_the_sidecars_sandbox(provider, tmp_path: Path) -> None:
     sandbox = await AsyncSandbox(provider, _SPEC).start()
     streamed: list[str] = []
+    (tmp_path / "tools.json").write_bytes(b'{"port": 8000}')
 
     result = await sandbox.sidecar("tools").exec("serve", "--dir", "/my data", timeout_s=5, on_stdout=streamed.append)
     await sandbox.sidecar("tools").download("/out/log.txt", tmp_path / "log.txt")
+    await sandbox.sidecar("tools").upload(tmp_path / "tools.json", "/etc/tools.json")
 
     # The argv reaches execd as a list, with no shell to quote it for, and stdout arrives line by line, each line
     # ended once.
     assert result.stdout == "sandbox-1: ['serve', '--dir', '/my data']"
     assert streamed == ["PORT 8080\n", "ready\n"]
     assert (tmp_path / "log.txt").read_text() == "sandbox-1:/out/log.txt"
+    # The sidecar is created first, so it is sandbox-1; nothing is written to the main sandbox.
+    assert FakeSandbox.written == [("sandbox-1", "/etc/tools.json", b'{"port": 8000}')]
 
 
 async def test_a_sidecar_command_needs_an_sdk_that_sends_argv(provider, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -462,6 +471,26 @@ async def test_the_main_sandbox_reaches_only_the_ports_a_sidecar_names(provider,
         "egress": [*_reach("10.0.0.1", 8080), {"action": "allow", "target": "models.example.com"}],
     }
     assert hosts == {"sandbox-3": {"tools": "10.0.0.1", "grader": "10.0.0.2"}}
+
+
+async def test_a_model_sidecar_that_names_its_own_policy_keeps_it(provider, monkeypatch) -> None:
+    _peers(provider, monkeypatch)
+    upstream = {"defaultAction": "deny", "egress": [{"action": "allow", "target": "models.example.com"}]}
+    sidecars = ModelSidecarConfig(
+        image="gym:1",
+        upstream_base_url="https://models.example.com/v1",
+        provider_options={"network_policy": upstream},
+    ).sidecars()
+    task_policy = {"defaultAction": "deny", "egress": []}
+
+    await provider.create(
+        SandboxSpec(image="task:1", provider_options={"network_policy": task_policy}, sidecars=sidecars)
+    )
+
+    model, main = FakeSandbox.created
+    # The sidecar is a sandbox of its own: it reaches the upstream its policy names, and the task only its model port.
+    assert model["network_policy"] == upstream
+    assert main["network_policy"] == {"defaultAction": "deny", "egress": _reach("10.0.0.1", 19001)}
 
 
 async def test_a_sandbox_without_a_policy_gives_its_sidecars_none(provider, monkeypatch) -> None:

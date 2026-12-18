@@ -1,0 +1,46 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: indic/arena_proxy_v1
+version: 1.0.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-verifier
+domain: other
+description: LMArena v3 chat-400 in 12 Indic languages with frozen GPT-5.4-mini references and Arena-Hard-style judging.
+modality: text
+# NVIDIA internal, derived from arena-proxy-v3.
+licensing: internal
+authors: [anushaknvidia]
+maintainers: [anushaknvidia]
+capabilities:
+  - writing_and_editing
+  - multilingual_and_multicultural
+  - human_ai_interaction
+  - reasoning
+  - coding
+domains:
+  - general
+  - computer_science
+  - mathematics
+primary_metric: arena_elo/indic/score
+requirements:
+  gpu: false
+  network: allowlist
+reward:
+  range: [0, 1]
+  higher_is_better: true
+determinism: seeded
+resources_server: arena_judge
+agent_server: simple_agent
+model_server: policy_model
+datasets:
+  - name: indic_arena_proxy_v1
+    type: benchmark
+    jsonl_fpath: benchmarks/indic/arena_proxy_v1/data/indic_arena_proxy_v1_benchmark.jsonl
+    prepare_script: benchmarks/indic/arena_proxy_v1/prepare.py
+    num_repeats: 1
+prompt_source: prepared
+canonical_split: chat400
+session_model: episode
+state: none
+lifecycle: active

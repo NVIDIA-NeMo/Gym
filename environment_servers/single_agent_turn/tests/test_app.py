@@ -107,6 +107,53 @@ async def test_an_episode_with_sampling_values_runs_and_its_agent_carries_them()
     assert client.calls[2][1] == f"/ng-rollout/rollout-a2/ng-sampling/{encode_model_sampling(sampling)}/v1/responses"
 
 
+@pytest.mark.parametrize(
+    ("enabled", "train_cap", "row_cap", "expected_cap"),
+    [(True, 128, 64, 64), (True, 64, 128, 64), (False, 128, 64, 128), (True, None, 64, None)],
+)
+async def test_task_controls_reach_trained_calls_and_verification_keeps_the_row(
+    enabled, train_cap, row_cap, expected_cap
+):
+    server, client = _environment_server()
+    server.config.use_task_model_call_sampling = enabled
+    request = _request()
+    params = request.task.task_input.responses_create_params
+    params.max_output_tokens = row_cap
+    params.metadata = {"chat_template_kwargs": '{"reasoning_effort":"max"}', "trace": "preserved"}
+    if train_cap is not None:
+        request.model_sampling = ModelCallSampling(max_output_tokens=train_cap)
+
+    result = await server.run_request(request)
+
+    assert result.failure is None, result.failure
+    path = client.calls[2][1]
+    activation = NeMoGymResponseCreateParamsNonStreaming.model_validate(client.calls[2][2]["json"])
+    if enabled and train_cap is not None:
+        effective = ModelCallSampling(max_output_tokens=expected_cap, reasoning_effort="max")
+        assert activation.metadata == {"trace": "preserved"}
+        assert activation.max_output_tokens is None
+    else:
+        effective = request.model_sampling
+        assert activation.metadata == params.metadata
+        assert activation.max_output_tokens == row_cap
+    expected_segment = f"/ng-sampling/{encode_model_sampling(effective)}" if effective is not None else ""
+    assert path == f"/ng-rollout/rollout-a2{expected_segment}/v1/responses"
+    assert client.calls[4][2]["json"]["responses_create_params"] == params.model_dump(mode="json", exclude_unset=True)
+
+
+async def test_invalid_task_effort_is_terminal_before_the_model_runs():
+    server, client = _environment_server()
+    server.config.use_task_model_call_sampling = True
+    request = _request()
+    request.model_sampling = ModelCallSampling(max_output_tokens=4096)
+    request.task.task_input.responses_create_params.metadata = {"chat_template_kwargs": '{"reasoning_effort":"wrong"}'}
+    result = await server.run_request(request)
+
+    assert result.failure.terminal
+    assert "reasoning_effort" in result.failure.failure_reason
+    assert not any("/v1/responses" in path for _, path, _ in client.calls)
+
+
 async def test_single_agent_turn_with_direct_resources_tools() -> None:
     environment_server, client = _environment_server(resources_tool_transports=["direct_http"])
     result = await environment_server.run_request(_request())
@@ -1998,6 +2045,39 @@ async def test_a_model_endpoint_that_refuses_the_credentials_stops_the_evaluatio
         assert stop is not None and "gym eval resubmit --recover" in str(stop)
 
 
+async def test_a_spent_key_stated_as_429_by_the_model_client_stays_retryable(monkeypatch) -> None:
+    """A provider's 422 spent key reaches the agent as 429, and the selected failure agrees, so it is not terminal."""
+    from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, AgentOutcome
+    from nemo_gym.client import NeMoGymAsyncOpenAI, PermanentEndpointError
+    from nemo_gym.core import failure_report_for
+
+    body = b'{"error":{"message":"Budget has been exceeded!","type":"budget_exceeded","code":"422"}}'
+    provider = SimpleNamespace(status=422, headers={}, content=SimpleNamespace(read=AsyncMock(return_value=body)))
+    monkeypatch.setattr("nemo_gym.client.openai_client.request", AsyncMock(return_value=provider))
+    with pytest.raises(PermanentEndpointError) as tripped:
+        await NeMoGymAsyncOpenAI(api_key="k", base_url="http://model.test/v1").create_response(input="x")
+
+    environment, client = _environment_server()
+    response = _agent_response().model_dump(mode="json")
+    response.update(
+        status="failed",
+        error={"code": "server_error", "message": f"Model HTTP {tripped.value.status}: {body.decode()}"},
+        metadata={
+            AGENT_OUTCOME_METADATA_KEY: AgentOutcome(
+                failure_kind="model_request_error", status_code=tripped.value.status
+            ).model_dump_json()
+        },
+        failure_report=failure_report_for(tripped.value).model_dump(mode="json"),
+    )
+    client.responses[2] = _Response(response)
+    del client.responses[4]
+
+    result = await environment.run_request(_request())
+
+    assert result.result is None and result.failure.stage == "agent"
+    assert result.failure.terminal is False
+
+
 @pytest.mark.parametrize("status", ["completed", "incomplete", None])
 async def test_nonfailed_outcomes_still_reach_verification(status: str | None) -> None:
     environment, client = _environment_server()
@@ -2114,10 +2194,15 @@ async def test_invalid_outcome_is_retained_without_grading_or_retry(raw: str) ->
     [{}, {"observation": None}, {"observation": ""}, {"observation": " \nReset prompt\t"}],
     ids=["missing", "null", "empty", "text"],
 )
-async def test_seed_observation_is_appended_only_to_the_agent_request(
-    authored, prefix: list, seed_fields: dict
+@pytest.mark.parametrize("seed_observation", [None, "append_to_input", "replace_input"])
+async def test_seed_observation_reaches_only_the_agent_request(
+    authored, prefix: list, seed_fields: dict, seed_observation: str | None
 ) -> None:
     environment, client = _environment_server()
+    if seed_observation is not None:
+        environment.config = environment.config.model_validate(
+            environment.config.model_dump() | {"seed_observation": seed_observation}
+        )
     client.responses[0] = _Response({"resources_session_id": "resources-session", **seed_fields})
     request = _request()
     params = NeMoGymResponseCreateParamsNonStreaming(
@@ -2132,7 +2217,9 @@ async def test_seed_observation_is_appended_only_to_the_agent_request(
     expected = params.model_dump(mode="json", exclude_unset=True)
     observation = seed_fields.get("observation")
     if observation:
-        expected["input"] = [*prefix, {"role": "user", "content": observation}]
+        # The observation follows the row's input, or stands alone under replace_input.
+        kept = [] if seed_observation == "replace_input" else prefix
+        expected["input"] = [*kept, {"role": "user", "content": observation}]
 
     result = await environment.run_request(request)
 

@@ -351,7 +351,7 @@ class MiniSWESandboxedAgent(SimpleResponsesAPIAgent):
             await provider.aclose()
             raise
         if required:
-            # Harbor's task_mcp_grants: required grants the task's own MCP servers, which task.json also lists.
+            # The harbor environment server grants the task's own MCP servers as required; task.json also lists them.
             try:
                 task_context = await _read_task_context(sandbox)
                 task_servers = {
@@ -540,9 +540,10 @@ class MiniSWESandboxedAgent(SimpleResponsesAPIAgent):
                         deadline = monotonic() + self._agent_timeout_sec(state, body)
                         agent_started = True
                         response, termination, extra = await harness.execute(max(0, deadline - monotonic()))
-                        # A kill is read from an exit code the sandbox returned before the deadline; only collecting
-                        # its artifacts afterwards can cross it.
-                        if monotonic() >= deadline and termination.reason != "killed":
+                        # Collecting artifacts after a terminal outcome must not replace a kill or infrastructure failure.
+                        if monotonic() >= deadline and termination.reason not in INFRASTRUCTURE_TERMINATIONS | {
+                            "killed"
+                        }:
                             termination.reason = "timeout"
                 except asyncio.CancelledError:
                     termination = HarnessOutcome(reason="cancelled")

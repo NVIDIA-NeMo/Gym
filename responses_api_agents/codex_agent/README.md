@@ -104,15 +104,31 @@ The pinned Node 22.19.0 build has no arm64 musl binary.
 Older Alpine images use a checksum-verified private C++ library for Node. Runtime files live
 under `/tmp/nemo-gym-codex-node-*`, and private `CODEX_HOME` configuration lives under
 `/tmp/nemo-gym-codex-sessions/*`. Task HOME, XDG directories, Python, Node, libraries,
-and PATH are preserved.
+and PATH are preserved. The installer makes `apply_patch` available to the shell so a single command
+can apply a patch and run tests. Rebuild preinstalled runtimes that lack this helper with the same installer.
 By default Codex gets only `PATH`, `LANG`, `LC_ALL`, `HOME` and the XDG directories from the
 sandbox. `inherit_sandbox_environment: true` instead passes the sandbox's whole environment,
 as a harness started in the task container sees it (task variables such as `VIRTUAL_ENV` or
-`OMP_NUM_THREADS`), keeping only `CODEX_HOME` private. Use it only with remote providers,
-where that environment is the task's own.
-In both cases `SandboxAccess.env` is forwarded over the sandbox's values. A seed whose
-`SandboxAccess.env` holds a `CODEX_*`, `OPENAI_*` or `NEMO_GYM_*` variable is rejected with
-HTTP 422, and the error lists those names without their values.
+`OMP_NUM_THREADS`), keeping only `CODEX_HOME` and the Gym provider key private. Use it only with
+remote providers, where that environment is the task's own. The local provider, and Apptainer
+without `--cleanenv` or `--containall`, pass the agent host's environment instead, so Codex's shell
+commands would also see the host's own `OPENAI_API_KEY`.
+In both cases `SandboxAccess.env` is forwarded over the sandbox's values. A seed is rejected
+with HTTP 422, before the agent connects to the sandbox, when an entry's name begins with
+`CODEX_`, `OPENAI_` or `NEMO_GYM_` or is not a shell variable name, or when its value holds a
+NUL character: see
+[Check the environment variables of a borrowed sandbox](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#check-the-environment-variables-of-a-borrowed-sandbox).
+Codex's shell commands inherit Codex's environment, and Gym sets no `OPENAI_*` variable in it.
+The Gym model provider takes its address from the generated `config.toml` and its placeholder key
+`gym` from `NEMO_GYM_CODEX_API_KEY`. A task's own `OPENAI_API_KEY` and `OPENAI_BASE_URL` (from the
+sandbox environment with `inherit_sandbox_environment: true`) therefore reach those commands
+unchanged and never change where Codex sends its model calls.
+Codex sends those calls to the loopback forwarder that `sandbox_launcher.mjs` runs on `127.0.0.1`.
+When Codex's environment holds a proxy variable (`HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`, in
+either case), the launcher adds `127.0.0.1` to both `NO_PROXY` and `no_proxy`, so a task's proxy
+carries its commands' traffic and not Codex's model calls. Each of the two keeps its own entries,
+or takes the other one's when it has none, and a `no_proxy` whose whole value is `*` stays
+unchanged.
 Installation errors retain the command, exit status, stdout, and stderr. Runtime compatibility
 must still be checked on actual task images; a mocked installer test is not image validation.
 
@@ -280,8 +296,10 @@ CLI aggregate usage, and sandbox hostname/PID/version. Wall-time and the pinned 
 model-output-limit event yield incomplete, potentially gradable work. Reported provider failures retain partial output and classified cause; the Environment Server decides grading and episode retries. Worker and cleanup failures remain execution errors. Only Resources determines reward.
 
 A turn that ended on a model request above the model's context window is returned `incomplete`,
-without an error, with the cause `model_context_limit` in `metadata.ng_agent_outcome`. The
-Environment Server verifies an `incomplete` response under every outcome policy. The invocation in
+without an error, with the cause `model_context_limit` in `metadata.ng_agent_outcome`.
+`SimpleResponsesAPIAgent.report_context_limit` writes that cause: see
+[Report a cause; let the environment decide](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#report-a-cause-let-the-environment-decide).
+The Environment Server verifies an `incomplete` response under every outcome policy. The invocation in
 the close observations is `incomplete` with the error type `context_limit`. The agent reads this
 ending from Codex's final error. Codex 0.144.4 and 0.172.0 have their own message for the error
 code `context_length_exceeded`: `Codex ran out of room in the model's context window. Start a new
@@ -340,6 +358,7 @@ then not verified.
 
 Native session transcripts supply tool-call IDs and outcomes. Codex disables its native HTTP 429 retries, so `sandbox_launcher.mjs` runs it behind a loopback forwarder on the runtime's Node that retries a 429 twice, honoring `Retry-After` up to 30 seconds. The forwarder retains request statuses and invocation correlation across retries; the cumulative totals in Codex's session files supplement CLI totals when a failed turn omits them. A turn stopped at its output or wall-time limit reports unknown usage, because neither total covers every call: Codex records no usage for an output-limited response and writes a call's token count only after the call's tools finish. A run stopped before any model call reports zero. Missing/default-zero cache and reasoning details remain unknown, with observation gaps.
 Compare CLI totals with captured model calls; do not interpret unavailable usage as zero.
+Under training token capture, the response's `id` is the served response ID of the root thread's last model call, which the forwarder reads from each response stream, so terminal attribution can match the scored response to that call. A compaction summary request and a child thread's calls are skipped: after a compaction, the last call after the summary is the scored one. When no relayed call names one served response, the `id` stays a fresh `resp_` ID, as it is without capture. It also stays fresh when the last root call's stream named nothing because one of its SSE events was over the forwarder's 8 MiB read limit: that event may have named the scored call, so an earlier call is not named.
 
 Session transcripts remain separate per Codex thread. The root keeps the episode invocation
 ID; children use `<episode-invocation-id>.<codex-thread-id>`. The request forwarder applies
@@ -481,6 +500,7 @@ codex_agent:
 - `timeout`: per-request wall-clock seconds
 - `model_context_window`: optional served context window for Codex's context accounting
 - `model_auto_compact_token_limit`: optional compaction threshold, at most 90% of an explicit context window
+- `tool_output_token_limit` sets the token budget for each tool result in Codex history, including sandbox sessions. Omit it to keep the Codex default. Individual tool calls can still request less.
 - `system_prompt`: inserted as a `developer` role message via Codex's `developer_instructions` config. The data's system message (if any) is appended after this
 - `reasoning_effort`: passed as `model_reasoning_effort` (e.g. `low`, `medium`, `high`)
 - `codex_version`: **required** — npm version pinned on auto-install. Every config must pin an explicit version so runs are reproducible and cannot silently drift as new Codex releases land; version bumps become explicit, tested changes
@@ -491,7 +511,7 @@ codex_agent:
 - `features`: the generated `[features]` table. The defaults turn off `multi_agent` and `code_mode`, whose tools reach an engine only through a model server that carries them ([Subagents](#subagents) states what the subagent tools need). A `null` entry is left out, so the CLI uses its own default, as a launch without a Gym config does; set that only for such a model server or for one that relays Codex's requests unchanged. Codex 0.168.0 to 0.172.0 mark `multi_agent` as deprecated and print a notice for the key before the turn starts. The notice says that the key keeps its effect, so a sandbox session reports it as an observation gap and does not fail the turn. A deprecation notice with another text fails the turn. Codex 0.172.0 prints no notice and offers no subagent tools with `multi_agent: null` and `agents_enabled: false`. Unlike `extra_config`, it also applies to sandbox sessions
 - `model_catalog_json`: absolute path of a model catalog file, written into the generated config under the same name. Codex then takes its model catalog from that file instead of its bundled one, so a `model` the bundled catalog does not list gets the metadata of the file's entry with that `slug` (for example its tool set and base instructions) rather than Codex's fallback metadata. The entry decides the tool set ahead of `features`: with an entry copied from a bundled code-mode model, Codex offers the free-form `exec` tool although `features` sets `code_mode: false`, so name such a catalog only when the model server can carry that tool. `codex debug models --bundled` prints the bundled catalog in the file's format, `{"models": [...]}`. The file must exist where Codex runs (in a sandbox session, inside the sandbox) and be in the format of `codex_version`; the adapter does not write it, and Codex stops before its first model call when it cannot read the file. Codex resolves a relative path against its per-run `CODEX_HOME`, so only an absolute path is accepted. `null` (the default) leaves the key out. Unlike `extra_config`, it also applies to sandbox sessions
 - `agents_enabled`: the `enabled` key of the generated `[agents]` table. `true` writes `enabled = true`, `false` writes `enabled = false`, and `null` (the default) leaves the table out, so the CLI uses its own default. `false` removes Codex's subagent tools (the `collaboration` namespace), which a catalog entry with a `multi_agent_version` adds to the request even when `features` turns `multi_agent` off; an entry without that key adds none. The setting needs a Codex version that knows the key, and it is verified with Codex 0.163.0. Codex 0.144.4, the `codex_version` that `configs/codex_agent.yaml` pins, does not know the key and stops with a configuration error. Configuration validation therefore refuses `true` or `false` together with a `codex_version` of 0.144.4 or older. An older version is assumed not to know the key. A version between 0.144.4 and 0.163.0 is unverified and is not refused. Only a `codex_version` of three numbers, such as `0.144.4`, is compared; another form, such as `latest`, is not refused. Unlike `extra_config`, it also applies to sandbox sessions
-- `sandbox_logs_dir`: sandbox sessions only. After Codex stops, copy its session rollouts (`CODEX_HOME/sessions/**/rollout-*.jsonl`, with per-call token counts and timestamps, also for a run stopped at its time limit) to `<sandbox_logs_dir>/sessions` before the session directory is removed, as Harbor does with `/logs/agent`. Default `null` (not copied)
+- `sandbox_logs_dir`: sandbox sessions only. After Codex stops, copy its session rollouts (`CODEX_HOME/sessions/**/rollout-*.jsonl`, with per-call token counts and timestamps, also for a run stopped at its time limit) to `<sandbox_logs_dir>/sessions` before the session directory is removed, as Harbor does with `/logs/agent`. The copy runs under `timeout`, which the sandbox image must provide. For the copy's time limit and for where a failed copy is recorded, see [Keep harness records in a sandbox log directory](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#keep-harness-records-in-a-sandbox-log-directory). Default `null` (not copied)
 - `tool_pid_namespace`, `tool_pid_namespace_bwrap_path`: task-sandbox sessions only (ignored on the local `/run` path). Run Codex's tool commands in a nested bwrap pid namespace; see [Tool commands versus the harness](#tool-commands-versus-the-harness). The bwrap path defaults to the bwrap sandbox provider's `bwrap_path` and must be an executable on the agent host
 - `failure_artifacts_dir`: task-sandbox sessions only. An agent-host directory where a failed activation (or one whose supervisor left no receipt) keeps the session's supervisor and Codex logs and a `failure.json` before the sandbox is released. Default `null` (off)
 - `mcp_tool_timeout_seconds`: per-call timeout for Gym MCP tools, written as `tool_timeout_sec`; a call that runs longer returns an error to the model. At most `timeout`. `null` leaves the pinned CLI's default of 300 seconds

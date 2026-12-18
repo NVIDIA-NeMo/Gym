@@ -4,12 +4,15 @@
 
 The agent server stages this file and the Stirrup modules it imports in the sandbox and launches it with the
 sandbox's Stirrup runtime. Shell commands run locally in the working directory; task tools are the resources
-server's routes, called over HTTP with the episode's cookies.
+server's routes, called over HTTP with the episode's cookies, except the web search and page fetch tools when
+``web_tools`` is set: the runner answers those itself over an API with Exa's request shapes.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import errno
 import json
 import math
 import os
@@ -21,15 +24,18 @@ import time
 import traceback
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar
+from stat import S_ISDIR, S_ISREG
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, ClassVar
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+import filetype  # noqa: E402
 import httpx  # noqa: E402
 from openai import APIStatusError  # noqa: E402
 from openai.types.responses import FunctionToolParam  # noqa: E402
-from pydantic import BaseModel, ConfigDict, create_model  # noqa: E402
+from PIL import Image  # noqa: E402
+from pydantic import BaseModel, ConfigDict, ValidationError, create_model  # noqa: E402
 from stirrup.core.exceptions import ContextOverflowError  # noqa: E402
 from stirrup.core.models import (  # noqa: E402
     ImageContentBlock,
@@ -39,7 +45,14 @@ from stirrup.core.models import (  # noqa: E402
     ToolResult,
     ToolUseCountMetadata,
 )
-from stirrup.tools.code_backends.base import CodeExecToolProvider, CommandResult  # noqa: E402
+from stirrup.tools.code_backends.base import CodeExecToolProvider, CommandResult, ViewImageParams  # noqa: E402
+
+from responses_api_agents.stirrup_agent.web_tools import (  # noqa: E402
+    FetchArguments,
+    SearchArguments,
+    WebTools,
+    WebToolsSettings,
+)
 
 
 if TYPE_CHECKING:
@@ -129,7 +142,8 @@ class LocalShell(CodeExecToolProvider):
         return [str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()]
 
     async def view_image(self, path: str) -> ImageContentBlock:
-        return ImageContentBlock(data=await self.read_file_bytes(path))
+        # In a worker thread: encoding a large image takes seconds, and the run's event loop goes on meanwhile.
+        return await asyncio.to_thread(_load_image, self._workdir, path)
 
 
 class InvalidArguments(Exception):
@@ -149,15 +163,23 @@ class _RemoteParams(BaseModel):
         return cls.schema_
 
 
-def remote_tool(spec: FunctionToolParam, client: httpx.AsyncClient) -> Tool:
-    """Expose one resources-server route as a Stirrup tool with the schema the row declares.
+def _row_parameters(spec: FunctionToolParam) -> type[_RemoteParams]:
+    """A parameter model with the schema the row declares, which accepts any JSON object.
 
-    Arguments are validated by the route, so any JSON object is accepted here. The parameter model takes the
-    schema's title, which Pydantic names in the error for a non-object argument.
+    It takes the schema's title, which Pydantic names in the error for a non-object argument.
     """
     schema = spec.get("parameters") or {"type": "object", "properties": {}}
     params = create_model(schema.get("title", "Params"), __base__=_RemoteParams)
     params.schema_ = schema
+    return params
+
+
+def remote_tool(spec: FunctionToolParam, client: httpx.AsyncClient) -> Tool:
+    """Expose one resources-server route as a Stirrup tool with the schema the row declares.
+
+    Arguments are validated by the route, so any JSON object is accepted here.
+    """
+    params = _row_parameters(spec)
     name = spec["name"]
 
     async def executor(arguments: _RemoteParams) -> ToolResult:
@@ -182,6 +204,52 @@ def remote_tool(spec: FunctionToolParam, client: httpx.AsyncClient) -> Tool:
     return Tool(name=name, description=spec.get("description") or "", parameters=params, executor=executor)
 
 
+def local_tool(
+    spec: FunctionToolParam, arguments: type[BaseModel], answer: Callable[[Any], Awaitable[ToolResult]]
+) -> Tool:
+    """Answer one of the row's tools in the sandbox, under the row's definition.
+
+    ``arguments`` checks a call as the resources server's route does, and a call it rejects reaches the model as the
+    route's 422 does.
+    """
+
+    async def executor(raw: _RemoteParams) -> ToolResult:
+        try:
+            parsed = arguments.model_validate(raw.model_dump())
+        except ValidationError as error:
+            raise InvalidArguments([{**e, "loc": ("body", *e["loc"])} for e in error.errors()]) from None
+        return await answer(parsed)
+
+    return Tool(
+        name=spec["name"],
+        description=spec.get("description") or "",
+        parameters=_row_parameters(spec),
+        executor=executor,
+    )
+
+
+def task_tool(
+    spec: FunctionToolParam,
+    client: httpx.AsyncClient,
+    *,
+    web: WebTools | None,
+    web_settings: WebToolsSettings | None,
+) -> Tool:
+    """The tool for one of the request's tools: a web tool answered here, or the resources server's route."""
+    name = spec["name"]
+
+    async def reply(text: Awaitable[str]) -> ToolResult:
+        return ToolResult(content=await text, metadata=ToolUseCountMetadata())
+
+    if web is not None and name == web_settings.search_tool:
+        spec = {**spec, "description": web_settings.search_description}
+        return local_tool(spec, SearchArguments, lambda call: reply(web.search(call.query)))
+    if web is not None and name == web_settings.fetch_tool:
+        spec = {**spec, "description": web_settings.fetch_description}
+        return local_tool(spec, FetchArguments, lambda call: reply(web.fetch(call.url)))
+    return remote_tool(spec, client)
+
+
 class TaskTools(ToolProvider):
     """The non-finish task tools, entered after the shell like the Tavily provider was, which fixes their order."""
 
@@ -190,6 +258,125 @@ class TaskTools(ToolProvider):
 
     async def __aenter__(self) -> list[Tool]:
         return self._tools
+
+    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        pass
+
+
+VIEW_IMAGE_DESCRIPTION = "View an image file (PNG, JPEG, GIF, WebP, BMP or TIFF) in the workspace."
+# The largest file ``view_image`` reads. A larger one is refused before any of it is read.
+_MAX_IMAGE_BYTES = 32 * 1024 * 1024
+
+
+class _Unviewable(Exception):
+    """A file ``view_image`` refuses before reading it; the message is the call's answer."""
+
+
+# What reading a file the model named and decoding it can raise: a refusal before the read, the file system's errors,
+# the file's type check (a ValueError), Pillow's errors for data it cannot decode (OSError, SyntaxError for a damaged
+# PNG, and DecompressionBombError past its pixel limit), and running out of memory on an image too large to decode.
+_UNVIEWABLE = (_Unviewable, OSError, SyntaxError, ValueError, Image.DecompressionBombError, MemoryError)
+
+
+def _unviewable(path: str, error: BaseException) -> str:
+    """The answer to a ``view_image`` call whose file cannot be shown: what went wrong, in a sentence."""
+    if isinstance(error, _Unviewable):
+        return str(error)
+    if isinstance(error, FileNotFoundError):
+        return f"Image `{path}` not found."
+    if isinstance(error, IsADirectoryError):
+        return f"`{path}` is a directory, not an image file."
+    if isinstance(error, OSError) and error.strerror:
+        # The file system refused the read: permission denied, a file in the path used as a directory, ...
+        return f"Image `{path}` cannot be read: {error.strerror}."
+    if isinstance(error, (Image.DecompressionBombError, MemoryError)):
+        return f"Image `{path}` is too large to view."
+    if isinstance(error, ValueError):
+        return f"`{path}` is not an image file in a supported format (PNG, JPEG, GIF, WebP, BMP or TIFF)."
+    return f"Image `{path}` cannot be decoded: the file is damaged."
+
+
+def _read_image(workdir: Path, path: str) -> bytes:
+    """The bytes of the regular file ``path`` names in the working directory, at most ``_MAX_IMAGE_BYTES`` of them.
+
+    A relative path is taken from the working directory; an absolute one, or one that leaves the working directory
+    (``..``, a symbolic link), must resolve inside it. A path outside gets the same answer whether or not it exists.
+    A directory, a FIFO or a device is refused before it is read, and so is a file over the size limit.
+    """
+    root = workdir.resolve()
+    target = (root / path).resolve()
+    if not target.is_relative_to(root):
+        raise _Unviewable(f"Image `{path}` is outside the workspace.")
+    # O_NONBLOCK opens a FIFO without waiting for a writer; its type is refused below, before any read.
+    fd = os.open(target, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if S_ISDIR(info.st_mode):
+            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)
+        if not S_ISREG(info.st_mode):
+            raise _Unviewable(f"`{path}` is a special file, not an image file.")
+        if info.st_size > _MAX_IMAGE_BYTES:
+            raise _Unviewable(f"Image `{path}` is too large to view: the file is over {_MAX_IMAGE_BYTES >> 20} MiB.")
+        chunks = []
+        left = _MAX_IMAGE_BYTES + 1
+        while left > 0 and (chunk := os.read(fd, min(left, 1 << 20))):
+            chunks.append(chunk)
+            left -= len(chunk)
+    finally:
+        os.close(fd)
+    if left <= 0:
+        # The file grew past the limit after the check above.
+        raise _Unviewable(f"Image `{path}` is too large to view: the file is over {_MAX_IMAGE_BYTES >> 20} MiB.")
+    return b"".join(chunks)
+
+
+def _load_image(workdir: str, path: str) -> ImageContentBlock:
+    """Read, check and encode the image file ``path`` names, for ``view_image``. Runs in a worker thread."""
+    from responses_api_agents.stirrup_agent.stirrup_utils import EncodedImage
+
+    data = _read_image(Path(workdir), path)
+    # Checked here rather than by the block, whose own check puts the file's bytes in its error message.
+    kind = filetype.guess(data)
+    if kind is None or kind.mime not in ImageContentBlock.allowed_mime_types:
+        raise ValueError("not an image file in a supported format")
+    image = EncodedImage(data=data)
+    # Encoded once, here: data that does not decode fails the call and not a later model request, and every later
+    # request and the response reuse this encoding.
+    image.to_base64_url()
+    return image
+
+
+class WorkspaceImages(ToolProvider):
+    """The ``view_image`` tool: the model looks at an image file in the working directory.
+
+    The call answers with the file's pixels as an image block (``LocalShell.view_image``), which Stirrup's agent sends
+    to the model in a user message after the tool's text answer (``text_only_tool_responses``), re-encoded as a PNG of
+    at most one megapixel (``ImageContentBlock.to_base64_url``), as Stirrup's own ``view_image`` tool does. The file is
+    read, checked and encoded in a worker thread, once (``EncodedImage``): every later request and the response reuse
+    that encoding. A file that cannot be shown (outside the working directory, missing, a directory or another
+    non-regular file, over ``_MAX_IMAGE_BYTES``, unreadable, not an image, or an image whose data does not decode or
+    does not fit in memory) is a failed call whose message says why in a sentence, and no image reaches the model.
+    Other errors, and a cancellation, end the run.
+    """
+
+    def __init__(self, shell: LocalShell) -> None:
+        self._shell = shell
+
+    async def __aenter__(self) -> Tool:
+        shell = self._shell
+
+        async def executor(params: ViewImageParams) -> ToolResult[ToolUseCountMetadata]:
+            try:
+                image = await shell.view_image(params.path)
+            except _UNVIEWABLE as error:
+                answer = _unviewable(params.path, error)
+                return ToolResult(content=answer, success=False, metadata=ToolUseCountMetadata())
+            answer = f"Viewing image at path: {params.path}"
+            return ToolResult(content=[answer, image], metadata=ToolUseCountMetadata())
+
+        return Tool(
+            name="view_image", description=VIEW_IMAGE_DESCRIPTION, parameters=ViewImageParams, executor=executor
+        )
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         pass
@@ -394,18 +581,29 @@ async def run(payload: dict[str, Any], scratch: Path, observer: Observer) -> dic
 
     _report_invalid_arguments()
     system_prompt, messages = messages_from_input(payload["input"], payload["instructions"])
-    # Without tool access the request has no task tools, so the client is never used.
+    # Without tool access the request has no tools the resources server answers, so the client is never used.
     access = payload["tool_access"] or {"base_url": "", "cookies": {}, "headers": {}}
-    async with httpx.AsyncClient(
-        base_url=access["base_url"].rstrip("/"),
-        cookies=access["cookies"],
-        headers=access["headers"],
-        timeout=_TOOL_TIMEOUT_S,
-        transport=httpx.AsyncHTTPTransport(retries=_TOOL_CONNECT_RETRIES),
-    ) as http:
+    web_settings = WebToolsSettings.model_validate(payload["web_tools"]) if payload.get("web_tools") else None
+    # A web API outside the resources server gets its own client, without the tool access's cookies and headers.
+    own_web_client = web_settings is not None and not web_settings.base_url.startswith("/")
+    async with (
+        httpx.AsyncClient(
+            base_url=access["base_url"].rstrip("/"),
+            cookies=access["cookies"],
+            headers=access["headers"],
+            timeout=_TOOL_TIMEOUT_S,
+            transport=httpx.AsyncHTTPTransport(retries=_TOOL_CONNECT_RETRIES),
+        ) as http,
+        (
+            httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(retries=_TOOL_CONNECT_RETRIES))
+            if own_web_client
+            else contextlib.nullcontext()
+        ) as web_http,
+    ):
         finish_names = payload["finish_tool_names"]
         observer.finish_names = set(finish_names or [])
-        task_tools = [remote_tool(spec, http) for spec in payload["tools"]]
+        web = WebTools(web_settings, web_http or http, web_settings.base_url) if web_settings is not None else None
+        task_tools = [task_tool(spec, http, web=web, web_settings=web_settings) for spec in payload["tools"]]
         client = DynamicMaxTokensChatCompletionsClient(api_key="gym", **payload["client"])
         shell = LocalShell(payload["workdir"], scratch)
         observer.watch_model_calls(client)
@@ -417,6 +615,7 @@ async def run(payload: dict[str, Any], scratch: Path, observer: Observer) -> dic
             max_turns=payload["max_turns"],
             tools=[
                 *([shell] if payload["code_exec"] else []),
+                *([WorkspaceImages(shell)] if payload.get("view_image") else []),
                 TaskTools([tool for tool in task_tools if tool.name not in (finish_names or [])]),
             ],
             finish_tool=[tool for tool in task_tools if tool.name in finish_names] if finish_names else None,

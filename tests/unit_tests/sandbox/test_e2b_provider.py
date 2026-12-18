@@ -2409,6 +2409,300 @@ class TestSnapshots:
 # --------------------------------------------------------------------------
 
 
+class TestSnapshotRestoreRetry:
+    failed_id = "01234567-89ab-4cde-8fab-0123456789ab"
+    wait_ready_failure = f"sandbox {failed_id} operation WaitReady failed: Connection reset by peer (os error 104)"
+
+    @pytest.fixture
+    def restore(self, monkeypatch: pytest.MonkeyPatch) -> tuple[E2BProvider, AsyncMock, AsyncMock, AsyncMock]:
+        post = AsyncMock(return_value=FakeHttpResponse(500, self.wait_ready_failure))
+        delete = AsyncMock(return_value=FakeHttpResponse(204, ""))
+        sleep = AsyncMock()
+        monkeypatch.setattr(FakeApiClient, "post", post)
+        monkeypatch.setattr(FakeApiClient, "delete", delete, raising=False)
+        monkeypatch.setattr(e2b_provider.asyncio, "sleep", sleep)
+        provider = E2BProvider(
+            create={"template": "base", "custom_extension_params": {"sandbank": "all"}},
+            snapshots={"keep_guest_clock": True},
+            attribution={"enabled": False},
+        )
+        return provider, post, delete, sleep
+
+    @pytest.mark.parametrize("failures", [1, 2, 3])
+    async def test_restore_retries_the_same_snapshot_and_payload(self, restore, failures: int, caplog) -> None:
+        provider, post, delete, sleep = restore
+        post.side_effect = [FakeHttpResponse(500, self.wait_ready_failure)] * failures + [
+            FakeHttpResponse(201, {"sandboxID": "restored"})
+        ]
+        spec = _spec(ttl_s=300, ready_timeout_s=90, env={"NPM_CONFIG_AUDIT": "false"}, metadata={"run": "1"})
+
+        handle = await provider.create_from_snapshot("saved:default", spec)
+
+        assert handle.sandbox_id == "restored"
+        assert post.await_count == failures + 1
+        first = post.await_args_list[0]
+        assert all(call == first for call in post.await_args_list)
+        body = first.kwargs["json"]
+        assert body["templateID"] == "saved:default"
+        assert body["envVars"] == spec.env and body["metadata"] == spec.metadata
+        assert body["timeout"] == 300
+        assert body["customExtensionParams"] == {"sandbank": "all", "keepGuestClock": True}
+        assert [call.args[0] for call in sleep.await_args_list] == [5.0, 15.0, 30.0][:failures]
+        assert [call.args[0] for call in delete.await_args_list] == [f"/sandboxes/{self.failed_id}"] * failures
+        assert FakeApiClient.get_calls == []
+        retries = [r.getMessage() for r in caplog.records if "Retrying E2B snapshot restore" in r.getMessage()]
+        assert len(retries) == failures
+        assert all(f"failed_sandbox={self.failed_id}" in r and "delete_status=204 " in r for r in retries)
+
+    async def test_each_attempt_deletes_its_own_failed_sandbox(self, restore) -> None:
+        provider, post, delete, _sleep = restore
+        other_id = "fedcba98-7654-4321-8fed-cba987654321"
+        post.side_effect = [
+            FakeHttpResponse(500, self.wait_ready_failure),
+            FakeHttpResponse(500, self.wait_ready_failure.replace(self.failed_id, other_id)),
+            FakeHttpResponse(201, {"sandboxID": "restored"}),
+        ]
+
+        assert (await provider.create_from_snapshot("saved", _spec())).sandbox_id == "restored"
+        assert [call.args[0] for call in delete.await_args_list] == [
+            f"/sandboxes/{self.failed_id}",
+            f"/sandboxes/{other_id}",
+        ]
+
+    async def test_cleanup_uses_the_configured_connection(self, restore, monkeypatch) -> None:
+        _provider, post, _delete, _sleep = restore
+        configurations = []
+        get_client = FakeApiClient.get_async_httpx_client
+
+        def record_client(client):
+            configurations.append(client.config.kwargs)
+            return get_client(client)
+
+        monkeypatch.setattr(FakeApiClient, "get_async_httpx_client", record_client)
+        provider = E2BProvider(
+            connection={"api_key": "test-key", "api_url": "https://agentenv.example.test", "request_timeout_s": 90},
+            create={"template": "base", "custom_extension_params": {"sandbank": "all"}},
+            snapshots={"keep_guest_clock": True},
+            attribution={"enabled": False},
+        )
+        post.side_effect = [
+            FakeHttpResponse(500, self.wait_ready_failure),
+            FakeHttpResponse(201, {"sandboxID": "restored"}),
+        ]
+
+        await provider.create_from_snapshot("saved", _spec())
+
+        assert len(configurations) == 3  # create, cleanup, create
+        cleanup = configurations[1]
+        assert cleanup["api_key"] == "test-key"
+        assert cleanup["api_url"] == "https://agentenv.example.test"
+        assert cleanup["request_timeout"] == e2b_provider._FAILED_RESTORE_CLEANUP_TIMEOUT_S
+
+    async def test_a_restore_gives_up_after_four_attempts(self, restore, caplog) -> None:
+        provider, post, delete, sleep = restore
+        with pytest.raises(E2BCreateError, match="WaitReady failed"):
+            await provider.create_from_snapshot("saved", _spec())
+        assert post.await_count == 4
+        assert delete.await_count == 4
+        assert "attempt=4/4: attempts exhausted" in caplog.text
+        assert f"failed_sandbox={self.failed_id} cleanup_confirmed=true delete_status=204" in caplog.text
+        assert FakeApiClient.get_calls == []
+        assert [call.args[0] for call in sleep.await_args_list] == [5.0, 15.0, 30.0]
+
+    @pytest.mark.parametrize("status", [200, 201, 202, 401, 403, 429, 500])
+    async def test_no_retry_unless_the_failed_sandbox_deletion_is_acknowledged(
+        self, restore, status: int, caplog
+    ) -> None:
+        provider, post, delete, sleep = restore
+        delete.return_value = FakeHttpResponse(status, "")
+        with pytest.raises(E2BCreateError, match="WaitReady failed"):
+            await provider.create_from_snapshot("saved", _spec())
+        assert post.await_count == 1
+        sleep.assert_not_awaited()
+        assert "attempt=1/4: failed sandbox not confirmed gone" in caplog.text
+        assert f"failed_sandbox={self.failed_id} cleanup_confirmed=false delete_status={status}" in caplog.text
+
+    @pytest.mark.parametrize("second", [404, 204])
+    async def test_a_404_is_confirmed_after_the_grace_period_before_a_retry(
+        self, restore, monkeypatch, second: int, caplog
+    ) -> None:
+        provider, post, delete, sleep = restore
+        clock = [1000.0]
+        monkeypatch.setattr(e2b_provider, "monotonic", lambda: clock[0])
+
+        async def answer(_path: str) -> FakeHttpResponse:
+            clock[0] += 4.0  # each delete takes 4 s
+            return responses.pop(0)
+
+        # A stale replica can answer 404 for a running sandbox; a second delete after the grace period either kills
+        # it (204) or confirms it is gone (404).
+        responses = [FakeHttpResponse(404, ""), FakeHttpResponse(second, "")]
+        delete.side_effect = answer
+        post.side_effect = [
+            FakeHttpResponse(500, self.wait_ready_failure),
+            FakeHttpResponse(201, {"sandboxID": "restored"}),
+        ]
+
+        assert (await provider.create_from_snapshot("saved", _spec())).sandbox_id == "restored"
+        assert [call.args[0] for call in delete.await_args_list] == [f"/sandboxes/{self.failed_id}"] * 2
+        # The second delete goes out 15 s (operations.new_sandbox_grace_s) after the failure, then the 5 s backoff.
+        assert [call.args[0] for call in sleep.await_args_list] == [11.0, 5.0]
+        assert post.await_count == 2
+        assert f"cleanup_confirmed=true delete_status=404,{second} " in caplog.text
+
+    async def test_a_404_rechecked_too_early_still_waits_out_the_kill_recheck_delay(self, restore) -> None:
+        _provider, post, delete, sleep = restore
+        provider = E2BProvider(
+            create={"template": "base", "custom_extension_params": {"sandbank": "all"}},
+            snapshots={"keep_guest_clock": True},
+            operations={"new_sandbox_grace_s": 0},
+            attribution={"enabled": False},
+        )
+        delete.return_value = FakeHttpResponse(404, "")
+        post.side_effect = [
+            FakeHttpResponse(500, self.wait_ready_failure),
+            FakeHttpResponse(201, {"sandboxID": "restored"}),
+        ]
+
+        assert (await provider.create_from_snapshot("saved", _spec())).sandbox_id == "restored"
+        assert [call.args[0] for call in sleep.await_args_list] == [e2b_provider.KILL_RECHECK_DELAY_S, 5.0]
+
+    @pytest.mark.parametrize(
+        ("second", "delete_status"),
+        [
+            (FakeHttpResponse(202, ""), "404,202"),
+            (FakeHttpResponse(500, ""), "404,500"),
+            (ConnectionError("lost"), "404,none"),
+        ],
+    )
+    async def test_a_404_that_cannot_be_confirmed_prevents_a_retry(
+        self, restore, second: FakeHttpResponse | Exception, delete_status: str, caplog
+    ) -> None:
+        provider, post, delete, sleep = restore
+        delete.side_effect = [FakeHttpResponse(404, ""), second]
+
+        with pytest.raises(E2BCreateError, match="WaitReady failed"):
+            await provider.create_from_snapshot("saved", _spec())
+
+        assert post.await_count == 1
+        assert delete.await_count == 2
+        assert len(sleep.await_args_list) == 1  # only the recheck wait, no backoff
+        assert f"failed_sandbox={self.failed_id} cleanup_confirmed=false delete_status={delete_status}" in caplog.text
+
+    @pytest.mark.parametrize("error", [ConnectionError("delete failed"), TimeoutError("delete timed out")])
+    async def test_failed_cleanup_preserves_the_restore_error(self, restore, error: Exception, caplog) -> None:
+        provider, post, delete, sleep = restore
+        delete.side_effect = error
+        with pytest.raises(E2BCreateError, match="WaitReady failed"):
+            await provider.create_from_snapshot("saved", _spec())
+        assert post.await_count == 1
+        sleep.assert_not_awaited()
+        assert self.failed_id in caplog.text
+        assert type(error).__name__ in caplog.text
+        assert f"failed_sandbox={self.failed_id} cleanup_confirmed=false delete_status=none" in caplog.text
+
+    async def test_the_failed_sandbox_cleanup_has_a_time_budget(self, restore, monkeypatch) -> None:
+        provider, post, delete, sleep = restore
+
+        async def hang(_path: str) -> None:
+            await asyncio.Event().wait()
+
+        delete.side_effect = hang
+        monkeypatch.setattr(e2b_provider, "_FAILED_RESTORE_CLEANUP_TIMEOUT_S", 0.001)
+        with pytest.raises(E2BCreateError, match="WaitReady failed"):
+            await provider.create_from_snapshot("saved", _spec())
+        assert post.await_count == 1
+        delete.assert_awaited_once_with(f"/sandboxes/{self.failed_id}")
+        sleep.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        ("status", "message"),
+        [
+            (400, wait_ready_failure),
+            (503, wait_ready_failure),
+            (500, "WaitReady failed: Connection reset by peer"),
+            (500, f"sandbox {failed_id} operation WaitReady failed: out of memory"),
+            (500, "Connection reset by peer"),
+            (500, "sandbox ../templates/saved operation WaitReady failed: Connection reset by peer"),
+            (500, f"sandbox {failed_id} operation Resume failed: Connection reset by peer"),
+        ],
+    )
+    async def test_other_failures_are_not_retried(self, restore, status: int, message: str) -> None:
+        provider, post, delete, sleep = restore
+        post.return_value = FakeHttpResponse(status, message)
+        with pytest.raises(E2BCreateError):
+            await provider.create_from_snapshot("saved", _spec())
+        assert post.await_count == 1 and FakeApiClient.get_calls == []
+        delete.assert_not_awaited()
+        sleep.assert_not_awaited()
+
+    @pytest.mark.parametrize("error", [ConnectionError("lost reply"), TimeoutError("request timed out")])
+    async def test_ambiguous_transport_failures_are_not_replayed(self, restore, error: Exception) -> None:
+        provider, post, delete, sleep = restore
+        post.side_effect = error
+        with pytest.raises(E2BCreateError) as raised:
+            await provider.create_from_snapshot("saved", _spec())
+        assert raised.value.__cause__ is error
+        assert post.await_count == 1 and FakeApiClient.get_calls == []
+        delete.assert_not_awaited()
+        sleep.assert_not_awaited()
+
+    async def test_a_missing_snapshot_is_not_retried(self, restore) -> None:
+        provider, post, delete, sleep = restore
+        post.return_value = FakeHttpResponse(404, "template saved not found")
+        with pytest.raises(SandboxSnapshotNotFoundError) as raised:
+            await provider.create_from_snapshot("saved", _spec())
+        assert raised.value.snapshot_id == "saved"
+        assert post.await_count == 1 and FakeApiClient.get_calls == []
+        delete.assert_not_awaited()
+        sleep.assert_not_awaited()
+
+    async def test_an_ordinary_create_does_not_retry_even_a_wait_ready_failure(self, restore) -> None:
+        provider, post, delete, sleep = restore
+        with pytest.raises(E2BCreateError, match="WaitReady failed"):
+            await provider.create(_spec())
+        assert post.await_count == 1 and FakeApiClient.get_calls == []
+        delete.assert_not_awaited()
+        sleep.assert_not_awaited()
+
+    async def test_the_sdk_only_restore_path_is_not_replayed(self, restore, monkeypatch) -> None:
+        _provider, post, delete, sleep = restore
+        create = AsyncMock(side_effect=FakeSdkError(self.wait_ready_failure, status_code=500))
+        monkeypatch.setattr(FakeSandbox, "create", create)
+        provider = E2BProvider(create={"template": "base"})
+        with pytest.raises(E2BCreateError, match="WaitReady failed"):
+            await provider.create_from_snapshot("saved", _spec())
+        create.assert_awaited_once()
+        post.assert_not_awaited()
+        delete.assert_not_awaited()
+        assert FakeApiClient.get_calls == []
+        sleep.assert_not_awaited()
+
+    @pytest.mark.parametrize("during", ["post", "cleanup", "backoff"])
+    async def test_cancellation_stops_the_restore_without_another_post(
+        self, restore, monkeypatch, during: str
+    ) -> None:
+        provider, post, delete, sleep = restore
+        if during == "post":
+            post.side_effect = asyncio.CancelledError()
+        elif during == "cleanup":
+            delete.side_effect = asyncio.CancelledError()
+        else:
+            sleep.side_effect = asyncio.CancelledError()
+        with pytest.raises(asyncio.CancelledError):
+            await provider.create_from_snapshot("saved", _spec())
+        assert post.await_count == 1
+
+    async def test_classification_reads_beyond_the_truncated_display_message(self, restore) -> None:
+        provider, post, _delete, _sleep = restore
+        post.side_effect = [
+            FakeHttpResponse(500, "x" * 600 + self.wait_ready_failure),
+            FakeHttpResponse(201, {"sandboxID": "restored"}),
+        ]
+        assert (await provider.create_from_snapshot("saved", _spec())).sandbox_id == "restored"
+        assert post.await_count == 2
+
+
 class TestLease:
     async def test_without_a_lease_the_sandbox_gets_its_full_lifetime_and_no_renewal(self) -> None:
         provider = E2BProvider(create={"template": "base"})

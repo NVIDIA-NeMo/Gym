@@ -499,7 +499,12 @@ def test_cicd_main_wires_preflight_cpu_and_gpu_workflows() -> None:
     assert "      send_notification:" in workflow
     assert "  contents: read\n" in workflow
     assert "  pull-requests: read\n" in workflow
-    assert "id-token:" not in workflow
+    assert workflow.count("id-token:") == 1
+    assert _cicd_main_jobs()["pre-flight"]["permissions"] == {
+        "contents": "read",
+        "pull-requests": "read",
+        "id-token": "write",
+    }
     assert "uses: ./.github/workflows/unit-tests.yml" in workflow
     jobs = _cicd_main_jobs()
     base_ref = "${{ needs.pre-flight.outputs.base_ref }}"
@@ -666,7 +671,7 @@ def test_nemo_cicd_test_gate_matches_event_and_job_results(
 
 
 def test_component_lock_freshness_runs_in_required_pipeline() -> None:
-    """Check every managed lock on both platforms before the required summary can pass."""
+    """Check every managed lock on Ubuntu before the required summary can pass."""
     jobs = _cicd_main_jobs()
     locks = jobs["component_locks"]
     assert locks["uses"] == "./.github/workflows/component-locks.yml"
@@ -675,7 +680,7 @@ def test_component_lock_freshness_runs_in_required_pipeline() -> None:
     workflow = yaml.load((REPO_ROOT / ".github/workflows/component-locks.yml").read_text(), Loader=yaml.BaseLoader)
     assert "workflow_call" in workflow["on"]
     check = workflow["jobs"]["check"]
-    assert check["strategy"]["matrix"]["os"] == ["ubuntu-latest", "macos-latest"]
+    assert check["strategy"]["matrix"]["os"] == ["ubuntu-latest"]
     assert any("python scripts/component_locks.py" in step.get("run", "") for step in check["steps"])
 
 

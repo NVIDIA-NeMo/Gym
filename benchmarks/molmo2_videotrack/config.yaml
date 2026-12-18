@@ -18,6 +18,7 @@ molmo2_videotrack_resources_server:
       datasets:
       - name: molmo2_videotrack
         type: benchmark
+        taskset: molmo2_videotrack
         jsonl_fpath: benchmarks/molmo2_videotrack/data/molmo2_videotrack_benchmark.jsonl
         prepare_script: benchmarks/molmo2_videotrack/prepare.py
         # prepare.py reads the annotation parquet files with pyarrow.

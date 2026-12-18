@@ -4,6 +4,7 @@
 """Deprecated local episode entry point; new configurations use agent sessions."""
 
 from contextlib import nullcontext
+from typing import ClassVar
 
 from fastapi import HTTPException, Request
 
@@ -29,6 +30,8 @@ from responses_api_agents.opencode_agent.observability import scope_opencode_tra
 
 class OpenCodeLegacyAgent(OpenCodeAgent):
     """Preserve the local resources/agent/verifier relay for legacy configurations."""
+
+    supports_row_reasoning_effort: ClassVar[bool] = True
 
     async def run(self, request: Request, body: OpenCodeAgentRunRequest) -> OpenCodeAgentVerifyResponse:
         if self._agent_session_id_from_request(request) is not None:

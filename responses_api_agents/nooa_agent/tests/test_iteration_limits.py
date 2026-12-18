@@ -4,15 +4,17 @@
 """Exercise agent sessions with the pinned CodeAct runtime and scripted model replies."""
 
 import asyncio
+import inspect
 from json import dumps as json_dumps
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import HTTPException
 from nooa import Agent, CodeActStrategy, strategy
 from nooa.config import CodeActConfig
-from nooa.errors import GenerationError
+from nooa.errors import GenerationError, IterationLimitExceeded
 from nooa.strategies import CodeActV2
 from nooa.strategies.codeact import CodeActSession
 
@@ -32,6 +34,7 @@ from responses_api_agents.nooa_agent.tests.test_app import close, open_session
 from responses_api_agents.nooa_agent.tests.test_config import agent_config
 from responses_api_agents.nooa_agent.tests.test_environment import _environment, _paths, _request, _Response
 from responses_api_agents.nooa_agent.tests.test_gym_llm import FakeHTTPResponse, model_response
+from responses_api_agents.nooa_agent.tests.test_limit_wrappers import fail_codeact_cleanup
 
 
 class IterationLimitedAgent(Agent):
@@ -146,8 +149,8 @@ def iteration_agent(*, scenario: str = "iterations", sentinel: Path | None = Non
                 NeMoGymResponseFunctionToolCall(
                     id="function-1",
                     call_id="call-1",
-                    name="execute_python",
-                    arguments=arguments,
+                    name="return_result" if scenario == "result_validation" else "execute_python",
+                    arguments='{"result": {"wrong": "type"}}' if scenario == "result_validation" else arguments,
                 )
             )
         response = model_response(*output, response_id=f"resp-{len(model_calls)}")
@@ -266,7 +269,8 @@ async def test_real_codeact_environment_verifies_partial_response_once(
         assert result.result.response.status == "completed"
         assert result.result.response.error is None
         assert result.result.response.incomplete_details is None
-        assert result.result.response.output[-1].content[0].text == "recovered"
+        assert result.result.response.id == "recovered-response"
+        assert all(item.id != "nooa_fallback" for item in result.result.response.output)
         assert len(model_calls) == 2
     else:
         assert_partial_evidence(result.result.response, scenario=scenario)
@@ -284,7 +288,7 @@ async def test_real_codeact_environment_verifies_partial_response_once(
     assert _paths(client)[-3:] == ["/v1/agent_sessions/close", "/verify", "/close_session"]
 
 
-@pytest.mark.parametrize("scenario", ["retries", "model_outage"])
+@pytest.mark.parametrize("scenario", ["model_outage"])
 async def test_other_codeact_limits_and_unrecovered_outage_fail_agent_activation(scenario: str) -> None:
     instance, model_calls = iteration_agent(scenario=scenario)
     req = await open_session(instance)
@@ -329,14 +333,24 @@ async def test_text_only_replies_are_invalid_output_only_when_codeact_guard_stop
 
 
 @pytest.mark.parametrize(
-    "message",
+    ("message", "error_type"),
     [
-        "Generation failed after 1 iterations (max_iterations=1). Unable to complete `analyze`.",
-        "CodeAct aborted: LLM returned plain text without a tool call {count} times in a row "
-        "(max_consecutive_text_only={count}) for `analyze`.",
+        ("Generation failed after 1 iterations (max_iterations=1). Unable to complete `analyze`.", GenerationError),
+        # NOOA's own iteration stop type, raised from outside the CodeAct loop, is not gradable either.
+        (
+            "Generation failed after 1 iterations (max_iterations=1). Unable to complete `analyze`.",
+            IterationLimitExceeded,
+        ),
+        (
+            "CodeAct aborted: LLM returned plain text without a tool call {count} times in a row "
+            "(max_consecutive_text_only={count}) for `analyze`.",
+            GenerationError,
+        ),
     ],
 )
-async def test_generation_error_outside_codeact_frame_is_not_a_gradable_execution_limit(message: str) -> None:
+async def test_generation_error_outside_codeact_frame_is_not_a_gradable_execution_limit(
+    message: str, error_type: type[GenerationError]
+) -> None:
     instance, model_calls = iteration_agent()
 
     async def invoke_error(agent: object, request: object) -> object:
@@ -345,7 +359,7 @@ async def test_generation_error_outside_codeact_frame_is_not_a_gradable_executio
         session.record_iteration()
         session.record_text_only()
         max_text_only = session.consecutive_text_only
-        raise GenerationError(message.format(count=max_text_only))
+        raise error_type(message.format(count=max_text_only))
 
     req = await open_session(instance)
     instance._require_agent_session("session").runner._invocation_adapter = invoke_error
@@ -401,12 +415,11 @@ async def test_codeact_cleanup_failure_after_policy_stop_skips_verification(
     instance, model_calls = iteration_agent(scenario=scenario)
     environment, client = _environment(instance)
     cleanup_failure = ConnectionError("sandbox cleanup connection lost")
-    cleanup = AsyncMock(side_effect=cleanup_failure)
-    monkeypatch.setattr(CodeActStrategy, "_close_sandbox", cleanup)
+    cleaned = fail_codeact_cleanup(monkeypatch, cleanup_failure)
 
     result = await environment.run_request(_request())
 
-    cleanup.assert_awaited_once()
+    assert len(cleaned) == 1
     assert isinstance(cleanup_failure.__context__, GenerationError)
     assert result.failure.stage == "agent"
     assert result.result is None
@@ -418,3 +431,49 @@ async def test_codeact_cleanup_failure_after_policy_stop_skips_verification(
     assert NOOATerminationReason.INFRASTRUCTURE_ERROR in gaps
     assert reason not in gaps
     assert saved_reply.agent_observations.records
+
+
+@pytest.mark.parametrize(
+    "scenario,reason",
+    [
+        ("retries", NOOATerminationReason.CODE_RETRIES_EXHAUSTED),
+        ("result_validation", NOOATerminationReason.RESULT_VALIDATION_EXHAUSTED),
+    ],
+)
+async def test_pinned_model_retry_exhaustion_preserves_calls_and_reaches_verifier(scenario, reason):
+    instance, calls = iteration_agent(scenario=scenario)
+    environment, client = _environment(instance)
+    result = await environment.run_request(_request())
+    assert result.failure is None
+    assert result.result.response.status == "incomplete"
+    assert result.result.response.error is None
+    assert len(calls) == 1
+    assert result.result.response.output
+    assert _paths(client).count("/verify") == 1
+    record = _episode_record(result.model_dump(mode="json"))
+    assert reason.value in {gap["code"] for gap in record["ng_agent_observations"]["gaps"]}
+    assert record["ng_agent_observations"]["records"][0]["model_calls"]
+
+
+@pytest.mark.parametrize(
+    "message,from_atom,gradable",
+    [
+        ("Atom ended without a TaskResult: Done carrying dict", True, True),
+        ("an AtomHarness runs one episode; construct another", True, False),
+        ("Atom ended without a TaskResult: Done carrying dict", False, False),
+    ],
+)
+def test_atom_done_without_task_result_is_invalid_policy_output(
+    message: str, from_atom: bool, gradable: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Only the pinned Atom harness's own check, raised from AtomHarness.solve, is a model-caused ending.
+    from nooa_atom.gym import AtomHarness
+
+    from responses_api_agents.nooa_agent import termination
+
+    code = inspect.unwrap(AtomHarness.solve).__code__ if from_atom else invoke_text.__code__
+    monkeypatch.setattr(termination, "_raising_frame", lambda error: SimpleNamespace(f_code=code))
+
+    reason, _ = termination.policy_termination(RuntimeError(message))
+
+    assert reason == (NOOATerminationReason.INVALID_POLICY_OUTPUT if gradable else None)

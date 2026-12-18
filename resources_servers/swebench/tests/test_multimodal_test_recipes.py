@@ -44,13 +44,13 @@ def resources_of(config, environment_name: str) -> tuple[SwebenchResourcesServer
 )
 def test_a_test_recipe_routes_its_own_taskset_to_a_row_evaluating_server(recipe, environment_name, agent) -> None:
     config = load(recipe)
-    assert OmegaConf.to_container(config.environment_server_routes) == {"swebench:multimodal_test": environment_name}
+    assert OmegaConf.to_container(config.environment_server_routes) == {"swebench/multimodal_test": environment_name}
     resources, block = resources_of(config, environment_name)
     assert resources.evaluation_spec_source == "row" and block["allowed_agents"] == [agent]
     [dataset] = block["datasets"]
     assert (dataset["name"], dataset["taskset"], dataset["prepare_script"]) == (
         "swebench_multimodal_test",
-        "swebench:multimodal_test",
+        "swebench/multimodal_test",
         "benchmarks/swebench/multimodal_test/prepare.py",
     )
     assert resources.sandbox_config["ttl_s"] == 25200
@@ -61,9 +61,10 @@ def test_a_test_recipe_routes_its_own_taskset_to_a_row_evaluating_server(recipe,
     [
         ("multimodal/opencode.yaml", "swebench_multimodal_opencode_single_agent_turn"),
         ("multimodal/hermes.yaml", "swebench_multimodal_hermes"),
+        ("multimodal/pi.yaml", "swebench_multimodal_pi"),
     ],
 )
 def test_the_dev_recipes_keep_the_harness_evaluation(recipe, environment_name) -> None:
     resources, block = resources_of(load(recipe), environment_name)
     assert resources.evaluation_spec_source == "swebench_harness"
-    assert [dataset["taskset"] for dataset in block["datasets"]] == ["swebench:multimodal"]
+    assert [dataset["taskset"] for dataset in block["datasets"]] == ["swebench/multimodal"]
