@@ -81,7 +81,9 @@ harness on the Gym host. The profile sets the sandbox's lifetime (`ttl_s`), whic
 instance name, `codex_agent.responses_api_agents.codex_agent.sandbox_config`.
 It sets `network_access: model_only`, so the sandbox reaches only the model server; a search preset
 overrides it with `model_and_tools`. A restricted sandbox cannot download Codex, so supply
-`sandbox_runtime_dir`.
+`sandbox_runtime_dir`. A sandbox that can read a shared mount can unpack Codex from an archive instead: set
+`sandbox_runtime_archive` and `sandbox_runtime_archive_sha256` as described below, after the `network_access`
+paragraph. `sandbox_runtime_dir` is then where the archive is unpacked, and `null` picks a directory under `/tmp`.
 
 HLE, HLE Diamond, GPQA and APEX Shortlist need no Environment Server setting: their judges serve no tools, so their
 Environment Servers grant the agent none. This agent rejects a required `direct_http` grant with a 422, so a
@@ -567,6 +569,21 @@ since the session prepare step would otherwise run `apt-get` or `apk`, which a r
 Task-image Python is not required. Setup checks that the directory reports `codex-cli <codex_version>` (an exact match)
 instead of installing, and refuses the seed with a 422 when it does not. `sandbox_runtime_dir` applies to a borrowed
 sandbox too: it is checked there in the same way, and a borrowed sandbox is never stopped.
+
+A sandbox that cannot download the runtime but can read a shared mount can unpack the runtime from an archive. Set
+`sandbox_runtime_archive` to a `.tar.gz` of the runtime that `install_codex_runtime.sh` fills, for example
+`tar -czf runtime.tar.gz -C <dir> node codex` (add `libstdcpp` when `<dir>` has it; the installer's Node download and
+npm cache in `<dir>` are not needed), and `sandbox_runtime_archive_sha256` to its SHA-256. Setup copies the archive,
+checks the SHA-256 of the copy, and unpacks the copy once into `sandbox_runtime_dir`, by default
+`/tmp/nemo-gym-codex-runtime-<first 16 characters of the SHA-256>`. That directory must not exist yet or must hold the
+runtime of this archive. Any other directory there refuses the seed with a 422 and is kept. Then the same version
+check runs. Unlike a directory on an object store mount, the archive keeps the file modes and symbolic links of the
+runtime. Another SHA-256, or bytes that `tar` cannot read, refuse the seed with a 422. A missing archive gives a
+retryable seed failure instead, because a mount can show a new file late. The `tar` command above makes an archive
+for one CPU architecture and C library (glibc or musl): those of the sandbox where `install_codex_runtime.sh` ran. On
+another architecture or C library, the version check fails and refuses the seed with a 422. The sandbox needs
+`sha256sum`, `tar` and `gzip`, and free space in the directory that holds the target, for the copy and the unpacked
+runtime.
 
 Under `model_only`, a required MCP grant is refused at seed with a 422, since the policy would block its host; under
 `model_and_tools`, a grant at an address the sandbox cannot reach, such as loopback, refuses the seed. A borrowed

@@ -54,7 +54,9 @@ from nemo_gym.agents import (
     check_sandbox_access_env,
     resolve_agent_timeout,
     restrict_sandbox_network,
+    runtime_archive_dir,
     stage_skills,
+    unpack_runtime_archive,
 )
 from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import (
@@ -768,10 +770,27 @@ class CodexAgentConfig(BaseResponsesAPIAgentConfig):
         default=None,
         pattern=r"^/",
         description=(
-            "Directory inside the sandbox that already holds `node/` and `codex/` as `install_codex_runtime.sh` lays "
-            "them out, for sandboxes that cannot download the runtime. Setup checks that it runs `codex_version` "
-            "instead of installing one, in a borrowed sandbox as well as one Codex creates."
+            "Directory inside the sandbox that holds `node/` and `codex/` as `install_codex_runtime.sh` lays them "
+            "out, for sandboxes that cannot download the runtime. Without `sandbox_runtime_archive` the runtime must "
+            "already be there; with it, setup unpacks the archive here, or, when this is unset, into a directory "
+            "under /tmp named after the SHA-256. Setup checks that it runs `codex_version` instead of installing one, "
+            "in a borrowed sandbox as well as one Codex creates."
         ),
+    )
+    sandbox_runtime_archive: str | None = Field(
+        default=None,
+        pattern=r"^/",
+        description=(
+            "A .tar.gz inside the sandbox, for example on a read-only shared mount, that holds `node/` and `codex/` "
+            "at its root as `install_codex_runtime.sh` lays them out, for sandboxes that cannot download the runtime. "
+            "Setup copies it, checks the copy's SHA-256, unpacks it once into `sandbox_runtime_dir` (by default a "
+            "directory under /tmp named after the SHA-256), and then checks that it runs `codex_version`."
+        ),
+    )
+    sandbox_runtime_archive_sha256: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-fA-F]{64}$",
+        description="The SHA-256 of `sandbox_runtime_archive`. Required with it.",
     )
     sandbox_install_timeout_seconds: float = Field(default=600, gt=0, allow_inf_nan=False)
     # Agent-host directory where a failed sandboxed activation keeps the session's supervisor and
@@ -785,6 +804,12 @@ class CodexAgentConfig(BaseResponsesAPIAgentConfig):
     # Agent-host path of the bwrap binary uploaded for that namespace. None: the bwrap sandbox
     # provider's own bwrap_path.
     tool_pid_namespace_bwrap_path: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _runtime_archive_has_sha256(self) -> "CodexAgentConfig":
+        if (self.sandbox_runtime_archive is None) != (self.sandbox_runtime_archive_sha256 is None):
+            raise ValueError("sandbox_runtime_archive and sandbox_runtime_archive_sha256 must be set together")
+        return self
 
     @model_validator(mode="after")
     def validate_context_budget(self) -> "CodexAgentConfig":
@@ -1008,7 +1033,12 @@ class CodexAgent(SimpleResponsesAPIAgent):
                 await provider.aclose()
                 raise
         directory = f"/tmp/nemo-gym-codex-sessions/{uuid4().hex}"
-        runtime = self.config.sandbox_runtime_dir or f"/tmp/nemo-gym-codex-node-22.19.0-{self.config.codex_version}"
+        archive_sha256 = self.config.sandbox_runtime_archive_sha256
+        runtime = self.config.sandbox_runtime_dir or (
+            runtime_archive_dir("codex", sha256=archive_sha256)
+            if archive_sha256
+            else f"/tmp/nemo-gym-codex-node-22.19.0-{self.config.codex_version}"
+        )
         state = CodexSandboxSession(
             request=body,
             session=SandboxSession(
@@ -1033,7 +1063,16 @@ class CodexAgent(SimpleResponsesAPIAgent):
                     f"Cannot prepare Codex session: {prepare}; exit={prepared.return_code}, "
                     f"error_type={prepared.error_type}; {prepared.stderr or prepared.stdout}"
                 )
-            if self.config.sandbox_runtime_dir:
+            if self.config.sandbox_runtime_archive and archive_sha256:
+                await unpack_runtime_archive(
+                    sandbox,
+                    self.config.sandbox_runtime_archive,
+                    sha256=archive_sha256,
+                    target=runtime,
+                    timeout_s=self.config.sandbox_install_timeout_seconds,
+                    harness="Codex",
+                )
+            if self.config.sandbox_runtime_dir or self.config.sandbox_runtime_archive:
                 # Check the preinstalled runtime with its private Node, without requiring task-image Python.
                 # CODEX_HOME keeps the check out of the task's HOME, where Codex would otherwise create ~/.codex.
                 version_home = f"{directory}/codex-version-home"

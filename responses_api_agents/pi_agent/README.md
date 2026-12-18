@@ -91,7 +91,10 @@ harness on the Gym host. The profile sets the sandbox's lifetime (`ttl_s`), whic
 instance name, `pi_agent.responses_api_agents.pi_agent.sandbox_config`. Like `pi_sandboxed_agent`'s profile, it sets
 `network_access: model_only`, so the sandbox reaches only the model server; a search preset overrides it with
 `model_and_tools`. A restricted sandbox cannot download Pi, so supply `sandbox_runtime_dir`, or set it to `null` for
-an image prebaked at the default path.
+an image prebaked at the default path. A sandbox that can read a shared mount can unpack Pi from an archive instead:
+set `sandbox_runtime_archive` and `sandbox_runtime_archive_sha256` as described under
+[Runtime and model requirements](#runtime-and-model-requirements). `sandbox_runtime_dir` is then where the archive is
+unpacked, and `null` picks a directory under `/tmp`.
 
 HLE, HLE Diamond, GPQA and APEX Shortlist need no Environment Server setting: their judges serve no tools, so their
 Environment Servers grant the agent none. This agent rejects a required `direct_http` grant with a 422, so a
@@ -115,11 +118,25 @@ replacing the task's system library. The pinned Node version has no arm64 musl b
 The provider must support sandbox exec and file upload/download.
 Installation needs network access to nodejs.org and npm; musl also uses unofficial-builds.nodejs.org
 and, for the older C++ runtime fallback, dl-cdn.alpinelinux.org. An image without that access can carry the
-runtime instead: set `sandbox_runtime_dir` to the directory `install_pi_runtime.sh` produces, copied whole
-(`node/`, `pi/` and, on older Alpine, `libstdcpp/`), and setup checks that it runs `pi_version` rather than
-installing one. Copy it with its symbolic links: Gym runs `pi/node_modules/.bin/pi`, npm's link to Pi's entry
-script, which fails when copied as a plain file. A runtime that is missing or runs another version refuses the seed
-with HTTP 422.
+runtime instead: set `sandbox_runtime_dir` to the directory that `bash install_pi_runtime.sh <dir> <pi_version>`
+produces, copied whole (`node/`, `pi/` and, on older Alpine, `libstdcpp/`), and setup checks that it runs
+`pi_version` rather than installing one. Copy it with its symbolic links: Gym runs `pi/node_modules/.bin/pi`, npm's
+link to Pi's entry script, which fails when copied as a plain file. A runtime that is missing or runs another
+version refuses the seed with HTTP 422.
+
+A sandbox that cannot download the runtime but can read a shared mount can unpack the runtime from an archive. Set
+`sandbox_runtime_archive` to a `.tar.gz` of that runtime, for example `tar -czf runtime.tar.gz -C <dir> node pi` (add
+`libstdcpp` when `<dir>` has it; the installer's Node download in `<dir>` is not needed), and
+`sandbox_runtime_archive_sha256` to its SHA-256. Setup copies the archive, checks the SHA-256 of the copy, and
+unpacks the copy once into `sandbox_runtime_dir`, by default `/tmp/nemo-gym-pi-runtime-<first 16 characters of the
+SHA-256>`. That directory must not exist yet or must hold the runtime of this archive. Any other directory there
+refuses the seed with HTTP 422 and is kept. Then the version check above runs. Unlike a directory on an object store
+mount, the archive keeps the symbolic links and file modes of the runtime. Another SHA-256, or bytes that `tar`
+cannot read, refuse the seed with HTTP 422. A missing archive gives a retryable seed failure instead, because a mount
+can show a new file late. The `tar` command above makes an archive for one CPU architecture and C library (glibc or
+musl): those of the sandbox where `install_pi_runtime.sh` ran. On another architecture or C library, the version
+check fails and refuses the seed with HTTP 422. The sandbox needs `sha256sum`, `tar` and `gzip`, and free space in
+the directory that holds the target, for the copy and the unpacked runtime.
 
 The Node runtime, Pi package, and private `PI_CODING_AGENT_DIR` are outside the task repository.
 Task HOME and XDG directories are preserved for tools and verification. Pi's
@@ -283,8 +300,11 @@ detail, not a separate endpoint or a setup step users must run.
 - `pi_version`: Pi release to install. DeepSearchQA and WideSearch pin 0.80.2 for the Gym adapter installed by their sandbox setup command.
 - `resources_server`: required only for the agent's existing `/run` endpoint, not for sandbox sessions or direct `/v1/responses`
 - `sandbox_install_timeout_seconds`: sandbox runtime installation timeout (default 600)
-- `sandbox_runtime_dir`: absolute sandbox path of a preinstalled runtime to use instead of installing one
-  (default none)
+- `sandbox_runtime_dir`: absolute sandbox path of a preinstalled runtime to use instead of installing one, or,
+  with `sandbox_runtime_archive`, of the directory to unpack it into (default none)
+- `sandbox_runtime_archive`: absolute sandbox path of a `.tar.gz` runtime archive to unpack into
+  `sandbox_runtime_dir` instead of installing (default none; requires `sandbox_runtime_archive_sha256`)
+- `sandbox_runtime_archive_sha256`: the SHA-256 of `sandbox_runtime_archive` (default none)
 - `network_access`: egress of a sandbox the agent creates: `inherit` (default, the provider's network),
   `model_only`, or `model_and_tools`; OpenSandbox only
 - `sandbox_bash_timeout_seconds`: maximum runtime of each sandbox bash tool call (default 900);
@@ -455,8 +475,9 @@ the model server by address (`use_absolute_ip: true`). A borrowed sandbox relies
 and the owner never learns which endpoints the agent needs: a deny-by-default owner must allow the model server
 itself, and a profile that sets `model_only` cannot be reused for a benchmark that supplies task sandboxes.
 
-A restricted sandbox cannot download Pi, so pair it with `sandbox_runtime_dir`, or with an image that already holds
-the runtime at the default path, `/tmp/nemo-gym-pi-node-22.19.0-<pi_version>`, with its `ready` marker.
+A restricted sandbox cannot download Pi, so pair it with `sandbox_runtime_dir`, with `sandbox_runtime_archive`, or
+with an image that already holds the runtime at the default path, `/tmp/nemo-gym-pi-node-22.19.0-<pi_version>`,
+with its `ready` marker.
 
 Allowing the model server's host opens every Gym server bound to that address, not only the model server. With
 `model_only`, set `absolute_ip_server_types: [responses_api_models]` so that only the model server leaves loopback;
