@@ -921,6 +921,33 @@ class TestBuildVerifyPayload:
             "response": {"output": "hello"},
         }
 
+    @pytest.mark.parametrize(
+        "stale",
+        [
+            {"verifier_metadata": {"expected_answer": "3"}},
+            {"task_data": {"expected_answer": "3"}},
+            {"expected_answer": "3", "question": "Stale question", "instance_config": {"mask_sample": True}},
+            {"verifier_metadata": {"rubric": [{"id": "proof", "points": 1, "criterion": "shows a proof"}]}},
+        ],
+    )
+    def test_typed_replay_ignores_grading_fields_outside_the_collected_task_input(self, stale):
+        task = {"responses_create_params": {"input": "What is 1+1?"}, "metadata": {"expected_answer": "2"}}
+        bindings = {
+            "task_source": "question_bank_math",
+            "agent_ref": {"name": "agent"},
+            "_ng_task_index": 0,
+            "_ng_rollout_id": "custom",
+        }
+        row = {"task_id": {"taskset": "qb", "task_id": "one"}, "task_input": task, **bindings, **stale}
+        saved = {"response": {"output": r"\boxed{3}"}, "_ng_environment_server": "math_env"}
+        assert build_reverification_payload(input_row=row, saved_row=saved) == task | bindings | saved
+
+    @pytest.mark.parametrize("invalid", [None, []])
+    def test_malformed_typed_task_never_falls_back_to_outer_grading_fields(self, invalid):
+        row = {"task_id": {"taskset": "qb", "task_id": "one"}, "task_input": invalid, "expected_answer": "3"}
+        with pytest.raises(ConfigError, match="materialized task_input must be an object"):
+            build_reverification_payload(input_row=row, saved_row={"response": {}})
+
     @pytest.mark.parametrize("task_data", [None, []])
     def test_materialized_task_data_must_be_an_object(self, task_data) -> None:
         pair = InputRolloutPair(

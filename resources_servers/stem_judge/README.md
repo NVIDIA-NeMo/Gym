@@ -191,7 +191,8 @@ For flat rows, use the dataset's `task_source` or the explicit agent name. For m
 tasks, map each `task_id.taskset` in `environment_server_routes` to
 `math_with_judge_environment_server` (math) or `stem_judge_environment_server` (semantic).
 
-File-backed replay uses the collected route and grading fields. A rubric inside
+File-backed replay uses the collected route and grading fields. For typed tasks,
+only `task_input` supplies grading data, just as in collection. A rubric inside
 `task_data` or `verifier_metadata` still requires a rubric judgment, including for
 a matching boxed answer. Both containers can be nested in either order.
 Conflicting values are rejected. When recovering failed judgments, the original

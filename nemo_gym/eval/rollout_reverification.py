@@ -857,11 +857,13 @@ def _forwarded_evidence(row: dict[str, Any], media_dirs: tuple[list[Path], Path]
 def _native_verify_input(input_row: dict, collected: dict) -> dict:
     """Combine the materialized verifier inputs with the collector-owned identity stamps."""
     task_input = input_row.get("task_input")
+    typed = is_materialized_task_row(input_row)
     if not isinstance(task_input, dict):
+        if typed:
+            raise ConfigError("reverify: materialized task_input must be an object")
         fields = input_row
     else:
         # Accept generic flat task input and the historical single-agent task_data container.
-        row_keys = {k: v for k, v in input_row.items() if k not in ("task_id", "task_input")}
         fields = dict(task_input)
         task_data = fields.pop("task_data", {})
         if not isinstance(task_data, dict):
@@ -870,7 +872,7 @@ def _native_verify_input(input_row: dict, collected: dict) -> dict:
         # collected environment is no longer configured, the outer agent routes
         # the answer. Neither nested container can supply a fallback binding.
         task_data = dict(task_data)
-        for key in (
+        bindings = (
             TASK_SOURCE_KEY_NAME,
             AGENT_REF_KEY_NAME,
             *_IDENTITY_KEYS,
@@ -882,7 +884,14 @@ def _native_verify_input(input_row: dict, collected: dict) -> dict:
             _RECOVERY_SERVER_KEY,
             "_ng_group_id",
             "_ng_group_attempt",
-        ):
+        )
+        # Collection sends only task_input as the typed episode's task data.
+        # Outer dataset annotations must never become verifier inputs on replay.
+        if typed:
+            row_keys = {k: input_row[k] for k in (*bindings, SKILLS_REF_KEY_NAME) if k in input_row}
+        else:
+            row_keys = {k: v for k, v in input_row.items() if k not in ("task_id", "task_input")}
+        for key in bindings:
             task_data.pop(key, None)
             fields.pop(key, None)
         for key in fields.keys() & task_data.keys():
