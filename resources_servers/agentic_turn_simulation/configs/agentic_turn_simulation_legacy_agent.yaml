@@ -1,0 +1,17 @@
+# Deprecated: the legacy_agent relay will be removed after the Environment Server migration. Use
+# agentic_turn_simulation.yaml instead, which runs the same agent, rows and scoring as agent_arena Environment Server
+# episodes.
+#
+# The servers and settings are agentic_turn_simulation.yaml's; only the environment server's binding changes, to the
+# relay, which forwards each row to the agent's /run.
+config_paths:
+- resources_servers/agentic_turn_simulation/configs/agentic_turn_simulation.yaml
+
+agentic_turn_simulation_environment_server:
+  environment_servers:
+    _delete_key: agent_arena
+    legacy_agent:
+      entrypoint: app.py
+      agent_server:
+        type: responses_api_agents
+        name: agentic_turn_simulation_agent
