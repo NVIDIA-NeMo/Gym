@@ -373,6 +373,17 @@ def test_equal_metadata_values_keep_the_collected_reference_spelling(outer, inne
         assert reference_of(StemJudgeVerifyRequest.model_validate(fields | answer)) == str(outer)
 
 
+def test_alternating_wrappers_cannot_hide_a_reference_conflict():
+    row = {
+        "verifier_metadata": {"expected_answer": "2", "task_data": {"verifier_metadata": {"expected_answer": "3"}}},
+        "responses_create_params": {"input": "Q?"},
+    }
+    report = validate_jsonl_rows("stem_judge", load_task_data_schema(SERVER_DIR), "train.jsonl", [json.dumps(row)])
+    assert not report.clean and "expected_answer" in report.summary()
+    with pytest.raises(ValueError, match="Conflicting task field 'expected_answer'"):
+        StemJudgeVerifyRequest.model_validate(row | {"response": _split(r"\boxed{2}")})
+
+
 def test_repeated_task_data_preserves_extras_and_rejects_conflicting_references():
     inner = {"expected_answer": "2", "task_source": "math", "_ng_group_id": "authored"}
     row = _request(_split(r"\boxed{2}"), task_data={"task_data": inner})

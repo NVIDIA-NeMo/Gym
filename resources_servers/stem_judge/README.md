@@ -198,6 +198,8 @@ Conflicting values are rejected. When recovering failed judgments, the original
 input and collected environment determine the route for retained successes.
 Previously settled answers keep the route that produced their grade. This applies
 to managed runs and plain JSONL recovery, including resumed or appended outputs.
+If you explicitly regrade a subset with a different resources server, each server's
+metrics use the prefix `<agent>/<resources server>`. Single-server labels stay unchanged.
 
 New grades record a `shared_call_id` in the judge evaluation for answer judgments eligible for sharing.
 File replay can reuse a call among flat siblings carrying the same recorded ID.
@@ -239,8 +241,9 @@ also leaves the answer ungraded. A completed reply exactly at the limit is eligi
 An unparseable three-way rubric masks the rollout. When the grader sets the
 instance mask, it reserves `prior_instance_mask` to restore the previous setting
 on a successful regrade, including after a judge outage. Older exports without
-that record keep their existing mask. A direct retry returns only the current
-verification's invocation records.
+that record keep their existing mask. Direct retries of verifier replies discard
+stale top-level `ng_verifier_invocations`. For collected trajectories, use managed
+recovery to rebuild the invocation records inside `ng_trajectory`.
 
 An omitted `math_verify` in the resolved configuration means the shortcut is disabled.
 With `math_verify: {}`, STEM checks the complete box and reference before awarding

@@ -1283,10 +1283,10 @@ async def _call_aggregate_metrics(
     output_fpath: Path,
     timeout_s: Optional[float] = None,
 ) -> Optional[Path]:
-    """Call /aggregate_metrics on each resource server after rollouts complete.
+    """Call /aggregate_metrics on each resources server after rollouts complete.
 
-    Writes a single _aggregate_metrics.json with one entry per agent (same shape
-    as the old _agent_metrics.json). Returns the file path. Each call may take `timeout_s` seconds, including its
+    Writes a single _aggregate_metrics.json with one entry per agent and resources server.
+    Returns the file path. Each call may take `timeout_s` seconds, including its
     retries and the read of its response; None sets no limit.
     """
     if not results:
@@ -1357,9 +1357,17 @@ async def _call_aggregate_metrics(
         }
         return agent_entry
 
+    # An explicit regrade can send one subset to a different resources server.
+    # Both servers then report under the same agent. Give each a stable prefix before
+    # flattening, so neither the file nor the exported metrics depend on completion order.
+    counts = Counter(name for name, _ in agent_results)
+    prefixes = {(name, server): name if counts[name] == 1 else f"{name}/{server}" for name, server in agent_results}
+    if len(set(prefixes.values())) != len(prefixes):
+        raise ConfigError("Ambiguous agent and resources server names in aggregate metrics.")
     all_agent_metrics: List[Dict] = []
     tasks = [
-        _fetch_agent_metrics(name, rs_name, results_list) for (name, rs_name), results_list in agent_results.items()
+        _fetch_agent_metrics(prefixes[name, rs_name], rs_name, results_list)
+        for (name, rs_name), results_list in agent_results.items()
     ]
     for coro in asyncio.as_completed(tasks):
         agent_entry = await coro
@@ -1369,6 +1377,7 @@ async def _call_aggregate_metrics(
         key_metrics = agent_entry.get("key_metrics", {})
         print(f"\nKey metrics for {agent_name}:\n" + json.dumps(key_metrics, indent=4))
 
+    all_agent_metrics.sort(key=lambda entry: entry[AGENT_REF_KEY_NAME]["name"])
     metrics_to_log = flatten_aggregate_metrics(all_agent_metrics)
     export_metrics(metrics_to_log)
 

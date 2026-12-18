@@ -2496,6 +2496,49 @@ class TestCallAggregateMetrics:
         )
         return mock_client
 
+    @pytest.mark.parametrize("last", ["semantic", "math"])
+    async def test_distinct_verifiers_for_one_agent_keep_both_metrics(self, monkeypatch, tmp_path, last):
+        agent = {AGENT_REF_KEY_NAME: {"name": "agent"}}
+        rows = [agent | {TASK_SOURCE_KEY_NAME: name} for name in ("semantic", "math")]
+        results = [{"reward": 1.0}, {"reward": 0.0}]
+        first = asyncio.Event()
+
+        async def post(*, server_name, url_path, json):
+            assert url_path == "/aggregate_metrics"
+            if server_name == last:
+                await first.wait()
+            else:
+                first.set()
+            [row] = json.model_dump()["verify_responses"]
+            return {"agent_metrics": {"mean": row["reward"]}, "key_metrics": {"score": row["reward"]}}
+
+        client = self._patch(monkeypatch, {}, post)
+        client.global_config_dict = {name: {"resources_servers": {"stem_judge": {}}} for name in ("semantic", "math")}
+        monkeypatch.setattr(
+            "nemo_gym.eval.rollout_reverification.get_response_json", AsyncMock(side_effect=lambda r: r)
+        )
+        exported = []
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.export_metrics", exported.append)
+        path = await _call_aggregate_metrics(results, rows, tmp_path / "out.jsonl")
+        assert [entry[AGENT_REF_KEY_NAME]["name"] for entry in orjson.loads(path.read_bytes())] == [
+            "agent/math",
+            "agent/semantic",
+        ]
+        for server, reward in (("semantic", 1.0), ("math", 0.0)):
+            assert exported[0][f"agent/{server}/mean"] == reward
+            assert exported[0][f"key_metrics/agent/{server}/score"] == reward
+
+    async def test_conflicting_metric_prefix_is_rejected_before_export(self, monkeypatch, tmp_path):
+        rows = [
+            {AGENT_REF_KEY_NAME: {"name": name}, TASK_SOURCE_KEY_NAME: source}
+            for name, source in [("agent", "math"), ("agent", "semantic"), ("agent/math", "math")]
+        ]
+        client = self._patch(monkeypatch, {})
+        client.global_config_dict = {name: {"resources_servers": {"stem_judge": {}}} for name in ("semantic", "math")}
+        with pytest.raises(ConfigError, match="Ambiguous agent and resources server names"):
+            await _call_aggregate_metrics([{"reward": 1.0}] * len(rows), rows, tmp_path / "out.jsonl")
+        client.post.assert_not_awaited()
+
     async def test_an_aggregate_call_that_outlasts_the_time_limit_raises(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
