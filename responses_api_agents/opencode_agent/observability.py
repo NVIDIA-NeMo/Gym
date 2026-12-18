@@ -96,7 +96,7 @@ def _steps_cut_by_time_limit(message_rows: list[Row], session_ids: set[str]) -> 
 
     The time limit ends OpenCode inside a step, so the last assistant message of a session can lack its step-finish
     part, or every part. A sandbox session's rollout stop and expired checkpoint pause end OpenCode the same way and
-    count as the time limit here. Only a message that says when it started and records no completion, finish reason or error
+    count as the time limit here. Only a message that records a valid start time and no completion, finish reason or error
     is such a step; an earlier unfinished message, or one whose own record is missing or says it ended, is still
     missing evidence. So is a message that ``untranslatedContent`` marks: the OpenCode 2 store held content for it
     that the translation did not carry over.
@@ -110,7 +110,7 @@ def _steps_cut_by_time_limit(message_rows: list[Row], session_ids: set[str]) -> 
     for message_id, message in last.values():
         opencode_time = message.get("time") if isinstance(message.get("time"), dict) else {}
         if (
-            opencode_time.get("created") is not None
+            _timestamp(opencode_time.get("created")) is not None
             and opencode_time.get("completed") is None
             and message.get("finish") is None
             and not message.get("error")

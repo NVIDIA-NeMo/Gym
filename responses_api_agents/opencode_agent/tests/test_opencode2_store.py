@@ -442,8 +442,26 @@ def test_records_it_cannot_translate_are_reported_not_dropped_silently(tmp_path:
         ([], (("msg_a2", 0, "{not json"),), ["turns_unavailable"]),
         ([{"type": "hologram"}], (), ["turns_unavailable"]),
         (["not an object"], (), ["turns_unavailable"]),
+        # A text or reasoning item without a string text is lost content; an empty string is a stream that started.
+        ([{"type": "text", "text": 4}], (), ["turns_unavailable"]),
+        ([{"type": "reasoning"}], (), ["turns_unavailable"]),
+        ([], (("msg_a2", 0, '{"type": "text", "text": 4}'),), ["turns_unavailable"]),
+        ([], (("msg_a2", 0, '{"type": "reasoning"}'),), ["turns_unavailable"]),
+        ([{"type": "text", "text": ""}], (), []),
+        ([], (("msg_a2", 0, '{"type": "text", "text": ""}'),), []),
     ],
-    ids=["no-content", "unreadable-part-row", "unknown-content-type", "malformed-content-item"],
+    ids=[
+        "no-content",
+        "unreadable-part-row",
+        "unknown-content-type",
+        "malformed-content-item",
+        "text-not-a-string",
+        "reasoning-without-text",
+        "part-row-text-not-a-string",
+        "part-row-reasoning-without-text",
+        "empty-text",
+        "part-row-empty-text",
+    ],
 )
 def test_a_time_limit_excuses_a_cut_reply_only_when_none_of_its_content_was_lost(
     tmp_path: Path, content, part_rows, gaps

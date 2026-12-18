@@ -26,8 +26,8 @@ conversion read, so every reader is shared between the two versions:
 - ``system`` messages (instruction updates, which OpenCode 1 did not store either), ``idle`` and ``agent-switched``
   messages are left out.
 
-Anything else (another message type, content item type, tool or compaction status, or a user message's skill text)
-is not translated, and ``translate_store`` returns a description of it so the adapter can report an observation gap
+Anything else (another message type, content item type, tool or compaction status, a text or reasoning item whose
+text is not a string, or a user message's skill text) is not translated, and ``translate_store`` returns a description of it so the adapter can report an observation gap
 instead of losing a turn without a trace. An assistant message that held content the translation did not carry over
 is marked ``untranslatedContent: true``, so a reader does not take it for a reply without content. The list matches the 2.2.7 and 2.3.2 schema
 (``packages/schema/src/session-message.ts``; 2.3.2 adds only the optional ``time.firstToken``).
@@ -152,7 +152,11 @@ def _tool_part(item: Mapping[str, Any], untranslated: Counter[str]) -> dict[str,
 def _content_part(item: Mapping[str, Any], untranslated: Counter[str]) -> dict[str, Any] | None:
     kind = item.get("type")
     if kind in ("text", "reasoning"):
-        return {"type": kind, "text": item.get("text") if isinstance(item.get("text"), str) else ""}
+        if not isinstance(item.get("text"), str):
+            # Not an empty reply: the text is missing or malformed, so the item is reported, not written as "".
+            untranslated[f"assistant {kind} content without text"] += 1
+            return None
+        return {"type": kind, "text": item["text"]}
     if kind == "tool":
         return _tool_part(item, untranslated)
     untranslated[f"assistant content type {kind!r}"] += 1

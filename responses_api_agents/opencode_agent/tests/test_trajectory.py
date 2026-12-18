@@ -236,6 +236,10 @@ def test_the_step_a_time_limit_cut_is_not_a_gap(tmp_path, parse, parts, turns):
         [_policy({"type": "text", "text": "known"}), (_OPEN_STEP | {"finish": "error"}, [{"type": "step-start"}])],
         [_policy({"type": "text", "text": "known"}), ({"role": "assistant"}, [])],
         [_policy({"type": "text", "text": "known"}), ({"role": "assistant", "time": {}}, [{"type": "step-start"}])],
+        [
+            _policy({"type": "text", "text": "known"}),
+            ({"role": "assistant", "time": {"created": "bad"}}, [{"type": "step-start"}]),
+        ],
         # Evidence the cut does not explain: a part the agent cannot read, with and without a step marker, and an
         # answer without one.
         [_policy({"type": "text", "text": "known"}), (_OPEN_STEP, [{"type": "step-start"}, {"type": "file"}])],
@@ -249,6 +253,7 @@ def test_the_step_a_time_limit_cut_is_not_a_gap(tmp_path, parse, parts, turns):
         "finish-reason",
         "no-timing",
         "no-start-time",
+        "invalid-start-time",
         "unknown-part",
         "unknown-part-no-step",
         "answer-no-step",
