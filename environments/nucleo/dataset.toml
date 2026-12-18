@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Dataset-level settings: the [dataset] table is Harbor's manifest, the [gym] table is NeMo Gym's slice
+# (see the harbor environment server README, "Dataset-level settings").
+
+[dataset]
+name = "nemo-gym/nucleo"
+version = "0.1.0"
+description = "Agentic Folding on 32 RNA targets: an agent researches the target, curates Nucleo's inputs and selects five models, scored by best-of-5 TM-score against the reference"
+
+[gym]
+type = "benchmark"
+license = "Apache 2.0"
+# allowed_agents stays unset until a representative rollout has worked with a harness.
+
+[gym.defaults]
+num_repeats = 1
+timeout_multiplier = 1.0
+verifier_timeout_multiplier = 1.0
+resource_multiplier = 1.0
