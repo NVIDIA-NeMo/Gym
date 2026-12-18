@@ -70,6 +70,9 @@ from nemo_gym.config import (
     get_global_config_dict,
 )
 from nemo_gym.core import (
+    AGENT_LIMIT,
+    AGENT_TIMEOUT,
+    MODEL_OUTPUT_LIMIT,
     MODEL_REQUEST_ERROR,
     MediaFile,
     NeMoGymResponse,
@@ -180,9 +183,11 @@ class NOOAAgentConfig(BaseResponsesAPIAgentConfig):
     top_p: float = Field(gt=0, le=1)
     # Sent as reasoning.effort; `none` sends no reasoning setting, for a model or route that has none.
     reasoning_effort: Literal["none", "minimal", "low", "medium", "high", "max"]
-    # Replay prior reasoning items (summary text) to the policy. Off matches the thick nooa_agent,
-    # which never replays them; on, Gym's chat-backed servers render them as <think> text.
-    replay_reasoning: bool = False
+    # Send each earlier response's reasoning items back to the policy with the rest of the conversation, as
+    # the earlier nooa_agent did. Gym's chat-backed servers render them as <think> text. Training needs it: a
+    # request that drops the thinking of an earlier call does not continue that call, so Gym's rebuild would
+    # mask every rollout of a thinking model that makes more than one call. Off sends none back.
+    replay_reasoning: bool = True
     # Media the policy accepts, as NOOA's media_inputs. Empty is text-only: NOOA replaces captured
     # images (Atom's show()) with a short note. Atom puts them in a user turn, which Gym's
     # chat-backed servers downconvert to image_url parts; tool outputs stay text.
@@ -414,6 +419,16 @@ _INCOMPLETE_STOP_REASONS = frozenset(
         "timeout_exceeded",
     }
 )
+# The limit that ended each of them, stated on the incomplete response as Gym's other harnesses do. Rollout
+# health reads it: without it a run cut at its time budget counts as one that ended on a failed model call.
+_LIMIT_KINDS = {
+    "timeout_exceeded": AGENT_TIMEOUT,
+    "max_output_tokens_exceeded": MODEL_OUTPUT_LIMIT,
+    "policy_budget_exceeded": AGENT_LIMIT,
+    "max_iterations_exceeded": AGENT_LIMIT,
+    "loop_detected": AGENT_LIMIT,
+    "retry_limit_exceeded": AGENT_LIMIT,
+}
 
 
 # How long a sandbox this agent creates may outlive the agent's time budget before its provider reclaims it:
@@ -1067,6 +1082,12 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             outcome = {
                 AGENT_OUTCOME_METADATA_KEY: AgentOutcome(
                     failure_kind=MODEL_REQUEST_ERROR, status_code=last_call.status_code
+                ).model_dump_json(exclude_none=True)
+            }
+        elif status == "incomplete":
+            outcome = {
+                AGENT_OUTCOME_METADATA_KEY: AgentOutcome(
+                    failure_kind=_LIMIT_KINDS[episode.stop_reason]
                 ).model_dump_json(exclude_none=True)
             }
         elif status == "failed":

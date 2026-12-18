@@ -152,20 +152,26 @@ def test_response_passes_training_fields_and_sums_usage():
 
 
 @pytest.mark.parametrize(
-    "stop_reason",
+    ("stop_reason", "limit"),
     [
-        "policy_budget_exceeded",
-        "max_output_tokens_exceeded",
-        "max_iterations_exceeded",
-        "loop_detected",
-        "retry_limit_exceeded",
-        "timeout_exceeded",
+        ("policy_budget_exceeded", "agent_limit"),
+        ("max_output_tokens_exceeded", "model_output_limit"),
+        ("max_iterations_exceeded", "agent_limit"),
+        ("loop_detected", "agent_limit"),
+        ("retry_limit_exceeded", "agent_limit"),
+        ("timeout_exceeded", "agent_timeout"),
     ],
 )
-def test_policy_limits_are_incomplete_not_failed(stop_reason):
-    """A stop of the policy itself leaves a sandbox Gym can grade; it is not an error of the run."""
+def test_policy_limits_are_incomplete_not_failed(stop_reason, limit):
+    """A stop of the policy itself leaves a sandbox Gym can grade; it is not an error of the run. The response
+    names the limit that ended it, which is what rollout health reads to tell such a stop from a failed call."""
     response = _agent()._response(_episode(stop_reason=stop_reason), _body(), "r-0")
     assert response.status == "incomplete" and response.error is None
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": limit}
+
+
+def test_every_incomplete_stop_names_its_limit():
+    assert set(app_module._LIMIT_KINDS) == app_module._INCOMPLETE_STOP_REASONS
 
 
 _SERVER = {
@@ -1050,12 +1056,13 @@ def test_a_refused_model_request_without_an_upstream_message_keeps_the_episodes_
     assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY])["status_code"] == 502
 
 
-@pytest.mark.parametrize("stop_reason", ["completed", "timeout_exceeded", "max_iterations_exceeded"])
-def test_a_run_that_completed_or_stopped_at_a_limit_states_no_failure(stop_reason):
-    """Gym grades these: what the sandbox holds is the agent's work on the task."""
+@pytest.mark.parametrize("stop_reason", ["completed", *sorted(app_module._INCOMPLETE_STOP_REASONS)])
+def test_a_run_that_completed_or_stopped_at_a_limit_is_graded(stop_reason):
+    """Gym grades these: what the sandbox holds is the agent's work on the task. A completed run states no
+    outcome; a run a limit ended names the limit, and the Environment Server still verifies it."""
     response = _agent()._response(_episode(stop_reason=stop_reason, error="boom"), _body(), "r-0")
-    assert response.status in ("completed", "incomplete")
-    assert AGENT_OUTCOME_METADATA_KEY not in response.metadata
+    assert response.status == ("completed" if stop_reason == "completed" else "incomplete")
+    assert (AGENT_OUTCOME_METADATA_KEY in response.metadata) == (stop_reason != "completed")
     assert agent_outcome_policy(response) is OutcomeAction.VERIFY
 
 
@@ -1583,7 +1590,7 @@ def test_the_worker_is_sent_the_model_the_limits_and_the_tools_of_the_run(worker
         "omit_requests": True,
         "agent_kwargs": {"turn_method": "handle_batch"},
         "context_window": 262144,
-        "replay_reasoning": False,
+        "replay_reasoning": True,
         "media_inputs": [],
         "sampling": {"temperature": 0.2, "top_p": 1.0, "max_output_tokens": 8192},
         "model_url": "http://h:1/ng-rollout/r-0/v1",

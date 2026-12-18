@@ -26,15 +26,20 @@ The agent is configuration. `agent` is `module:Class` of a NOOA agent; `agent_kw
 agent: nooa_bench.gym:BenchAgentHarness   # NOOA's BenchAgent, the default
 agent: nooa_bench.gym:ShellAgent          # a plain NOOA agent with one shell tool
 agent: nooa_atom.gym:AtomHarness          # Atom, one session per rollout
-agent_kwargs: {turn_method: handle_batch}
+agent_kwargs:                             # Atom needs all four; see configs/nooa_atom_agent.yaml
+  turn_method: handle_batch
+  benchmark_policy: no_reflection_no_titles_v1
+  experimental_done_reflection: false
+  benchmark_allow_session_titles: false
 ```
 
 An agent needs a constructor that takes `llm`, and an `async def solve(self, task: str)` method; to take a task's
 images as well, `solve(self, task: str, attachments=None)`. The constructor also
 receives `run_command` (a shell into the task workspace) and `workdir` when it names them.
 
-- **`AtomHarness`** runs under Atom's benchmark policy when `agent_kwargs` carries `benchmark_policy`,
-  `experimental_done_reflection` and `benchmark_allow_session_titles`. The policy receipt is written next to the
+- **`AtomHarness`** runs only under Atom's benchmark policy: `agent_kwargs` must carry `benchmark_policy`,
+  `experimental_done_reflection` and `benchmark_allow_session_titles`, as `configs/nooa_atom_agent.yaml` does.
+  Without them the worker refuses to start and every rollout fails. The policy receipt is written next to the
   result.
 
 - **The final text.** A NOOA task agent ends with a structured `TaskResult`, not a message. The rollout's last
@@ -50,7 +55,11 @@ name another commit, and a second repository that holds the agent. Sandboxed mod
 # 1. A NOOA commit, and an agent in it.
 nooa_source: {commit: 0123456789abcdef0123456789abcdef01234567}   # repository: defaults to NOOA's
 agent: nooa_atom.gym:AtomHarness
-agent_kwargs: {turn_method: handle_batch}
+agent_kwargs:
+  turn_method: handle_batch
+  benchmark_policy: no_reflection_no_titles_v1
+  experimental_done_reflection: false
+  benchmark_allow_session_titles: false
 
 # 2. A NOOA commit, a second repository at its own commit, and an agent in that repository.
 nooa_source: {commit: 0123456789abcdef0123456789abcdef01234567}
@@ -222,9 +231,9 @@ with the worker's refusal.
   token ids, so Gym rebuilds the verified chain of calls from its own records. Checked by
   `tests/test_training_capture.py` against a fake engine behind the real `vllm_model` server: one chain,
   delivered whole, in both modes.
-  - A model that thinks needs two settings, or every call becomes its own chain and the rollout is masked:
-    `replay_reasoning: true` on this agent, so NOOA sends earlier thinking back, and a chat template that keeps
-    it. Atom's cell outputs are user messages, and templates such as Nemotron 3.5's drop the thinking of every
+  - A model that thinks needs two things, or every call becomes its own chain and the rollout is masked:
+    `replay_reasoning` on this agent (the default), so NOOA sends earlier thinking back, and a chat template
+    that keeps it. Atom's cell outputs are user messages, and templates such as Nemotron 3.5's drop the thinking of every
     assistant turn before the last user message; for that template set
     `chat_template_kwargs: {truncate_history_thinking: false}` on the `vllm_model` server. Checked against a real
     vLLM server: 0 of 40 links held without the two settings, 25 of 25 with them.
@@ -233,7 +242,9 @@ with the worker's refusal.
     `source_history` mode.
 - **Response status:** `completed` when the agent finished. `incomplete`, which Gym grades as an unfinished
   attempt, for the stops `policy_budget_exceeded`, `max_output_tokens_exceeded`, `max_iterations_exceeded`,
-  `loop_detected`, `retry_limit_exceeded` and `timeout_exceeded`. `failed` for every other stop.
+  `loop_detected`, `retry_limit_exceeded` and `timeout_exceeded`. An incomplete response names the limit that
+  ended it as its outcome: `agent_timeout`, `model_output_limit` or `agent_limit`. `failed` for every other
+  stop.
 - **Failures:** a run that ends on a refused model request reports `model_request_error` with the upstream status.
   Every other failed run states the outcome `unknown`, so Gym does not grade it: an error the agent raised, a
   result the benchmark policy refused, or a worker that ended without a final result (it was killed without
@@ -273,7 +284,7 @@ server starts.
 | `close_timeout` | `30` | seconds to stop the worker and collect its result and trace |
 | `shell_timeout_seconds` | `180` | time limit of one shell command |
 | `max_policy_calls` | `null` | limit of policy model calls in one rollout; `null` is no limit |
-| `replay_reasoning` | `false` | send earlier reasoning back to the policy model |
+| `replay_reasoning` | `true` | send earlier reasoning back to the policy model, as the earlier `nooa_agent` did; training needs it |
 | `runtime_python` | `null` | an interpreter in the sandbox that already has NOOA; `null` builds and installs the runtime |
 | `nooa_source`, `agent_sources`, `runtime_constraints` | none | see [Choosing the NOOA version and the agent's repository](#choosing-the-nooa-version-and-the-agents-repository) |
 | `artifacts_dir` | `nooa-artifacts` | host directory for NOOA's own records |

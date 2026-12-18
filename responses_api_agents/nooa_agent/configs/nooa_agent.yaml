@@ -12,7 +12,9 @@ nooa_agent:
         name: policy_model
       # NOOA agent to run: module:Class with (llm, run_command) constructor args.
       agent: nooa_bench.gym:BenchAgentHarness
-      agent_kwargs: {}            # e.g. {turn_method: handle_orchestrate} for nooa_atom.gym:AtomHarness
+      # Constructor arguments of the agent class. nooa_atom.gym:AtomHarness needs turn_method and its three
+      # benchmark policy settings; nooa_atom_agent.yaml sets them.
+      agent_kwargs: {}
       # The policy model, required for every run: set them in the run's config or as
       # ++<instance>.responses_api_agents.nooa_agent.<key>=<value> overrides.
       context_window: ???         # served context window in tokens; NOOA's context planner budget
