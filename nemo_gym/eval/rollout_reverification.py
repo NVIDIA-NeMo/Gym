@@ -123,6 +123,7 @@ from nemo_gym.utils.tqdm import tqdm
 JUDGE_FAILED_FAILURE_CLASS = "judge_failed"
 ATIF_PROVENANCE_KEY = "_ng_atif_provenance"
 _SOURCE_RUN_ID_KEY = "_ng_reverification_source_run_id"
+_RECOVERY_SERVER_KEY = "_ng_reverification_server"
 _SOURCE_ANSWER_KEY = "_ng_reverification_source_answer"
 _SHARED_JUDGE_CALL_KEY = "_ng_replay_shared_judge_call_id"
 ATIF_NO_PERSIST_FAILURE_CLASS = "kill_shaped"
@@ -658,10 +659,17 @@ def _recovery_sources(materialized: bytes | Path) -> dict[tuple[int, int], str |
     return sources
 
 
+def _has_recovery_route(row: dict) -> bool:
+    # Plain in-place recovery leaves the old failure in its sidecar. Its presence
+    # alone cannot tell an appended regrade from a retained collection success.
+    server = row.get(_RECOVERY_SERVER_KEY)
+    return REJUDGED_FAILURE_ID_KEY in row or (isinstance(server, str) and server == row.get(TASK_SOURCE_KEY_NAME))
+
+
 def _restore_collected_source(row: dict, source: str | None) -> None:
     # A verifier may echo task_source from inside task_input or task_data. Only the outer
     # field overrides the environment. Settled grades already record the verifier that served them.
-    if REJUDGED_FAILURE_ID_KEY in row:
+    if _has_recovery_route(row):
         return
     if source is None:
         row.pop(TASK_SOURCE_KEY_NAME, None)
@@ -709,7 +717,7 @@ def _seed_output_with_successes(
                 if key in exclude:
                     continue
                 if key in present:
-                    if cached_sources is not None and key in sources and REJUDGED_FAILURE_ID_KEY not in row:
+                    if cached_sources is not None and key in sources and not _has_recovery_route(row):
                         cached_sources[key] = sources[key]
                     continue
                 if key in sources:
@@ -1103,7 +1111,7 @@ def _run_verification_payloads(
     semaphore: Semaphore | nullcontext[None] | None = None,
     timeout_s: Optional[float] = None,
     *,
-    settle_into_source: bool = False,
+    record_recovery_route: bool = False,
 ) -> Iterator[Future]:  # pragma: no cover
     semaphore = semaphore or nullcontext[None]()
     server_client = setup_server_client()
@@ -1122,6 +1130,7 @@ def _run_verification_payloads(
                     _SOURCE_RUN_ID_KEY,
                     _SOURCE_ANSWER_KEY,
                     _SHARED_JUDGE_CALL_KEY,
+                    _RECOVERY_SERVER_KEY,
                     AGENT_CONTEXT_KEY_NAME,
                 )
                 and key not in (*_IDENTITY_KEYS, "is_looping")
@@ -1176,10 +1185,10 @@ def _run_verification_payloads(
                     f"The /verify call to resources server {rs_name!r} did not finish within {timeout_s} s "
                     f"(task {row.get(TASK_INDEX_KEY_NAME)}, rollout {row.get(ROLLOUT_INDEX_KEY_NAME)})"
                 ) from error
-            if settle_into_source and TASK_SOURCE_KEY_NAME not in row:
-                # The predecessor may echo task-authored routing metadata. Preserve the actual
-                # resource on the new selected grade so future seeded aggregation uses it too.
-                result[TASK_SOURCE_KEY_NAME] = rs_name
+            # Only dispatch can identify the serving verifier. Ignore any echo from task data.
+            result.pop(_RECOVERY_SERVER_KEY, None)
+            if record_recovery_route:
+                result[_RECOVERY_SERVER_KEY] = rs_name
             return row, result
 
     return tqdm.as_completed(
@@ -1386,7 +1395,13 @@ async def _call_aggregate_metrics(
         print(f"\nKey metrics for {agent_name}:\n" + json.dumps(key_metrics, indent=4))
 
     all_agent_metrics.sort(key=lambda entry: entry[AGENT_REF_KEY_NAME]["name"])
-    metrics_to_log = flatten_aggregate_metrics(all_agent_metrics)
+    metrics_to_log = {}
+    for entry in all_agent_metrics:
+        # A regular metric prefix can also overlap another agent's key_metrics namespace.
+        exported = flatten_aggregate_metrics([entry])
+        if metrics_to_log.keys() & exported.keys():
+            raise ConfigError("Ambiguous exported metric names across agents and resources servers.")
+        metrics_to_log.update(exported)
     export_metrics(metrics_to_log)
 
     # Write single file with all agents
@@ -2236,7 +2251,7 @@ class RolloutReverificationHelper(BaseModel):
                 payloads_to_reverify,
                 semaphore=semaphore,
                 timeout_s=config.verify_timeout_seconds,
-                settle_into_source=config.settle_into_source,
+                record_recovery_route=config.judge_failed_only,
             ):
                 row, result = await future
                 if _SOURCE_RUN_ID_KEY in row:
@@ -2252,7 +2267,12 @@ class RolloutReverificationHelper(BaseModel):
                         result[key] = row[key]
                 # Keep task_source alongside agent_ref: aggregation routes with the same resolver
                 # as /verify (task_source authoritative), so it must survive into the output file.
-                if TASK_SOURCE_KEY_NAME in row:
+                if config.judge_failed_only and _RECOVERY_SERVER_KEY in result:
+                    result[TASK_SOURCE_KEY_NAME] = result[_RECOVERY_SERVER_KEY]
+                    if config.settle_into_source:
+                        # The Store records the predecessor ID when it settles the result.
+                        result.pop(_RECOVERY_SERVER_KEY)
+                elif TASK_SOURCE_KEY_NAME in row:
                     result[TASK_SOURCE_KEY_NAME] = row[TASK_SOURCE_KEY_NAME]
                 if SKILLS_REF_KEY_NAME in row:
                     result[SKILLS_REF_KEY_NAME] = row[SKILLS_REF_KEY_NAME]
@@ -2335,7 +2355,7 @@ class RolloutReverificationHelper(BaseModel):
         if cached_sources:
             for result, route in zip(results, agg_rows):
                 key = (result[TASK_INDEX_KEY_NAME], result[ROLLOUT_INDEX_KEY_NAME])
-                if key in cached_sources and REJUDGED_FAILURE_ID_KEY not in result:
+                if key in cached_sources and not _has_recovery_route(result):
                     _restore_collected_source(result, cached_sources[key])
                     _restore_collected_source(route, cached_sources[key])
 

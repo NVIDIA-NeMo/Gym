@@ -666,9 +666,10 @@ async def test_seeded_aggregation_keeps_collected_and_regraded_answers_together(
     assert exported[0]["agent/mean"] == 0.5
 
 
-@pytest.mark.parametrize("mode", ["fresh", "resume", "append"])
+@pytest.mark.parametrize("mode", ["fresh", "resume", "append", "in-place"])
 async def test_plain_file_recovery_ignores_nested_source_for_retained_successes(tmp_path, verifier, monkeypatch, mode):
     import nemo_gym.eval.rollout_reverification as reverify
+    from nemo_gym.rollouts.rollout_records import materialized_path_for
 
     inputs = tmp_path / "inputs.jsonl"
     output = tmp_path / "rejudged.jsonl"
@@ -676,13 +677,18 @@ async def test_plain_file_recovery_ignores_nested_source_for_retained_successes(
     agent = {"agent_ref": {"name": "agent"}}
     task = agent | {"task_input": {"task_data": {"task_source": "math"}}}
     inputs.write_bytes(b"".join(orjson.dumps(ident(i, **task)) + b"\n" for i in range(2)))
+    if mode == "in-place":
+        # Reroute just the failed answer. The retained success also has an old failure sidecar.
+        output = source
+        materialized_path_for(source).write_bytes(inputs.read_bytes())
+        inputs.write_bytes(b"".join(orjson.dumps(ident(i, task_source="math", **task)) + b"\n" for i in range(2)))
     recorded = agent | {"_ng_environment_server": "semantic_env", "task_source": "math", "response": ANSWER}
     success = orjson.dumps(ident(0, reward=1.0, **recorded)) + b"\n"
     source.write_bytes(success)
-    if mode != "fresh":
+    if mode in ("append", "resume"):
         output.write_bytes(success)
     (tmp_path / "rollouts_failures.jsonl").write_bytes(
-        orjson.dumps(ident(1, _ng_failure_class="judge_failed", **recorded)) + b"\n"
+        b"".join(orjson.dumps(ident(i, _ng_failure_class="judge_failed", **recorded)) + b"\n" for i in (0, 1))
     )
     client = reverify.setup_server_client()
     client.global_config_dict.update(
@@ -707,21 +713,28 @@ async def test_plain_file_recovery_ignores_nested_source_for_retained_successes(
 
     client.post = post
     monkeypatch.setattr(reverify, "export_metrics", Mock())
-    await reverify.RolloutReverificationHelper().run_from_config(
-        reverify.RolloutReverificationConfig(
-            materialized_inputs_jsonl_fpath=str(inputs),
-            rollouts_jsonl_fpath=str(source),
-            output_jsonl_fpath=str(output),
-            judge_failed_only=True,
-            resume_from_cache=mode == "resume",
-            append=mode == "append",
-            disable_aggregation=False,
-            upload_rollouts=False,
-        )
+    config = reverify.RolloutReverificationConfig(
+        materialized_inputs_jsonl_fpath=str(inputs),
+        rollouts_jsonl_fpath=str(source),
+        output_jsonl_fpath=str(output),
+        judge_failed_only=True,
+        resume_from_cache=mode == "resume",
+        append=mode in ("append", "in-place"),
+        disable_aggregation=False,
+        upload_rollouts=False,
     )
-    assert verifier["posted"] == [("semantic", "/verify")]
-    assert aggregates == [("semantic", [1.0, 0.0])]
-    assert source.read_bytes() == success
+    if mode == "in-place":
+        for _ in range(2):
+            aggregates.clear()
+            await reverify.RolloutReverificationHelper().run_from_config(config)
+            assert verifier["posted"] == [("math", "/verify")]
+            assert sorted(aggregates) == [("math", [0.0]), ("semantic", [1.0])]
+            assert len(source.read_bytes().splitlines()) == 2
+    else:
+        await reverify.RolloutReverificationHelper().run_from_config(config)
+        assert verifier["posted"] == [("semantic", "/verify")]
+        assert aggregates == [("semantic", [1.0, 0.0])]
+        assert source.read_bytes() == success
 
 
 @pytest.mark.parametrize("alternate_mode", ["stateless", "unsupported"])

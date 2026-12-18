@@ -2539,6 +2539,23 @@ class TestCallAggregateMetrics:
             await _call_aggregate_metrics([{"reward": 1.0}] * len(rows), rows, tmp_path / "out.jsonl")
         client.post.assert_not_awaited()
 
+    async def test_split_agent_cannot_overwrite_another_agents_key_metrics(self, monkeypatch, tmp_path):
+        rows = [
+            {AGENT_REF_KEY_NAME: {"name": name}, TASK_SOURCE_KEY_NAME: source}
+            for name, source in [("key_metrics", "math"), ("key_metrics", "semantic"), ("math", "semantic")]
+        ]
+        client = self._patch(monkeypatch, {})
+        client.global_config_dict = {name: {"resources_servers": {"stem_judge": {}}} for name in ("semantic", "math")}
+        monkeypatch.setattr(
+            "nemo_gym.eval.rollout_reverification.get_response_json",
+            AsyncMock(return_value={"agent_metrics": {"mean": 0.0}, "key_metrics": {"mean": 1.0}}),
+        )
+        exported = []
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.export_metrics", exported.append)
+        with pytest.raises(ConfigError, match="Ambiguous exported metric"):
+            await _call_aggregate_metrics([{"reward": 1.0}] * len(rows), rows, tmp_path / "out.jsonl")
+        assert not exported
+
     async def test_an_aggregate_call_that_outlasts_the_time_limit_raises(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
