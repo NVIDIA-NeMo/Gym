@@ -216,12 +216,17 @@ async def _check_libc(sandbox: AsyncSandbox, libc: str, manifest: dict[str, obje
 
 
 async def prepare_nooa_runtime(
-    sandbox: AsyncSandbox, *, wheelhouse_path: Path | None = None, musl_wheelhouse_path: Path | None = None
+    sandbox: AsyncSandbox,
+    *,
+    wheelhouse_path: Path | None = None,
+    musl_wheelhouse_path: Path | None = None,
+    runtime_root: str = _RUNTIME_ROOT,
 ) -> str:
     """Stage verified artifacts and return the target's healthy private Python.
 
     Cold setup requires Linux x86_64/aarch64 with glibc or musl, bash, tar, gzip,
-    sha256sum, flock, tee, mv with -T support, and writable /opt/nemo-gym-nooa
+    sha256sum, flock, tee, mv with -T support, and writable ``runtime_root``
+    (/opt/nemo-gym-nooa unless the agent sets ``sandbox_runtime_root``)
     and /tmp. No root or system
     package manager is invoked. The controller supplies Python; the sandbox still
     needs outbound package/build dependency access unless a wheelhouse selects
@@ -278,7 +283,7 @@ async def prepare_nooa_runtime(
                 # a runtime installed from different wheel bytes.
                 fingerprint = hashlib.sha256(f"{fingerprint}:{wheelhouse['wheels_sha256']}".encode()).hexdigest()
             assert fingerprint is not None
-            runtime = f"{_RUNTIME_ROOT}/{fingerprint}-{arch}-{libc}"
+            runtime = f"{runtime_root}/{fingerprint}-{arch}-{libc}"
             python = f"{runtime}/python/bin/python3"
             check = shlex.join(["bash", script, "check", runtime, fingerprint, _IMPORT_CHECK])
             cached = await sandbox.exec(check, cwd="/", timeout_s=60)

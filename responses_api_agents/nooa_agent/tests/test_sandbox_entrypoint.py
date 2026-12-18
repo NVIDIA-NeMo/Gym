@@ -206,6 +206,40 @@ def test_sandbox_policy_settings_are_optional_and_survive_the_json_boundary() ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("answer_message", [False, True])
+async def test_worker_closes_the_response_with_the_returned_answer_only_when_asked(
+    monkeypatch, answer_message: bool
+) -> None:
+    result = run_result()
+    runner = MagicMock()
+    runner.run = AsyncMock(return_value=result)
+    monkeypatch.setattr(entrypoint, "InProcessNOOARunner", MagicMock(return_value=runner))
+    launch = payload()
+    launch.invocation.answer_message = answer_message
+
+    artifact = await entrypoint.execute(launch)
+
+    model_output = result.episode.response.output
+    if not answer_message:
+        assert artifact.response.output == model_output
+        return
+    assert artifact.response.output[:-1] == model_output
+    assert [block.text for block in artifact.response.output[-1].content] == ["answer"]
+    # The controller restores the result without a Python return value and must not add the answer again.
+    restored = entrypoint.SandboxResult.model_validate_json(artifact.model_dump_json()).run_result()
+    assert restored.return_value is None
+    assert len(entrypoint.finalize_run_result(restored, answer_message=True)[0].output) == len(model_output) + 1
+
+
+def test_worker_input_carries_the_answer_message_only_when_it_is_on() -> None:
+    # An offline bundle built before the option existed forbids the key, and must keep working while it is off.
+    launch = payload()
+    assert "answer_message" not in json.loads(launch.model_dump_json())["invocation"]
+    launch.invocation.answer_message = True
+    assert entrypoint.SandboxInput.model_validate_json(launch.model_dump_json()).invocation.answer_message is True
+
+
+@pytest.mark.asyncio
 async def test_child_setup_failure_is_not_empty_success(monkeypatch) -> None:
     monkeypatch.setattr(entrypoint, "InProcessNOOARunner", MagicMock(side_effect=ValueError("invalid config")))
     artifact = await entrypoint.execute(payload())

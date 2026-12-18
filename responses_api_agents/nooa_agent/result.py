@@ -3,10 +3,13 @@
 
 """Project NOOA outcomes into the response and evidence returned to Gym."""
 
+from uuid import uuid4
+
 import aiohttp
 from openai.types.responses.response_error import ResponseError
+from pydantic import BaseModel
 
-from nemo_gym.core import NeMoGymResponse
+from nemo_gym.core import NeMoGymResponse, NeMoGymResponseOutputMessage, NeMoGymResponseOutputText
 from nemo_gym.trajectory import AgentObservationBundle
 from responses_api_agents.nooa_agent.observability import finalize_observation_gaps
 from responses_api_agents.nooa_agent.runner import NOOARunResult
@@ -47,7 +50,37 @@ def set_response_lifecycle(
     )
 
 
-def finalize_run_result(run_result: NOOARunResult) -> tuple[NeMoGymResponse, AgentObservationBundle]:
+def _returned_answer(return_value: object) -> str:
+    """The exact output the task asked for: a string return, or a structured result's ``value`` field."""
+    if isinstance(return_value, str):
+        return return_value
+    if isinstance(return_value, BaseModel) and "value" in type(return_value).model_fields:
+        value = return_value.__dict__.get("value")
+        return value if isinstance(value, str) else ""
+    return ""
+
+
+def _with_returned_answer(run_result: NOOARunResult, *, answer_message: bool) -> NeMoGymResponse:
+    """Close a completed response with the answer the agent returned (``nooa.answer_message``).
+
+    A CodeAct run ends on the ``return_result`` call, so the answer lives in the Python return value and the
+    response has no closing assistant message. Graders that read the final message would see no answer. The
+    appended message is the agent's own returned text, verbatim; it is not a model call and the trajectory
+    record is left as the model produced it. A run that did not complete, or returned nothing, is unchanged.
+    The message has an id no model call recorded, so token capture does not attribute it to a call.
+    """
+    response = run_result.episode.response
+    answer = _returned_answer(run_result.return_value)
+    if not answer_message or run_result.termination_reason is not None or not answer.strip():
+        return response
+    # No `phase`: a replay of the output through a Chat Completions model server refuses a message phase.
+    message = NeMoGymResponseOutputMessage(id=f"msg_{uuid4().hex}", content=[NeMoGymResponseOutputText(text=answer)])
+    return response.model_copy(update={"output": [*response.output, message]})
+
+
+def finalize_run_result(
+    run_result: NOOARunResult, *, answer_message: bool = False
+) -> tuple[NeMoGymResponse, AgentObservationBundle]:
     """Preserve the final answer and capture gaps for a completed or partial run."""
     observations = finalize_observation_gaps(
         run_result.episode.observations,
@@ -56,7 +89,9 @@ def finalize_run_result(run_result: NOOARunResult) -> tuple[NeMoGymResponse, Age
     )
     observations.gaps = list({gap.model_dump_json(): gap for gap in observations.gaps}.values())
     return set_response_lifecycle(
-        run_result.episode.response, run_result.termination_reason, run_result.termination_error
+        _with_returned_answer(run_result, answer_message=answer_message),
+        run_result.termination_reason,
+        run_result.termination_error,
     ), observations
 
 

@@ -312,3 +312,13 @@ def test_runtime_wheelhouse_expands_user_and_resolves_absolute_path(
         ).runtime_wheelhouse_musl
         == tmp_path / "musl-runtime"
     )
+
+
+def test_sandbox_runtime_root_defaults_to_opt_and_accepts_a_writable_sandbox_path() -> None:
+    assert agent_config().sandbox_runtime_root == "/opt/nemo-gym-nooa"
+    assert agent_config(sandbox_runtime_root="/tmp/nemo-gym-nooa-runtime/").sandbox_runtime_root == (
+        "/tmp/nemo-gym-nooa-runtime"
+    )
+    for invalid in ("runtime", "/", "/tmp/../opt", "/tmp/a b", "/tmp/$HOME"):
+        with pytest.raises(ValidationError, match="sandbox_runtime_root"):
+            agent_config(sandbox_runtime_root=invalid)

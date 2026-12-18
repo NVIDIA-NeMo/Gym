@@ -41,6 +41,18 @@ class NOOAInvocationConfig(BaseModel):
     invocation_adapter: str
     execution_mode: Literal["embedded", "sandboxed"] = "embedded"
     init_kwargs: dict[str, Any] = Field(default_factory=dict)
+    answer_message: bool = Field(
+        default=False,
+        # Off, the key is left out of the sandbox worker's input, which an offline bundle built before the option
+        # existed would refuse (the worker's input model forbids unknown keys).
+        exclude_if=lambda value: not value,
+        description=(
+            "Append the answer a completed run returned (a string, or a structured result's non-empty `value`) as the "
+            "response's final assistant message, for graders that read the last message. Off, the response ends on "
+            "the last model call. In sandboxed mode the worker applies it, so a supplied offline bundle must be "
+            "built from a Gym that has the option."
+        ),
+    )
 
     @field_validator("agent_class")
     @classmethod
