@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from benchmarks.nucleo.prepare_tasks import PINNED_COMMIT
+from tests.unit_tests.benchmarks.nucleo_dockerfile import env_values, parse_dockerfile, run_containing, runs
 
 
 NUCLEO_DIR = Path(__file__).resolve().parents[3] / "environments" / "nucleo"
@@ -31,43 +32,9 @@ PRUNED = (
 )
 
 
-def _instructions(path: Path = DOCKERFILE) -> list[tuple[str, str]]:
-    """(KEYWORD, argument text) per instruction, continuation lines joined and comments dropped."""
-    logical, buffer = [], ""
-    for line in path.read_text().splitlines():
-        if not buffer and (not line.strip() or line.lstrip().startswith("#")):
-            continue
-        if line.lstrip().startswith("#"):  # a comment inside a continued instruction
-            continue
-        buffer += line.rstrip("\\ ").rstrip() + " " if line.rstrip().endswith("\\") else line + "\n"
-        if not line.rstrip().endswith("\\"):
-            logical.append(buffer.strip())
-            buffer = ""
-    return [(text.split(None, 1)[0].upper(), text.split(None, 1)[1] if " " in text else "") for text in logical]
-
-
 @pytest.fixture(scope="module")
 def instructions() -> list[tuple[str, str]]:
-    return _instructions()
-
-
-def _runs(instructions) -> list[str]:
-    return [argument for keyword, argument in instructions if keyword == "RUN"]
-
-
-def _run_containing(instructions, needle: str) -> str:
-    matches = [run for run in _runs(instructions) if needle in run]
-    assert len(matches) == 1, f"expected one RUN with {needle!r}, found {len(matches)}"
-    return matches[0]
-
-
-def _env(instructions) -> dict[str, str]:
-    values = {}
-    for keyword, argument in instructions:
-        if keyword == "ENV":
-            for name, value in re.findall(r"(\w+)=(\S+)", argument):
-                values[name] = value
-    return values
+    return parse_dockerfile(DOCKERFILE)
 
 
 def test_base_image_is_the_cuda_toolkit_the_nucleo_environment_is_built_for(instructions):
@@ -93,7 +60,7 @@ def test_no_entrypoint_or_command_stands_in_the_way_of_the_sandbox_keep_alive(in
 
 
 def test_checkout_is_pinned_verified_and_pruned_in_the_layer_that_fetches_it(instructions):
-    run = _run_containing(instructions, "git fetch")
+    run = run_containing(instructions, "git fetch")
     assert 'git fetch -q --depth 1 origin "${NUCLEO_COMMIT}"' in run
     assert 'test "$(git rev-parse HEAD)" = "${NUCLEO_COMMIT}"' in run
     removal = run.split("rm -rf", 1)[1].split("&&", 1)[0]
@@ -104,12 +71,12 @@ def test_checkout_is_pinned_verified_and_pruned_in_the_layer_that_fetches_it(ins
     # The commit stays recorded for the run's provenance.
     assert "> NUCLEO_COMMIT" in run
     # No later layer brings anything back through git.
-    later = _runs(instructions)[_runs(instructions).index(run) + 1 :]
+    later = runs(instructions)[runs(instructions).index(run) + 1 :]
     assert not [r for r in later if re.search(r"\bgit\s+(clone|fetch|checkout|restore|pull|reset|init)\b", r)]
 
 
 def test_evaluation_inputs_are_fetched_staged_and_deleted_in_one_layer(instructions):
-    run = _run_containing(instructions, "scripts/fetch_eval_data.sh")
+    run = run_containing(instructions, "scripts/fetch_eval_data.sh")
     # The evaluation inputs hold the targets' bioassembly pkls, which are reference structures: deleted in the same
     # layer, after staging, so they never exist in an image layer the agent's filesystem is built from.
     for step in ("stage_public.py", "! -name ccd_cache -exec rm -rf {} +"):
@@ -119,12 +86,12 @@ def test_evaluation_inputs_are_fetched_staged_and_deleted_in_one_layer(instructi
 
 
 def test_weights_and_the_component_dictionary_are_checked_against_the_release_sums(instructions):
-    run = _run_containing(instructions, "scripts/fetch_weights.sh")
+    run = run_containing(instructions, "scripts/fetch_weights.sh")
     assert "--no-verify" not in run and "--no-kernel" not in run and "--no-ccd" not in run
 
 
 def test_installs_the_three_environments_and_not_the_blackwell_one(instructions):
-    text = " ".join(_runs(instructions))
+    text = " ".join(runs(instructions))
     for environment_file in ("environment.yml", "benchmark/env/nucleo_ost.yml", "scripts/relax_qc/nucleo_openmm.yml"):
         assert f"mamba env create -y -f {environment_file}" in text
     assert "environment-bw.yml" not in text
@@ -132,7 +99,7 @@ def test_installs_the_three_environments_and_not_the_blackwell_one(instructions)
 
 
 def test_default_tools_are_the_ones_the_workflow_looks_for(instructions):
-    env = _env(instructions)
+    env = env_values(instructions)
     assert env["PATH"].startswith("/opt/conda/envs/nucleo/bin:/opt/conda/bin:")
     assert env["NUCLEO_USALIGN"] == "/opt/conda/envs/nucleo/bin/USalign"
     assert env["NUCLEO_OST"] == "/opt/conda/envs/nucleo_ost/bin/ost"
@@ -144,14 +111,14 @@ def test_default_tools_are_the_ones_the_workflow_looks_for(instructions):
 
 
 def test_dot_env_carries_every_nucleo_variable_the_image_sets(instructions):
-    env = _env(instructions)
-    run = _run_containing(instructions, "> .env")
+    env = env_values(instructions)
+    run = run_containing(instructions, "> .env")
     in_dot_env = set(re.search(r"NUCLEO_\(([^)]*)\)", run).group(1).split("|"))
     assert in_dot_env == {name.removeprefix("NUCLEO_") for name in env if name.startswith("NUCLEO_")}
 
 
 def test_paths_agree_with_the_instruction_and_task_toml(instructions):
-    env = _env(instructions)
+    env = env_values(instructions)
     instruction = (NUCLEO_DIR / "instruction.template.md").read_text()
     assert env["NUCLEO_ROOT_DIR"] == "/opt/nucleo" and "`/opt/nucleo`" in instruction
     assert f"{env['NUCLEO_AGENTIC_INPUTS']}/{{{{ target }}}}/input.json" in instruction
