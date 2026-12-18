@@ -242,12 +242,16 @@ with the worker's refusal.
     `source_history` mode.
 - **Response status:** `completed` when the agent finished. `incomplete`, which Gym grades as an unfinished
   attempt, for the stops `policy_budget_exceeded`, `max_output_tokens_exceeded`, `max_iterations_exceeded`,
-  `loop_detected`, `retry_limit_exceeded` and `timeout_exceeded`. An incomplete response names the limit that
+  `loop_detected`, `retry_limit_exceeded`, `text_only_limit_exceeded` (the model kept replying in plain text
+  without a tool call), `result_validation_limit_exceeded` (its returned result kept failing validation) and
+  `timeout_exceeded`. An incomplete response names the limit that
   ended it as its outcome: `agent_timeout`, `model_output_limit` or `agent_limit`. `failed` for every other
   stop.
 - **Failures:** a run that ends on a refused model request reports `model_request_error` with the upstream status.
   Every other failed run states the outcome `unknown`, so Gym does not grade it: an error the agent raised, a
-  result the benchmark policy refused, or a worker that ended without a final result (it was killed without
+  result the benchmark policy refused, a call to one of the task's tools that failed on the resources server's
+  side (a 5xx answer or no answer; the model's code may have caught it and carried on), or a worker that ended
+  without a final result (it was killed without
   warning; its last checkpoint keeps the records). A worker stopped at its time budget is `incomplete` and graded.
 - **Closing:** a sandboxed session's close stops the worker's process group. An embedded activation is a task of
   this server; while it has not ended `close_timeout` seconds after it was cancelled, the close answers HTTP 503,
@@ -284,6 +288,8 @@ server starts.
 | `close_timeout` | `30` | seconds to stop the worker and collect its result and trace |
 | `shell_timeout_seconds` | `180` | time limit of one shell command |
 | `max_policy_calls` | `null` | limit of policy model calls in one rollout; `null` is no limit |
+| `model_call_timeout` | `null` | seconds the worker waits for one model reply; `null` is the task's time budget, so a reply that is still being generated is not cut and asked for again |
+| `model_call_retries` | `0` | how often the worker sends a model request again after a timeout, a lost connection or a 5xx; Gym's model server already does. A rate limit is always waited out |
 | `replay_reasoning` | `true` | send earlier reasoning back to the policy model, as the earlier `nooa_agent` did; training needs it |
 | `runtime_python` | `null` | an interpreter in the sandbox that already has NOOA; `null` builds and installs the runtime |
 | `nooa_source`, `agent_sources`, `runtime_constraints` | none | see [Choosing the NOOA version and the agent's repository](#choosing-the-nooa-version-and-the-agents-repository) |

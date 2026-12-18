@@ -224,6 +224,14 @@ class NOOAAgentConfig(BaseResponsesAPIAgentConfig):
     timeout: float = Field(default=21420, gt=0)
     close_timeout: float = Field(default=30, gt=0)
     max_policy_calls: int | None = Field(default=None, gt=0)
+    # How long the worker's own client waits for a model reply. The request is not streamed, so nothing arrives
+    # while the model generates. `null` uses the task's time budget, as Pi and Codex do: a request that is
+    # still generating is never cut and sent again. The task's time budget stays the limit on elapsed time.
+    model_call_timeout: float | None = Field(default=None, gt=0)
+    # How often the worker's client sends a request again after a failure that is not a rate limit (a timeout,
+    # a lost connection, a 5xx). Gym's model server already sends upstream requests again, so the default is 0.
+    # A rate limit (429) is waited out and sent again whatever this says.
+    model_call_retries: int = Field(default=0, ge=0)
     shell_timeout_seconds: int = Field(default=180, gt=0)
     # The transports of a task's own MCP servers that the NOOA worker of this run accepts (a Harbor task
     # declares them in its task.toml). The NOOA this agent pins takes all three. A task that declares a
@@ -405,9 +413,10 @@ def _task(body: NeMoGymResponseCreateParamsNonStreaming) -> tuple[str, list[Medi
     return "\n\n".join(section for section in [*sections, *users] if section), media
 
 
-# Stops that leave a gradable sandbox. NOOA's worker names five stops of the policy itself: it ran out of
-# model calls or of output tokens, reached the agent's iteration limit, was caught repeating itself, or used
-# up its retries. The sixth is the supervisor stopping the worker at the agent's time budget after it
+# Stops that leave a gradable sandbox. NOOA's worker names seven stops of the policy itself: it ran out of
+# model calls or of output tokens, reached the agent's iteration limit, was caught repeating itself, used
+# up its retries, kept replying in plain text without a tool call, or kept returning a result that failed
+# validation. The eighth is the supervisor stopping the worker at the agent's time budget after it
 # checkpointed its episode. Gym grades these as incomplete; every other non-completed stop is an error.
 _INCOMPLETE_STOP_REASONS = frozenset(
     {
@@ -416,6 +425,8 @@ _INCOMPLETE_STOP_REASONS = frozenset(
         "max_iterations_exceeded",
         "loop_detected",
         "retry_limit_exceeded",
+        "text_only_limit_exceeded",
+        "result_validation_limit_exceeded",
         "timeout_exceeded",
     }
 )
@@ -428,6 +439,8 @@ _LIMIT_KINDS = {
     "max_iterations_exceeded": AGENT_LIMIT,
     "loop_detected": AGENT_LIMIT,
     "retry_limit_exceeded": AGENT_LIMIT,
+    "text_only_limit_exceeded": AGENT_LIMIT,
+    "result_validation_limit_exceeded": AGENT_LIMIT,
 }
 
 
@@ -914,6 +927,11 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             "sampling": self._sampling(body),
             "model_url": model_url,
             "max_policy_calls": self.config.max_policy_calls,
+            "model_call": {
+                "read_timeout_seconds": self.config.model_call_timeout
+                or resolve_agent_timeout(body.metadata, ceiling=self.config.timeout),
+                "retries": self.config.model_call_retries,
+            },
             "shell_timeout_seconds": self.config.shell_timeout_seconds,
             "workdir": state.workdir,
             "tools": _tool_schemas(body),

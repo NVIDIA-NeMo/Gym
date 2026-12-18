@@ -159,6 +159,8 @@ def test_response_passes_training_fields_and_sums_usage():
         ("max_iterations_exceeded", "agent_limit"),
         ("loop_detected", "agent_limit"),
         ("retry_limit_exceeded", "agent_limit"),
+        ("text_only_limit_exceeded", "agent_limit"),
+        ("result_validation_limit_exceeded", "agent_limit"),
         ("timeout_exceeded", "agent_timeout"),
     ],
 )
@@ -1572,6 +1574,21 @@ def test_a_tasks_own_timeout_can_shorten_the_workers_budget_but_not_extend_it(wo
     assert session.budgets == [budget]
 
 
+def test_a_model_request_may_take_the_tasks_time_budget_unless_the_run_sets_a_limit():
+    agent = _agent()
+    state = _sandboxed_state(_Session(_Sandbox()))
+    own_budget = _params(input="task", metadata={"agent_timeout_sec": "900"})
+    assert agent._payload(state, "t", "http://h:1/v1", own_budget)["model_call"] == {
+        "read_timeout_seconds": 900,
+        "retries": 0,
+    }
+    agent.config.model_call_timeout, agent.config.model_call_retries = 600, 2
+    assert agent._payload(state, "t", "http://h:1/v1", own_budget)["model_call"] == {
+        "read_timeout_seconds": 600,
+        "retries": 2,
+    }
+
+
 def test_the_worker_is_sent_the_model_the_limits_and_the_tools_of_the_run(worker):
     agent = _agent()
     agent.config.max_policy_calls = 40
@@ -1595,6 +1612,8 @@ def test_the_worker_is_sent_the_model_the_limits_and_the_tools_of_the_run(worker
         "sampling": {"temperature": 0.2, "top_p": 1.0, "max_output_tokens": 8192},
         "model_url": "http://h:1/ng-rollout/r-0/v1",
         "max_policy_calls": 40,
+        # The whole time budget: a request that is still generating is not cut and sent again.
+        "model_call": {"read_timeout_seconds": 21420, "retries": 0},
         "shell_timeout_seconds": 180,
         "workdir": "/work",
         "tools": [_TOOL],
