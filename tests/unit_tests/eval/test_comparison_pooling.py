@@ -132,6 +132,9 @@ def test_sources_paths_counts_and_pooling_semantics_survive_reports(tmp_path):
     assert "### Candidate pooled sources" in markdown
     assert "| Repeats | 5 | 7 |" in markdown
     assert "recomputed from all concatenated repeat observations" in markdown
+    notes = result.comparisons[0].notes
+    assert any(note.startswith("Baseline: Pooled 2 independent sources") for note in notes)
+    assert any(note.startswith("Candidate: Pooled 3 independent sources") for note in notes)
     assert summary_lines(result, []) == (
         *(f"Baseline:  {aggregate_metrics_path_for(Path(path))}" for path in config.baseline_rollouts_jsonl_fpaths),
         *(
@@ -139,6 +142,7 @@ def test_sources_paths_counts_and_pooling_semantics_survive_reports(tmp_path):
             for path in config.pooled_candidate_rollouts_jsonl_fpaths
         ),
         "Agents compared: agent",
+        *(f"Note (agent): {note}" for note in notes),
         "Per-task changes: 1 of 1 common tasks moved",
     )
     for run_path in [*config.baseline_rollouts_jsonl_fpaths, *config.pooled_candidate_rollouts_jsonl_fpaths]:

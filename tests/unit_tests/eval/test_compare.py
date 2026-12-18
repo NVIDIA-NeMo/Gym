@@ -1837,6 +1837,41 @@ class TestReportEdgeCases:
         assert "extra" in markdown
 
 
+def test_compare_cli_shows_skipped_agents_and_scopes_notes_to_the_affected_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from nemo_gym.cli.main import main
+
+    shared = _entry(agent="b", groups=[_group(0, [1.0, 0.0])])
+    baseline = _write_run(
+        tmp_path,
+        "baseline",
+        [_entry(agent="a", groups=[_group(0, [1.0, 0.0, 1.0])]), shared, _entry(agent="extra")],
+    )
+    candidate = _write_run(tmp_path, "candidate", [_entry(agent="a", groups=[_group(0, [1.0, 0.0])]), shared])
+    output = tmp_path / "report"
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "gym",
+            "eval",
+            "compare",
+            "--baseline",
+            str(baseline),
+            "--candidates",
+            str(candidate),
+            "--output-dir",
+            str(output),
+        ],
+    )
+    main()
+
+    lines = capsys.readouterr().out.splitlines()
+    assert lines.count("Warning: Agent(s) extra are present only in baseline and were not compared.") == 1
+    (repeat_note,) = [line for line in lines if "Repeat counts differ" in line]
+    assert repeat_note.startswith("Note (a): Repeat counts differ (baseline 3, candidate 2)")
+
+
 @pytest.mark.parametrize("legacy_alias_sidecars", [False, True])
 def test_comparison_uses_reverification_metrics_through_alias(tmp_path, legacy_alias_sidecars):
     from nemo_gym.eval.rollout_reverification import _prepare_output_fpaths
@@ -2309,6 +2344,9 @@ def test_all_candidates_cli_displays_each_delta_under_its_checkpoint(
     )
     assert "-1.0000 (-50.0%)" in first_table
     assert "+3.0000 (+150.0%)" in second_table
+    note = "Note (baseline vs long): 1 metric(s) were reported by only one of the runs."
+    assert terminal.count(note) == 1
+    assert terminal.rindex(second_title) < terminal.index(note)
     first, second = markdown.split(f"## {first_title}\n")[1].split(f"## {second_title}\n")
     for section, name, delta in [(first, "short", "-1.0000"), (second, "long", "+3.0000")]:
         assert f"| Run | `baseline` | `{name}` |" in section
