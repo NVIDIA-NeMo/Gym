@@ -298,6 +298,41 @@ class TestApp:
         res = CompCodingVerifyResponse.model_validate(response.json())
         assert res.reward == 0.0 and res.metadata["error_message"] == "Runtime Error"
 
+    @pytest.mark.parametrize(
+        "code, unit_tests, reward, error_message",
+        [
+            # An int key and a str key of the same text are two entries, so this is not the expected dict.
+            (
+                "def f(x):\n    return {1: 0, '1': 2}",
+                {"inputs": ["1"], "outputs": ['{"1": 2}'], "fn_name": "f"},
+                0.0,
+                "Wrong Answer",
+            ),
+            (
+                "import numpy as np\ndef f(x):\n    return np.array([1])",
+                {"inputs": ["1"], "outputs": ["[1]"], "fn_name": "f"},
+                1.0,
+                None,
+            ),
+            # Printed numbers that the decimal comparison cannot handle fail the test, as an error during testing.
+            ("print('1e1000000')", {"inputs": ["\n"], "outputs": ["1\n"]}, 0.0, "Error during testing: "),
+            ("print('sNaN')", {"inputs": ["\n"], "outputs": ["1\n"]}, 0.0, "Error during testing: "),
+        ],
+    )
+    async def test_returned_and_printed_values_are_graded(
+        self, code_gen_resources_server_client: TestClient, code, unit_tests, reward, error_message
+    ) -> None:
+        request = _verify_request(code)
+        request.verifier_metadata["unit_tests"] = unit_tests
+        response = code_gen_resources_server_client.post(url="/verify", json=request.model_dump())
+        assert response.status_code == 200, response.text
+        res = CompCodingVerifyResponse.model_validate(response.json())
+        assert res.reward == reward
+        # A wrong answer is the candidate's failure, so the sample still counts.
+        assert res.mask_sample is False and res.failure_kind is None
+        assert (res.metadata or {}).get("error_message", "").startswith(error_message or "")
+        assert (error_message is None) == ("error_message" not in (res.metadata or {}))
+
 
 def _make_server(**config_overrides):
     config_overrides = {

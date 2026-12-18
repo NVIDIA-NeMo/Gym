@@ -39,12 +39,13 @@ expected outputs. It runs each test in a new process that holds only that test's
 there, with its module-level code, and run once. The process returns what the candidate printed or, for
 `fn_name` tasks, its return value as JSON with tags for the types JSON lacks (`plain_values.py`). The server rebuilds
 the value with its own type (a dict with int keys, a tuple, a `Decimal` or `Fraction`, a complex number, a NumPy
-scalar with its dtype) and compares the outputs with the expected ones (`lcb_integration/grading.py`) using the
-harness's own comparisons, so they reach the verdicts they reached in the candidate's process. A returned object
-that is not plain data, such as one with its own `__eq__` or a NumPy array, cannot compare equal to anything. A
-comparison that raises, such as a printed number too large for the decimal tolerance, gives `[-4]` with
-`Error during testing`. A test's own state, such as a `Solution` instance, does not carry over to the next test. The sandbox
-cannot tell a wrong answer from a right one, so it runs every test unless one fails to produce an output; an
+scalar or array with its dtype and shape) and compares the outputs with the expected ones
+(`lcb_integration/grading.py`) using the harness's own comparisons, so they reach the verdicts they reached in the
+candidate's process: a one-element array equals `[1]`, and comparing a longer one is a runtime error (`-4`). A
+returned object that is not plain data, such as one with its own `__eq__`, cannot compare equal to anything. A
+printed number too large for the decimal tolerance gives `[-4]` with `Error during testing`. A test's own state, such
+as a `Solution` instance, does not carry over to the next test. The sandbox cannot tell a wrong answer from a right
+one, so it runs every test unless one fails to produce an output; an
 output over 32 MiB, or over 256 MiB for all tests, is graded as a wrong answer.
 
 A task's `memory_limit_mb` also caps address space (`RLIMIT_AS`) in each test's process at its size before the
@@ -64,9 +65,9 @@ gets the candidate's side of each `assert`, and the server keeps the expected va
 candidate's code, then each test in order in one `__main__` module, under one timer and the same memory cap
 (`assertion_harness/check.py`). For each assert it evaluates the candidate's side and returns the value as JSON,
 encoded as for `fn_name` tasks. The server rebuilds the value and judges it (`assertion_harness/grading.py`), so the
-sandbox never returns a verdict. A value that is not plain data, such as an object with its own `__eq__` or a NumPy
-array, fails its test; a subclass of a built-in type, such as `Counter` or a named tuple, arrives as its base type,
-and a NumPy scalar keeps its dtype, so `numpy.bool_(True) is True` stays false. The
+sandbox never returns a verdict. A value that is not plain data, such as an object with its own `__eq__`, fails its
+test; a subclass of a built-in type, such as `Counter` or a named tuple, arrives as its base type (a NumPy matrix as
+an array), and a NumPy value keeps its dtype, so `numpy.bool_(True) is True` stays false. The
 sandbox runs every test unless one raises or times out, and a candidate that exits before the last test fails with
 `-4`. The result lists `True` up to the first failure and then that failure's code (`-1` compile, `-2` assertion,
 `-3` time, `-4` runtime).

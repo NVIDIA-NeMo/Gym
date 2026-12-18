@@ -4,11 +4,12 @@
 
 The sandbox encodes what the candidate returned (``encode_value``), and the server decodes it (``decode_value``) and
 compares it with the expected value, as the harness once did in the candidate's process. Only plain data crosses: the
-JSON types, and tags for the rest (tuples, sets, dicts with any keys, bytes, complex, ``Decimal``, ``Fraction`` and
-NumPy scalars with their dtype), so the comparison sees the types the candidate returned and never runs its code.
-Uploaded with both harnesses; standard library only, importing NumPy only to decode a NumPy scalar.
+JSON types, and tags for the rest (tuples, sets, dicts with any keys, bytes, complex, ``Decimal``, ``Fraction``, and
+NumPy scalars and arrays with their dtype), so the comparison sees the types the candidate returned and never runs its
+code. Uploaded with both harnesses; standard library only, importing NumPy only to decode a NumPy value.
 """
 
+import base64
 import json
 import re
 import sys
@@ -29,8 +30,18 @@ _BASE_VALUES = (
     (frozenset, frozenset),
     (dict, dict),
 )
-# NumPy's bool, integer, float and complex scalars: a byte order, a kind and an item size, such as "<f4".
-_NUMPY_DTYPE = re.compile(r"[<>|=]?[biufc]\d{1,2}")
+# NumPy values that are fixed-size bytes: bool, integer, float, complex, datetime and timedelta scalars, and arrays
+# of those or of fixed-width strings or bytes.
+_NUMPY_SCALAR_KINDS = "biufcMm"
+_NUMPY_ARRAY_KINDS = "biufcMmUS"
+# Such a dtype as NumPy names it: a byte order, then a kind with an item size or a time unit, such as "<f4", "<U3" or
+# "<M8[ms]".
+_NUMPY_DTYPE = re.compile(r"[<>|=]?(?:[biufcUS]\d{1,9}|[Mm]8(?:\[\d{0,9}[A-Za-z]{1,2}\])?)")
+
+
+def _numpy_bytes(array) -> list:
+    # The values' own bytes, so each comes back exactly, and decoding allocates no more than the text carries.
+    return [array.dtype.str, base64.b64encode(array.tobytes()).decode("ascii")]
 
 
 def _plain(value):
@@ -50,12 +61,15 @@ def _plain(value):
         return {"complex": [value.real, value.imag]}
     # Types from modules the candidate imported: a value of one cannot exist unless the module is loaded.
     numpy, decimal, fractions = (sys.modules.get(name) for name in ("numpy", "decimal", "fractions"))
-    if numpy is not None and isinstance(value, numpy.generic) and value.dtype.kind in "biufc":
-        item = value.item()
-        if isinstance(item, numpy.generic):
-            # A long double has no Python type to carry it.
-            raise TypeError(f"{kind.__name__} is not plain data")
-        return {"numpy": [value.dtype.str, _plain(item)]}
+    if numpy is not None and isinstance(value, numpy.generic) and value.dtype.kind in _NUMPY_SCALAR_KINDS:
+        return {"numpy": _numpy_bytes(numpy.asarray(value))}
+    if numpy is not None and isinstance(value, numpy.ndarray):
+        # A subclass, such as a matrix, as its base array.
+        array = numpy.asarray(value)
+        if array.dtype.kind in _NUMPY_ARRAY_KINDS:
+            return {"ndarray": [*_numpy_bytes(array), list(array.shape)]}
+        if array.dtype.kind == "O":
+            return {"ndarray": ["|O", _plain(array.ravel().tolist()), list(array.shape)]}
     if decimal is not None and kind is decimal.Decimal:
         return {"decimal": str(value)}
     if fractions is not None and kind is fractions.Fraction:
@@ -79,6 +93,24 @@ def encode_value(value: object) -> str:
         return json.dumps(_plain(value))
     finally:
         sys.set_int_max_str_digits(digits)
+
+
+def _numpy_values(dtype: str, data: str):
+    if not _NUMPY_DTYPE.fullmatch(dtype):
+        raise ValueError(f"not a plain NumPy dtype: {dtype!r}")
+    import numpy
+
+    return numpy.frombuffer(base64.b64decode(data, validate=True), dtype=numpy.dtype(dtype))
+
+
+def _numpy_objects(items: list):
+    import numpy
+
+    # Filled one by one, so an item that is a list stays one object.
+    array = numpy.empty(len(items), dtype=object)
+    for index, item in enumerate(items):
+        array[index] = item
+    return array
 
 
 def _decoded(value):
@@ -105,11 +137,16 @@ def _decoded(value):
             from fractions import Fraction
 
             return Fraction(*body)
-        if tag == "numpy" and type(body) is list and len(body) == 2 and type(body[0]) is str:
-            if _NUMPY_DTYPE.fullmatch(body[0]):
-                import numpy
-
-                return numpy.dtype(body[0]).type(_decoded(body[1]))
+        if tag == "numpy" and type(body) is list and len(body) == 2 and all(type(part) is str for part in body):
+            (scalar,) = _numpy_values(*body)
+            return scalar
+        if tag == "ndarray" and type(body) is list and len(body) == 3 and type(body[0]) is str:
+            dtype, data, shape = body
+            if type(shape) is list and all(type(size) is int for size in shape):
+                if dtype == "|O" and type(data) is list:
+                    return _numpy_objects(_decoded(data)).reshape(shape)
+                if type(data) is str:
+                    return _numpy_values(dtype, data).reshape(shape)
     raise ValueError("not a tagged plain value")
 
 

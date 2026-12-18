@@ -178,6 +178,24 @@ _RUNTIME = "Runtime Error"
         ("def f():\n    return 0.5", ["assert math.isclose(f(), 0.5)"], [-4], _RUNTIME),
         ("def f():\n    return 0.5", ["assert isclose(f(), 0.5)"], [-4], _RUNTIME),
         ("def f():\n    return 0.5", ["from math import isclose", "assert isclose(f(), 0.5)"], [True] * 2, None),
+        # An array compares as NumPy compares it: its truth value exists only for one element.
+        ("import numpy as np\ndef f():\n    return np.array([1])", ["assert f() == [1]"], [True], None),
+        ("import numpy as np\ndef f():\n    return np.array([2])", ["assert f() == [1]"], [-2], _FAILED),
+        ("import numpy as np\ndef f():\n    return np.array([1, 2])", ["assert f() == [1, 2]"], [-4], _RUNTIME),
+        (
+            "import numpy as np\ndef f(x):\n    return np.array([x])",
+            ["assert f(1)", "assert not f(0)", "assert f(1) is not None", "assert f(1) in [[1]]", "assert f(1) < 2"],
+            [True] * 5,
+            None,
+        ),
+        (
+            "import math\nimport numpy as np\ndef f():\n    return np.array([0.5])",
+            ["assert math.isclose(f(), 0.5)", "assert abs(f() - 0.5) < 1e-9"],
+            [True] * 2,
+            None,
+        ),
+        ("import numpy as np\ndef f():\n    return np.array(['a'])", ["assert f() == ['a']"], [True], None),
+        ("import numpy as np\ndef f():\n    return np.array([1, 2])", ["assert len(f()) == 2"], [True], None),
     ],
 )
 async def test_honest_candidates_grade_as_before(tmp_path: Path, generation, tests, expected, message) -> None:
@@ -193,22 +211,6 @@ async def test_honest_candidates_grade_as_before(tmp_path: Path, generation, tes
     )
     assert result == expected, metadata
     assert (metadata or {}).get("error_message") == message
-
-
-async def test_an_array_is_not_plain_data(tmp_path: Path) -> None:
-    # Comparing an array with == raised in the candidate's process; it is now a failed assertion. Both score 0.
-    result, metadata = await check_assertions_in_sandbox(
-        "import numpy as np\ndef f():\n    return np.array([1, 2])",
-        AssertionTests(type="assertions", tests=["assert f() == [1, 2]"]).checks,
-        time_limit_s=1,
-        memory_limit_mb=None,
-        provider={"local": {}},
-        config=SandboxVerificationConfig(python=sys.executable),
-        metadata={},
-        work_dir=str(tmp_path / "work"),
-    )
-    assert result == [-2]
-    assert metadata["error"] == "ndarray is not plain data"
 
 
 @pytest.mark.parametrize(
@@ -266,6 +268,7 @@ def test_supported_forms_keep_the_expected_value_on_the_server(test: str, check:
         "assert not f() == 1.25",
         "assert math.isclose(f(), 1.25)",
         "assert not math.isclose(f(), 1.25)",
+        "assert not math.isclose(1.25, f())",
         "assert not isclose(1.25, f(), abs_tol=0.5)",
         "assert abs(f() - 1.25) < 0.5",
         "assert not abs(1.25 - f()) <= 0.5",
@@ -294,6 +297,8 @@ def test_the_expected_value_never_reaches_the_sandbox(test: str) -> None:
         # 1 and 0 equal True and False, but are not them.
         ("assert f() is 1", "`is` and `is not`"),
         ("assert 0 is not f()", "`is` and `is not`"),
+        ("assert f() is 0.0", "`is` and `is not`"),
+        ("assert f() is not 1.0", "`is` and `is not`"),
         # isclose is judged on the server only as the whole assert, so its expected value stays there.
         ("assert math.isclose(f(), 1.25) == True", "a comparison needs"),
         ("assert math.isclose(f(), 1.25) is True", "`is` and `is not`"),
@@ -357,6 +362,39 @@ def test_plain_values_arrive_as_themselves(value) -> None:
 
 
 @pytest.mark.parametrize(
+    "value",
+    [
+        np.array([1, 2]),
+        np.array([[0.5], [np.nan]], dtype=np.float32),
+        np.array(7, dtype=">i4"),
+        np.array([], dtype=np.int64),
+        np.array([True, False]),
+        np.array([1 + 2j], dtype=np.complex64),
+        np.array([np.uint64(2**64 - 1)]),
+        np.array(["a", "bcd"], dtype="<U10"),
+        np.array([b"a\xff"]),
+        np.array(["2020-01-01"], dtype="datetime64[D]"),
+        np.array([1], dtype="timedelta64[s]"),
+        np.array([1], dtype=np.longdouble),
+        np.longdouble(1) / 3,
+        np.clongdouble(1 + 2j),
+        np.datetime64("2020-01-01T00:00"),
+        np.arange(6).reshape(2, 3)[:, ::2],
+        np.array([1, "a", (2,), np.array([3])], dtype=object),
+    ],
+)
+def test_numpy_values_arrive_with_their_dtype(value) -> None:
+    decoded = decode_value(encode_value(value))
+    # Where a long double is a double, NumPy names both "<f8", so its scalar comes back as a double of equal dtype.
+    assert isinstance(decoded, np.ndarray) is isinstance(value, np.ndarray)
+    assert decoded.dtype == value.dtype and decoded.shape == value.shape
+    if value.dtype.kind == "O":
+        assert [repr(item) for item in decoded.flat] == [repr(item) for item in value.flat]
+    else:
+        assert np.array_equal(decoded, value, equal_nan=value.dtype.kind in "fc")
+
+
+@pytest.mark.parametrize(
     "value, plain",
     [
         (Counter("aab"), {"a": 2, "b": 1}),
@@ -364,11 +402,12 @@ def test_plain_values_arrive_as_themselves(value) -> None:
         (namedtuple("P", "x y")(1, 2), (1, 2)),
         (bytearray(b"ab"), b"ab"),
         (np.str_("a"), "a"),
+        (np.matrix([[1, 2]]), np.array([[1, 2]])),
     ],
 )
 def test_subclasses_arrive_as_their_base_type(value, plain) -> None:
     decoded = decode_value(encode_value(value))
-    assert decoded == plain
+    assert np.array_equal(decoded, plain) if isinstance(plain, np.ndarray) else decoded == plain
     assert type(decoded) is type(plain)
 
 
@@ -382,6 +421,14 @@ def test_subclasses_arrive_as_their_base_type(value, plain) -> None:
         '{"fraction": [1, 0]}',
         '{"numpy": ["O", 1]}',
         '{"numpy": ["<u1", 300]}',
+        '{"numpy": ["<i8", ""]}',
+        '{"numpy": ["<f8", "not base64!"]}',
+        '{"numpy": ["|O8", "AAAAAAAAAAA="]}',
+        '{"ndarray": ["|V8", "AAAAAAAAAAA=", [1]]}',
+        '{"ndarray": ["<i8", "AAAA", [1]]}',
+        '{"ndarray": ["<i8", "AAAAAAAAAAA=", [2]]}',
+        '{"ndarray": ["<i8", "AAAAAAAAAAA=", ["1"]]}',
+        '{"ndarray": ["|O", [{"pickle": 1}], [1]]}',
         '{"dict": [[[1], 2]]}',
         "[" * 100_000 + "]" * 100_000,
     ],

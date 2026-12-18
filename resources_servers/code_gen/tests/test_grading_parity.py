@@ -25,6 +25,8 @@ def _grade(generation: str, inputs: list[str], outputs: list[str], fn_name: str 
         ("{1: 'y', 2: 'x'}", {"1": "y", "2": "x"}, [True]),
         ("{2: 'x', 1: 'y'}", {"1": "y", "2": "x"}, [False]),
         ("{1: 'wrong', '1': 'right'}", {"1": "right"}, [False]),
+        ("{1: 0, '1': 2}", {"1": 2}, [False]),
+        ("[{1: 0, '1': 2}]", [{"1": 2}], [False]),
         ("{'b': 3, 'a': (1, 2)}", {"a": [1, 2], "b": 3}, [False]),
         ("{True: 1}", {"true": 1}, [True]),
         ("{None: 1}", {"null": 1}, [True]),
@@ -34,6 +36,7 @@ def _grade(generation: str, inputs: list[str], outputs: list[str], fn_name: str 
         ("b'ab'", "ab", [False]),
         # Numbers compare with their own types.
         ("__import__('decimal').Decimal('1.5')", 1.5, [True]),
+        ("__import__('decimal').Decimal(2)", 2, [True]),
         ("__import__('fractions').Fraction(1, 2)", 0.5, [True]),
         ("1 + 0j", 1, [True]),
         ("True", 1, [True]),
@@ -53,6 +56,51 @@ def test_a_returned_value_compares_as_it_did_in_the_candidate_process(returned, 
     assert all(type(verdict) is bool for verdict in graded)
 
 
+@pytest.mark.parametrize(
+    "returned, expected, result, message",
+    [
+        # Comparing an array gives an array, whose truth value exists only for one element.
+        ("np.array([1])", [1], [True], None),
+        ("np.array([2])", [1], [False], "Wrong Answer"),
+        ("np.array([1, 2])", [1, 2], [-4], "Runtime Error"),
+        ("np.array([], dtype=np.int64)", [], [-4], "Runtime Error"),
+        ("np.array([1, 2])", [1, 2, 3], [-4], "Runtime Error"),
+        ("np.array(1)", 1, [True], None),
+        ("np.array([1])", 1, [True], None),
+        ("np.array([[1]])", [[1]], [True], None),
+        ("np.array([[1]])", [1], [True], None),
+        ("np.matrix([[1]])", [[1]], [True], None),
+        ("np.array([0.5])", [0.5], [True], None),
+        ("np.array([0.1 + 0.2])", [0.3], [False], "Wrong Answer"),
+        ("np.array([0.1], dtype=np.float32)", [0.1], [False], "Wrong Answer"),
+        ("np.array([float('nan')])", [0.5], [False], "Wrong Answer"),
+        ("np.array([1], dtype='>i4')", [1], [True], None),
+        ("np.array([2**64 - 1], dtype=np.uint64)", 2**64 - 1, [True], None),
+        ("np.array([True])", [1], [True], None),
+        ("np.array([1 + 0j])", [1], [True], None),
+        ("np.array([1], dtype=np.longdouble)", [1], [True], None),
+        ("np.array([1], dtype='timedelta64[s]')", [1], [True], None),
+        ("np.array(['a'], dtype='<U10')", ["a"], [True], None),
+        ("np.array(['b'])", ["a"], [False], "Wrong Answer"),
+        ("np.array([b'a'])", ["a"], [False], "Wrong Answer"),
+        ("np.array(['a'], dtype=object)", ["a"], [True], None),
+        ("np.array([[1, 2]], dtype=object)", [[1, 2]], [-4], "Runtime Error"),
+        ("[np.array([1])]", [[1]], [True], None),
+        ("(np.array([1]), 2)", [[1], 2], [True], None),
+        ("{'a': np.array([1])}", {"a": [1]}, [True], None),
+        ("np.longdouble(1) / 3", 1 / 3, [True], None),
+        ("np.clongdouble(1)", 1, [True], None),
+    ],
+)
+def test_a_returned_array_compares_as_numpy_compares_it(returned, expected, result, message) -> None:
+    graded, metadata = _grade(
+        f"import numpy as np\ndef f(x):\n    return {returned}", ["1"], [json.dumps(expected)], "f"
+    )
+    assert graded == result, metadata
+    assert [type(verdict) for verdict in graded] == [type(verdict) for verdict in result]
+    assert metadata.get("error_message") == message
+
+
 def test_a_comparison_that_raises_is_a_runtime_error() -> None:
     graded, metadata = _grade("def f(x):\n    return 10 ** 400", ["1"], ["0.5"], "f")
     assert graded == [-4]
@@ -64,8 +112,10 @@ def test_a_comparison_that_raises_is_a_runtime_error() -> None:
     "printed, expected, error",
     [
         ("1e1000000", "0.5", "Overflow"),
+        ("1e1000000", "1", "Overflow"),
         ("0.5", "1e1000000", "Overflow"),
         ("sNaN", "0.5", "InvalidOperation"),
+        ("sNaN", "1", "InvalidOperation"),
     ],
 )
 def test_printed_numbers_the_decimal_comparison_rejects_are_a_runtime_error(printed, expected, error) -> None:
