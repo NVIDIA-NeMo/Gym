@@ -193,7 +193,12 @@ tasks, map each `task_id.taskset` in `environment_server_routes` to
 
 File-backed replay uses the collected route and grading fields. A rubric inside
 `task_data` or `verifier_metadata` still requires a rubric judgment, including for
-a matching boxed answer. New grades record a `shared_call_id` in the judge evaluation for answer judgments eligible for sharing.
+a matching boxed answer. Repeated `task_data` wrappers preserve the grading fields.
+Conflicting values are rejected. When recovering failed judgments, the original
+input and collected environment determine the route for retained successes.
+Previously regraded answers keep the route that produced their grade.
+
+New grades record a `shared_call_id` in the judge evaluation for answer judgments eligible for sharing.
 File replay can reuse a call among flat siblings carrying the same recorded ID.
 Typed episodes, external ATIF trajectories, older rows without that ID, and
 failures with only a saved answer receive independent judgments.
@@ -232,7 +237,9 @@ A judge reply marked incomplete or reporting more tokens than its output limit
 also leaves the answer ungraded. A completed reply exactly at the limit is eligible.
 An unparseable three-way rubric masks the rollout. When the grader sets the
 instance mask, it reserves `prior_instance_mask` to restore the previous setting
-on a successful regrade. Older exports without that record keep their existing mask.
+on a successful regrade, including after a judge outage. Older exports without
+that record keep their existing mask. A direct retry returns only the current
+verification's invocation records.
 
 An omitted `math_verify` in the resolved configuration means the shortcut is disabled.
 With `math_verify: {}`, STEM checks the complete box and reference before awarding

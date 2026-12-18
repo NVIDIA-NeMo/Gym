@@ -871,6 +871,21 @@ class TestQuestionBankJudging:
             r.judge_evaluations[0].shared_call_id is None for r in results
         )
 
+    @mark.parametrize("settings", [{}, {"mask_sample": False}, {"mask_sample": True}, {"mask_sample": None}])
+    async def test_direct_retry_restores_instance_after_repeated_judge_outages(self, question_bank_config, settings):
+        instance = {"source": "dataset", **settings}
+        row = _request(_split(r"\boxed{2}"), instance_config=instance)
+        failed = _server(question_bank_config)
+        failed.server_client.post = AsyncMock(side_effect=RuntimeError("judge unavailable"))
+        for _ in range(2):
+            saved = json.loads((await judge_failsafe(failed.verify)(row)).body)
+            assert saved["_ng_failure_class"] == "judge_failed" and saved["instance_config"]["mask_sample"]
+            row = StemJudgeVerifyRequest.model_validate(saved)
+        server = _server(question_bank_config, '{"verdict":"correct","reason_code":"match","evidence":"same answer"}')
+        graded = await server.verify(row)
+        assert graded.reward == 1 and not graded.mask_sample
+        assert graded.instance_config == instance and "prior_instance_mask" not in graded.model_dump()
+
     async def test_skipped_verify_cannot_attest_to_a_shared_call(self, question_bank_config):
         skipped = _request(
             _split(r"\boxed{2}"),
@@ -1668,6 +1683,15 @@ class TestGradingObservation:
         assert observed.status == status
         (operation,) = observed.grading_operations
         assert operation.outcome == ("completed" if status == "completed" else "unknown")
+
+    async def test_direct_retry_drops_incomplete_invocation_when_observation_is_off(self, question_bank_config):
+        server = _server(question_bank_config, "invalid", '{"verdict":"correct","reason_code":"match","evidence":"2"}')
+        with rollout_context("original"):
+            verify = verifier_observability.observe_verifier(server.verify, enabled=True)
+            saved = await verify(_request(_split(r"\boxed{2}")))
+        assert saved.ng_verifier_invocations[0].status == "incomplete"
+        graded = await server.verify(StemJudgeVerifyRequest.model_validate_json(saved.model_dump_json()))
+        assert graded.reward == 1 and not graded.model_dump().get("ng_verifier_invocations")
 
     async def _observe(
         self, config: StemJudgeConfig, server: StemJudgeResourcesServer, request: StemJudgeVerifyRequest

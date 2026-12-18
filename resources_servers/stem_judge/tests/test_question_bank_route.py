@@ -270,8 +270,11 @@ def test_duplicate_legacy_containers_match_dataset_and_runtime_validation(same):
             StemJudgeVerifyRequest.model_validate(request)
 
 
-@pytest.mark.parametrize("rubric,container", [(True, "task_data"), (True, "verifier_metadata"), (False, "task_data")])
-async def test_nested_grading_fields_match_collection_on_replay(rubric, container):
+@pytest.mark.parametrize(
+    "rubric,container,depth",
+    [(True, "task_data", 1), (True, "task_data", 2), (True, "verifier_metadata", 1), (False, "task_data", 1)],
+)
+async def test_nested_grading_fields_match_collection_on_replay(rubric, container, depth):
     config = OmegaConf.load(SERVER_DIR / "configs/question_bank_training.yaml")
     source = "question_bank_math" if rubric else "question_bank_semantic"
     prefix = "math_with_judge" if rubric else "stem_judge"
@@ -288,6 +291,12 @@ async def test_nested_grading_fields_match_collection_on_replay(rubric, containe
     nested = {"verifier_metadata": {"question": question}} if container == "task_data" else {"question": question}
     if rubric:
         nested["rubric"] = [{"id": "proof", "points": 1, "criterion": "shows a proof"}]
+    if depth == 2:
+        nested = {"task_data": nested}
+        report = validate_jsonl_rows(
+            "stem_judge", load_task_data_schema(SERVER_DIR), "train.jsonl", [json.dumps({"task_data": nested})]
+        )
+        assert report.clean, report.summary()
     row = {
         "_ng_task_index": 0,
         "_ng_rollout_index": 0,
@@ -316,3 +325,16 @@ async def test_nested_grading_fields_match_collection_on_replay(rubric, containe
         prompts.append(server.server_client.post.await_args.kwargs["json"].input[-1].content)
     assert question in prompts[0] and prompts[1] == prompts[0]
     assert row == original
+
+
+def test_repeated_task_data_preserves_extras_and_rejects_conflicting_references():
+    inner = {"expected_answer": "2", "task_source": "math", "_ng_group_id": "authored"}
+    row = _request(_split(r"\boxed{2}"), task_data={"task_data": inner})
+    assert row.task_data == {"task_data": {"task_source": "math", "_ng_group_id": "authored"}}
+    assert "task_source" not in row.model_dump() and "_ng_group_id" not in row.model_dump()
+    with pytest.raises(ValueError, match="Conflicting task field 'expected_answer'"):
+        _request(_split(r"\boxed{2}"), expected="3", task_data={"task_data": inner})
+    circular = {}
+    circular["task_data"] = circular
+    with pytest.raises(ValueError, match="Circular task_data"):
+        _request(_split(r"\boxed{2}"), task_data=circular)

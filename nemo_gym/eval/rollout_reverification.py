@@ -638,8 +638,35 @@ def _project_reverification_row(row: Dict) -> Dict:
     return result
 
 
+def _seeded_successes(store: RolloutStore, materialized: bytes | None) -> Iterator[bytes]:
+    """Keep the original dispatch route for collected grades and the serving route for settled grades."""
+    # A verifier can echo task_source from inside task_input or task_data. Only the outer
+    # materialized field can override the collected environment. Retain no prompt or response bodies.
+    sources = {}
+    path = materialized_path_for(store.output)
+    if materialized is not None or path.exists():
+        with BytesIO(materialized) if materialized is not None else path.open("rb") as inputs:
+            for line in inputs:
+                task = orjson.loads(line)
+                key = (task[TASK_INDEX_KEY_NAME], task[ROLLOUT_INDEX_KEY_NAME])
+                sources[key] = task.get(TASK_SOURCE_KEY_NAME)
+    for record in store.selected_records("success").values():
+        row = _project_reverification_row(record.read())
+        key = (row[TASK_INDEX_KEY_NAME], row[ROLLOUT_INDEX_KEY_NAME])
+        if key in sources and REJUDGED_FAILURE_ID_KEY not in row:
+            if sources[key] is None:
+                row.pop(TASK_SOURCE_KEY_NAME, None)
+            else:
+                row[TASK_SOURCE_KEY_NAME] = sources[key]
+        yield orjson.dumps(row) + b"\n"
+
+
 def _seed_output_with_successes(
-    successes_fpath: Path, output_fpath: Path, exclude: frozenset[tuple[int, int]] = frozenset()
+    successes_fpath: Path,
+    output_fpath: Path,
+    exclude: frozenset[tuple[int, int]] = frozenset(),
+    *,
+    materialized: bytes | None = None,
 ) -> set[tuple[int, int]]:
     """Copy the already-successful rollout rows into the output file so the final aggregate covers
     successes + recovered rows, and return the set of (task, rollout) keys ALREADY PRESENT in the output
@@ -651,14 +678,7 @@ def _seed_output_with_successes(
     seeded = 0
     source_store = RolloutStore.read(successes_fpath, import_legacy=False)
     with successes_fpath.open("rb") as src, output_fpath.open("ab") as dst:
-        selected = (
-            (
-                orjson.dumps(_project_reverification_row(record.read())) + b"\n"
-                for record in source_store.selected_records("success").values()
-            )
-            if source_store is not None
-            else src
-        )
+        selected = _seeded_successes(source_store, materialized) if source_store is not None else src
         for line in selected:
             if not line.strip():
                 continue
@@ -2076,6 +2096,7 @@ class RolloutReverificationHelper(BaseModel):
                 skip_keys = _seed_output_with_successes(
                     rollouts_jsonl_fpath,
                     output_fpaths.output,
+                    materialized=settle_binding["materialized"] if config.settle_into_source else None,
                     exclude=frozenset(
                         (settle_binding["failures"][identity][TASK_INDEX_KEY_NAME],)
                         + (settle_binding["failures"][identity][ROLLOUT_INDEX_KEY_NAME],)

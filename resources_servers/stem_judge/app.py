@@ -93,7 +93,7 @@ from nemo_gym.server_runtime import (
     observe_llm_judge_grading,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from nemo_gym.verification import JudgeError, call_judge, record_parsed_judge_verdict
+from nemo_gym.verification import JUDGE_FAILURES, JudgeError, call_judge, record_parsed_judge_verdict
 from resources_servers.stem_judge.answer_options import (
     AnswerRuleList,
     GuidelineScope,
@@ -231,6 +231,8 @@ class StemJudgeVerifyRequest(StemJudgeRunRequest, BaseVerifyRequest):
         # and the replay selector must never become evidence of a new call on that failure.
         extras = self.model_extra or {}
         saved = extras.pop("judge_evaluations", None)
+        # Invocation records belong to one verification, even when the next one is unobserved.
+        extras.pop("ng_verifier_invocations", None)
         previous_judge_failure = is_saved_judge_failure(extras)
         if previous_judge_failure:
             # The original failure stays in the source record. A new success must not be sent
@@ -240,7 +242,6 @@ class StemJudgeVerifyRequest(StemJudgeRunRequest, BaseVerifyRequest):
                     *FAILURE_FIELDS,
                     "failure_report",
                     "error",
-                    "ng_verifier_invocations",
                 ):
                     extras.pop(key)
         if (
@@ -287,6 +288,16 @@ class JudgeEvaluation(BaseModel):
 
 class PriorInstanceMask(BaseModel):
     value: JsonValue
+
+
+def _prior_instance_mask(instance: object) -> Literal["absent", "false"] | dict | None:
+    if not isinstance(instance, dict) or "mask_sample" not in instance:
+        return "absent"
+    if instance["mask_sample"] is False:
+        return "false"
+    if instance["mask_sample"] is True:
+        return None  # Already masked. Keep any earlier marker across repeated outages.
+    return {"value": instance["mask_sample"]}
 
 
 class StemJudgeVerifyResponse(BaseVerifyResponse):
@@ -619,7 +630,13 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
 
         question = self._judge_question(body)
         grade = self._grade_rubric if body.rubric else self._grade_answer
-        return await observe_llm_judge_grading(lambda: grade(body, expected, answer_format, question, solution))
+        try:
+            return await observe_llm_judge_grading(lambda: grade(body, expected, answer_format, question, solution))
+        except JUDGE_FAILURES:
+            # judge_failsafe serializes this request and sets its instance mask without going through _finish.
+            if (prior := _prior_instance_mask(getattr(body, "instance_config", None))) is not None:
+                body.prior_instance_mask = prior
+            raise
 
     async def _grade_answer(
         self, body: StemJudgeVerifyRequest, expected: str, answer_format: str, question: str, solution: str
@@ -821,12 +838,8 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
             )
             if unknown:
                 # NeMo RL's loss mask reads this flag from the instance config.
-                if not isinstance(instance, dict) or "mask_sample" not in instance:
-                    payload["prior_instance_mask"] = "absent"
-                elif instance["mask_sample"] is False:
-                    payload["prior_instance_mask"] = "false"
-                elif instance["mask_sample"] is not True:
-                    payload["prior_instance_mask"] = {"value": instance["mask_sample"]}
+                if (prior := _prior_instance_mask(instance)) is not None:
+                    payload["prior_instance_mask"] = prior
                 payload["instance_config"] = {**(instance if isinstance(instance, dict) else {}), "mask_sample": True}
             if status == "judge_unparsed":
                 payload["failure_kind"] = JUDGE_UNPARSEABLE

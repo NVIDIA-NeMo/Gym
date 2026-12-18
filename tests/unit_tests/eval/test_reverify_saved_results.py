@@ -619,12 +619,18 @@ async def test_an_unsupported_verifier_is_never_asked_to_reverify(tmp_path, veri
     assert list(_selected(output)[0].values())[0]["mask_sample"] is True
 
 
-async def test_seeded_aggregation_uses_the_resource_that_regraded_the_saved_answer(tmp_path, verifier):
+@pytest.mark.parametrize("explicit_source,expected_server", [(None, "semantic"), ("math", "math")])
+async def test_seeded_aggregation_keeps_collected_and_regraded_answers_together(
+    tmp_path, verifier, monkeypatch, explicit_source, expected_server
+):
     import nemo_gym.eval.rollout_reverification as reverify
 
     masked = verify_transport_masked() | {"_ng_environment_server": "semantic_env", "task_source": "math"}
+    scored = ident(1, reward=1.0, response=ANSWER, _ng_environment_server="semantic_env", task_source="math")
     task = {"task_id": {"taskset": "qb", "task_id": "one"}, "task_input": {"task_data": {"task_source": "math"}}}
-    output = _run(tmp_path, [masked], task_fields=task)
+    if explicit_source:
+        task["task_source"] = explicit_source
+    output = _run(tmp_path, [masked, scored], task_fields=task)
     client = reverify.setup_server_client()
     client.global_config_dict.update(
         {
@@ -635,20 +641,29 @@ async def test_seeded_aggregation_uses_the_resource_that_regraded_the_saved_answ
             },
         }
     )
+    verifier["grade"] = lambda row: row | {"reward": 0.0}
     assert await rejudge_saved_judge_failures({"output_jsonl_fpath": str(output)}, output) == 1
-    assert verifier["posted"] == [("semantic", "/verify")]
+    assert verifier["posted"] == [(expected_server, "/verify")]
     seeded = tmp_path / "seeded.jsonl"
     reverify._seed_output_with_successes(output, seeded)
     results, rows = reverify._load_reverified_results(seeded)
     assert results[0]["_ng_rejudged_failure_observations"]["task_source"] == "math"
+    assert results[0]["task_source"] == expected_server
+    assert results[1].get("task_source") == explicit_source
+    assert _selected(output)[0][logical_rollout_id(scored)]["task_source"] == "math"
 
-    async def aggregate(*, server_name, url_path, **kwargs):
+    async def aggregate(*, server_name, url_path, json, **kwargs):
         verifier["posted"].append((server_name, url_path))
-        return MagicMock(verified={"agent_metrics": {}, "key_metrics": {}})
+        rewards = [row["reward"] for row in json.model_dump()["verify_responses"]]
+        assert sorted(rewards) == [0.0, 1.0]
+        return MagicMock(verified={"agent_metrics": {"mean": sum(rewards) / len(rewards)}, "key_metrics": {}})
 
     client.post = aggregate
+    exported = []
+    monkeypatch.setattr(reverify, "export_metrics", exported.append)
     await reverify._call_aggregate_metrics(results, rows, seeded)
-    assert verifier["posted"][-1] == ("semantic", "/aggregate_metrics")
+    assert verifier["posted"][1:] == [(expected_server, "/aggregate_metrics")]
+    assert exported[0]["agent/mean"] == 0.5
 
 
 @pytest.mark.parametrize("alternate_mode", ["stateless", "unsupported"])

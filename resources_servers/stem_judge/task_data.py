@@ -28,6 +28,7 @@ Other row fields (dataset labels, ids) are allowed and carried into the verify r
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import Any, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
@@ -51,6 +52,33 @@ class RubricCriterion(BaseModel):
 def is_saved_judge_failure(fields: dict) -> bool:
     # The collector can replace the producer's routing class and omit its placeholder reward.
     return "judge_failed" in (fields.get("_ng_failure_class"), fields.get("_ng_failure_legacy_class"))
+
+
+def _grading_fields(row: dict) -> Iterator[tuple[str, dict]]:
+    """Extract only grading inputs, preserving unrelated fields in their original containers."""
+    # Collection and dataset preparation unwrap one task_data level before STEM runs.
+    # A flat file replay can still have every level. Process each with the same conflict checks.
+    parents = []
+    current = row
+    seen = set()
+    task_keys = TaskData.model_fields.keys() | {"verifier_metadata", "instance_config"}
+    while isinstance(source := current.get("task_data"), dict):
+        if id(source) in seen:
+            raise ValueError("Circular task_data")
+        seen.add(id(source))
+        parents.append(current)
+        current["task_data"] = dict(source)
+        current = current["task_data"]
+        yield "task_data", {key: current.pop(key) for key in source if key in task_keys}
+    for parent in reversed(parents):
+        if not parent["task_data"]:
+            del parent["task_data"]
+    # A task_data layer may itself have supplied the verifier metadata.
+    if isinstance(row.get("verifier_metadata"), dict):
+        metadata = dict(row.pop("verifier_metadata"))
+        yield "verifier_metadata", {key: metadata.pop(key) for key in TaskData.model_fields if key in metadata}
+        if metadata:
+            row["verifier_metadata"] = metadata
 
 
 class TaskData(BaseModel):
@@ -109,16 +137,7 @@ class TaskData(BaseModel):
         original_reference = (
             _reference_from_fields(row.get("expected_answer"), row.get("metadata")) if saved_result else None
         )
-        for container in ("task_data", "verifier_metadata"):
-            nested = row.get(container)
-            if not isinstance(nested, dict):
-                continue
-            fields = {
-                k: v
-                for k, v in nested.items()
-                if k in TaskData.model_fields
-                or (container == "task_data" and k in ("verifier_metadata", "instance_config"))
-            }
+        for container, fields in _grading_fields(row):
             for key, field in fields.items():
                 if key in row and row[key] != field:
                     if (
@@ -149,9 +168,6 @@ class TaskData(BaseModel):
                         continue
                     raise ValueError(f"Conflicting task field {key!r} inside and outside {container}")
                 row[key] = field
-            row.pop(container)
-            if remaining := {k: v for k, v in nested.items() if k not in fields}:
-                row[container] = remaining
         # A failed judge call serialized its request before the renderer could write its
         # effective reference on the response. A scalar metadata fallback is still evidence
         # of what the old grader saw, even when the top-level expected_answer was null.
