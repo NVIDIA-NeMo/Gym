@@ -132,6 +132,9 @@ def test_sources_paths_counts_and_pooling_semantics_survive_reports(tmp_path):
     assert "### Candidate pooled sources" in markdown
     assert "| Repeats | 5 | 7 |" in markdown
     assert "recomputed from all concatenated repeat observations" in markdown
+    notes = result.comparisons[0].notes
+    assert any(note.startswith("Baseline: Pooled 2 independent sources") for note in notes)
+    assert any(note.startswith("Candidate: Pooled 3 independent sources") for note in notes)
     assert summary_lines(result, []) == (
         *(f"Baseline:  {aggregate_metrics_path_for(Path(path))}" for path in config.baseline_rollouts_jsonl_fpaths),
         *(
@@ -139,6 +142,7 @@ def test_sources_paths_counts_and_pooling_semantics_survive_reports(tmp_path):
             for path in config.pooled_candidate_rollouts_jsonl_fpaths
         ),
         "Agents compared: agent",
+        *(f"Note (agent): {note}" for note in notes),
         "Per-task changes: 1 of 1 common tasks moved",
     )
     for run_path in [*config.baseline_rollouts_jsonl_fpaths, *config.pooled_candidate_rollouts_jsonl_fpaths]:
@@ -183,6 +187,9 @@ def test_default_agents_must_be_common_to_every_constituent(tmp_path):
     )
     assert [comparison.baseline_agent for comparison in result.comparisons] == ["agent"]
     assert result.skipped_agents == {"baseline": ["first_only"], "candidate[0]": ["candidate_only"]}
+    warnings = [line for line in summary_lines(result, []) if line.startswith("Warning: ")]
+    assert warnings == [f"Warning: {warning}" for warning in result.warnings]
+    assert len(warnings) == 2
 
 
 def test_per_source_agent_choices_and_aggregate_overrides_are_honored(tmp_path):
@@ -211,6 +218,8 @@ def test_per_source_agent_choices_and_aggregate_overrides_are_honored(tmp_path):
     assert row.candidates[0].value == pytest.approx(0.65)
     assert result.comparisons[0].baseline_agent == "base_a, base_b"
     assert result.comparisons[0].candidate_agents == ["cand_a, cand_b"]
+    label = "Note (candidate agent 'cand_a, cand_b', baseline agent 'base_a, base_b')"
+    assert f"{label}: {result.comparisons[0].notes[0]}" in summary_lines(result, [])
     assert [source.selected_agents for source in result.baseline.sources] == [["base_a"], ["base_b"]]
     assert [source.selected_agents for source in result.candidates[0].sources] == [["cand_a"], ["cand_b"]]
     assert [str(source.aggregate_metrics_fpath) for source in result.baseline.sources] == baseline_overrides
