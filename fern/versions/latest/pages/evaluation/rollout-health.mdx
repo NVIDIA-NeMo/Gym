@@ -270,12 +270,35 @@ Health verification writes two files without changing the selected rollout JSONL
 ### `quality_summary.json`
 
 The summary contains run-level verdict counts, findings, check coverage, raw artifact statistics, and per-task counts and flags.
+A full report records the **health check version** in `run.provenance.health_check.version`. This `major.minor`
+string starts at `"1.0"` and is independent of the Gym release. The adjacent `gym_commit` identifies the Gym
+installation that ran the checks and is `null` when the commit is unknown. A recheck updates both fields and
+leaves the collection commit in `rollouts_provenance.json` unchanged.
+
+Compare the two components as integers so that `1.10` follows `1.9`. For example, to apply a fix introduced in
+`1.2`, use a Gym installation containing that fix and run `gym eval health-check RUN_DIR` on earlier or unversioned
+reports. Skip disabled reports and recheck provisional reports once collection finishes. Neither records a version.
+Use the same ignored checks and capture directory when comparing reports.
+
+When changing the checks, increment the minor version for fixes, additional checks, or new statistics. Increment
+the major version and reset the minor to zero for incompatible changes to check IDs, verdict meanings, or required
+evidence. CI requires a higher `HEALTH_CHECK_VERSION` for Python changes under `nemo_gym/rollouts/health/` or to
+`nemo_gym/rollouts/rollout_health.py`. For a refactor that preserves results, a maintainer can apply the
+`health-version-skip` PR label to keep the current version. A decrease or malformed version always fails.
+
+CI watches only those paths. A change elsewhere can also change a verdict, for example a change to the trajectory
+schema the checks read. Increment the version by hand in that case. The `health-version-skip` label applies to the
+whole PR, so check after each push that it still holds.
+
 This abridged example omits the other check-coverage entries and zero-valued issue entries:
 
 ```json
 {
   "run": {
     "ignored_checks": [],
+    "provenance": {
+      "health_check": {"version": "1.0", "gym_commit": null}
+    },
     "rollouts": ["rollouts.jsonl"],
     "artifacts": {
       "records": 100,
