@@ -9,11 +9,14 @@ target the row takes the one-line description and template cutoff the paper's ce
 structure's path and sha256 from the evaluation target tables, and the published best-of-5 scores of the Nucleo CASP
 fleet and of Nucleo post-CASP from `evals/paper_results/per_target.tsv`.
 
-    python environments/nucleo/prepare_tasks.py --nucleo /path/to/nucleo
+    python benchmarks/nucleo/prepare_tasks.py --nucleo /path/to/nucleo
 
 The checkout must be at PINNED_COMMIT, the commit that the images, the staged inputs and the references are pinned
 to (`--allow-other-commit` skips that check, for reading a newer checkout while updating the pin). Every reference
 file is read and checked against its sha256. The output is deterministic: rows sorted by task id, no timestamps.
+
+The script lives here, not beside tasks.jsonl, because every file of a parameterized task folder that is not a
+dataset-level file is copied into each rendered task.
 """
 
 import argparse
@@ -34,7 +37,7 @@ PAPER_PER_TARGET_TSV = "evals/paper_results/per_target.tsv"
 FLEET_MODEL = "nucleo_casp_fleet"
 POSTCASP_MODEL = "nucleo_post_casp"
 
-DEFAULT_OUTPUT = Path(__file__).resolve().parent / "tasks.jsonl"
+DEFAULT_OUTPUT = Path(__file__).resolve().parents[2] / "environments" / "nucleo" / "tasks.jsonl"
 
 
 class PrepareError(ValueError):

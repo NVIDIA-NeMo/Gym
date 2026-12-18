@@ -3,28 +3,18 @@
 """Contract checks for the Nucleo benchmark's task table (tasks.jsonl) and the script that writes it."""
 
 import hashlib
-import importlib.util
 import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
+from benchmarks.nucleo import prepare_tasks
 from nemo_gym.data.tasks.harbor.parameterized import read_rows
 from nemo_gym.data.tasks.harbor.task_data import TaskDataError, load_task_data_schema
 
 
 NUCLEO_DIR = Path(__file__).resolve().parents[3] / "environments" / "nucleo"
-
-
-def _load_prepare_tasks():
-    spec = importlib.util.spec_from_file_location("nucleo_prepare_tasks", NUCLEO_DIR / "prepare_tasks.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-prepare_tasks = _load_prepare_tasks()
 
 
 # --- the committed table -------------------------------------------------------------------------------------------
