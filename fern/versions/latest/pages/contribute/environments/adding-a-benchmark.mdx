@@ -169,11 +169,15 @@ gym dataset taskset "$FOLDER" --from-manifest environments/wordle/manifest.yaml 
 gym dataset taskset "$FOLDER"
 ```
 
-Review the generated labels. Keep the catalog name and kind for an equivalent conversion. The catalog name
-can include segments such as `swebench/verified`. Use a single folder for the Harbor entry. For a one-part
-name, match the folder to the name. Keep Harbor package names in `org/name` form. Gym uses the catalog name
-for routing, output paths and `_ng_taskset`. An explicit `[gym].name` labels the dataset in `task_source`.
-Use `--name` only when defining a distinct taskset. While both formats are supported, `gym list` shows one entry.
+Review the generated labels. **Keep the catalog name and kind for an equivalent conversion.** For example,
+Wordle's training config uses `taskset: wordle:train`. The `:train` label identifies the split for that run,
+so keep `name: wordle` in `taskset.yaml`. While both formats are supported, `gym list` shows one entry.
+Use `--name` only when defining a distinct taskset.
+
+A catalog name can include segments such as `swebench/verified`. Use a single folder for the Harbor entry.
+For a one-part name, match the folder to the name. NeMo Gym uses the catalog name for routing, output paths
+and `_ng_taskset` in Harbor runs. An explicit `[gym].name` labels the dataset in `task_source`.
+Keep Harbor package names in `org/name` form.
 
 **Use the Harbor task name as the task ID.** For a taskset with `taskset.yaml`, the results
 use `[task].name` from `task.toml`. For example, the task in `fix-git/` has ID `terminal-bench/fix-git`.
