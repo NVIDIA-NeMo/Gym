@@ -21,7 +21,7 @@ image is its tool surface, and `tests/` is the verifier.
 | | |
 | --- | --- |
 | Source | `https://github.com/RNA-Structure-AI-HHMI/nucleo`, v1.0.4 |
-| Pin | commit `c48a9cb3f3f8977841b53160efa7352deb462c3e` (`PINNED_COMMIT` in `benchmarks/nucleo/prepare_tasks.py`, `NUCLEO_COMMIT` in both Dockerfiles) |
+| Pin | commit `c48a9cb3f3f8977841b53160efa7352deb462c3e` (`PINNED_COMMIT` in `benchmarks/nucleo_prepare/prepare_tasks.py`, `NUCLEO_COMMIT` in both Dockerfiles) |
 | License | Apache-2.0. Nucleo carries its own notices for the Protenix code it derives from; nothing of Nucleo is copied into this repository, both images fetch it at build time |
 | Tasks | 32 of the paper's 60 evaluation targets: the 27 external targets and the 5 internal targets whose reference structures ship. The other 28 cannot be scored, so they are not here |
 | Adapted text | `instruction.template.md` adapts `agentic/benchmark/harness/prompt_template.md` of Nucleo (Apache-2.0, Stanford University and Howard Hughes Medical Institute) at the pinned commit |
@@ -152,7 +152,7 @@ gym eval run environments/nucleo --agent <harness> --sandbox docker --model-type
 To regenerate `tasks.jsonl` and the per-task verifier tables of `dataset.toml` from a checkout of the pinned commit:
 
 ```bash
-python benchmarks/nucleo/prepare_tasks.py --nucleo /path/to/nucleo
+python benchmarks/nucleo_prepare/prepare_tasks.py --nucleo /path/to/nucleo
 ```
 
 ## Targets

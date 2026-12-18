@@ -23,7 +23,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from benchmarks.nucleo.prepare_tasks import PINNED_COMMIT
+from benchmarks.nucleo_prepare.prepare_tasks import PINNED_COMMIT
 from tests.unit_tests.benchmarks.nucleo_dockerfile import env_values, parse_dockerfile, run_containing, runs
 
 

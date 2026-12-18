@@ -12,7 +12,7 @@ import pytest
 import yaml
 from omegaconf import OmegaConf
 
-from benchmarks.nucleo import prepare_tasks
+from benchmarks.nucleo_prepare import prepare_tasks
 from nemo_gym.data.tasks.harbor.parameterized import read_rows
 from nemo_gym.data.tasks.harbor.task_data import TaskDataError, load_task_data_schema
 

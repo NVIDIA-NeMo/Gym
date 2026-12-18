@@ -14,7 +14,7 @@
 FROM ubuntu:22.04
 
 # The Nucleo commit (v1.0.4) that the references and the task table are pinned to. Keep it equal to PINNED_COMMIT in
-# benchmarks/nucleo/prepare_tasks.py and to the one in environment/Dockerfile.
+# benchmarks/nucleo_prepare/prepare_tasks.py and to the one in environment/Dockerfile.
 ARG NUCLEO_COMMIT=c48a9cb3f3f8977841b53160efa7352deb462c3e
 ARG MINIFORGE_VERSION=24.11.3-0
 

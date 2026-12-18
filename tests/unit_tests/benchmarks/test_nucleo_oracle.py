@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from benchmarks.nucleo.prepare_tasks import PINNED_COMMIT
+from benchmarks.nucleo_prepare.prepare_tasks import PINNED_COMMIT
 from nemo_gym.data.tasks.harbor.parameterized import read_rows, render_template_folder
 
 
