@@ -122,8 +122,11 @@ When an agent has repeated attempts and all its measured rewards are 0 or 1, its
 `agent_metrics` also includes `pass@1/accuracy` through `pass@k/accuracy`.
 Each value is the estimated percentage of tasks solved at least once in that many
 attempts, with equal weight for each task that has enough measured attempts.
-Masked attempts do not count. The same metrics are available in the agent-level
-output from `gym eval profile`.
+Each `pass@{k}/accuracy/eligible_tasks` value counts the tasks with at least `k`
+measured attempts. Masked attempts do not count. For example, if one task succeeds
+on its only attempt and another fails twice, pass@1 is 50% across two tasks and
+pass@2 is 0% across just the second task. The same metrics are available in the
+agent-level output from `gym eval profile`.
 
 A single run is a point estimate. Collecting repeats (`--num-repeats`) lets you separate a real score difference from sampling noise, and NeMo Gym reports that variability at three levels.
 

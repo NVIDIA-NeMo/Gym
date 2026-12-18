@@ -23,10 +23,12 @@ import pandas as pd
 import pytest
 
 from nemo_gym.config.global_config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME
+from nemo_gym.metrics.metrics_config import is_primary_metric
 from nemo_gym.metrics.reward_profile import (
     RewardProfiler,
     compute_aggregate_metrics,
     coverage_by_agent,
+    highest_k_metrics,
     select_measured,
 )
 
@@ -65,9 +67,23 @@ class TestRewardProfile:
 
         assert metrics["mean/reward"] == pytest.approx(0.5)
         assert metrics["pass@1/accuracy"] == pytest.approx(100 * (1 + 1 / 3 + 0 + 1) / 4)
+        assert metrics["pass@1/accuracy/eligible_tasks"] == 4
         assert metrics["pass@2/accuracy"] == pytest.approx(100 * (1 + 2 / 3 + 0) / 3)
+        assert metrics["pass@2/accuracy/eligible_tasks"] == 3
         assert metrics["pass@3/accuracy"] == pytest.approx(100 * 2 / 3)
+        assert metrics["pass@3/accuracy/eligible_tasks"] == 3
         assert "pass@4/accuracy" not in metrics
+        assert "pass@4/accuracy/eligible_tasks" not in metrics
+        assert not is_primary_metric("pass@3/accuracy/eligible_tasks")
+        assert highest_k_metrics(metrics, "pass@{k}") == {"pass@3/accuracy": metrics["pass@3/accuracy"]}
+
+    def test_custom_pass_at_k_does_not_inherit_the_default_task_count(self) -> None:
+        results = [_result(0, 0), _result(1, 0, 0), _result(1, 1, 0)]
+        metrics = compute_aggregate_metrics(results, compute_metrics_fn=lambda tasks: {"pass@1/accuracy": 75.0})
+
+        assert metrics.agent_metrics["pass@1/accuracy"] == 75.0
+        assert "pass@1/accuracy/eligible_tasks" not in metrics.agent_metrics
+        assert metrics.agent_metrics["pass@2/accuracy/eligible_tasks"] == 1
 
     @pytest.mark.parametrize("last", [None, {"reward": 0.5}, {}])
     def test_default_pass_at_k_requires_repeated_binary_rewards(self, last: dict | None) -> None:
@@ -783,6 +799,8 @@ class TestRewardProfile:
         assert by_agent["agent_b"]["mean/reward"] == 0.0
         assert by_agent["agent_a"]["pass@2/accuracy"] == 100.0
         assert by_agent["agent_b"]["pass@2/accuracy"] == 0.0
+        assert by_agent["agent_a"]["pass@2/accuracy/eligible_tasks"] == 2
+        assert by_agent["agent_b"]["pass@2/accuracy/eligible_tasks"] == 2
 
     def test_profile_from_data_single_agent_rows_carry_no_agent_ref(self) -> None:
         """Without fan-out, output must stay byte-identical to before: plain per-task rows,

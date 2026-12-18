@@ -2054,7 +2054,9 @@ class TestVerify:
         metrics = await server.aggregate_metrics(AggregateMetricsRequest(verify_responses=rows))
         assert metrics.agent_metrics["mean/reward"] == 0.5
         assert metrics.agent_metrics["pass@1/accuracy"] == 50.0
+        assert metrics.agent_metrics["pass@1/accuracy/eligible_tasks"] == 1
         assert metrics.agent_metrics["pass@2/accuracy"] == 100.0
+        assert metrics.agent_metrics["pass@2/accuracy/eligible_tasks"] == 1
 
 
 class TestOwnership:
