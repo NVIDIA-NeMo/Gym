@@ -1,0 +1,49 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+schema_version = "1.4"
+
+# The agent's five-model bundle, copied out of its sandbox for the separate verifier (see [verifier] below). A run
+# that never creates it is not masked: the verifier finds no bundle and scores 0.
+artifacts = ["/workspace/run/bundle"]
+
+[task]
+name = "nemo-gym/nucleo"
+version = "0.1.0"
+description = "Predict an RNA structure with Nucleo and Agentic Folding and ship five models"
+authors = []
+keywords = ["rna", "structure-prediction", "nucleo", "agentic-folding"]
+
+[metadata]
+difficulty = "hard"
+category = "science"
+tags = ["rna", "structure-prediction", "gpu"]
+
+[agent]
+# The upstream benchmark's cells ran one target in well under this; the instruction tells the agent the budget.
+timeout_sec = 14400.0
+
+[environment]
+# environment/Dockerfile builds the agent image (Nucleo, its conda environments, the weights, the staged inputs).
+build_timeout_sec = 600.0
+workdir = "/workspace"
+cpus = 8
+memory_mb = 65536
+storage_mb = 102400
+# One GPU of compute capability below 10 (the image carries the `nucleo` environment only, not `nucleo_bw`).
+# Only the first type is sent, and only when the server sets `request_gpu_type: true`.
+gpus = 1
+gpu_types = ["H100", "H200", "A100"]
+mcp_servers = []
+
+[verifier]
+timeout_sec = 1800.0
+# The scorer and the reference structures live in the verifier's own image (tests/Dockerfile), never in the agent's
+# sandbox. Only a separately run test.sh can report "could not grade" (exit 75), which masks the sample.
+environment_mode = "separate"
+
+[verifier.environment]
+cpus = 4
+memory_mb = 16384
+storage_mb = 20480
+workdir = "/workspace"
