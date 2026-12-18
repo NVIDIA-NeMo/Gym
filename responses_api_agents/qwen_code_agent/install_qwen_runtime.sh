@@ -2,6 +2,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
 # Install a private Node.js plus the pinned Qwen Code package into a runtime directory inside the task sandbox, or
 # reuse one that already reports the pinned version. The task's own Node, npm and PATH are untouched: Qwen Code runs
 # as RUNTIME/bin/node RUNTIME/lib/node_modules/@qwen-code/qwen-code/cli-entry.js. The agent server uploads the
