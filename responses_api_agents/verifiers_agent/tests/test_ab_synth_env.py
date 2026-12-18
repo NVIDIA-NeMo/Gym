@@ -165,6 +165,10 @@ class HeadlineTest(unittest.TestCase):
 
         self.assertEqual(env.replay(info, [PROMOTE]), 1.0)
 
+    def test_replay_reaches_only_the_services_the_agent_reaches(self):
+        self.assertEqual(env.replay(SINGLE_DAY, [PROMOTE]), 1.0)
+        self.assertEqual(env.replay({**SINGLE_DAY, "requester_services": ["hubspot"]}, [PROMOTE]), 0.0)
+
 
 PROMPT = [{"role": "user", "content": "Promote contact 101."}]
 SINGLE_DAY = {"initial_state": INITIAL_STATE, "assertions": [PROMOTED]}
@@ -228,6 +232,35 @@ class LoadEnvironmentTest(unittest.TestCase):
             self.assertFalse(asyncio.run(vf_env.max_turns_reached(state)))
             end_turn(state, "two")
             self.assertTrue(asyncio.run(vf_env.max_turns_reached(state)))
+
+    def test_default_turn_limit_matches_the_benchmark(self):
+        import inspect
+
+        import automationbench_env as bench
+
+        vf_env, _ = load(SINGLE_DAY)
+        self.assertEqual(vf_env.max_turns, inspect.signature(bench.load_environment).parameters["max_turns"].default)
+        self.assertEqual(vf_env.max_turns, 50)
+
+    def test_count_metrics_split_guardrails_and_objectives_like_the_benchmark(self):
+        import automationbench_env as bench
+
+        initial = copy.deepcopy(INITIAL_STATE)
+        initial["hubspot"]["contacts"].append({"id": "202", "lifecyclestage": "lead"})
+        keep_202 = {**PROMOTED, "contact_id": "202", "value": "lead"}  # true at the start, so a guardrail
+        promote_1010 = {**PROMOTED, "contact_id": "1010"}
+        info = {**SINGLE_DAY, "initial_state": initial, "assertions": [PROMOTED, keep_202, promote_1010]}
+        names = ("guardrails_violated", "guardrails_total", "objectives_passed", "objectives_total")
+        touch_202 = {**PROMOTE, "url": CONTACTS + "202"}
+        for calls, counts, reward in (([PROMOTE], (0, 1, 1, 2), 0.5), ([PROMOTE, touch_202], (1, 1, 1, 2), 0.0)):
+            vf_env, state = load(info)
+            for call in calls:
+                state["clock"].fetch(**call)
+            # The count metrics may run before reward and must not change it.
+            self.assertEqual(tuple(getattr(env, n)(state) for n in names), counts)
+            self.assertEqual(env.reward(state), reward)
+            self.assertEqual(tuple(getattr(bench, n)(state) for n in names), counts)
+        self.assertEqual([f.__name__ for f in vf_env.rubric.funcs[1:5]], list(names))
 
     def test_a_bad_per_row_setting_refuses_the_row(self):
         for row in ({"max_turns": 0}, {"max_turns": True}, {"max_turns": "50"}, {"unavailable_call_break": "yes"}):
