@@ -1623,6 +1623,9 @@ def test_the_worker_is_sent_the_model_the_limits_and_the_tools_of_the_run(worker
             "cookies": {"sid": "granted"},
         },
         "mcp_servers": {"docs": {"url": "http://docs.internal/mcp", "transport": "streamable-http"}},
+        # No task context was left in this sandbox, and the task row carries no metadata.
+        "task_context": None,
+        "task_metadata": None,
         # The worker's own trace goes where this server copies it from.
         "artifacts_dir": "/tmp/nemo-gym-nooa/x/artifacts",
         "trace_jsonl": True,

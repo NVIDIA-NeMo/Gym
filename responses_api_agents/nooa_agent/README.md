@@ -204,19 +204,33 @@ grants, under the same naming rules:
   which takes `streamable-http` only, sets it to `[streamable-http]`;
 - every task server is required: one that does not connect or start fails the rollout;
 - a server the environment server also granted keeps its grant;
-- `skills_dir` is named at the end of the task text ("Task skills are in ... Read the relevant SKILL.md files."),
-  as `mini_swe_agent` does. NOOA has no loader for `SKILL.md` folders.
+- `skills_dir`, and anything else the file holds, is not read here. The whole object goes to NOOA's worker as
+  `task_context`; see [Task information](#task-information).
 
-A declaration NOOA cannot be given refuses the seed with HTTP 422: no name, a name that cannot be an attribute or
-that two servers would share, no address or command, an unknown transport or one that is not in
-`task_mcp_transports`, a `skills_dir` that is not an absolute
-path. A file that cannot be read fails the seed, rather than run the task without its tools. Embedded mode does
+A server declaration NOOA cannot be given refuses the seed with HTTP 422: no name, a name that cannot be an
+attribute or that two servers would share, no address or command, an unknown transport or one that is not in
+`task_mcp_transports`. A file that cannot be read fails the seed, rather than run the task without its tools. Embedded mode does
 not declare the capability: there NOOA runs in this server's process, and a task's command would run on this
 host.
 
 This needs a NOOA with labs-OO-Agents#774 in the sandbox: before it, NOOA's worker takes servers given by address
 only, and Atom takes `streamable-http` only. With an older NOOA such a task fails at the start of the rollout
 with the worker's refusal.
+
+## Task information
+
+Two things about a task reach NOOA's worker whole and unread, so that a new use of them needs a change in NOOA
+only:
+
+- `task_context`: what the environment server left about the task in the sandbox, the object in
+  `/tmp/.nemo-gym/task.json`. A `harbor` environment server writes the task's `mcp_servers` and `skills_dir`
+  there. Sandboxed mode with a lent sandbox only.
+- `task_metadata`: the task row's own `metadata`.
+
+This agent checks only that the file can be read and holds a JSON object. What a field means for the agent, and
+whether its value is usable, is the worker's to decide: it refuses what it cannot honour at the start of the
+rollout. The one part read here is `mcp_servers`, because the task's servers are merged with the servers the
+environment server granted, which only Gym knows.
 
 ## What Gym gets back
 

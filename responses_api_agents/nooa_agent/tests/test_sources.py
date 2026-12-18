@@ -414,18 +414,17 @@ def test_a_tasks_servers_join_the_grants_in_the_workers_format():
         ],
         "skills_dir": "/app/skills",
     }
-    servers, skills_dir = task_tool_context(granted, context)
+    servers = task_tool_context(granted, context)
     assert servers == {
         "issue-tracker": {"url": "http://gym/mcp", "transport": "streamable-http", "headers": {}, "required": True},
         "docs": {"url": "http://docs:8000/sse", "transport": "sse", "required": True},
         "playwright": {"command": "npx", "args": ["@playwright/mcp", "--headless"], "required": True},
         "search": {"url": "https://search.internal/mcp", "transport": "streamable-http", "required": True},
     }
-    assert skills_dir == "/app/skills"
     # The grants a caller passed in are not changed in place.
     assert granted["issue-tracker"]["required"] is False
     # Nothing declared changes nothing.
-    assert task_tool_context(granted, {}) == (granted, None)
+    assert task_tool_context(granted, {}) == granted
 
 
 @pytest.mark.parametrize(
@@ -444,8 +443,6 @@ def test_a_tasks_servers_join_the_grants_in_the_workers_format():
         ({"mcp_servers": [{"name": "docs", "transport": "sse"}]}, "names no http"),
         ({"mcp_servers": [{"name": "docs", "transport": "sse", "url": "file:///etc/passwd"}]}, "names no http"),
         ({"mcp_servers": [{"name": "docs", "transport": "carrier-pigeon", "url": "http://x"}]}, "unknown transport"),
-        ({"skills_dir": "skills"}, "absolute path"),
-        ({"skills_dir": 3}, "absolute path"),
     ],
 )
 def test_a_declaration_nooa_cannot_be_given_refuses_the_seed(context, message):
@@ -468,7 +465,7 @@ def test_a_transport_the_worker_is_not_declared_to_accept_refuses_the_seed(trans
         task_tool_context({}, {"mcp_servers": [_TASK_SERVERS[transport]]}, transports=("streamable-http",))
     assert refused.value.status_code == 422
     # A run that declares the transport is not refused.
-    servers, _ = task_tool_context({}, {"mcp_servers": [_TASK_SERVERS[transport]]}, transports=(transport,))
+    servers = task_tool_context({}, {"mcp_servers": [_TASK_SERVERS[transport]]}, transports=(transport,))
     assert list(servers) == [_TASK_SERVERS[transport]["name"]]
 
 
@@ -482,14 +479,35 @@ def test_the_default_transports_are_the_ones_the_installed_worker_accepts(transp
     atom = pytest.importorskip("nooa_atom.gym")
     default = NOOAAgentConfig.model_fields["task_mcp_transports"].default
     assert default == ("streamable-http", "sse", "stdio")
-    servers, _ = task_tool_context({}, {"mcp_servers": [_TASK_SERVERS[transport]]}, transports=default)
+    servers = task_tool_context({}, {"mcp_servers": [_TASK_SERVERS[transport]]}, transports=default)
     assert list(atom._parse_mcp_grants(servers)) == [_TASK_SERVERS[transport]["name"]]
 
 
-def test_the_task_text_names_the_tasks_skills_folder():
-    assert app_module._with_skills("Fix the bug.", None) == "Fix the bug."
-    text = app_module._with_skills("Fix the bug.", "/app/skills")
-    assert text.startswith("Fix the bug.") and "/app/skills" in text and "SKILL.md" in text
+def test_task_information_goes_to_the_worker_whole_and_unread():
+    """What the environment server left about the task, and the task row's metadata, reach NOOA's worker as
+    they are. This agent reads the MCP servers only, to merge them with Gym's grants; a field it does not
+    know, or a value it would not understand, is not its to judge, so a new task field needs no change here."""
+    from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
+    from responses_api_agents.nooa_agent.app import NOOASession
+    from responses_api_agents.nooa_agent.tests.test_app import _seed_request
+
+    context = {"skills_dir": "relative/skills", "mcp_servers": [], "a_field_of_tomorrow": {"depth": [1, 2]}}
+    assert task_tool_context({}, context) == {}  # nothing in it refuses the seed
+    agent = NOOAAgent.model_construct(config=_config())
+    state = NOOASession(request=_seed_request(), workdir="/work", task_context=context)
+    body = NeMoGymResponseCreateParamsNonStreaming(input="Fix the bug.", metadata={"difficulty": "hard"})
+    payload = agent._payload(state, "Fix the bug.", "http://h:1/v1", body)
+    assert payload["task_context"] == context
+    assert payload["task_metadata"] == {"difficulty": "hard"}
+    assert payload["task"] == "Fix the bug."  # nothing about the task's skills is written into the text
+    # A task that brings neither sends neither.
+    bare = agent._payload(
+        NOOASession(request=_seed_request(), workdir="/work"),
+        "t",
+        "http://h:1/v1",
+        NeMoGymResponseCreateParamsNonStreaming(input="t"),
+    )
+    assert bare["task_context"] is None and bare["task_metadata"] is None
 
 
 def test_only_the_sandboxed_mode_takes_a_tasks_own_tools():

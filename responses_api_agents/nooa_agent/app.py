@@ -301,8 +301,10 @@ class NOOASession(AgentSessionState):
     # MCP servers granted to the rollout, in the worker's format: name -> definition.
     mcp_servers: dict[str, dict[str, Any]] = field(default_factory=dict)
     runtime_python: str | None = None
-    # The folder of skills a Harbor task brings, as the task declares it; named in the task text.
-    skills_dir: str | None = None
+    # What the environment server left about the task in the sandbox (a Harbor server: the task's MCP
+    # servers and skills folder), as it was read. Handed to NOOA's worker whole: what a field means for
+    # the agent is NOOA's to decide, so a new field needs no change here.
+    task_context: dict[str, Any] | None = None
     # Sandbox folders of the configured agent sources that the worker imports from.
     import_paths: list[str] = field(default_factory=list)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -523,15 +525,18 @@ def task_tool_context(
     context: dict[str, Any],
     *,
     transports: tuple[str, ...] = _TASK_MCP_TRANSPORTS,
-) -> tuple[dict[str, dict[str, Any]], str | None]:
-    """The MCP servers the worker connects (the episode's grants, then the task's own) and the task's skills folder.
+) -> dict[str, dict[str, Any]]:
+    """The MCP servers the worker connects: the episode's grants, then the task's own.
 
     A task server is required: the task declares it for its tools. One the environment server also granted
     keeps the grant, under the same name. A declaration NOOA cannot be given refuses the seed: no name, a name
     that cannot be an attribute or that two servers would share, no address or command, a transport that is not
-    one of ``transports`` (what the NOOA worker of this run accepts), or a skills folder that is not an absolute
-    path. The worker would otherwise refuse the declaration itself, after the sandbox is taken and before the
-    first model request, and the rollout would end as an agent failure instead of a refused task.
+    one of ``transports`` (what the NOOA worker of this run accepts). The worker would otherwise refuse the
+    declaration itself, after the sandbox is taken and before the first model request, and the rollout would end
+    as an agent failure instead of a refused task.
+
+    Only the servers are read here, because they are merged with the environment server's grants, which only
+    Gym knows. Everything else in the task's context goes to the worker as it is (``task_context``).
     """
     servers = dict(granted)
     attributes = {name.replace("-", "_"): name for name in servers}
@@ -576,17 +581,7 @@ def task_tool_context(
             servers[name] = {"url": url, "transport": transport, "required": True}
         else:
             raise AgentSeedRejectedError(f"The task's MCP server {name!r} has an unknown transport")
-    skills_dir = context.get("skills_dir")
-    if skills_dir is not None and not (isinstance(skills_dir, str) and skills_dir.startswith("/")):
-        raise AgentSeedRejectedError("The task's skills_dir is not an absolute path in the sandbox")
-    return servers, skills_dir or None
-
-
-def _with_skills(task: str, skills_dir: str | None) -> str:
-    """The task text, naming the folder of skills the task brings: NOOA has no loader for SKILL.md folders."""
-    if not skills_dir:
-        return task
-    return f"{task}\nTask skills are in {skills_dir}. Read the relevant SKILL.md files.\n"
+    return servers
 
 
 def _zero_usage() -> NeMoGymResponseUsage:
@@ -749,11 +744,11 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         )
         if not state.owns_sandbox:
             # A sandbox an environment server seeded may hold the task's own tool declarations.
-            state.mcp_servers, state.skills_dir = task_tool_context(
-                state.mcp_servers,
-                await read_task_context(sandbox),
-                transports=self.config.task_mcp_transports,
+            context = await read_task_context(sandbox)
+            state.mcp_servers = task_tool_context(
+                state.mcp_servers, context, transports=self.config.task_mcp_transports
             )
+            state.task_context = context or None
 
     async def _release(self, state: NOOASession) -> None:
         """Stop the harness if one ran, then stop an owned sandbox or disconnect a borrowed one."""
@@ -824,9 +819,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             if state.execution is None:
                 state.activation_key = key
                 state.task_media = media
-                state.execution = asyncio.create_task(
-                    self._execute(state, _with_skills(task, state.skills_dir), body, route)
-                )
+                state.execution = asyncio.create_task(self._execute(state, task, body, route))
             execution = state.execution
         return await asyncio.shield(execution)
 
@@ -944,6 +937,10 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             if state.tool_access
             else None,
             "mcp_servers": state.mcp_servers or None,
+            # Task information, whole and uninterpreted: what the environment server left in the sandbox, and
+            # the task row's own metadata. NOOA's worker decides what each field means for the agent.
+            "task_context": state.task_context,
+            "task_metadata": dict(body.metadata) if body.metadata else None,
         }
 
     async def _run_sandboxed(
