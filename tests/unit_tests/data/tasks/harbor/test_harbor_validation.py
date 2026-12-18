@@ -15,7 +15,8 @@ import nemo_gym.server_runtime.supervisor.server_supervisor
 from nemo_gym.data.tasks.harbor.prepare import build_run, prepare_target, resolve_agent
 from nemo_gym.data.tasks.harbor.validation_report import summarize_validation
 from nemo_gym.utils.path_utils import failures_path_for, materialized_path_for
-from tests.unit_tests.data.tasks.harbor.test_harbor_tasks import write_task
+from tests.helpers.harbor_taskset import write_taskset
+from tests.unit_tests.data.tasks.harbor.test_harbor_tasks import HELLO_TOML, write_task
 
 
 def result(task="a", *, index=0, repeat=0, **fields):
@@ -714,3 +715,75 @@ def test_validate_keeps_a_multi_step_task_whose_solutions_are_per_step(tmp_path,
     # Listed as unvalidated, as a single-turn task without solution/ is (the report's existing rule for them).
     assert "incomplete\tunvalidated (no solution/)" in out
     assert "per_step [repeat 0]\toracle solved\t1.0" in out and "mixed [repeat 0]\toracle solved\t1.0" in out
+
+
+def test_limited_run_keeps_folder_mapping_for_tasks_beyond_the_limit(tmp_path, oracle_collection):
+    folder = tmp_path / "ds"
+    write_task(folder / "a", toml=HELLO_TOML.replace('[task]\nname = "harbor/hello-world"', ""))
+    write_task(folder / "b")
+    oracle_collection.invoke("--limit", "1")
+    write_taskset(folder, name="ds", version="v1")
+    oracle_collection.invoke("--limit", "1")
+    assert [row["task_id"]["task_id"] for row in oracle_collection.dispatched] == ["a"]
+
+
+def test_interrupted_folder_run_keeps_the_same_ids_when_cataloged(tmp_path, oracle_collection):
+    folder = tmp_path / "ds"
+    write_task(folder / "a")
+    write_task(folder / "b", toml=HELLO_TOML.replace("hello-world", "second"))
+    oracle_collection.payload = lambda row: result(row["task_id"]["task_id"], index=row["_ng_task_index"])
+    oracle_collection.invoke()
+    output = tmp_path / "results/harbor/validation/ds"
+    rollouts = output / "rollouts.jsonl"
+    first, second = rollouts.read_bytes().splitlines(keepends=True)
+    rollouts.write_bytes(first + second[:10])
+
+    write_taskset(folder, name="ds", version="v1")
+    oracle_collection.invoke("--only-tasks", "harbor/hello-world,harbor/second")
+
+    assert [row["task_id"]["task_id"] for row in oracle_collection.dispatched] == ["a", "b", "b"]
+    assert rollouts.read_bytes().startswith(first)
+    rows = [json.loads(line) for line in rollouts.read_text().splitlines()]
+    assert [row["_ng_task_id"]["task_id"] for row in rows] == ["a", "b"]
+    config = yaml.safe_load((output / "run_config_harbor_oracle_agent.yaml").read_text())
+    server = config["environment_server_routes"]["ds"]
+    mapping = config[server]["environment_servers"]["harbor"]["tasksets"]["ds"]
+    assert set(mapping["tasks"]) == {"a", "b"}
+
+
+@pytest.fixture
+def eval_resume(tmp_path, monkeypatch, oracle_collection):
+    """Run a model evaluation through the real CLI and collector with simulated server responses."""
+    folder = tmp_path / "ds"
+    write_task(folder / "a")
+    write_task(folder / "b", toml=HELLO_TOML.replace("hello-world", "b"))
+    monkeypatch.setattr(global_config, "gethostbyname", lambda _: "192.0.2.20")
+    oracle_collection.payload = lambda row: result(row["task_id"]["task_id"], response={"metadata": {}})
+
+    def invoke():
+        monkeypatch.setattr(global_config, "_GLOBAL_CONFIG_DICT", None)
+        command = ["gym", "eval", "run", str(folder), "--agent", "hermes_agent", "--sandbox", "docker"]
+        command += [
+            "--model-type",
+            "vllm_model",
+            "+policy_model_name=test-model",
+            "+policy_base_url=http://localhost:1",
+        ]
+        command += ["+policy_api_key=none", "--only-tasks", "a", "--resume", "+disable_aggregation=true"]
+        monkeypatch.setattr(sys, "argv", command)
+        main_module.main()
+
+    return invoke
+
+
+def test_eval_resumes_cached_inputs_without_relabeling_results(tmp_path, oracle_collection, eval_resume):
+    folder = tmp_path / "ds"
+    eval_resume()
+    output = tmp_path / "results/harbor/ds/rollouts.jsonl"
+    saved = json.loads(output.read_text())
+    write_taskset(folder, name="ds", version="v1")
+    eval_resume()
+    assert len(oracle_collection.dispatched) == 1
+    assert json.loads(output.read_text()) == saved
+    summary = json.loads((output.parent / "rollouts_run_summary.json").read_text())
+    assert summary["dataset"]["digest"] == saved["_ng_dataset_digest"]

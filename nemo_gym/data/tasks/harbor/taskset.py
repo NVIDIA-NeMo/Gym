@@ -4,6 +4,7 @@
 
 import re
 import tomllib
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Annotated, Literal, Self
 
@@ -20,12 +21,24 @@ from nemo_gym.data.catalog import (
     NonEmptyString,
 )
 from nemo_gym.data.tasks.harbor.dataset_config import DATASET_FILE, TASKSET_FILE, TRAINING_SPLITS, read_dataset_config
+from nemo_gym.data.tasks.harbor.errors import HarborTaskError
 from nemo_gym.data.tasks.harbor.hub import HubRef
 from nemo_gym.data.tasks.harbor.parameterized import is_harbor_name, is_template_folder
-from nemo_gym.data.tasks.harbor.task import iter_task_folders
+from nemo_gym.data.tasks.harbor.task import TASK_FILE, iter_task_folders
 
 
 _SEGMENT = r"[a-zA-Z0-9][a-zA-Z0-9._-]*"
+
+
+def taskset_task_id(folder: Path, raw: Mapping[str, object]) -> str:
+    """Resolve a catalog task's ID from task.toml, following Harbor's folder fallback when [task] is absent."""
+    if "task" not in raw:
+        return folder.name
+    task = raw["task"]
+    name = task.get("name") if isinstance(task, dict) else None
+    if not isinstance(name, str) or not is_harbor_name(name):
+        raise HarborTaskError(f"{folder / TASK_FILE}: [task].name must be org/name")
+    return name
 
 
 class TasksetMetadata(CatalogMetadata):
@@ -44,6 +57,8 @@ class TasksetMetadata(CatalogMetadata):
     primary_metric: NonEmptyString | None = None
     data_access: Literal["public", "internal", "restricted"]
     intended_use: Literal["training", "evaluation", "both"]
+    # Maps a task folder's basename to its pre-conversion ID when that ID cannot be used as a folder name.
+    original_task_ids: dict[NonEmptyString, NonEmptyString] = Field(default_factory=dict)
     source_revision: str | None = Field(default=None, pattern=r"^([0-9a-f]{40}|sha256:[0-9a-f]{64})$")
 
     @model_validator(mode="after")

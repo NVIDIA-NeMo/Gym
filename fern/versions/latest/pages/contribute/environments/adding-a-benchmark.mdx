@@ -175,9 +175,15 @@ name, match the folder to the name. Keep Harbor package names in `org/name` form
 for routing, output paths and `_ng_taskset`. An explicit `[gym].name` labels the dataset in `task_source`.
 Use `--name` only when defining a distinct taskset. While both formats are supported, `gym list` shows one entry.
 
-**Preserve each Gym task ID.** Use the original ID as the task folder name or the template row's `task_id`.
-If an ID cannot be represented, document the reason and a one-to-one mapping in the README. Apply that
-mapping before comparing results. `gym eval compare` joins the IDs on the rows directly.
+**Use the Harbor task name as the task ID.** For a taskset with `taskset.yaml`, the results
+use `[task].name` from `task.toml`. For example, the task in `fix-git/` has ID `terminal-bench/fix-git`.
+Each name must be unique within the taskset. If `task.toml` has no `[task]` table, the folder name is the ID.
+
+When converting, keep the previous ID as the folder name or template row's `task_id` where possible.
+For a task you author, use that same value after the slash in `org/name`. Keep upstream names intact.
+If the previous ID cannot be a folder name, explain why in the README and map the folder to the previous
+ID in `taskset.yaml`, for example `original_task_ids: {hello: "suite/hello"}`. Apply this mapping before
+comparing scores on converted tasks.
 
 For a dataset without a previous manifest, start from
 [Terminal-Bench 2.1](https://github.com/NVIDIA-NeMo/Gym/blob/main/environments/harbor/terminal_bench_2_1/taskset.yaml).

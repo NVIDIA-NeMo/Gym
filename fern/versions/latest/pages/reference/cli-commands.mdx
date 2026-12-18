@@ -34,6 +34,7 @@ gym dataset rm                # delete a dataset from GitLab
 gym dataset migrate           # move a dataset from GitLab to HF
 gym dataset render            # generate a dataset preview (materialize prompts)
 gym dataset collate           # validate and collate a dataset
+gym dataset index <folder> --output FILE  # record a version or verify it with --check
 gym dataset taskset <folder> # check taskset.yaml or generate it with --from-manifest
 gym dataset init <name>       # scaffold a Harbor-format dataset (dataset.toml plus one task; --parameterized for a template)
 gym dataset publish --harbor <target> --output <dir>  # write a Gym-authored dataset as plain Harbor task folders
@@ -389,6 +390,13 @@ HuggingFace commands require an `HF_TOKEN` environment variable (or `huggingface
 `gym dataset taskset FOLDER` checks portable taskset metadata and source pins without downloading data.
 Use `--from-manifest FILE --version VERSION --data-access ACCESS --intended-use USE` to generate the file
 once. See [Add a Benchmark](/main/contribute/environments/adding-a-benchmark#contribute-a-taskset).
+
+For a taskset with `taskset.yaml`, results use the Harbor task name when available. For example, when
+running `gym eval run` or `gym dataset validate`, both `--only-tasks fix-git` and
+`--only-tasks terminal-bench/fix-git` select the Terminal-Bench 2.1 task whose ID is
+`terminal-bench/fix-git`. `--exclude-tasks` follows the same rule. Patterns containing `/` match
+the full ID. Other patterns match folder names, so `fix-*` still selects the same folders.
+A run that started with folder IDs keeps them on resume. Start a fresh run to switch to Harbor names.
 
 ### `gym dataset init`
 

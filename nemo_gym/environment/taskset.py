@@ -39,7 +39,9 @@ def create_taskset(
     except ValidationError as error:
         raise ValueError(f"Cannot create {TASKSET_FILE} from {source}: {error}") from error
     check_taskset_source(folder, manifest)
-    text = yaml.safe_dump(manifest.model_dump(mode="json", exclude_none=True), sort_keys=False, allow_unicode=True)
+    text = yaml.safe_dump(
+        manifest.model_dump(mode="json", exclude_none=True, exclude_defaults=True), sort_keys=False, allow_unicode=True
+    )
     with (folder / TASKSET_FILE).open("x", encoding="utf-8") as output:
         output.write(text)
     return manifest
