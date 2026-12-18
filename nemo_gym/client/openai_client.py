@@ -483,7 +483,8 @@ async def _read_chat_stream(response: ClientResponse) -> Dict[str, Any]:
                 payload = b"\n".join(line[5:].strip() for line in event.split(b"\n") if line.startswith(b"data:"))
                 if payload == b"[DONE]":
                     done = True
-                elif payload:
+                    break
+                if payload:
                     try:
                         chunk = orjson.loads(payload)
                     except orjson.JSONDecodeError as error:
@@ -491,10 +492,14 @@ async def _read_chat_stream(response: ClientResponse) -> Dict[str, Any]:
                     if not isinstance(chunk, dict):
                         raise ClientPayloadError("Chat completion stream sent an event that is not a JSON object")
                     _add_chat_chunk(completion, choices, chunk)
+            if done:
+                break  # [DONE] ends the reply: an endpoint that holds the body open after it is not waited for.
             if start:
                 del buffer[:start]
     finally:
-        response.close()  # A no-op after a full read; drops a half-read stream instead of pooling its connection.
+        # A no-op once the body has ended. A body still open, after [DONE] or a failure, drops its connection
+        # instead of returning it to the pool half-read.
+        response.close()
     if not done or not choices or any(c["fields"].get("finish_reason") is None for c in choices.values()):
         # aiohttp's error for a cut-off body, so the failure is recorded like a body cut off mid-read.
         raise ClientPayloadError("Chat completion stream ended before it finished")
@@ -508,7 +513,7 @@ async def _read_chat_stream(response: ClientResponse) -> Dict[str, Any]:
                 {
                     "id": c.get("id"),
                     "type": c["type"],
-                    "function": {"name": c.get("name"), "arguments": "".join(c["args"])},
+                    "function": {"name": "".join(c["name"]) or None, "arguments": "".join(c["args"])},
                 }
                 for _, c in sorted(choice["calls"].items())
             ]
@@ -530,10 +535,14 @@ def _add_chat_chunk(completion: Dict[str, Any], choices: Dict[int, Dict[str, Any
         for key, value in (part.get("delta") or {}).items():
             if key == "tool_calls":
                 for call in value or []:
-                    slot = choice["calls"].setdefault(call.get("index", 0), {"type": "function", "args": []})
+                    slot = choice["calls"].setdefault(
+                        call.get("index", 0), {"type": "function", "name": [], "args": []}
+                    )
                     function = call.get("function") or {}
-                    named = (("id", call.get("id")), ("type", call.get("type")), ("name", function.get("name")))
+                    named = (("id", call.get("id")), ("type", call.get("type")))
                     slot.update((k, v) for k, v in named if v)
+                    # The name, like the arguments, can arrive in pieces; the id and type are taken whole.
+                    slot["name"].append(function.get("name") or "")
                     slot["args"].append(function.get("arguments") or "")
             elif key != "role" and isinstance(value, str) and value:
                 choice["text"].setdefault(key, []).append(value)

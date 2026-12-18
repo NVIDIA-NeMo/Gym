@@ -2433,6 +2433,55 @@ class TestApp:
         assert dead.create_chat_completion.await_count == 2
         assert live.create_chat_completion.await_count == 1
 
+    async def test_a_failed_stream_moves_the_session_to_a_serving_endpoint(self, monkeypatch: MonkeyPatch) -> None:
+        """With stream_upstream, an error inside the engine's stream counts against its endpoint as a 5xx does
+        without streaming, and the interrupted call is not resent."""
+        from aiohttp import ClientPayloadError, web
+        from aiohttp.test_utils import TestServer
+
+        import nemo_gym.client.http_client as gym_http_client
+
+        calls = []
+
+        def engine(name: str, event: dict) -> web.Application:
+            async def handler(request: web.Request) -> web.StreamResponse:
+                calls.append(name)
+                response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+                await response.prepare(request)
+                await response.write(b"data: " + json.dumps(event).encode() + b"\n\ndata: [DONE]\n\n")
+                return response
+
+            app = web.Application()
+            app.router.add_post("/v1/chat/completions", handler)
+            return app
+
+        served = {"index": 0, "delta": {"role": "assistant", "content": "served"}, "finish_reason": "stop"}
+        failing = TestServer(engine("failing", {"error": {"message": "engine failed", "code": 500}}))
+        serving = TestServer(engine("serving", {"id": "c1", "created": 1, "model": "m", "choices": [served]}))
+        server = self._setup_server(
+            monkeypatch, stream_upstream=True, route_around_failing_endpoints=True, endpoint_failure_threshold=1
+        )
+        async with failing, serving, ClientSession() as session:
+            monkeypatch.setattr(gym_http_client, "get_global_aiohttp_client", lambda: session)
+            server._clients = [
+                NeMoGymAsyncOpenAI(
+                    base_url=str(engine_server.make_url("/v1")), api_key="k"
+                )  # pragma: allowlist secret
+                for engine_server in (failing, serving)
+            ]
+            server._session_id_to_client["session-a"] = server._clients[0]
+            request = self._request_for_session("session-a")
+            body = NeMoGymChatCompletionCreateParamsNonStreaming(
+                model="dummy_model", messages=[NeMoGymChatCompletionUserMessageParam(role="user", content="hi")]
+            )
+
+            with raises(ClientPayloadError):
+                await server.chat_completions(request, body)
+            result = await server.chat_completions(request, body)
+
+        assert result.choices[0].message.content == "served"
+        assert calls == ["failing", "serving"]
+
     async def test_an_engine_refusal_does_not_count_against_its_endpoint(self, monkeypatch: MonkeyPatch) -> None:
         server = self._setup_server(monkeypatch, route_around_failing_endpoints=True, endpoint_failure_threshold=1)
         refusing = MagicMock(spec=NeMoGymAsyncOpenAI, base_url="http://refusing/v1")

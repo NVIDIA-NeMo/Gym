@@ -14,6 +14,7 @@
 # limitations under the License.
 """Tests of the OpenAI-compatible client in `nemo_gym.client.openai_client`."""
 
+import asyncio
 import json
 import re
 from contextlib import asynccontextmanager, nullcontext
@@ -1211,10 +1212,14 @@ def _chunk(delta: dict, finish_reason: str | None = None) -> bytes:
 
 
 @asynccontextmanager
-async def _chat_stream_server(monkeypatch: pytest.MonkeyPatch, writes: list[bytes], json_reply: dict | None = None):
+async def _chat_stream_server(
+    monkeypatch: pytest.MonkeyPatch, writes: list[bytes], json_reply: dict | None = None, *, hold_open: bool = False
+):
     """A real endpoint that answers /chat/completions with ``writes`` as an SSE body (or ``json_reply`` as a plain
-    JSON body); yields a client and the body the client sent."""
+    JSON body); yields a client and the body the client sent. With ``hold_open``, the SSE body stays open after
+    ``writes`` until the block exits."""
     sent = {}
+    released = asyncio.Event()
 
     async def handler(request: web.Request) -> web.StreamResponse:
         sent.update(await request.json())
@@ -1224,13 +1229,18 @@ async def _chat_stream_server(monkeypatch: pytest.MonkeyPatch, writes: list[byte
         await response.prepare(request)
         for data in writes:
             await response.write(data)
+        if hold_open:
+            await released.wait()
         return response
 
     app = web.Application()
     app.router.add_post("/v1/chat/completions", handler)
     async with TestServer(app) as server, ClientSession() as session:
         monkeypatch.setattr(http_client, "get_global_aiohttp_client", lambda: session)
-        yield NeMoGymAsyncOpenAI(base_url=str(server.make_url("/v1")), api_key="k"), sent
+        try:
+            yield NeMoGymAsyncOpenAI(base_url=str(server.make_url("/v1")), api_key="k"), sent
+        finally:
+            released.set()
 
 
 async def test_create_chat_completion_stream_assembles_reply(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1470,3 +1480,28 @@ async def test_create_chat_completion_stream_closes_the_response(
             await client.create_chat_completion(_stream=True, model="m", messages=[])
 
     assert len(closes) == 1
+
+
+async def test_create_chat_completion_stream_returns_at_done(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The reply is complete at [DONE]: the read returns then, even while the endpoint holds the body open."""
+    writes = [_chunk({"content": "x"}, "stop"), b"data: [DONE]\n\n"]
+    async with _chat_stream_server(monkeypatch, writes, hold_open=True) as (client, _):
+        reply = await asyncio.wait_for(client.create_chat_completion(_stream=True, model="m", messages=[]), 5)
+
+    assert reply["choices"][0]["message"] == {"role": "assistant", "content": "x"}
+
+
+async def test_create_chat_completion_stream_joins_a_split_function_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A function name sent in pieces is joined, as its arguments are."""
+    writes = [
+        _chunk({"tool_calls": [{"index": 0, "id": "t1", "type": "function", "function": {"name": "get_"}}]}),
+        _chunk({"tool_calls": [{"index": 0, "function": {"name": "weather", "arguments": "{}"}}]}),
+        _chunk({}, "tool_calls"),
+        b"data: [DONE]\n\n",
+    ]
+    async with _chat_stream_server(monkeypatch, writes) as (client, _):
+        reply = await client.create_chat_completion(_stream=True, model="m", messages=[])
+
+    assert reply["choices"][0]["message"]["tool_calls"] == [
+        {"id": "t1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+    ]

@@ -25,7 +25,7 @@ from threading import Lock
 from time import monotonic, time, time_ns
 from typing import Any, Awaitable, Callable, ClassVar, Dict, List, Literal, Optional, Union, get_args
 
-from aiohttp.client_exceptions import ClientConnectionError, ClientResponseError
+from aiohttp.client_exceptions import ClientConnectionError, ClientPayloadError, ClientResponseError
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from multidict import CIMultiDict
@@ -553,10 +553,10 @@ def _append_transport_io(event: Dict[str, Any]) -> None:
 class _EndpointHealth:
     """What the server has observed of one engine endpoint.
 
-    ``consecutive_failures`` counts 5xx and connection-error answers since the last good
-    answer. ``failed_at`` is the monotonic time the endpoint stopped receiving sessions, or
-    None while it serves; it is refreshed whenever a trial call is claimed or fails, so the
-    retry interval always runs from the latest attempt.
+    ``consecutive_failures`` counts calls answered with a 5xx, a connection error or a reply
+    body that breaks off, since the last good answer. ``failed_at`` is the monotonic time the
+    endpoint stopped receiving sessions, or None while it serves; it is refreshed whenever a
+    trial call is claimed or fails, so the retry interval always runs from the latest attempt.
     """
 
     consecutive_failures: int = 0
@@ -961,10 +961,11 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     # Move sessions off an engine endpoint that keeps failing. Off, a session stays on the
     # endpoint its id hashes to for the whole run, so an endpoint whose engine has died
     # answers every call of every session pinned to it with a 5xx until the run ends. On, an
-    # endpoint that has answered `endpoint_failure_threshold` consecutive calls with a 5xx or
-    # a connection error stops receiving sessions, and the sessions pinned to it move to a
-    # serving endpoint on their next call. Once per `endpoint_retry_after_s` one call is tried
-    # on the failed endpoint; when it succeeds the endpoint serves sessions again.
+    # endpoint that has answered `endpoint_failure_threshold` consecutive calls with a 5xx, a
+    # connection error or a reply body that breaks off (with stream_upstream, also a stream
+    # that reports an error or ends early) stops receiving sessions, and the sessions pinned to
+    # it move to a serving endpoint on their next call. Once per `endpoint_retry_after_s` one
+    # call is tried on the failed endpoint; when it succeeds the endpoint serves sessions again.
     route_around_failing_endpoints: bool = False
     endpoint_failure_threshold: int = Field(default=3, ge=1)
     endpoint_retry_after_s: float = Field(default=60.0, gt=0)
@@ -3345,8 +3346,10 @@ class VLLMModel(SimpleResponsesAPIModel):
     async def _call_endpoint(self, client: NeMoGymAsyncOpenAI, call: Awaitable[Dict[str, Any]]) -> Dict[str, Any]:
         """Await one engine call and record how the endpoint answered.
 
-        A 5xx or a connection error counts against the endpoint. Any other answer, a 4xx
-        included, shows the engine alive and resets its count.
+        A 5xx, a connection error, or a reply body that breaks off after the status
+        (``ClientPayloadError``, which a stream that reports an error or ends early also raises)
+        counts against the endpoint. Any other answer, a 4xx included, shows the engine alive and
+        resets its count.
         """
         try:
             result = await call
@@ -3356,7 +3359,7 @@ class VLLMModel(SimpleResponsesAPIModel):
             else:
                 self._note_endpoint_success(client)
             raise
-        except ClientConnectionError:
+        except (ClientConnectionError, ClientPayloadError):
             self._note_endpoint_failure(client)
             raise
         self._note_endpoint_success(client)
