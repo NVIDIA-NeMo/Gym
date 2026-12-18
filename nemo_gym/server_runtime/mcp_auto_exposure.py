@@ -614,8 +614,21 @@ def _take_route(app: FastAPI, path: str, why: str) -> tuple[int, APIRoute]:
     return found
 
 
-def _swap_route(app: FastAPI, idx: int, path: str, endpoint: Callable) -> None:
-    app.post(path)(endpoint)
+def _swap_route(app: FastAPI, idx: int, route: APIRoute, endpoint: Callable) -> None:
+    """Serve ``endpoint`` in place of ``route``, behind the same FastAPI dependencies and route class.
+
+    A guard declared with ``dependencies=[...]`` on the route, its router or ``include_router``, or in a custom route
+    class, must keep running once the route is wrapped. Registering through the app adds the app's dependencies again,
+    so when ``route.dependencies`` begins with them they are left out and the list stays as it was. Otherwise (an app
+    dependency added after the route, or a route built by hand) every dependency is passed, so none is lost.
+    """
+    dependencies = route.dependencies
+    app_dependencies = app.router.dependencies
+    if dependencies[: len(app_dependencies)] == app_dependencies:
+        dependencies = dependencies[len(app_dependencies) :]
+    app.router.add_api_route(
+        route.path, endpoint, methods=["POST"], dependencies=dependencies, route_class_override=type(route)
+    )
     app.router.routes[idx] = app.router.routes.pop()  # in-place swap keeps ordering vs catch-all routes
 
 
@@ -696,7 +709,7 @@ def _wrap_seed_session(app: FastAPI, mint_metadata: Callable[[Request, dict], di
     seed_session_endpoint.__signature__ = inspect.Signature(parameters=params)
     seed_session_endpoint.__annotations__ = {p.name: p.annotation for p in params}
 
-    _swap_route(app, idx, "/seed_session", seed_session_endpoint)
+    _swap_route(app, idx, route, seed_session_endpoint)
 
 
 def _wrap_verify(app: FastAPI, server: Any) -> None:
@@ -751,7 +764,7 @@ def _wrap_verify(app: FastAPI, server: Any) -> None:
                 item.name = emitted[item.call_id]
         return result
 
-    _swap_route(app, idx, "/verify", verify_normalized)
+    _swap_route(app, idx, route, verify_normalized)
 
 
 # ==================================================================================================

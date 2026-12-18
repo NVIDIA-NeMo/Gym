@@ -1180,6 +1180,119 @@ def test_excluded_route_with_route_dependencies_is_not_a_tool_and_stays_guarded(
         assert client.post("/guarded", json={"value": "x"}).status_code == 403
 
 
+def _require_key(x_key: Optional[str] = Header(None)) -> None:
+    if x_key != "ok":
+        raise HTTPException(status_code=403, detail="missing key")
+
+
+class Scored(SimpleResourcesServer):
+    async def verify(self, body: BaseVerifyRequest) -> BaseVerifyResponse:
+        return BaseVerifyResponse(**body.model_dump(), reward=1.0)
+
+
+class _KeyedRoute(APIRoute):
+    """A route class that refuses a request without the key before FastAPI resolves anything."""
+
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def keyed(request: Request):
+            if request.headers.get("x-key") != "ok":
+                return PlainTextResponse("missing key", status_code=403)
+            return await handler(request)
+
+        return keyed
+
+
+def _unrelated() -> None:
+    pass
+
+
+@pytest.mark.parametrize("path", ["/seed_session", "/verify"])
+@pytest.mark.parametrize("declared_on", ["route", "router", "route_class", "route_then_app_dependency"])
+def test_wrapped_seed_and_verify_routes_keep_their_guards(path: str, declared_on: str):
+    # Exposure replaces both routes with wrappers; a guard declared outside the handler must survive the swap.
+    ran: list[str] = []
+
+    class GuardedProtocolRoute(Scored):
+        def setup_webserver(self) -> FastAPI:
+            app = super().setup_webserver()
+            app.router.routes[:] = [r for r in app.router.routes if getattr(r, "path", None) != path]
+
+            async def handler(body: dict) -> dict:
+                ran.append(path)
+                return {}
+
+            if declared_on in ("route", "route_then_app_dependency"):
+                app.post(path, dependencies=[Depends(_require_key)])(handler)
+            else:
+                router = (
+                    APIRouter(dependencies=[Depends(_require_key)])
+                    if declared_on == "router"
+                    else APIRouter(route_class=_KeyedRoute)
+                )
+                router.post(path)(handler)
+                app.include_router(router)
+            if declared_on == "route_then_app_dependency":
+                # The route's list no longer begins with the app's, so the swap cannot tell the app's apart.
+                app.router.dependencies.append(Depends(_unrelated))
+            return app
+
+    server = _server(GuardedProtocolRoute, "guarded")
+    app = server.setup_webserver()
+    install_auto_exposure(server, app)
+    with TestClient(app) as client:
+        assert client.post(path, json={}).status_code == 403
+        assert ran == []
+        allowed = client.post(path, json={}, headers={"x-key": "ok"})
+    assert allowed.status_code == 200, allowed.text
+    assert ran == [path]
+    if path == "/seed_session":
+        assert TOKEN_HEADER in allowed.json()["mcp"]["headers"]
+
+
+def _app_dependency() -> None:
+    pass
+
+
+def _router_dependency() -> None:
+    pass
+
+
+def test_wrapped_seed_and_verify_routes_keep_exactly_their_dependencies():
+    # The wrapper is registered through the app, which adds the app's dependencies itself; passing them again would
+    # list them twice.
+    class Layered(Scored):
+        def setup_webserver(self) -> FastAPI:
+            app = super().setup_webserver()
+            # As FastAPI(dependencies=[...]) would, for the routes registered from here on.
+            app.router.dependencies.append(Depends(_app_dependency))
+            for path in ("/seed_session", "/verify"):
+                [route] = [r for r in app.router.routes if getattr(r, "path", None) == path]
+                app.router.routes.remove(route)
+                router = APIRouter(dependencies=[Depends(_router_dependency)])
+                router.post(path)(route.endpoint)
+                app.include_router(router)
+            return app
+
+    def dependencies(app: FastAPI) -> dict[str, list]:
+        return {
+            r.path: [d.dependency for d in r.dependencies]
+            for r in app.router.routes
+            if isinstance(r, APIRoute) and r.path in ("/seed_session", "/verify")
+        }
+
+    server = _server(Layered, "layered")
+    app = server.setup_webserver()
+    layers = [_app_dependency, _router_dependency]
+    assert dependencies(app) == {"/seed_session": layers, "/verify": layers}
+    install_auto_exposure(server, app)
+    assert dependencies(app) == {"/seed_session": layers, "/verify": layers}
+    with TestClient(app) as client:
+        assert client.post("/seed_session", json={}).status_code == 200
+        assert client.post("/verify", json=_verify_body(["mcp__layered__append"])).status_code == 200
+
+
 def test_refuses_a_catchall_tool_whose_route_has_dependencies():
     class GuardedDispatcher(SimpleResourcesServer):
         async def verify(self, body):
