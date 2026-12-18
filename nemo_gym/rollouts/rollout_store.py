@@ -569,6 +569,10 @@ class RolloutStore:
         settled = self.check_rejudgment(failure, result)
         if settled is None:
             return False
+        # A separate replay output may fail after settlement. Its aggregate
+        # cannot refresh the scores or shard list of this source run.
+        aggregate_metrics_path_for(self.output).unlink(missing_ok=True)
+        aggregation_sources_path_for(self.output).unlink(missing_ok=True)
         self.record_outcome(settled, sync=True)
         return True
 

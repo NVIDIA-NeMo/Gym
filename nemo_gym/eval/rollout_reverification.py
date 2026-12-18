@@ -59,6 +59,7 @@ from nemo_gym.config.global_config import (
     AGENT_REF_KEY_NAME,
     ATTEMPT_INDEX_KEY_NAME,
     ENVIRONMENT_SERVER_STAMP_KEY_NAME,
+    ROLLOUT_ID_KEY_NAME,
     ROLLOUT_INDEX_KEY_NAME,
     SKILLS_REF_KEY_NAME,
     TASK_INDEX_KEY_NAME,
@@ -643,8 +644,8 @@ def _project_reverification_row(row: Dict) -> Dict:
     return result
 
 
-def _recovery_sources(materialized: bytes | Path) -> dict[tuple[int, int], str | None]:
-    """Retain the outer task source for recovery without keeping prompt or response bodies."""
+def _recovery_sources(materialized: bytes | Path) -> dict[tuple[int, int], dict]:
+    """Retain routing corrections without keeping prompt or response bodies."""
     sources = {}
     with BytesIO(materialized) if isinstance(materialized, bytes) else materialized.open("rb") as inputs:
         for line in inputs:
@@ -653,9 +654,15 @@ def _recovery_sources(materialized: bytes | Path) -> dict[tuple[int, int], str |
             task = orjson.loads(line)
             task_input = task.get("task_input") or task
             nested = task_input.get("task_data") if isinstance(task_input, dict) else None
+            route = {}
             if any(isinstance(part, dict) and TASK_SOURCE_KEY_NAME in part for part in (task, task_input, nested)):
-                key = (task[TASK_INDEX_KEY_NAME], task[ROLLOUT_INDEX_KEY_NAME])
-                sources[key] = task.get(TASK_SOURCE_KEY_NAME)
+                route[TASK_SOURCE_KEY_NAME] = task.get(TASK_SOURCE_KEY_NAME)
+            # A typed result may echo the task's agent when the outer row has none.
+            # Only the outer binding can stand in for an unavailable environment.
+            if any(isinstance(part, dict) and AGENT_REF_KEY_NAME in part for part in (task.get("task_input"), nested)):
+                route[AGENT_REF_KEY_NAME] = task.get(AGENT_REF_KEY_NAME)
+            if route:
+                sources[task[TASK_INDEX_KEY_NAME], task[ROLLOUT_INDEX_KEY_NAME]] = route
     return sources
 
 
@@ -666,15 +673,14 @@ def _has_recovery_route(row: dict) -> bool:
     return REJUDGED_FAILURE_ID_KEY in row or (isinstance(server, str) and server == row.get(TASK_SOURCE_KEY_NAME))
 
 
-def _restore_collected_source(row: dict, source: str | None) -> None:
-    # A verifier may echo task_source from inside task_input or task_data. Only the outer
-    # field overrides the environment. Settled grades already record the verifier that served them.
+def _restore_collected_source(row: dict, route: dict) -> None:
     if _has_recovery_route(row):
         return
-    if source is None:
-        row.pop(TASK_SOURCE_KEY_NAME, None)
-    else:
-        row[TASK_SOURCE_KEY_NAME] = source
+    for key, value in route.items():
+        if value is None:
+            row.pop(key, None)
+        else:
+            row[key] = value
 
 
 def _invalidate_replay_aggregate(output: Path) -> None:
@@ -689,7 +695,7 @@ def _seed_output_with_successes(
     exclude: frozenset[tuple[int, int]] = frozenset(),
     *,
     materialized: bytes | Path | None = None,
-    cached_sources: dict[tuple[int, int], str | None] | None = None,
+    cached_sources: dict[tuple[int, int], dict] | None = None,
 ) -> set[tuple[int, int]]:
     """Copy the already-successful rollout rows into the output file so the final aggregate covers
     successes + recovered rows, and return the set of (task, rollout) keys ALREADY PRESENT in the output
@@ -876,6 +882,10 @@ def _native_verify_input(input_row: dict, collected: dict) -> dict:
             *_IDENTITY_KEYS,
             TASK_INDEX_KEY_NAME,
             ROLLOUT_INDEX_KEY_NAME,
+            ROLLOUT_ID_KEY_NAME,
+            _SOURCE_RUN_ID_KEY,
+            _SOURCE_ANSWER_KEY,
+            _RECOVERY_SERVER_KEY,
             "_ng_group_id",
             "_ng_group_attempt",
         ):
@@ -885,8 +895,6 @@ def _native_verify_input(input_row: dict, collected: dict) -> dict:
             if fields[key] != task_data[key]:
                 raise ConfigError(f"reverify: conflicting task field {key!r} inside and outside task_data")
         fields = row_keys | task_data | fields
-        if AGENT_REF_KEY_NAME in collected:
-            fields.setdefault(AGENT_REF_KEY_NAME, collected[AGENT_REF_KEY_NAME])
     return fields | {key: collected[key] for key in _IDENTITY_KEYS if key in collected}
 
 

@@ -982,12 +982,14 @@ class TestBuildVerifyPayload:
             "agent_ref": {"name": "math_agent"},
             "_ng_environment_server": "math_env",
             "_ng_task_index": 999,
+            "_ng_rollout_id": "authored",
             "expected_answer": "2",
         }
         row = {"_ng_task_index": 3, "task_input": fields if container == "task_input" else {"task_data": fields}}
         if outer_agent:
             row["agent_ref"] = agent
-        saved = {"response": {}, "agent_ref": agent, "mask_sample": True}
+        # Without an outer agent the collected grade may still echo the nested one.
+        saved = {"response": {}, "agent_ref": agent if outer_agent else fields["agent_ref"], "mask_sample": True}
         if archived_environment:
             saved["_ng_environment_server"] = archived_environment
         config = {
@@ -996,10 +998,17 @@ class TestBuildVerifyPayload:
             "math_env": {"environment_servers": {"single_agent_turn_legacy": {"resources_server": {"name": "math"}}}},
         }
         payload = build_reverification_payload(input_row=row, saved_row=saved)
-        assert _rs_for_row(payload, {"semantic_agent": "semantic", "math_agent": "math"}, config) == "semantic"
-        assert payload["agent_ref"] == agent
+        mapping = {"semantic_agent": "semantic", "math_agent": "math"}
+        if outer_agent:
+            assert _rs_for_row(payload, mapping, config) == "semantic"
+            assert payload["agent_ref"] == agent
+        else:
+            assert "agent_ref" not in payload
+            with pytest.raises(ConfigError, match="cannot find a resources server"):
+                _rs_for_row(payload, mapping, config)
         assert payload.get("_ng_environment_server") == archived_environment
         assert payload["_ng_task_index"] == 3 and payload["expected_answer"] == "2"
+        assert "_ng_rollout_id" not in payload
         assert "task_source" not in payload and fields["agent_ref"]["name"] == "math_agent"
 
     def test_generic_task_input_preserves_verifier_fields(self) -> None:
@@ -1205,6 +1214,28 @@ class TestSeedOutputWithSuccesses:
         assert aggregation_sources_path_for(out).exists() is not seeds
 
         assert aggregate_metrics_path_for(out).exists() is not seeds
+
+    @pytest.mark.parametrize("cached", [False, True])
+    @pytest.mark.parametrize("outer_agent", [False, True])
+    def test_retained_success_cannot_route_via_an_echoed_agent(self, tmp_path, cached, outer_agent):
+        key = {TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0}
+        task = key | {"task_input": {"task_data": {"agent_ref": {"name": "math"}}}}
+        if outer_agent:
+            task["agent_ref"] = {"name": "semantic"}
+        echoed = key | {"agent_ref": {"name": "math"}, "_ng_environment_server": "retired", "reward": 1.0}
+        source, out = tmp_path / "source.jsonl", tmp_path / "output.jsonl"
+        source.write_bytes(orjson.dumps(echoed) + b"\n")
+        if cached:
+            out.write_bytes(source.read_bytes())
+        corrections = {}
+        _seed_output_with_successes(source, out, materialized=orjson.dumps(task), cached_sources=corrections)
+        if cached:
+            assert corrections[(0, 0)] == {"agent_ref": task.get("agent_ref")}
+            assert out.read_bytes() == source.read_bytes()
+        else:
+            retained = orjson.loads(out.read_bytes())
+            assert retained.get("agent_ref") == task.get("agent_ref")
+            assert retained["_ng_environment_server"] == "retired"
 
     def test_empty_source_creates_empty_output_and_returns_empty_set(self, tmp_path: Path) -> None:
         src = tmp_path / "successes.jsonl"

@@ -743,6 +743,10 @@ async def test_manual_settlement_probes_and_dispatches_the_same_input_snapshot(t
     from nemo_gym.rollouts.rollout_records import materialized_path_for
 
     output = _run(tmp_path, [verify_transport_masked()], task_fields={"task_source": "original"})
+    aggregate = reverify.aggregate_metrics_path_for(output)
+    shards = reverify.aggregation_sources_path_for(output)
+    aggregate.write_text("[]")
+    shards.write_text("{}")
     original = orjson.loads(materialized_path_for(output).read_bytes())
     alternate = tmp_path / "alternate.jsonl"
     alternate.write_bytes(orjson.dumps(original | {"task_source": "alternate"}) + b"\n")
@@ -770,6 +774,8 @@ async def test_manual_settlement_probes_and_dispatches_the_same_input_snapshot(t
         )
     )
     assert probed == ["alternate"]
+    assert aggregate.exists() is (alternate_mode == "unsupported")
+    assert shards.exists() is (alternate_mode == "unsupported")
     assert verifier["posted"] == ([("alternate", "/verify")] if alternate_mode == "stateless" else [])
 
 
