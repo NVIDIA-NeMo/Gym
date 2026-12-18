@@ -13,7 +13,15 @@ continuation receives only each new user message. The simulator cannot end an
 episode: the environment stops on the interaction budget, 15 resumes, or four
 consecutive no-ops.
 
-At the interaction deadline, the environment cancels its HTTP wait and closes the
+An activation that would run into the interaction deadline gets a time limit that
+ends `activation_reply_reserve_seconds` (60 by default) before it, or half of the
+remaining budget when less than twice the reserve is left. The candidate stops
+itself at that limit and returns its own reply, with its output, usage and the agent
+outcome that names its time limit. The episode then stops on the interaction budget
+without another simulator call.
+
+A candidate that does not reply in time is stopped by the environment: at the
+interaction deadline, the environment cancels its HTTP wait and closes the
 candidate session before grading. Confirmed native close evidence represents an
 interrupted final activation explicitly; unavailable output and usage remain
 unknown. Cleanup time never grants another execution budget. Per-turn execution
