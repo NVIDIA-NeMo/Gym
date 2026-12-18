@@ -162,6 +162,18 @@ async def test_agent_session_activation_and_close_preserve_identity_cookies_and_
     instance.server_client.post.assert_not_called()
 
 
+async def test_embedded_model_route_leaves_the_span_to_the_traceparent_header(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Only the sandbox client needs the span in its path; Gym's own client sends the traceparent header.
+    monkeypatch.setattr(
+        app_module, "trace_context_path_segment", lambda: "/ng-trace/00-" + "a" * 32 + "-" + "b" * 16 + "-01"
+    )
+    instance, runner_run = agent(monkeypatch)
+    req = await open_session(instance)
+    await instance.responses(req, NeMoGymResponseCreateParamsNonStreaming(input="task"))
+    assert runner_run.call_args.args[0].model_url_path == "/ng-rollout/rollout-a2/v1/responses"
+    await close(instance)
+
+
 async def test_retries_share_one_execution_and_waiter_cancellation_does_not_stop_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
