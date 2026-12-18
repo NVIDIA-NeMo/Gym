@@ -67,7 +67,7 @@ def test_default_target_embeds_results_before_the_conformance_guide(tmp_path, mo
     assert updated.split(publish.END)[1] == original.split(publish.END)[1]
 
 
-def test_workflow_run_uses_triggering_run_without_latest_lookup(monkeypatch):
+def test_periodic_publication_uses_its_cicd_run_without_latest_lookup(monkeypatch):
     commands = []
 
     def api(command, **kwargs):
@@ -77,6 +77,12 @@ def test_workflow_run_uses_triggering_run_without_latest_lookup(monkeypatch):
     monkeypatch.setattr(publish.subprocess, "check_output", api)
     assert publish.source_run(repo="NVIDIA-NeMo/Gym", run_id=12) == RUN
     assert commands == [["gh", "api", "repos/NVIDIA-NeMo/Gym/actions/runs/12"]]
+
+
+def test_calling_cicd_run_is_eligible_while_it_publishes(monkeypatch):
+    running = {**RUN, "status": "in_progress", "conclusion": None}
+    monkeypatch.setattr(publish.subprocess, "check_output", lambda *a, **kw: json.dumps(running))
+    assert publish.source_run(repo="NVIDIA-NeMo/Gym", run_id=12, run_attempt=2) == running
 
 
 def test_triggering_attempt_remains_pinned_if_the_run_is_rerun(monkeypatch):
@@ -97,7 +103,7 @@ def test_triggering_attempt_remains_pinned_if_the_run_is_rerun(monkeypatch):
     [
         {"head_branch": "pull-request/123"},
         {"conclusion": "cancelled"},
-        {"status": "in_progress"},
+        {"status": "queued"},
         {"head_repository": {"full_name": "elsewhere/Gym"}},
         {"event": "push"},
     ],
@@ -185,18 +191,40 @@ def test_workflow_renders_in_ci_and_publishes_from_trusted_helper():
     root = Path(__file__).resolve().parents[3]
     text = (root / ".github/workflows/publish-fern-docs.yml").read_text()
     workflow = yaml.safe_load(text)
+    events = workflow[True]
+    assert "workflow_run" not in events and {"push", "workflow_dispatch"} <= set(events)
+    assert events["workflow_call"]["inputs"]["periodic"] == {
+        "description": "Publish from main with the calling CICD run's harness measurements",
+        "type": "boolean",
+        "default": False,
+    }
+    assert events["workflow_call"]["secrets"] == {"DOCS_FERN_TOKEN": {"required": True}}
     job = workflow["jobs"]["publish"]
-    assert "head_repository.full_name == github.repository" in job["if"] and "conclusion" not in job["if"]
+    assert "if" not in job
     assert "concurrency" not in workflow and job["concurrency"]["cancel-in-progress"] is False
+    checkout = next(s for s in job["steps"] if s.get("name") == "Checkout repository")
+    assert checkout["with"]["ref"] == "${{ inputs.periodic && 'main' || '' }}"
     helper = next(s for s in job["steps"] if s.get("name") == "Checkout current table publishing helper")
     assert helper["with"]["ref"] == "main" and helper["with"]["persist-credentials"] is False
     insert = next(s for s in job["steps"] if s.get("name") == "Insert rendered harness measurements")
     assert insert["working-directory"] == "./publisher-source"
     assert f'--page "$GITHUB_WORKSPACE/{publish.PAGE}"' in insert["run"]
     assert "--run-id" in insert["run"] and "--strict" in insert["run"]
-    assert insert["env"]["SOURCE_RUN_ID"] == "${{ github.event.workflow_run.id }}"
-    assert insert["env"]["SOURCE_RUN_ATTEMPT"] == "${{ github.event.workflow_run.run_attempt }}"
+    assert insert["env"]["PERIODIC"] == "${{ inputs.periodic }}"
+    assert insert["env"]["SOURCE_RUN_ID"] == "${{ github.run_id }}"
+    assert insert["env"]["SOURCE_RUN_ATTEMPT"] == "${{ github.run_attempt }}"
     assert "--run-attempt" in insert["run"]
+    caller = yaml.safe_load((root / ".github/workflows/cicd-main.yml").read_text())["jobs"]
+    final = caller["publish_docs"]
+    assert set(final["needs"]) == set(caller) - {"publish_docs"}
+    assert " ".join(final["if"].split()) == (
+        "always() && !cancelled() && github.ref == 'refs/heads/main' && "
+        "(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')"
+    )
+    assert final["uses"] == "$/.github/workflows/publish-fern-docs.yml"
+    assert final["permissions"] == {"contents": "read", "actions": "read"}
+    assert final["with"] == {"periodic": True}
+    assert final["secrets"] == {"DOCS_FERN_TOKEN": "${{ secrets.DOCS_FERN_TOKEN }}"}
     probes = yaml.safe_load((root / ".github/workflows/harness-conformance.yml").read_text())
     assert probes["permissions"] == {"contents": "read"}
     report = probes["jobs"]["report"]

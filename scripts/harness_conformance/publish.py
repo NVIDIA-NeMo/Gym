@@ -4,7 +4,7 @@
 """Download the CI-rendered table and splice it into the main Fern page.
 
 Uses only Python's standard library and gh. Periodic publications select the
-triggering run explicitly; ordinary docs publications tolerate missing results.
+calling CICD run explicitly; ordinary docs publications tolerate missing results.
 """
 
 import argparse
@@ -22,10 +22,10 @@ UNAVAILABLE = BEGIN + "\n\n<Note>Harness measurements are currently unavailable.
 
 
 def eligible(run: dict, *, repo: str) -> bool:
-    """Accept only completed, uncancelled periodic/on-demand upstream main runs."""
+    """Accept only uncancelled periodic/on-demand upstream main runs, finished or still publishing."""
     return (
         isinstance(run, dict)
-        and run.get("status") == "completed"
+        and run.get("status") in ("completed", "in_progress")
         and run.get("conclusion") != "cancelled"
         and run.get("head_branch") == "main"
         and run.get("event") in ("schedule", "workflow_dispatch")
@@ -35,7 +35,7 @@ def eligible(run: dict, *, repo: str) -> bool:
 
 
 def source_run(*, repo: str, run_id: int | None, run_attempt: int | None = None) -> dict:
-    """Use the triggering run, or look up a main run for an ordinary docs publish."""
+    """Use the calling CICD run, or look up a main run for an ordinary docs publish."""
     if run_id is not None:
         endpoint = f"repos/{repo}/actions/runs/{run_id}"
         if run_attempt is not None:
@@ -89,8 +89,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", default="NVIDIA-NeMo/Gym")
     parser.add_argument("--page", type=Path, default=ROOT / PAGE)
-    parser.add_argument("--run-id", type=int, help="exact workflow_run event id")
-    parser.add_argument("--run-attempt", type=int, help="exact workflow_run attempt; requires --run-id")
+    parser.add_argument("--run-id", type=int, help="exact CICD run id")
+    parser.add_argument("--run-attempt", type=int, help="exact CICD run attempt; requires --run-id")
     parser.add_argument(
         "--strict", action="store_true", help="stop periodic publication if its artifact is unavailable"
     )

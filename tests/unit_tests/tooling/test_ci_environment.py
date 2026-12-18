@@ -700,11 +700,12 @@ def test_cicd_nightly_jobs_require_upstream_success() -> None:
     # provider_e2e_tests) instead of each re-deriving github.event_name.
     # notify-failure deliberately does NOT use it (see
     # test_notify_failure_fires_even_if_classify_changes_is_skipped for why).
+    # Neither does publish_docs, which keeps the former workflow_run filter.
     assert workflow.count("needs.classify_changes.outputs.is_nightly == 'true'") == 3
     non_definition = workflow.replace(
         "is_nightly: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}", ""
     )
-    assert non_definition.count("github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'") == 1
+    assert non_definition.count("github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'") == 2
     assert "needs.pre-flight.result == 'success' &&" in workflow
     assert workflow.count("needs.classify_changes.result == 'success' &&") == 3
     assert "(needs.unit_tests.result == 'success' || needs.unit_tests.result == 'skipped')" in workflow
@@ -779,7 +780,8 @@ def test_notification_workflows_use_pinned_shared_summary_without_checkout() -> 
         excluded_jobs = {"notify-failure", "merge-queue-notification"}
         if workflow_file == CICD_MAIN_WORKFLOW:
             # Harness P0 and compliance are reported separately and are not part of Gym's nightly gate.
-            excluded_jobs |= {"harness_conformance", "environment_server_compliance"}
+            # Docs publication runs after the notification.
+            excluded_jobs |= {"harness_conformance", "environment_server_compliance", "publish_docs"}
         assert set(notify["needs"]) == set(jobs) - excluded_jobs
         assert "failure()" in notify["if"]
         assert "always() && !cancelled()" in notify["if"]

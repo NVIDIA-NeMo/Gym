@@ -170,7 +170,7 @@ and cannot reuse its older evidence.
 ## Published documentation
 
 Scheduled/manual runs render a `harness-conformance-docs-<run>-<attempt>` artifact.
-When such a main run completes, [the docs publisher](../../.github/workflows/publish-fern-docs.yml)
+As the last job of such a main run, [the docs publisher](../../.github/workflows/publish-fern-docs.yml)
 runs [publish.py](publish.py) to replace the generated **Results** block in the
 [Harness Conformance page](../../fern/versions/latest/pages/observability/harness-conformance.mdx#results).
 A red P0 result is publishable; a cancelled run or missing rendered artifact stops
