@@ -12,9 +12,13 @@ import yaml
 
 from nemo_gym.cli.main import main
 from nemo_gym.data.tasks.harbor import entries
+from nemo_gym.data.tasks.harbor.dataset_config import TASKSET_INDEX_FILE, read_dataset_config
 from nemo_gym.data.tasks.harbor.manifest import Manifest
+from nemo_gym.data.tasks.harbor.parameterized import is_template_folder
 from nemo_gym.data.tasks.harbor.prepare import prepare_target, resolve_agent
 from nemo_gym.data.tasks.harbor.run_summary import build_run_summary
+from nemo_gym.data.tasks.harbor.task import iter_task_folders
+from nemo_gym.environment.registry import _taskset_entries
 from nemo_gym.environment.taskset_index import index_taskset
 from tests.helpers.harbor_taskset import write_taskset
 from tests.unit_tests.data.tasks.harbor.test_harbor_tasks import write_task
@@ -69,7 +73,7 @@ def test_index_roundtrip_and_verifier_change(dataset: Path, tmp_path: Path, monk
 
 @pytest.mark.parametrize("example", ["hello_dataset", "hello_parameterized_tasks"])
 def test_prepared_rows_match_the_full_version(example: str, tmp_path: Path) -> None:
-    folder = shutil.copytree(ROOT / "environments" / example, tmp_path / "local")
+    folder = shutil.copytree(ROOT / "environments" / example, tmp_path / "environments" / "local")
     _catalog(folder)
     if example == "hello_parameterized_tasks":
         path = folder / "dataset.toml"
@@ -84,7 +88,7 @@ def test_prepared_rows_match_the_full_version(example: str, tmp_path: Path) -> N
         assert tasks["addition"]["task_id"] == "addition"
         assert "task_version" not in tasks["addition"]
         assert len(tasks["addition"]["digest"]) == 64
-    index_taskset(folder, output, check=True)
+    assert _check_checkout_indexes(tmp_path) == [output]
     prepared = prepare_target(str(folder), output_root=tmp_path / "results", only=[next(iter(tasks))])
     [row] = [json.loads(line) for line in prepared.rows_path.read_text().splitlines()]
     assert row["task_id"] == {"taskset": "examples/greetings", "task_id": next(iter(tasks))}
@@ -104,6 +108,11 @@ def test_prepared_rows_match_the_full_version(example: str, tmp_path: Path) -> N
     )
     assert summary["taskset"] == index["taskset_id"]
     assert summary["taskset_version"] == index["taskset_version"]
+
+    instruction = folder / ("hello/instruction.md" if example == "hello_dataset" else "instruction.template.md")
+    instruction.write_text(instruction.read_text() + "\nChange the answer.\n")
+    with pytest.raises(ValueError, match="differs"):
+        _check_checkout_indexes(tmp_path)
 
 
 def test_shared_verifier_digest_matches_rows(dataset: Path, tmp_path: Path) -> None:
@@ -205,3 +214,22 @@ def test_original_id_exceptions_are_explicit_and_one_to_one(dataset: Path) -> No
     goodbye, hello = json.loads(output.read_text())["tasks"]
     assert "original_task_id" not in goodbye
     assert (hello["gym_task_id"], hello["original_task_id"]) == ("hello", "suite/hello")
+
+
+def _check_checkout_indexes(root: Path) -> list[Path]:
+    """Check the inputs a clean checkout provides without downloading or generating external datasets."""
+    checked = []
+    for entry in _taskset_entries(root):
+        folder = entry.path
+        index = folder / TASKSET_INDEX_FILE
+        if not index.is_file() or read_dataset_config(folder).source:
+            continue
+        if is_template_folder(folder) or iter_task_folders(folder):
+            index_taskset(folder, index, check=True)
+            checked.append(index)
+    return checked
+
+
+def test_repository_taskset_indexes() -> None:
+    if not _check_checkout_indexes(ROOT):
+        pytest.skip("No indexed tasksets with tasks or templates in this checkout")

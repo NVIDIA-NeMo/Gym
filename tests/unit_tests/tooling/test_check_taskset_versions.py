@@ -90,3 +90,39 @@ def test_ci_checks_already_committed_changes_against_the_base(kind: str, monkeyp
     event.write_text(json.dumps({kind: {"base": {"sha": base}} if kind == "pull_request" else {"base_sha": base}}))
     monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
     _check("Set a new taskset version")
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        "[gym.defaults]\nverifier_timeout_multiplier = 2.0",
+        "[gym.tasks.example.environment]\nmemory_mb = 4096",
+        "[gym.tasks.example.verifier]\ntimeout_sec = 240",
+    ],
+)
+def test_gym_overrides_require_a_version_change(setting: str) -> None:
+    config = ENTRY / "dataset.toml"
+    config.write_text(CONFIG + setting + "\n")
+    _check("Set a new taskset version")
+    (ENTRY / "taskset.yaml").write_text(yaml.safe_dump({**FIELDS, "version": "2"}))
+    _check()
+
+
+def test_repeat_count_and_catalog_labels_do_not_change_tasks() -> None:
+    config = CONFIG.replace("[gym]", "[gym]\nverified = true\nname = 'label'")
+    (ENTRY / "dataset.toml").write_text(config + "[gym.defaults]\nnum_repeats = 3\n")
+    _check()
+
+
+@pytest.mark.parametrize("filename", ["verifier.py", "task_data.py"])
+def test_dataset_files_require_a_version_change_for_add_edit_and_delete(filename: str) -> None:
+    path = ENTRY / filename
+    path.write_text("SCORE = 1\n")
+    _check("Set a new taskset version")
+    (ENTRY / "taskset.yaml").write_text(yaml.safe_dump({**FIELDS, "version": "2"}))
+    _check()
+    _git("commit", "-qm", "Add dataset file")
+    path.write_text("SCORE = 0\n")
+    _check("Set a new taskset version")
+    path.unlink()
+    _check("Set a new taskset version")
