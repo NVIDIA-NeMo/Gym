@@ -710,12 +710,15 @@ def test_hub_allowance_counts_waiting_on_the_hub_not_local_work(hub_judge, monke
             raise _http_error(request, 503)
 
         slept = []
-        monkeypatch.setattr(module.time, "sleep", slept.append)
-        monkeypatch.setattr(module.urllib.request, "urlopen", fail_503)
-        with pytest.raises(RuntimeError, match="allowance of 1.5 s waiting on the Hub is spent"):
-            module.real_post("/v1/messages", {"item": 3})
-        # The failed call itself took a moment of the allowance; the sleep is what was left.
-        assert len(attempts) == 1 and slept == [pytest.approx(1.5, abs=0.05)] and len(module.FAILURES) == 1
+        with monkeypatch.context() as mp:
+            ticks = iter([100.0, 100.1])
+            mp.setattr(module, "time", types.SimpleNamespace(monotonic=lambda: next(ticks), sleep=slept.append))
+            mp.setattr(module.urllib.request, "urlopen", fail_503)
+            with pytest.raises(RuntimeError, match="allowance of 1.5 s waiting on the Hub is spent"):
+                module.real_post("/v1/messages", {"item": 3})
+        # The failed call spent 0.1 s of the 1.5 s allowance; the backoff sleep is bounded to the remaining 1.4 s.
+        assert len(attempts) == 1 and slept == [pytest.approx(1.4)] and len(module.FAILURES) == 1
+        assert module.hub_remaining() == pytest.approx(0.0)
         # A call in flight ends at the bound: a stalled response with 0.4 s left is a TimeoutError after about
         # 0.4 s, not the socket timeout's 2 s, and a result after the bound would be dropped.
         _hub_env(module, monkeypatch, server)
