@@ -80,7 +80,7 @@ if TYPE_CHECKING:
         run_with_checkpoint_pauses,
     )
     from nemo_gym.agents.utils.sandbox_env import check_sandbox_access_env
-    from nemo_gym.agents.utils.sandbox_logs import SandboxLogsDir, copy_sandbox_directory
+    from nemo_gym.agents.utils.sandbox_logs import SandboxLogsDir, copy_sandbox_directory, run_sandbox_copy_script
     from nemo_gym.agents.utils.sandbox_network import SandboxNetworkAccess, restrict_sandbox_network
     from nemo_gym.agents.utils.sandbox_observation import lifecycle_observation
     from nemo_gym.agents.utils.sandbox_python import SandboxPlatform, SandboxPythonRuntime, probe_sandbox_platform
@@ -210,6 +210,7 @@ _PUBLIC_API = {
     "resolve_agent_timeout": "utils.task_timeout",
     "restrict_sandbox_network": "utils.sandbox_network",
     "restricted_network_policy": "agent_tools",
+    "run_sandbox_copy_script": "utils.sandbox_logs",
     "run_with_checkpoint_pauses": "utils.run_with_checkpoint_pauses",
     "sandbox_server_url": "agent_tools",
     "seed_mcp_servers": "agent_tools",

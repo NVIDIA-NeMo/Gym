@@ -291,9 +291,10 @@ class OracleAgent(SimpleResponsesAPIAgent):
         """Remove the ``oracle.txt`` and ``exit-code.txt`` an earlier turn left in this sandbox, as root.
 
         Harbor empties ``/logs/agent`` before every step of a multi-step task, so each step's verifier sees that
-        step's oracle output and exit code only. The environment server keeps a harness's own files there between
-        turns, so the oracle removes its two itself: a later step that succeeds, or has no solution to run, must not
-        show an earlier step's failure. A file that cannot be removed is warned about; a lost sandbox propagates.
+        step's oracle output and exit code only. The ``harbor`` environment server empties it before a turn that opens
+        a fresh session, but not every sandbox owner does, so the oracle removes its two itself: a later step that
+        succeeds, or has no solution to run, must not show an earlier step's failure. A file that cannot be removed is
+        warned about; a lost sandbox propagates.
         """
         cleared = await exec_as_root(session.sandbox, f"rm -f -- {SOLVE_LOG} {EXIT_CODE_LOG}", timeout_s=60)
         if cleared.return_code != 0:

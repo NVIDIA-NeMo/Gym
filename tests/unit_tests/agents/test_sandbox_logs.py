@@ -9,7 +9,7 @@ import pytest
 from pydantic import BaseModel, ValidationError
 
 from nemo_gym.agents.utils import sandbox_logs
-from nemo_gym.agents.utils.sandbox_logs import SandboxLogsDir, copy_sandbox_directory
+from nemo_gym.agents.utils.sandbox_logs import SandboxLogsDir, copy_sandbox_directory, run_sandbox_copy_script
 from nemo_gym.sandbox.providers.base import SandboxExecResult
 
 
@@ -170,6 +170,25 @@ async def test_copy_without_a_result_returns_after_its_limit_with_one_warning(tm
         await copy_sandbox_directory(sandbox, "/source", str(target), time_left_s=3, name=NAME)
     assert len(sandbox.commands) == 1 and not target.exists()
     assert logged(caplog) == [("WARNING", "Harness records not copied: no result within 1.2s", False)]
+
+
+@requires_timeout
+async def test_script_of_an_adapter_reads_its_arguments_and_then_the_limit(tmp_path, caplog):
+    """An adapter's own copy script runs under the limit of the directory copy, which it gets after its arguments."""
+    sandbox, seen = LocalSandbox(), tmp_path / "session dir" / "seen"
+    seen.parent.mkdir()
+    script = 'printf "%s\\n" "$2" "$3" "$4" > "$1"'
+    await run_sandbox_copy_script(sandbox, script, (str(seen), "a b", "it's"), time_left_s=10.7, name=NAME)
+    assert seen.read_text() == "a b\nit's\n8\n"
+    (command,) = sandbox.commands
+    assert command.startswith("timeout -s KILL 8 sh -c ")
+    assert sandbox.timeouts == [9.0] and not logged(caplog)
+
+
+@requires_timeout
+async def test_failed_script_logs_one_warning_with_its_exit_status(caplog):
+    await run_sandbox_copy_script(LocalSandbox(), "echo no space >&2; exit 3", (), time_left_s=None, name=NAME)
+    assert logged(caplog) == [("WARNING", "Harness records not copied (exit status 3): no space\n", False)]
 
 
 # A timeout(1) that signals only the process that it starts, as BusyBox's does, and uutils' with -s KILL.

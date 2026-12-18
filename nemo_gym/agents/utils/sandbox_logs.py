@@ -6,10 +6,13 @@
 Harbor-format tasks. A sandbox session keeps the harness's own records of its run, such as Codex's session rollouts
 and Claude Code's transcripts, in its session directory, which is removed when the session closes. An adapter that
 keeps them calls ``copy_sandbox_directory`` after the harness has stopped, with a target below ``sandbox_logs_dir``.
+An adapter whose copy is more than one directory into another runs a script of its own within the same limits with
+``run_sandbox_copy_script``.
 """
 
 import asyncio
 import logging
+from collections.abc import Sequence
 from pathlib import PurePosixPath
 from shlex import quote
 from typing import Annotated
@@ -55,6 +58,21 @@ async def copy_sandbox_directory(
     logged with its traceback. Each message begins with ``name``, which names the copied files, for example
     ``Codex session rollouts``.
     """
+    await run_sandbox_copy_script(sandbox, _COPY_SCRIPT, (source, target), time_left_s=time_left_s, name=name)
+
+
+async def run_sandbox_copy_script(
+    sandbox: AsyncSandbox, script: str, arguments: Sequence[str], *, time_left_s: float | None, name: str
+) -> None:
+    """Run ``script``, a ``sh`` script that copies a harness's records inside the sandbox, within the copy's limits.
+
+    For a copy that ``copy_sandbox_directory`` does not express, such as Codex's, which replaces a file and a
+    directory. The script reads ``arguments`` as ``$1`` onwards and, after them, its limit in whole seconds. That
+    limit ends the script's shell. A ``timeout`` that signals only the process that it runs ends no child of the
+    shell, so the script runs each command that can take long under ``timeout -s KILL`` with what is left of that
+    limit when the command starts, and replaces the shell with the last one (``exec``). ``time_left_s``, ``name``
+    and what is logged are those of ``copy_sandbox_directory``.
+    """
     # timeout(1) ends the copy inside the sandbox, where a provider's command timeout may end only its client.
     # The limit is in whole seconds, which every timeout(1) accepts, and 0 would set no limit.
     limit = _COPY_TIMEOUT_S
@@ -63,7 +81,8 @@ async def copy_sandbox_directory(
     if limit < 1:
         LOG.warning("%s not copied: no capture time left", name)
         return
-    command = f"timeout -s KILL {limit} sh -c {quote(_COPY_SCRIPT)} sh {quote(source)} {quote(target)} {limit}"
+    positional = " ".join(quote(argument) for argument in arguments)
+    command = f"timeout -s KILL {limit} sh -c {quote(script)} sh {positional} {limit}"
     wait = limit + _COPY_RESERVE_S
     copy = asyncio.create_task(sandbox.exec(command, cwd="/", timeout_s=wait))
     try:

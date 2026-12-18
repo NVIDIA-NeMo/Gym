@@ -21,7 +21,7 @@ from nemo_gym.agents import (
     CleanupReceipt,
     SandboxCommand,
     SandboxSession,
-    copy_sandbox_directory,
+    run_sandbox_copy_script,
     shell_assignments,
 )
 from nemo_gym.core import MediaFile, NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
@@ -32,6 +32,34 @@ from nemo_gym.trajectory import AgentObservationBundle
 LOG = logging.getLogger(__name__)
 # Uploaded beside the runner; runs Codex behind the 429 forwarder on the runtime's Node.
 LAUNCHER_FILE = "sandbox_launcher.mjs"
+# Harbor's agent-log directory. Harbor gives it to every task environment, its Codex agent writes `codex exec --json`
+# output to codex.txt and the session rollouts to sessions/ there, and a Harbor verifier may read both.
+HARBOR_AGENT_LOGS_DIR = "/logs/agent"
+HARBOR_CODEX_OUTPUT_FILE = "codex.txt"
+# Puts a copy of the file $2 at $3 and of the directory $4 at $5, both in the directory $1, within $7 seconds, after
+# removing whatever was at $3 and $5. With $6 other than 1 it does so only when $1 exists already. The script's limit
+# ends its shell and no command that the shell started: a timeout(1) that signals only the process that it runs ends
+# no child of the shell, and one that signals its process group misses a timeout(1) below it, which starts a group of
+# its own. So every command ends by one deadline, $7 seconds after the script starts. The removal starts with the
+# script, runs under $7 and needs no clock. Each later command runs under the whole seconds that are certainly left
+# (date counts whole seconds, so up to one more than it shows may have passed), or, with none left, does not start:
+# the script then ends with the status 124. The last copy replaces the shell, which the script's limit ends (see
+# nemo_gym.agents.utils.sandbox_logs).
+_AGENT_LOGS_SCRIPT = (
+    '[ "$6" = 1 ] || [ -d "$1" ] || exit 0; '
+    "limit=$7; start=$(date +%s); "
+    "within() { "
+    "now=$(date +%s) || exit; "
+    "left=$((start + limit - now - 1)); "
+    '[ "$left" -ge 1 ] || { echo "no time left for $1" >&2; exit 124; }; '
+    'timeout -s KILL "$left" "$@"; '
+    "}; "
+    'timeout -s KILL "$limit" rm -rf -- "$3" "$5" || exit; '
+    '[ -f "$2" ] || [ -d "$4" ] || exit 0; '
+    'within mkdir -p "$1" || exit; '
+    '[ ! -f "$2" ] || within cp "$2" "$3" || exit; '
+    '[ ! -d "$4" ] || exec cp -R "$4" "$5"'
+)
 # Session files kept for a failed activation: supervisor + harness diagnostics first.
 FAILURE_ARTIFACT_FILES = (
     "output.log",
@@ -118,6 +146,9 @@ class CodexSandboxSession(AgentSessionState):
     session: SandboxSession[str]
     runtime: str
     logs_dir: str | None = None
+    # False copies into logs_dir only when the sandbox already has it: Harbor's directory, which a borrowed sandbox
+    # has when it is a Harbor task environment.
+    create_logs_dir: bool = True
     task: asyncio.Task[NeMoGymResponse] | None = None
     runtime_info: HarnessProcessInfo | None = None
     observations: AgentObservationBundle | None = None
@@ -220,6 +251,33 @@ class CodexSandboxSession(AgentSessionState):
         await self.upload_text("params.sh", shell_assignments(params))
         return SandboxCommand(argv=["bash", f"{directory}/{HARNESS_RUNNER_FILE}", f"{directory}/params.sh"])
 
+    async def copy_agent_logs(self, *, time_left_s: float | None = None) -> None:
+        """Copy Codex's logs into logs_dir in Harbor's layout: its ``exec --json`` output to codex.txt and its session
+        rollouts (CODEX_HOME/sessions) to sessions/. ``time_left_s`` is the time the artifact capture has left, or
+        None when nothing limits it. The copy runs under ``timeout`` inside the sandbox and never fails collection
+        (``run_sandbox_copy_script``).
+
+        Both replace whatever logs_dir held under those names, as Harbor's Codex agent replaces sessions/: a rollout
+        the agent wrote there during its run, or a directory or link it put in either's place, never reaches a
+        verifier that reads them. Harbor keeps an existing sessions/ when CODEX_HOME has none; here it goes anyway,
+        since the agent runs as Codex's user and could have removed CODEX_HOME/sessions itself."""
+        if not self.logs_dir:
+            return
+        await run_sandbox_copy_script(
+            self.session.sandbox,
+            _AGENT_LOGS_SCRIPT,
+            (
+                self.logs_dir,
+                f"{self.session.session_dir}/stdout.log",
+                f"{self.logs_dir}/{HARBOR_CODEX_OUTPUT_FILE}",
+                f"{self.session.session_dir}/home/.codex/sessions",
+                f"{self.logs_dir}/sessions",
+                "1" if self.create_logs_dir else "0",
+            ),
+            time_left_s=time_left_s,
+            name="Codex logs",
+        )
+
     async def _read_tail(self, name: str, max_bytes: int) -> str:
         """The last ``max_bytes`` of a session file, trimmed inside the sandbox before the download, so a huge log
         never reaches the Agent Server whole."""
@@ -315,17 +373,10 @@ class CodexSandboxSession(AgentSessionState):
             self.model_attempts = [json.loads(line) for line in attempts.splitlines()]
         except Exception:
             LOG.warning("Codex model attempt statuses unavailable", exc_info=True)
-        # The optional copy of Codex's session rollouts (CODEX_HOME/sessions) goes last and ends before the capture
-        # budget does, so a slow copy cannot cost the events.
-        if self.logs_dir:
-            left = None if self.capture_budget_s is None else started + self.capture_budget_s - time.monotonic()
-            await copy_sandbox_directory(
-                self.session.sandbox,
-                f"{self.session.session_dir}/home/.codex/sessions",
-                f"{self.logs_dir}/sessions",
-                time_left_s=left,
-                name="Codex session rollouts",
-            )
+        # The optional copy of Codex's logs goes last and ends before the capture budget does, so a slow copy cannot
+        # cost the events.
+        left = None if self.capture_budget_s is None else started + self.capture_budget_s - time.monotonic()
+        await self.copy_agent_logs(time_left_s=left)
         return events
 
     async def _events_absent(self) -> bool:
