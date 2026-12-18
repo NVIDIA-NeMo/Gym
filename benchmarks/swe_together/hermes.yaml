@@ -1,0 +1,47 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# SWE-Together with Hermes as the candidate. The environment lends its task sandbox to hermes_agent and seeds it with
+# `continuation: resume_harness_session`. Each user turn runs a new Hermes process that resumes the conversation the
+# previous turn left, under one Hermes session ID. The Agent Server stages Hermes's runtime into the sandbox, so the
+# sandbox needs no network for it.
+config_paths:
+  - benchmarks/swe_together/common.yaml
+  - responses_api_agents/hermes_agent/configs/hermes_agent.yaml
+
+swe_together_candidate:
+  _inherit_from: hermes_agent
+  responses_api_agents:
+    hermes_agent:
+      concurrency: ${oc.env:CANDIDATE_CONCURRENCY,32}
+      num_workers: 1
+      resources_server: null
+      datasets:
+        - name: swe_together
+          type: benchmark
+          taskset: swe_together:full109
+          jsonl_fpath: benchmarks/swe_together/data/full109.jsonl
+          prepare_script: benchmarks/swe_together/prepare.py
+          num_repeats: 2
+          license: Apache-2.0
+      token_id_capture: false
+      model: ${policy_model_name}
+      # Match the serving context window when overriding it; compression triggers at 85% of it.
+      context_length: 1048576
+      # The ceiling of one activation; the environment sends each activation its own budget
+      # (activation_timeout_seconds, or what is left of the interaction budget).
+      sandbox_runner_timeout_seconds: 1800
+      # Model calls per activation. Hermes ships 30, which ends a turn on these tasks within minutes; OpenCode
+      # runs without a step limit here.
+      max_turns: 1000
+      # Hermes's own default for one terminal command; hermes_agent.yaml lowers it to 60.
+      terminal_timeout: 180
+      # The task sandbox has no network beyond the model route and the package proxy, as for OpenCode
+      # (webfetch and websearch off in opencode.yaml).
+      disabled_toolsets: [web, browser]
+      # The candidate's model route is role-scoped and may refuse request metadata other than the model's own.
+      # Hermes then sends no chat-template settings: the Model Server's defaults apply, as for OpenCode.
+      chat_template_kwargs_enabled: false
+      # The environment scores provider-confirmed candidate sandbox OOM kills as zero.
+      report_agent_sandbox_oom: true
+      session_close_timeout_seconds: 300

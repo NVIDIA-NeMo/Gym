@@ -1097,7 +1097,7 @@ async def test_wrapped_simulator_failure_keeps_upstream_status_in_failure(tmp_pa
 
 
 @pytest.mark.parametrize("activation_number", [1, 2])
-@pytest.mark.parametrize("case", ["confirmed", "exit137", "verifier", "seed", "cleanup"])
+@pytest.mark.parametrize("case", ["confirmed", "exit137", "broke", "verifier", "seed", "cleanup"])
 async def test_only_confirmed_candidate_oom_completes_with_zero(tmp_path, monkeypatch, activation_number, case):
     environment = server(tmp_path)
     calls = []
@@ -1122,6 +1122,8 @@ async def test_only_confirmed_candidate_oom_completes_with_zero(tmp_path, monkey
     )
     if case == "exit137":
         oom.metadata = {"exit_code": "137", "ng_agent_outcome": '{"failure_kind":"unknown"}'}
+    if case == "broke":
+        oom.metadata = {"ng_agent_outcome": '{"failure_kind":"agent_run_error"}'}
 
     async def prepare(self, state):
         state.sandbox = SimpleNamespace(serialize=AsyncMock(return_value={}))
@@ -1181,5 +1183,7 @@ async def test_only_confirmed_candidate_oom_completes_with_zero(tmp_path, monkey
             == "count_as_zero"
         )
     else:
-        assert result.result is None and result.failure.terminal
+        # Only a harness that broke leaves the episode open to another attempt, under the label of its agent.
+        assert result.result is None and result.failure.terminal is (case != "broke")
+        assert result.failure.failure_kind == ("agent_run_error" if case == "broke" else None)
         assert not (tmp_path / "one" / "verification.json").exists()
