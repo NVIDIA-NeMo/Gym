@@ -1018,11 +1018,14 @@ Seven adapters without rollout stops keep their session as `state.session`, decl
 setting acts for them without code of their own: `browsecomp_agent`, `claude_code_agent`,
 `copilot_agent`, `hermes_agent`, `kilocode_agent`, `openclaw_agent` and `pool_agent`.
 
-The method finds no session for three adapters that hold a `SandboxSession`, so the setting does
+`nooa_agent` in `sandboxed` execution mode also keeps its session as `state.session` and declares
+`calls_model_from_sandbox`, so the method finds its session. In `embedded` mode it holds no
+`SandboxSession`.
+
+The method finds no session for two adapters that hold a `SandboxSession`, so the setting does
 nothing for them. `legal_agent_bench_native` calls the model from the Agent Server, runs only its
-tool commands in the session, and does not declare `calls_model_from_sandbox`. `nooa_agent` keeps
-its session on its runner, as `state.runner.session`. `simple_agent` keeps its session on its
-sandbox loop, as `state.sandbox_loop.session`. Such an adapter needs two things. The first is a
+tool commands in the session, and does not declare `calls_model_from_sandbox`. `simple_agent` keeps
+its session on its sandbox loop, as `state.sandbox_loop.session`. Such an adapter needs two things. The first is a
 `_find_sandbox_session` of its own that returns the session, which the seed then reads too. The
 second is a test of its own failure path, because the base class answers only when `responses()`
 raises the recorded failure itself and not another failure raised from it.

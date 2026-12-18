@@ -51,6 +51,7 @@ from nemo_gym.data.tasks.harbor import (
     HarborTask,
     HarborTaskError,
     ImageConfigError,
+    OverlayRun,
     check_task_compose_fields,
     check_task_compose_services,
     check_task_sidecar_extra_hosts,
@@ -254,7 +255,8 @@ class HarborSandboxMixin:
             # So is the user of every overlay RUN line (`USER root:1234` then `RUN ...`): the line would run with
             # the group lost or be refused by `su` half-way through the overlay, so the task is refused whole.
             for step in task.overlay:
-                self._refuse_unsupported_group(task, step.user, global_config_dict)
+                if isinstance(step, OverlayRun):
+                    self._refuse_unsupported_group(task, step.user, global_config_dict)
         in_task_image = runs_task_image and not task.overlay
         user = _creation_user(task, default) if in_task_image else None
         provider_options = self._provider_options_within(resources, task, role)
