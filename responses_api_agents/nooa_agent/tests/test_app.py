@@ -1580,12 +1580,12 @@ def test_a_model_request_may_take_the_tasks_time_budget_unless_the_run_sets_a_li
     own_budget = _params(input="task", metadata={"agent_timeout_sec": "900"})
     assert agent._payload(state, "t", "http://h:1/v1", own_budget)["model_call"] == {
         "read_timeout_seconds": 900,
-        "retries": 0,
+        "retries": 3,
     }
-    agent.config.model_call_timeout, agent.config.model_call_retries = 600, 2
+    agent.config.model_call_timeout, agent.config.model_call_retries = 600, 0
     assert agent._payload(state, "t", "http://h:1/v1", own_budget)["model_call"] == {
         "read_timeout_seconds": 600,
-        "retries": 2,
+        "retries": 0,
     }
 
 
@@ -1613,7 +1613,7 @@ def test_the_worker_is_sent_the_model_the_limits_and_the_tools_of_the_run(worker
         "model_url": "http://h:1/ng-rollout/r-0/v1",
         "max_policy_calls": 40,
         # The whole time budget: a request that is still generating is not cut and sent again.
-        "model_call": {"read_timeout_seconds": 21420, "retries": 0},
+        "model_call": {"read_timeout_seconds": 21420, "retries": 3},
         "shell_timeout_seconds": 180,
         "workdir": "/work",
         "tools": [_TOOL],

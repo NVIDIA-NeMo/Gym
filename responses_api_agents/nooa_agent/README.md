@@ -289,7 +289,7 @@ server starts.
 | `shell_timeout_seconds` | `180` | time limit of one shell command |
 | `max_policy_calls` | `null` | limit of policy model calls in one rollout; `null` is no limit |
 | `model_call_timeout` | `null` | seconds the worker waits for one model reply; `null` is the task's time budget, so a reply that is still being generated is not cut and asked for again |
-| `model_call_retries` | `0` | how often the worker sends a model request again after a timeout, a lost connection or a 5xx; Gym's model server already does. A rate limit is always waited out |
+| `model_call_retries` | `3` | how often the worker sends a model request again after a timeout, a lost connection or a 5xx, so a transient server error does not end the rollout. A rate limit is always waited out. `0` leaves every re-send to the model server |
 | `replay_reasoning` | `true` | send earlier reasoning back to the policy model, as the earlier `nooa_agent` did; training needs it |
 | `runtime_python` | `null` | an interpreter in the sandbox that already has NOOA; `null` builds and installs the runtime |
 | `nooa_source`, `agent_sources`, `runtime_constraints` | none | see [Choosing the NOOA version and the agent's repository](#choosing-the-nooa-version-and-the-agents-repository) |

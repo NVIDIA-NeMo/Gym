@@ -234,7 +234,7 @@ async def test_a_model_that_only_replies_in_text_is_graded_as_an_unfinished_atte
         await task
     assert episode.stop_reason == "text_only_limit_exceeded", (episode.stop_reason, episode.error)
     # The worker applied the model call settings this agent sent.
-    assert episode.runtime["model_call"].endswith("retries=0")
+    assert episode.runtime["model_call"].endswith("retries=3")
     response = agent._response(episode, body, "r1")
     assert response.status == "incomplete" and response.error is None
     assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": "agent_limit"}

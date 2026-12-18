@@ -229,9 +229,10 @@ class NOOAAgentConfig(BaseResponsesAPIAgentConfig):
     # still generating is never cut and sent again. The task's time budget stays the limit on elapsed time.
     model_call_timeout: float | None = Field(default=None, gt=0)
     # How often the worker's client sends a request again after a failure that is not a rate limit (a timeout,
-    # a lost connection, a 5xx). Gym's model server already sends upstream requests again, so the default is 0.
-    # A rate limit (429) is waited out and sent again whatever this says.
-    model_call_retries: int = Field(default=0, ge=0)
+    # a lost connection, a 5xx). A harness is expected to recover from a transient 5xx of the model server
+    # (the conformance scenario retry_500), so the default keeps NOOA's three. A rate limit (429) is waited out
+    # and sent again whatever this says. 0 is for a model server that already sends every request again.
+    model_call_retries: int = Field(default=3, ge=0)
     shell_timeout_seconds: int = Field(default=180, gt=0)
     # The transports of a task's own MCP servers that the NOOA worker of this run accepts (a Harbor task
     # declares them in its task.toml). The NOOA this agent pins takes all three. A task that declares a
