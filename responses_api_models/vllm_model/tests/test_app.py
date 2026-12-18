@@ -10450,14 +10450,19 @@ class TestCodexRequests:
 
     @mark.parametrize(
         ("settings", "role"),
-        [({}, "developer"), ({"replace_developer_role_with_system": True}, "system")],
-        ids=["default", "developer-as-system"],
+        [
+            ({}, "developer"),
+            ({"replace_developer_role_with_system": True}, "system"),
+            ({"replace_developer_role_with_system": True, "fold_nonleading_system_messages": True}, "user"),
+        ],
+        ids=["default", "developer-as-system", "folded"],
     )
     def test_subagent_request_ends_with_its_task(self, settings: dict[str, bool], role: str) -> None:
         """A spawned agent's first request holds its parent's conversation, which Codex passes on by default.
 
         Codex's developer messages follow that conversation. They reach the engine with the developer role, or
-        as system messages when that role is replaced.
+        as system messages when that role is replaced. ``fold_nonleading_system_messages`` sends them as user
+        messages, so the request holds one system message, at its start.
         """
         server, client = self._server(**self.CODEX_FIELDS, **settings)
         inherited = [self.USER, self.SPAWN_CALL, {**self.SPAWN_OUTPUT, "output": "aborted"}]
