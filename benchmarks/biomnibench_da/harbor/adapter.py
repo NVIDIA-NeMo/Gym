@@ -87,6 +87,10 @@ class HarborBOBTask:
             }
         )
 
+        # An explicit verifier environment does not inherit the task's prebuilt image.
+        if "environment" in task_config["verifier"]:
+            task_config["verifier"]["environment"]["docker_image"] = self.docker_image
+
         task_config["verifier"]["env"] = {
             "JUDGE_MODEL": r"${JUDGE_MODEL}",
             "JUDGE_MODEL_API_BASE": r"${JUDGE_MODEL_API_BASE}",
@@ -97,8 +101,17 @@ class HarborBOBTask:
 
     def _is_complete(self, output_dir: Path, *, skip_data: bool) -> bool:
         task_dir = output_dir / self.id
+        try:
+            config = tomllib.loads((task_dir / "task.toml").read_text())
+        except (OSError, ValueError):
+            return False
+        verifier_environment = config.get("verifier", {}).get("environment")
         return (
             (task_dir / ".done").is_file()
+            and config.get("environment", {}).get("docker_image") == self.docker_image
+            and (verifier_environment is None or verifier_environment.get("docker_image") == self.docker_image)
+            and not (task_dir / "environment/Dockerfile").exists()
+            and not (task_dir / "tests/Dockerfile").exists()
             and (not (task_dir / "environment").exists() if skip_data else (task_dir / "environment/data").is_dir())
             and (
                 not skip_data
@@ -132,6 +145,7 @@ class HarborBOBTask:
 
         ## Do not need custom Dockerfile per task.
         (task_dir / "environment/Dockerfile").unlink(missing_ok=True)
+        (task_dir / "tests/Dockerfile").unlink(missing_ok=True)
         (task_dir / "task.toml").write_text(self.toml + "\n")
         (task_dir / "instruction.md").write_text(self.instruction)
 
