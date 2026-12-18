@@ -12,7 +12,10 @@ description = "Agentic Folding on 32 RNA targets: an agent researches the target
 [gym]
 type = "benchmark"
 license = "Apache 2.0"
-# allowed_agents stays unset until a representative rollout has worked with a harness.
+# allowed_agents is left unset, so any harness is admitted (`gym eval run` still needs `--agent <harness>`).
+# `hermes_agent` is the harness this benchmark has been run with. `simple_agent` cannot run it: its shipped config
+# leaves `resources_server` unset, so `gym eval run environments/nucleo --agent simple_agent` stops at config
+# resolution with "Agent instance 'simple_agent' leaves its 'resources_server' unset ...".
 
 [gym.defaults]
 num_repeats = 1
