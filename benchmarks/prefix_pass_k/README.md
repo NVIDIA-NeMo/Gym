@@ -1,4 +1,4 @@
-# Prefix pass@K — SWE-bench Verified, DeepSWE, SWE-bench Pro, AutomationBench and Terminal-Bench 2.1
+# Prefix pass@K — SWE-bench Verified, DeepSWE, SWE-bench Pro, AutomationBench and Terminal-Bench 2.1 / 4.1
 
 Replay a captured agent trajectory up to its **decisive turn** T, hand control to
 a candidate model from there (up to 3 model turns), extract the patch, repeat K
@@ -36,6 +36,7 @@ The pieces:
 | SWE-bench Pro | backticks | 130 instances, passed-only | `pro.yaml` |
 | AutomationBench | function calling: calls to three API tools, served by the resources server | 100 tasks (`pilot100`) | `automationbench.yaml` |
 | Terminal-Bench 2.1 | fence: the function-calling trace shown tool-free, each call a fenced bash block | 83 points / 62 tasks (point set v3) | `terminal_bench_2_1.yaml` |
+| Terminal-Bench 4.1 | fence, as Terminal-Bench 2.1 | 48 points / 33 tasks (point set v4) | `terminal_bench_4_1.yaml` |
 
 The wires differ in everything the model sees -- steer, primer, prefill,
 stop list, observation format -- so a trace must be replayed on the wire it was
@@ -82,6 +83,7 @@ gym eval run --no-serve --agent prefix_pass_k_agent_deepswe \
 | `prefix_pass_k_agent_deepswe` | DeepSWE | `policy_model_deepswe` (`deepswe.yaml`) | function calling |
 | `prefix_pass_k_agent_pro` | Pro | `policy_model_pro` (`pro.yaml`) | backticks |
 | `prefix_pass_k_agent_terminal_bench_2_1` | Terminal-Bench 2.1 | `policy_model_terminal_bench_2_1` (`terminal_bench_2_1.yaml`) | fence |
+| `prefix_pass_k_agent_terminal_bench_4_1` | Terminal-Bench 4.1 | `policy_model_terminal_bench_4_1` (`terminal_bench_4_1.yaml`) | fence |
 
 Each arm's agent runs in agent sessions behind its own Environment Server,
 `<agent>_environment_server` (`single_agent_turn_legacy`): the resources server
@@ -133,6 +135,7 @@ gym env start ... +prefix_pass_k_agent_verified.responses_api_agents.prefix_pass
 | DeepSWE | **119/119** | **0/119** |
 | AutomationBench | **100/100** (replay 1..N) | **0/100** |
 | Terminal-Bench 2.1 (v3) | **83/83** at one repeat; 659/663 over 8 repeats | **0/664** over 8 repeats |
+| Terminal-Bench 4.1 (v4) | **48/48** at one repeat | **0/48** at one repeat |
 
 Each rollout also reports, in `response.metadata.prefix_pass_k` (one JSON string):
 
@@ -513,6 +516,30 @@ python -m benchmarks.prefix_pass_k.score_terminal_bench results/terminal_bench_2
 For a server that ignores `stop` add `++policy_model_terminal_bench_2_1.responses_api_models.base_model.stream=true`;
 for one that caps `stop` at four strings, `...base_model.server_stop_limit=4`.
 
+## Terminal-Bench 4.1
+
+The same points, wire, switches and scoring as Terminal-Bench 2.1, on the Terminal-Bench 4.1 packages Gym's
+`benchmarks/terminal_bench_4` pins. The task side is the stock `terminal_bench_4` resources server: it owns the task
+sandbox, lends it to the agent, and grades the collected artifacts in the package's separate verifier sandbox, per
+test (`per_test_reward`) from the verifier's CTRF report, or by the official reward for a `task_level_reward` row.
+Rows carry the egress policy and sandbox limits their point was located with. Point set v4 is TB 4.0's v3.1
+re-checked on 4.1 (one model-free repeat), with the tests renamed to what 4.1's verifiers report; 4.0 baselines do not carry over
+([terminal-bench.md](terminal-bench.md), "Terminal-Bench 4.1"). Evaluation only: the tasks carry a canary GUID.
+
+```bash
+PREFIX_PASS_K_TB_ROOT=/path/to/prefix-pass-k-tb-inputs python -m benchmarks.prefix_pass_k.prepare_terminal_bench_4_1
+
+gym env start --config benchmarks/prefix_pass_k/terminal_bench_4_1.yaml \
+    ++policy_base_url=<endpoint>/v1 ++policy_model_name=<served id>
+gym eval run --no-serve --agent prefix_pass_k_agent_terminal_bench_4_1 \
+    --input benchmarks/prefix_pass_k/data/prefix_pass_k_terminal_bench_4_1_benchmark.jsonl \
+    --output results/terminal_bench_4_1.jsonl --num-repeats 16 --concurrency 32
+python -m benchmarks.prefix_pass_k.score_terminal_bench results/terminal_bench_4_1.jsonl
+```
+
+`tb4_concurrency` (default 32) caps the task sessions the resources server runs at once, and `tb4_jobs_dir` sets
+where it keeps each attempt's artifacts.
+
 ## Data
 
 Rows are not committed (`benchmarks/.gitignore` excludes `*.jsonl`) -- rebuild
@@ -540,7 +567,9 @@ these files are committed.
 
 - **Terminal-Bench rows** are SWE-style: the block without `prefix` and `target`, under the same
   `agent_context_root`, plus the task's `task_folder`, `docker_image`, `sandbox_resources`, `verifier_timeout_s`,
-  `target_tests` and `no_break_tests`.
+  `target_tests` and `no_break_tests`. Terminal-Bench 4.1 rows instead name the pinned package (`task_name`,
+  `task_ref`, `dataset_ref`) and carry `network_policy`, `sandbox_resources`, `verifier_sandbox_resources` and, for a
+  task whose verifier writes no per-test report, `task_level_reward`.
 
 - **AutomationBench rows** carry no `prefix_pass_k` block at all, and name
   `task-<task_idx>.json` under `data/automationbench_prefixes/`, that arm's

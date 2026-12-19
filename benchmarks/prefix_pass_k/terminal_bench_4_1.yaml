@@ -1,0 +1,147 @@
+# Prefix pass@K on Terminal-Bench 4.1 (fence wire, D2 points).
+#
+# EVALUATION ONLY. Terminal-Bench 4 tasks carry a canary GUID; the rows are built
+# from trajectories on them and must never enter a training corpus (they stay out
+# of git: benchmarks/.gitignore excludes *.jsonl).
+#
+# Rows are POINTS: a step of a captured trajectory at which a set of the task's
+# tests first passes, 48 over 33 tasks in point set v4 -- TB 4.0's point set
+# v3.1 re-screened on the 4.1 packages, with the tests renamed to what 4.1's
+# verifiers report (terminal-bench.md, "Terminal-Bench 4.1"). A rollout replays
+# steps 1..T-1 and the candidate produces T onward; it passes when every test in
+# the row's `target_tests` and `no_break_tests` passes in the verifier's CTRF
+# report (or, for a `task_level_reward` row, when the official reward is 1).
+# Score with score_terminal_bench.py. `num_repeats` IS K.
+#
+# The trajectories are not in the repo: build the rows with
+#   PREFIX_PASS_K_TB_ROOT=/path/to/prefix-pass-k-tb-inputs gym eval prepare ...
+# (terminal-bench.md, "Inputs"). The tasks are the packages Gym's Terminal-Bench
+# 4.1 benchmark pins (benchmarks/terminal_bench_4/manifest.json).
+#
+# Replay, wire, grading wait and per-test reward are terminal_bench_2_1.yaml's
+# protocol v3; see there for what each agent switch reproduces. The task side is
+# the stock TB4 resources server, which owns the task sandbox, lends it to the
+# agent, collects the artifacts and grades them in the package's separate
+# verifier sandbox. Each row carries the sandbox settings its point was located
+# with: the egress policy (deny-all; PyPI for the tasks whose trajectories
+# pip-install) and the limits (the verifier's 1 CPU / 4 GB).
+#
+# Validate before quoting a number (both take zero model turns, so run them at
+# --num-repeats 1):
+#   gold check (replay 1..T; every row MUST pass):
+#     ++prefix_pass_k_agent_terminal_bench_4_1.responses_api_agents.prefix_pass_k_agent.replay_through_target=true
+#   contamination screen (replay 1..T-1; NO row may pass):
+#     ++prefix_pass_k_agent_terminal_bench_4_1.responses_api_agents.prefix_pass_k_agent.max_forwards=0
+config_paths:
+- responses_api_agents/prefix_pass_k_agent/configs/prefix_pass_k_agent.yaml
+- benchmarks/terminal_bench_4/resources.yaml
+- environment_servers/single_agent_turn_legacy/configs/single_agent_turn_legacy.yaml
+
+# The provider block the agent reconnects through to borrow the task sandbox. It
+# must reach the same OpenSandbox deployment as the resources server's
+# environment.sandbox_provider (benchmarks/terminal_bench_4/resources.yaml).
+prefix_pass_k_terminal_bench_4_1_sandbox:
+  opensandbox:
+    connection:
+      domain: ${oc.env:OPENSANDBOX_DOMAIN,localhost}
+      api_key: ${oc.env:OPENSANDBOX_API_KEY,null}
+      protocol: http
+      request_timeout_s: 300
+      use_server_proxy: true
+      transport_backend: aiohttp
+      tls_verify: false
+    operations:
+      retries: 5
+      retry_delay_s: 5
+      retry_max_delay_s: 60
+      status_poll_timeout_s: 20
+
+prefix_pass_k_terminal_bench_4_1_resources_server:
+  _inherit_from: terminal_bench_4
+  resources_servers:
+    terminal_bench_4:
+      allowed_agents: [prefix_pass_k_agent]
+      description: Pinned Terminal-Bench 4.1 tasks lent to prefix pass@K, graded per test in the separate verifier.
+      sandbox_provider_ref: prefix_pass_k_terminal_bench_4_1_sandbox
+      artifacts_dir: ${oc.select:tb4_jobs_dir,results/terminal_bench_4/prefix_pass_k}
+      max_concurrent_sessions: ${oc.select:tb4_concurrency,32}
+      per_test_reward: true
+      missing_report_is_failure: true
+      environment:
+        # The reference sandboxes capped these two thread pools at 1.
+        sandbox_env:
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+        # Shared EFS logs are a deployment feature the points were not located with.
+        efs_logs_host_path: null
+        # Schedule every sandbox as the reference did: 1 CPU / 2 GB requested
+        # (each capped at the sandbox's own limit), not the full limits.
+        sandbox_provider_options:
+          resource_requests: {cpu: 1, memory_mib: 2048, disk_gib: 6}
+
+# The checkpoint under test, as in terminal_bench_2_1.yaml (add stream=true for an
+# inference server that ignores `stop`; server_stop_limit: 4 for one that caps
+# `stop` at four strings).
+policy_model_terminal_bench_4_1:
+  responses_api_models:
+    base_model:
+      entrypoint: app.py
+      wire: fence
+      openai_base_url: ${policy_base_url}
+      # Self-hosted endpoints ignore this. Deliberately not ${policy_api_key}.
+      openai_api_key: unused-for-local-vllm
+      openai_model: ${policy_model_name}
+      max_tokens: 8192
+      temperature: 0.6
+
+prefix_pass_k_agent_terminal_bench_4_1:
+  _inherit_from: prefix_pass_k_agent
+  responses_api_agents:
+    prefix_pass_k_agent:
+      # The rows' directory: each row names its prefix file under it (prepare.write_rows). Relative to
+      # the Gym root.
+      agent_context_root: benchmarks/prefix_pass_k/data
+      wire: function_calling
+      resources_server:
+        type: resources_servers
+        name: prefix_pass_k_terminal_bench_4_1_resources_server
+      model_server:
+        type: responses_api_models
+        name: policy_model_terminal_bench_4_1
+      max_forwards: 3
+      step_timeout: 30
+      interpreter: [/bin/sh, -c]
+      exec_env:
+        PAGER: cat
+        MANPAGER: cat
+        LESS: -R
+        PIP_PROGRESS_BAR: "off"
+        TQDM_DISABLE: "1"
+      prefix_transcript: captured
+      new_session: true
+      sandboxed_harness_output: true
+      keep_candidate_text: true
+      submit_without_running: true
+      grade_wait_bg_s: 200
+      grade_wait_io: true
+      report_agent_sandbox_oom: true
+      track_git: false
+      datasets:
+        - name: prefix_pass_k_terminal_bench_4_1
+          type: benchmark
+          jsonl_fpath: benchmarks/prefix_pass_k/data/prefix_pass_k_terminal_bench_4_1_benchmark.jsonl
+          prepare_script: benchmarks/prefix_pass_k/prepare_terminal_bench_4_1.py
+          num_repeats: 16
+
+prefix_pass_k_agent_terminal_bench_4_1_environment_server:
+  _inherit_from: single_agent_turn_legacy
+  environment_servers:
+    single_agent_turn_legacy:
+      resources_server:
+        type: resources_servers
+        name: prefix_pass_k_terminal_bench_4_1_resources_server
+      agent_server:
+        type: responses_api_agents
+        name: prefix_pass_k_agent_terminal_bench_4_1
+      # The resources server lends the task sandbox at seed; the agent needs no other tool.
+      resources_tool_transports: []

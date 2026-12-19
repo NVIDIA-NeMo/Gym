@@ -25,6 +25,7 @@ per point, averaged over the task's points, then over tasks with equal weight
 | benchmark | config | default point set: rows / tasks | other point sets: rows / tasks | grading |
 |---|---|---|---|---|
 | Terminal-Bench 2.1 | `terminal_bench_2_1.yaml` | v3: 83 / 62, one trajectory per task | v2: 87 / 65 | in the task sandbox, per test |
+| Terminal-Bench 4.1 | `terminal_bench_4_1.yaml` | v4: 48 / 33 (made from TB 4.0's v3.1) | -- | in the package's verifier sandbox, per CTRF test or criterion |
 
 The prepare script builds v3 (the benchmark's section of
 `data/terminal_bench_points_v3.json` applied to the inputs' points);
@@ -46,6 +47,18 @@ $PREFIX_PASS_K_TB_ROOT/terminal_bench_2_1/
 
 The rows name each `task_folder` by its absolute path, so build them on the
 machine the resources server runs on.
+
+Terminal-Bench 4.1 rows name the packages Gym's Terminal-Bench 4.1 benchmark
+pins (`benchmarks/terminal_bench_4/manifest.json`, images pinned by digest), so
+its inputs hold no task folders or images:
+
+```
+$PREFIX_PASS_K_TB_ROOT/terminal_bench_4/
+  points_d2.json, points_d2_v3.1_added.json   point set v3.1, located on TB 4.0
+  egress_allow.json     {task_id: [hosts]}: PyPI for the tasks whose trajectories pip-install
+  resources.json        {task_id: {agent: {cpu, memory_mib, disk_gib}, verifier: {...}}}
+  runs/<task>/<trial>/agent.traj.json.gz
+```
 
 ## The wire: `fence`
 
@@ -232,3 +245,66 @@ On the 82 points v2 and v3 share, the protocol changes move no score beyond
 noise (every pass@1 difference's interval contains 0); the point-set edits
 lower scores by 0.4-2.0 points at pass@1, since what they removed was mostly
 free.
+
+## Terminal-Bench 4.1
+
+`terminal_bench_4_1.yaml` runs the same points, wire, switches and scoring on
+the Terminal-Bench 4.1 packages Gym's Terminal-Bench 4.1 benchmark pins. The
+trajectories and points were located on TB 4.0 (point set v3.1: 56 points over
+37 tasks). 4.1 changed what the verifiers report -- many tests are now
+rewardkit criteria under new names, and some tasks gained gates or tighter
+thresholds -- so the points were re-checked on 4.1 and renamed: point set v4,
+`data/terminal_bench_points_v4.json`, which records why for each change.
+
+The resources server grades a row from the verifier's CTRF report
+(`per_test_reward`): the rollout passes when every name in `target_tests` and
+`no_break_tests` is reported and passed. A row with `task_level_reward` (three
+points whose decisive step is the whole task) passes when the official reward
+is 1. A verifier that writes a reward but no report scores 0
+(`missing_report_is_failure`); the zeros Harbor itself reports (verifier
+timeout, no reward file) are scored as Gym's Terminal-Bench 4.1 benchmark
+scores them.
+
+**From v3.1 to v4.** Both checks are model-free replays on 4.1 (`gold`,
+replay 1..T, and `contamination`, replay 1..T-1, as above):
+
+| | points |
+|---|---|
+| the inputs' points (`points_d2.json` + `points_d2_v3.1_added.json`) | 60 over 38 tasks |
+| dropped by v3 on 4.0 (`interleaved-vigenere@t9`, `formal-crypto@t83`, `mvcc-lsm-compaction@t9`, `mp-checkpoint-consolidation@t60`) | 4 |
+| v3.1 | 56 over 37 tasks |
+| kept, test names unchanged | 21 |
+| kept, renamed mechanically: 4.1 reports the same tests without their file and class prefix, kebab-cased or split per entry (`test_x:HOF-1`, `test_voice_x[Alto]`, `<Class>_<test>`) | 17 |
+| kept, mapped to rewritten criteria by what each checks (`embedding-drift-monitor` x3, `formal-crypto` x2, `biped-contact-dynamics` x2) or with a removed no-break test left out (`cargo-flight-dispatch` x3) | 10 |
+| dropped: fail at T on 4.1 | 7 |
+| dropped: flaky at T on 4.1 (`gsea-proteomics@t14`) | 1 |
+| **v4** | **48 over 33 tasks** |
+
+The eight 4.1 drops:
+
+| point | on 4.1 |
+|---|---|
+| `wal-recovery-ordering@t7`..`t10` | a new fail-fast gate (`test_isolated_recovery_gate`) fails at these turns and stops the run before any target is reported; the task keeps `t11`, the first turn that passes the gate |
+| `batched-eval-parity@t23` | the target criterion's rewardkit worker times out at 55 s (3 of 3 runs) |
+| `freecad-platform-drawing@t172` (task level) | the spec consistency score is 0.79 against a new 0.9 threshold |
+| `ks-solver-cpp@t330` (task level) | relative MSE 8.4e-7 against 1e-7 |
+| `gsea-proteomics@t14` | gold 1 of 4: the replayed analysis does not reliably finish writing `/results` (`output.csv`, `gsea_stats.tsv`, `leading_edge_intersection.txt` are missing when the tests run); the task leaves the set |
+
+No mapping fell back to `task_level_reward`: every 4.0 target and no-break test
+of a kept point has a 4.1 name, and each mapped name passes at T.
+
+**Check of v4**, one repeat, `terminal_bench_4_1.yaml` as shipped:
+
+| | TB 4.1 (48 points) |
+|---|---|
+| gold (replay 1..T): passes | 48 of 48 |
+| contamination (replay 1..T-1): passes | 0 of 48; every point's targets fail at T-1 |
+| masked | 0 |
+| scored 0 by `missing_report_is_failure` | 0 |
+
+The same run checked `gsea-proteomics@t14` (above). One repeat is a
+check that the renames and drops are right, not a screen: the TB 2.1 point set
+was screened at 8 repeats per point, v4 has not been.
+
+4.0 baselines do not carry over: the tasks, the tests and the point set all
+changed. Baselines on v4 are pending.
