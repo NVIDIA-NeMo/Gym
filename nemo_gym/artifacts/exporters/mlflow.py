@@ -17,6 +17,7 @@ import json
 import logging
 import tempfile
 from collections import Counter
+from collections.abc import Iterable, Mapping
 from itertools import batched
 from os import environ
 from pathlib import Path
@@ -32,6 +33,7 @@ from mlflow.utils.validation import (
     MAX_METRICS_PER_BATCH,
     MAX_PARAM_VAL_LENGTH,
     MAX_PARAMS_TAGS_PER_BATCH,
+    MAX_TAG_VAL_LENGTH,
 )
 from omegaconf import DictConfig, OmegaConf
 
@@ -66,7 +68,7 @@ from nemo_gym.artifacts.exporters.metrics import (
 from nemo_gym.artifacts.exporters.mlflow_config import MLflowExportConfig
 from nemo_gym.artifacts.run_artifacts import RunArtifacts
 from nemo_gym.config.config_types import ConfigError, MLFlowConfig, RunExportConfig, UploadRolloutsConfigMixin
-from nemo_gym.config.global_config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME
+from nemo_gym.config.global_config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME, TASKSET_STAMP_KEY_NAME
 from nemo_gym.config.secret_utils import hide_secrets_in_container
 from nemo_gym.utils.path_utils import task_selection_path_for
 from nemo_gym.utils.task_ids import read_task_selection_record, task_ids_digest, task_selection
@@ -139,6 +141,9 @@ class MLflowExporter(BaseExporter):
     TASK_SELECTION_TAG: ClassVar[str] = "gym_task_selection"
     TASK_SELECTION_SOURCE_TAG: ClassVar[str] = "gym_task_selection_source"
     TASK_IDS_SHA256_TAG: ClassVar[str] = "gym_task_ids_sha256"
+    # The tasksets the run's results record in `_ng_taskset`, sorted and joined with commas, so that other systems that
+    # read MLflow runs can match a run by Gym's catalog names.
+    TASKSET_TAG: ClassVar[str] = "nemo.gym.taskset"
 
     def __init__(self, global_config_dict: DictConfig) -> None:
         super().__init__(global_config_dict)
@@ -184,6 +189,9 @@ class MLflowExporter(BaseExporter):
             self.client.set_tag(self.run_id, self.RESUME_COUNT_TAG, str(int(self._prior_resumes or 0) + 1))
             self.reopened = True
             return
+        if self._exported_artifacts is not None:
+            # A post-run export tags the run with its tasksets as it creates it, whether or not it uploads the rollouts.
+            tags.update(self._saved_taskset_tags(self._exported_artifacts.rollouts_jsonl_fpath))
         self.run_id = self.client.create_run(
             experiment_id, run_name=self.config.mlflow_run_name, tags=tags or None
         ).info.run_id
@@ -306,6 +314,32 @@ class MLflowExporter(BaseExporter):
             self.TASK_IDS_SHA256_TAG: digest if isinstance(digest, str) else "unknown",
         }
 
+    def _taskset_tags(self, rows: Iterable[Mapping[str, Any]]) -> dict[str, str]:
+        """``nemo.gym.taskset``: the distinct tasksets ``rows`` record, sorted and joined with commas.
+
+        Empty when the rows record no taskset, and when ``mlflow_run_tags`` sets the tag itself, which is then kept as
+        set and the rows are not read.
+        """
+        if self.TASKSET_TAG in self.config.mlflow_run_tags:
+            return {}
+        recorded = {row.get(TASKSET_STAMP_KEY_NAME) for row in rows}
+        tasksets = sorted(taskset for taskset in recorded if isinstance(taskset, str) and taskset)
+        return {self.TASKSET_TAG: _taskset_tag_value(tasksets)} if tasksets else {}
+
+    def _saved_taskset_tags(self, rollouts_fpath: Path) -> dict[str, str]:
+        """``_taskset_tags`` of a saved rollouts file that is read only for the tag.
+
+        A file or line that cannot be read logs a warning and gives no tag, never a partial one: the tag must not fail
+        an export or a run's completion. An export that uploads the rollouts reads them first, and fails on such a file.
+        """
+        try:
+            return self._taskset_tags(_result_rows(rollouts_fpath))
+        except (OSError, ValueError) as exc:
+            logger.warning(
+                f"Exporter {self.name} sets no {self.TASKSET_TAG} tag: {rollouts_fpath} cannot be read: {exc}"
+            )
+            return {}
+
     @staticmethod
     def _payload_digest(payload: Any) -> bytes:
         return hashlib.sha256(orjson.dumps(payload, option=orjson.OPT_SORT_KEYS)).digest()
@@ -337,6 +371,11 @@ class MLflowExporter(BaseExporter):
 
     def _log_rollouts(self, rollouts: list[dict[str, Any]]) -> None:
         client, run_id = self._active()
+        # A live run is tagged with the tasksets of the rollouts it is handed, which on resume include the earlier
+        # jobs' landed rollouts. A post-run export tagged its run when it created it.
+        if self._exported_artifacts is None and (taskset := self._taskset_tags(rollouts)):
+            tags = [RunTag(key, value) for key, value in taskset.items()]
+            self._retain_operation(client.log_batch(run_id, tags=tags, **self._batch_mode()))
         if self.reopened:
             # A resumed run is handed every rollout that landed in its output, and `log_table` appends to the table
             # an earlier job logged: skip the landed rollouts that table holds. A failed or no-persist attempt in the
@@ -429,6 +468,10 @@ class MLflowExporter(BaseExporter):
                 )
                 if observed != expected_value:
                     raise RuntimeError("Delivered aggregate metrics differ from the final saved aggregate.")
+            if not upload and (taskset := self._saved_taskset_tags(artifacts.rollouts_jsonl_fpath)):
+                # The rollouts never reached `_log_rollouts`, which tags a live run: tag it from the saved ones.
+                tags = [RunTag(key, value) for key, value in taskset.items()]
+                client.log_batch(run_id, tags=tags, synchronous=True)
             client.set_terminated(run_id, status="FINISHED")
             finished = client.get_run(run_id)
             if finished.info.run_id != run_id or finished.info.status != "FINISHED":
@@ -467,6 +510,45 @@ class MLflowExporter(BaseExporter):
         column = table["columns"].index("Rollout")
         rollouts = (orjson.loads(row[column]) for row in table["data"])
         return {_rollout_key(rollout) for rollout in rollouts if _landed(rollout)}
+
+
+# Ends a taskset list cut short to fit in an MLflow tag value.
+_ELIDED_TASKSETS = "..."
+
+
+def _taskset_tag_value(tasksets: list[str]) -> str:
+    """The tasksets joined with commas. A list too long for an MLflow tag value keeps the whole names that fit and ends
+    with ``...``, so that no name is cut short and a reader can tell the list is incomplete."""
+    value = ",".join(tasksets)
+    if len(value) <= MAX_TAG_VAL_LENGTH:
+        return value
+    room, kept = MAX_TAG_VAL_LENGTH - len(_ELIDED_TASKSETS), []
+    for taskset in tasksets:
+        room -= len(taskset) + len(",")
+        if room < 0:
+            break
+        kept.append(taskset)
+    logger.warning(
+        f"The MLflow tag {MLflowExporter.TASKSET_TAG} names {len(kept)} of the run's {len(tasksets)} tasksets: "
+        "the whole list does not fit in a tag value."
+    )
+    return ",".join([*kept, _ELIDED_TASKSETS])
+
+
+def _result_rows(rollouts_fpath: Path) -> Iterable[dict[str, Any]]:
+    """The rows of a saved rollouts file that a live run uploads, read one at a time. No rows when the file is gone, as
+    it may be for a post-run export that does not upload the rollouts."""
+    # Imported here: rollout collection imports the exporters.
+    from nemo_gym.artifacts.rollout_rows import NG_DISPATCH_DRAINED_KEY
+
+    if not rollouts_fpath.is_file():
+        return
+    with rollouts_fpath.open("rb") as stream:
+        for line in stream:
+            if line.strip():
+                row = orjson.loads(line)
+                if isinstance(row, dict) and not row.get(NG_DISPATCH_DRAINED_KEY):
+                    yield row
 
 
 def _rollout_key(rollout: dict[str, Any]) -> tuple[Any, Any]:
