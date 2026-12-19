@@ -42,6 +42,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import time
 from pathlib import Path
@@ -205,6 +206,11 @@ def stage_local_edgar_files(index_path: str, metadata_path: str | None, stage_di
 # Ceiling on the escalated judge output budget (see _judge_attempt). A correct judge
 # never reaches it: gpt-5.2 answers this prompt in ~200 output tokens at effort=high.
 _JUDGE_MAX_OUTPUT_TOKENS_CAP = 32768
+
+# The rubric judge template's placeholders. They are filled in one pass, so text in the question or the answer that
+# looks like a placeholder reaches the judge as written.
+_RUBRIC_JUDGE_PLACEHOLDER = re.compile(r"\{(question|generated_answer|criterion)\}")
+
 # Failed-reply text kept per criterion for debugging; bounded because these ride
 # along in every rollout row.
 _MAX_FAILED_REPLY_SAMPLES = 3
@@ -1175,10 +1181,9 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
         ``judge_max_attempts`` is spent. Falling short leaves ``score`` None
         (unresolved) — a judge failure, not a "not met".
         """
-        prompt = (
-            self._rubric_judge_prompt_template.replace("{question}", question)
-            .replace("{generated_answer}", generated_answer)
-            .replace("{criterion}", criterion["criteria"])
+        values = {"question": question, "generated_answer": generated_answer, "criterion": criterion["criteria"]}
+        prompt = _RUBRIC_JUDGE_PLACEHOLDER.sub(
+            lambda match: values[match.group(1)], self._rubric_judge_prompt_template
         )
 
         record = RubricJudgement(
