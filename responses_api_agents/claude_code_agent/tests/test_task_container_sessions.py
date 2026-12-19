@@ -45,6 +45,8 @@ def sandbox_session(runtime_info=None):
             session_dir="/tmp/session",
             workdir="/app",
             cleanup={"timed_out": False, "return_code": 0, "cleanup_confirmed": True},
+            cleanup_receipt_missing=False,
+            launch_return_code=0,
             artifacts=None,
         ),
         runtime_info=runtime_info,
