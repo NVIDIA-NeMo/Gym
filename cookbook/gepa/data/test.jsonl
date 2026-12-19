@@ -1,0 +1,48 @@
+{"id": "test-37-0000", "date_text": "10/07/26", "expected_answer": "2026-07-10", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0001", "date_text": "03/08/25", "expected_answer": "2025-08-03", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0002", "date_text": "14th May 2026", "expected_answer": "2026-05-14", "ambiguous": false, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0003", "date_text": "09/04/23", "expected_answer": "2023-04-09", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0004", "date_text": "12/02/21", "expected_answer": "2021-02-12", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0005", "date_text": "08/11/26", "expected_answer": "2026-11-08", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0006", "date_text": "06/10/29", "expected_answer": "2029-10-06", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0007", "date_text": "06/09/26", "expected_answer": "2026-09-06", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0008", "date_text": "01/02/27", "expected_answer": "2027-02-01", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0009", "date_text": "04/08/29", "expected_answer": "2029-08-04", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0010", "date_text": "11/04/29", "expected_answer": "2029-04-11", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0011", "date_text": "2021-02-16", "expected_answer": "2021-02-16", "ambiguous": false, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0012", "date_text": "02/09/25", "expected_answer": "2025-09-02", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0013", "date_text": "03/06/28", "expected_answer": "2028-06-03", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0014", "date_text": "08/07/20", "expected_answer": "2020-07-08", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0015", "date_text": "2029-04-15", "expected_answer": "2029-04-15", "ambiguous": false, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0016", "date_text": "10/12/27", "expected_answer": "2027-12-10", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0017", "date_text": "06/02/29", "expected_answer": "2029-02-06", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0018", "date_text": "2020-02-27", "expected_answer": "2020-02-27", "ambiguous": false, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0019", "date_text": "10/09/25", "expected_answer": "2025-09-10", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0020", "date_text": "10/06/24", "expected_answer": "2024-06-10", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0021", "date_text": "06/10/26", "expected_answer": "2026-10-06", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0022", "date_text": "2025-09-16", "expected_answer": "2025-09-16", "ambiguous": false, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0023", "date_text": "01/12/29", "expected_answer": "2029-12-01", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0024", "date_text": "04/07/20", "expected_answer": "2020-07-04", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0025", "date_text": "02/11/29", "expected_answer": "2029-11-02", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0026", "date_text": "10/09/28", "expected_answer": "2028-09-10", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0027", "date_text": "22nd Mar 2021", "expected_answer": "2021-03-22", "ambiguous": false, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0028", "date_text": "2026-03-16", "expected_answer": "2026-03-16", "ambiguous": false, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0029", "date_text": "12/05/26", "expected_answer": "2026-05-12", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0030", "date_text": "21st Dec 2028", "expected_answer": "2028-12-21", "ambiguous": false, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0031", "date_text": "29th Apr 2027", "expected_answer": "2027-04-29", "ambiguous": false, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0032", "date_text": "01/11/27", "expected_answer": "2027-11-01", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0033", "date_text": "05/03/28", "expected_answer": "2028-03-05", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0034", "date_text": "08/11/28", "expected_answer": "2028-11-08", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0035", "date_text": "2020-05-31", "expected_answer": "2020-05-31", "ambiguous": false, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0036", "date_text": "11/03/22", "expected_answer": "2022-03-11", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0037", "date_text": "03/10/20", "expected_answer": "2020-10-03", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0038", "date_text": "01/08/29", "expected_answer": "2029-08-01", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0039", "date_text": "2020-02-23", "expected_answer": "2020-02-23", "ambiguous": false, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0040", "date_text": "2023-12-20", "expected_answer": "2023-12-20", "ambiguous": false, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0041", "date_text": "01/03/28", "expected_answer": "2028-03-01", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0042", "date_text": "06/11/25", "expected_answer": "2025-11-06", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0043", "date_text": "12/05/21", "expected_answer": "2021-05-12", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0044", "date_text": "07/05/24", "expected_answer": "2024-05-07", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0045", "date_text": "02/06/29", "expected_answer": "2029-06-02", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0046", "date_text": "01/06/21", "expected_answer": "2021-06-01", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}
+{"id": "test-37-0047", "date_text": "01/09/21", "expected_answer": "2021-09-01", "ambiguous": true, "split": "test", "seed": 37, "extraction_mode": "full_response", "case_sensitive": true}

@@ -1,0 +1,4 @@
+system: >-
+  Normalize the supplied date to YYYY-MM-DD. Return only the date, with no explanation.
+  Two-digit years are in 2000–2099.
+user: "Date: {date_text}"

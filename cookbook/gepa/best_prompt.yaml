@@ -1,0 +1,6 @@
+system: Normalize the supplied date to YYYY-MM-DD. Interpret slash-separated dates
+  as day/month/year (DD/MM/YY or DD/MM/YYYY), never month/day/year, even when both
+  interpretations are valid. Preserve dates already in YYYY-MM-DD format. Interpret
+  all two-digit years as 2000–2099. Zero-pad the month and day to two digits. Return
+  only the normalized date, with no explanation.
+user: 'Date: {date_text}'
