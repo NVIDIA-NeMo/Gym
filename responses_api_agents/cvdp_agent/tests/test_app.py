@@ -23,11 +23,13 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
+import yaml
 from fastapi.testclient import TestClient
+from omegaconf import OmegaConf
 from pytest import MonkeyPatch
 
 from nemo_gym.client import ServerClient
-from nemo_gym.config import AggregateMetricsRequest, ModelServerRef, ResourcesServerRef
+from nemo_gym.config import AggregateMetricsRequest, BaseServerConfig, ModelServerRef, ResourcesServerRef
 from nemo_gym.core import (
     AGENT_ROUTE_FAILED,
     FailureHeader,
@@ -219,6 +221,139 @@ class TestApp:
             "safety_identifier": None,
         }
         assert _drop_nulls(expected_responses_dict) == _drop_nulls(actual_responses_dict)
+
+
+FAKE_POLICY_KEY = "fake-policy-key-cvdp-0001"  # pragma: allowlist secret
+
+
+class TestShippedConfigsKeepPolicyKeyOutOfSandbox:
+    @pytest.mark.parametrize(
+        "config_name",
+        ["cvdp_agent_generic_claude", "cvdp_agent_generic_hermes", "cvdp_agent_generic_opencode"],
+    )
+    def test_public_run_delivers_only_model_server_settings_to_the_sandbox(
+        self, config_name: str, monkeypatch: MonkeyPatch
+    ) -> None:
+        import nemo_gym.client.server_client as client_module
+        import responses_api_agents.cvdp_agent.app as cvdp_module
+
+        path = Path(__file__).parents[1] / "configs" / f"{config_name}.yaml"
+        globals_ = {
+            "policy_api_key": FAKE_POLICY_KEY,
+            "policy_base_url": "https://policy.example.test/v1",
+            "policy_model_name": "policy-model",
+            "anthropic_model_name": "claude-model",
+            "cvdp_sim_image": "docker://fixture-image",
+        }
+        resolved = OmegaConf.to_container(
+            OmegaConf.create({**globals_, **yaml.safe_load(path.read_text())}), resolve=True
+        )
+        block = resolved[config_name]["responses_api_agents"]["cvdp_agent"]
+        block.pop("datasets")
+        specs, calls, verification = [], [], []
+        reply = {
+            "id": "response-sandbox",
+            "created_at": 0,
+            "object": "response",
+            "model": "policy-model",
+            "output": [
+                {
+                    "id": "message-done",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "module a; endmodule", "annotations": []}],
+                }
+            ],
+            "parallel_tool_calls": False,
+            "tool_choice": "auto",
+            "tools": [],
+        }
+
+        class Sandbox:
+            def __init__(self, provider: object, spec: object) -> None:
+                specs.append(spec)
+
+            async def __aenter__(self) -> "Sandbox":
+                return self
+
+            async def __aexit__(self, *args: object) -> bool:
+                return False
+
+            async def start(self) -> None:
+                return None
+
+            async def exec(self, command: str, **kwargs: object) -> SimpleNamespace:
+                calls.append((command, kwargs))
+                return SimpleNamespace(return_code=0, error_type=None, stdout="", stderr="")
+
+            async def download(self, source: str, target: Path) -> None:
+                Path(target).write_text(json.dumps(reply))
+
+        async def request(method: str, url: str, **kwargs: object) -> MagicMock:
+            verification.append((method, url, kwargs["json"]))
+            response = MagicMock(status=200, cookies={})
+            response.read = AsyncMock(return_value=json.dumps(kwargs["json"] | {"reward": 1.0}).encode())
+            return response
+
+        monkeypatch.setattr(cvdp_module, "AsyncSandbox", Sandbox)
+        monkeypatch.setattr(client_module, "request", request)
+        server_client = ServerClient(
+            head_server_config=BaseServerConfig(host="127.0.0.1", port=11000),
+            global_config_dict=OmegaConf.create(
+                {
+                    "observability_enabled": False,
+                    "policy_model": {
+                        "responses_api_models": {
+                            "vllm_model": {
+                                "host": "model.example.test",
+                                "port": 8000,
+                                "entrypoint": "app.py",
+                            }
+                        }
+                    },
+                    "cvdp": {
+                        "resources_servers": {
+                            "cvdp": {
+                                "host": "resources.example.test",
+                                "port": 8001,
+                                "entrypoint": "app.py",
+                            }
+                        }
+                    },
+                }
+            ),
+        )
+        agent = CVDPAgent(
+            config=CVDPAgentConfig(
+                **{
+                    **block,
+                    "host": "127.0.0.1",
+                    "port": 8080,
+                    "name": "cvdp_agent",
+                    "sandbox_provider": {"opensandbox": {}},
+                    "deps_provision": "baked",
+                }
+            ),
+            server_client=server_client,
+        )
+        result = TestClient(agent.setup_webserver()).post(
+            "/run",
+            json={
+                "responses_create_params": {"input": "build rtl", "model": "policy-model"},
+            },
+        )
+        assert result.status_code == 200, result.text
+        assert result.json()["reward"] == 1.0
+        assert result.json()["response"]["output"][0]["content"][0]["text"] == "module a; endmodule"
+        [spec] = specs
+        delivered = json.dumps({"env": spec.env, "files": spec.files, "calls": calls})
+        assert FAKE_POLICY_KEY not in delivered
+        assert "policy.example.test" not in delivered
+        assert spec.env["NV_MODEL_URL"] == "http://model.example.test:8000"
+        assert spec.env["NV_MODEL_NAME"] == "policy-model"
+        assert verification[0][:2] == ("POST", "http://resources.example.test:8001/verify")
+        assert _drop_nulls(verification[0][2]["response"]) == reply
 
 
 class TestAgenticSandboxSpec:
@@ -1322,6 +1457,85 @@ class TestSimpleRunAttemptEvidence:
         assert result["response"]["usage"] is None
         assert result["response"]["output"] == verified[-1]["response"]["output"]
         assert result["reward"] == 0.0
+
+
+class TestSandboxEntrypointWithOpenCode:
+    def test_opencode_resolves_the_model_url_the_way_it_calls_it(
+        self, tmp_path: Path, monkeypatch: MonkeyPatch
+    ) -> None:
+        """Run the shipped entrypoint and real responses path, substituting only OpenCode CLI execution."""
+        import importlib
+        import os
+        import sqlite3
+        import sys
+
+        import responses_api_agents.opencode_agent.app as opencode_module
+
+        path = Path(__file__).parents[1] / "configs" / "cvdp_agent_generic_opencode.yaml"
+        raw = {"policy_model_name": "policy-model", "cvdp_sim_image": "docker://x", **yaml.safe_load(path.read_text())}
+        resolved = OmegaConf.to_container(OmegaConf.create(raw), resolve=True)
+        kwargs = resolved["cvdp_agent_generic_opencode"]["responses_api_agents"]["cvdp_agent"]["agent_kwargs"]
+        monkeypatch.setattr(os, "environ", {"NEMO_GYM_EXTRA_ROOTS": str(Path(__file__).resolve().parents[3])})
+        kwargs.update(repo_dir=str(tmp_path / "project"), workspace_root=str(tmp_path / "work"))
+        for name, value in {
+            "NV_MODEL_URL": "http://model.example.test:8000",
+            "NV_MODEL_NAME": "policy-model",
+            "NV_AGENT_KWARGS": json.dumps(kwargs),
+            "NV_AGENT_MODULE": "responses_api_agents.opencode_agent.app",
+            "NV_AGENT_CLASS": "OpenCodeAgent",
+            "NV_AGENT_CFG_CLASS": "OpenCodeAgentConfig",
+            "NV_TRAJ_DIR": str(tmp_path),
+            "NV_AGENT_HOME": str(tmp_path / "home"),
+            "NV_AGENT_DEPS_DIR": str(tmp_path / "deps"),
+            "HOME": "",
+            "PATH": "",
+            "XDG_CACHE_HOME": "",
+            "XDG_CONFIG_HOME": "",
+            "XDG_DATA_HOME": "",
+        }.items():
+            monkeypatch.setenv(name, value)
+        (tmp_path / "instruction.txt").write_text("build rtl")
+        seen = {}
+
+        async def run_opencode(*command: str, env: dict[str, str], cwd: str, **options: object) -> SimpleNamespace:
+            seen["command"] = command
+            seen["env"] = env
+            seen["config"] = json.loads((Path(cwd) / "opencode.json").read_text())
+            database = Path(env["XDG_DATA_HOME"]) / "opencode" / "opencode.db"
+            database.parent.mkdir(parents=True)
+            with sqlite3.connect(database) as connection:
+                connection.execute("create table session (id text, parent_id text, time_created integer)")
+                connection.execute("create table message (id text, session_id text, data text, time_created integer)")
+                connection.execute("insert into session values (?, ?, ?)", ("root", None, 0))
+                connection.execute("create table part (id text, message_id text, data text, time_created integer)")
+                connection.execute(
+                    "insert into message values (?, ?, ?, ?)",
+                    ("m", "root", json.dumps({"role": "assistant", "finish": "stop", "time": {"completed": 1}}), 0),
+                )
+                connection.execute(
+                    "insert into part values (?, ?, ?, ?)",
+                    (
+                        "p",
+                        "m",
+                        json.dumps({"type": "text", "text": "module a; endmodule"}),
+                        0,
+                    ),
+                )
+            return SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(b"", b"")))
+
+        monkeypatch.setattr(opencode_module, "ensure_opencode", lambda version: None)
+        monkeypatch.setattr(opencode_module.asyncio, "create_subprocess_exec", run_opencode)
+        monkeypatch.setattr(sys, "path", list(sys.path))
+        monkeypatch.delitem(sys.modules, "responses_api_agents.cvdp_agent.sandbox_entrypoint", raising=False)
+        importlib.import_module("responses_api_agents.cvdp_agent.sandbox_entrypoint").main()
+
+        assert seen["env"]["OPENAI_BASE_URL"] == "http://model.example.test:8000/v1"
+        assert seen["config"]["provider"]["nemo"]["options"]["baseURL"] == "http://model.example.test:8000/v1"
+        assert seen["env"]["OPENAI_API_KEY"] == "EMPTY"
+        assert seen["config"]["provider"]["nemo"]["options"]["apiKey"] == "EMPTY"
+        assert seen["command"][1:4] == ("run", "-m", "nemo/policy-model")
+        response = json.loads((tmp_path / "response.json").read_text())
+        assert response["output"][0]["content"][0]["text"] == "module a; endmodule"
 
 
 _RESOLVER_PROBE_AGENT = """
