@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import fcntl
 import json
 import math
 import os
@@ -332,13 +333,23 @@ def _unviewable(path: str, error: BaseException) -> str:
 
 
 def _opened_path(fd: int) -> Path:
-    """The path of the file open as ``fd``, as the kernel has it: where the open went, past every symbolic link."""
+    """The path of the file open as ``fd``, as the kernel has it: where the open went, past every symbolic link.
+
+    Linux names it in /proc/self/fd. macOS has no /proc, and answers fcntl's F_GETPATH instead.
+    """
     try:
         return Path(os.readlink(f"/proc/self/fd/{fd}"))
     except OSError as error:
-        # The sandbox is Linux, which has /proc. Without it the opened file cannot be checked, so the run ends rather
-        # than read it.
-        raise RuntimeError(f"view_image cannot check the file it opened: {error}") from error
+        failure = error
+    if hasattr(fcntl, "F_GETPATH"):
+        try:
+            # The path and then NULs, in a buffer of MAXPATHLEN (1024) bytes.
+            answer = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024))
+            return Path(os.fsdecode(answer.split(b"\0", 1)[0]))
+        except OSError as error:
+            failure = error
+    # Without either, the opened file cannot be checked, so the run ends rather than read it.
+    raise RuntimeError(f"view_image cannot check the file it opened: {failure}") from failure
 
 
 def _read_image(directories: ImageDirectories, path: str) -> bytes:

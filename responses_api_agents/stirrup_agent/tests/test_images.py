@@ -17,6 +17,7 @@ import struct
 import threading
 import zlib
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import stirrup.core.agent as stirrup_agent
@@ -460,11 +461,8 @@ def test_a_directory_swapped_for_a_link_out_just_before_the_open_is_refused(tmp_
     assert f"Image `{path}` is outside the workspace" in answers[1]
 
 
-def test_a_view_ends_the_run_where_the_opened_file_cannot_be_checked(tmp_path, monkeypatch):
-    """Without /proc the runner cannot tell which file an open reached. The run fails, rather than read the file
-    unchecked or answer the model that it is missing."""
-    (tmp_path / "root").mkdir()
-    (tmp_path / "root" / "receipt.png").write_bytes(_png((30, 120, 200)))
+def _without_proc(monkeypatch) -> None:
+    """Make /proc/self/fd missing, as it is on macOS."""
     readlink = os.readlink
 
     def without_proc(path, *args, **kwargs):
@@ -473,6 +471,53 @@ def test_a_view_ends_the_run_where_the_opened_file_cannot_be_checked(tmp_path, m
         return readlink(path, *args, **kwargs)
 
     monkeypatch.setattr(sandbox_runner.os, "readlink", without_proc)
+
+
+class _FcntlWithGetPath:
+    """``fcntl`` as macOS has it, for F_GETPATH only: it answers ``answer``, then NULs, in the caller's buffer."""
+
+    F_GETPATH = 50
+
+    def __init__(self, answer: str) -> None:
+        self.answer = answer
+        self.calls: list[tuple[int, bytes]] = []
+
+    def fcntl(self, fd: int, cmd: int, arg: bytes) -> bytes:
+        self.calls.append((cmd, arg))
+        path = os.fsencode(self.answer)
+        return path + bytes(len(arg) - len(path))
+
+
+@pytest.mark.parametrize("answer", ["inside", "outside"])
+def test_without_proc_the_opened_file_is_checked_through_fcntl_f_getpath(tmp_path, monkeypatch, answer):
+    """macOS has no /proc, so there the runner asks fcntl's F_GETPATH which file the open reached. A stand-in plays
+    F_GETPATH here, so this runs on Linux too: the call shows the file or refuses it by the path the stand-in gives."""
+    (tmp_path / "root").mkdir()
+    receipt = _png((30, 120, 200))
+    (tmp_path / "root" / "receipt.png").write_bytes(receipt)
+    where = {"inside": tmp_path / "root" / "receipt.png", "outside": tmp_path / "private" / "receipt.png"}[answer]
+    stand_in = _FcntlWithGetPath(str(where.resolve()))
+    _without_proc(monkeypatch)
+    monkeypatch.setattr(sandbox_runner, "fcntl", stand_in)
+
+    output, model = _run(tmp_path, "Check it.", [_view("receipt.png"), FINISH])
+
+    assert stand_in.calls == [(stand_in.F_GETPATH, bytes(1024))]
+    if answer == "inside":
+        [(_, _, url)] = _sent_images(model.requests[1])
+        assert _pixels(_decoded(url)) == _pixels(receipt)
+    else:
+        assert all(_sent_images(request) == [] for request in model.requests)
+        assert "Image `receipt.png` is outside the workspace." in _failed_view(output)
+
+
+def test_a_view_ends_the_run_where_the_opened_file_cannot_be_checked(tmp_path, monkeypatch):
+    """Without /proc and without fcntl's F_GETPATH, the runner cannot tell which file an open reached. The run fails,
+    rather than read the file unchecked or answer the model that it is missing."""
+    (tmp_path / "root").mkdir()
+    (tmp_path / "root" / "receipt.png").write_bytes(_png((30, 120, 200)))
+    _without_proc(monkeypatch)
+    monkeypatch.setattr(sandbox_runner, "fcntl", SimpleNamespace())
 
     with pytest.raises(RuntimeError, match="view_image cannot check the file it opened"):
         _run(tmp_path, "Check it.", [_view("receipt.png"), FINISH])
