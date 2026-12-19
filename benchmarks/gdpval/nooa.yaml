@@ -31,6 +31,9 @@ gdpval_nooa_agent:
         type: resources_servers
         name: gdpval_resources_server
       execution_mode: sandboxed
+      # GDPVal's time limit per task, the same in every preset, in place of NOOA's own 21,420 s: the NOOA worker,
+      # inside the environment server's default_episode_timeout_seconds (18,000), which also covers judging.
+      timeout: 12600
 
 gdpval_environment_server:
   environment_servers:
