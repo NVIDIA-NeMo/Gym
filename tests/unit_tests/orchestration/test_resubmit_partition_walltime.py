@@ -263,6 +263,7 @@ def test_partition_max_time_rejects_an_unknown_limit_and_reads_the_pool_partitio
         "max_time": "4:00:00",
         "max_time_s": 14400,
         "error": None,
+        "qos": None,
     }
     assert conn.commands == ["sinfo -h -p batch -o '%P %l'"]
     assert slurm_scheduler._partition_time_limit(Conn("batch UNLIMITED\n"), compute)["max_time_s"] is None
@@ -292,9 +293,43 @@ def test_node_pools_on_several_partitions_take_the_lowest_max_time():
         "max_time": "4:00:00",
         "max_time_s": 14400,
         "error": None,
+        "qos": None,
     }
     assert conn.commands == ["sinfo -h -p batch,long,open -o '%P %l'"]
     # Every pool's partition must be listed; one sinfo does not know leaves the limit unknown.
     assert slurm_scheduler._partition_time_limit(Conn("long 2-00:00:00\nbatch 4:00:00\n"), compute)["error"] == (
         "sinfo lists no partition open"
     )
+
+
+@pytest.mark.parametrize(
+    "max_wall, expected",
+    [
+        ("1-00:00:00\n", ("1-00:00:00", 86400, "test_qos")),
+        ("\n", ("7-00:00:00", 604800, None)),
+        ("10-00:00:00\n", ("7-00:00:00", 604800, None)),
+    ],
+)
+def test_a_shorter_qos_max_wall_bounds_the_segment(max_wall, expected):
+    """A QoS with DenyOnLimit refuses a job longer than its MaxWall at sbatch, so the shorter limit applies."""
+
+    class Conn:
+        def __init__(self):
+            self.commands = []
+
+        def run(self, commands):
+            self.commands += commands
+            return "test_partition 7-00:00:00\n" if commands[0].startswith("sinfo") else max_wall
+
+    compute = slurm_scheduler.SlurmComputeConfig.model_validate(
+        {
+            "type": "slurm",
+            "account": "a",
+            "extra_args": {"qos": "test_qos"},
+            "node_pools": {"gpu": {"partition": "test_partition"}},
+        }
+    )
+    conn = Conn()
+    limit = slurm_scheduler._partition_time_limit(conn, compute)
+    assert (limit["max_time"], limit["max_time_s"], limit["qos"]) == expected
+    assert conn.commands[1] == "sacctmgr -n -P show qos test_qos format=MaxWall"
