@@ -14,6 +14,7 @@ from httpx import ASGITransport, AsyncClient
 from starlette.middleware.sessions import SessionMiddleware
 
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
+from nemo_gym.sandbox import SandboxExecResult
 from nemo_gym.server_runtime import RolloutContextMiddleware
 from nemo_gym.server_runtime.base_server import refuse_unsupported_num_workers
 from nemo_gym.utils import IS_NEMO_GYM_FASTAPI_WORKER_KEY_NAME
@@ -486,7 +487,7 @@ async def test_cancellation_during_cleanup_delays_transport_release_and_verifica
         entered.set()
         await release.wait()
         finished.set()
-        return SimpleNamespace(return_code=0)
+        return SandboxExecResult("", "", 0)
 
     class Harness(MiniSWEHarness):
         async def setup(self):
