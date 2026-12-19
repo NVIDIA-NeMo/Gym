@@ -487,7 +487,7 @@ class TestDbHandlePostgres:
         assert '  - "free meal (k-12)":\n      data_type: DOUBLE PRECISION' in context
         assert '  - "dirty":\n      data_type: TEXT' in context  # fell back to text when loaded
         assert '- "school"."notes"."studentid" = "school"."Students"."studentid"' in context
-        assert '- "school"."grades"."studentid" = "school"."Students".' in context
+        assert '- "school"."grades"."studentid" = "school"."Students"."studentid"' in context
 
 
 def test_collect_column_values_limit_per_column_caps_the_scan(tmp_path):
