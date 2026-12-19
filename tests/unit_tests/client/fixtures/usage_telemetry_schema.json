@@ -1,0 +1,158 @@
+{
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "description": "NeMo Gym's events from the central NeMo telemetry schema (nemo-telemetry repo, schemas/anonymous_events.json, schemaVersion 1.14). Keep in sync with that file.",
+    "schemaVersion": "1.14",
+    "definitions": {
+        "types": {
+            "NemoSourceEnum": {
+                "type": "string",
+                "description": "The NeMo product that created the event.",
+                "enum": [
+                    "inference",
+                    "auditor",
+                    "datadesigner",
+                    "evaluator",
+                    "guardrails",
+                    "safe-synthesizer",
+                    "anonymizer",
+                    "agent_toolkit",
+                    "platform",
+                    "gym",
+                    "undefined"
+                ]
+            },
+            "DeploymentTypeEnum": {
+                "type": "string",
+                "description": "The deployment type the event came from.",
+                "enum": [
+                    "library",
+                    "api",
+                    "cli",
+                    "sdk",
+                    "nmp",
+                    "slurm",
+                    "slurm-nvidia-internal",
+                    "nvidia-internal",
+                    "undefined"
+                ]
+            },
+            "TaskStatusEnum": {
+                "type": "string",
+                "description": "The status of the task.",
+                "enum": [
+                    "success",
+                    "failure",
+                    "completed",
+                    "error",
+                    "canceled",
+                    "interrupted",
+                    "undefined"
+                ]
+            },
+            "RestrictedTelemetryInteger": {
+                "type": "integer",
+                "description": "Numeric count (bytes, tokens, milliseconds, exit codes), restricted to signed 64-bit integer range.",
+                "maximum": 9223372036854775807,
+                "minimum": -9223372036854775808
+            }
+        },
+        "events": {
+            "gym_cli_command": {
+                "description": "Emitted once when a NeMo Gym CLI command (gym or ng) finishes. Contains no command arguments, configuration contents, file paths, model or environment names, or other user-supplied strings.",
+                "type": "object",
+                "eventMeta": {
+                    "service": "telemetry",
+                    "gdpr": {
+                        "category": "functional",
+                        "description": "Technical metadata about a NeMo Gym CLI command: the Gym-defined command name, outcome, exit code, the exception class when Gym or one of its dependencies defines it, duration, whether this is the installation's first command, CI flag, install source, Python minor version, and operating system family. No command arguments, configuration, file paths, or free-form user strings are included.",
+                        "personalization": ""
+                    }
+                },
+                "properties": {
+                    "nemoSource": {
+                        "description": "The NeMo product that created the event. Always 'gym' for this event type.",
+                        "$ref": "#/definitions/types/NemoSourceEnum"
+                    },
+                    "deploymentType": {
+                        "description": "'cli', since a gym command sent it, unless NEMO_DEPLOYMENT_TYPE names another DeploymentTypeEnum value; NVIDIA's own runs set it to 'nvidia-internal' or 'slurm-nvidia-internal' so they can be told apart from users'.",
+                        "$ref": "#/definitions/types/DeploymentTypeEnum"
+                    },
+                    "taskStatus": {
+                        "description": "Outcome of the command: 'success', 'failure', or 'interrupted' (Ctrl-C).",
+                        "$ref": "#/definitions/types/TaskStatusEnum"
+                    },
+                    "command": {
+                        "type": "string",
+                        "description": "The Gym-defined command words, for example 'env start' or 'eval run'. Never includes arguments.",
+                        "maxLength": 64,
+                        "pattern": "^[a-z][a-z0-9_]*(-[a-z0-9_]+)*( [a-z][a-z0-9_]*(-[a-z0-9_]+)*){0,3}$"
+                    },
+                    "exitCode": {
+                        "description": "Process exit code of the command.",
+                        "$ref": "#/definitions/types/RestrictedTelemetryInteger"
+                    },
+                    "exceptionType": {
+                        "type": "string",
+                        "description": "Class name of the exception that ended the command when Gym or one of its dependencies defines it, 'other' for any other class, 'none' when no exception was raised.",
+                        "maxLength": 128,
+                        "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$"
+                    },
+                    "durationSec": {
+                        "description": "Wall-clock duration of the command in seconds.",
+                        "type": "number",
+                        "minimum": 0
+                    },
+                    "firstRun": {
+                        "type": "boolean",
+                        "description": "Whether this is the first command run by this installation."
+                    },
+                    "isCi": {
+                        "type": "boolean",
+                        "description": "Whether the command ran in a CI environment (CI, GITHUB_ACTIONS, GITLAB_CI, BUILDKITE, JENKINS_URL, or TF_BUILD set)."
+                    },
+                    "installSource": {
+                        "type": "string",
+                        "enum": [
+                            "pypi",
+                            "git",
+                            "source",
+                            "undefined"
+                        ],
+                        "description": "How NeMo Gym was installed."
+                    },
+                    "pythonVersion": {
+                        "type": "string",
+                        "maxLength": 32,
+                        "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$",
+                        "description": "Python major.minor version, for example '3.13'."
+                    },
+                    "os": {
+                        "type": "string",
+                        "enum": [
+                            "linux",
+                            "darwin",
+                            "windows",
+                            "other"
+                        ],
+                        "description": "Operating system family; 'other' for any other system."
+                    }
+                },
+                "additionalProperties": false,
+                "required": [
+                    "nemoSource",
+                    "deploymentType",
+                    "taskStatus",
+                    "command",
+                    "exitCode",
+                    "exceptionType",
+                    "durationSec",
+                    "firstRun",
+                    "isCi",
+                    "installSource",
+                    "pythonVersion",
+                    "os"
+                ]
+            }
+        }
+    }
+}
