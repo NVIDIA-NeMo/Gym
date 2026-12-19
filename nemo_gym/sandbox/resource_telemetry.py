@@ -177,10 +177,15 @@ class ResourceSampler:
         self.task = asyncio.create_task(self.run())
 
     async def stop(self) -> None:
-        if self.task is not None:
-            self.task.cancel()
-            await asyncio.gather(self.task, return_exceptions=True)
-            self.task = None
-        if not self.allocation_recorded:
-            await self.record("allocation", final=True)
-        await self.record("sample", final=True)
+        try:
+            if self.task is not None:
+                self.task.cancel()
+                await asyncio.gather(self.task, return_exceptions=True)
+                self.task = None
+            if not self.allocation_recorded:
+                await self.record("allocation", final=True)
+            await self.record("sample", final=True)
+        finally:
+            from nemo_gym.telemetry.gym_metrics import clear_sandbox_resource_samples
+
+            clear_sandbox_resource_samples(self.attributes)
