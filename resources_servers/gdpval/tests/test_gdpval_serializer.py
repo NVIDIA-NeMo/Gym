@@ -130,6 +130,7 @@ def _install_metadata(path: Path, name: str, *, version: str = "1.0", requires: 
 @pytest.fixture
 def installed_metadata(verifier: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(verifier, "distributions", lambda: distributions(path=[str(tmp_path)]))
+    monkeypatch.setattr(verifier, "PYTHON_OVERRIDES", tmp_path / "python_overrides.txt")
     return tmp_path
 
 
@@ -192,3 +193,47 @@ def test_dependency_check_uses_the_first_distribution_on_the_search_path(
     report = verifier.Report()
     verifier.check_dependencies(report)
     assert not report.failures
+
+
+@pytest.mark.parametrize(
+    ("consumer", "consumer_version", "pillow_version", "override", "accepted"),
+    [
+        ("moviepy", "2.2.1", "13.0.0", "pillow==13.0.0", True),
+        ("moviepy", "2.2.1", "13.0.0", None, False),
+        ("moviepy", "2.2.1", "13.0.0", "pillow==12.3.0", False),
+        ("moviepy", "2.2.1", "13.1.0", "pillow==13.0.0", False),
+        ("moviepy", "2.3.0", "13.0.0", "pillow==13.0.0", False),
+        ("other-consumer", "2.2.1", "13.0.0", "pillow==13.0.0", False),
+    ],
+)
+def test_dependency_check_limits_the_pillow_override(
+    verifier: ModuleType,
+    installed_metadata: Path,
+    consumer: str,
+    consumer_version: str,
+    pillow_version: str,
+    override: str | None,
+    accepted: bool,
+) -> None:
+    _install_metadata(installed_metadata, consumer, version=consumer_version, requires=("pillow>=9.2.0,<12.0",))
+    _install_metadata(installed_metadata, "pillow", version=pillow_version)
+    if override is not None:
+        verifier.PYTHON_OVERRIDES.write_text(override + "\n")
+
+    report = verifier.Report()
+    verifier.check_dependencies(report)
+    assert bool(report.failures) == (not accepted), report.failures
+    if accepted:
+        assert any("MoviePy 2.2.1" in warning for warning in report.warnings)
+
+
+def test_dependency_check_rejects_a_different_moviepy_pillow_constraint(
+    verifier: ModuleType, installed_metadata: Path
+) -> None:
+    _install_metadata(installed_metadata, "moviepy", version="2.2.1", requires=("pillow>=14",))
+    _install_metadata(installed_metadata, "pillow", version="13.0.0")
+    verifier.PYTHON_OVERRIDES.write_text("pillow==13.0.0\n")
+
+    report = verifier.Report()
+    verifier.check_dependencies(report)
+    assert report.failures

@@ -70,6 +70,8 @@ def test_dockerfile_installs_the_pinned_manifest_rather_than_loose_names():
     assert re.search(r'^\$PIP --no-deps -r "\$EFFECTIVE"$', text, re.MULTILINE), (
         "pins must be installed from the effective manifest without reinstalling excluded dependencies"
     )
+    assert "COPY gdpval_python_overrides.txt /opt/gdpval/python_overrides.txt" in text
+    assert (_CONTAINERS / "gdpval_python_overrides.txt").is_file()
     for manifest in (_PY_MANIFEST, _APT_MANIFEST):
         assert re.search(rf"^COPY {re.escape(manifest.name)} ", text, re.MULTILINE), f"{manifest.name} is not staged"
     # A loose `pip install pkg1 pkg2 ...` block would let versions drift away

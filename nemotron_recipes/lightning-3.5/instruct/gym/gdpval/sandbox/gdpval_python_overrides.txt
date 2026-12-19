@@ -1,0 +1,2 @@
+# MoviePy 2.2.1 caps Pillow below 12; the security backport pins Pillow 13.
+pillow==13.0.0
