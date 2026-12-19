@@ -102,7 +102,9 @@ def plan_benchmark(
 
     A benchmark whose config sets `harbor_target` (a Harbor-backed benchmark) is prepared as
     `gym eval run --benchmark NAME` prepares it: `task_ids` select tasks of the target by exact id, `sandbox` names
-    the sandbox provider as `--sandbox` does, and the rows are the target's materialized tasks. The files the servers
+    the sandbox provider as `--sandbox` does (a Harbor-backed benchmark has no default sandbox provider, so either
+    `sandbox` or a top-level `sandbox:` block in the benchmark config, `env.yaml` or `overrides` is required), and the
+    rows are the target's materialized tasks. The files the servers
     start from are written to `work_dir`, which is then required and must outlive `serve_benchmark`. The plan lists
     each task once, whatever `num_repeats` the benchmark sets. `PlannedBenchmark.harbor` records the dataset, the
     images and the configuration files.
