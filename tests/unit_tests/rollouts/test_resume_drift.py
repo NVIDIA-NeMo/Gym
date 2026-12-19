@@ -318,6 +318,35 @@ def test_an_operational_setting_stays_operational(key):
     assert not _is_semantic(key)
 
 
+def harbor_server(**settings) -> dict:
+    harbor = {"default_episode_timeout_seconds": 30000, "agent_timeout_sec_override": None, **settings}
+    return {"policy_model": BASE["policy_model"], "harbor": {"environment_servers": {"harbor": harbor}}}
+
+
+@pytest.mark.parametrize(("saved", "current"), [(10800, 21600), (None, 21600), (21600, None)])
+def test_a_changed_agent_time_limit_refuses_the_resume(tmp_path: Path, saved, current) -> None:
+    # The materialized rows keep each task's own limit, so only the configuration shows the changed budget.
+    path, materialized = saved_run(tmp_path, harbor_server(agent_timeout_sec_override=saved))
+    resumed = current_manifest(tmp_path, harbor_server(agent_timeout_sec_override=current))
+
+    with pytest.raises(ConfigError, match=r"semantic settings differ: .*harbor\.agent_timeout_sec_override"):
+        validate_resume(path, resumed, materialized)
+    assert not resume_drift_path_for(path).exists()
+
+
+def test_the_same_agent_time_limit_resumes_across_an_episode_timeout_change(tmp_path: Path) -> None:
+    path, materialized = saved_run(tmp_path, harbor_server(agent_timeout_sec_override=21600))
+    resumed = current_manifest(
+        tmp_path, harbor_server(agent_timeout_sec_override=21600, default_episode_timeout_seconds=36000)
+    )
+
+    with warnings.catch_warnings(record=True):
+        warnings.simplefilter("always")
+        assert validate_resume(path, resumed, materialized) is not None
+    (entry,) = [json.loads(line) for line in resume_drift_path_for(path).read_text().splitlines()]
+    assert entry["operational_keys"] == ["servers.harbor.environment_servers.harbor.default_episode_timeout_seconds"]
+
+
 def judge_with_template(template: str) -> dict:
     return {
         "policy_model": BASE["policy_model"],

@@ -52,6 +52,21 @@ harness's `report_agent_sandbox_oom`, and the row scores 0 with `failure_kind: p
 `failure_outcome_action: count_as_zero`. An OOM kill while the sandbox starts or the verifier runs is still retried
 or masked. See the [`harbor` environment server](../../environment_servers/harbor/README.md#what-it-does).
 
+To run every task with one agent budget instead, as some published Terminal-Bench 2.1 results do, set the server's
+`agent_timeout_sec_override` and raise the harness's own limit and the episode bound with it. For six hours with
+Terminus 2:
+
+```bash
+++harbor_environment_server.environment_servers.harbor.agent_timeout_sec_override=21600 \
+++harbor_environment_server.environment_servers.harbor.default_episode_timeout_seconds=36000 \
+++terminus_2_agent.responses_api_agents.terminus_2_agent.timeout=21600
+```
+
+The episode bound has to hold a sandbox start (900 seconds), the harness setup (300), the agent budget, and the
+task's verifier with its 30-second grace; 36,000 leaves 13,170 seconds for the verifier. The server refuses a bound
+that cannot hold the rest at startup, and a task whose verifier does not fit at seed, with the bound it needs.
+Report the budget with the score: each result's `responses_create_params.metadata.agent_timeout_sec` records it.
+
 ### Tasks the resources server repairs
 
 The Harbor path runs every task as published; the resources server repairs eleven of them at run time (see
