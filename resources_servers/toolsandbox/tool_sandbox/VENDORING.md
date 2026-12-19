@@ -6,16 +6,16 @@ This directory is a **vendored, modified** copy of Apple's ToolSandbox.
 - **Paper:** *ToolSandbox: A Stateful, Conversational, Interactive Evaluation
   Benchmark for LLM Tool Use Capabilities* — https://arxiv.org/abs/2408.04682
 - **Upstream copyright:** Copyright (C) 2024 Apple Inc. All Rights Reserved.
-- **License:** Apple custom source license — see [`LICENSE`](./LICENSE).
+- **License:** [Apple license text in ATTRIBUTIONS.md](../../../ATTRIBUTIONS.md#apple-mit-license-toolsandbox).
 - **Subcomponent notices:** see [`ACKNOWLEDGEMENTS`](./ACKNOWLEDGEMENTS)
-  (referenced by `LICENSE`; lists the licenses of bundled third-party
+  (referenced by the Apple license; lists the licenses of bundled third-party
   dependencies such as `ccy`, `anthropic-sdk-python`, etc.).
 
 The Apple license grants a personal, non-exclusive license to use, reproduce,
 modify, and redistribute the software in source/binary form, with or without
 modifications. It prohibits use of Apple's name/marks for endorsement and is
 provided **AS IS**. This attribution is also recorded in the repository-level
-`gym/ATTRIBUTIONS.md` under "Vendored Components (modified)".
+[ATTRIBUTIONS.md](../../../ATTRIBUTIONS.md#vendored-components-modified-by-nvidia).
 
 ## License-header policy
 
@@ -34,17 +34,17 @@ NVIDIA modifications to the vendored Apple sources are licensed under
   ```
 
   The NVIDIA changes to that file are licensed under Apache-2.0; the original
-  Apple-authored portions remain subject to the Apple license in
-  [`LICENSE`](./LICENSE). Every source file under this directory has been
+  Apple-authored portions remain subject to the Apple license linked above.
+  Every source file under this directory has been
   touched by NVIDIA (at minimum a license-header and import-style change), so
   they all carry this dual header.
 - Files **authored** by NVIDIA (e.g. `common/_linear_assignment.py`) carry a
   standard NVIDIA SPDX header (`SPDX-License-Identifier: Apache-2.0`) with the
   full Apache-2.0 boilerplate and no Apple header.
-- The Apple custom source license itself is **not** removed or relicensed: the
-  upstream [`LICENSE`](./LICENSE) and [`ACKNOWLEDGEMENTS`](./ACKNOWLEDGEMENTS)
-  are kept in-tree and reproduced in `gym/ATTRIBUTIONS.md`. Only NVIDIA's own
-  contributions are placed under Apache-2.0.
+- The [Apple license text and notices](../../../ATTRIBUTIONS.md#apple-mit-license-toolsandbox)
+  are reproduced in the root attribution file. The upstream
+  [`ACKNOWLEDGEMENTS`](./ACKNOWLEDGEMENTS) is kept in this directory. The
+  Apache-2.0 grant applies to NVIDIA's contributions.
 
 ## NVIDIA modifications
 
