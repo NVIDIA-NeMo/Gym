@@ -39,16 +39,19 @@ from responses_api_models.agentic_if_text import app as text_model
 
 
 @pytest.mark.parametrize(
-    "complete_stage,fail_last_dispatch,interrupted,fresh_resume,multiple,shared",
+    "complete_stage,fail_last_dispatch,interrupted,fresh_resume,multiple,permissions",
     [
-        (1, False, False, False, False, False),
-        (3, False, False, False, False, False),
-        (None, False, False, False, False, False),
-        (None, True, False, False, False, False),
-        (1, False, True, False, False, False),
-        (1, False, False, True, False, False),
-        (1, False, False, False, True, False),
-        (1, False, False, False, False, True),
+        (1, False, False, False, False, None),
+        (3, False, False, False, False, None),
+        (None, False, False, False, False, None),
+        (None, True, False, False, False, None),
+        (1, False, True, False, False, None),
+        (1, False, False, True, False, None),
+        (1, False, False, False, True, None),
+        (1, False, False, False, False, "private"),
+        (1, False, False, False, False, "umask"),
+        (1, False, False, False, False, "reports_umask"),
+        (1, False, False, True, False, "reports_umask"),
     ],
 )
 @pytest.mark.parametrize("reasoning_effort", [None, "high", "max"])
@@ -60,7 +63,7 @@ def test_adaptive_capture_selected_parameters_and_resume(
     interrupted,
     fresh_resume,
     multiple,
-    shared,
+    permissions,
     reasoning_effort,
 ):
     monkeypatch.setattr(gym_commit, "installed_gym_commit", lambda: "runtime-revision")
@@ -290,18 +293,29 @@ def test_adaptive_capture_selected_parameters_and_resume(
             }
         },
     }
-    result_mode = 0o600
+    result_mode = report_mode = 0o600
     resource = settings["agentic_if_realworld_resources"]["resources_servers"]["agentic_if_realworld"]
     # A value the driver does not know is refused before any work, not read as private.
     resource["output_permissions"] = "group"
     with pytest.raises(ValueError, match="output_permissions"):
         asyncio.run(rollout_driver.run_rollout_collection(config, settings))
     del resource["output_permissions"]
-    if shared:
-        # The process umask decides who reads the result files; this is what umask 027 leaves.
-        resource["output_permissions"] = "umask"
+    if permissions is not None:
+        # The process umask decides who reads the files a mode opens; this is what umask 027 leaves.
+        resource["output_permissions"] = permissions
+        if permissions == "reports_umask":
+            # Any other numeric field of a prepared row would reach the shared aggregate, so it is refused up front.
+            frozen = prepared.read_text()
+            prepared.write_text(
+                "".join(json.dumps({**row, "account_balance": 7}) + "\n" for row in dataset.prepared())
+            )
+            with pytest.raises(ValueError, match="reports_umask needs prepared rows"):
+                asyncio.run(rollout_driver.run_rollout_collection(config, settings))
+            prepared.write_text(frozen)
+            assert not (tmp_path / "out.jsonl").exists()
         monkeypatch.setattr(rollout_driver, "umask_read_mode", lambda: 0o640)
-        result_mode = 0o640
+        report_mode = 0o600 if permissions == "private" else 0o640
+        result_mode = 0o640 if permissions == "umask" else 0o600
     if fresh_resume:
         prewritten = OmegaConf.create(settings)
         recursively_hide_secrets(prewritten)
@@ -316,9 +330,11 @@ def test_adaptive_capture_selected_parameters_and_resume(
     inventory = [json.loads(line) for line in inventory_bytes.splitlines()]
     assert len(inventory) == (2 if interrupted or multiple else 1)
     assert inventory_path.stat().st_mode & 0o777 == result_mode
+    assert (tmp_path / "out.jsonl").stat().st_mode & 0o777 == result_mode
+    # reports_umask opens only the two reports, which hold scores and counts but no rollout or input text.
     assert all(
-        (tmp_path / name).stat().st_mode & 0o777 == result_mode
-        for name in ["out.jsonl", "out.summary.json", "out_aggregate_metrics.json"]
+        (tmp_path / name).stat().st_mode & 0o777 == report_mode
+        for name in ["out.summary.json", "out_aggregate_metrics.json"]
     )
     assert all("_ng_attempt_index" not in row for row in inventory)
     assert [row["_ng_task_index"] for row in inventory] == list(range(len(inventory)))

@@ -115,8 +115,8 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
     if reasoning_effort is not None and reasoning_effort not in REASONING_EFFORTS:
         raise ValueError(f"Policy reasoning effort must be null or one of {', '.join(REASONING_EFFORTS)}")
     output_permissions = resource.get("output_permissions", "private")
-    if output_permissions not in ("private", "umask"):
-        raise ValueError("output_permissions must be private or umask")
+    if output_permissions not in ("private", "umask", "reports_umask"):
+        raise ValueError("output_permissions must be private, umask or reports_umask")
     output_token_limit = resource.get("policy_output_token_limit")
     if output_token_limit is not None:
         if raw_receipt:
@@ -133,9 +133,11 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
         source_preflight(resource["split_registry_path"], resource["ground_truth_path"], directory=dataset.directory)
     directory = private_path(Path(resource["receipt_dir"]))
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    # Result files stay private unless the operator lets the process umask decide who reads them.
-    shared = output_permissions == "umask"
-    output_mode = umask_read_mode() if shared else 0o600
+    # Result files stay private unless the operator lets the process umask decide who reads them: all of them, or
+    # with reports_umask only the summary and aggregate metrics, which carry no rollout or input text.
+    shared = output_permissions != "private"
+    report_mode = umask_read_mode() if shared else 0o600
+    output_mode = report_mode if output_permissions == "umask" else 0o600
     if raw_receipt:
         policy = {
             **{k: model[k] for k in ["endpoint", "model", "api_key_env"]},
@@ -183,6 +185,11 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
     ]
     if canonical_rows != dataset.prepared():
         raise ValueError("Prepared input differs from frozen dataset")
+    if output_permissions == "reports_umask" and raw_rows != canonical_rows:
+        # The shared aggregate carries every numeric field of a record, so no other input field may enter one.
+        raise ValueError(
+            "reports_umask needs prepared rows with only task_id, verifier_metadata and responses_create_params"
+        )
     selected_rows = raw_rows[: config.limit] if config.limit else raw_rows
     rows = helper.preprocess_examples(
         selected_rows,
@@ -496,8 +503,9 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
                 if publish:
                     staged_output.chmod(output_mode)
                     staged_output.replace(output)
+                    shareable = {summary_path(output).name, aggregate_metrics_path(output).name}
                     for report in Path(pending).glob("*.json"):
-                        report.chmod(output_mode)
+                        report.chmod(report_mode if report.name in shareable else output_mode)
                         report.replace(output.parent / report.name)
     finally:
         lock.close()
@@ -567,7 +575,15 @@ def model_responded(receipt: dict, rollout: dict) -> bool:
 
 def write_reports(output: Path, results: list[dict], dataset: Dataset) -> None:
     """Save full-denominator progress while task collection is still running."""
-    write(output.with_suffix(".summary.json"), summarize(results, dataset))
+    write(summary_path(output), summarize(results, dataset))
+
+
+def summary_path(output: Path) -> Path:
+    return output.with_suffix(".summary.json")
+
+
+def aggregate_metrics_path(output: Path) -> Path:
+    return output.with_name(output.stem + "_aggregate_metrics.json")
 
 
 async def write_aggregate_metrics(output: Path, records: list[dict], client: ServerClient) -> None:
@@ -606,7 +622,7 @@ async def write_aggregate_metrics(output: Path, records: list[dict], client: Ser
     finally:
         response.release()
     write(
-        output.with_name(output.stem + "_aggregate_metrics.json"),
+        aggregate_metrics_path(output),
         [
             {
                 "agent_ref": {"name": "agentic_if_realworld_agent"},

@@ -68,6 +68,14 @@ umask as well, and an existing one keeps its permissions. Receipts and the judge
 stay private. Choose a umask and a parent directory that admit only people
 cleared for the input traces.
 
+When other accounts need only the scores, set `output_permissions: reports_umask`
+instead. The umask then applies to the summary and the aggregate metrics, which
+hold scores and counts but no rollout or input text. Every other result file stays
+readable by its owner only. A new output directory follows the umask, so those two
+files can be reached. The aggregate metrics carry every numeric field of a record,
+so in this mode a prepared row may hold only `task_id`, `verifier_metadata` and
+`responses_create_params`; the run refuses any other field before it starts.
+
 ## Measurement contract
 
 The policy receives the exact frozen single-user-message wrapper containing the
