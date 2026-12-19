@@ -12,11 +12,25 @@ The agent runs in agent sessions only: an environment server supplies the task a
 | `configs/nooa_atom_agent.yaml` | `nooa_atom_agent`: the same agent server running Atom |
 | `configs/nooa_sandboxed.yaml` | the `agent` instance for a benchmark whose environment server lends the task sandbox |
 
-Benchmark configs: `benchmarks/swebench/pro/nooa.yaml` and `atom.yaml`, `benchmarks/terminal_bench_2_1/nooa.yaml`
-and `atom.yaml`, `benchmarks/gdpval/nooa.yaml`, `benchmarks/terminal_bench_4/nooa.yaml`,
-`benchmarks/officeqa_pro/configs/nooa.yaml` and `benchmarks/babyvision_opencode_question_only/nooa.yaml`. A
-`nooa.yaml` leaves the agent class to its own choice or the default; an `atom.yaml` loads the `nooa.yaml` beside it
-and sets Atom under its benchmark policy.
+Benchmark configs, one per benchmark and agent:
+
+| Benchmark | BenchAgent | Atom | Environment |
+| --- | --- | --- | --- |
+| Terminal-Bench 2.1 | `benchmarks/terminal_bench_2_1/nooa.yaml` | `atom.yaml` | Harbor environment server |
+| Terminal-Bench 4 | `benchmarks/terminal_bench_4/bench_agent.yaml` | `nooa.yaml` | Harbor environment server |
+| SWE-bench Pro | `benchmarks/swebench/pro/nooa.yaml` | `atom.yaml` | the benchmark's resources server |
+| GDPval | `benchmarks/gdpval/nooa.yaml` | `atom.yaml` | the benchmark's resources server |
+| OfficeQA Pro | `benchmarks/officeqa_pro/configs/nooa.yaml` | `atom.yaml` | the benchmark's resources server |
+| BabyVision, question only | `benchmarks/babyvision_opencode_question_only/bench_agent.yaml` | `nooa.yaml` | the benchmark's resources server |
+
+- On the Harbor environment server each task's own time limit, resources, MCP servers and skills come from its
+  `task.toml`, as for every other harness there. `benchmarks/terminal_bench_2_1/nooa_legacy_agent.yaml` and
+  `atom_legacy_agent.yaml` are the earlier Terminal-Bench 2.1 recipes on the resources server, where every task
+  got the agent's `timeout` as its limit.
+- An Atom config sets Atom under its benchmark policy. Where a `nooa.yaml` already ran Atom it keeps doing so,
+  and the BenchAgent config beside it is `bench_agent.yaml`.
+- Every one of these configs states the live-context policy in `agent_kwargs.render_config` (a snapshot every
+  five turns), so a run does not depend on a default of NOOA or of an installation.
 
 ## Choosing the agent
 

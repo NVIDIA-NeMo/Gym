@@ -33,9 +33,13 @@ CONFIGS = [
     ["benchmarks/terminal_bench_2_1/nooa_legacy_agent.yaml"],
     ["benchmarks/terminal_bench_2_1/atom_legacy_agent.yaml"],
     ["benchmarks/gdpval/nooa.yaml"],
+    ["benchmarks/gdpval/atom.yaml"],
     ["benchmarks/terminal_bench_4/nooa.yaml"],
+    ["benchmarks/terminal_bench_4/bench_agent.yaml"],
     ["benchmarks/officeqa_pro/configs/nooa.yaml"],
+    ["benchmarks/officeqa_pro/configs/atom.yaml"],
     ["benchmarks/babyvision_opencode_question_only/nooa.yaml"],
+    ["benchmarks/babyvision_opencode_question_only/bench_agent.yaml"],
     ["resources_servers/example_session_state_mgmt/configs/example_session_state_mgmt_nooa.yaml"],
 ]
 
@@ -50,17 +54,28 @@ ATOM_BENCHMARK_KWARGS = {
 SNAPSHOT_EVERY_FIVE_TURNS = {
     "render_config": {"live_context": {"kind": "append", "every_n_turns": 5}},
 }
-# The BenchAgent configs that set agent_kwargs; every other one leaves them empty.
+# Every benchmark config states the live-context policy. A BenchAgent config sets nothing else.
 BENCH_AGENT_KWARGS = {
-    "benchmarks/terminal_bench_2_1/nooa.yaml": SNAPSHOT_EVERY_FIVE_TURNS,
+    path: SNAPSHOT_EVERY_FIVE_TURNS
+    for path in (
+        "benchmarks/swebench/pro/nooa.yaml",
+        "benchmarks/terminal_bench_2_1/nooa.yaml",
+        "benchmarks/gdpval/nooa.yaml",
+        "benchmarks/terminal_bench_4/bench_agent.yaml",
+        "benchmarks/officeqa_pro/configs/nooa.yaml",
+        "benchmarks/babyvision_opencode_question_only/bench_agent.yaml",
+    )
 }
+ATOM_ON_A_BENCHMARK = ATOM_BENCHMARK_KWARGS | SNAPSHOT_EVERY_FIVE_TURNS
 ATOM_CONFIGS = {
     "responses_api_agents/nooa_agent/configs/nooa_atom_agent.yaml": ATOM_BENCHMARK_KWARGS,
-    "benchmarks/swebench/pro/atom.yaml": ATOM_BENCHMARK_KWARGS,
-    "benchmarks/terminal_bench_2_1/atom.yaml": ATOM_BENCHMARK_KWARGS | SNAPSHOT_EVERY_FIVE_TURNS,
     "benchmarks/terminal_bench_2_1/atom_legacy_agent.yaml": ATOM_BENCHMARK_KWARGS,
-    "benchmarks/terminal_bench_4/nooa.yaml": ATOM_BENCHMARK_KWARGS,
-    "benchmarks/babyvision_opencode_question_only/nooa.yaml": ATOM_BENCHMARK_KWARGS,
+    "benchmarks/swebench/pro/atom.yaml": ATOM_ON_A_BENCHMARK,
+    "benchmarks/terminal_bench_2_1/atom.yaml": ATOM_ON_A_BENCHMARK,
+    "benchmarks/gdpval/atom.yaml": ATOM_ON_A_BENCHMARK,
+    "benchmarks/terminal_bench_4/nooa.yaml": ATOM_ON_A_BENCHMARK,
+    "benchmarks/officeqa_pro/configs/atom.yaml": ATOM_ON_A_BENCHMARK,
+    "benchmarks/babyvision_opencode_question_only/nooa.yaml": ATOM_ON_A_BENCHMARK,
 }
 
 
