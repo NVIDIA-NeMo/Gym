@@ -305,6 +305,8 @@ def _align_logprobs_to_text(
         token_end = offset + len(entry.get("token") or "")
         inside_removed = any(start <= offset and token_end <= end for start, end in removed)
         if token_end > offset and not inside_removed:
+            if any(offset < end and token_end > start for start, end in removed):
+                return None
             kept.append(entry)
         offset = token_end
     return kept or None
