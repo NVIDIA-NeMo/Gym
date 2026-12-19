@@ -64,6 +64,34 @@ Upstream judges with `gpt-4.1-mini`; to reproduce it, add
 `+judge_model_name=us/azure/openai/gpt-4.1-mini`. Scores from the two judges are not directly
 comparable.
 
+### Upstream-identical judge
+
+`configs/beam_upstream.yaml` scores as upstream's `compute_metrics.py` does: the judge prompts are
+byte-identical to upstream (pinned by sha256 in the tests), `judge_scale: partial`,
+`question_scoring: mean`, `strict_upstream: true`, and `gpt-4.1-mini` at temperature 0. It has the same
+server and agent names as `beam.yaml`, so a benchmark can point `config_paths` at it:
+
+```bash
+gym env start --config resources_servers/beam/configs/beam_upstream.yaml --model-type vllm_model \
+    +judge_api_key=$INFERENCE_API_KEY
+```
+
+The preset also changes the judge's route. `beam.yaml` uses `openai_model`, which calls
+`/v1/responses`; upstream's judge goes through chat completions (`ChatOpenAI`), and on the NVIDIA
+inference API the two routes give different `gpt-4.1-mini` verdicts for the same prompt. On a
+400-question run, 90 of 1,051 per-nugget verdicts differed, and re-judging those with the identical
+prompt matched the chat-completions verdict 77% of the time and the `/v1/responses` verdict 21% of the
+time. The preset uses `vllm_model` as the judge server, which converts the call to chat completions.
+
+`strict_upstream` stops stripping `<think>` blocks from answers and judge replies, sends empty
+answers and blank answer lines to the judge, and keeps blank rubric items. Remaining differences: an
+unparseable judge score counts as 0 (upstream falls back to `json_repair`, then raises), the judge
+output is capped at `max_output_tokens: 2048` (upstream sets no cap; a `{score, reason}` reply is far
+shorter), and equivalence checks run in concurrent batches of four, which picks the same first match as
+upstream's sequential scan. Even through the same route, `gpt-4.1-mini` at temperature 0 is not fully
+deterministic: repeated calls on identical prompts changed the verdict for about one in five of the
+nuggets that were already borderline.
+
 ## License
 
 Dataset: CC BY-SA 4.0 ([`Mohammadta/BEAM`](https://huggingface.co/datasets/Mohammadta/BEAM)).
