@@ -3,27 +3,59 @@
 
 name: Force Draft PR
 
-on:
-  pull_request_target:
-    types: [opened, ready_for_review]
-    branches: [main]
+run-name: "Force draft #${{ inputs.pr_number }} ${{ inputs.action }}"
 
-permissions:
-  contents: read
-  pull-requests: write
+# An organization automation dispatches this workflow for pull request events
+# (opened and ready_for_review on main). The inputs are hints: the draft gate
+# re-reads the pull request from the API before deciding.
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number
+        required: true
+        type: string
+      action:
+        description: Pull request event action (opened or ready_for_review)
+        required: true
+        type: string
+
+permissions: {}
 
 concurrency:
-  group: draft-gate-${{ github.event.pull_request.number }}
+  group: draft-gate-${{ inputs.pr_number }}
   queue: max
 
 jobs:
-  force-draft:
-    if: github.repository == 'NVIDIA-NeMo/Gym'
+  validate-inputs:
+    name: Validate dispatch inputs
     runs-on: ubuntu-latest
     env:
+      PR_NUMBER: ${{ inputs.pr_number }}
+      PR_ACTION: ${{ inputs.action }}
+    steps:
+      - name: Validate dispatch inputs
+        run: |
+          if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]{0,17}$ ]]; then
+            echo "::error::Input pr_number must be a positive integer pull request number."
+            exit 1
+          fi
+          if [[ "$PR_ACTION" != opened && "$PR_ACTION" != ready_for_review ]]; then
+            echo "::error::Input action must be opened or ready_for_review."
+            exit 1
+          fi
+
+  force-draft:
+    needs: [validate-inputs]
+    if: github.repository == 'NVIDIA-NeMo/Gym'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
       GH_TOKEN: ${{ github.token }}
-      PR_NUMBER: ${{ github.event.pull_request.number }}
-      PR_ACTION: ${{ github.event.action }}
+      PR_NUMBER: ${{ inputs.pr_number }}
+      PR_ACTION: ${{ inputs.action }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -38,11 +70,11 @@ jobs:
       - name: Convert PR to draft
         if: >-
           ${{ !cancelled() && (steps.gate.outputs.decision == 'draft' ||
-          (github.event.action == 'ready_for_review' && steps.gate.outcome == 'failure')) }}
+          (inputs.action == 'ready_for_review' && steps.gate.outcome == 'failure')) }}
         run: gh pr ready --undo "$PR_NUMBER" --repo "$GITHUB_REPOSITORY"
 
       - name: Explain the draft review flow
-        if: ${{ !cancelled() && github.event.action == 'opened' }}
+        if: ${{ !cancelled() && inputs.action == 'opened' }}
         shell: bash
         run: |
           guide_count=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments?per_page=100" |
@@ -54,7 +86,7 @@ jobs:
 
       - name: Explain why the PR returned to draft
         if: >-
-          ${{ !cancelled() && github.event.action == 'ready_for_review' &&
+          ${{ !cancelled() && inputs.action == 'ready_for_review' &&
           (steps.gate.outputs.decision == 'draft' || steps.gate.outcome == 'failure') }}
         env:
           GATE_OUTCOME: ${{ steps.gate.outcome }}

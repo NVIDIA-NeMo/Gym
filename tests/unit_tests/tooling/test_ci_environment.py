@@ -217,10 +217,14 @@ def test_full_suite_failure_classifier_rejects_deterministic_failures(tmp_path: 
 
 def test_full_suite_retry_is_bounded_and_reruns_only_failed_jobs() -> None:
     workflow = RETRY_FULL_TEST_WORKFLOW.read_text()
+    parsed = yaml.safe_load(workflow)
 
-    assert "github.event.workflow_run.run_attempt == 1" in workflow
-    assert "head_repository.full_name == github.repository" in workflow
-    assert "head_branch == github.event.repository.default_branch" in workflow
+    assert set(parsed[True]) == {"workflow_dispatch"}
+    assert set(parsed[True]["workflow_dispatch"]["inputs"]) == {"run_id"}
+    assert parsed["concurrency"]["group"] == "retry-full-test-suite-${{ inputs.run_id }}"
+    assert ".run_attempt == 1" in workflow
+    assert ".head_repository.full_name == $repository" in workflow
+    assert ".head_branch == $branch" in workflow
     assert "is_retryable_full_suite_failure.sh" in workflow
     assert "rerun-failed-jobs" in workflow
     assert 'select(.conclusion == "failure" and .name != "Server suite")' in workflow
@@ -263,11 +267,18 @@ def test_full_suite_retry_confines_actions_write_to_the_retry_job() -> None:
     assert retry["permissions"] == {"actions": "write"}
     assert retry["name"] == "Retry failed jobs"
     assert retry["needs"] == ["classify-failed-jobs"]
-    assert retry["if"] == f"!cancelled() && {classify['if']}"
-    assert "is_retryable_full_suite_failure.sh?ref=${HEAD_SHA}" in classify["steps"][0]["run"]
-    assert RETRY_FAILED_JOBS_FILTER in classify["steps"][0]["run"]
-    assert retry["env"]["HEAD_SHA"] == "${{ github.event.workflow_run.head_sha }}"
-    assert retry["env"]["RUN_ID"] == "${{ github.event.workflow_run.id }}"
+    assert "if" not in classify
+    assert retry["if"] == "!cancelled() && needs.classify-failed-jobs.outputs.head_sha != ''"
+    read_run, classify_step = classify["steps"]
+    assert read_run["id"] == "run"
+    assert classify["outputs"]["head_sha"] == "${{ steps.run.outputs.head_sha }}"
+    assert classify_step["if"] == "steps.run.outputs.head_sha != ''"
+    assert classify_step["env"] == {"HEAD_SHA": "${{ steps.run.outputs.head_sha }}"}
+    assert "is_retryable_full_suite_failure.sh?ref=${HEAD_SHA}" in classify_step["run"]
+    assert RETRY_FAILED_JOBS_FILTER in classify_step["run"]
+    assert classify["env"]["RUN_ID"] == "${{ inputs.run_id }}"
+    assert retry["env"]["HEAD_SHA"] == "${{ needs.classify-failed-jobs.outputs.head_sha }}"
+    assert retry["env"]["RUN_ID"] == "${{ inputs.run_id }}"
     assert retry["env"]["DEFAULT_BRANCH"] == "${{ github.event.repository.default_branch }}"
     assert retry["env"]["RETRYABLE"] == "${{ needs.classify-failed-jobs.outputs.retryable }}"
     assert retry["env"]["CLASSIFIED_JOB_IDS"] == "${{ needs.classify-failed-jobs.outputs.failed_job_ids }}"
@@ -355,6 +366,71 @@ def test_full_suite_retry_rechecks_the_run_before_retrying(
         assert "is no longer a failed first attempt of Full test suite on main; not retrying." in result.stdout
     if outcome == "deterministic":
         assert "At least one failed job was deterministic; not retrying the run." in result.stdout
+
+
+def _run_read_run_step(tmp_path: Path, run: dict, run_id: str) -> tuple[subprocess.CompletedProcess, str]:
+    job = yaml.safe_load(RETRY_FULL_TEST_WORKFLOW.read_text())["jobs"]["classify-failed-jobs"]
+    gh = tmp_path / "gh"
+    gh.write_text(
+        "#!/bin/bash\n"
+        'printf "%s\\n" "$*" >> "$GH_CALLS"\n'
+        '[[ "$*" == "api repos/NVIDIA-NeMo/Gym/actions/runs/99" ]] || { echo "unexpected gh call: $*" >&2; exit 99; }\n'
+        'printf "%s\\n" "$RUN_JSON"\n'
+    )
+    gh.chmod(0o755)
+    output = tmp_path / "output"
+    output.touch()
+    result = subprocess.run(
+        ["bash", "-e", "-c", job["steps"][0]["run"]],
+        env={
+            **os.environ,
+            "GH_TOKEN": "token",
+            "DEFAULT_BRANCH": "main",
+            "REPOSITORY": "NVIDIA-NeMo/Gym",
+            "RUN_ID": run_id,
+            "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+            "GH_CALLS": str(tmp_path / "calls"),
+            "GITHUB_OUTPUT": str(output),
+            "RUN_JSON": json.dumps(
+                {**run, "head_repository": {"full_name": run["head_repository"]}, "id": 99, "event": "push"}
+            ),
+        },
+        capture_output=True,
+        text=True,
+    )
+    return result, output.read_text()
+
+
+@pytest.mark.parametrize(
+    ("run_change", "run_id", "outcome"),
+    [
+        ({}, "99", "eligible"),
+        ({"run_attempt": 2}, "99", "skipped"),
+        ({"name": "Other workflow"}, "99", "skipped"),
+        ({"path": ".github/workflows/other.yml"}, "99", "skipped"),
+        ({"head_branch": "feature"}, "99", "skipped"),
+        ({"head_repository": "fork/Gym"}, "99", "skipped"),
+        ({"status": "in_progress", "conclusion": None}, "99", "skipped"),
+        ({"conclusion": "success"}, "99", "skipped"),
+        ({"head_sha": "not-a-sha"}, "99", "failed"),
+        ({}, "0", "failed"),
+        ({}, "99; ls", "failed"),
+        ({}, "1" * 19, "failed"),
+    ],
+)
+def test_full_suite_retry_reads_the_dispatched_run_first(
+    tmp_path: Path, run_change: dict, run_id: str, outcome: str
+) -> None:
+    result, output = _run_read_run_step(tmp_path, {**FAILED_FULL_SUITE_RUN, **run_change}, run_id)
+
+    assert (result.returncode == 0) == (outcome != "failed"), result.stdout + result.stderr
+    assert output == (f"head_sha={RETRY_HEAD_SHA}\n" if outcome == "eligible" else "")
+    if outcome == "skipped":
+        assert "is not a failed first attempt of Full test suite on main; not retrying." in result.stdout
+    if run_id != "99":
+        assert "::error::" in result.stdout
+        assert run_id not in result.stdout
+        assert not (tmp_path / "calls").exists()
 
 
 def test_github_full_test_jobs_reclaim_disk_before_dependency_restore() -> None:
