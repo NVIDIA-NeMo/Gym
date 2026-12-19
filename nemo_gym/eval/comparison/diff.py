@@ -33,10 +33,12 @@ from nemo_gym.eval.comparison.schema import (
     AgentComparison,
     CandidateMetricValue,
     FlipSummary,
+    FlipTaskId,
     MetricRow,
     MetricValue,
     TaskFlip,
 )
+from nemo_gym.eval.comparison.task_digests import pair_tasks
 from nemo_gym.metrics.metrics_config import COMPLETION_TOKEN_METRIC_NAMES, PassMajorityStat, Stat, is_primary_metric
 
 
@@ -258,7 +260,9 @@ def _per_repeat_rewards(group: Dict[str, Any]) -> Optional[List[float]]:
 
 
 def _looks_binary(
-    common: Sequence[int], baseline_groups: Dict[int, Dict[str, Any]], candidate_groups: Dict[int, Dict[str, Any]]
+    pairs: Sequence[Tuple[int, int]],
+    baseline_groups: Dict[int, Dict[str, Any]],
+    candidate_groups: Dict[int, Dict[str, Any]],
 ) -> bool:
     """Whether every observed reward on both sides is exactly 0 or 1.
 
@@ -266,8 +270,8 @@ def _looks_binary(
     is still recognised as binary. Falls back to mean only when a task has neither min nor max
     recorded.
     """
-    for task_index in common:
-        for groups in (baseline_groups, candidate_groups):
+    for baseline_index, candidate_index in pairs:
+        for groups, task_index in ((baseline_groups, baseline_index), (candidate_groups, candidate_index)):
             group = groups[task_index]
             observed = [value for value in (group.get(TASK_MIN_KEY), group.get(TASK_MAX_KEY)) if value is not None]
             if not observed:
@@ -307,12 +311,23 @@ def _flip_direction(baseline_score: float, candidate_score: float) -> Optional[s
     return None
 
 
-def build_flip_summary(baseline: LoadedRun, candidate: LoadedRun, *, candidate_index: int = 0) -> FlipSummary:
-    """Per-task movement between the two runs, joined on task index.
+def _scored_tasks_without_task_id(run: LoadedRun, groups: Dict[int, Dict[str, Any]]) -> int:
+    """How many of the run's scored tasks record no task ID."""
+    return sum(
+        1
+        for task_index, group in groups.items()
+        if _numeric(group.get(TASK_MEAN_KEY)) is not None and task_index not in run.task_records
+    )
 
-    `*_aggregate_metrics.json` carries no task identity, so tasks are matched by
-    `_ng_task_index` alone -- which assumes both runs used the same dataset, split, limit and
-    ordering.
+
+def build_flip_summary(baseline: LoadedRun, candidate: LoadedRun, *, candidate_index: int = 0) -> FlipSummary:
+    """Per-task movement between the two runs.
+
+    Tasks are matched by task ID when both runs' aggregate metrics record one for every scored task (`pair_tasks`),
+    so the runs may order them differently. When a run records none, as one aggregated before aggregates recorded
+    them, tasks are matched by `_ng_task_index`, which assumes both runs used the same dataset, split, limit and
+    ordering. Tasks that cannot be matched either way, as when a run records one task ID at two task indexes, make
+    the flips unavailable.
     """
     if baseline.flip_unavailable_reason or candidate.flip_unavailable_reason:
         return FlipSummary(
@@ -326,12 +341,38 @@ def build_flip_summary(baseline: LoadedRun, candidate: LoadedRun, *, candidate_i
         )
     baseline_groups = _groups_by_task(baseline)
     candidate_groups = _groups_by_task(candidate)
-    common = sorted(set(baseline_groups) & set(candidate_groups))
+    pairing = pair_tasks(baseline.task_records, candidate.task_records)
+    reason = None
+    if pairing.problem:
+        reason = f"tasks cannot be matched by task ID: {pairing.problem}."
+    elif pairing.by_task_id:
+        unrecorded = [
+            f"the {label} records no task ID for {count} of its scored tasks"
+            for label, run, groups in (
+                ("baseline", baseline, baseline_groups),
+                ("candidate", candidate, candidate_groups),
+            )
+            if (count := _scored_tasks_without_task_id(run, groups))
+        ]
+        if unrecorded:
+            reason = f"tasks cannot be matched by task ID: {'; '.join(unrecorded)}."
+    if reason is not None:
+        return FlipSummary(candidate_index=candidate_index, mode="unavailable", reason=reason)
+    if pairing.by_task_id:
+        pairs = [
+            (baseline_index, candidate_task_index)
+            for baseline_index, candidate_task_index in pairing.pairs.items()
+            if baseline_index in baseline_groups and candidate_task_index in candidate_groups
+        ]
+    else:
+        pairs = [(task_index, task_index) for task_index in sorted(baseline_groups.keys() & candidate_groups.keys())]
+    matched_by = "task_id" if pairing.by_task_id else "task_index"
     counts = {
         "field": FLIP_FIELD,
-        "common_task_count": len(common),
-        "baseline_only_task_count": len(set(baseline_groups) - set(candidate_groups)),
-        "candidate_only_task_count": len(set(candidate_groups) - set(baseline_groups)),
+        "matched_by": matched_by,
+        "common_task_count": len(pairs),
+        "baseline_only_task_count": len(baseline_groups.keys() - {pair[0] for pair in pairs}),
+        "candidate_only_task_count": len(candidate_groups.keys() - {pair[1] for pair in pairs}),
     }
 
     if not baseline_groups or not candidate_groups:
@@ -341,23 +382,26 @@ def build_flip_summary(baseline: LoadedRun, candidate: LoadedRun, *, candidate_i
             reason="one or both runs recorded no per-task metrics.",
             **counts,
         )
-    if not common:
+    if not pairs:
         return FlipSummary(
             candidate_index=candidate_index,
             mode="unavailable",
             reason=(
-                f"no overlapping task indices (baseline has {len(baseline_groups)}, "
+                f"no shared task IDs (baseline has {len(baseline_groups)} tasks, "
+                f"candidate has {len(candidate_groups)})."
+                if pairing.by_task_id
+                else f"no overlapping task indices (baseline has {len(baseline_groups)}, "
                 f"candidate has {len(candidate_groups)})."
             ),
             **counts,
         )
 
-    scored: List[Tuple[int, float, float]] = []
-    for task_index in common:
-        baseline_score = _numeric(baseline_groups[task_index].get(TASK_MEAN_KEY))
-        candidate_score = _numeric(candidate_groups[task_index].get(TASK_MEAN_KEY))
+    scored: List[Tuple[int, int, float, float]] = []
+    for baseline_index, candidate_task_index in pairs:
+        baseline_score = _numeric(baseline_groups[baseline_index].get(TASK_MEAN_KEY))
+        candidate_score = _numeric(candidate_groups[candidate_task_index].get(TASK_MEAN_KEY))
         if baseline_score is not None and candidate_score is not None:
-            scored.append((task_index, baseline_score, candidate_score))
+            scored.append((baseline_index, candidate_task_index, baseline_score, candidate_score))
 
     if not scored:
         return FlipSummary(
@@ -367,21 +411,29 @@ def build_flip_summary(baseline: LoadedRun, candidate: LoadedRun, *, candidate_i
             **counts,
         )
 
-    def flip(task_index: int, baseline_score: float, candidate_score: float, direction: str) -> TaskFlip:
+    def flip(
+        baseline_index: int, candidate_task_index: int, baseline_score: float, candidate_score: float, direction: str
+    ) -> TaskFlip:
+        task_id = None
+        if pairing.by_task_id:
+            # One task ID per task index, which pairing by task ID checked.
+            [(taskset, task_id_value, _), *_] = baseline.task_records[baseline_index]
+            task_id = FlipTaskId(taskset=taskset, task_id=task_id_value)
         return TaskFlip(
-            task_index=task_index,
+            task_index=baseline_index,
             baseline_score=baseline_score,
             candidate_score=candidate_score,
             delta=candidate_score - baseline_score,
             direction=direction,  # type: ignore[arg-type]
-            baseline_rewards=_per_repeat_rewards(baseline_groups[task_index]),
-            candidate_rewards=_per_repeat_rewards(candidate_groups[task_index]),
+            baseline_rewards=_per_repeat_rewards(baseline_groups[baseline_index]),
+            candidate_rewards=_per_repeat_rewards(candidate_groups[candidate_task_index]),
+            task_id=task_id,
         )
 
-    if not _looks_binary([task_index for task_index, _, _ in scored], baseline_groups, candidate_groups):
+    if not _looks_binary([(b, c) for b, c, _, _ in scored], baseline_groups, candidate_groups):
         movers = [
-            flip(task_index, baseline_score, candidate_score, "changed")
-            for task_index, baseline_score, candidate_score in scored
+            flip(baseline_index, candidate_task_index, baseline_score, candidate_score, "changed")
+            for baseline_index, candidate_task_index, baseline_score, candidate_score in scored
             if candidate_score != baseline_score
         ]
         movers.sort(key=lambda item: (-abs(item.delta), item.task_index))
@@ -396,7 +448,7 @@ def build_flip_summary(baseline: LoadedRun, candidate: LoadedRun, *, candidate_i
 
     flips: List[TaskFlip] = []
     tied = unchanged = 0
-    for task_index, baseline_score, candidate_score in scored:
+    for baseline_index, candidate_task_index, baseline_score, candidate_score in scored:
         direction = _flip_direction(baseline_score, candidate_score)
         if direction is None:
             if PASS_THRESHOLD in (baseline_score, candidate_score):
@@ -404,7 +456,7 @@ def build_flip_summary(baseline: LoadedRun, candidate: LoadedRun, *, candidate_i
             else:
                 unchanged += 1
             continue
-        flips.append(flip(task_index, baseline_score, candidate_score, direction))
+        flips.append(flip(baseline_index, candidate_task_index, baseline_score, candidate_score, direction))
 
     # Regressions first, then by how far the task moved.
     flips.sort(key=lambda item: (item.direction != "pass_to_fail", -abs(item.delta), item.task_index))

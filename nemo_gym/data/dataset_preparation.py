@@ -47,6 +47,7 @@ from nemo_gym.config.global_config import (
     ROLLOUT_ID_KEY_NAME,
     ROLLOUT_INDEX_KEY_NAME,
     SKIP_TOKEN_CAPTURE_KEY_NAME,
+    TASK_DIGEST_KEY_NAME,
     TASK_ID_STAMP_KEY_NAME,
     TASK_INDEX_KEY_NAME,
     TASK_SOURCE_KEY_NAME,
@@ -81,6 +82,7 @@ from nemo_gym.data.task_materialization import (
     flat_row_task_id,
     materialize_task,
     require_row_in_taskset,
+    task_digest,
 )
 from nemo_gym.server_runtime.base_resources_server import BaseRunRequest
 
@@ -1323,8 +1325,11 @@ This could be due to a change in how metrics are calculated, leading to outdated
 
         Every row of a dataset that declares a taskset gets its task ID here: its own, else its line in its own file,
         counted before repeats. A flat row records it as ``_ng_task_id`` and an episode request in ``task_id``, and
-        every later reader takes it from there. A task ID that names more than one task in its taskset
-        (``TaskIdCheck``) is reported as a warning; the datasets are collated all the same.
+        every later reader takes it from there. Beside it, each flat row of such a dataset, including one turned into
+        an episode request, records the digest of its content in ``_ng_digest`` (``task_digest``, taken once per source
+        line, before the prompt template); a row supplied as an episode request keeps the digest it carries. A task ID
+        that names more than one task in its taskset (``TaskIdCheck``) is reported as a warning; the datasets are
+        collated all the same.
         """
         paths_to_collate = []
         used_prepare_paths: set[Path] = set()
@@ -1382,6 +1387,15 @@ This could be due to a change in how metrics are calculated, leading to outdated
                             continue
                         row = json.loads(line)
                         source_line = row_index // d.num_repeats
+                        flat = not is_materialized_task_row(row)
+                        if flat:
+                            # A row collated before keeps no digest from then: it is no task field, and a taskset's
+                            # row gets it again here, before the prompt template, so one task keeps its digest under
+                            # another template. (A Harbor row's digest is a field of its task_data.)
+                            row.pop(TASK_DIGEST_KEY_NAME, None)
+                        # The repeats of a source line are copies of its first, so they share its digest.
+                        if row_index % d.num_repeats == 0:
+                            digest = task_digest(row) if flat and d.taskset is not None else None
 
                         if prompt_cfg:
                             validate_prompt_compatibility([row], prompt_cfg)
@@ -1432,6 +1446,7 @@ This could be due to a change in how metrics are calculated, leading to outdated
                             }
                             row = materialize_task(row, taskset=d.taskset, task_index=task_index)
                             row.update(identity)
+                            row[TASK_DIGEST_KEY_NAME] = digest
                         elif d.taskset is not None:
                             # Without a route the taskset only names the tasks: the row stays flat and runs as one,
                             # and rollout collection copies these stamps onto its result.
@@ -1440,8 +1455,17 @@ This could be due to a change in how metrics are calculated, leading to outdated
                                 "taskset": d.taskset,
                                 "task_id": flat_row_task_id(row, task_index=task_index),
                             }
+                            row[TASK_DIGEST_KEY_NAME] = digest
                         if d.taskset is not None and row_index % d.num_repeats == 0:
-                            task_ids.add(row, taskset=d.taskset, source=str(d.jsonl_fpath), line=source_line + 1)
+                            # The check compares the fields collated. Without a prompt template they are the ones
+                            # the digest was taken from, so it reuses the digest; a template changed them since.
+                            task_ids.add(
+                                row,
+                                taskset=d.taskset,
+                                source=str(d.jsonl_fpath),
+                                line=source_line + 1,
+                                digest=None if prompt_cfg else digest,
+                            )
                         target.write(f"{json.dumps(row)}\n")
 
                 if validator is not None and (not validator.report.clean or validator.report.unknown_keys):

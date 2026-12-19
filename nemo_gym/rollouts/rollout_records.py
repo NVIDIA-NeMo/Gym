@@ -24,7 +24,7 @@ import os
 import re
 import warnings
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -34,7 +34,13 @@ import orjson
 from pydantic import ValidationError
 
 from nemo_gym.config.config_types import ConfigError
-from nemo_gym.config.global_config import ATTEMPT_INDEX_KEY_NAME, ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME
+from nemo_gym.config.global_config import (
+    ATTEMPT_INDEX_KEY_NAME,
+    ROLLOUT_INDEX_KEY_NAME,
+    TASK_DIGEST_KEY_NAME,
+    TASK_ID_STAMP_KEY_NAME,
+    TASK_INDEX_KEY_NAME,
+)
 from nemo_gym.core.episode_context import maybe_rollout_id_from_run_body
 from nemo_gym.core.episode_types import EpisodeId
 from nemo_gym.core.failure_kinds import (
@@ -42,6 +48,7 @@ from nemo_gym.core.failure_kinds import (
     ROLLOUT_ALLOCATION_ENDED,
     FailureClassificationConfig,
 )
+from nemo_gym.metrics.reward_profile import MASK_SAMPLE_FIELD
 from nemo_gym.rollouts.rollout_outcomes import RolloutFailureRecord
 from nemo_gym.rollouts.rollout_recovery import (
     RunManifest,
@@ -200,6 +207,37 @@ class RolloutRecord:
             if actual != self.expected_identity:
                 raise ConfigError(f"Saved record identity changed after indexing {self.path} at byte {self.offset}.")
         return row
+
+
+def task_digest_entries(results: Iterable[Mapping[str, object]]) -> list[dict[str, object]]:
+    """The task each scored result ran, by task index: its task ID (``_ng_task_id``) and content digest (``_ng_digest``).
+
+    One entry per distinct task index, task ID and digest, in task-index order, for an aggregate-metrics entry to
+    record, so a comparison checks the tasks of the results its metrics were computed from. A masked result, which
+    the score leaves out, and a result that names no task index, task ID or digest are skipped.
+    """
+    tasks: set[tuple[int, str, str, str]] = set()
+    for result in results:
+        if result.get(MASK_SAMPLE_FIELD):
+            continue
+        index, task, digest = (
+            result.get(TASK_INDEX_KEY_NAME),
+            result.get(TASK_ID_STAMP_KEY_NAME),
+            result.get(TASK_DIGEST_KEY_NAME),
+        )
+        if type(index) is not int or index < 0 or not isinstance(task, Mapping) or not isinstance(digest, str):
+            continue
+        taskset, task_id = task.get("taskset"), task.get("task_id")
+        if isinstance(taskset, str) and isinstance(task_id, str):
+            tasks.add((index, taskset, task_id, digest))
+    return [
+        {
+            TASK_INDEX_KEY_NAME: index,
+            TASK_ID_STAMP_KEY_NAME: {"taskset": taskset, "task_id": task_id},
+            TASK_DIGEST_KEY_NAME: digest,
+        }
+        for index, taskset, task_id, digest in sorted(tasks)
+    ]
 
 
 def iter_record_rows(records: Iterable[RolloutRecord]) -> Iterator[dict]:
