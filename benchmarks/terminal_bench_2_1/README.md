@@ -123,9 +123,13 @@ server's keys, and `++` keys merge without an error, so map them:
 - `++use_absolute_ip=true`: not needed; the harness in the sandbox calls Gym's model server at the address the run's
   servers listen on, so set `default_host` to one the sandboxes can reach.
 - `gym env start` with `gym eval run --no-serve`, and `gym eval plan`: not available for a Harbor-backed preset.
-- `gym eval submit` and launchers built on it: not yet. A submit benchmark passes only `+key=value` overrides to
-  `gym eval prepare` and `gym eval run`, so it cannot carry `--sandbox`; keep those configs on the `_legacy_agent`
-  names until submit can run a Harbor-backed preset.
+- For `gym eval submit`, set `target`, `agent`, and optionally `sandbox` in the benchmark entry under
+  `driver.benchmarks`. The driver passes them to `gym eval run` as the task target, `--agent`, and `--sandbox`.
+  The task folders must be visible to the driver. To use `target: terminal_bench_2_1`, run
+  `gym dataset pull terminal_bench_2_1` so the dataset is available where the driver resolves it, or point
+  `target` at a task directory visible to the driver. The Harbor-backed benchmark presets
+  `terminal_bench_2_1/terminus_2` and `terminal_bench_2_1/opencode` are supported by `gym eval run --benchmark`.
+  For submit's task-target path, specify the task target and agent explicitly.
 
 The old commands still run under `terminal_bench_2_1/terminus_2_legacy_agent` and `opencode_legacy_agent`.
 
