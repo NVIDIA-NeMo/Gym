@@ -685,6 +685,9 @@ class NeMoGymAsyncOpenAI(BaseModel):  # pragma: no cover
             "_max_num_tries": self.max_num_tries,
             "_max_connection_retries": connection_retries,
         }
+        # A redirect can resend a POST inside aiohttp without entering either retry loop.
+        if self.max_num_tries == 1:
+            request_kwargs["allow_redirects"] = False
         if self.request_timeout_seconds is not None:
             request_kwargs["timeout"] = ClientTimeout(
                 total=self.request_timeout_seconds,
@@ -837,6 +840,23 @@ class NeMoGymAsyncOpenAI(BaseModel):  # pragma: no cover
                 return failure
 
             response._ng_observe_body_failure = observe_body_failure
+            if self.max_num_tries == 1 and 300 <= response.status < 400:
+                failure = observe_http_failure(response)
+                request_info, history, headers = response.request_info, response.history, response.headers
+                response.release()
+                observe_terminal(
+                    operation_id=operation_id,
+                    outcome="failed",
+                    final_attempt_id=f"{operation_id}-{tries}",
+                    failure_id=failure.event_id if failure is not None else None,
+                )
+                raise ClientResponseError(
+                    request_info=request_info,
+                    history=history,
+                    status=response.status,
+                    message="Redirect refused for one-attempt model request",
+                    headers=headers,
+                ) from failure
             if response.status in (401, 403, 422):
                 failure = observe_http_failure(response)
                 try:
