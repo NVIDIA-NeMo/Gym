@@ -392,12 +392,19 @@ HuggingFace commands require an `HF_TOKEN` environment variable (or `huggingface
 Use `--from-manifest FILE --version VERSION --data-access ACCESS --intended-use USE` to generate the file
 once. See [Add a Benchmark](/main/contribute/environments/adding-a-benchmark#contribute-a-taskset).
 
-For a taskset with `taskset.yaml`, results use the Harbor task name when available. For example, when
+### `gym dataset index`
+
+Run `gym dataset index FOLDER --output FILE` after pulling or generating the tasks. Pass the folder containing
+`taskset.yaml`. Save the [taskset index](/main/reference/task-folder-storage#taskset-versions) as
+`FOLDER/taskset-index.json` or outside the dataset. Gym refuses to overwrite a file.
+Add `--check` to compare the local tasks with an existing index without updating any input files.
+Both commands work offline and require no image builds.
+
+For a taskset with `taskset.yaml`, the index and results share the same task ID. For example, when
 running `gym eval run` or `gym dataset validate`, both `--only-tasks fix-git` and
 `--only-tasks terminal-bench/fix-git` select the Terminal-Bench 2.1 task whose ID is
 `terminal-bench/fix-git`. `--exclude-tasks` follows the same rule. Patterns containing `/` match
 the full ID. Other patterns match folder names, so `fix-*` still selects the same folders.
-A run that started with folder IDs keeps them on resume. Start a fresh run to switch to Harbor names.
 
 ### `gym dataset init`
 

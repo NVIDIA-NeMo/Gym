@@ -179,15 +179,15 @@ For a one-part name, match the folder to the name. NeMo Gym uses the catalog nam
 and `_ng_taskset` in Harbor runs. An explicit `[gym].name` labels the dataset in `task_source`.
 Keep Harbor package names in `org/name` form.
 
-**Use the Harbor task name as the task ID.** For a taskset with `taskset.yaml`, the results
+**Use the Harbor task name as the task ID.** For a taskset with `taskset.yaml`, the index and results both
 use `[task].name` from `task.toml`. For example, the task in `fix-git/` has ID `terminal-bench/fix-git`.
 Each name must be unique within the taskset. If `task.toml` has no `[task]` table, the folder name is the ID.
 
 When converting, keep the previous ID as the folder name or template row's `task_id` where possible.
 For a task you author, use that same value after the slash in `org/name`. Keep upstream names intact.
 If the previous ID cannot be a folder name, explain why in the README and map the folder to the previous
-ID in `taskset.yaml`, for example `original_task_ids: {hello: "suite/hello"}`. Apply this mapping before
-comparing scores on converted tasks.
+ID in `taskset.yaml`, for example `original_task_ids: {hello: "suite/hello"}`. Use the index to match
+previous IDs to the new results when comparing scores.
 
 For a dataset without a previous manifest, start from
 [Terminal-Bench 2.1](https://github.com/NVIDIA-NeMo/Gym/blob/main/environments/harbor/terminal_bench_2_1/taskset.yaml).
@@ -201,5 +201,7 @@ if it declares a license. Without a type, a license selects `validation` and no 
 
 Pin a Harbor source in `dataset.toml` with a version or digest. For generated tasks, record the input commit
 or SHA-256 in `source_revision` and the exact preparation command and dependencies in the README. Keep the
-entry usable from a fresh checkout. Compare scores on the same tasks before and after conversion, including
+entry usable from a fresh checkout. Bump `version` when a pin or task changes.
+[Save a taskset index](/main/reference/task-folder-storage#taskset-versions) to let another checkout verify
+the exact inputs. Compare scores on the same tasks before and after conversion, including
 an incorrect answer. Attach the comparison to the pull request. Run the validation and smoke checks above before switching users to the converted entry.

@@ -50,6 +50,7 @@ from nemo_gym.data.tasks.harbor.entries import (
     PullPlan,
     entry_at,
     entry_target,
+    gym_layer,
     plan_pull,
     prepare_destination,
 )
@@ -182,6 +183,7 @@ class PreparedTaskset:
     # Where the dataset came from (``manifest.toml``'s ``[dataset].source``: ``harbor-registry``,
     # ``harbor-package-store``, ``git`` or ``local``), for the run summary.
     dataset_source: str | None = None
+    taskset_version: str | None = None
 
     def materialize_rows(self, *, path: Path | None = None) -> None:
         """Write the selected tasks and provenance to the run or to a temporary file for resume checks."""
@@ -191,6 +193,7 @@ class PreparedTaskset:
             self.rows_path if path is None else path,
             dataset_digest=self.dataset_digest,
             task_source=self.task_source,
+            taskset_version=self.taskset_version,
         )
         if path is None:
             skipped_note = f", skipped {len(self.skipped)}" if self.skipped else ""
@@ -327,6 +330,7 @@ def prepare_target(
     """
     build = build or BuildOptions()
     entry: DatasetEntry | None = None
+    direct_path = False
     if is_hub_ref(target):
         pulled = pull_dataset(target, refresh_registry=refresh_registry)
         print(pulled.fetched_line())
@@ -336,6 +340,7 @@ def prepare_target(
     elif (entry := entry_target(target)) is not None:
         folder = entry_folder(entry)
     else:
+        direct_path = True
         folder = Path(target).expanduser().resolve()
         entry = entry_at(folder)
         if entry is not None:
@@ -365,6 +370,9 @@ def prepare_target(
     # Both refusals come here, where the table is first in hand: before the manifest check, the image records,
     # the builds and the rows file, so a run that cannot happen leaves nothing behind.
     if dataset is not None:
+        # A path bypasses entry_folder. Check its pull before labeling the local files with a version.
+        if direct_path and metadata is not None and dataset.source:
+            _check_fetch_record(DatasetEntry(name=catalog.name, folder=catalog, source=dataset.source), folder)
         refuse_example_dataset(dataset)
         if agent is not None and not allow_unsupported_pairing:
             refuse_disallowed_agent(dataset, agent)
@@ -505,6 +513,7 @@ def prepare_target(
     task_source = dataset.name or (
         taskset if metadata is not None or template is not None else _dataset_label(folder, dataset_root)
     )
+    version = metadata.version if metadata is not None else None
     print(f"Dataset digest {identity.digest} ({identity.source})")
     # Every distinct image a run starts, for pre-pulling onto the sandbox hosts before it: the task images, the
     # Compose sidecars' (as recorded, the pinned reference the sandbox gets) and the separate verifiers'.
@@ -527,13 +536,14 @@ def prepare_target(
         dataset=dataset or GymDatasetConfig(),
         task_source=task_source,
         dataset_source=identity.source,
+        taskset_version=version,
     )
     if not defer_rows:
         prepared.materialize_rows()
     return prepared
 
 
-def entry_folder(entry: DatasetEntry) -> Path:
+def entry_folder(entry: DatasetEntry, *, refresh: bool = True) -> Path:
     """The folder a committed entry's target resolves to: where its pull landed (:attr:`DatasetEntry.destination`).
 
     Nothing is fetched here: ``gym dataset validate <entry>`` and ``gym eval run <entry>`` read what
@@ -552,7 +562,10 @@ def entry_folder(entry: DatasetEntry) -> Path:
     task folder path is the target). Tasks are looked for as the loader finds them (:func:`iter_task_folders`:
     nested under group folders too), so a layout the folder's path prepares, the entry's name prepares as well.
     """
-    folder = prepare_destination(entry, create=False)
+    # Index verification must not update a stale copy or its record.
+    folder = prepare_destination(entry, create=False) if refresh else entry.destination
+    if not refresh and folder != entry.folder and folder.is_dir() and gym_layer(folder) != gym_layer(entry.folder):
+        raise HarborTaskError(f"{folder}: entry files differ. Run gym dataset pull {entry.name} before indexing")
     if folder.is_dir() and iter_task_folders(folder):
         if entry.source is not None:
             _check_fetch_record(entry, folder)
