@@ -897,14 +897,14 @@ _gym_submission_refused() {{
 }}
 if [[ $_gym_queue_followup == 1 ]]; then
     # kill-on-invalid-dep: without it, clusters lacking kill_invalid_depend keep the successor pending forever.
-    if _next_output=$(sbatch --dependency=afternotok:$SLURM_JOB_ID --kill-on-invalid-dep=yes "$_this_script" $SLURM_JOB_ID 2>&1); then
+    if _next_output=$({submit_followup} 2>&1); then
         _next_id="${{_next_output##* }}"
         if [[ "$_next_id" =~ ^[0-9]+$ ]]; then
             echo "$_next_id" > "$_guard_marker" || _gym_stop_accounting_unknown "Cannot preserve the queued follow-up identity."
             _gym_clear_provisional
             echo "Auto-resume follow-up queued: $_next_id (afternotok:$SLURM_JOB_ID)"
             # Its sentinel continues the chain if the follow-up dies before its prologue records it (see the top).
-            if _sentinel_output=$(GYM_FOLLOWUP_SENTINEL=$_next_id sbatch --dependency=afterany:$_next_id --kill-on-invalid-dep=yes "$_this_script" $SLURM_JOB_ID 2>&1); then
+            if _sentinel_output=$(GYM_FOLLOWUP_SENTINEL=$_next_id {submit_sentinel} --dependency={sentinel_dependency} --kill-on-invalid-dep=yes "$_this_script" $SLURM_JOB_ID 2>&1); then
                 _sentinel_id="${{_sentinel_output##* }}"
                 if [[ "$_sentinel_id" =~ ^[0-9]+$ ]]; then
                     echo "$_sentinel_id" > "$OUTPUT_DIR/.gym_followup_sentinel.$SLURM_JOB_ID" || true
@@ -1025,9 +1025,12 @@ _gym_end_own_chain() {{
     # A chain that ends with nothing eligible for retry is not complete.
     _why="the run is complete"
     [[ $_ended != {no_eligible_retry} ]] || _why="no task is eligible for another attempt"
-    for _role in sentinel follow_up; do
+    for _role in sentinel admission follow_up; do
         _file="$OUTPUT_DIR/.gym_followup_queued.$SLURM_JOB_ID"
-        [[ $_role == follow_up ]] || _file="$OUTPUT_DIR/.gym_followup_sentinel.$SLURM_JOB_ID"
+        case "$_role" in
+            sentinel) _file="$OUTPUT_DIR/.gym_followup_sentinel.$SLURM_JOB_ID" ;;
+            admission) _file="$OUTPUT_DIR/.gym_admission_queued.$SLURM_JOB_ID" ;;
+        esac
         _id=$(head -n 1 "$_file" 2>/dev/null) || _id=""
         [[ "$_id" =~ ^[0-9]{{1,15}}$ ]] || continue
         if scancel "$_id"; then
@@ -1096,14 +1099,14 @@ def fresh_restart_command(gym_job_id: str, benchmark: str) -> str:
     return f"gym eval resubmit {gym_job_id} {benchmark} --recover --max-walltime HH:MM:SS --walltime-reason TEXT"
 
 
-def render_resume_prologue(resume: ResumeConfig, *, admission_command: str = "false") -> str:
+def render_resume_prologue(resume: ResumeConfig, *, admission_command: str = "false", cpu_admission: str = "") -> str:
     """Render the auto-resume prologue for one benchmark's sbatch script."""
     max_walltime_check = ""
     if resume.max_walltime is not None:
         seconds = _walltime_to_seconds(resume.max_walltime)
         max_walltime_check = _MAX_WALLTIME_CHECK_TEMPLATE.format(seconds=seconds, raw=resume.max_walltime)
 
-    return _PROLOGUE_TEMPLATE.format(
+    rendered = _PROLOGUE_TEMPLATE.format(
         job_script_name=_JOB_SCRIPT_NAME,
         job_chain_name=JOB_CHAIN_NAME,
         retry_file_name=RETRY_FILE_NAME,
@@ -1168,7 +1171,23 @@ def render_resume_prologue(resume: ResumeConfig, *, admission_command: str = "fa
         create_unrecorded_reason=CREATE_UNRECORDED_REASON,
         export_receipt_missing_reason=EXPORT_RECEIPT_MISSING_REASON,
         receipt_artifacts=" ".join(f"{key}:{name}" for key, name in _RECEIPT_ARTIFACTS),
+        submit_followup=(
+            "_gym_submit_followup"
+            if cpu_admission
+            else 'sbatch --dependency=afternotok:$SLURM_JOB_ID --kill-on-invalid-dep=yes "$_this_script" $SLURM_JOB_ID'
+        ),
+        submit_sentinel="_gym_admission_sbatch" if cpu_admission else "sbatch",
+        sentinel_dependency=('"$(_gym_sentinel_dependency "$_next_id")"' if cpu_admission else "afterany:$_next_id"),
     )
+    if cpu_admission:
+        # Install helpers after the prologue's functions exist, before its first scheduler/state transition.
+        point = '_gym_sentinel_for="${GYM_FOLLOWUP_SENTINEL:-}"'
+        rendered = rendered.replace(point, cpu_admission + "\n" + point, 1)
+        rendered = rendered.replace(
+            "afternotok:$SLURM_JOB_ID([(,]|$)",
+            "${_gym_followup_dependency:-afternotok:$SLURM_JOB_ID}([(,]|$)",
+        )
+    return rendered
 
 
 def render_resume_epilogue() -> str:

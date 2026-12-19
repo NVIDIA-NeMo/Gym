@@ -75,6 +75,7 @@ from nemo_gym.orchestration.executors.script_templates import (
     render_vllm_ray_symmetric_run,
     render_write_file_from_base64,
 )
+from nemo_gym.orchestration.executors.slurm.cpu_admission import cpu_admission_prologue
 from nemo_gym.orchestration.executors.slurm.lustre_md_stats import (
     DRIVER_END,
     END,
@@ -1620,6 +1621,7 @@ def build_sbatch_script(
             "print('__GYM_CONTINUATION:' + continuation_admission(sys.argv[1], int(sys.argv[2]), "
             "None if sys.argv[3] == 'None' else float(sys.argv[3]), sys.argv[4], sys.argv[5], sys.argv[6]"
             + (", sys.argv[7]" if policy is not None else "")
+            + (", prepared_evidence=True" if resume.cpu_admission else "")
             + "))"
         )
         cap = _walltime_to_seconds(resume.max_walltime) if resume.max_walltime is not None else None
@@ -1637,7 +1639,33 @@ def build_sbatch_script(
             f"--no-container-mount-home{driver_mounts_flag} --account={shlex.quote(compute.account)} "
             f"--container-image={shlex.quote(config.driver.container)} {admission_entrypoint}"
         )
-        resume_prologue = render_resume_prologue(resume, admission_command=admission_command)
+        cpu_prologue = ""
+        if resume.cpu_admission:
+            cpu = resume.cpu_admission
+            prepare_python = (
+                "import sys; from nemo_gym.eval.recovery.admission import prepare_continuation; "
+                "prepare_continuation(sys.argv[1], sys.argv[2])"
+            )
+            prepare_entrypoint = render_driver_entrypoint(
+                repo=gi.repo if gi else None,
+                ref=gi.ref if gi else None,
+                prepare_cmd=None,
+                command=(
+                    f"python -c {shlex.quote(prepare_python)} {shlex.quote(str(remote_bench_dir))} "
+                    '"$GYM_PREVIOUS_JOB_ID"'
+                ),
+            )
+            prepare_command = (
+                f'GYM_PREVIOUS_JOB_ID="$_prev_slurm_job_id" srun --nodes=1 --ntasks=1 --cpus-per-task={cpu.cpus} '
+                f"--no-container-mount-home{driver_mounts_flag} --account={shlex.quote(cpu.account or compute.account)} "
+                f"--container-image={shlex.quote(config.driver.container)} {prepare_entrypoint}"
+            )
+            cpu_prologue = cpu_admission_prologue(
+                cpu, account=compute.account, job_dir=remote_bench_dir, command=prepare_command
+            )
+        resume_prologue = render_resume_prologue(
+            resume, admission_command=admission_command, cpu_admission=cpu_prologue
+        )
 
     # Every service step but the collector, whose loss costs telemetry, not the run.
     watched = [
