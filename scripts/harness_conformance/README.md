@@ -186,7 +186,8 @@ python -m scripts.harness_conformance.publish \
 ```
 
 Omit `--run-id` to select the latest eligible run. With `--run-id`, add
-`--run-attempt` to select an exact attempt. To preview fresh local tests and probes instead:
+`--run-attempt` to select an attempt; its artifact comes from the renderer's
+latest execution up to that attempt, which must have succeeded. To preview fresh local tests and probes instead:
 
 ```bash
 python -m scripts.harness_conformance.table --harness opencode \

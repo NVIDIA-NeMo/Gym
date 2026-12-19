@@ -24,6 +24,24 @@ RUN = {
 }
 
 
+def actions_api(*, renderer: str, artifacts: tuple[int, ...], filler_jobs: int = 0):
+    """Serve run 12's attempt-2 jobs and its artifacts by name, as gh api would."""
+
+    def api(command, **kwargs):
+        endpoint = command[-1]
+        if "/attempts/2/jobs?" in endpoint:
+            jobs = [{"name": f"Unit tests / shard {index}", "conclusion": "success"} for index in range(filler_jobs)]
+            renderer_job = {"name": f"Harness conformance (non-blocking) / {publish.RENDERER}", "conclusion": renderer}
+            jobs.append(renderer_job)
+            page = int(endpoint.rsplit("page=", 1)[1])
+            return json.dumps({"jobs": jobs[(page - 1) * 100 : page * 100]})
+        name = endpoint.rsplit("?name=", 1)[1]
+        uploaded = int(name.rsplit("-", 1)[1]) in artifacts
+        return json.dumps({"artifacts": [{"name": name}] if uploaded else []})
+
+    return api
+
+
 @pytest.fixture
 def page(tmp_path):
     page = tmp_path / "reference.mdx"
@@ -41,9 +59,44 @@ def test_publish_downloads_one_rendered_artifact_from_exact_attempt(page, monkey
         (Path(command[command.index("--dir") + 1]) / "table.mdx").write_text(block)
 
     monkeypatch.setattr(publish.subprocess, "run", download)
+    monkeypatch.setattr(publish.subprocess, "check_output", actions_api(renderer="success", artifacts=(1, 2)))
     publish.publish(page=page, run=RUN, repo="NVIDIA-NeMo/Gym")
     assert len(commands) == 1 and "harness-conformance-docs-12-2" in commands[0]
     assert page.read_text() == f"Introduction\n{block}\nATIF reference\n"
+
+
+@pytest.mark.parametrize("filler_jobs", [0, 150])
+def test_publication_only_retry_uses_the_renderers_earlier_attempt(page, monkeypatch, filler_jobs):
+    commands = []
+
+    def download(command, *, check):
+        commands.append(command)
+        (Path(command[command.index("--dir") + 1]) / "table.mdx").write_text(publish.BEGIN + "\n" + publish.END)
+
+    api = actions_api(renderer="success", artifacts=(1,), filler_jobs=filler_jobs)
+    monkeypatch.setattr(publish.subprocess, "check_output", api)
+    monkeypatch.setattr(publish.subprocess, "run", download)
+    publish.publish(page=page, run=RUN, repo="NVIDIA-NeMo/Gym")
+    assert len(commands) == 1 and "harness-conformance-docs-12-1" in commands[0]
+
+
+@pytest.mark.parametrize("renderer", ["failure", "cancelled", "skipped"])
+def test_failed_renderer_rerun_rejects_the_older_artifact(page, monkeypatch, capsys, renderer):
+    original = page.read_text()
+    downloads = []
+    monkeypatch.setattr(publish.subprocess, "check_output", actions_api(renderer=renderer, artifacts=(1,)))
+    monkeypatch.setattr(publish.subprocess, "run", lambda *a, **kw: downloads.append(a))
+    with pytest.raises(ValueError, match="renderer did not succeed in attempt 2"):
+        publish.publish(page=page, run=RUN, repo="NVIDIA-NeMo/Gym")
+    monkeypatch.setattr(publish, "source_run", lambda **kw: RUN)
+    assert publish.main(["--page", str(page), "--run-id", "12", "--run-attempt", "2", "--strict"]) == 2
+    assert downloads == [] and page.read_text() == original and "::error::" in capsys.readouterr().err
+
+
+def test_missing_rendered_artifact_is_rejected(page, monkeypatch):
+    monkeypatch.setattr(publish.subprocess, "check_output", actions_api(renderer="success", artifacts=()))
+    with pytest.raises(ValueError, match="artifact is missing"):
+        publish.publish(page=page, run=RUN, repo="NVIDIA-NeMo/Gym")
 
 
 def test_default_target_embeds_results_before_the_conformance_guide(tmp_path, monkeypatch):
@@ -59,6 +112,7 @@ def test_default_target_embeds_results_before_the_conformance_guide(tmp_path, mo
 
     monkeypatch.setattr(publish, "ROOT", tmp_path)
     monkeypatch.setattr(publish, "source_run", lambda **kw: RUN)
+    monkeypatch.setattr(publish.subprocess, "check_output", actions_api(renderer="success", artifacts=(2,)))
     monkeypatch.setattr(publish.subprocess, "run", download)
     assert publish.main(["--run-id", "12", "--run-attempt", "2", "--strict"]) == 0
     updated = page.read_text()
@@ -181,6 +235,7 @@ def test_invalid_rendered_artifact_leaves_page_untouched(page, monkeypatch):
     def invalid(command, **kwargs):
         (Path(command[command.index("--dir") + 1]) / "table.mdx").write_text("content without markers")
 
+    monkeypatch.setattr(publish.subprocess, "check_output", actions_api(renderer="success", artifacts=(2,)))
     monkeypatch.setattr(publish.subprocess, "run", invalid)
     with pytest.raises(ValueError, match="markers"):
         publish.publish(page=page, run=RUN, repo="NVIDIA-NeMo/Gym")
@@ -233,6 +288,7 @@ def test_workflow_renders_in_ci_and_publishes_from_trusted_helper():
     assert len(report["steps"]) == 2
     assert "setup_dev" not in str(report["steps"]) and "ci_table" not in str(report["steps"])
     docs = probes["jobs"]["docs_table"]
+    assert docs["name"] == publish.RENDERER
     assert docs["needs"] == ["select", "probe"]
     assert docs["permissions"] == {"contents": "read", "actions": "read"}
     assert "always()" in docs["if"] and "schedule" in docs["if"] and "workflow_dispatch" in docs["if"]

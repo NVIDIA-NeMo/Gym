@@ -18,6 +18,7 @@ from .documentation import BEGIN, END, PAGE, atomic_write, replace_block
 
 
 ROOT = Path(__file__).resolve().parents[2]
+RENDERER = "Render documentation table"
 UNAVAILABLE = BEGIN + "\n\n<Note>Harness measurements are currently unavailable.</Note>\n\n" + END
 
 
@@ -61,9 +62,39 @@ def source_run(*, repo: str, run_id: int | None, run_attempt: int | None = None)
     return max(candidates, key=lambda run: (run["run_started_at"], run["id"]))
 
 
+def renderer_succeeded(*, repo: str, run: dict) -> bool:
+    """Report whether the renderer's latest execution up to this attempt succeeded.
+
+    A rerun attempt lists jobs it did not rerun with their earlier conclusion.
+    """
+    page = 1
+    while True:
+        endpoint = f"repos/{repo}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100&page={page}"
+        jobs = json.loads(subprocess.check_output(["gh", "api", endpoint], text=True))["jobs"]
+        for job in jobs:
+            if job["name"] == RENDERER or job["name"].endswith(f" / {RENDERER}"):
+                return job["conclusion"] == "success"
+        if len(jobs) < 100:
+            return False
+        page += 1
+
+
+def rendered_artifact(*, repo: str, run: dict) -> str:
+    """Name the artifact of the renderer's latest successful execution, not the publishing attempt's."""
+    if not renderer_succeeded(repo=repo, run=run):
+        raise ValueError(f"the documentation renderer did not succeed in attempt {run['run_attempt']}")
+    for attempt in range(run["run_attempt"], 0, -1):
+        name = f"harness-conformance-docs-{run['id']}-{attempt}"
+        endpoint = f"repos/{repo}/actions/runs/{run['id']}/artifacts?name={name}"
+        if json.loads(subprocess.check_output(["gh", "api", endpoint], text=True))["artifacts"]:
+            return name
+    raise ValueError("the rendered documentation artifact is missing")
+
+
 def publish(*, page: Path, run: dict, repo: str) -> None:
-    """Download one exact-attempt rendered artifact; no probes or checker imports."""
+    """Download the rendered artifact of the selected run; no probes or checker imports."""
     original = page.read_text()
+    name = rendered_artifact(repo=repo, run=run)
     with tempfile.TemporaryDirectory(prefix="conformance-docs-") as directory:
         subprocess.run(
             [
@@ -74,7 +105,7 @@ def publish(*, page: Path, run: dict, repo: str) -> None:
                 "--repo",
                 repo,
                 "--name",
-                f"harness-conformance-docs-{run['id']}-{run['run_attempt']}",
+                name,
                 "--dir",
                 directory,
             ],
@@ -82,7 +113,7 @@ def publish(*, page: Path, run: dict, repo: str) -> None:
         )
         block = (Path(directory) / "table.mdx").read_text()
     atomic_write(page, replace_block(original, block))
-    print(f"Inserted harness measurements from run {run['id']}, attempt {run['run_attempt']}")
+    print(f"Inserted harness measurements from {name}")
 
 
 def main(argv: list[str] | None = None) -> int:
