@@ -587,6 +587,31 @@ def test_atif_export_restores_referenced_rows_from_the_run(tmp_path: Path) -> No
         export_rollouts_to_atif(_atif_config(referenced, tmp_path / "missing-atif"))
 
 
+def test_atif_export_writes_the_images_of_a_referenced_row_as_the_inline_row_does(tmp_path: Path) -> None:
+    """An image in the transcript itself (a prompt image, a tool result's), stored by reference in the run, is restored
+    and written beside the trajectory as the inline row's is."""
+    from tests.unit_tests.trajectory.test_atif_export import _PNG, _PNG_PATH, _with_image_rows
+
+    inline = tmp_path / "inline" / "rollouts.jsonl"
+    referenced = tmp_path / "referenced" / "rollouts.jsonl"
+    inline.parent.mkdir()
+    referenced.parent.mkdir()
+    inline.write_bytes(orjson.dumps(_with_image_rows(_atif_rollout())) + b"\n")
+    row = _with_image_rows(_atif_rollout())
+    reference_row_media(row, rollouts_media_location(referenced, "3-7"), min_chars=1)
+    # The row holds no image of its own any more: each is a blob of the run.
+    assert b"data:image/" not in orjson.dumps(row) and row[NG_ROW_MEDIA_KEY]["blobs"]
+    referenced.write_bytes(orjson.dumps(row) + b"\n")
+
+    export_rollouts_to_atif(_atif_config(inline, tmp_path / "inline-atif"))
+    result = export_rollouts_to_atif(_atif_config(referenced, tmp_path / "referenced-atif"))
+
+    assert result.image_count == 1 and (tmp_path / "referenced-atif" / _PNG_PATH).read_bytes() == _PNG
+    assert (tmp_path / "referenced-atif" / "3-7.json").read_bytes() == (
+        tmp_path / "inline-atif" / "3-7.json"
+    ).read_bytes()
+
+
 def test_atif_export_takes_the_capture_dir_of_a_file_without_a_saved_config(tmp_path: Path) -> None:
     """A run_examples shard has no saved config: the export is told where the capture dir is."""
     inline = tmp_path / "inline" / "rollouts.jsonl"
