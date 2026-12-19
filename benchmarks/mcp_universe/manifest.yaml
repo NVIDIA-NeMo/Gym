@@ -1,0 +1,52 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: mcp_universe
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-verifier
+domain: agent
+description: MCP-Universe financial_analysis (40 tasks, SalesforceAIResearch/MCP-Universe@0df6c427), yfinance
+  and calculator MCP servers; reward 1 when every upstream yfinance evaluator passes.
+modality:
+- text
+licensing: Apache-2.0
+authors:
+- Salesforce AI Research
+maintainers:
+- taruki11
+capabilities:
+- tool_and_computer_use
+- tool_and_computer_use/mcp_tool_use
+- tool_and_computer_use/multi_step_tool_use
+- tool_and_computer_use/tool_calling
+- reasoning
+- reasoning/quantitative_reasoning
+domains:
+- finance
+primary_metric: mean/reward
+requirements:
+  gpu: false
+  network: public
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: stochastic
+resources_server: mcp_universe
+agent_server: simple_agent
+datasets:
+- name: mcp_universe
+  type: benchmark
+  jsonl_fpath: benchmarks/mcp_universe/data/financial_analysis.jsonl
+  prepare_script: benchmarks/mcp_universe/prepare.py
+  num_repeats: 1
+model_server: policy_model
+canonical_split: full
+prompt_source: prepared
+adopted_from:
+  source: https://github.com/SalesforceAIResearch/MCP-Universe
+  ref: 0df6c42717f2a618d34f5b271efd05be462b9e4d  # pragma: allowlist secret
+  reconciled: '2026-12-17'
+lifecycle: active
