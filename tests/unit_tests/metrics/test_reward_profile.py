@@ -26,6 +26,7 @@ from nemo_gym.config.global_config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY
 from nemo_gym.metrics.reward_profile import (
     RewardProfiler,
     compute_aggregate_metrics,
+    compute_pass_majority_metrics,
     coverage_by_agent,
     select_measured,
 )
@@ -48,6 +49,19 @@ def _result(task_idx: int, rollout_idx: int, reward: float = 1.0, total_tokens: 
         "response": {"usage": {"total_tokens": total_tokens}},
         "reward": reward,
     }
+
+
+def test_pass_at_1_variance_uses_only_repeats_in_the_window() -> None:
+    tasks = [[{"detail": 0.0}, {}, {"detail": 1.0}]]
+
+    metrics, _, _, _ = compute_pass_majority_metrics(tasks, score_fn=lambda rollout: rollout)
+
+    assert metrics["pass@1[avg-of-2]/detail"] == 0.0
+    assert "pass@1[avg-of-2]/detail/std_dev_across_runs" not in metrics
+    assert "pass@1[avg-of-2]/detail/std_err_across_runs" not in metrics
+    assert metrics["pass@1[avg-of-3]/detail/std_dev_across_runs"] == pytest.approx(50 * 2**0.5)
+    assert metrics["pass@1[avg-of-3]/detail/std_err_across_runs"] == pytest.approx(50.0)
+    assert metrics["per_sample_aggregate"] == {"detail": [0.0, 100.0]}
 
 
 class TestRewardProfile:
