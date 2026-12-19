@@ -32,7 +32,13 @@ from typing import Any, ClassVar, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from nemo_gym.core import VERIFIER_ERROR, NeMoGymResponse
+from nemo_gym.core import (
+    MODEL_REQUEST_ERROR,
+    VERIFIER_ERROR,
+    FailureBoundary,
+    NeMoGymResponse,
+    observe_scored_despite_failure,
+)
 from nemo_gym.metrics import compute_pass_majority_metrics
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
@@ -296,6 +302,16 @@ class AgenticTurnSimulationJudgeResourcesServer(SimpleResourcesServer):
     config: AgenticTurnSimulationJudgeConfig
 
     async def verify(self, body: AgenticTurnSimulationJudgeVerifyRequest) -> AgenticTurnSimulationJudgeVerifyResponse:
+        if body.response.status == "failed" or body.response.error is not None:
+            # The policy model's request failed. Its (empty or partial) text is scored as before, as a parse failure,
+            # so the row is recorded rather than read as the policy's own malformed output.
+            observe_scored_despite_failure(
+                boundary=FailureBoundary.RESOURCES_SERVER,
+                failure_kind=MODEL_REQUEST_ERROR,
+                failure_reason=(body.response.error.message if body.response.error else None)
+                or "The policy response has status failed",
+                stage="verification",
+            )
         try:
             outcome = score_output(
                 assistant_text(body.response),
