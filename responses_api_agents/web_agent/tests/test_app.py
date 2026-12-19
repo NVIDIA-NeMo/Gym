@@ -1218,11 +1218,21 @@ def test_context_error_wording_does_not_override_authentication_or_request_error
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("code", ["insufficient_quota", "budget_exceeded", "rate_limit_exceeded", None])
-async def test_model_quota_failure_stops_outer_retries_but_transient_429_remains_retryable(code):
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [
+        (429, "insufficient_quota"),
+        (429, "budget_exceeded"),
+        (429, "rate_limit_exceeded"),
+        (429, None),
+        (422, "budget_exceeded"),
+        (422, "invalid_request_error"),
+    ],
+)
+async def test_model_quota_failure_stops_outer_retries_but_transient_429_remains_retryable(status, code):
     agent = _agent(model_turn_max_retries=1, model_retry_delay_secs=0)
     calls = []
-    failure = ClientResponseError(request_info=MagicMock(), history=(), status=429, message="model unavailable")
+    failure = ClientResponseError(request_info=MagicMock(), history=(), status=status, message="model unavailable")
     failure.response_content = json.dumps({"error": {"code": code, "message": "quota exceeded"}}).encode()
 
     async def post_json(*, url_path, **kwargs):
@@ -1250,14 +1260,16 @@ async def test_model_quota_failure_stops_outer_retries_but_transient_429_remains
     )
 
     permanent = code in {"insufficient_quota", "budget_exceeded"}
-    assert calls.count("/v1/responses") == (1 if permanent else 2)
+    assert calls.count("/v1/responses") == (2 if status == 429 and not permanent else 1)
     assert calls[-1] == "/close"
     assert result.mask_sample is True
     assert result.model_dump()["_ng_failure_class"] == (
-        "configuration_error" if permanent else "retryable_infrastructure"
+        "configuration_error" if permanent or status == 422 else "retryable_infrastructure"
     )
     if permanent:
         assert result.failure_kind == "web:model_quota_exhausted"
+    elif status == 422:
+        assert result.failure_kind != "web:model_quota_exhausted"
 
 
 @pytest.mark.asyncio
