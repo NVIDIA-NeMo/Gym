@@ -369,8 +369,10 @@ python resources_servers/finance_agent_v2/scripts/prefetch_prices.py \
 
 ## Verification
 
-Each criterion in the dataset's `rubric` is judged separately against the answer
-the agent passed to `submit_final_result`. Per criterion the judge returns a binary
+Each criterion in the dataset's `rubric` is judged separately against the complete
+answer the agent passed to `submit_final_result`. If the judge cannot fit the
+prompt in its context window and never returns a verdict, the row is masked as
+`judge_failed`. Per criterion the judge returns a binary
 verdict as JSON; calls repeat until `judge_required_successes` (default 3) replies
 parse, capped at `judge_max_attempts` (default 10). Errors and unparseable replies
 consume an attempt and are retried; only a reply that ran out of output budget
