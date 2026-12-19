@@ -111,6 +111,38 @@ JOB_ALLOCATIONS_RETRY_S = 5
 # Held only while a job reads, deduplicates and appends rows (never during sacct); older than a minute it is stale.
 JOB_ALLOCATIONS_LOCK_NAME = ".gym_job_allocations.lock"
 ALLOCATION_ACCOUNTING_MARKER = "# --- Durable allocation accounting v1 ---"
+
+# Every sacct query that ends in `Restarts` (the formats above and the chain's live check) must also work on a Slurm
+# whose sacct has no such field: Slurm 23.02 rejects the whole query (`Invalid field requested: "Restarts"`). True in
+# a shell when `sacct --helpformat` lists its fields and Restarts is not among them; any other answer keeps the query.
+SACCT_LACKS_RESTARTS = (
+    '{ _gym_sacct_fields=$(sacct --helpformat 2>/dev/null | tr -s " \\t" "\\n\\n"); '
+    'grep -qx JobIDRaw <<< "$_gym_sacct_fields" && ! grep -qx Restarts <<< "$_gym_sacct_fields"; }'
+)
+# Without the field, each job's rows get the number of their incarnation in the order `sacct -D` lists them, which is
+# what Restarts reports, appended as the last column.
+SACCT_NUMBER_INCARNATIONS = "awk -F'|' -v OFS='|' '{print $0, n[$1]++}'"
+
+
+def sacct_with_restarts(ids: str, fields: str) -> str:
+    """A shell command printing `sacct -D -n -P -X -j <ids> --format=<fields>` rows, where `fields` ends in Restarts.
+
+    On a sacct without the Restarts field it asks for the other fields and numbers each job's incarnations itself
+    (`SACCT_NUMBER_INCARNATIONS`), so callers read the same columns either way. The command fails when sacct does.
+    `ids` is inserted verbatim, so it may be a shell expansion. The command is one `if` compound, so it can stand
+    inside `$(...)` (a leading `(` would make that `$((`, an arithmetic expansion).
+    """
+    base = fields.removesuffix(",Restarts")
+    if base == fields:
+        raise ValueError(f"sacct fields {fields!r} do not end in Restarts")
+    return (
+        f"if {SACCT_LACKS_RESTARTS}; then "
+        f"_gym_sacct_rows=$(sacct -D -n -P -X -j {ids} --format={base}) && "
+        f'{{ [ -z "$_gym_sacct_rows" ] || {SACCT_NUMBER_INCARNATIONS} <<< "$_gym_sacct_rows"; }}; '
+        f"else sacct -D -n -P -X -j {ids} --format={fields}; fi"
+    )
+
+
 RUNTIME_ADMISSION_MARKER = "# --- Installed-runtime continuation admission v1 ---"
 # Why the chain ends after a segment that timed out before Gym wrote the task inventory.
 PRE_INVENTORY_REASON = "the segment ended before the task inventory was written; nothing can be resumed"
@@ -327,7 +359,7 @@ _gym_reconcile_requeue() {{
     _ids=$(paste -sd, "$OUTPUT_DIR/{job_chain_name}" 2>/dev/null) || _ids=""
     [[ "$_ids" =~ ^[0-9]+(,[0-9]+)*$ ]] || _gym_requeue_stop "the recorded chain is unreadable"
     _gym_requeue_poll() {{
-        _gym_requeue_rows=$(sacct -D -n -P -X -j "$_ids" --format={chain_accounting_format} 2>/dev/null) || _gym_requeue_rows=""
+        _gym_requeue_rows=$({chain_accounting_query} 2>/dev/null) || _gym_requeue_rows=""
     }}
     _gym_requeue_poll
     until _gym_chain_settled "$_ids" "$_gym_requeue_rows"; do
@@ -404,12 +436,14 @@ _gym_bounded() {{
 _gym_record_allocations() {{
     local _ids _rows="" _new _left _sacct_try _try _deadline=$((SECONDS + {job_allocations_budget_s}))
     local _file="$OUTPUT_DIR/{job_allocations_name}" _lock="$OUTPUT_DIR/{job_allocations_lock_name}"
+    local _fields="{job_allocations_format}"
     _ids=$(_gym_run_job_ids "${{1:-}}")
     [[ -n "$_ids" ]] || return 0
+    if {sacct_lacks_restarts}; then _fields="{job_allocations_base}"; fi
     for _sacct_try in 1 2 3 4 5 6; do
         _left=$((_deadline - SECONDS))
         (( _left > 0 )) || break
-        _rows=$(SLURM_TIME_FORMAT=%s _gym_bounded "$_left" sacct -D -X -P -n -j "$_ids" --format={job_allocations_format} 2>/dev/null) && \
+        _rows=$(SLURM_TIME_FORMAT=%s _gym_bounded "$_left" sacct -D -X -P -n -j "$_ids" --format="$_fields" 2>/dev/null) && \
             [[ -n "$_rows" ]] && break
         _rows=""
         (( _deadline - SECONDS > {job_allocations_retry_s} )) || break
@@ -419,6 +453,7 @@ _gym_record_allocations() {{
         echo "WARNING: scheduler accounting of jobs $_ids is unavailable; {job_allocations_name} records none of them now."
         return 0
     fi
+    [[ "$_fields" == *,Restarts ]] || _rows=$({sacct_number_incarnations} <<< "$_rows")
     # Up to about 15 s; the jitter keeps writers that wait together from waking together.
     for _try in {{1..50}}; do
         find "$_lock" -mmin +1 -exec rm -f {{}} + 2>/dev/null
@@ -1133,9 +1168,12 @@ def render_resume_prologue(resume: ResumeConfig, *, admission_command: str = "fa
         requeue_reconciled_note=REQUEUE_RECONCILED_NOTE,
         requeue_settle_poll_s=REQUEUE_SETTLE_POLL_S,
         requeue_settle_bound_s=REQUEUE_SETTLE_BOUND_S,
-        chain_accounting_format=CHAIN_ACCOUNTING_FORMAT,
+        chain_accounting_query=sacct_with_restarts('"$_ids"', CHAIN_ACCOUNTING_FORMAT),
         job_allocations_name=JOB_ALLOCATIONS_NAME,
         job_allocations_format=JOB_ALLOCATIONS_FORMAT,
+        job_allocations_base=JOB_ALLOCATIONS_FORMAT.removesuffix(",Restarts"),
+        sacct_lacks_restarts=SACCT_LACKS_RESTARTS,
+        sacct_number_incarnations=SACCT_NUMBER_INCARNATIONS,
         job_allocations_budget_s=JOB_ALLOCATIONS_BUDGET_S,
         job_allocations_retry_s=JOB_ALLOCATIONS_RETRY_S,
         job_allocations_lock_name=JOB_ALLOCATIONS_LOCK_NAME,
