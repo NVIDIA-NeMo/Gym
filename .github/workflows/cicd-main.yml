@@ -524,6 +524,23 @@ jobs:
           needs-json: ${{ toJSON(needs) }}
           webhook: ${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}
 
+  # A red P0 report is a valid measurement. PR/mirror runs never publish docs.
+  publish_docs:
+    name: Publish docs
+    needs: [ephemeral-runner-routing, pre-flight, classify_changes, cicd-wait-for-ci-command, component_locks, unit_tests, harness_conformance, environment_server_compliance, container_build, gpu_e2e_tests, provider_e2e_tests, Nemo_CICD_Test, notify-failure, merge-queue-notification]
+    if: >-
+      always() && !cancelled() &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    uses: $/.github/workflows/publish-fern-docs.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      periodic: true
+    secrets:
+      DOCS_FERN_TOKEN: ${{ secrets.DOCS_FERN_TOKEN }}
+
   merge-queue-notification:
     name: Merge queue notification
     runs-on: ubuntu-latest

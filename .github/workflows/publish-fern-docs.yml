@@ -32,10 +32,15 @@ on:
     tags:
       - 'docs/v*'
   workflow_dispatch: {}
-  workflow_run:
-    workflows: [CICD NeMo Gym]
-    types: [completed]
-    branches: [main]
+  workflow_call:
+    inputs:
+      periodic:
+        description: Publish from main with the calling CICD run's harness measurements
+        type: boolean
+        default: false
+    secrets:
+      DOCS_FERN_TOKEN:
+        required: true
 
 permissions:
   contents: read
@@ -46,12 +51,6 @@ env:
 
 jobs:
   publish:
-    # A red P0 report is a valid measurement. PR/mirror runs never publish docs.
-    if: >-
-      github.event_name != 'workflow_run' ||
-      (github.event.workflow_run.head_repository.full_name == github.repository &&
-       (github.event.workflow_run.event == 'schedule' ||
-        github.event.workflow_run.event == 'workflow_dispatch'))
     concurrency:
       group: fern-publish
       cancel-in-progress: false
@@ -60,6 +59,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: ${{ inputs.periodic && 'main' || '' }}
           persist-credentials: false
 
       - name: Setup Node.js
@@ -79,13 +79,14 @@ jobs:
         working-directory: ./publisher-source
         env:
           GH_TOKEN: ${{ github.token }}
-          SOURCE_RUN_ID: ${{ github.event.workflow_run.id }}
-          SOURCE_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          PERIODIC: ${{ inputs.periodic }}
+          SOURCE_RUN_ID: ${{ github.run_id }}
+          SOURCE_RUN_ATTEMPT: ${{ github.run_attempt }}
         # Keep the helper on main so older release refs can still publish.
         # Artifact outages warn on ordinary publishes; periodic updates fail closed.
         run: |
           ARGS=(--repo "$GITHUB_REPOSITORY" --page "$GITHUB_WORKSPACE/fern/versions/latest/pages/observability/harness-conformance.mdx")
-          if [[ "$GITHUB_EVENT_NAME" == 'workflow_run' ]]; then
+          if [[ "$PERIODIC" == 'true' ]]; then
             ARGS+=(--run-id "$SOURCE_RUN_ID" --run-attempt "$SOURCE_RUN_ATTEMPT" --strict)
           fi
           python3 -m scripts.harness_conformance.publish "${ARGS[@]}"
