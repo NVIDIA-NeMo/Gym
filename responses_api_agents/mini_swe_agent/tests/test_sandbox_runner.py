@@ -10,6 +10,7 @@ one when ``uv`` is on PATH.
 
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -455,6 +456,52 @@ def test_a_background_process_holding_stdout_open_does_not_hang_the_run(tmp_path
     first = next(m for m in trajectory["messages"] if m.get("type") == "function_call_output")
     # mini-SWE kills the command's process group at the command timeout, background job included.
     assert first["extra"]["exception_type"] == "TimeoutExpired"
+
+
+@needs_runtime
+def test_a_detached_child_holding_stdout_open_does_not_hang_the_run(tmp_path, scripted_model) -> None:
+    # A child that starts a new session leaves the command's process group while still holding stdout open.
+    detach_script = (
+        "import os, pathlib, time\n"
+        "if os.fork() > 0:\n"
+        "    os._exit(0)\n"
+        "os.setsid()\n"
+        "pathlib.Path('detached.pid').write_text(str(os.getpid()))\n"
+        "print('detached-started', flush=True)\n"
+        "time.sleep(300)\n"
+    )
+    model = scripted_model(
+        [
+            f"{shlex.quote(sys.executable)} -c {shlex.quote(detach_script)}",
+            "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT",
+        ]
+    )
+    session_dir, workdir, home = stage_run(tmp_path, model, command_timeout=2)
+
+    started = time.monotonic()
+    process = launch(session_dir, workdir, home)
+    detached_alive = True
+    try:
+        log, _ = process.communicate(timeout=60)
+        detached = workdir / "detached.pid"
+        if detached.exists() and detached.read_text().strip().isdigit():
+            detached_alive = alive(int(detached.read_text().strip()))
+    finally:
+        detached = workdir / "detached.pid"
+        if detached.exists():
+            try:
+                os.kill(int(detached.read_text().strip()), signal.SIGKILL)
+            except (ProcessLookupError, ValueError):
+                pass
+
+    assert process.returncode == 0, log.decode()
+    assert time.monotonic() - started < 30
+    assert not detached_alive
+    trajectory = json.loads((session_dir / "trajectory.json").read_text())
+    assert trajectory["info"]["exit_status"] == "Submitted"
+    first = next(m for m in trajectory["messages"] if m.get("type") == "function_call_output")
+    assert first["extra"]["exception_type"] == "TimeoutExpired"
+    assert "detached-started" in first["output"]
 
 
 def test_a_model_failure_records_the_http_status_of_its_answer(tmp_path, monkeypatch) -> None:
