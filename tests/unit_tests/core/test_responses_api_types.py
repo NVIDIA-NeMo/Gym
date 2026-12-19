@@ -2572,6 +2572,41 @@ def test_chat_request_drops_cache_control_from_messages_and_content_parts() -> N
     assert params.messages[1]["content"] == [{"type": "text", "text": "hi"}]
 
 
+def test_chat_request_drops_cache_control_from_the_tool_calls_of_an_assistant_turn() -> None:
+    from nemo_gym.core.responses_api_types import NeMoGymChatCompletionCreateParamsNonStreaming
+
+    hint = {"type": "ephemeral"}
+    body = {
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "bash", "arguments": "{}"}},
+                    {
+                        "id": "call_2",
+                        "type": "function",
+                        "cache_control": hint,
+                        "function": {"name": "read", "arguments": '{"path": "a"}', "cache_control": hint},
+                    },
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "ok"},
+            {"role": "tool", "tool_call_id": "call_2", "content": "ok"},
+        ]
+    }
+
+    params = NeMoGymChatCompletionCreateParamsNonStreaming.model_validate(body)
+
+    assert params.messages[1]["tool_calls"] == [
+        {"id": "call_1", "type": "function", "function": {"name": "bash", "arguments": "{}"}},
+        {"id": "call_2", "type": "function", "function": {"name": "read", "arguments": '{"path": "a"}'}},
+    ]
+    # The caller's request is left as it was sent.
+    assert body["messages"][1]["tool_calls"][1]["function"]["cache_control"] == hint
+
+
 def test_chat_request_drops_litellm_provider_specific_fields_from_history() -> None:
     from nemo_gym.core.responses_api_types import NeMoGymChatCompletionCreateParamsNonStreaming
 

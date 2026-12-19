@@ -1686,8 +1686,9 @@ class NeMoGymChatCompletionCreateParamsNonStreaming(BaseModel):
         assistant turn (holding response fields it does not model, such as ``refusal``),
         and harnesses built on litellm replay the dump verbatim. Harnesses such as NOOA
         also mark messages and content parts with Anthropic ``cache_control`` prompt-caching
-        hints. Neither carries anything an OpenAI-compatible model server needs, and the
-        strict message schema would reject both.
+        hints, and OpenCode marks the tool calls of an assistant turn the same way when the
+        model name is a Claude one. Neither carries anything an OpenAI-compatible model
+        server needs, and the strict message schema would reject both.
         """
         if not isinstance(value, dict) or not isinstance(value.get("messages"), list):
             return value
@@ -1700,6 +1701,17 @@ class NeMoGymChatCompletionCreateParamsNonStreaming(BaseModel):
                 or (
                     isinstance(message.get("content"), list)
                     and any(isinstance(part, dict) and "cache_control" in part for part in message["content"])
+                )
+                or (
+                    isinstance(message.get("tool_calls"), list)
+                    and any(
+                        isinstance(call, dict)
+                        and (
+                            "cache_control" in call
+                            or (isinstance(call.get("function"), dict) and "cache_control" in call["function"])
+                        )
+                        for call in message["tool_calls"]
+                    )
                 )
             )
             for message in value["messages"]
@@ -1715,6 +1727,15 @@ class NeMoGymChatCompletionCreateParamsNonStreaming(BaseModel):
                         {k: v for k, v in part.items() if k != "cache_control"} if isinstance(part, dict) else part
                         for part in message["content"]
                     ]
+                if isinstance(message.get("tool_calls"), list):
+                    calls = []
+                    for call in message["tool_calls"]:
+                        if isinstance(call, dict):
+                            call = {k: v for k, v in call.items() if k != "cache_control"}
+                            if isinstance(call.get("function"), dict):
+                                call["function"] = {k: v for k, v in call["function"].items() if k != "cache_control"}
+                        calls.append(call)
+                    message["tool_calls"] = calls
             messages.append(message)
         value["messages"] = messages
         return value
