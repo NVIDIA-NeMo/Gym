@@ -145,3 +145,14 @@ NL2RepoBench ships no reference solution per task — only a hidden pytest suite
 Unlike `deepswe`'s `validate_golden.py`, there is therefore **no golden-patch validation mode** for this resources
 server: `is_verifying_golden_patch` and the multiplicative `task_cpu_multiplier` / `task_memory_multiplier` knobs from
 `deepswe` have no analog here and are intentionally omitted rather than stubbed out.
+
+
+### Workspace transfer limits
+
+Workspace collection requires a provider with bounded downloads. OpenSandbox supports this on its guarded HTTP
+transport. A provider without this capability leaves verification masked with a `verifier_error`; collection never
+falls back to an unbounded transfer. `workspace_tar_max_bytes` limits the bytes received by the host as well as the
+archive size reported in the sandbox. A transfer over the limit is rejected and its partial file is removed.
+
+Task and session identifiers are single path components. Saved archives and verifier logs must resolve inside their
+configured artifact roots, including when a path already contains a symlink.
