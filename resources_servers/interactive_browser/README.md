@@ -36,6 +36,26 @@ backend:
         cdp_url: "http://127.0.0.1:9222"    # e.g. chromium --remote-debugging-port=9222
 ```
 
+Provider-managed browsers can expose a complete authenticated `wss://` URL with
+its own path and query. Keep that URL in `BROWSER_CDP_URL` so the credential does
+not appear in config files or logs, and leave the built-in provider's options
+empty:
+
+```bash
+export BROWSER_CDP_URL="<provider-issued-wss-url>"
+```
+
+```yaml
+backend:
+  remote_cdp:
+    session_provider:
+      static_cdp: {}
+```
+
+For a reproducible setup, [Cloudbrowser's connection guide](https://cloudbrowser.tv/docs/connections)
+shows how to create one of these browser-level endpoints. Each rollout still
+creates its own private context, so cookies and storage do not cross episodes.
+
 ### Session providers
 
 A provider answers one question for `remote_cdp`: *where is this rollout's
