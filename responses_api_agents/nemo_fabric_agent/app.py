@@ -861,47 +861,65 @@ class NeMoFabricAgent(SimpleResponsesAPIAgent):
                 cookies=cookies,
             )
             await raise_for_status(seed_response)
-            cookies = seed_response.cookies
-            seed_json = await get_response_json(seed_response)
-
-            skills_path = ((body.model_extra or {}).get(SKILLS_REF_KEY_NAME) or {}).get("path")
-            agent_response, fabric_result = await self._create_response(
-                body.responses_create_params,
-                mcp_servers=self._rollout_mcp_servers(seed_json),
-                skills_path=skills_path,
-                rollout_id=self.rollout_id_from_run(body),
-            )
-            agent_json = agent_response.model_dump(mode="json")
-
-            if self.config.skip_verification:
-                verify_json = body.model_dump() | {
-                    "response": agent_json,
-                    "reward": float(self.config.skip_verification_reward),
-                    "verification_skipped": True,
-                }
-            else:
-                verify_response = await self.server_client.post(
-                    server_name=self.config.resources_server.name,
-                    url_path="/verify",
-                    json=body.model_dump() | {"response": agent_json},
-                    cookies=cookies,
+            cookies = self._cookie_values(seed_response.cookies)
+            resources_session_id = self._resources_session_id_from_seed_sync(seed_response, cookies=cookies)
+            needs_close = True
+            try:
+                seed_json = await get_response_json(seed_response)
+                resources_session_id = (
+                    self._resources_session_id_from_seed_sync(seed_response, seed_json=seed_json, cookies=cookies)
+                    or resources_session_id
                 )
-                await raise_for_status(verify_response)
-                verify_json = await get_response_json(verify_response)
-            fabric_output = _mapping(fabric_result.get("output"))
-            finished_naturally = fabric_result.get("status") == "succeeded" and not fabric_output.get("failed", False)
-            if finished_naturally and "completed" in fabric_output:
-                finished_naturally = bool(fabric_output["completed"])
-            return NeMoFabricAgentVerifyResponse.model_validate(
-                verify_json
-                | {
-                    "turns_used": _turns_used(fabric_output),
-                    "finished_naturally": finished_naturally,
-                    "fabric_result": fabric_result,
-                    # Verifiers may echo request extras; only this run can supply its measurements.
-                    "ng_agent_observations": _relay_tool_observations(fabric_result.get("relay_atif") or []),
-                }
-            )
+
+                skills_path = ((body.model_extra or {}).get(SKILLS_REF_KEY_NAME) or {}).get("path")
+                agent_response, fabric_result = await self._create_response(
+                    body.responses_create_params,
+                    mcp_servers=self._rollout_mcp_servers(seed_json),
+                    skills_path=skills_path,
+                    rollout_id=self.rollout_id_from_run(body),
+                )
+                agent_json = agent_response.model_dump(mode="json")
+
+                if self.config.skip_verification:
+                    verify_json = body.model_dump() | {
+                        "response": agent_json,
+                        "reward": float(self.config.skip_verification_reward),
+                        "verification_skipped": True,
+                    }
+                else:
+                    verify_response = await self.server_client.post(
+                        server_name=self.config.resources_server.name,
+                        url_path="/verify",
+                        json=body.model_dump() | {"response": agent_json},
+                        cookies=cookies,
+                    )
+                    await raise_for_status(verify_response)
+                    verify_json = await get_response_json(verify_response)
+                    needs_close = False
+                fabric_output = _mapping(fabric_result.get("output"))
+                finished_naturally = fabric_result.get("status") == "succeeded" and not fabric_output.get(
+                    "failed", False
+                )
+                if finished_naturally and "completed" in fabric_output:
+                    finished_naturally = bool(fabric_output["completed"])
+                return NeMoFabricAgentVerifyResponse.model_validate(
+                    verify_json
+                    | {
+                        "turns_used": _turns_used(fabric_output),
+                        "finished_naturally": finished_naturally,
+                        "fabric_result": fabric_result,
+                        # Verifiers may echo request extras; only this run can supply its measurements.
+                        "ng_agent_observations": _relay_tool_observations(fabric_result.get("relay_atif") or []),
+                    }
+                )
+            finally:
+                if needs_close:
+                    await self.close_resources_session_for_run(
+                        resources_server_name=self.config.resources_server.name,
+                        body=body,
+                        cookies=cookies,
+                        resources_session_id=resources_session_id,
+                    )
 
 
 if __name__ == "__main__":
