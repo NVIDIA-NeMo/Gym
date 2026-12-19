@@ -130,6 +130,7 @@ from nemo_gym._public_api import lazy_exports
 
 if TYPE_CHECKING:
     from nemo_gym.sandbox.access import DirectSandboxConnection, SandboxAccess
+    from nemo_gym.sandbox.borrowing import BorrowedSandbox, BorrowedSandboxError, borrow
     from nemo_gym.sandbox.compose_config import (
         adapt_non_root_sidecars,
         deployment_platform,
@@ -153,6 +154,12 @@ if TYPE_CHECKING:
     from nemo_gym.sandbox.providers.e2b.provider import E2BProvider
     from nemo_gym.sandbox.providers.local.provider import LocalProvider
     from nemo_gym.sandbox.providers.opensandbox.provider import OpenSandboxProvider
+    from nemo_gym.sandbox.python_runtime import (
+        SandboxPlatform,
+        SandboxPythonRuntime,
+        SandboxRuntimeInstallError,
+        probe_sandbox_platform,
+    )
     from nemo_gym.sandbox.transfer import (
         TRANSFER_USER,
         SandboxProbeError,
@@ -184,6 +191,8 @@ if TYPE_CHECKING:
 _PUBLIC_API = {
     "PLACEMENT_GROUP_KEY": "providers.base",
     "ApptainerProvider": "providers.apptainer.provider",
+    "BorrowedSandbox": "borrowing",
+    "BorrowedSandboxError": "borrowing",
     "CPU_CAP_ENV_VARS": "utils",
     "DirectSandboxConnection": "access",
     "DockerCreateConfig": "providers.docker.provider",
@@ -197,11 +206,15 @@ _PUBLIC_API = {
     "SandboxAccess": "access",
     "HarnessSandboxConfig": "harness_config",
     "SandboxConfig": "config",
+    "SandboxPlatform": "python_runtime",
     "SandboxProbeError": "transfer",
+    "SandboxPythonRuntime": "python_runtime",
+    "SandboxRuntimeInstallError": "python_runtime",
     "SandboxTransferError": "transfer",
     "SandboxUnavailableError": "transfer",
     "TRANSFER_USER": "transfer",
     "adapt_non_root_sidecars": "compose_config",
+    "borrow": "borrowing",
     "cpu_cap_env": "utils",
     "deployment_platform": "compose_config",
     "document_volume_sources": "compose_config",
@@ -211,6 +224,7 @@ _PUBLIC_API = {
     "exec_as_root": "transfer",
     "media_path": "utils",
     "opensandbox_shm_labels": "compose_config",
+    "probe_sandbox_platform": "python_runtime",
     "read_text": "utils",
     "remote_kind": "transfer",
     "resolve_compose": "compose_config",

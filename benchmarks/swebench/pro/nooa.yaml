@@ -38,12 +38,10 @@ swebench_pro_nooa_agent:
       resources_server:
         type: resources_servers
         name: swebench_pro_nooa_resources_server
-      nooa:
-        execution_mode: sandboxed
+      # NOOA's runtime is built on the controller and copied into the task sandbox at seed; installing it
+      # there performs no downloads.
+      execution_mode: sandboxed
       max_policy_calls: null
-      # Built on the controller before seeding; task installation performs no downloads.
-      runtime_wheelhouse: ${oc.env:NOOA_SWE_RUNTIME_WHEELHOUSE,null}
-      runtime_wheelhouse_required: true
 
 swebench_pro_nooa:
   _inherit_from: single_agent_turn_legacy

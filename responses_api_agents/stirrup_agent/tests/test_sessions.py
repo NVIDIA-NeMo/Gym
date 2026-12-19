@@ -21,18 +21,24 @@ from nemo_gym.agents import (
     AgentCloseSessionRequest,
     AgentSeedSessionRequest,
     ModelSidecarConfig,
-    SandboxPlatform,
-    SandboxPythonRuntime,
     SandboxSession,
     agent_tools,
     raises_agent_failure,
 )
-from nemo_gym.agents.utils import sandbox_python
 from nemo_gym.agents.utils.model_sidecar import ModelSidecar, ModelSidecarError
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef, ResourcesServerRef
 from nemo_gym.core import EpisodeId, TaskId
-from nemo_gym.sandbox import AsyncSandbox, DirectSandboxConnection, SandboxAccess, SandboxExecResult, SandboxSpec
+from nemo_gym.sandbox import (
+    AsyncSandbox,
+    DirectSandboxConnection,
+    SandboxAccess,
+    SandboxExecResult,
+    SandboxPlatform,
+    SandboxPythonRuntime,
+    SandboxSpec,
+    python_runtime,
+)
 from nemo_gym.server_runtime import DirectHTTPToolAccess, MCPStreamableHTTPConnection, MCPToolAccess
 from responses_api_agents.stirrup_agent import app, sandbox
 from responses_api_agents.stirrup_agent.app import StirrupAgentWrapper, StirrupAgentWrapperConfig
@@ -846,9 +852,9 @@ def test_a_failed_runtime_install_fails_the_seed_and_releases_the_sandbox(client
     archive = tmp_path / "archive.tar.gz"
     archive.write_bytes(b"")
     monkeypatch.setattr(
-        sandbox_python, "probe_sandbox_platform", AsyncMock(return_value=SandboxPlatform("x86_64", "gnu"))
+        python_runtime, "probe_sandbox_platform", AsyncMock(return_value=SandboxPlatform("x86_64", "gnu"))
     )
-    monkeypatch.setattr(sandbox_python, "_python_archive", AsyncMock(return_value=archive))
+    monkeypatch.setattr(python_runtime, "_python_archive", AsyncMock(return_value=archive))
     monkeypatch.setattr(SandboxPythonRuntime, "_site_packages_archive", AsyncMock(return_value=archive))
 
     def answer(command):

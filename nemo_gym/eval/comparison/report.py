@@ -29,6 +29,7 @@ from nemo_gym.eval.comparison.diff import _comparison_value
 from nemo_gym.eval.comparison.schema import (
     MAX_FLIPS_SHOWN,
     AgentComparison,
+    CheckpointConfirmation,
     ComparisonResult,
     FlipSummary,
     MetricRow,
@@ -45,6 +46,23 @@ MARKDOWN_REPORT_NAME = "compare_report.md"
 JSON_REPORT_NAME = "compare_report.json"
 
 MISSING = "—"
+_SELECTION_BIAS_HEADER = "Worst-case expected bias"
+_CONFIRMATION_COLUMNS = (
+    "Selection metric",
+    "Screening delta",
+    "Confirmation delta",
+    "Drop (screening − confirmation)",
+    _SELECTION_BIAS_HEADER,
+)
+_CONFIRMATION_NOTE = (
+    "The drop comes from one confirmation run. It can differ in size and sign from the expected screening bias."
+)
+_SELECTION_BIAS_EXPLANATION = (
+    "Expected bias is the selected checkpoint’s measured score minus its true score, averaged across repeated screens. "
+    "“Worst-case” means the size of that average error is greatest when all checkpoints have the same true score "
+    "and noise alone determines which one wins. The estimate assumes independent normal errors and holds each "
+    "checkpoint’s estimated standard error fixed."
+)
 
 
 def _confidence_percent(confidence_level: float) -> str:
@@ -81,6 +99,19 @@ def _fmt_signed(value: Optional[float]) -> str:
     if value is None:
         return MISSING
     return f"{value:+.4f}" if abs(value) < 10 else f"{value:+.2f}"
+
+
+def _fmt_selection_bias(value: float | None) -> str:
+    return MISSING if value is None else f"{value:+.4g}"
+
+
+def _confirmation_values(confirmation: CheckpointConfirmation) -> tuple[str, str, str, str]:
+    return (
+        _fmt_signed(confirmation.screening_delta),
+        _fmt_signed(confirmation.confirmation_delta),
+        _fmt_signed(confirmation.drop),
+        _fmt_selection_bias(confirmation.expected_selection_bias),
+    )
 
 
 def _fmt_ci(value: Optional[MetricValue]) -> str:
@@ -177,17 +208,17 @@ def _selection_lines(result: ComparisonResult, *, markdown: bool = False) -> lis
     )
     lines.append(f"Scores in checkpoint input order: {scores}. Ranking uses unrounded scores.")
     delta = _fmt_signed(value.delta)
-    bias = f"{value.expected_selection_bias:+.4g}" if value.expected_selection_bias is not None else MISSING
+    bias = _fmt_selection_bias(value.expected_selection_bias)
     if markdown:
         table = _table(
-            ["Selection metric", "Screening delta (candidate − baseline)", "Worst-case expected bias"],
+            ["Selection metric", "Screening delta (candidate − baseline)", _SELECTION_BIAS_HEADER],
             ["---", "---:", "---:"],
             [[f"`{selection.metric}`", delta, bias]],
         )
         lines.append("\n".join(table))
     else:
         lines.append(
-            f"{selection.metric} · Screening delta (candidate − baseline): {delta}. Worst-case expected bias: {bias}."
+            f"{selection.metric} · Screening delta (candidate − baseline): {delta}. {_SELECTION_BIAS_HEADER}: {bias}."
         )
     total = selection.competed + selection.candidates_without_runs
     if total == 1:
@@ -238,8 +269,9 @@ def _selection_lines(result: ComparisonResult, *, markdown: bool = False) -> lis
             )
     if total > 1:
         lines.append(
-            "Any Welch interval treats the winner as fixed. Use fresh repeats of the winner and baseline "
-            "to estimate its gain."
+            "Any Welch interval treats the winner as fixed. Use fresh repeats of the winner to estimate its gain. "
+            "Reuse the shared baseline if you planned to confirm regardless of the screening gain. "
+            "If that gain determined whether to confirm, collect fresh baseline repeats too."
         )
     return lines
 
@@ -416,6 +448,18 @@ def render_markdown(result: ComparisonResult) -> str:
         lines += provenance
     if selection_lines := _selection_lines(result, markdown=True):
         lines += ["### Checkpoint selection", "", "\n\n".join(selection_lines), ""]
+    if confirmation := result.confirmation:
+        row = [f"`{confirmation.metric}`", *_confirmation_values(confirmation)]
+        lines += [
+            "## Checkpoint confirmation",
+            "",
+            *_table(_CONFIRMATION_COLUMNS, ["---", "---:", "---:", "---:", "---:"], [row]),
+            "",
+            f"**{_CONFIRMATION_NOTE}**",
+            "",
+            _SELECTION_BIAS_EXPLANATION,
+            "",
+        ]
     lines += _pooled_source_tables(result)
     if result.baseline.sources or any(run.sources for run in result.candidates):
         lines.append("")
@@ -507,15 +551,7 @@ def write_reports(result: ComparisonResult, output_dir: Path, report_format: str
     except OSError as e:
         raise ConfigError(f"Cannot write to --output-dir '{output_dir}': {e}") from e
 
-    inputs = {
-        path.resolve()
-        for run in (result.baseline, *result.candidates)
-        for source in (run.sources or [run])
-        for path in (source.rollouts_jsonl_fpath, source.aggregate_metrics_fpath)
-    }
-    if result.selection is not None:
-        for candidate in result.selection.candidates:
-            inputs.update(path.resolve() for path in (*candidate.run_paths, *candidate.aggregate_metrics_paths))
+    inputs = result.input_paths()
     destinations = []
     if report_format in ("md", "both"):
         destinations.append(output_dir / MARKDOWN_REPORT_NAME)
@@ -542,12 +578,24 @@ def write_reports(result: ComparisonResult, output_dir: Path, report_format: str
     return written
 
 
-def render_key_metrics_tables(result: ComparisonResult) -> List["Table"]:
-    """Render a terminal table of key metrics for each baseline and candidate comparison."""
+def render_key_metrics_tables(result: ComparisonResult) -> list["Table"]:
+    """Render the confirmation summary, when supplied, and each comparison's key metrics."""
     from rich.markup import escape
     from rich.table import Table
 
-    tables: List["Table"] = []
+    tables: list["Table"] = []
+    if confirmation := result.confirmation:
+        table = Table(
+            _CONFIRMATION_COLUMNS[0],
+            title="Checkpoint confirmation",
+            caption=f"[bold]{_CONFIRMATION_NOTE}[/bold]\n\n{_SELECTION_BIAS_EXPLANATION}",
+            caption_style="none",
+            caption_justify="left",
+        )
+        for column in _CONFIRMATION_COLUMNS[1:]:
+            table.add_column(column, justify="right")
+        table.add_row(escape(confirmation.metric), *_confirmation_values(confirmation))
+        tables.append(table)
     for comparison in result.comparisons:
         title = f"Key metrics — {comparison.baseline_agent}"
         if result.selection is not None or comparison.candidate_index is not None:

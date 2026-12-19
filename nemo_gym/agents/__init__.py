@@ -83,7 +83,6 @@ if TYPE_CHECKING:
     from nemo_gym.agents.utils.sandbox_logs import SandboxLogsDir, copy_sandbox_directory
     from nemo_gym.agents.utils.sandbox_network import SandboxNetworkAccess, restrict_sandbox_network
     from nemo_gym.agents.utils.sandbox_observation import lifecycle_observation
-    from nemo_gym.agents.utils.sandbox_python import SandboxPlatform, SandboxPythonRuntime, probe_sandbox_platform
     from nemo_gym.agents.utils.sandbox_session import (
         HARNESS_COMMAND_NOT_STARTED,
         HARNESS_RUNNER_FAILED,
@@ -177,8 +176,6 @@ _PUBLIC_API = {
     "SandboxCommand": "utils.sandbox_session",
     "SandboxLogsDir": "utils.sandbox_logs",
     "SandboxNetworkAccess": "utils.sandbox_network",
-    "SandboxPlatform": "utils.sandbox_python",
-    "SandboxPythonRuntime": "utils.sandbox_python",
     "SandboxSession": "utils.sandbox_session",
     "SandboxSessionCheckpoint": "utils.sandbox_session",
     "SimpleResponsesAPIAgent": "base_responses_api_agent",
@@ -204,7 +201,6 @@ _PUBLIC_API = {
     "observe_sandbox_oom": "utils.sandbox_session",
     "parse_cleanup_receipt": "utils.supervisor_client",
     "prefer_oom_kill_setup": "utils.sandbox_session",
-    "probe_sandbox_platform": "utils.sandbox_python",
     "raises_agent_failure": "testing.failure_assertions",
     "resolve_agent_context_artifact": "utils.agent_context",
     "resolve_agent_timeout": "utils.task_timeout",

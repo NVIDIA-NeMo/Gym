@@ -379,6 +379,9 @@ def test_all_candidates_compare_independently_with_pooled_sources_and_overrides(
         candidate_aggregate_metrics_fpaths=aggregates,
         all_candidates=True,
     )
+    expected_inputs = {Path(path).resolve() for path in (*base_paths, first, second, third, *aggregates)}
+    expected_inputs.update(aggregate_metrics_path_for(Path(path)).resolve() for path in base_paths)
+    assert set(result.resolved_input_paths) == expected_inputs
     ordinary = [
         compare(pooled_candidate_rollouts_jsonl_fpaths=[first, second], candidate_agent_names=["a", "z"]),
         compare(

@@ -208,6 +208,7 @@ When a command needs overrides for keys that have no dedicated flag, you can kee
 gym eval run \
     --benchmark aime24 \
     --model-type openai_model \
+    --config nemo_gym/sandbox/providers/docker/configs/docker.yaml \
     ++responses_create_params.reasoning.effort=low \
     +wandb_project=gym-dev
 ```
@@ -941,6 +942,7 @@ In place of `--benchmark`, a positional `TARGET` runs a dataset in the Harbor ta
 # End-to-end: spin up servers, then collect rollouts for a benchmark
 gym eval run --benchmark aime24 \
     --model-type openai_model \
+    --config nemo_gym/sandbox/providers/docker/configs/docker.yaml \
     --output results/aime24.jsonl \
     --split validation \
     --concurrency 10
@@ -952,6 +954,7 @@ gym eval run --benchmark aime24 \
 # Terminal 1 — start servers with the model endpoint configured:
 gym env start \
     --resources-server math_with_judge \
+    --config nemo_gym/sandbox/providers/docker/configs/docker.yaml \
     --model-type openai_model \
     --model openai/gpt-oss-120b \
     --model-url http://127.0.0.1:10240/v1 \
@@ -1340,6 +1343,7 @@ See [Compare Results](/main/evaluation/compare-results) for the evaluation workf
 | `--all-candidates` | Show each supplied checkpoint against the same baseline in input order and mark the selected checkpoint. With default ranking, if all lack finite reward scores, show their available metrics and explain why selection and bias are unavailable. |
 | `--maximize METRIC`, `--minimize METRIC` | Select the highest or lowest score for one metric, e.g. `--maximize mean/reward` for highest reward or `--minimize mean/output_tokens` for fewest output tokens on average. The report gives the selected checkpoint’s delta and its signed worst-case expected bias, reached when the true scores are equal. See [Find a selection metric](#find-a-selection-metric). |
 | `--candidates-without-runs N` | Number of additional screened checkpoints whose runs you cannot supply (nonnegative integer, default `0`). The bias calculation uses the median standard error of the supplied checkpoints with eligible scores for each additional checkpoint. See [Count screened checkpoints without runs](/main/evaluation/compare-results#count-screened-checkpoints-without-runs). |
+| `--screening-report PATH` | Supply a screening `compare_report.json` and fresh runs of the selected checkpoint. Use the complete screening baseline for a preplanned confirmation, or supply fresh baseline runs. For the selection metric, the report shows the screening delta, confirmation delta, drop (screening minus confirmation) and the screening report’s **Worst-case expected bias**. See [Confirm the selected checkpoint](/main/evaluation/compare-results#confirm-the-selected-checkpoint). |
 | `--baseline-runs PATH[,PATH...]` | Pool independent baseline runs into one repeat sample. Use instead of `--baseline`. |
 | `--candidate-runs PATH[,PATH...]` | Pool independent candidate runs into one repeat sample. Use instead of `--candidates`. |
 | `--baseline-agg-metrics PATH` | Baseline's aggregate-metrics JSON, when it is not the sibling of `--baseline`. |
@@ -1423,7 +1427,7 @@ gym eval plan-repeats \
 | `--output-dir DIR`, `-o` | Report directory; defaults to the planning YAML's directory. |
 | `--report-format` | `md`, `json`, or `both` (default). |
 
-Writes `repeat_planning_report.md` and/or `repeat_planning_report.json`, with full-precision numerical evidence in JSON. Statistical targets, candidate experiment count, repeat increments, costs, search bounds, and optional simulation validation are configured in YAML. See [Plan Repeats](/main/evaluation/plan-repeats) for complete examples and the distinction between analytic power and validation through the comparison procedure.
+Writes `repeat_planning_report.md` and/or `repeat_planning_report.json`, with full-precision numerical evidence in JSON. Statistical targets, candidate experiment count, repeat increments, costs, search bounds, and optional simulation validation are configured in YAML. With two or more candidates, the report estimates selection bias if the highest score is selected. Set `confirmation: true` to reuse the full screening baseline and budget fresh repeats for the selected checkpoint. See [Plan Repeats](/main/evaluation/plan-repeats) for complete examples and the distinction between analytic power and validation through the comparison procedure.
 
 Follow [Plan a Comparison Budget](/main/tutorials/evaluation-tutorials/plan-repeats) for a walkthrough from SD inputs to verified example allocations and the final comparison decision.
 
@@ -1619,7 +1623,7 @@ gym env start \
 
 # End-to-end rollout collection
 # Before:
-config_paths="responses_api_models/openai_model/configs/openai_model.yaml,resources_servers/math_with_judge/configs/math_with_judge.yaml"
+config_paths="responses_api_models/openai_model/configs/openai_model.yaml,nemo_gym/sandbox/providers/docker/configs/docker.yaml,resources_servers/math_with_judge/configs/math_with_judge.yaml"
 ng_e2e_collect_rollouts "+config_paths=[${config_paths}]" \
     ++output_jsonl_fpath=results/aime24.jsonl \
     ++split=validation
@@ -1627,6 +1631,7 @@ ng_e2e_collect_rollouts "+config_paths=[${config_paths}]" \
 gym eval run \
     --model-type openai_model \
     --resources-server math_with_judge \
+    --config nemo_gym/sandbox/providers/docker/configs/docker.yaml \
     --output results/aime24.jsonl \
     --split validation
 
