@@ -337,6 +337,18 @@ class TestParsePiEvents:
         assert usage["output_tokens"] == 20
         assert usage["cached_tokens"] == 5
 
+    def test_cache_write_tokens_count_as_prompt_tokens(self) -> None:
+        """Pi reports the prompt in three parts when the provider bills cache writes."""
+        reply = _msg_end(
+            "assistant",
+            [{"type": "text", "text": "ok"}],
+            usage={"input": 3, "output": 20, "cacheRead": 100, "cacheWrite": 40, "totalTokens": 163},
+        )
+        summary = {"summary": "s", "usage": {"input": 2, "output": 5, "cacheRead": 50, "cacheWrite": 30}}
+        compaction = json.dumps({"type": "compaction_end", "reason": "threshold", "result": summary})
+        _, usage = parse_pi_events("\n".join([reply, compaction]))
+        assert usage == {"input_tokens": 143 + 82, "output_tokens": 25, "cached_tokens": 150}
+
     @pytest.mark.parametrize(
         ("cache_reads", "expected"),
         [([5, 7], 12), ([5, 0], None), ([5, None], None), ([0], None)],

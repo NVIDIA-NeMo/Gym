@@ -10056,6 +10056,273 @@ class TestCodexRequests:
         assistant = next(message for message in messages if message["role"] == "assistant")
         assert assistant["thinking_blocks"] == self.THINKING_BLOCKS
 
+    REASONING_ITEMS = [{"id": "rs_1", "type": "reasoning", "summary": [], "encrypted_content": "gAAAA-opaque"}]
+
+    def test_preserve_reasoning_items_needs_the_chat_path(self) -> None:
+        with raises(ValueError, match="requires is_responses_native=false"):
+            self._server(preserve_reasoning_items=True, is_responses_native=True)
+        with raises(ValueError, match="requires use_completions_api=false"):
+            self._server(preserve_reasoning_items=True, use_completions_api=True)
+
+    @staticmethod
+    def _sent_messages(client: MagicMock) -> list[dict[str, Any]]:
+        return [
+            message if isinstance(message, dict) else dict(message)
+            for message in client.create_chat_completion.await_args.kwargs["messages"]
+        ]
+
+    def _reasoning_items_reply(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        call = {
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "shell_command", "arguments": json.dumps({"command": "ls"})},
+        }
+        answer = {"role": "assistant", "content": None, "tool_calls": [call], "reasoning_items": self.REASONING_ITEMS}
+        return call, answer
+
+    def test_preserve_reasoning_items_returns_them_on_a_chat_harness_tool_turn(self, tmp_path: Path) -> None:
+        # A hosted reasoning model behind a Chat Completions gateway: the reply carries encrypted reasoning items,
+        # the harness sends back the assistant turn without them, and the endpoint must still receive them.
+        server, client = self._server(preserve_reasoning_items=True, reasoning_items_dir=str(tmp_path))
+        call, answer = self._reasoning_items_reply()
+        client.create_chat_completion = AsyncMock(return_value=self._completion(answer))
+        harness = TestClient(server.setup_webserver())
+        user = {"role": "user", "content": "fix the test"}
+
+        first = harness.post("/v1/chat/completions", json={"model": "m", "messages": [user]})
+        assert first.status_code == 200
+        assert "reasoning_items" not in self._sent_messages(client)[0]
+
+        history = [
+            user,
+            {"role": "assistant", "content": None, "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "a.py"},
+        ]
+        second = harness.post("/v1/chat/completions", json={"model": "m", "messages": history})
+        assert second.status_code == 200
+        assistant = next(message for message in self._sent_messages(client) if message["role"] == "assistant")
+        assert assistant["reasoning_items"] == self.REASONING_ITEMS
+        assert assistant["tool_calls"][0]["id"] == "call_1"
+
+    def test_preserve_reasoning_items_off_sends_the_turn_as_the_harness_sent_it(self, tmp_path: Path) -> None:
+        server, client = self._server(reasoning_items_dir=str(tmp_path))
+        call, answer = self._reasoning_items_reply()
+        client.create_chat_completion = AsyncMock(return_value=self._completion(answer))
+        harness = TestClient(server.setup_webserver())
+        user = {"role": "user", "content": "fix the test"}
+
+        harness.post("/v1/chat/completions", json={"model": "m", "messages": [user]})
+        history = [
+            user,
+            {"role": "assistant", "content": None, "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "a.py"},
+        ]
+        assert harness.post("/v1/chat/completions", json={"model": "m", "messages": history}).status_code == 200
+        assistant = next(message for message in self._sent_messages(client) if message["role"] == "assistant")
+        assert "reasoning_items" not in assistant
+        assert not list(tmp_path.iterdir())
+
+    def test_preserve_reasoning_items_returns_them_on_a_responses_harness_tool_turn(self, tmp_path: Path) -> None:
+        server, client = self._server(
+            **self.CODEX_FIELDS, preserve_reasoning_items=True, reasoning_items_dir=str(tmp_path)
+        )
+        _, answer = self._reasoning_items_reply()
+        client.create_chat_completion = AsyncMock(return_value=self._completion(answer))
+        harness = TestClient(server.setup_webserver())
+
+        first = harness.post("/v1/responses", json=self._codex_body([self.USER]))
+        assert first.status_code == 200
+        items = [event["item"] for event in self._events(first.text) if event["type"] == "response.output_item.done"]
+        assert [item["type"] for item in items] == ["function_call"]
+
+        tool_output = {"type": "function_call_output", "call_id": "call_1", "output": "a.py"}
+        second = harness.post("/v1/responses", json=self._codex_body([self.USER, *items, tool_output]))
+        assert second.status_code == 200
+        assistant = next(message for message in self._sent_messages(client) if message["role"] == "assistant")
+        assert assistant["reasoning_items"] == self.REASONING_ITEMS
+
+    def test_preserve_reasoning_items_sends_the_call_again_without_an_item_the_endpoint_refuses(
+        self, tmp_path: Path
+    ) -> None:
+        server, client = self._server(preserve_reasoning_items=True, reasoning_items_dir=str(tmp_path))
+        call, answer = self._reasoning_items_reply()
+        refusal = _engine_bad_request_error(
+            "The encrypted content for item rs_1 could not be verified. Reason: Encrypted content could not be "
+            "decrypted or parsed."
+        )
+        final = self._completion({"role": "assistant", "content": "done"})
+        sent: list[list[dict[str, Any]]] = []
+
+        async def create(**kwargs: Any) -> dict[str, Any]:
+            sent.append([dict(message) for message in kwargs["messages"]])
+            reply = [self._completion(answer), refusal, final][len(sent) - 1]
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        client.create_chat_completion = AsyncMock(side_effect=create)
+        harness = TestClient(server.setup_webserver())
+        user = {"role": "user", "content": "fix the test"}
+        harness.post("/v1/chat/completions", json={"model": "m", "messages": [user]})
+        history = [
+            user,
+            {"role": "assistant", "content": None, "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "a.py"},
+        ]
+
+        second = harness.post("/v1/chat/completions", json={"model": "m", "messages": history})
+
+        assert second.status_code == 200
+        assert second.json()["choices"][0]["message"]["content"] == "done"
+        assert len(sent) == 3
+        assert sent[1][1]["reasoning_items"] == self.REASONING_ITEMS
+        assert "reasoning_items" not in sent[2][1]
+
+    def test_chat_via_responses_api_needs_the_chat_path_and_no_token_ids(self) -> None:
+        with raises(ValueError, match="requires is_responses_native=false"):
+            self._server(chat_via_responses_api=True, is_responses_native=True)
+        with raises(ValueError, match="requires use_completions_api=false"):
+            self._server(chat_via_responses_api=True, use_completions_api=True)
+        with raises(ValueError, match="requires return_token_id_information=false"):
+            self._server(chat_via_responses_api=True, return_token_id_information=True)
+
+    @staticmethod
+    def _responses_reply(*output: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": "resp_1",
+            "created_at": 1700000000,
+            "model": "m",
+            "status": "completed",
+            "output": list(output),
+            "usage": {
+                "input_tokens": 12,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens": 30,
+                "output_tokens_details": {"reasoning_tokens": 20},
+                "total_tokens": 42,
+            },
+        }
+
+    def test_chat_via_responses_api_asks_the_responses_route_and_carries_every_reasoning_item(
+        self, tmp_path: Path
+    ) -> None:
+        # An endpoint whose Chat Completions route returns one of a reply's reasoning items: the server asks
+        # /v1/responses, answers the chat harness with a chat completion, and the next request of the session
+        # carries both items and the message's phase back in the order the model wrote them.
+        server, client = self._server(
+            chat_via_responses_api=True, preserve_reasoning_items=True, reasoning_items_dir=str(tmp_path)
+        )
+        first_reasoning = {"id": "rs_1", "type": "reasoning", "summary": [], "encrypted_content": "blob-1"}
+        second_reasoning = {"id": "rs_2", "type": "reasoning", "summary": [], "encrypted_content": "blob-2"}
+        said = {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "phase": "commentary",
+            "content": [{"type": "output_text", "text": "Listing the files.", "annotations": []}],
+        }
+        called = {
+            "id": "fc_1",
+            "type": "function_call",
+            "status": "completed",
+            "call_id": "call_1",
+            "name": "shell_command",
+            "arguments": json.dumps({"command": "ls"}),
+        }
+        done = {**said, "phase": "final_answer", "content": [{"type": "output_text", "text": "done"}]}
+        client.create_response = AsyncMock(
+            side_effect=[
+                self._responses_reply(first_reasoning, said, second_reasoning, called),
+                self._responses_reply(done),
+            ]
+        )
+        client.create_chat_completion = AsyncMock(side_effect=AssertionError("the chat route must not be asked"))
+        harness = TestClient(server.setup_webserver())
+        user = {"role": "user", "content": "fix the test"}
+
+        first = harness.post("/v1/chat/completions", json={"model": "m", "messages": [user], "max_tokens": 900})
+
+        assert first.status_code == 200
+        message = first.json()["choices"][0]["message"]
+        assert message["content"] == "Listing the files."
+        assert message["tool_calls"][0]["id"] == "call_1"
+        assert first.json()["choices"][0]["finish_reason"] == "tool_calls"
+        assert first.json()["usage"]["completion_tokens_details"]["reasoning_tokens"] == 20
+        asked = client.create_response.await_args_list[0].kwargs
+        assert asked["input"] == [user]
+        assert asked["store"] is False and asked["include"] == ["reasoning.encrypted_content"]
+        assert asked["max_output_tokens"] == 900
+        assert "messages" not in asked and "max_tokens" not in asked
+
+        history = [
+            user,
+            {"role": "assistant", "content": message["content"], "tool_calls": message["tool_calls"]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "a.py"},
+        ]
+        second = harness.post("/v1/chat/completions", json={"model": "m", "messages": history})
+
+        assert second.status_code == 200
+        assert second.json()["choices"][0]["message"]["content"] == "done"
+        items = client.create_response.await_args_list[1].kwargs["input"]
+        assert [item.get("type", item.get("role")) for item in items] == [
+            "user",
+            "reasoning",
+            "message",
+            "reasoning",
+            "function_call",
+            "function_call_output",
+        ]
+        assert [items[1]["encrypted_content"], items[3]["encrypted_content"]] == ["blob-1", "blob-2"]
+        assert items[2]["phase"] == "commentary"
+        assert items[4] == {
+            "type": "function_call",
+            "call_id": "call_1",
+            "name": "shell_command",
+            "arguments": json.dumps({"command": "ls"}),
+        }
+
+    def test_chat_via_responses_api_sends_the_call_again_without_items_the_endpoint_refuses(
+        self, tmp_path: Path
+    ) -> None:
+        server, client = self._server(
+            chat_via_responses_api=True, preserve_reasoning_items=True, reasoning_items_dir=str(tmp_path)
+        )
+        reasoning = {"id": "rs_1", "type": "reasoning", "summary": [], "encrypted_content": "blob-1"}
+        called = {"type": "function_call", "call_id": "call_1", "name": "shell_command", "arguments": "{}"}
+        done = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done"}]}
+        refusal = _engine_bad_request_error(
+            "Item 'rs_1' of type 'reasoning' was provided without its required following item."
+        )
+        client.create_response = AsyncMock(
+            side_effect=[self._responses_reply(reasoning, called), refusal, self._responses_reply(done)]
+        )
+        harness = TestClient(server.setup_webserver())
+        user = {"role": "user", "content": "fix the test"}
+        first = harness.post("/v1/chat/completions", json={"model": "m", "messages": [user]})
+        history = [
+            user,
+            {"role": "assistant", "content": None, "tool_calls": first.json()["choices"][0]["message"]["tool_calls"]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "a.py"},
+        ]
+
+        second = harness.post("/v1/chat/completions", json={"model": "m", "messages": history})
+
+        assert second.status_code == 200
+        assert second.json()["choices"][0]["message"]["content"] == "done"
+        sent = [call.kwargs["input"] for call in client.create_response.await_args_list]
+        assert [item.get("type", item.get("role")) for item in sent[1]] == [
+            "user",
+            "reasoning",
+            "function_call",
+            "function_call_output",
+        ]
+        assert [item.get("type", item.get("role")) for item in sent[2]] == [
+            "user",
+            "function_call",
+            "function_call_output",
+        ]
+
     def test_inline_tool_output_images_needs_the_chat_path(self) -> None:
         with raises(ValueError, match="requires is_responses_native=false"):
             self._server(inline_tool_output_images=True, is_responses_native=True)

@@ -77,7 +77,9 @@ from nemo_gym.models import (
     validate_framework_context_options,
 )
 from nemo_gym.models.base_responses_api_model import _request_messages, _validate_responses_params
+from nemo_gym.models.chat_via_responses import chat_request_to_responses_request, responses_reply_to_chat_completion
 from nemo_gym.models.model_call_capture import AGENT_INSTANCE_STATE_KEY, note_finish_reason
+from nemo_gym.models.reasoning_items_store import ReasoningItemsStore, strip_reasoning_items
 from nemo_gym.models.token_capture import (
     CAPTURE_REFUSAL_HEADER,
     CONTEXT_LENGTH_EXCEEDED_ERROR_CODE,
@@ -203,6 +205,12 @@ def _lift_dynamo_capture_refusal(error: ClientResponseError) -> None:
     error.response_content = json.dumps({**body, "message": message}).encode()
     error.headers = CIMultiDict(error.headers or {})
     error.headers[CAPTURE_REFUSAL_HEADER] = model_call_id
+
+
+def _refuses_reasoning_items(error: ClientResponseError) -> bool:
+    """Whether the endpoint refused the request over a reasoning item: one it could not read, or one out of place."""
+    text = error.response_content.lower()
+    return error.status == 400 and (b"encrypted content" in text or (b"reasoning" in text and b"item" in text))
 
 
 def _is_context_length_error(error: ClientResponseError) -> bool:
@@ -741,6 +749,44 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     # item's encrypted_content and back onto the next assistant message (ChatCompletionsConverter). Chat path only.
     # Such an endpoint also returns `reasoning_content`, so set uses_reasoning_parser: true with it.
     preserve_thinking_blocks: bool = False
+    preserve_reasoning_items: bool = Field(
+        default=False,
+        description=(
+            "Keep the encrypted `reasoning_items` a Chat Completions endpoint (LiteLLM, OpenAI reasoning models) puts "
+            "on a reply that calls tools, and put them back on that assistant message in the later requests of the "
+            "same session, so the model continues from its earlier reasoning. No harness returns the field, so "
+            "without this such a model starts every call without it. The items are kept on this host's disk, see "
+            "`reasoning_items_dir`. A request the endpoint refuses over an item is sent once more without them. "
+            "Chat path only."
+        ),
+    )
+    chat_via_responses_api: bool = Field(
+        default=False,
+        description=(
+            "Make each endpoint call of the Chat Completions path on the endpoint's /v1/responses and read the "
+            "reply back as a chat completion. For an endpoint whose /v1/chat/completions returns less of a "
+            "reasoning model's reply: one encrypted reasoning item where /v1/responses returns all of them, and no "
+            "message `phase`. Request preparation, capture and the stream to the harness stay those of the Chat "
+            "Completions path, for every harness protocol. Set `preserve_reasoning_items` with it to carry the "
+            "reply's reasoning and message items into the later requests of the session; without it they are "
+            "dropped as before. Requires `is_responses_native: false` and `use_completions_api: false`."
+        ),
+    )
+    reasoning_items_dir: str | None = Field(
+        default=None,
+        description=(
+            "Directory for `preserve_reasoning_items`, shared by this server's worker processes. It must be on "
+            "local disk. Unset uses a directory under the system's temporary directory."
+        ),
+    )
+    reasoning_items_ttl_seconds: float = Field(
+        default=3 * 3600,
+        gt=0,
+        description=(
+            "A session's kept reasoning items are removed once it has saved none for this long. Set it above the "
+            "longest pause between two model replies of one session."
+        ),
+    )
     # Which key(s) carry reasoning on an outgoing assistant message. "both" keeps
     # the historical behaviour: vLLM < 0.16.0 reads `reasoning_content`, >= 0.16.0
     # reads `reasoning`, and most servers ignore the one they do not know. Some
@@ -998,6 +1044,8 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
                 "reasoning_effort_to_chat_template_kwargs",
                 "inline_tool_output_images",
                 "preserve_thinking_blocks",
+                "preserve_reasoning_items",
+                "chat_via_responses_api",
                 "stream_keepalive_s",
             ):
                 if getattr(self, option):
@@ -1022,6 +1070,19 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             raise ValueError(
                 "preserve_thinking_blocks requires use_completions_api=false: /v1/completions has no assistant "
                 "messages to carry the thinking blocks on"
+            )
+        if self.preserve_reasoning_items and self.use_completions_api:
+            raise ValueError(
+                "preserve_reasoning_items requires use_completions_api=false: /v1/completions has no assistant "
+                "messages to carry the reasoning items on"
+            )
+        if self.chat_via_responses_api and self.use_completions_api:
+            raise ValueError(
+                "chat_via_responses_api requires use_completions_api=false: the two name different endpoint routes"
+            )
+        if self.chat_via_responses_api and self.return_token_id_information:
+            raise ValueError(
+                "chat_via_responses_api requires return_token_id_information=false: /v1/responses returns no token IDs"
             )
         if self.match_hermes_parallel_tool_ids and not self.match_chat_tool_reasoning:
             raise ValueError("match_hermes_parallel_tool_ids requires match_chat_tool_reasoning=true")
@@ -1489,6 +1550,11 @@ class VLLMModel(SimpleResponsesAPIModel):
 
         self._converter = self.get_converter()
         self._transport_call_index = 0
+        self._reasoning_items_store = (
+            ReasoningItemsStore(self.config.reasoning_items_dir, self.config.reasoning_items_ttl_seconds)
+            if self.config.preserve_reasoning_items
+            else None
+        )
 
         global_config = getattr(self.server_client, "global_config_dict", None)
         capture_config = token_capture_config(global_config) if global_config is not None else None
@@ -2239,6 +2305,17 @@ class VLLMModel(SimpleResponsesAPIModel):
                 execution.update(response_source="local", local_response_reason="empty_assistant")
                 return res
 
+        reasoning_session = None
+        if self._reasoning_items_store is not None and not summary_request:
+            reasoning_session = current_session_key() or request.session.get(SESSION_ID_KEY)
+        if reasoning_session:
+            # The file read stays off the event loop; the messages are this request's own.
+            attached = await asyncio.to_thread(
+                self._reasoning_items_store.attach, str(reasoning_session), body_dict["messages"]
+            )
+            if attached:
+                execution["reasoning_items_attached"] = attached
+
         transport_io_enabled = bool(os.environ.get("NEMO_GYM_VLLM_TRANSPORT_LOG", "").strip())
         log_context = _transport_log_context(request)
         call_index = 0
@@ -2286,7 +2363,11 @@ class VLLMModel(SimpleResponsesAPIModel):
                     client, transport_options, body_dict, summary=summary_request
                 )
             except ClientResponseError as refusal:
-                if not await self._refit_output_budget(
+                if execution.get("reasoning_items_attached") and _refuses_reasoning_items(refusal):
+                    # One item the endpoint cannot read would fail every later call of the session.
+                    strip_reasoning_items(body_dict["messages"])
+                    execution["reasoning_items_refused"] = True
+                elif not await self._refit_output_budget(
                     execution,
                     client,
                     refusal,
@@ -2390,6 +2471,10 @@ class VLLMModel(SimpleResponsesAPIModel):
 
         choice_dict = chat_completion_dict["choices"][0]
         _log_web_completion(chat_completion_dict, log_context)
+        if reasoning_session:
+            await asyncio.to_thread(
+                self._reasoning_items_store.save, str(reasoning_session), choice_dict.get("message")
+            )
         # An aborted request is an infrastructure failure, not a token-limit
         # completion. Failing before conversion prevents grading partial text;
         # the rollout collector can retain the failure for retry on resume.
@@ -3222,7 +3307,17 @@ class VLLMModel(SimpleResponsesAPIModel):
         """One chat call to the engine; a compaction summary call goes through the summary recovery."""
         if summary:
             return await self._create_compaction_summary(client, {**transport_options, **body})
-        return await self._call_endpoint(client, client.create_chat_completion(**transport_options, **body))
+        return await self._call_endpoint(client, self._create_chat_completion(client, {**transport_options, **body}))
+
+    async def _create_chat_completion(self, client: NeMoGymAsyncOpenAI, body: Dict[str, Any]) -> Dict[str, Any]:
+        """One chat completion from the endpoint, asked on /v1/responses with ``chat_via_responses_api``."""
+        if not self.config.chat_via_responses_api:
+            return await client.create_chat_completion(**body)
+        transport = {key: body[key] for key in ("_resend_after_disconnect", "_headers") if key in body}
+        request = chat_request_to_responses_request(
+            {key: value for key, value in body.items() if key not in transport}
+        )
+        return responses_reply_to_chat_completion(await client.create_response(**transport, **request))
 
     async def _create_compaction_summary(self, client: NeMoGymAsyncOpenAI, body: Dict[str, Any]) -> Dict[str, Any]:
         """Serve a compaction summary the session can use, or refuse with 422 after the configured attempts.
@@ -3263,7 +3358,7 @@ class VLLMModel(SimpleResponsesAPIModel):
                     },
                 ]
             note_generation_request(body)
-            result = await self._call_endpoint(client, client.create_chat_completion(**deepcopy(body)))
+            result = await self._call_endpoint(client, self._create_chat_completion(client, deepcopy(body)))
             choice = (result.get("choices") or [{}])[0]
             if choice.get("finish_reason") == "abort":
                 return result  # A provider abort keeps its own classification downstream.
