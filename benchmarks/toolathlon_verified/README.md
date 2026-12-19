@@ -93,6 +93,10 @@ toolathlon_sandbox_config:
   provider_options:
     mounts:
     - /path/to/account-set/.mcp-auth:/workspace/configs/.mcp-auth
+  # Needed where the sandbox provider's default is below a few GB of memory, such as OpenSandbox (2048 MiB).
+  # resources:
+  #   cpu: 4
+  #   memory_mib: 8192
 # Only on a host that is not x86_64: a GitHub MCP server build for it.
 # toolathlon_github_mcp_server_binaries:
 #   aarch64: /path/to/github-mcp-server
