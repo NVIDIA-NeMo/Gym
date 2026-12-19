@@ -228,7 +228,9 @@ For flat rows, it writes the declaring instance into `task_source` and strips an
 `environment_server_routes` does not list, each flat row also gets `_ng_taskset`, which rollout
 collection copies onto its result, beside the task's ID in `_ng_task_id`. Collation writes that ID on the
 row too: the row's own `task_id`, `problem_id` or `instance_id`, else its line in its own file, counted from 0
-before repeats. Other datasets in the run do not change it; reordering the file does. Two files of one taskset
+before repeats. Other datasets in the run do not change it; reordering the file does, and so does adding a row
+before it. A prepare script whose source already names each task should write that name as `task_id`, so the task
+keeps its ID wherever the file lists it. Two files of one taskset
 without IDs of their own share line numbers, so collation warns when two different rows of a taskset share an
 ID, naming the file and line of each, and collates them all the same. Give those rows a `task_id`. See
 [Routing prepared rows](/main/data/jsonl#routing-prepared-rows).
