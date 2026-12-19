@@ -26,6 +26,9 @@ are kept: the provider reads reasoning only from the turns after the last user m
 The items are whatever the reply's message carries under ``reasoning_items``. A model server that asks the endpoint
 on /v1/responses (``nemo_gym.models.chat_via_responses``) puts the reply's message items there too, so their order
 and ``phase`` are kept with the reasoning.
+
+A gateway in front of an Anthropic model returns the reasoning as signed ``thinking_blocks`` on the same message and
+takes them back there. A store made with that key keeps them the same way, unchanged: the signature covers the block.
 """
 
 import fcntl
@@ -43,16 +46,20 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 REASONING_ITEMS_KEY = "reasoning_items"
+THINKING_BLOCKS_KEY = "thinking_blocks"
+
+
+def _kept_field(message: Any, key: str) -> list[Any] | None:
+    """What a gateway put on an assistant message under ``key``, or None."""
+    if not isinstance(message, dict):
+        return None
+    value = message.get(key) or (message.get("provider_specific_fields") or {}).get(key)
+    return value if isinstance(value, list) and value else None
 
 
 def reasoning_items_of(message: Any) -> list[Any] | None:
     """The encrypted reasoning items a gateway put on an assistant message, or None."""
-    if not isinstance(message, dict):
-        return None
-    items = message.get(REASONING_ITEMS_KEY) or (message.get("provider_specific_fields") or {}).get(
-        REASONING_ITEMS_KEY
-    )
-    return items if isinstance(items, list) and items else None
+    return _kept_field(message, REASONING_ITEMS_KEY)
 
 
 def _tool_call_ids(message: Any) -> list[str]:
@@ -70,21 +77,25 @@ def default_reasoning_items_dir() -> str:
 
 
 class ReasoningItemsStore:
-    def __init__(self, directory: str | None, ttl_seconds: float) -> None:
+    def __init__(
+        self, directory: str | None, ttl_seconds: float, keys: Sequence[str] = (REASONING_ITEMS_KEY,)
+    ) -> None:
         self._directory = Path(directory or default_reasoning_items_dir())
         self._ttl_seconds = ttl_seconds
         self._next_sweep = 0.0
+        # The assistant message fields this store keeps.
+        self.keys = tuple(keys)
 
     def _path(self, session_key: str) -> Path:
         return self._directory / (hashlib.sha256(session_key.encode()).hexdigest()[:32] + ".jsonl")
 
     def save(self, session_key: str, message: Any) -> bool:
         """Save the reasoning items of a reply that calls tools. Return whether anything was saved."""
-        items = reasoning_items_of(message)
+        fields = {key: value for key in self.keys if (value := _kept_field(message, key))}
         ids = _tool_call_ids(message)
-        if not items or not ids:
+        if not fields or not ids:
             return False
-        line = json.dumps({"tool_call_ids": ids, REASONING_ITEMS_KEY: items}, separators=(",", ":")) + "\n"
+        line = json.dumps({"tool_call_ids": ids, **fields}, separators=(",", ":")) + "\n"
         self._directory.mkdir(parents=True, exist_ok=True)
         with open(self._path(session_key), "a", encoding="utf-8") as handle:
             # Parallel agents of one session reply at the same time, each through any worker process.
@@ -105,7 +116,7 @@ class ReasoningItemsStore:
             if isinstance(message, MutableMapping)
             and message.get("role") == "assistant"
             and message.get("tool_calls")
-            and not message.get(REASONING_ITEMS_KEY)
+            and not all(message.get(key) for key in self.keys)
         ]
         if not wanted:
             return 0
@@ -119,14 +130,17 @@ class ReasoningItemsStore:
         except FileNotFoundError:
             return 0
         entry_of_id: dict[str, int] = {}
-        entries: list[list[Any]] = []
+        entries: list[dict[str, Any]] = []
         for line in lines:
             try:
                 entry = json.loads(line)
-                items, ids = entry[REASONING_ITEMS_KEY], entry["tool_call_ids"]
+                ids = entry["tool_call_ids"]
+                fields = {key: entry[key] for key in self.keys if key in entry}
             except (ValueError, KeyError, TypeError):
                 continue
-            entries.append(items)
+            if not fields:
+                continue
+            entries.append(fields)
             for tool_call_id in ids:
                 entry_of_id[tool_call_id] = len(entries) - 1
         attached: set[int] = set()
@@ -135,7 +149,11 @@ class ReasoningItemsStore:
             index = next((entry_of_id[i] for i in _tool_call_ids(dict(message)) if i in entry_of_id), None)
             if index is None or index in attached:
                 continue
-            message[REASONING_ITEMS_KEY] = entries[index]
+            # A field the harness sent back itself stays as sent.
+            missing = {key: value for key, value in entries[index].items() if not message.get(key)}
+            if not missing:
+                continue
+            message.update(missing)
             attached.add(index)
         return len(attached)
 
@@ -153,7 +171,8 @@ class ReasoningItemsStore:
             logger.debug("reasoning items sweep stopped: %r", error)
 
 
-def strip_reasoning_items(messages: Sequence[Any]) -> None:
+def strip_reasoning_items(messages: Sequence[Any], keys: Sequence[str] = (REASONING_ITEMS_KEY,)) -> None:
     for message in messages:
         if isinstance(message, MutableMapping):
-            message.pop(REASONING_ITEMS_KEY, None)
+            for key in keys:
+                message.pop(key, None)

@@ -10178,6 +10178,118 @@ class TestCodexRequests:
         assert sent[1][1]["reasoning_items"] == self.REASONING_ITEMS
         assert "reasoning_items" not in sent[2][1]
 
+    def _thinking_blocks_reply(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        call = {
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "shell_command", "arguments": json.dumps({"command": "ls"})},
+        }
+        answer = {
+            "role": "assistant",
+            "content": None,
+            "reasoning_content": self.REASONING_TEXT,
+            "thinking_blocks": self.THINKING_BLOCKS,
+            "tool_calls": [call],
+        }
+        return call, answer
+
+    def _chat_harness_second_turn(self, harness: TestClient, call: dict[str, Any]) -> Any:
+        """A chat harness's two calls: the second returns the assistant tool turn without the provider's fields."""
+        user = {"role": "user", "content": "fix the test"}
+        assert harness.post("/v1/chat/completions", json={"model": "m", "messages": [user]}).status_code == 200
+        history = [
+            user,
+            {"role": "assistant", "content": None, "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "a.py"},
+        ]
+        return harness.post("/v1/chat/completions", json={"model": "m", "messages": history})
+
+    def test_preserve_thinking_blocks_returns_them_on_a_chat_harness_tool_turn(self, tmp_path: Path) -> None:
+        # An Anthropic model behind a Chat Completions gateway: the reply carries signed thinking blocks, a chat
+        # harness has no reasoning item to return them in, and the endpoint must still receive them, unchanged.
+        server, client = self._server(
+            preserve_thinking_blocks=True, preserve_reasoning_items=True, reasoning_items_dir=str(tmp_path)
+        )
+        call, answer = self._thinking_blocks_reply()
+        client.create_chat_completion = AsyncMock(return_value=self._completion(answer))
+
+        second = self._chat_harness_second_turn(TestClient(server.setup_webserver()), call)
+
+        assert second.status_code == 200
+        assistant = next(message for message in self._sent_messages(client) if message["role"] == "assistant")
+        assert assistant["thinking_blocks"] == self.THINKING_BLOCKS
+        assert assistant["tool_calls"][0]["id"] == "call_1"
+
+    @mark.parametrize(
+        "settings",
+        [{"preserve_thinking_blocks": True}, {"preserve_reasoning_items": True}],
+        ids=["thinking-blocks-only", "reasoning-items-only"],
+    )
+    def test_thinking_blocks_stay_off_a_chat_harness_turn_without_both_settings(
+        self, settings: dict[str, bool], tmp_path: Path
+    ) -> None:
+        server, client = self._server(**settings, reasoning_items_dir=str(tmp_path))
+        call, answer = self._thinking_blocks_reply()
+        client.create_chat_completion = AsyncMock(return_value=self._completion(answer))
+
+        second = self._chat_harness_second_turn(TestClient(server.setup_webserver()), call)
+
+        assert second.status_code == 200
+        assistant = next(message for message in self._sent_messages(client) if message["role"] == "assistant")
+        assert "thinking_blocks" not in assistant
+        assert not list(tmp_path.iterdir())
+
+    def test_preserve_thinking_blocks_sends_the_call_again_without_a_block_the_endpoint_refuses(
+        self, tmp_path: Path
+    ) -> None:
+        server, client = self._server(
+            preserve_thinking_blocks=True, preserve_reasoning_items=True, reasoning_items_dir=str(tmp_path)
+        )
+        call, answer = self._thinking_blocks_reply()
+        refusal = _engine_bad_request_error(
+            "messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different "
+            "conversation."
+        )
+        final = self._completion({"role": "assistant", "content": "done"})
+        sent: list[list[dict[str, Any]]] = []
+
+        async def create(**kwargs: Any) -> dict[str, Any]:
+            sent.append([dict(message) for message in kwargs["messages"]])
+            reply = [self._completion(answer), refusal, final][len(sent) - 1]
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        client.create_chat_completion = AsyncMock(side_effect=create)
+
+        second = self._chat_harness_second_turn(TestClient(server.setup_webserver()), call)
+
+        assert second.status_code == 200
+        assert second.json()["choices"][0]["message"]["content"] == "done"
+        assert len(sent) == 3
+        assert sent[1][1]["thinking_blocks"] == self.THINKING_BLOCKS
+        assert "thinking_blocks" not in sent[2][1]
+
+    def test_a_signature_refusal_is_not_retried_when_only_reasoning_items_are_kept(self, tmp_path: Path) -> None:
+        server, client = self._server(preserve_reasoning_items=True, reasoning_items_dir=str(tmp_path))
+        call, answer = self._reasoning_items_reply()
+        refusal = _engine_bad_request_error("Invalid `signature` in `thinking` block.")
+        sent: list[list[dict[str, Any]]] = []
+
+        async def create(**kwargs: Any) -> dict[str, Any]:
+            sent.append([dict(message) for message in kwargs["messages"]])
+            if len(sent) == 1:
+                return self._completion(answer)
+            raise refusal
+
+        client.create_chat_completion = AsyncMock(side_effect=create)
+
+        second = self._chat_harness_second_turn(TestClient(server.setup_webserver()), call)
+
+        assert second.status_code == 400
+        assert len(sent) == 2
+        assert sent[1][1]["reasoning_items"] == self.REASONING_ITEMS
+
     def test_chat_via_responses_api_needs_the_chat_path_and_no_token_ids(self) -> None:
         with raises(ValueError, match="requires is_responses_native=false"):
             self._server(chat_via_responses_api=True, is_responses_native=True)

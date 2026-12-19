@@ -99,8 +99,8 @@ class ModelExecutionOutcome(TypedDict):
     applied_max_tokens: NotRequired[int]
     # The same refit as one event: ``requested_max_tokens``, the engine's ``window`` and ``applied_max_tokens``.
     output_budget_refit: NotRequired[dict[str, int]]
-    # How many assistant tool turns of the request got their kept encrypted reasoning items back, and whether the
-    # endpoint refused them, so the call was sent again without.
+    # How many assistant tool turns of the request got their kept encrypted reasoning items (or signed thinking
+    # blocks) back, and whether the endpoint refused them, so the call was sent again without.
     reasoning_items_attached: NotRequired[int]
     reasoning_items_refused: NotRequired[bool]
 

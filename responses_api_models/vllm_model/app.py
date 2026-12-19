@@ -79,7 +79,12 @@ from nemo_gym.models import (
 from nemo_gym.models.base_responses_api_model import _request_messages, _validate_responses_params
 from nemo_gym.models.chat_via_responses import chat_request_to_responses_request, responses_reply_to_chat_completion
 from nemo_gym.models.model_call_capture import AGENT_INSTANCE_STATE_KEY, note_finish_reason
-from nemo_gym.models.reasoning_items_store import ReasoningItemsStore, strip_reasoning_items
+from nemo_gym.models.reasoning_items_store import (
+    REASONING_ITEMS_KEY,
+    THINKING_BLOCKS_KEY,
+    ReasoningItemsStore,
+    strip_reasoning_items,
+)
 from nemo_gym.models.token_capture import (
     CAPTURE_REFUSAL_HEADER,
     CONTEXT_LENGTH_EXCEEDED_ERROR_CODE,
@@ -207,10 +212,18 @@ def _lift_dynamo_capture_refusal(error: ClientResponseError) -> None:
     error.headers[CAPTURE_REFUSAL_HEADER] = model_call_id
 
 
-def _refuses_reasoning_items(error: ClientResponseError) -> bool:
-    """Whether the endpoint refused the request over a reasoning item: one it could not read, or one out of place."""
+def _refuses_reasoning_items(error: ClientResponseError, *, thinking_blocks: bool = False) -> bool:
+    """Whether the endpoint refused the request over a reasoning item: one it could not read, or one out of place.
+
+    With ``thinking_blocks``, also over a signed thinking block: the signature covers the conversation before the
+    block, so the endpoint can refuse one whose earlier turns the harness has changed since.
+    """
     text = error.response_content.lower()
-    return error.status == 400 and (b"encrypted content" in text or (b"reasoning" in text and b"item" in text))
+    if error.status != 400:
+        return False
+    if b"encrypted content" in text or (b"reasoning" in text and b"item" in text):
+        return True
+    return thinking_blocks and b"thinking" in text and b"signature" in text
 
 
 def _is_context_length_error(error: ClientResponseError) -> bool:
@@ -748,6 +761,8 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     # Carry the endpoint's signed `thinking_blocks` (LiteLLM, Anthropic models) through the Responses reasoning
     # item's encrypted_content and back onto the next assistant message (ChatCompletionsConverter). Chat path only.
     # Such an endpoint also returns `reasoning_content`, so set uses_reasoning_parser: true with it.
+    # A Chat Completions harness has no reasoning item to return: set preserve_reasoning_items with it, and the
+    # blocks are kept on this host and put back on the assistant tool turn they came with.
     preserve_thinking_blocks: bool = False
     preserve_reasoning_items: bool = Field(
         default=False,
@@ -757,7 +772,9 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             "same session, so the model continues from its earlier reasoning. No harness returns the field, so "
             "without this such a model starts every call without it. The items are kept on this host's disk, see "
             "`reasoning_items_dir`. A request the endpoint refuses over an item is sent once more without them. "
-            "Chat path only."
+            "Chat path only. With `preserve_thinking_blocks`, the signed `thinking_blocks` of an Anthropic model's "
+            "reply are kept and put back the same way, for a harness that does not return the reasoning item that "
+            "carries them (every Chat Completions harness)."
         ),
     )
     chat_via_responses_api: bool = Field(
@@ -1551,7 +1568,13 @@ class VLLMModel(SimpleResponsesAPIModel):
         self._converter = self.get_converter()
         self._transport_call_index = 0
         self._reasoning_items_store = (
-            ReasoningItemsStore(self.config.reasoning_items_dir, self.config.reasoning_items_ttl_seconds)
+            ReasoningItemsStore(
+                self.config.reasoning_items_dir,
+                self.config.reasoning_items_ttl_seconds,
+                (REASONING_ITEMS_KEY, THINKING_BLOCKS_KEY)
+                if self.config.preserve_thinking_blocks
+                else (REASONING_ITEMS_KEY,),
+            )
             if self.config.preserve_reasoning_items
             else None
         )
@@ -2363,9 +2386,11 @@ class VLLMModel(SimpleResponsesAPIModel):
                     client, transport_options, body_dict, summary=summary_request
                 )
             except ClientResponseError as refusal:
-                if execution.get("reasoning_items_attached") and _refuses_reasoning_items(refusal):
+                if execution.get("reasoning_items_attached") and _refuses_reasoning_items(
+                    refusal, thinking_blocks=THINKING_BLOCKS_KEY in self._reasoning_items_store.keys
+                ):
                     # One item the endpoint cannot read would fail every later call of the session.
-                    strip_reasoning_items(body_dict["messages"])
+                    strip_reasoning_items(body_dict["messages"], self._reasoning_items_store.keys)
                     execution["reasoning_items_refused"] = True
                 elif not await self._refit_output_budget(
                     execution,

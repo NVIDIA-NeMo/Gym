@@ -17,7 +17,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-from nemo_gym.models.reasoning_items_store import ReasoningItemsStore, reasoning_items_of, strip_reasoning_items
+from nemo_gym.models.reasoning_items_store import (
+    REASONING_ITEMS_KEY,
+    THINKING_BLOCKS_KEY,
+    ReasoningItemsStore,
+    reasoning_items_of,
+    strip_reasoning_items,
+)
 
 
 def _call(call_id: str) -> dict[str, Any]:
@@ -134,3 +140,59 @@ def test_strip_removes_the_items_from_every_message() -> None:
     messages = [{"role": "user", "content": "go"}, _reply("a", "call_a")]
     strip_reasoning_items(messages)
     assert messages == [{"role": "user", "content": "go"}, _history("call_a")]
+
+
+BOTH_KEYS = (REASONING_ITEMS_KEY, THINKING_BLOCKS_KEY)
+
+
+def _blocks(tag: str) -> list[dict[str, Any]]:
+    return [{"type": "thinking", "thinking": "", "signature": f"sig-{tag}"}]
+
+
+def _thinking_reply(tag: str, *call_ids: str) -> dict[str, Any]:
+    return {**_history(*call_ids), "reasoning_content": "a summary", "thinking_blocks": _blocks(tag)}
+
+
+def test_thinking_blocks_return_unchanged_to_the_turn_that_made_the_tool_call(tmp_path: Path) -> None:
+    store = ReasoningItemsStore(str(tmp_path), 3600, BOTH_KEYS)
+    assert store.save("0-0", _thinking_reply("a", "call_a"))
+    # The gateway may name the blocks only under provider_specific_fields.
+    assert store.save("0-0", {**_history("call_b"), "provider_specific_fields": {"thinking_blocks": _blocks("b")}})
+
+    messages = [_history("call_a"), _history("call_b"), {"role": "assistant", "content": "done"}]
+    assert ReasoningItemsStore(str(tmp_path), 3600, BOTH_KEYS).attach("0-0", messages) == 2
+    assert messages[0]["thinking_blocks"] == _blocks("a")
+    assert messages[1]["thinking_blocks"] == _blocks("b")
+    assert "thinking_blocks" not in messages[2] and "reasoning_items" not in messages[0]
+
+
+def test_thinking_blocks_are_not_kept_unless_the_store_is_made_for_them(tmp_path: Path) -> None:
+    store = ReasoningItemsStore(str(tmp_path / "store"), 3600)
+    assert not store.save("0-0", _thinking_reply("a", "call_a"))
+    assert not (tmp_path / "store").exists()
+
+    # A file another worker wrote with both fields: this store reads its own field only.
+    ReasoningItemsStore(str(tmp_path), 3600, BOTH_KEYS).save(
+        "0-0", {**_reply("a", "call_a"), "thinking_blocks": _blocks("a")}
+    )
+    ReasoningItemsStore(str(tmp_path), 3600, BOTH_KEYS).save("0-0", _thinking_reply("b", "call_b"))
+    messages = [_history("call_a"), _history("call_b")]
+    assert ReasoningItemsStore(str(tmp_path), 3600).attach("0-0", messages) == 1
+    assert messages == [{**_history("call_a"), "reasoning_items": _items("a")}, _history("call_b")]
+
+
+def test_thinking_blocks_the_harness_sent_back_stay_as_sent(tmp_path: Path) -> None:
+    store = ReasoningItemsStore(str(tmp_path), 3600, BOTH_KEYS)
+    store.save("0-0", _thinking_reply("a", "call_a"))
+
+    sent = {**_history("call_a"), "thinking_blocks": _blocks("from-the-harness")}
+    assert store.attach("0-0", [sent]) == 0
+    assert sent["thinking_blocks"] == _blocks("from-the-harness")
+
+
+def test_strip_removes_the_named_fields_only() -> None:
+    messages = [{**_reply("a", "call_a"), "thinking_blocks": _blocks("a")}]
+    strip_reasoning_items(messages)
+    assert messages == [{**_history("call_a"), "thinking_blocks": _blocks("a")}]
+    strip_reasoning_items(messages, BOTH_KEYS)
+    assert messages == [_history("call_a")]
