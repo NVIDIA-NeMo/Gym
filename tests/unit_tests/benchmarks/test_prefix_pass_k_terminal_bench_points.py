@@ -18,6 +18,7 @@ import json
 import pytest
 
 from benchmarks.prefix_pass_k import prepare_terminal_bench_2_1 as tb21
+from benchmarks.prefix_pass_k.terminal_bench_rows import executed_commands, point_id
 
 
 def _point(task, turn):
@@ -36,7 +37,7 @@ def test_v3_drops_and_moves_keeping_the_tests(tmp_path, monkeypatch):
     (tmp_path / "v3.json").write_text(json.dumps(edits))
     monkeypatch.setattr(tb21, "POINTS_V3_FPATH", tmp_path / "v3.json")
     points = tb21.select_points(POINTS, "terminal_bench_2_1", "v3")
-    assert [tb21.point_id(p) for p in points] == ["b@t7", "c@t3"]
+    assert [point_id(p) for p in points] == ["b@t7", "c@t3"]
     assert points[0]["target_tests"] == ["b::t"]
 
 
@@ -125,7 +126,7 @@ def test_build_writes_rows_and_their_prefix_files(tmp_path):
 
 def test_the_submission_is_not_an_executed_command(tmp_path):
     traj = json.loads(gzip.open(_inputs(tmp_path) / "terminal_bench_2_1/runs/a/r/agent.traj.json.gz").read())
-    assert tb21.executed_commands(traj)[3] == []
+    assert executed_commands(traj)[3] == []
 
 
 def test_default_point_set_is_v3(tmp_path, monkeypatch):
