@@ -494,7 +494,10 @@ HARNESSES = {
     "nooa": HarnessDefinition(
         agent="NOOAAgent",
         # NOOA is installed from its Git repository.
-        ci_container={"image": "python:3.13.14-slim", "options": "--init"},
+        ci_container={
+            "image": "python:3.13.14-slim@sha256:9662417aace5ae7b8e2609cce472b72a8958e134ba372808abe9cc1a0c0125e6",
+            "options": "--init",
+        },
         ci_packages=("git", "curl"),
         runtime_metadata={"execution_mode": "embedded"},
         # NOOA_CONFORMANCE_AGENT=atom (or atom_tools) runs Atom instead of the shell agent, with the same adapter.
