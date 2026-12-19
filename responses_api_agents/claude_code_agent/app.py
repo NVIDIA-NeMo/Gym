@@ -81,7 +81,7 @@ from nemo_gym.rollouts import (
     read_available_model_call_records,
 )
 from nemo_gym.sandbox import AsyncSandbox, SandboxExecResult, SandboxSpec, create_provider, resolve_provider_config
-from nemo_gym.server_runtime import NEMO_GYM_MCP_METADATA_KEY, BaseRunRequest, BaseVerifyResponse
+from nemo_gym.server_runtime import NEMO_GYM_MCP_METADATA_KEY, BaseRunRequest, BaseVerifyResponse, MCPToolAccess
 from nemo_gym.trajectory import (
     AgentEpisode,
     AgentObservationBundle,
@@ -660,6 +660,26 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
             self._static_mcp_config = self._load_static_mcp_config()
         return self._static_mcp_config
 
+    def _sandbox_mcp_config(self, request: AgentSeedSessionRequest) -> Optional[dict[str, Any]]:
+        """The static mcp_config plus the session's MCP tool grants, or None when there is neither.
+
+        Claude Code has no required flag for a server: one it cannot reach is left out of the run's tools.
+        """
+        grants = {
+            access.name: {
+                "type": "http",
+                "url": str(access.connection.url),
+                **({"headers": dict(access.connection.headers)} if access.connection.headers else {}),
+            }
+            for access in self.effective_tool_accesses(request)
+            if isinstance(access, MCPToolAccess)
+        }
+        if not grants and not self.config.mcp_config:
+            return None
+        config = copy.deepcopy(self._get_static_mcp_config())
+        config["mcpServers"].update(grants)
+        return config
+
     def _write_rollout_mcp_config(self, seed_response_json: dict[str, Any], output_dir: Path) -> Optional[str]:
         metadata = seed_response_json.get(NEMO_GYM_MCP_METADATA_KEY)
         if not isinstance(metadata, dict):
@@ -794,10 +814,12 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
 
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> ClaudeCodeSandboxSession:
         """Install/reuse the harness runtime before the first activation."""
-        if any(access.required for access in self.effective_tool_accesses(body)):
-            raise HTTPException(
-                422, "Claude sandbox execution uses native tools; required remote tools are unsupported"
-            )
+        accesses = self.effective_tool_accesses(body)
+        if any(access.required and not isinstance(access, MCPToolAccess) for access in accesses):
+            raise HTTPException(422, "Claude sandbox execution supports only MCP tool grants")
+        static_servers = self._get_static_mcp_config()["mcpServers"] if self.config.mcp_config else {}
+        if clash := sorted(a.name for a in accesses if isinstance(a, MCPToolAccess) and a.name in static_servers):
+            raise HTTPException(422, f"MCP tool grants {clash} collide with servers of the static mcp_config")
         if missing_key := self._missing_direct_api_key():
             raise AgentSeedRejectedError(missing_key)
         version = self.config.claude_code_version
@@ -1017,7 +1039,8 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         try:
             # Close can fence the staging phase just as it fences the execution phase.
             async with self.sem:
-                mcp_config = directory + "/mcp.json" if self.config.mcp_config else None
+                mcp = self._sandbox_mcp_config(state.request)
+                mcp_config = directory + "/mcp.json" if mcp else None
                 skills_path = self._configured_skills_path()
                 stdin = self.config.instruction_on_stdin
                 command = self._build_command(
@@ -1030,7 +1053,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
                         "cwd": state.session.workdir,
                         "env": env,
                         "settings": self._build_settings(),
-                        "mcp_config": self._get_static_mcp_config() if mcp_config else None,
+                        "mcp_config": mcp,
                         "skills_path": skills_path,
                         **({"prompt": prompt} if stdin else {}),
                     },

@@ -26,6 +26,7 @@ from nemo_gym.agents import (
     agent_outcome_policy,
 )
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.server_runtime.tool_access import DirectHTTPToolAccess, MCPToolAccess
 from nemo_gym.trajectory import AgentInvocation
 from responses_api_agents.claude_code_agent import app
 from responses_api_agents.claude_code_agent import sandbox as adapter
@@ -713,3 +714,44 @@ async def test_session_takes_the_logs_dir_of_the_configuration(monkeypatch):
 def test_sandbox_logs_dir_must_be_an_absolute_directory_other_than_root(value):
     with pytest.raises(ValidationError, match="sandbox_logs_dir must be an absolute sandbox directory"):
         app.ClaudeCodeAgentConfig(name="claude", host="h", port=1, entrypoint="app.py", sandbox_logs_dir=value)
+
+
+OBSERVABILITY = MCPToolAccess(
+    name="observability",
+    required=True,
+    connection={"url": "http://obs-mcp:8000/mcp", "headers": {"X-Session": "s1"}},
+)
+
+
+def granted(*grants):
+    """A seed of a borrowed sandbox with these tool grants."""
+    return seed().model_copy(update={"tool_accesses": list(grants)})
+
+
+@pytest.mark.asyncio
+async def test_mcp_tool_grants_reach_the_sandbox_mcp_config(monkeypatch):
+    state = sandbox_session()
+    state.request = granted(OBSERVABILITY)
+    payload, _ = await launch(monkeypatch, agent(anthropic_base_url="https://model.example"), state=state)
+    server = {"type": "http", "url": "http://obs-mcp:8000/mcp", "headers": {"X-Session": "s1"}}
+    assert payload["mcp_config"] == {"mcpServers": {"observability": server}}
+    command = payload["command"]
+    assert command[command.index("--mcp-config") + 1] == "/tmp/session/mcp.json"
+
+
+@pytest.mark.asyncio
+async def test_no_mcp_config_without_grants_or_a_static_config(monkeypatch):
+    payload, _ = await launch(monkeypatch, agent(anthropic_base_url="https://model.example"))
+    assert payload["mcp_config"] is None
+    assert "--mcp-config" not in payload["command"]
+
+
+@pytest.mark.asyncio
+async def test_seed_refuses_required_grants_it_cannot_use(monkeypatch, tmp_path):
+    direct = DirectHTTPToolAccess(name="search", required=True, base_url="http://tools:9000")
+    with pytest.raises(HTTPException, match="only MCP tool grants"):
+        await agent()._seed_agent_session_state(granted(direct))
+    static = tmp_path / "mcp.json"
+    static.write_text(json.dumps({"mcpServers": {"observability": {"type": "http", "url": "http://other/mcp"}}}))
+    with pytest.raises(HTTPException, match="collide"):
+        await agent(mcp_config=str(static))._seed_agent_session_state(granted(OBSERVABILITY))
