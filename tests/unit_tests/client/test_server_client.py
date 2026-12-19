@@ -604,6 +604,57 @@ class TestServerClient:
             assert RUN_TOKEN_HEADER not in error.request_info.headers
             assert "the-token" not in repr(error)
 
+    def test_a_redirect_loop_error_never_carries_the_runs_token(self, monkeypatch: MonkeyPatch) -> None:
+        from aiohttp import TooManyRedirects
+
+        for name in ("_GLOBAL_AIOHTTP_CLIENT", "_GLOBAL_AIOHTTP_CLIENT_LOOP", "_GLOBAL_AIOHTTP_CONTROL_CLIENT"):
+            monkeypatch.setattr(f"nemo_gym.client.http_client.{name}", None)
+        monkeypatch.setenv(RUN_TOKEN_ENV, "the-token")
+        received = []
+
+        async def loop(request: web.Request) -> web.Response:
+            received.append(request.headers.get(RUN_TOKEN_HEADER))
+            raise web.HTTPFound("/loop")
+
+        async def call():
+            app = web.Application()
+            app.router.add_route("*", "/loop", loop)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            client = ServerClient(
+                head_server_config=BaseServerConfig(host="head", port=11000),
+                global_config_dict=DictConfig(
+                    {"remote_server": {"a": {"b": {"host": "127.0.0.1", "port": runner.addresses[0][1]}}}}
+                ),
+            )
+            try:
+                with raises(TooManyRedirects) as raised:
+                    await client.post(
+                        server_name="remote_server",
+                        url_path="/loop",
+                        json={},
+                        _resend_after_disconnect=False,
+                        max_redirects=2,
+                    )
+                return raised.value
+            finally:
+                await runner.cleanup()
+
+        try:
+            error = asyncio.run(call())
+        finally:
+            nemo_gym.client.http_client.global_aiohttp_client_exit()
+
+        assert received and all(token == "the-token" for token in received)
+        assert error.history
+        assert RUN_TOKEN_HEADER not in error.request_info.headers
+        assert all(RUN_TOKEN_HEADER not in kept.request_info.headers for kept in error.history)
+        assert error.args == (error.request_info, error.history)
+        assert "the-token" not in repr(error)
+        assert "the-token" not in repr(error.args)
+
     async def test_a_process_the_launcher_did_not_start_reads_the_runs_token_from_its_file(
         self, monkeypatch: MonkeyPatch, tmp_path
     ) -> None:
