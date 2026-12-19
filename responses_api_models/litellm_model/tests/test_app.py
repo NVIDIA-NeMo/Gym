@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+import json
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -683,6 +684,65 @@ class TestLiteLLMModelServer:
         )
         provider_error.response_content = b'{"error":{"code":"context_length_exceeded"}}'
         server = _make_server(propagate_upstream_http_status_codes=[400])
+        server._client = MagicMock(spec=NeMoGymAsyncOpenAI)
+        server._client.create_response = AsyncMock(side_effect=provider_error)
+
+        with pytest.raises(ClientResponseError) as exc_info:
+            await server.responses(body=NeMoGymResponseCreateParamsNonStreaming(input="hello"))
+
+        assert exc_info.value is provider_error
+
+    async def test_responses_maps_an_allowed_provider_refusal(self) -> None:
+        refusal_body = {"error": {"code": "bio_policy", "message": "Provider declined this request."}}
+        provider_error = ClientResponseError(
+            SimpleNamespace(real_url="https://litellm.example.com/v1/responses"),
+            (),
+            status=400,
+            message="policy refusal",
+        )
+        provider_error.response_content = json.dumps(refusal_body).encode()
+        server = _make_server(provider_refusal_codes=["bio_policy"])
+        server._client = MagicMock(spec=NeMoGymAsyncOpenAI)
+        server._client.create_response = AsyncMock(side_effect=provider_error)
+        request = NeMoGymResponseCreateParamsNonStreaming(
+            input="hello",
+            parallel_tool_calls=False,
+            tool_choice="required",
+            tools=[{"type": "function", "name": "search", "parameters": {"type": "object"}, "strict": False}],
+        )
+
+        response = await server.responses(body=request)
+
+        assert response.output[0].content[0].type == "refusal"
+        assert response.output[0].content[0].refusal == "Provider declined this request."
+        assert response.parallel_tool_calls is False
+        assert response.tool_choice == "required"
+        assert response.model_dump(exclude_unset=True)["tools"] == request.tools
+        assert response.usage is None
+        assert response.metrics["provider_http_refusal"]["http_status"] == 400
+        assert response.metrics["provider_http_refusal"]["error_code"] == "bio_policy"
+        assert json.loads(response.metrics["provider_http_refusal"]["raw_error_body"]) == refusal_body
+        server._client.create_response.assert_awaited_once()
+
+    @pytest.mark.parametrize(
+        "codes,status,code",
+        [
+            (frozenset(), 400, "bio_policy"),
+            (["bio_policy"], 400, "content_filter"),
+            (["bio_policy"], 401, "bio_policy"),
+        ],
+    )
+    async def test_responses_preserves_errors_other_than_an_allowed_refusal(self, codes, status, code) -> None:
+        provider_error = ClientResponseError(
+            SimpleNamespace(real_url="https://litellm.example.com/v1/responses"),
+            (),
+            status=status,
+            message="provider error",
+        )
+        provider_error.response_content = json.dumps(
+            {"error": {"code": code, "message": "Provider declined this request."}}
+        ).encode()
+        server = _make_server(provider_refusal_codes=codes)
         server._client = MagicMock(spec=NeMoGymAsyncOpenAI)
         server._client.create_response = AsyncMock(side_effect=provider_error)
 
