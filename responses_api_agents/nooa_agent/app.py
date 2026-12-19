@@ -486,6 +486,24 @@ def _check_payload_version(episode: GymEpisode) -> None:
         )
 
 
+def _check_task_skills_reached_the_agent(episode: GymEpisode, task_context: dict[str, Any] | None) -> None:
+    """Refuse a result of a task that brought skills when the worker did not hand them to the agent.
+
+    The worker names what it handed to the agent's constructor (``runtime["task_information"]``). A NOOA from
+    before that hand-over reads the payload and ignores the task's skills folder, so its result would be a
+    normal episode of a task that ran without its skills. A run that names such a NOOA (``nooa_source``)
+    fails here and says why.
+    """
+    if not (task_context or {}).get("skills_dir"):
+        return
+    handed = str((episode.runtime or {}).get("task_information") or "").split(",")
+    if "skills_dir" not in handed:
+        raise RuntimeError(
+            "the task brings a skills folder, but NOOA's worker did not hand it to the agent: the NOOA in the "
+            "sandbox is from before task information reached the agent. Name a later NOOA commit (nooa_source)"
+        )
+
+
 # Where a Harbor environment server leaves the task's own tool declarations in the agent's sandbox.
 TASK_CONTEXT_FILE = "/tmp/.nemo-gym/task.json"
 
@@ -990,6 +1008,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
                     ) from error
                 raise RuntimeError(f"NOOA worker exited without a result; output log tail: {log}") from error
             _check_payload_version(episode)
+            _check_task_skills_reached_the_agent(episode, state.task_context)
             # The supervisor's receipt is the authority on budget stops: a `timeout_exceeded` result it
             # does not vouch for (a stop the worker was not asked for, or a forged file) is not gradable.
             if episode.stop_reason == "timeout_exceeded" and not session.cleanup["timed_out"]:
