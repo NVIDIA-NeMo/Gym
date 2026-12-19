@@ -1,0 +1,39 @@
+name: non_agentic_if
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: external-rollout-driver
+domain: instruction_following
+description: Frozen historical benchmark for non-agentic instruction following.
+modality: [text]
+licensing: internal
+authors:
+  - Eric Yang
+maintainers: [ericyang0]
+capabilities:
+  - instruction_and_format_following
+  - instruction_and_format_following/instruction_following
+  - context_management
+  - context_management/constraint_preservation
+domains: [general]
+primary_metric: composite/complete_accuracy
+requirements:
+  gpu: false
+  network: allowlist
+reward:
+  range: [0.0, 1.0]
+  higher_is_better: true
+determinism: stochastic
+resources_server: null
+agent_server: simple_agent
+model_server: policy_model
+datasets:
+  - name: non_agentic_if
+    type: benchmark
+    jsonl_fpath: benchmarks/non_agentic_if/data/prepared.jsonl
+    prepare_script: benchmarks/non_agentic_if/prepare.py
+    num_repeats: 1
+rollout_driver: benchmarks.non_agentic_if.rollout_driver:run_rollout_collection
+canonical_split: development_exposed
+prompt_source: agent
+lifecycle: active
