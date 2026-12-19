@@ -184,6 +184,20 @@ waiting, and aiohttp wakes waiting hosts in random order, so a few requests can 
 the backend latency. When sizing pools, keep file-descriptor, ephemeral-port, and downstream
 connection budgets in mind.
 
+In `vllm_model` and its subclasses, such as `local_vllm_model` and `local_vllm_model_proxy`,
+every engine client in a worker shares one aiohttp pool across `D` distinct `(host, port, TLS)`
+origins in `base_url`. Under uniform load, per-worker fan-out is bounded by
+`min(effective_total, D * effective_per_host)`. Fewer origins, a single frontend such as
+`dynamo_frontend: true`, dynamic `endpoint_file` rebinding, or skewed sessions bind on
+`effective_per_host`. Many origins bind on `effective_total` first.
+
+`vllm_model` logs `uniform_fanout_capacity` and `binding_limit` at startup and on endpoint
+rebind, and warns when `global_aiohttp_intended_concurrency` or
+`global_aiohttp_intended_concurrency_per_host` exceeds them. Each in-flight call holds an inbound
+and an outbound socket, about 2 file descriptors per worker. Keep finite limits within
+`RLIMIT_NOFILE`, Linux's ephemeral port range `32768-60999`, and each engine scheduler's queue
+budget instead of setting `0`.
+
 Pool metrics require an active metrics exporter before the shared client is constructed.
 Gym server processes and the supervisor used by `gym eval run` initialize telemetry
 automatically. When Gym telemetry is enabled and another library, such as NeMo RL, already set
@@ -200,10 +214,11 @@ connection acquisition. This metric is independent of the `http_client` tracing 
 | Metric or attribute | Meaning |
 | --- | --- |
 | `gym.http.connection_pool.queue_duration_ms` | Histogram of wait time for queued connects; immediate connects do not record a sample |
+| `gym.http.connection_pool.connect_duration_ms` | Histogram of DNS, TCP, and TLS setup time for new connections (`nemo.gym.http.connection_pool.connect_outcome`: `ok` or `failed`); reused connections do not record a sample |
 | `gym.http.connection_pool.connect_total` | Observable counter of all connection attempts (`connect()` calls), including attempts that later fail or are abandoned; use it as the denominator for the queued fraction |
 | `nemo.gym.http.connection_pool.queue_constraint` | Binding limit: `total`, `per_host`, or `unknown` |
 | `nemo.gym.http.connection_pool.queue_outcome` | Queue outcome: `ok`, or `abandoned` when the wait ends before a slot is available, including timeout and cancellation |
-| `nemo.gym.http.destination.server.name` | Configured destination server name for `ServerClient` calls, `remote_agent_service` for the remote agent's external service, or `external` for unlabeled direct calls |
+| `nemo.gym.http.destination.server.name` | Configured destination server name for `ServerClient` calls, configured model server name for `vllm_model` and subclass outbound engine calls, `remote_agent_service` for the remote agent's external service, or `external` for unlabeled direct calls |
 
 The destination attribute identifies the configured or fixed request destination, including
 across redirects. The resource attribute `nemo.gym.server.name` identifies the Gym process
