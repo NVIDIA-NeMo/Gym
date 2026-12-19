@@ -487,20 +487,33 @@ def _check_payload_version(episode: GymEpisode) -> None:
 
 
 def _check_task_skills_reached_the_agent(episode: GymEpisode, task_context: dict[str, Any] | None) -> None:
-    """Refuse a result of a task that brought skills when the worker did not hand them to the agent.
+    """Refuse a result of a task that brought skills unless the worker says the agent bound them.
 
-    The worker names what it handed to the agent's constructor (``runtime["task_information"]``). A NOOA from
-    before that hand-over reads the payload and ignores the task's skills folder, so its result would be a
-    normal episode of a task that ran without its skills. A run that names such a NOOA (``nooa_source``)
-    fails here and says why.
+    Two records of the result are needed. ``runtime["task_information"]`` names what the worker handed to the
+    agent's constructor, and must name ``skills_dir``. ``runtime["task_skill_bindings"]`` is the agent's own
+    record of the skills it bound (a JSON list, one entry per skill with its folder and the name it got), and
+    must hold at least one. A NOOA from before this hand-over reads the payload and ignores the task's skills
+    folder: that it accepted the payload is no evidence that the skills were delivered, and its result would be
+    a normal episode of a task that ran without them. Such a run fails here and says why.
     """
     if not (task_context or {}).get("skills_dir"):
         return
-    handed = str((episode.runtime or {}).get("task_information") or "").split(",")
+    runtime = episode.runtime or {}
+    handed = str(runtime.get("task_information") or "").split(",")
     if "skills_dir" not in handed:
         raise RuntimeError(
             "the task brings a skills folder, but NOOA's worker did not hand it to the agent: the NOOA in the "
             "sandbox is from before task information reached the agent. Name a later NOOA commit (nooa_source)"
+        )
+    try:
+        bindings = json.loads(runtime.get("task_skill_bindings") or "null")
+    except ValueError:
+        bindings = None
+    if not isinstance(bindings, list) or not bindings:
+        raise RuntimeError(
+            "the task brings a skills folder and the agent was handed it, but the result holds no record of a "
+            "skill the agent bound (runtime.task_skill_bindings): an agent that takes a task's skills must "
+            "report the ones it bound"
         )
 
 

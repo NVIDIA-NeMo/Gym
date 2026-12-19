@@ -250,10 +250,11 @@ NOOA's worker hands these to the agent's constructor by argument name: `skills_d
 skills), `task_metadata` and `task_context`. An agent class takes what it names; `BenchAgentHarness` and
 `AtomHarness` take `skills_dir`. The worker's result says what it handed over (`runtime.task_information`).
 
-One check is made here, on the result: a task that brought a skills folder needs a result that names
-`skills_dir`. A NOOA from before this hand-over ignores the folder, and its result would be a normal episode of
-a task that ran without its skills. Such a run fails with a message that says to name a later NOOA commit
-(`nooa_source`).
+One check is made here, on the result of a task that brought a skills folder. The result must name
+`skills_dir` among what the worker handed over (`runtime.task_information`), and it must hold the agent's own
+record of at least one skill it bound (`runtime.task_skill_bindings`). A NOOA from before this hand-over ignores
+the folder; that it accepted the payload is no evidence that the skills were delivered, and its result would be
+a normal episode of a task that ran without them. Such a run fails with a message that says what is missing.
 
 ## What Gym gets back
 

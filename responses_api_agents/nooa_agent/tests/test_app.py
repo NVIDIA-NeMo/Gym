@@ -1633,36 +1633,52 @@ def test_the_worker_is_sent_the_model_the_limits_and_the_tools_of_the_run(worker
     }
 
 
+BOUND = json.dumps([{"source": "/task/skills/pdf-forms", "declared": "pdf-forms", "attribute": "pdf_forms"}])
+
+
 @pytest.mark.parametrize(
-    ("task_context", "task_information", "refused"),
+    ("task_context", "runtime", "refused"),
     [
-        ({"skills_dir": "/task/skills"}, "skills_dir,task_context", False),
-        ({"skills_dir": "/task/skills"}, "task_metadata", True),
-        ({"skills_dir": "/task/skills"}, None, True),  # a worker from before the hand-over reports nothing
-        ({"mcp_servers": []}, None, False),  # a task without skills needs no report
-        (None, None, False),
+        ({"skills_dir": "/task/skills"}, {"task_information": "skills_dir", "task_skill_bindings": BOUND}, None),
+        # A worker from before the hand-over reports nothing; one that handed over other things does not count.
+        ({"skills_dir": "/task/skills"}, {}, "did not hand it to the agent"),
+        ({"skills_dir": "/task/skills"}, {"task_information": "task_metadata"}, "did not hand it to the agent"),
+        # Handed over is not bound: the agent's own record of the skills it bound is needed too.
+        ({"skills_dir": "/task/skills"}, {"task_information": "skills_dir"}, "no record of a skill the agent bound"),
+        (
+            {"skills_dir": "/task/skills"},
+            {"task_information": "skills_dir", "task_skill_bindings": "[]"},
+            "no record of a skill the agent bound",
+        ),
+        (
+            {"skills_dir": "/task/skills"},
+            {"task_information": "skills_dir", "task_skill_bindings": "not json"},
+            "no record of a skill the agent bound",
+        ),
+        ({"mcp_servers": []}, {}, None),  # a task without skills needs no report
+        (None, {}, None),
     ],
 )
-def test_a_result_of_a_task_with_skills_needs_the_workers_word_that_the_agent_got_them(
-    worker, task_context, task_information, refused
+def test_a_result_of_a_task_with_skills_needs_the_record_that_the_agent_bound_them(
+    worker, task_context, runtime, refused
 ):
-    """A NOOA from before task information reached the agent ignores the task's skills folder. Its result
-    would be a normal episode of a task that ran without its skills, so the run fails and says why."""
+    """A NOOA from before task information reached the agent ignores the task's skills folder. That it
+    accepted the payload is no evidence of delivery: its result would be a normal episode of a task that ran
+    without its skills, so the run fails and says why."""
     episode = _episode()
-    if task_information is not None:
-        episode.runtime["task_information"] = task_information
+    episode.runtime.update(runtime)
     worker.result = episode.to_json()
     state = _sandboxed_state(_Session(_Sandbox()))
     # What the environment server left about the task in the sandbox, as the seed read it.
     state.task_context = task_context
     run = _agent()._execute(state, "task", _body(), "/ng-rollout/r-0/v1/responses")
-    if not refused:
+    if refused is None:
         asyncio.run(run)
         assert state.episode is not None and state.failure is None
         return
-    with pytest.raises(RuntimeError, match="did not hand it to the agent"):
+    with pytest.raises(RuntimeError, match=refused):
         asyncio.run(run)
-    assert state.episode is None and "Name a later NOOA commit" in state.failure
+    assert state.episode is None and refused in state.failure
 
 
 def test_a_run_without_grants_sends_the_worker_no_tool_access_and_no_mcp_servers():
