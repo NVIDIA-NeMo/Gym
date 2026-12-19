@@ -11,11 +11,12 @@ import asyncio
 import importlib.util
 import os
 from pathlib import Path
+from types import ModuleType
 from unittest.mock import MagicMock
 
 import pytest
 
-from nemo_gym.server_utils import ServerClient
+from nemo_gym.client import ServerClient
 from resources_servers.bird_sql.app import BirdSqlResourcesServer, BirdSqlResourcesServerConfig, FailureCode
 from resources_servers.bird_sql.tests.test_app import _make_verify_request
 
@@ -83,7 +84,10 @@ def test_mysql_dialect_needs_mysql_gold(tmp_path):
 @pytest.mark.asyncio
 async def test_verify_mysql_gold_routes_to_mysql(tmp_path, monkeypatch):
     checked = []
-    monkeypatch.setattr("resources_servers.bird_sql.setup_bird_mysql.check_mysql_loaded", lambda *a: checked.append(a))
+    # Routing does not need a driver: avoid importing the optional MySQL implementation.
+    setup = ModuleType("resources_servers.bird_sql.setup_bird_mysql")
+    setup.check_mysql_loaded = lambda *a: checked.append(a)
+    monkeypatch.setitem(__import__("sys").modules, setup.__name__, setup)
     monkeypatch.setattr(
         "resources_servers.bird_sql.app.ensure_bird_sql", lambda _p: pytest.fail("mysql_gold must not download BIRD")
     )
@@ -150,7 +154,7 @@ def test_mysql_semantics_and_read_only(mysql_db):
         run(heavy, 0.3)
 
 
-@requires_mysql
+@requires_pymysql
 @pytest.mark.asyncio
 async def test_unreachable_mysql_is_not_scored_as_a_pred_error(tmp_path, monkeypatch):
     monkeypatch.setattr("resources_servers.bird_sql.setup_bird_mysql.check_mysql_loaded", lambda *_a: None)
@@ -280,3 +284,104 @@ def test_runner_copies_everything_when_the_database_directory_is_not_found(tmp_p
     copy = Path(runner._private_mysql_data(str(data), "not-in-the-image"))
 
     assert sorted(p.name for p in copy.iterdir()) == sorted(p.name for p in data.iterdir())
+
+
+@pytest.mark.parametrize(
+    "sql",
+    ["SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO=1037", "COMMIT", "SELECT 1; SELECT 2", "SELECT 1; -- answer\nSELECT 2"],
+)
+def test_non_query_mysql_predictions_never_connect(monkeypatch, sql):
+    from resources_servers.bird_sql.eval_utils import _run_mysql
+
+    assert _run_mysql("mysql://unused", "TestDB", sql, 1) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sql", ["SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO=1037", "SELECT '", "SELECT /*"])
+async def test_mysql_invalid_prediction_is_an_unmasked_wrong_answer(tmp_path, monkeypatch, sql):
+    from resources_servers.bird_sql.eval_utils import _run_mysql
+
+    setup = ModuleType("resources_servers.bird_sql.setup_bird_mysql")
+    setup.check_mysql_loaded = lambda *_a: None
+    monkeypatch.setitem(__import__("sys").modules, setup.__name__, setup)
+    server = BirdSqlResourcesServer(
+        config=BirdSqlResourcesServerConfig(
+            host="127.0.0.1", port=20099, entrypoint="", dialect="mysql", mysql_gold=True
+        ),
+        server_client=MagicMock(spec=ServerClient),
+    )
+
+    async def compare(**kwargs):
+        assert _run_mysql("mysql://unused", "TestDB", kwargs["pred_sql"], 1) is None
+        return False, [(1,)], None, "pred_sql_error"
+
+    monkeypatch.setattr("resources_servers.bird_sql.app.execute_and_compare_mysql", compare)
+    response = await server.verify(_make_verify_request(f"```sql\n{sql}\n```"))
+    assert response.reward == 0
+    assert not response.mask_sample
+    assert response.failure_reason == FailureCode.EXECUTION_ERROR
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sql", ["SELECT " + "(" * 300 + "missing_column" + ")" * 300, "SELECT VAR_MAP(1)"])
+async def test_mysql_parser_failure_is_an_unmasked_wrong_answer(monkeypatch, sql):
+    setup = ModuleType("resources_servers.bird_sql.setup_bird_mysql")
+    setup.check_mysql_loaded = lambda *_args: None
+    cursor = MagicMock()
+    cursor.description = (("value",),)
+    cursor.fetchall.return_value = [(1,)]
+    connection = MagicMock()
+    connection.cursor.return_value.__enter__.return_value = cursor
+    setup.connect = MagicMock(return_value=connection)
+    monkeypatch.setitem(__import__("sys").modules, setup.__name__, setup)
+    driver = ModuleType("pymysql")
+    driver.err = ModuleType("pymysql.err")
+    driver.err.MySQLError = type("MySQLError", (Exception,), {})
+    monkeypatch.setitem(__import__("sys").modules, driver.__name__, driver)
+    server = BirdSqlResourcesServer(
+        config=BirdSqlResourcesServerConfig(
+            host="127.0.0.1", port=20099, entrypoint="", dialect="mysql", mysql_gold=True
+        ),
+        server_client=MagicMock(spec=ServerClient),
+    )
+    response = await server.verify(_make_verify_request(f"```sql\n{sql}\n```"))
+    assert (response.reward, response.mask_sample, response.failure_reason) == (
+        0.0,
+        False,
+        FailureCode.EXECUTION_ERROR,
+    )
+    # Only the valid gold query may connect; the invalid prediction is rejected by its parser.
+    assert setup.connect.call_count == 1
+    assert cursor.execute.call_args.args == ("SELECT 1",)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("comment", ["-- answer", "/* answer */"])
+@pytest.mark.parametrize("comment_on_gold", [False, True])
+async def test_mysql_trailing_comments_preserve_correct_scores(monkeypatch, comment, comment_on_gold):
+    setup = ModuleType("resources_servers.bird_sql.setup_bird_mysql")
+    setup.check_mysql_loaded = lambda *_args: None
+    cursor = MagicMock()
+    cursor.description = (("value",),)
+    cursor.fetchall.return_value = [(1,)]
+    connection = MagicMock()
+    connection.cursor.return_value.__enter__.return_value = cursor
+    setup.connect = MagicMock(return_value=connection)
+    monkeypatch.setitem(__import__("sys").modules, setup.__name__, setup)
+    driver = ModuleType("pymysql")
+    driver.err = ModuleType("pymysql.err")
+    driver.err.MySQLError = type("MySQLError", (Exception,), {})
+    monkeypatch.setitem(__import__("sys").modules, driver.__name__, driver)
+    server = BirdSqlResourcesServer(
+        config=BirdSqlResourcesServerConfig(
+            host="127.0.0.1", port=20099, entrypoint="", dialect="mysql", mysql_gold=True
+        ),
+        server_client=MagicMock(spec=ServerClient),
+    )
+    commented = f"SELECT 1; {comment}"
+    pred_sql, gold_sql = ("SELECT 1", commented) if comment_on_gold else (commented, "SELECT 1")
+    response = await server.verify(_make_verify_request(f"```sql\n{pred_sql}\n```", gt_sql=gold_sql))
+    assert (response.reward, response.mask_sample, response.failure_reason) == (1.0, False, FailureCode.NONE)
+    assert setup.connect.call_count == 2
+    executed = [call.args[0] for call in cursor.execute.call_args_list]
+    assert commented in executed
