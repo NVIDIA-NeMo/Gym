@@ -4,7 +4,8 @@
 """The build step of prepare and the two prepare-time Compose field checks.
 
 Before any build runs, each build context's raw Compose file is checked against the sandbox
-adapter's field allow-list, and after the tasks load each task's resolved document is checked
+adapter's field allow-list and, with the job-level overlay files merged onto it, for a privileged
+service the deployment cannot start, and after the tasks load each task's resolved document is checked
 the same way, so a task the adapter would refuse at seed is refused at prepare with the same
 message. The build step plans the builds, drops refused contexts, reuses recorded images that
 fit, honours the builds table, constructs the ImageBuilder and collects per-task failure
@@ -13,6 +14,7 @@ reasons.
 """
 
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -24,10 +26,20 @@ from nemo_gym.data.tasks.harbor.build_records import (
     recorded_image_mismatch,
 )
 from nemo_gym.data.tasks.harbor.build_tools import ImageBuilder
+from nemo_gym.data.tasks.harbor.compose_overlay import (
+    ComposeOverlayError,
+    HarborComposeOverlay,
+    load_overlay_file,
+    merge_compose,
+    overlay_files,
+    synthesized_group,
+)
 from nemo_gym.data.tasks.harbor.errors import HarborTaskError
 from nemo_gym.data.tasks.harbor.image_build import build_images
 from nemo_gym.data.tasks.harbor.image_configs import (
     COMPOSE_FILE_NAMES,
+    compose_source_of,
+    privileged_refusal,
     restated_main_build_reason,
     with_built_images,
     without_pull_policy,
@@ -39,10 +51,79 @@ from nemo_gym.data.tasks.harbor.records import (
     recorded_service_images,
 )
 from nemo_gym.data.tasks.harbor.task import is_task_folder
-from nemo_gym.sandbox.compose_fields import DEFAULT_PLATFORM, unsupported_compose_fields
+from nemo_gym.sandbox.compose_fields import (
+    DEFAULT_PLATFORM,
+    ComposeFieldError,
+    normalize_privileged,
+    unsupported_compose_fields,
+)
 
 
-def refused_before_build(plan: list[BuildPlanEntry]) -> dict[str, HarborTaskError]:
+def _privileged_refusal_before_build(
+    document: dict[str, Any],
+    *,
+    overlay: HarborComposeOverlay | None,
+    provider: str | None,
+    allow_privileged: bool | None,
+    gpu_provider: str | None,
+    gpu_allow_privileged: bool | None,
+) -> str | None:
+    """Why the deployment cannot start a service that the raw ``document``, with the job-level ``overlay`` files
+    merged onto it, declares ``privileged: true``, when that is known before the task loads; ``None`` otherwise.
+
+    The overlay files are merged in order as the loader merges them
+    (:func:`~nemo_gym.data.tasks.harbor.compose_overlay.load_overlay_file` and
+    :func:`~nemo_gym.data.tasks.harbor.compose_overlay.merge_compose`, which ``load_compose_document`` runs on the
+    interpolated files), so the merged services decide: an overlay file that sets a service's ``privileged: false``
+    keeps the task, one that sets ``privileged: true`` is read like the task's own, and one that leaves the key
+    alone (an added sidecar) changes nothing. An overlay file that does not load or merge is the loader's to report
+    in its own words, so nothing is refused for it here.
+
+    The decision is :func:`~nemo_gym.data.tasks.harbor.image_configs.privileged_refusal`, the one the loader-time
+    check makes per service against the block it runs on. Which block that is (a task that declares GPUs and a
+    sidecar that reserves them run on the GPU block) is settled once the task loads, so with a GPU block the screen
+    answers only when neither block can start the service, with both reasons when they differ; when one block can,
+    the routing decides. A value that is not a literal ``true`` after the merge (one interpolation still resolves,
+    or a malformed one) is left to that check as well.
+    """
+    try:
+        for extra_path in overlay_files(overlay):
+            document = merge_compose(document, load_overlay_file(extra_path))
+    except ComposeOverlayError:
+        return None
+    services = document.get("services")
+    if not isinstance(services, dict):
+        return None
+    for name, service in services.items():
+        if not isinstance(service, dict) or "privileged" not in service:
+            continue
+        try:
+            if not normalize_privileged(name, service["privileged"]):
+                continue
+        except ComposeFieldError:
+            continue  # not a literal true or false: read from the resolved document
+        reason = privileged_refusal(name, provider, allow_privileged)
+        if reason is None:
+            continue  # the sandbox block can start it (or is not known): the loaded task and the seed decide
+        if gpu_provider is None:
+            return reason
+        gpu_reason = privileged_refusal(name, gpu_provider, gpu_allow_privileged)
+        if gpu_reason is None:
+            continue  # the GPU block can start it, and the loaded task says which block the service runs on
+        # Neither block can start it, whichever one the service runs on.
+        return reason if gpu_reason == reason else f"{reason}; on the GPU block, {gpu_reason}"
+    return None
+
+
+def refused_before_build(
+    plan: list[BuildPlanEntry],
+    *,
+    provider: str | None = None,
+    allow_privileged: bool | None = None,
+    gpu_provider: str | None = None,
+    gpu_allow_privileged: bool | None = None,
+    overlay: HarborComposeOverlay | None = None,
+) -> dict[str, HarborTaskError]:
     """The key refusals of the tasks ``plan`` would build, read from their Compose files before any build runs.
 
     The authoritative check is ``check_task_compose_fields`` (:func:`record_compose_images` runs it on the loader's
@@ -63,6 +144,14 @@ def refused_before_build(plan: list[BuildPlanEntry]) -> dict[str, HarborTaskErro
     (:func:`restated_main_build_reason`, the rule of ``without_restated_main_build``, with ``${CONTEXT_DIR}`` accepted
     as the raw file spells the context), and a key Gym cannot apply without a build is the task's reason here too,
     spelled as the loader spells it.
+
+    One value is read as well: a literal ``privileged: true`` on a service the deployment cannot start privileged
+    (:func:`_privileged_refusal_before_build`, from ``provider`` and ``gpu_provider``, the sandbox provider names of
+    the ``sandbox:`` and GPU blocks, and each block's ``allow_privileged`` setting). It is read from the file with
+    the Compose files of the job-level ``overlay`` merged onto it, since an overlay file can set the key either way,
+    and for a task without a Compose file from Harbor's one-service group under those files, as the loader builds
+    the document. Such a task is left out here with the reason the loader-time check gives, so it does not ask for
+    an image builder the host may not have; with no provider named the decision stays with that check and the seed.
     """
     refused: dict[str, HarborTaskError] = {}
     planned: dict[str, dict[str, str]] = {}
@@ -73,14 +162,18 @@ def refused_before_build(plan: list[BuildPlanEntry]) -> dict[str, HarborTaskErro
         if entry.digest not in planned or entry.service != next(iter(planned[entry.digest])):
             continue  # once per context, on its first planned service
         path = next((entry.context / name for name in COMPOSE_FILE_NAMES if (entry.context / name).is_file()), None)
-        if path is None:
-            continue
-        try:
-            document = yaml.safe_load(path.read_text()) or {}
-        except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        if path is not None:
+            try:
+                document = yaml.safe_load(path.read_text()) or {}
+            except (OSError, UnicodeDecodeError, yaml.YAMLError):
+                continue
+        elif overlay_files(overlay):
+            document = synthesized_group()  # what the overlay files extend for a task without a Compose file
+        else:
             continue
         if not isinstance(document, dict):
             continue
+        own = f"{entry.context.name}/{path.name}" if path is not None else None
         document = with_built_images(without_pull_policy(document), planned[entry.digest])
         services = document.get("services")
         if isinstance(services, dict):
@@ -99,9 +192,8 @@ def refused_before_build(plan: list[BuildPlanEntry]) -> dict[str, HarborTaskErro
                     main["build"], context_dir=entry.context, literal_contexts=("${CONTEXT_DIR}", "${CONTEXT_DIR}/")
                 )
                 if reason is not None:
-                    where = f"{entry.context.name}/{path.name}"
                     refused.update(
-                        {task_id: HarborTaskError(f"{task_id}: {where}: {reason}") for task_id in entry.tasks}
+                        {task_id: HarborTaskError(f"{task_id}: {own}: {reason}") for task_id in entry.tasks}
                     )
                     continue
                 services[MAIN_SERVICE] = {key: value for key, value in main.items() if key != "build"}
@@ -110,12 +202,34 @@ def refused_before_build(plan: list[BuildPlanEntry]) -> dict[str, HarborTaskErro
                     services[name] = {key: value for key, value in service.items() if key != "env_file"}
         messages = unsupported_compose_fields(document)
         if messages:
-            where = f"{entry.context.name}/{path.name}"
-            refused.update({task_id: HarborTaskError(f"{task_id}: {where}: {messages[0]}") for task_id in entry.tasks})
+            reason, where = messages[0], compose_source_of(own)
+        else:
+            reason = _privileged_refusal_before_build(
+                document,
+                overlay=overlay,
+                provider=provider,
+                allow_privileged=allow_privileged,
+                gpu_provider=gpu_provider,
+                gpu_allow_privileged=gpu_allow_privileged,
+            )
+            # The service or its ``privileged`` may be an overlay file's, so the reason names them, as the loader's.
+            where = compose_source_of(own, overlay)
+        if reason is not None:
+            refused.update({task_id: HarborTaskError(f"{task_id}: {where}: {reason}") for task_id in entry.tasks})
     return refused
 
 
-def _build_dockerfiles(folder: Path, build: BuildOptions, *, select) -> dict[str, str]:
+def _build_dockerfiles(
+    folder: Path,
+    build: BuildOptions,
+    *,
+    select,
+    sandbox_provider: str | None = None,
+    allow_privileged: bool | None = None,
+    gpu_sandbox_provider: str | None = None,
+    gpu_allow_privileged: bool | None = None,
+    compose_overlay: HarborComposeOverlay | None = None,
+) -> dict[str, str]:
     """Build and record the images of the selected tasks whose Dockerfile needs a build.
 
     With builds disabled, the tasks that need one are left for the loader to skip with its message, a task whose
@@ -130,7 +244,11 @@ def _build_dockerfiles(folder: Path, build: BuildOptions, *, select) -> dict[str
     either leaves the task out. A planned task whose Compose file the sandbox adapter would refuse whatever the
     build gave (:func:`refused_before_build`) is returned the same way, and its contexts are neither built nor pushed
     for it; a context it shares with an eligible task (a separate verifier's ``tests/``, byte-identical across tasks
-    whose ``environment/`` differ) is still built for that task. A task whose folder has another task's Harbor
+    whose ``environment/`` differ) is still built for that task. ``sandbox_provider``, ``gpu_sandbox_provider``,
+    each block's ``allow_privileged`` setting and the job-level ``compose_overlay`` are that screen's inputs for a
+    ``privileged: true`` service the deployment cannot start, so a task refused for it is left out before a builder
+    is looked for. A task whose
+    folder has another task's Harbor
     hash but other build inputs (``plan_builds``' ``conflicts``) is left out with the reason while that other task
     stays in: when the other task is itself refused in the same round, the plan is made again without it, and this
     task's folder is the one built under the name if it is first then.
@@ -144,7 +262,15 @@ def _build_dockerfiles(folder: Path, build: BuildOptions, *, select) -> dict[str
             conflicts=conflicts,
             force=build.force,
         )
-        found = {task_id: str(error) for task_id, error in refused_before_build(services).items()}
+        screened = refused_before_build(
+            services,
+            provider=sandbox_provider,
+            allow_privileged=allow_privileged,
+            gpu_provider=gpu_sandbox_provider,
+            gpu_allow_privileged=gpu_allow_privileged,
+            overlay=compose_overlay,
+        )
+        found = {task_id: str(error) for task_id, error in screened.items()}
         # A conflict with a task refused this round is not a refusal: without that task the plan may hold this one.
         found |= {task_id: conflict.reason for task_id, conflict in conflicts.items() if conflict.first not in found}
         if not found:

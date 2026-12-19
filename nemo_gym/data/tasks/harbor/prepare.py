@@ -223,6 +223,8 @@ def prepare_target(
     gpu_volume_sources: dict[str, str] | None = None,
     shared_storage: bool | None = None,
     gpu_shared_storage: bool | None = None,
+    allow_privileged: bool | None = None,
+    gpu_allow_privileged: bool | None = None,
     compose_overlay: HarborComposeOverlay | None = None,
     rows_name: str = "tasks.jsonl",
     registry_credentials: Mapping[str, tuple[str, str]] | None = None,
@@ -251,7 +253,10 @@ def prepare_target(
     declares GPUs is checked against ``gpu_volume_sources`` when given, the mapping of the block the server runs
     such tasks on; ``shared_storage`` and ``gpu_shared_storage`` say whether each block's provider has the shared
     storage named volumes and shared logs binds need, so a task that needs it is left out at prepare, naming the
-    setting, when the block has none (``None``: unknown, decided at seed). ``compose_overlay`` is the job-level Compose overlay (the server's ``compose_overlay`` block):
+    setting, when the block has none (``None``: unknown, decided at seed). ``allow_privileged`` and
+    ``gpu_allow_privileged`` are each block's ``allow_privileged`` setting, so a task with a ``privileged: true``
+    service is left out at prepare, naming the setting, when its block does not allow privileged sandboxes or its
+    provider cannot start them (``None``: unknown, decided at seed). ``compose_overlay`` is the job-level Compose overlay (the server's ``compose_overlay`` block):
     its files are merged onto every task's Compose document, a plain image task included, and its images recorded
     with the tasks'. ``rows_name`` names the rows file inside the taskset's output folder: a run scopes it to its
     agent, so two agents prepared with different selections on one taskset keep their own rows. ``registry_credentials``
@@ -379,7 +384,19 @@ def prepare_target(
         print(f"Base image configurations recorded in {images}")
     unbuilt: dict[str, str] = {}
     if folder.is_dir():
-        unbuilt = _build_dockerfiles(folder, build, select=None if is_task_folder(folder) else selected)
+        # A task with a `privileged: true` service the deployment cannot start is left out before a builder is looked
+        # for, with the reason record_compose_images gives below. An overlay file can set a service's `privileged`
+        # either way, so the services are read with the overlay files merged on, as that check reads them.
+        unbuilt = _build_dockerfiles(
+            folder,
+            build,
+            select=None if is_task_folder(folder) else selected,
+            sandbox_provider=sandbox_provider,
+            allow_privileged=allow_privileged,
+            gpu_sandbox_provider=gpu_sandbox_provider,
+            gpu_allow_privileged=gpu_allow_privileged,
+            compose_overlay=compose_overlay,
+        )
     output_dir = Path(output_root) / taskset
     output_dir.mkdir(parents=True, exist_ok=True)
     errors: dict[str, HarborTaskError] = {}
@@ -433,6 +450,8 @@ def prepare_target(
         shared_storage=shared_storage,
         gpu_shared_storage=gpu_shared_storage,
         overlay=compose_overlay,
+        allow_privileged=allow_privileged,
+        gpu_allow_privileged=gpu_allow_privileged,
     )
     if unresolved:
         for task_id, reason in unresolved.items():

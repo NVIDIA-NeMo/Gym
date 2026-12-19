@@ -28,6 +28,7 @@ from nemo_gym.sandbox.config import (
     SANDBOX_BLOCK_VOLUME_SOURCES_KEY,
     validate_volume_sources,
 )
+from nemo_gym.sandbox.providers.base import PRIVILEGED_SETTING
 
 
 # The top-level block the Harbor environment server reads its provider from by default (`sandbox_provider`).
@@ -89,8 +90,8 @@ def command_line_source(overrides: list[str], sandbox: str | None) -> SettingsSo
 
 def preparation_settings(source: SettingsSource) -> dict[str, Any]:
     """The keyword arguments of :func:`~nemo_gym.data.tasks.harbor.prepare.prepare_target` that the configuration
-    decides: the `builds:` block, the sandbox providers and what they can apply or mount, the registry credentials,
-    and the Compose overlay.
+    decides: the `builds:` block, the sandbox providers and what they can apply, mount or start privileged, the
+    registry credentials, and the Compose overlay.
 
     `gym eval run`, `gym eval prepare`, `gym dataset validate` and the in-process API prepare a target with the same
     settings, so each passes these along with what is its own (selection, output folder, rows file, agent).
@@ -104,6 +105,8 @@ def preparation_settings(source: SettingsSource) -> dict[str, Any]:
         "gpu_volume_sources": gpu_volume_sources(source),
         "shared_storage": shared_storage(source),
         "gpu_shared_storage": gpu_shared_storage(source),
+        "allow_privileged": allow_privileged(source),
+        "gpu_allow_privileged": gpu_allow_privileged(source),
         "compose_overlay": compose_overlay(source),
         "registry_credentials": registry_credentials(source),
     }
@@ -226,6 +229,37 @@ def gpu_shared_storage(source: SettingsSource) -> bool | None:
     return None if block is None else block_shared_storage(source, block)
 
 
+def block_allow_privileged(source: SettingsSource, block: str) -> bool | None:
+    provider = block_provider_name(source, block)
+    if provider is None:
+        return None
+    # Absent is off. `select` reads an absent key and a configured null alike, so the provider block's keys tell
+    # them apart: the provider rejects anything but a boolean, so a configured null or a quoted "true" is a
+    # configuration error, not a refusal.
+    if PRIVILEGED_SETTING not in (source.block_keys(f"{block}.{provider}") or ()):
+        return False
+    key = f"{block}.{provider}.{PRIVILEGED_SETTING}"
+    value = source.select(key)
+    if not isinstance(value, bool):
+        raise ValueError(f"`{key}` must be true or false; got {value!r}")
+    return value
+
+
+def allow_privileged(source: SettingsSource) -> bool | None:
+    """Whether the `sandbox:` block allows privileged sandboxes, for checking a Compose service's `privileged: true`
+    at prepare: its one provider's `allow_privileged` (`PRIVILEGED_SETTING`). None when the block names no single
+    provider (the adapter then decides at seed); otherwise whether the setting is `true`, as the provider reads it,
+    False when absent. A configured value that is not a boolean, `null` included, raises :class:`ValueError` naming
+    the key, as the provider would refuse it."""
+    return block_allow_privileged(source, SANDBOX_BLOCK_KEY)
+
+
+def gpu_allow_privileged(source: SettingsSource) -> bool | None:
+    """:func:`allow_privileged` for the GPU block; None when no GPU block is set."""
+    block = gpu_block(source)
+    return None if block is None else block_allow_privileged(source, block)
+
+
 def registry_credentials(source: SettingsSource) -> dict[str, tuple[str, str]]:
     """The `sandbox:` block's `images.auth` (what the provider pulls private images with at seed) in the registry
     client's prefix-keyed form (:func:`~nemo_gym.data.tasks.harbor.registry.credentials_for_image_prefixes`). Empty
@@ -279,6 +313,14 @@ def shared_storage_from_overrides(overrides: list[str], sandbox: str | None) -> 
 
 def gpu_shared_storage_from_overrides(overrides: list[str], sandbox: str | None) -> bool | None:
     return gpu_shared_storage(command_line_source(overrides, sandbox))
+
+
+def allow_privileged_from_overrides(overrides: list[str], sandbox: str | None) -> bool | None:
+    return allow_privileged(command_line_source(overrides, sandbox))
+
+
+def gpu_allow_privileged_from_overrides(overrides: list[str], sandbox: str | None) -> bool | None:
+    return gpu_allow_privileged(command_line_source(overrides, sandbox))
 
 
 def _block_provider_name(overrides: list[str], sandbox: str | None, block_key: str) -> str | None:
