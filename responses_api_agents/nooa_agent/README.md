@@ -246,6 +246,15 @@ whether its value is usable, is the worker's to decide: it refuses what it canno
 rollout. The one part read here is `mcp_servers`, because the task's servers are merged with the servers the
 environment server granted, which only Gym knows.
 
+NOOA's worker hands these to the agent's constructor by argument name: `skills_dir` (the task's folder of
+skills), `task_metadata` and `task_context`. An agent class takes what it names; `BenchAgentHarness` and
+`AtomHarness` take `skills_dir`. The worker's result says what it handed over (`runtime.task_information`).
+
+One check is made here, on the result: a task that brought a skills folder needs a result that names
+`skills_dir`. A NOOA from before this hand-over ignores the folder, and its result would be a normal episode of
+a task that ran without its skills. Such a run fails with a message that says to name a later NOOA commit
+(`nooa_source`).
+
 ## What Gym gets back
 
 - **Model calls:** every call goes to Gym's model server with the rollout's session header, so Gym's capture is the
