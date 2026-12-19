@@ -58,6 +58,8 @@ REPORT_END = "___NEMO_GYM_DENOVO_SWE_REPORT_END___"
 CLEAN_SH_PATH = "/root/_denovoswe_clean.sh"
 EVAL_PY_PATH = "/root/_denovoswe_eval.py"
 DOCUMENT_PATH = "/root/denovoswe_document.md"
+# The line ``seed_prep_script`` prints when a step failed, followed by the names of the failed steps.
+SEED_PREP_FAILED_MARKER = "NEMO_GYM_SEED_PREP_FAILED:"
 META_PATH = "/root/denovoswe_meta.json"
 TEST_PATCH_PATH = "/root/denovoswe_test_patch.diff"
 TEST_BINARY_PATH = "/root/denovoswe_test_binary.b64"
@@ -138,16 +140,32 @@ def seed_prep_script(workdir: str) -> str:
     starts working (in ``seed_session``) so it cannot just read the implementation it is supposed
     to regenerate. Mirrors AweAgent's ``DeNovoSWETask.prepare_session`` and the identical step the
     SIF-based swe_agents harness runs for this same dataset (see module docstring).
+
+    The script never fails: it exits 0 whatever happens, as before. When the cleaner or the README copy fails it also
+    prints ``SEED_PREP_FAILED_MARKER`` and the names of the failed steps, so the caller can tell a seeded session from
+    one whose source was not wiped (``seed_prep_failures`` reads it). A failed ``git commit --amend`` is not reported:
+    it is expected on an image with no git history, where the repository is created after this script runs.
     """
     wp = shlex.quote(workdir)
     return f"""#!/bin/bash
 set +e
-bash {CLEAN_SH_PATH} {wp} > /tmp/denovoswe_clean.log 2>&1 || echo "WARN: clean.sh exited non-zero (continuing)" >> /tmp/denovoswe_clean.log
+failed=""
+bash {CLEAN_SH_PATH} {wp} > /tmp/denovoswe_clean.log 2>&1 || {{ echo "WARN: clean.sh exited non-zero (continuing)" >> /tmp/denovoswe_clean.log; failed="$failed clean"; }}
 if [ -s {DOCUMENT_PATH} ]; then
-    cp {DOCUMENT_PATH} {wp}/README.md
+    cp {DOCUMENT_PATH} {wp}/README.md || failed="$failed readme"
     ( cd {wp} && git add README.md 2>/dev/null && git commit --amend --no-edit -q 2>/dev/null ) || true
 fi
+if [ -n "$failed" ]; then echo "{SEED_PREP_FAILED_MARKER}$failed"; fi
+exit 0
 """
+
+
+def seed_prep_failures(stdout: str | None) -> list[str]:
+    """The steps ``seed_prep_script`` reported as failed (``clean``, ``readme``), or an empty list."""
+    for line in (stdout or "").splitlines():
+        if line.startswith(SEED_PREP_FAILED_MARKER):
+            return line[len(SEED_PREP_FAILED_MARKER) :].split()
+    return []
 
 
 def build_eval_script(inputs: VerificationInputs, is_golden: bool) -> str:

@@ -48,9 +48,12 @@ from starlette.requests import Request
 from nemo_gym.client import SESSION_ID_KEY, get_response_json, raise_for_status
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
+    VERIFIER_ERROR,
+    FailureBoundary,
     NeMoGymEasyInputMessage,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
+    observe_scored_despite_failure,
 )
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
@@ -709,6 +712,12 @@ class BigFinanceResourcesServer(SimpleResourcesServer):
         except Exception as exc:  # noqa: BLE001 - preserve rollout and expose scoring failure
             error = f"{type(exc).__name__}: {exc}"
             logger.exception("BigFinance answer scoring failed")
+            observe_scored_despite_failure(
+                boundary=FailureBoundary.RESOURCES_SERVER,
+                failure_kind=VERIFIER_ERROR,
+                failure_reason=error,
+                stage="verification",
+            )
             return BigFinanceVerifyResponse(
                 **body.model_dump(),
                 reward=0.0,
@@ -750,6 +759,14 @@ class BigFinanceResourcesServer(SimpleResourcesServer):
             earned = sum(v.points for v in verdicts if v.satisfied)
             final_correct = grade.get("final_answer_correct") is True
             fraction = earned / possible if possible else 0.0
+            if not possible and self.config.reward_mode != "final_answer":
+                # A row without rubric points scores 0.0 as before; the weighted reward is meaningless for it.
+                observe_scored_despite_failure(
+                    boundary=FailureBoundary.RESOURCES_SERVER,
+                    failure_kind=VERIFIER_ERROR,
+                    failure_reason="The row has no rubric points, so its weighted reward is 0.0",
+                    stage="verification",
+                )
             reward = float(final_correct) if self.config.reward_mode == "final_answer" else fraction
             return BigFinanceVerifyResponse(
                 **body.model_dump(),
@@ -771,6 +788,12 @@ class BigFinanceResourcesServer(SimpleResourcesServer):
         except Exception as exc:  # noqa: BLE001 - preserve rollout and expose scoring failure
             error = f"{type(exc).__name__}: {exc}"
             logger.exception("BigFinance scoring failed")
+            observe_scored_despite_failure(
+                boundary=FailureBoundary.RESOURCES_SERVER,
+                failure_kind=VERIFIER_ERROR,
+                failure_reason=error,
+                stage="verification",
+            )
             return BigFinanceVerifyResponse(
                 **body.model_dump(),
                 reward=0.0,
