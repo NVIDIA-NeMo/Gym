@@ -2,12 +2,13 @@
 
 LLM-as-judge rewards for STEM RL.
 
-The answer-row judge prompt (`prompt_templates/stem_v11.txt`) is the prompt of
+The answer-row judge prompt (`prompt_templates/stem_v11.txt`) is adapted from
 Grigor Nalbandyan's `stem_llm_judge` resources server, branch
 `gnalbandyan/stem_llm_judge` at
 [d002fd98a175865e465699bb434ddcf691bffbb6](https://github.com/NVIDIA-NeMo/Gym/tree/d002fd98a175865e465699bb434ddcf691bffbb6/resources_servers/stem_llm_judge)
-in this repository (`prompt_templates/stem_llm_judge.txt`, byte for byte);
-`stem_v11` is the name the offline judge study below used for it. The verdict
+in this repository (`prompt_templates/stem_llm_judge.txt`). The offline study
+called that prompt `stem_v11`. The shared template now revises three rules
+on chemical structure, stereochemistry and reaction mechanisms. The verdict
 patterns, the problem-extraction regex and the question, truncation and step
 helpers are adapted from that server's `app.py`. The verdict patterns capture
 the same verdicts but are rewritten so degenerate judge text cannot make them
@@ -109,12 +110,12 @@ should usually be `free`. Other row fields are kept in the verify response. See
 | `share_inflight_answer_judgments` | off | In the question-bank preset, overlapping identical model requests for answer rows in the same `_ng_group_id` and attempt share one call per server worker. The preset’s flat `/run` adapter forwards these coordinates to verification. Each rollout receives its own verification result. Completed calls are released. Verification with per-rollout model-call observation or partial-rollout checkpoint attribution uses separate calls. |
 | `generation_log_dir`, `generation_log_filename` | `null`, `stem_judge_generations.jsonl` | One JSONL record per rollout, with the status, what the judge saw, and its output. Each server process writes `<name>.<host>.<pid>.jsonl`; a directory that cannot be written fails startup. |
 
-The shipped defaults are the setup the offline STEM judge study measured:
-stem_v11 on the whole final answer, with reward 0 when there is no box. The
-study used 2,000 STEM rollouts from earlier RL runs and judged 1,950 of them:
+The offline STEM judge study used the original stem_v11 on the whole final answer,
+with reward 0 when there was no box. It judged 1,950 of 2,000 STEM rollouts from
+earlier RL runs. Before the chemistry edits, the comparison was as follows:
 
-- On 1,947, the server sends the same judge prompt as the study.
-- On 1, the prompt differs only by a leading newline the server strips.
+- On 1,947, the server sent the same judge prompt as the study.
+- On 1, the prompt differed only by a leading newline the server stripped.
 - The other 2 are degenerate answers of 291K and 321K characters. The study
   judged them; the server scores them 0 (`answer_too_long`).
 
@@ -203,7 +204,7 @@ usual model arguments. It includes the base config and overrides its answer opti
 | `extra_answer_rules` | `[]` | A list of additional instructions for model-judged answer rows. |
 | `verdict_mode` | `binary` | `yes_no_unresolved` adds abstention. An explicit no is a measured zero. An abstention or unparseable verdict has unknown correctness and sets `mask_sample=true`. |
 | `verdict_format` | `line` | `json` saves the verdict, reason code and supporting evidence on model-judged answer rows. |
-| `box_parser` | `exact` | `last_command` recognizes whitespace before the opening brace, skips escaped commands, and rejects a malformed final box even when an earlier one is valid. |
+| `box_parser` | `exact` | `last_command` takes the last unescaped outer box, preserving nested boxes verbatim. It allows whitespace before the opening brace and rejects a malformed final box even when an earlier one is valid. |
 | `boxed_judge_input` | `final_answer` | `box` grades the extracted answer. Free-answer rows use their full final message. |
 | `math_verify` | Disabled | Disabled. Set `math_verify: {}` on a math environment to check boxed answer comparisons. A match earns 1 immediately. A nonmatch or timeout sends the same extracted box to the LLM judge. |
 
