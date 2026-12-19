@@ -243,6 +243,11 @@ Each `/run` call writes to **two** places, for two different audiences:
   `result.json` (reward, token counts, timing), `agent/trajectory.json` (full
   ATIF conversation), and `verifier/{reward.txt,reward.json,test-stdout.txt}`.
 
+Both hold the trial's Harbor config. A string under a secret-shaped key in
+`harbor_environment_kwargs` (`api_key`, `password`, `token`, `headers`, and so on,
+such as the sandbox provider's `connection.api_key`) is written there as
+`**********`; the environment itself still receives the value.
+
 When debugging a suspicious `results/runs/...` file, always cross-check the
 corresponding `harbor_jobs_dir/.../<trial_name>/result.json` and
 `verifier/reward.txt` first — if those show the real reward/trajectory, the bug
