@@ -6,8 +6,8 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from openai.types.responses import FunctionToolParam
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from openai.types.responses import FunctionToolParam, ResponseInputContentParam, ResponseInputImageParam
+from pydantic import BaseModel, ConfigDict, Field, SerializeAsAny, field_validator, model_validator
 from typing_extensions import Self
 
 from nemo_gym.base_resources_server import (
@@ -16,6 +16,7 @@ from nemo_gym.base_resources_server import (
     BaseSeedSessionResponse,
     BaseVerifyResponse,
 )
+from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.openai_utils import (
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
@@ -23,6 +24,7 @@ from nemo_gym.openai_utils import (
     NeMoGymResponseFunctionToolCall,
     NeMoGymResponseInputItem,
 )
+from nemo_gym.sandbox import SandboxConfig
 from resources_servers.cuagym.egress import normalize_host
 from resources_servers.cuagym.task_data import CuaGymTaskInfo
 
@@ -73,6 +75,12 @@ class CuaGymResourcesServerConfig(WebArenaResourcesServerConfig):
     at episode time, so rotating an ephemeral hub IP is a one-line config change
     and never requires reconverting data.
     """
+
+    sandbox_provider: str | dict[str, Any] | None = None
+    episode_sandbox_image: str | None = None
+    browser_sandbox_image: str | None = None
+    browser_sandbox: SandboxConfig = Field(default_factory=lambda: SandboxConfig(ttl_s=3600))
+    episode_sandbox: SandboxConfig = Field(default_factory=lambda: SandboxConfig(ttl_s=300))
 
     hub_base_url: str = "http://localhost"
     hub_base_port: int = Field(default=8000, ge=1)
@@ -239,11 +247,36 @@ class WebArenaAgentRunRequest(BaseRunRequest):
         return value
 
 
+class WebArenaInputImageParam(ResponseInputImageParam, total=False):
+    """Retain the task-image marker until browser screenshot compaction removes it."""
+
+    _webarena_task_input_image: bool
+
+
 class WebArenaEnvStateEasyInputMessage(NeMoGymEasyInputMessage):
+    content: str | list[WebArenaInputImageParam | ResponseInputContentParam]
     is_env_state: Literal[True] = True
     is_browser_screenshot: bool = True
     step: int = 0
     tab_context: dict[str, Any] | None = None
+
+
+class WebArenaResponseCreateParams(NeMoGymResponseCreateParamsNonStreaming):
+    """Responses request that retains browser observations across the HTTP boundary."""
+
+    input: str | list[SerializeAsAny[NeMoGymResponseInputItem]]
+
+    @field_validator("input", mode="before")
+    @classmethod
+    def parse_browser_observations(cls, value: Any) -> Any:
+        if not isinstance(value, list):
+            return value
+        return [
+            WebArenaEnvStateEasyInputMessage.model_validate(item)
+            if isinstance(item, dict) and item.get("is_env_state") is True
+            else item
+            for item in value
+        ]
 
 
 class WebArenaSeedSessionRequest(BaseModel):

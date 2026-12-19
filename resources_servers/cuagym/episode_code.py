@@ -12,16 +12,19 @@ data-conversion time so that:
 - no GUI browser is launched by the code.
 
 At episode time the server substitutes the placeholders with plain
-``str.replace`` and pipes the program to a Python subprocess over stdin —
-nothing is unpacked or written to disk.
+``str.replace`` and delivers the program as a file to a fresh sandbox.
+Only the program and explicit reward inputs cross that boundary.
 """
 
 from __future__ import annotations
 
 import re
 import subprocess
-import sys
+from collections.abc import Mapping
+from dataclasses import replace
+from typing import Any
 
+from nemo_gym.sandbox import Sandbox, SandboxSpec
 from resources_servers.cuagym.hub_apps import (
     APP_DIRS,
     PLACEHOLDER_MAP,
@@ -34,10 +37,10 @@ SID_PLACEHOLDER = "__CUA_GYM_SID__"
 _REWARD_LINE = re.compile(r"REWARD:\s*([-+0-9.eE]+)")
 _PLACEHOLDER_TOKEN = re.compile(r"__CUA_GYM_[A-Z0-9_]+__")
 
-# Episode programs come from the dataset, not from this server: run them with
-# a minimal environment so Gym's merged config (which carries model API keys)
-# and cluster credentials are never exposed to dataset-supplied code.
-_ENV_ALLOWLIST = ("PATH", "LANG", "LC_ALL", "TZ", "HOME", "TMPDIR", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE")
+# Only explicit task inputs cross the sandbox boundary. Provider credentials,
+# server configuration and host-home paths are never part of the task's environment.
+_REWARD_ENV = frozenset({"CUA_GYM_AGENT_STATUS", "CUA_GYM_AGENT_ANSWER", "CUA_GYM_FINAL_URLS"})
+_PROGRAM_PATH = "/tmp/cuagym-program.py"
 
 
 def app_port(app_dir: str, base_port: int) -> int:
@@ -112,34 +115,34 @@ def run_code(
     code: str,
     *,
     timeout_seconds: float,
+    provider: Mapping[str, Any] | None = None,
+    spec: SandboxSpec | None = None,
     extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run an episode program in a subprocess, passing the source via stdin.
+    """Execute a dataset program in a fresh sandbox with explicit inputs only.
 
-    The child gets an allowlisted environment only: episode programs are
-    dataset-supplied, and the server process holds Gym's merged config
-    (``NEMO_GYM_CONFIG_DICT``, including model API keys) plus cluster
-    credentials in its own environment.
+    The owner must build ``spec`` with ``OwnedSandboxes.spec`` so its provider
+    enforces the hub-only network rule. Missing isolation fails closed; this
+    function never executes a dataset program on the resources server host.
     """
-    import os
-    import tempfile
-
-    env = {name: os.environ[name] for name in _ENV_ALLOWLIST if name in os.environ}
-    if extra_env:
-        env.update(extra_env)
-    # Run from a scratch directory so relative-path writes by episode code
-    # cannot land in the server's working tree.
-    with tempfile.TemporaryDirectory(prefix="cuagym-run-") as cwd:
-        return subprocess.run(
-            [sys.executable, "-"],
-            input=code,
-            env=env,
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=timeout_seconds,
-        )
+    if provider is None or spec is None:
+        raise RuntimeError("CUA-Gym episode programs require a configured sandbox provider and spec")
+    env = dict(extra_env or {})
+    unknown = env.keys() - _REWARD_ENV
+    if unknown:
+        raise ValueError(f"Unsupported episode program environment keys: {sorted(unknown)}")
+    task_spec = replace(spec, files={_PROGRAM_PATH: code}, env=env, workdir="/tmp")
+    command = ["python3", _PROGRAM_PATH]
+    with Sandbox(provider, task_spec) as sandbox:
+        sandbox.start()
+        result = sandbox.exec(command, cwd="/tmp", timeout_s=timeout_seconds)
+        if result.error_type is not None:
+            if result.error_type in {"timeout", "timed_out"}:
+                raise subprocess.TimeoutExpired(command, timeout_seconds, result.stdout, result.stderr)
+            raise RuntimeError(f"Episode sandbox execution failed: {result.error_type}")
+        if result.return_code is None:
+            raise RuntimeError("Episode sandbox did not report a process exit code")
+        return subprocess.CompletedProcess(command, result.return_code, result.stdout or "", result.stderr or "")
 
 
 def parse_reward(stdout: str) -> float | None:
