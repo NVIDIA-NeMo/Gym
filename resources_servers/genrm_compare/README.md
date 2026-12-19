@@ -210,6 +210,8 @@ All score aggregates include the existing tiebreaker. `/verify` returns:
 | `reward_overall_score_raw`, `reward_overall_score` | Overall aggregates before and after length/style adjustments. |
 | `genrm_parse_failure_rate_per_group` | Fraction of final comparison verdicts that failed overall parsing. |
 | `genrm_rubric_parse_failure_rate_per_group` | Fraction that failed rubric parsing; zero in overall mode. |
+| `genrm_failed_comparison_rate_per_group` | Fraction of the group's comparisons dropped after judge failures; see [Failed comparisons](#failed-comparisons). |
+| `genrm_masked_rollout_rate_per_group` | Fraction of the group's members masked because a comparison of theirs failed; see [Failed comparisons](#failed-comparisons). |
 | `reasoning_text`, `answer_text` | Reasoning and final answer extracted from the rollout. |
 
 ### Token-usage metrics
@@ -301,8 +303,9 @@ genrm_compare/
 
 ### POST `/compare`
 
-Compare multiple candidate responses. Judge transport failures or exhausted retries without a completed
-answer return HTTP 503 instead of ordinary rewards. Empty input returns an empty reward list.
+Compare multiple candidate responses. This endpoint has no per-response mask, so a comparison that fails as a
+judge failure (see [Failed comparisons](#failed-comparisons)) makes the request return HTTP 503 instead of
+ordinary rewards. Empty input returns an empty reward list.
 
 **Request Body** (`GenRMCompareRequest`):
 - `conversation_history`: List of `{"role": str, "content": str}` messages
@@ -377,7 +380,8 @@ and slots 0–3. The first accepted response for each slot is authoritative.
 - A disconnected request removes only its waiter. Its accepted answer stays available until the group
   completes or fails; an identical retry can reattach.
 - After completion, an identical request returns the cached reward without another judge call.
-- A different response for an occupied slot receives HTTP 409, including after completion.
+- A different response for an occupied slot receives HTTP 409, including after completion. A member masked
+  alone gets its judge failure instead (see [Deadlines and failure handling](#deadlines-and-failure-handling)).
 
 Replay checks the full response payload, not just its ID or answer text. Retrying `/run` can generate a
 different response and therefore conflict. Cached replay is not a fresh evaluation by the judge.
@@ -405,8 +409,9 @@ HTTP retries, and retry sleeps together; each retry does not receive a fresh eva
 deadline. The supplied YAML uses 16 members, so it requires 16 slots and enough concurrency to admit them together.
 
 If D never arrives, the server fails the group and releases A, B, and C without rewards. Judge HTTP errors,
-connection failures, expired deadlines, or exhausted retries for empty/unsuccessful judge responses also
-fail the group. Each comparison shares one `genrm_parse_retries` budget across malformed/empty/truncated
+connection failures, expired request deadlines, or exhausted retries for empty/unsuccessful judge responses
+fail that comparison, and its two members are masked; the other members are scored
+(see [Failed comparisons](#failed-comparisons)). Each comparison shares one `genrm_parse_retries` budget across malformed/empty/truncated
 answers, HTTP 408, 429, or 5xx responses, and interrupted response bodies, with
 `genrm_parse_retry_sleep_s` between attempts. The default
 budget permits four attempts in total, not four attempts for each failure type. Other HTTP errors fail
@@ -425,7 +430,8 @@ By default an HTTP error aborts collection.
 
 Judge failures (including judge deadlines) use Gym's standard `JudgeError` failsafe instead. Each member
 receives HTTP 200 with its original generated `response`, `_ng_failure_class: judge_failed`, and
-`_ng_failure_judge_error`. The failsafe's `reward` is a placeholder, `default_score` (3.0 by default), not a valid GenRM score.
+`_ng_failure_judge_error`. The failsafe's `reward` is a placeholder, not a valid GenRM score: the server's
+`judge_failure_placeholder_reward()`, which for this server is `default_score` (3.0 by default).
 The collector automatically saves these rows in the failures sidecar and excludes them from reward
 metrics by default. They are not counted by an `agent_run_error` zero-fill policy. An explicit
 `count_failure_classes_as_zero: [judge_failed]` evaluation policy includes them as zeros in metric
@@ -446,15 +452,17 @@ TransferQueue path must preserve it in the loss mask, and unavailable judge rewa
 group advantage statistics. Coordinate the Gym dependency update with
 [NeMo RL #4160](https://github.com/NVIDIA-NeMo/RL/pull/4160), tracked by
 [#4061](https://github.com/NVIDIA-NeMo/RL/issues/4061), and validate a real failed `/run` response through
-training. The proposed `masked_reward_policy: exclude` is the appropriate setting for judge-failure
-placeholders; `include` is an explicit research ablation. Top-level field ingestion remains separate RL
-migration work, so retain the nested field until that migration is complete. Gym HTTP tests do not prove
+training. Under NeMo RL's default `masked_reward_policy: exclude_infra`, a judge-failure row leaves the group
+baseline. `include` is an explicit choice that counts its placeholder there. Top-level field ingestion remains
+separate RL migration work, so retain the nested field until that migration is complete. Gym HTTP tests do not prove
 zero policy loss or correct advantage statistics in a downstream trainer.
 
-A late request to a retained failed explicit-ID group receives its original failure, even if it contains a
-regenerated answer. To judge again, advance the group attempt for every member. Preserving answers does
-not enable individual judge-only reverification: reconstructing and retrying a full group remains the
-caller's responsibility. The batch `/compare` endpoint returns HTTP 503 for judge failures.
+A late request to a retained failed explicit-ID group, or to a member masked alone in a retained completed
+group, receives its recorded failure, even if it contains a regenerated answer. To judge again, advance the
+group attempt for every member. Preserving answers does not enable individual judge-only reverification:
+reconstructing and retrying a full group remains the caller's responsibility. The batch `/compare` endpoint
+has no per-response mask: its first failed comparison returns HTTP 503 at once, and the comparisons still
+running are cancelled.
 
 Failure and server shutdown release waiters and discard stored response bodies. Owned judge tasks are
 cancelled and drained. During HTTP-server shutdown, requests may receive an upstream error or lose their
@@ -464,6 +472,56 @@ transport diagnostics include the model server, path, pair, deadline, and bounde
 Connection retries retain the existing HTTP-client policy. The bounded comparison retry loop described
 above additionally handles transient HTTP statuses and response-body transport errors; it does not
 restart the entire cohort.
+
+### Failed comparisons
+
+A failed comparison no longer fails the group. It masks only its two members, and every other member is scored
+from all of its comparisons. So in a group-relative trainer, every scored member's reward comes from the same
+number of comparisons. With 16 members and a long judge answer, one comparison that exhausts
+`max_output_tokens` on every attempt then masks 2 members instead of all 16. There is no configuration key for
+this.
+
+- **What counts as failed:** a comparison that raises a `JudgeError`:
+  - no completed answer within the retry budget;
+  - an error from the judge HTTP request that is not retried or that uses up its retries, such as an HTTP
+    error, a connection error or a reply that is not JSON;
+  - a `judge_request_timeout_s` expiry, but only if it comes before the `cohort_evaluation_timeout_s`
+    deadline. Both default to 1,800 seconds, so by default the group deadline wins and the group fails.
+
+  A completed but malformed answer keeps the default-score fallback. An error outside the judge request
+  still fails a `/verify` group with HTTP 503, and the comparisons still running are cancelled.
+  `cohort_evaluation_timeout_s` still bounds the whole group.
+- **Masking:** both members of a failed comparison are masked through the failsafe described above (the
+  placeholder reward, `mask_sample`, `failure_kind: judge_failed`). Under `circular`, one failed comparison (5, 6) masks
+  members 5 and 6. Under `all_pairs`, or with several judge passes, a member with any failed comparison is
+  masked. In `fixed_baseline` mode, a member with a failed judge pass against the baseline is masked. When
+  every member is masked, for example when the judge is down, the whole group fails as a judge failure. At
+  `/verify`, the server waits for every comparison to finish or fail, within the group deadline.
+- **Scoring:** every other member is scored from all of its comparisons, including those against a masked
+  member, which still measure it. Bonuses and length and style adjustments apply as usual, over the scored
+  members only.
+- **Consumer requirement:** a masked member's reward is a placeholder, and it must stay out of the group's
+  baseline and normalization. NeMo RL's default `grpo.masked_reward_policy: exclude_infra` keeps it out,
+  because `judge_failed` is not a policy failure kind, and so does `exclude`. Under `include`, the
+  placeholder still counts in the group mean and std, and it shifts the advantages of the member's
+  siblings. Also keep `env.should_mask_flagged_samples` on, its default. With it off, NeMo RL trains the
+  masked members on their placeholder rewards.
+- **Reporting:**
+  - `/verify` reports `genrm_failed_comparison_rate_per_group` and `genrm_masked_rollout_rate_per_group` on
+    each scored member.
+  - Only scored members carry these two fields. So a run-level mean of either field weights each group by its
+    number of scored members, and it leaves out every group whose members were all masked. It is not the share of
+    failed comparisons or masked rollouts over the run. For that, use the per-group rows of
+    `<rollouts>_reward_profiling.jsonl` (a masked member counts in `missing_num_rollouts`, and a group whose
+    members were all masked keeps its row with `num_rollouts: 0`) and the number of `judge_failed` rows in the
+    failures sidecar.
+  - Token-usage metrics count completed comparisons only.
+  - Each failed comparison is logged when it fails, and each masked member is logged with its reason.
+  - In failure reports, a masked member's failure has its failed comparison's Gym failure, such as the judge's
+    HTTP error, as its cause, also after a checkpoint restore. The scored members' reports list that failure
+    without selecting it.
+- **Trade-off:** a failed comparison costs two members' training signal, where scoring them from their remaining
+  comparison would keep it. In exchange, no scored member is scored from fewer comparisons than its siblings.
 
 ### Replacement attempts and retention
 
@@ -505,7 +563,8 @@ group still collecting or evaluating exports nothing, and its members rebuild it
 response digest names how the response was serialized; a restore refuses digests saved under a scheme it
 does not know rather than refusing every replay. New answers use `orjson-sorted-sha256`. Checkpoints that saved
 the previous `json-ascii-sha256` digests still restore: those members are compared under their saved scheme, so
-an exact replay gets its outcome and a changed answer is refused, and later checkpoints keep that scheme.
+an exact replay gets its outcome and a changed answer is refused (except for a member masked alone, below), and
+later checkpoints keep that scheme.
 
 While a checkpoint is open, a finished evaluation holds its rewards or judge failure until resume, so no
 member records an outcome after this server exported. If a restored member's session is retired before it
@@ -527,9 +586,12 @@ a member of the newer attempt arrives, the old attempt is judged again and its m
 the caller discards because it replaced the group. If only some members replay, the old attempt fails after
 `cohort_collection_timeout_s` (503), or when the newer attempt supersedes it.
 
-Only groups with an explicit `_ng_group_id` are exported. A member that is started over from its input while
-its restored group still holds continued members gets a conflicting response for its slot; the controller
-must replace the whole group by advancing `_ng_group_attempt`.
+Only groups with an explicit `_ng_group_id` are exported. A restored scored member refuses a changed answer
+(409): a member that is started over from its input while its restored group still holds continued members gets
+a conflicting response for its slot, and the controller must replace the whole group by advancing
+`_ng_group_attempt`. A restored member masked alone (`masked_alone` in its saved state) is the intended
+exception: like a failed group's members, it answers a changed answer with its saved judge failure, so a member
+started over from its input is recorded as masked again.
 
 ### Using the file collector
 
