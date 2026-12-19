@@ -23,8 +23,10 @@ Paired with ``config_n3_1m.yaml``. Requires HF auth for the gated
 NVIDIA repo (``HF_TOKEN`` env or ``huggingface-cli login``).
 """
 
+import argparse
 from pathlib import Path
 
+from benchmarks.mrcr.prepare import MAX_DEFAULT_NUM_WORKERS, default_num_workers
 from benchmarks.mrcr.prepare import prepare as _prepare
 
 
@@ -33,13 +35,32 @@ MAX_CONTEXT_TOKENS = 1048576
 OUTPUT_FPATH = Path(__file__).parent / "data" / "mrcr_n3_1m_benchmark.jsonl"
 
 
-def prepare() -> Path:
+def prepare(*, num_workers: int | None = None) -> Path:
+    resolved_workers = default_num_workers() if num_workers is None else num_workers
     return _prepare(
         tokenizer_name=TOKENIZER_NAME,
         max_context_tokens=MAX_CONTEXT_TOKENS,
         output_fpath=OUTPUT_FPATH,
+        num_workers=resolved_workers,
     )
 
 
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--num_workers",
+        "--num-workers",
+        dest="num_workers",
+        type=int,
+        default=None,
+        help=(
+            "Tokenizer worker processes; output retains source order. "
+            f"Default: min(available CPUs, {MAX_DEFAULT_NUM_WORKERS})"
+        ),
+    )
+    return parser.parse_args(argv)
+
+
 if __name__ == "__main__":
-    prepare()
+    args = _parse_args()
+    prepare(num_workers=args.num_workers)
