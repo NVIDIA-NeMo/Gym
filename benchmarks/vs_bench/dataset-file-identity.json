@@ -1,0 +1,82 @@
+{
+  "perception/atari_pong.parquet": {
+    "sha256": "61be2f78a68939a68597c09fca15da0831955254cd6ffbd743b546055af38f9d",
+    "size": 1587777
+  },
+  "perception/battle_of_the_colors.parquet": {
+    "sha256": "a16e19f6b63b82350ca1e68c06017f37a6a11a51c6a0e658245103bdd7a56601",
+    "size": 9131172
+  },
+  "perception/breakthrough.parquet": {
+    "sha256": "0ae1664db218ecb7dee8d92bb283fb7948ec854bef6f170eb824c762e73fe93c",
+    "size": 374063236
+  },
+  "perception/coin_dilemma.parquet": {
+    "sha256": "f6f7478d025c53e6c635c03cbd0c76cdacb3886b1a77ea7a2c9f6d1b949a9f73",
+    "size": 8881278
+  },
+  "perception/hanabi.parquet": {
+    "sha256": "999e7bb1ba63ab8c6feaee88fb7865c2c973168c6cf3548d1a5c7cfbd24a4812",
+    "size": 350003313
+  },
+  "perception/knights_archers_zombies.parquet": {
+    "sha256": "cd57f62c9b93bea72d788be0a964cf0b6de84d7d8bc63c7e04ba38a1e9552fb0",
+    "size": 14694296
+  },
+  "perception/kuhn_poker.parquet": {
+    "sha256": "e9913b84bbb71cc4e3e505711913e955207d8aaf4c28548e4bc57edb9df9670e",
+    "size": 208780118
+  },
+  "perception/monster_hunt.parquet": {
+    "sha256": "1e06e35267ae8ca36933603a0e28a1ef54b1457499538e2960d01dd44be799d0",
+    "size": 9888771
+  },
+  "perception/overcooked.parquet": {
+    "sha256": "71cd1dc6ea989c305b825b87b2b419ad40ff3ac56f5749e0c0e321ba4e01b8d6",
+    "size": 396356570
+  },
+  "perception/simple_push.parquet": {
+    "sha256": "2336d62f22649f9ad4111b528d3cf8010742bda7de58eecef902acf9402fd454",
+    "size": 21711739
+  },
+  "reasoning/atari_pong.parquet": {
+    "sha256": "bb1fcb3b15ba3fedf5afd6edad30407e1a81fa1ead8d32ced788d051544ef5f8",
+    "size": 13186539
+  },
+  "reasoning/battle_of_the_colors.parquet": {
+    "sha256": "b94c6041058ef537c53be45bc2c422fdcdb0d98cee82230aa31e6f62b223699d",
+    "size": 39490244
+  },
+  "reasoning/breakthrough.parquet": {
+    "sha256": "c4b8756c6b8cae28a10b26c089fe96f3350c024cc3f57a772807b928475575b0",
+    "size": 128287494
+  },
+  "reasoning/coin_dilemma.parquet": {
+    "sha256": "08d82bb03a038c2439af569c80c4c702e3c60a4c988c2b74a4e8e82216fc7013",
+    "size": 38360696
+  },
+  "reasoning/hanabi.parquet": {
+    "sha256": "7327165ef39630fbaa61fa24e8e139a5a1ca54db9d314eb050121d742af6d6ef",
+    "size": 107973120
+  },
+  "reasoning/knights_archers_zombies.parquet": {
+    "sha256": "406d9dfe9f50ce5cc22e123814bdb616ad92d19fada4ce9b3185c7c14b501c57",
+    "size": 29217390
+  },
+  "reasoning/kuhn_poker.parquet": {
+    "sha256": "ebe5d99a155be35ff83c2e6a75e6fe6ff389890763799526ccd4f5ef4cb22f72",
+    "size": 2286748
+  },
+  "reasoning/monster_hunt.parquet": {
+    "sha256": "91641057f7b5fc4d305c49a4280cfb0026ddde79c808055aa628776d8c31d6eb",
+    "size": 43644473
+  },
+  "reasoning/overcooked.parquet": {
+    "sha256": "c0b7e7a88b79498894d560dd1761cb6f79644179dd25c6c232eb325a266ba53e",
+    "size": 1219265662
+  },
+  "reasoning/simple_push.parquet": {
+    "sha256": "32a90a22c45a4dae6286c48eab63cbd95221d21e15593ee318807a6c611b16d4",
+    "size": 11582955
+  }
+}
