@@ -15,6 +15,7 @@ from unittest import mock
 
 import pytest
 from hydra.core.override_parser.overrides_parser import OverridesParser
+from omegaconf import OmegaConf
 
 from nemo_gym.cli import eval as eval_cli
 from nemo_gym.cli import main as cli_main
@@ -51,14 +52,18 @@ def _model_served_run(
     judge_pool: str | None = None,
     run: dict | None = None,
     prepare: dict | None = None,
+    policy_nodes: int = 1,
 ) -> Path:
     """A submitted run with a vLLM policy on a GPU pool, whose managed Store holds one scored row and one result
     masked by a verify call lost in transport, with its chain accounting complete. With ``judge_pool`` it also serves
-    its judge as a vLLM service ``wildguard`` on that pool: "judge", a GPU pool of its own, or "gpu", the policy's."""
-    pools = {"gpu": {"partition": "gpu", "nodes": 1, "gpus_per_node": 8}}
+    its judge as a vLLM service ``wildguard`` on that pool: "judge", a GPU pool of its own, or "gpu", the policy's.
+    With ``policy_nodes`` above 1 the policy runs one server on each node of its pool."""
+    pools = {"gpu": {"partition": "gpu", "nodes": policy_nodes, "gpus_per_node": 8}}
     if cpu_pool:
         pools["scorer"] = {"partition": "cpu_long", "nodes": 1, "gpus_per_node": 0}
     services = {"policy": {"type": "vllm", "container": "vllm:latest", "model": "org/model", "node_pool": "gpu"}}
+    if policy_nodes > 1:
+        services["policy"]["server_per_node"] = True
     if judge_pool is not None:
         if judge_pool != "gpu":
             pools[judge_pool] = {"partition": "gpu", "nodes": 1, "gpus_per_node": 8}
@@ -207,8 +212,8 @@ def _unrecognized_flags(words: list[str]) -> list[str]:
     return [token for token in rest if token.startswith("-")]
 
 
-def _queued_reverify_config(script: str) -> RolloutReverificationConfig:
-    """The configuration the queued script's `gym eval reverify` line hands the job, parsed by the real `gym` CLI.
+def _queued_reverify_overrides(script: str) -> dict:
+    """The Hydra overrides the queued script's `gym eval reverify` line hands the job, parsed by the real `gym` CLI.
 
     A flag the launcher renders but the CLI does not define fails here as it fails in the job (exit 2).
     """
@@ -225,6 +230,12 @@ def _queued_reverify_config(script: str) -> RolloutReverificationConfig:
     values: dict = {}
     for override in OverridesParser.create().parse_overrides(overrides):
         values[override.key_or_group] = override.value()
+    return values
+
+
+def _queued_reverify_config(script: str) -> RolloutReverificationConfig:
+    """The configuration the queued script's `gym eval reverify` line hands the job, parsed by the real `gym` CLI."""
+    values = _queued_reverify_overrides(script)
     values.pop("config_paths", None)
     values.pop("model_type", None)
     return RolloutReverificationConfig.model_validate(values | {"disable_aggregation": True})
@@ -588,6 +599,32 @@ def test_the_judge_only_job_skips_the_policy_endpoint_readiness_wait(tmp_path, j
     assert line.rstrip().endswith("++model_endpoint_readiness_timeout_seconds=0") or (
         "++model_endpoint_readiness_timeout_seconds=0 " in line
     )
+
+
+def test_the_judge_only_job_gives_each_dropped_policy_node_a_host(tmp_path, judge_slurm_bin, monkeypatch) -> None:
+    # A policy that runs one server per node is reached through each node's host variable, which only the run's own
+    # allocation exports. The run's arguments name those variables in the derived policy_base_url and, as a benchmark
+    # may, in the policy server's base_url; the judge-only job keeps the arguments but not the policy's nodes.
+    urls = [f"http://${{oc.env:GYM_POOL_GPU_NODE_{node}}}:8000/v1" for node in range(4)]
+    base_url = "policy_model.responses_api_models.vllm_model.base_url"
+    job_dir = _model_served_run(tmp_path, policy_nodes=4, run={base_url: urls})
+
+    out = recover(*_handle(job_dir), judge_partition="cpu")
+
+    assert out.ok and out.dispatched == "reverify", out.decision.reason
+    script = _queued_script(job_dir)
+    overrides = _queued_reverify_overrides(script)
+    assert overrides["policy_base_url"] == overrides[base_url] == urls
+    # The driver's env is the only env the job's command gets: the `NAME=value` words ahead of its srun.
+    (env,) = [line.split(" srun ")[0] for line in script.splitlines() if line.startswith("env ") and " srun " in line]
+    for name in [name for name in os.environ if name.startswith("GYM_POOL_")]:
+        monkeypatch.delenv(name)
+    for word in shlex.split(env)[1:]:
+        monkeypatch.setenv(*word.split("=", 1))
+    # The policy server resolves its base_url at start: an unset host variable fails the job there.
+    named = OmegaConf.create({"urls": [overrides["policy_base_url"], overrides[base_url]]})
+    resolved = OmegaConf.to_container(named, resolve=True)
+    assert all("${" not in url for urls in resolved["urls"] for url in urls)
 
 
 def test_without_a_cpu_partition_the_verdict_names_the_judge_partition_not_a_fresh_submit(
