@@ -619,6 +619,13 @@ COMMIT = "b" * 40
             f"source; the pin was kept (--no-auto-repin): recover with --repin {COMMIT} --repin-reason TEXT to move it",
             f"gym eval resubmit GYM_JOB_ID BENCHMARK --recover --judge-partition cpu --repin {COMMIT} --repin-reason TEXT",
         ),
+        pytest.param(
+            f"the saved job.sh cannot be queued by this launcher: incompatible job script; recover with "
+            f"--repin {COMMIT} --repin-reason TEXT to render job.sh again with this launcher and keep the spent "
+            "budgets, or submit a new run",
+            f"gym eval resubmit GYM_JOB_ID BENCHMARK --recover --judge-partition cpu --repin {COMMIT} --repin-reason TEXT",
+            id="incompatible-saved-job-script",
+        ),
     ],
 )
 def test_a_stop_that_needs_the_launchers_revision_names_the_repin_not_a_fresh_submit(reason, command):
