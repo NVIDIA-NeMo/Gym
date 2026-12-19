@@ -2,9 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Task fields shared by dataset validation and the runtime verifier."""
 
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+
+HexColor = Annotated[str, Field(pattern=r"^#[0-9a-fA-F]{6}$")]
 
 
 class TaskData(BaseModel):
@@ -20,7 +23,7 @@ class TaskData(BaseModel):
     view_mode: Literal["axis", "diagonal"] = Field(
         default="axis", json_schema_extra={"legacy_location": "verifier_metadata"}
     )
-    foreground_color: Literal["blue", "green", "teal", "steel_blue", "violet", "amber"] | None = Field(
+    foreground_color: Literal["blue", "green", "teal", "steel_blue", "violet", "amber"] | HexColor | None = Field(
         default=None, json_schema_extra={"legacy_location": "verifier_metadata"}
     )
     input_augmentation_seed: int | None = Field(

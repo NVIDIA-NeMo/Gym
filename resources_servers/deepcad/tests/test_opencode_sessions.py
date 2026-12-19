@@ -150,6 +150,52 @@ def test_seed_lends_targets_and_settings_only_and_is_idempotent(runtime):
     assert runtime.lending.lend.await_count == 1
 
 
+@pytest.mark.parametrize("saved_targets", [None, ["/dataset/target.png"]])
+def test_seed_uses_materialized_images_from_response_params(runtime, saved_targets):
+    body = seed().model_dump(mode="json")
+    if saved_targets is None:
+        del body["task_data"]["target_images"]
+    else:
+        body["task_data"]["target_images"] = saved_targets
+    image = Image.new("RGB", (3, 5), (150, 180, 212))
+    stream = io.BytesIO()
+    image.save(stream, format="PNG")
+    body["responses_create_params"] = {
+        "input": [
+            {"role": "system", "content": "Reconstruct the target"},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "Use the target image"},
+                    {
+                        "type": "input_image",
+                        "image_url": "data:image/png;base64," + base64.b64encode(stream.getvalue()).decode(),
+                    },
+                ],
+            },
+        ]
+    }
+    result = runtime.client.post("/seed_session", json=body)
+    assert result.status_code == 200, result.text
+    with Image.open(io.BytesIO(runtime.files["cad-session"]["/workspace/target-0.png"])) as target:
+        assert target.size == (3, 5)
+        assert target.getpixel((0, 0)) == (150, 180, 212)
+    assert set(runtime.files["cad-session"]) == {"/workspace/target-0.png", "/workspace/.cad/settings.json"}
+
+
+@pytest.mark.parametrize(
+    "content", ["Read /workspace/target-0.png", [{"type": "input_text", "text": "Read the target"}]]
+)
+def test_text_only_response_params_keep_explicit_target_images(runtime, content):
+    body = seed().model_dump(mode="json")
+    body["responses_create_params"] = {"input": [{"role": "user", "content": content}]}
+    result = runtime.client.post("/seed_session", json=body)
+    assert result.status_code == 200, result.text
+    with Image.open(io.BytesIO(runtime.files["cad-session"]["/workspace/target-0.png"])) as target:
+        assert target.size == (8, 8)
+        assert target.getpixel((0, 0)) == (255, 255, 255)
+
+
 def test_final_file_is_authoritative_and_workspace_stops_before_grading(runtime):
     start(runtime)
 
@@ -196,17 +242,26 @@ def test_missing_file_never_uses_prose_or_caller_final_code(runtime, stdout):
 
 
 @pytest.mark.parametrize("status", ["incomplete", "failed"])
-def test_incomplete_agent_is_unmasked_zero_without_collecting_file(runtime, status):
+def test_terminated_agent_grades_final_saved_file(runtime, status):
     start(runtime)
     workspace = runtime.workspaces["cad-session"]
-    result = runtime.client.post("/verify", json=verify_body(status))
+    body = verify_body(status)
+    if status == "incomplete":
+        body["response"]["incomplete_details"] = {"reason": "max_output_tokens"}
+    result = runtime.client.post("/verify", json=body)
     assert result.status_code == 200, result.text
-    assert result.json()["reward"] == 0 and result.json()["mask_sample"] is False
-    assert result.json()["failure_kind"] == "deepcad:agent_incomplete"
-    workspace.download.assert_not_awaited()
+    assert result.json()["reward"] == 0.75 and result.json()["mask_sample"] is False
+    assert result.json()["final_file_status"] == "collected"
+    assert runtime.evaluate.await_args.args[0] == CODE
+    workspace.download.assert_awaited_once()
+    assert not runtime.workspaces
 
 
-@pytest.mark.parametrize("source", [b"\xff", b"x" * 65537])
+@pytest.mark.parametrize(
+    "source",
+    [b"\xff", b"x" * 65537, b"result =", b"```python\nresult = 1\n```"],
+    ids=["invalid-utf8", "oversized", "invalid-syntax", "markdown-fence"],
+)
 def test_invalid_final_source_is_zero(runtime, source):
     start(runtime)
     runtime.workspaces["cad-session"].source = source
@@ -216,10 +271,11 @@ def test_invalid_final_source_is_zero(runtime, source):
     runtime.evaluate.assert_not_awaited()
 
 
-def test_provider_collection_failure_is_masked_and_released(runtime):
+@pytest.mark.parametrize("status", ["completed", "incomplete"])
+def test_provider_collection_failure_is_masked_and_released(runtime, status):
     start(runtime)
     runtime.workspaces["cad-session"].exec.return_value.error_type = "timeout"
-    result = runtime.client.post("/verify", json=verify_body())
+    result = runtime.client.post("/verify", json=verify_body(status))
     assert result.status_code == 200, result.text
     assert result.json()["mask_sample"] is True
     assert result.json()["failure_kind"] == "verifier_error"
@@ -227,16 +283,17 @@ def test_provider_collection_failure_is_masked_and_released(runtime):
     runtime.evaluate.assert_not_awaited()
 
 
-def test_verify_retry_uses_frozen_source_after_workspace_is_gone(runtime):
+@pytest.mark.parametrize("status", ["completed", "incomplete"])
+def test_verify_retry_uses_frozen_source_after_workspace_is_gone(runtime, status):
     start(runtime)
     workspace = runtime.workspaces["cad-session"]
     runtime.evaluate.side_effect = [
         {"reward": 0, "mask_sample": True, "failure_kind": "deepcad:infrastructure"},
         {"reward": 0.75},
     ]
-    assert runtime.client.post("/verify", json=verify_body()).json()["mask_sample"]
+    assert runtime.client.post("/verify", json=verify_body(status)).json()["mask_sample"]
     workspace.source = b"changed after collection"
-    retried = runtime.client.post("/verify", json=verify_body())
+    retried = runtime.client.post("/verify", json=verify_body(status))
     assert retried.status_code == 200, retried.text
     assert retried.json()["reward"] == 0.75
     assert all(call.args[0] == CODE for call in runtime.evaluate.await_args_list)
