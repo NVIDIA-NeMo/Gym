@@ -1581,6 +1581,7 @@ class TestAgentStage:
             ('{"failure_kind":"model_transport_error"}', False, None),
             ('{"failure_kind":"model_request_rejected"}', True, "model_request_rejected"),
             ('{"failure_kind":"model_request_error","status_code":503}', False, None),
+            ('{"failure_kind":"model_context_limit"}', True, None),
             ("{", True, None),
         ],
         ids=[
@@ -1588,6 +1589,7 @@ class TestAgentStage:
             "transport-retried",
             "rejected-request-failed",
             "server-error-retried",
+            "context-limit-failed",
             "malformed-failed",
         ],
     )
