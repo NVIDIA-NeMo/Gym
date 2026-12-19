@@ -13,10 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import base64
 import json
+import re
 import subprocess
 
 import pytest
+import yaml
 
 from nemo_gym.orchestration.api import SubmitConfig
 from nemo_gym.orchestration.executors.kubernetes import KubernetesExecutor
@@ -524,6 +527,34 @@ def test_initial_manifest_and_local_record_share_observed_environment(tmp_path, 
     assert record.environment.telemetry.enabled is False
     assert "test-private-value" not in observed[0].dumps()
     assert "WORKER_LOCAL" not in record.environment.model_dump_json()
+
+
+def test_job_startup_command_records_host_env_as_references_not_values(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("SOURCE_KEY", "test-distinct-secret-value-1")
+    raw = _submit_config(tmp_path, ["bench_a"]).model_dump(mode="json")
+    raw["driver"]["env"] = {"API_KEY": "host:SOURCE_KEY", "MODE": "lit:fast"}
+    config = SubmitConfig.model_validate(raw)
+    fake = _FakeKubectl([(0, "created", "")])
+    _install(monkeypatch, fake)
+
+    KubernetesExecutor().run(config)
+
+    job = yaml.safe_load(fake.calls[0][1])
+    driver = job["spec"]["template"]["spec"]["containers"][0]
+    # The job itself still receives the resolved value.
+    environment = {entry["name"]: entry["value"] for entry in driver.pop("env")}
+    assert environment["API_KEY"] == "test-distinct-secret-value-1"
+    assert environment["MODE"] == "fast"
+    # Nothing else in the manifest (metadata, labels, startup command) holds it ...
+    assert "test-distinct-secret-value-1" not in yaml.safe_dump(job)
+    # ... including the config files embedded in the startup command as base64.
+    embedded = "".join(
+        base64.b64decode(blob).decode(errors="replace")
+        for blob in re.findall(r"printf '%s' '([A-Za-z0-9+/=]+)' \| base64 -d", driver["command"][-1])
+    )
+    assert "test-distinct-secret-value-1" not in embedded
+    assert "host:SOURCE_KEY" in embedded
 
 
 def test_a_submitted_kubernetes_run_leaves_a_laptop_setting_to_its_run_block(tmp_path):
