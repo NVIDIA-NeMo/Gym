@@ -1,0 +1,57 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: newton_bench
+version: 0.1.0
+experimental: true
+kind: environment
+integration_profile: custom-gym-verifier
+domain: math
+description: Scientific law discovery. The model runs simulated experiments through
+  tools and submits a law; the reward adds +0.3 or -0.3 for an LLM judge's symbolic-equivalence
+  verdict and up to 0.7 for the law's fit to the data. Trains on generated NewtonBench
+  tasks across 12 physics domains.
+modality:
+- text
+licensing: Apache-2.0
+authors:
+- NVIDIA NeMo Gym contributors
+maintainers:
+- Kelvin0110
+capabilities:
+- reasoning
+- reasoning/inductive_reasoning
+- reasoning/quantitative_reasoning
+- tool_and_computer_use
+- tool_and_computer_use/tool_calling
+- tool_and_computer_use/multi_step_tool_use
+- tool_and_computer_use/env_feedback_interpretation
+- planning_and_autonomy
+- planning_and_autonomy/strategy_and_search
+- knowledge
+- knowledge/expert_knowledge
+domains:
+- physics
+- mathematics
+requirements:
+  gpu: false
+  network: allowlist
+reward:
+  range:
+  - -1.0
+  - 1.0
+  higher_is_better: true
+determinism: stochastic
+prompt_source: prepared
+resources_server: newton_bench
+agent_server: simple_agent
+datasets:
+- name: train
+  type: train
+  jsonl_fpath: resources_servers/newton_bench/data/train.jsonl
+  num_repeats: 1
+- name: example
+  type: example
+  jsonl_fpath: resources_servers/newton_bench/data/example.jsonl
+  num_repeats: 1
+model_server: policy_model
+lifecycle: active

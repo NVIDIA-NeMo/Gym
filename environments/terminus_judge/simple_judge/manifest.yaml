@@ -1,0 +1,57 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: terminus_judge/simple_judge
+version: 0.1.0
+experimental: true
+kind: environment
+integration_profile: custom-gym-verifier
+domain: agent
+description: Terminal-agent next-step prediction, scored by string similarity and
+  the policy model as judge. The model writes the next shell keystrokes as Terminus
+  JSON and earns 1 when they match the reference at string similarity of at least
+  0.9, or when the policy model itself, judging twice with the answers swapped and
+  the simple prompt, rules them equivalent both times.
+modality:
+- text
+licensing: unknown
+authors:
+- NVIDIA NeMo Gym contributors
+maintainers:
+- kbhardwaj-nvidia
+capabilities:
+- tool_and_computer_use
+- tool_and_computer_use/terminal_and_cli_use
+- tool_and_computer_use/env_feedback_interpretation
+- instruction_and_format_following
+- instruction_and_format_following/structured_output
+- planning_and_autonomy
+- planning_and_autonomy/task_planning
+domains:
+- computer_science
+requirements:
+  gpu: false
+  network: no-network
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: stochastic
+prompt_source: prepared
+resources_server: terminus_judge
+agent_server: simple_agent
+datasets:
+- name: train
+  type: train
+  jsonl_fpath: resources_servers/terminus_judge/data/train.jsonl
+  num_repeats: 1
+- name: validation
+  type: validation
+  jsonl_fpath: resources_servers/terminus_judge/data/validation.jsonl
+  num_repeats: 1
+- name: example
+  type: example
+  jsonl_fpath: resources_servers/terminus_judge/data/example.jsonl
+  num_repeats: 1
+model_server: policy_model
+lifecycle: active
