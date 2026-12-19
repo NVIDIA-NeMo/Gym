@@ -18,6 +18,8 @@ dependencies = [
     # The scorers of individual benchmarks import the libraries below, not the generic evaluator. They are listed
     # here so that one lock file serves every benchmark that declares this server.
     "jieba==0.42.1",
+    "pythainlp==5.4.0",
+    "sentencepiece",
     "contractions",
     "editdistance",
     "regex",
