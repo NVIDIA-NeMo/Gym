@@ -355,6 +355,13 @@ def _published(path: Path) -> Iterator[TextIO]:
         partial.unlink(missing_ok=True)
 
 
+def results_folder(target: str, settings: dict[str, Any]) -> Path:
+    """The folder ``prepare_target`` writes to for ``target``: one per task and task arguments under the
+    ``output_root`` setting. Nothing is created; raises ``InspectTargetError`` for a reference that does not parse."""
+    taskset = parse_ref(target).taskset(dict(settings.get("task_args") or {}))
+    return (Path(settings.get("output_root") or DEFAULT_OUTPUT_ROOT) / _folder_name(taskset)).resolve()
+
+
 def prepare_target(
     target: str,
     settings: dict[str, Any],
@@ -378,9 +385,7 @@ def prepare_target(
     """
     ref = parse_ref(target)
     task_args = dict(settings.get("task_args") or {})
-    output_dir = (
-        output_dir or Path(settings.get("output_root") or DEFAULT_OUTPUT_ROOT) / _folder_name(ref.taskset(task_args))
-    ).resolve()
+    output_dir = output_dir or results_folder(target, settings)
     output_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="prepare-", dir=output_dir) as private:
         return _prepare(
