@@ -16,8 +16,23 @@ from functools import cache
 
 from automationbench.domains import DEFAULT_DOMAINS, get_combined_dataset
 from automationbench.rubric import partial_credit, task_completed_correctly
+from automationbench.rubric.assertions import support_apps
 from automationbench.rubric.registry import AssertionRegistry
 from automationbench.runner import AutomationBenchEnv as UpstreamAutomationBenchEnv
+
+
+def _has_tag(obj: object, tag: str) -> bool:
+    """Whether ``obj`` carries ``tag``, ignoring case; a stored tag that is not a string never matches.
+
+    The simulators store a tag the model sent as an object (``{"tag": {"name": ...}}``) as is, and upstream's check
+    calls ``.lower()`` on it, so every reward function raised and the rollout was masked instead of graded.
+    """
+    return any(isinstance(t, str) and t.lower() == tag.lower() for t in getattr(obj, "tags", None) or [])
+
+
+# The support-app tag assertions (HelpCrunch, Zendesk, Freshdesk, Intercom contacts and others) look this name up
+# in support_apps when they run.
+support_apps._has_tag = _has_tag
 
 
 class AutomationBenchEnv(UpstreamAutomationBenchEnv):
