@@ -7,7 +7,7 @@ version = "0.0.0"
 requires-python = ">=3.13.14"
 dependencies = [
     "nemo-gym[dev]",
-    "gym-v[games,spatial,reasoning-gym] @ git+https://github.com/rohitrango/gym-v.git@7ccf14ecb5241f37372dd530accf77f7e7ef5fc6",
+    "gym-v[games,spatial,reasoning-gym] @ git+https://github.com/aroshanghias-nvd/gym-v.git@f2a76781774a8fb44c7940d76e234277e67867fc",
     "pillow>=11,<13",
     "pytest>=8",
 ]
@@ -35,6 +35,7 @@ override-dependencies = [
     "pathspec; sys_platform == 'never'",
 ]
 exclude-dependencies = [
+    "orjson",
     "fasttext-wheel",
     "alembic",
     "blinker",

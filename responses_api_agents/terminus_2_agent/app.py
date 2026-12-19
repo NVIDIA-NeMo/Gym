@@ -33,7 +33,7 @@ from uuid import uuid4
 from fastapi import HTTPException, Request
 from harbor.models.agent.context import AgentContext
 from openai.types.responses import ResponseError
-from pydantic import ConfigDict, Field, field_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
 
 from nemo_gym.agents import (
     AGENT_TIMEOUT_METADATA_KEY,
@@ -46,10 +46,12 @@ from nemo_gym.agents import (
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     Body,
+    ModelSidecarConfig,
     SandboxSession,
     SimpleResponsesAPIAgent,
     assert_model_url_reachable_from_sandbox,
     resolve_agent_timeout,
+    start_model_sidecar,
 )
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
 from nemo_gym.core import (
@@ -180,6 +182,17 @@ class Terminus2AgentConfig(BaseResponsesAPIAgentConfig):
     sandbox_config: dict[str, Any] = Field(default_factory=dict)
     sandbox_install_timeout_seconds: float = Field(default=900, gt=0, allow_inf_nan=False)
     session_close_timeout_seconds: float = Field(default=30, gt=0, allow_inf_nan=False)
+    # Serves the model on the task sandbox's loopback for a sandbox with no route to the Model Server.
+    model_sidecar: ModelSidecarConfig | None = None
+
+    @model_validator(mode="after")
+    def _validate_model_sidecar(self) -> "Terminus2AgentConfig":
+        if self.model_sidecar is not None:
+            if self.model_server.name != "policy_model":
+                raise ValueError("model_sidecar requires the policy_model VLLM model server")
+            if self.model_sidecar.max_lifetime_s < self.timeout + self.session_close_timeout_seconds:
+                raise ValueError("model_sidecar.max_lifetime_s must cover the run and the session close")
+        return self
 
     @field_validator("reasoning_effort", "max_thinking_tokens")
     @classmethod
@@ -447,6 +460,12 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
                 "Terminus 2 runs only its terminal; required tool grants it cannot use: " + ", ".join(sorted(required))
             )
         owns_sandbox = body.sandbox_access is None
+        if self.config.model_sidecar is not None:
+            if owns_sandbox:
+                raise AgentSeedRejectedError("Terminus 2 model_sidecar requires a borrowed task sandbox")
+            if self._token_id_capture_configured():
+                # The training tokens would stay in the sidecar, where the framework cannot collect them.
+                raise AgentSeedRejectedError("Terminus 2 model_sidecar cannot export training-token capture")
         if owns_sandbox:
             if self.config.sandbox_provider is None:
                 raise AgentSeedRejectedError(
@@ -466,12 +485,13 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
         global_config = get_global_config_dict()
         try:
             provider_config = resolve_provider_config(provider_ref, global_config)
-            # The runner inside the sandbox calls the Model Server itself, so a loopback URL (the default
-            # without use_absolute_ip) would make every model call fail.
-            assert_model_url_reachable_from_sandbox(
-                self.resolve_model_base_url(self.config.model_server.name, body.episode_id.capture_key),
-                provider_name=next(iter(provider_config), None),
-            )
+            if self.config.model_sidecar is None:
+                # The runner inside the sandbox calls the Model Server itself, so a loopback URL (the default
+                # without use_absolute_ip) would make every model call fail.
+                assert_model_url_reachable_from_sandbox(
+                    self.resolve_model_base_url(self.config.model_server.name, body.episode_id.capture_key),
+                    provider_name=next(iter(provider_config), None),
+                )
             spec = None
             if owns_sandbox:
                 sandbox_config = self.config.sandbox_config.copy()
@@ -530,6 +550,14 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
         )
         try:
             await state.install_runtime(install_timeout=self.config.sandbox_install_timeout_seconds)
+            if self.config.model_sidecar is not None:
+                state.session.model_sidecar = await start_model_sidecar(
+                    sandbox,
+                    global_config,
+                    self.config.model_sidecar,
+                    rollout_id=body.episode_id.capture_key,
+                    on_launch=state.session.hold_model_sidecar,
+                )
         except BaseException as error:
             try:
                 await state.close(self.config.session_close_timeout_seconds)
@@ -560,10 +588,14 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
         if observations is None and isinstance(state.session.artifacts, dict):
             # Cancellation can bypass response conversion; the runner's result was still captured.
             observations = self._observations(state, state.session.artifacts)
+        observations = observations or AgentObservationBundle(
+            source="terminus2", gaps=[ObservationGap(code="observation_capture_failed")]
+        )
+        if (gap := state.session.model_sidecar_gap()) is not None:
+            observations = observations.model_copy(deep=True)
+            observations.gaps.append(gap)
         return AgentCloseSessionResponse(
-            agent_session_id=state.request.agent_session_id,
-            agent_observations=observations
-            or AgentObservationBundle(source="terminus2", gaps=[ObservationGap(code="observation_capture_failed")]),
+            agent_session_id=state.request.agent_session_id, agent_observations=observations
         )
 
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
@@ -723,13 +755,18 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
     ) -> NeMoGymResponse:
         """Run a prepared request (see ``_prepare_request``) in the session's sandbox."""
         invocation_id = state.invocation_id = f"terminus2_{uuid4().hex}"
+        model_base_url = self.resolve_model_base_url(
+            self.config.model_server.name, state.request.episode_id.capture_key
+        )
+        if (sidecar := state.session.model_sidecar) is not None:
+            # The URL of the host's model server with this activation's segments, pointed at the sidecar.
+            model_base_url = sidecar.local_url(model_base_url)
         payload = {
             "instruction": instruction,
             "model": self._model_name(body),
-            # The sandbox reaches the Model Server directly; the rollout prefix keeps its calls correlated.
-            "model_base_url": self.resolve_model_base_url(
-                self.config.model_server.name, state.request.episode_id.capture_key
-            ),
+            # The sandbox reaches the Model Server directly, or through its model sidecar; the rollout prefix keeps
+            # its calls correlated.
+            "model_base_url": model_base_url,
             "chat_params": chat_params,
             "invocation_id": invocation_id,
             "model_timeout_sec": self.config.model_timeout_sec,

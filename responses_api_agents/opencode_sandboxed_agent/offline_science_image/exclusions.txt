@@ -1,0 +1,2 @@
+# Existing orjson imports are served by meteorjson-orjson.
+orjson

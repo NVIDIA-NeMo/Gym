@@ -119,7 +119,7 @@ def test_build_and_test_checkouts_share_resolved_revision():
             if step.get("uses", "").startswith("actions/checkout@"):
                 expected = "${{ steps.revision.outputs.sha }}" if name == "classify_changes" else shared
                 assert step["with"]["ref"] == expected, name
-        if job.get("uses", "").startswith("./.github/workflows/"):
+        if job.get("uses", "").startswith("$/.github/workflows/"):
             assert "classify_changes" in job["needs"]
             assert job["with"]["checkout-ref"] == shared
             workflow = _workflow(job["uses"].split("/")[-1])

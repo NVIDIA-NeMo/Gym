@@ -36,6 +36,7 @@ override-dependencies = [
     "transformers>=5.17.0,<6",
 ]
 exclude-dependencies = [
+    "orjson",
     "agp-client",
     "fasttext-wheel",
     "alembic",

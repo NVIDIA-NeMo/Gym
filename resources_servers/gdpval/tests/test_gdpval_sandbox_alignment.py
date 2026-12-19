@@ -67,12 +67,9 @@ def test_dockerfile_installs_the_pinned_manifest_rather_than_loose_names():
     assert re.search(r"^FROM debian:trixie\b", text, re.MULTILINE), "base image must match the trixie-pinned closure"
     # Debian's interpreter, not the docker python image's later patch release.
     assert re.search(r"^\s+python3\.13 \\$", text, re.MULTILINE), "the Debian interpreter must be installed explicitly"
-    assert re.search(r"^\$PIP uv==0\.11\.29$", text, re.MULTILINE), "the resolver must be pinned"
-    install = (
-        "uv --no-config pip install --system --break-system-packages --reinstall \\\n"
-        '    --overrides /opt/gdpval/python_overrides.txt -r "$EFFECTIVE"'
+    assert re.search(r'^\$PIP --no-deps -r "\$EFFECTIVE"$', text, re.MULTILINE), (
+        "pins must be installed from the effective manifest without reinstalling excluded dependencies"
     )
-    assert install in text, "pins must be installed from the effective manifest with the Pillow override"
     assert "COPY gdpval_python_overrides.txt /opt/gdpval/python_overrides.txt" in text
     assert (_CONTAINERS / "gdpval_python_overrides.txt").is_file()
     for manifest in (_PY_MANIFEST, _APT_MANIFEST):

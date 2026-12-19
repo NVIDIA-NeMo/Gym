@@ -59,26 +59,33 @@ from nemo_gym.agents import (
     CleanupReceipt,
     LaunchFinished,
     LaunchStopped,
+    ModelSidecarConfig,
     NotResumable,
     RestoredLaunch,
+    RolloutStopRequest,
+    RolloutStopResponse,
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
     abandon_launch,
     check_restored,
+    check_sandbox_access_env,
     exec_idempotent,
     is_harness_termination_failure,
     observe_sandbox_oom,
     resolve_agent_timeout,
     restrict_sandbox_network,
     run_with_checkpoint_pauses,
+    start_model_sidecar,
     stop_and_confirm_cleanup,
     verification_failure_fields,
 )
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
 from nemo_gym.core import (
     AGENT_ROUTE_FAILED,
+    AGENT_TIMEOUT,
     MODEL_CONTEXT_LIMIT,
+    MODEL_OUTPUT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
     EpisodeId,
@@ -95,6 +102,7 @@ from nemo_gym.core import (
     NeMoGymResponseUsage,
     NgFailureEvent,
     UnsupportedContentError,
+    current_model_call_reasoning_effort,
     split_text_and_media,
 )
 from nemo_gym.models import chat_stream_error_status
@@ -127,6 +135,7 @@ from responses_api_agents.opencode_agent.artifacts import (
     parse_opencode_session,
 )
 from responses_api_agents.opencode_agent.continuation import (
+    CONTEXT_OVERFLOW_ERROR,
     OpenCodeRunOutcome,
     classify_opencode_run,
     opencode_error_event_error,
@@ -147,6 +156,7 @@ from responses_api_agents.opencode_agent.pinned import (
     check_package,
 )
 from responses_api_agents.opencode_agent.reprompt import RepromptDecision, reprompt_decision
+from responses_api_agents.opencode_agent.ripgrep import UnsupportedRipgrepPlatform, host_ripgrep
 from responses_api_agents.opencode_agent.runtime import (
     ASSISTANT_MESSAGE_PLUGIN_FILE,
     ASSISTANT_MESSAGE_PLUGIN_SOURCE,
@@ -166,6 +176,7 @@ from responses_api_agents.opencode_agent.runtime import (
     published_release_digests,
 )
 from responses_api_agents.opencode_agent.sandbox import (
+    EMPTY_EXPORT,
     MODEL_RELAY_SCRIPT,
     RELAY_STATUS_FILE,
     OpenCodeSandboxSession,
@@ -198,10 +209,11 @@ _RESTORED_CHECK_ATTEMPTS = 3
 _RESTORED_CHECK_RETRY_DELAY_S = 2.0
 # A relaunch needs at least this much of the activation's budget; with less, the stopped launch is the last.
 _MIN_RELAUNCH_BUDGET_S = 1.0
-_CONTEXT_OVERFLOW_ERROR = "ContextOverflowError"
 _ABORTED_MESSAGE_ERROR = "MessageAbortedError"
 # Sandbox-session plugin that drops max_tokens from the session provider's requests.
 _REMAINING_CONTEXT_PLUGIN = "remaining_context.mjs"
+# Sandbox-session plugin that keeps the first date OpenCode renders into its system prompt.
+_CACHED_DATE_PLUGIN = "cached_date.mjs"
 # A lost connection in an error OpenCode could not classify itself.
 _CONNECTION_ERROR = re.compile(
     r"ECONNREFUSED|ECONNRESET|ETIMEDOUT|EPIPE|fetch failed|socket hang up|other side closed|"
@@ -449,6 +461,12 @@ def _is_sandbox_path(path: object) -> bool:
 # Exit status of the plugin check and the pinned-file steps when an owner-supplied input is unusable (a missing plugin
 # file, pinned bytes failing their SHA-256 or health check): a retry cannot succeed.
 _INPUT_REJECTED = REJECTED
+# Exit status of _PROBE_RIPGREP when the task PATH has no rg that answers --version; it then prints `uname -m`.
+_RIPGREP_MISSING = 10
+_PROBE_RIPGREP = f"""if command -v rg >/dev/null 2>&1 && rg --version >/dev/null 2>&1 </dev/null; then exit 0; fi
+uname -m
+exit {_RIPGREP_MISSING}
+"""
 # Prints each owner-staged plugin path ("$@") that is not a regular file and exits _INPUT_REJECTED if any.
 _CHECK_PLUGIN_FILES = f"""missing=
 for path in "$@"; do
@@ -483,6 +501,9 @@ _OPENCODE_ISOLATION = {
     "OPENCODE_DISABLE_AUTOUPDATE": "true",
     "OPENCODE_DISABLE_MODELS_FETCH": "true",
 }
+# A seed's SandboxAccess.env may hold no name that begins with one of these: such a variable could redirect
+# OpenCode's configuration or model calls.
+_RESERVED_ENV_PREFIXES = ("OPENCODE_", "OPENAI_")
 
 
 def _private_directories(root: str) -> dict[str, str]:
@@ -535,7 +556,10 @@ PLUGIN_DEPENDENCY_PACKAGES = Path(__file__).with_name("plugin_dependencies")
 
 @dataclass(frozen=True)
 class _StoppedLaunch:
-    """What a launch a checkpoint stopped left on its session, for the reply when it cannot be relaunched in time."""
+    """What a launch a checkpoint stopped left on its session, for the reply when it is not relaunched.
+
+    It is not when a rollout stop arrives, or the budget runs out, before its relaunch has started its harness.
+    """
 
     receipt: CleanupReceipt
     artifacts: str | None
@@ -567,6 +591,27 @@ class _StoppedLaunch:
             when,
             state.launch_count,
         )
+        self._put_back(state)
+
+    async def report_stop(
+        self, state: "OpenCodeSandboxSession", stop: RolloutStopRequest, when: str, *, timeout: float
+    ) -> None:
+        """Put the stopped launch's output back as the reply to the rollout stop ``stop``, as at its time limit.
+
+        The sandbox session holds the stop for the reply and the close (``OpenCodeSandboxSession.keep_rollout_stop``).
+        """
+        LOG.warning(
+            "OpenCode session %s was stopped (POST /rollouts/{rollout_id}/stop) %s, after launch %d was stopped; "
+            "reporting that launch's output as at its time limit",
+            state.request.agent_session_id,
+            when,
+            state.launch_count,
+        )
+        await state.keep_rollout_stop(stop, timeout=timeout)
+        self._put_back(state)
+
+    def _put_back(self, state: "OpenCodeSandboxSession") -> None:
+        """Put the stopped launch's output back, under a receipt that says the harness ran out of time."""
         state.session.cleanup = {**self.receipt, "timed_out": True}
         state.session.artifacts = self.artifacts
         for name, value in self.state.items():
@@ -620,6 +665,10 @@ async def _slot(semaphore: asyncio.Semaphore, *, deadline: float | None) -> Asyn
 
 class _ActivationDeadlineExpired(Exception):
     """The immutable activation window elapsed before process launch."""
+
+
+# An event loop with millisecond timers can raise a deadline's timeout about a millisecond before the deadline.
+_DEADLINE_SEEN_EARLY_SECONDS = 0.01
 
 
 def _dump_with_serialized_member(value: dict[str, Any], member: str, serialized: str) -> str:
@@ -845,6 +894,7 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     gzip_requests_enabled: bool = False
     resources_server: ResourcesServerRef | None = None
     model_server: Optional[ModelServerRef] = None
+    model_sidecar: ModelSidecarConfig | None = None
     concurrency: int = 8
     command: str = "opencode"
     model: str = "openai/gpt-4o-mini"
@@ -917,6 +967,11 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     # Sandbox sessions only. Without a pinned rg or one on the task PATH, setup fails; true lets OpenCode download
     # ripgrep on demand instead, which works only where the sandbox can reach GitHub.
     sandbox_ripgrep_download: bool = False
+    # Sandbox sessions only. Without a pinned rg, setup first runs `rg --version` on the task PATH and keeps a working
+    # rg. Otherwise the agent server downloads ripgrep 15.1.0 on its own host, checks it against the release's pinned
+    # SHA-256, and uploads it into the session's private cache, so a sandbox without network still gets one. False
+    # leaves a missing rg to the installer's package install (or to sandbox_ripgrep_download, which also turns this off).
+    sandbox_ripgrep_upload: bool = True
     sandbox_plugin_dependencies_path: str | None = None
     sandbox_plugin_dependencies_sha256: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{64}$")
     # Sandbox sessions only. Instead of that archive, an absolute sandbox folder holding the npm tarballs of the
@@ -949,6 +1004,16 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     session_project_config: bool = False
 
     @model_validator(mode="after")
+    def _validate_model_sidecar(self) -> Self:
+        if self.model_sidecar is not None and (self.model_server is None or self.model_server.name != "policy_model"):
+            raise ValueError("model_sidecar requires the policy_model vLLM model server")
+        if self.model_sidecar is not None and (
+            self.model_sidecar.max_lifetime_s < self.timeout + self.session_close_timeout_seconds
+        ):
+            raise ValueError("model_sidecar.max_lifetime_s must cover the run and the session close")
+        return self
+
+    @model_validator(mode="after")
     def _validate_prompt_agent(self) -> Self:
         if self.system_prompt_mode == "replace" and any(
             arg == "--agent" or arg.startswith("--agent=") for arg in self.extra_args
@@ -962,11 +1027,16 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     # Sandbox sessions: sent as chat `reasoning_effort` on every request (the model's reasoningEffort
     # option), e.g. "max". None sends none.
     reasoning_effort: Optional[str] = None
-    # Sandbox sessions: the assistant-message field that replays each turn's reasoning to the model.
-    interleaved_reasoning_field: str = "reasoning_content"
+    # The assistant-message field in which OpenCode replays each turn's reasoning. None sets no field: by default
+    # (`separate_reasoning_in_chat_replies: false`), Gym's vllm_model serves reasoning inline in content, so OpenCode
+    # would replay that field empty.
+    interleaved_reasoning_field: str | None = "reasoning_content"
     # Sandbox sessions: "remaining_context" sends no max_tokens, so the endpoint chooses the output
     # budget from the context left; "fixed" caps every call at max_output_tokens.
     output_token_policy: Literal["fixed", "remaining_context"] = "fixed"
+    # Sandbox sessions: keep OpenCode's first rendered environment date for the session, including subagent calls.
+    # A date that changes at midnight near the start of the prompt invalidates the endpoint's whole cached prefix.
+    cache_prompt_date: bool = False
     # Sandbox sessions: declare context_window and max_output_tokens as the model's limits. False leaves
     # the model's size unknown to OpenCode, which then compacts only when the endpoint reports an overflow.
     declare_model_limits: bool = True
@@ -1043,7 +1113,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         accepts exit 0 too. A launch that ``reprompted`` a saved conversation ran ``reprompt_opencode.sh``, which
         exits 0 once the server answered.
         """
-        finishes = {_API_ERROR: None, _CONTEXT_OVERFLOW_ERROR: "error"}
+        finishes = {_API_ERROR: None, CONTEXT_OVERFLOW_ERROR: "error"}
         error = native_result.get("error") or {}
         name = error.get("name")
         if _model_request_status(error) is not None:
@@ -1054,7 +1124,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             and (
                 cleanup["return_code"] == 0
                 if reprompted
-                else cleanup["return_code"] == 1 or (cleanup["return_code"] == 0 and name == _CONTEXT_OVERFLOW_ERROR)
+                else cleanup["return_code"] == 1 or (cleanup["return_code"] == 0 and name == CONTEXT_OVERFLOW_ERROR)
             )
             and not cleanup["timed_out"]
             and not cleanup["error"]
@@ -1073,8 +1143,12 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         interrupted streams retryable without an HTTP status. Preserve that evidence;
         the Environment Server still decides whether to retry the episode.
         """
+        if native_result.get("timed_out"):
+            return AgentOutcome(failure_kind=AGENT_TIMEOUT)
+        if native_result.get("incomplete_reason") == "max_output_tokens":
+            return AgentOutcome(failure_kind=MODEL_OUTPUT_LIMIT)
         error = native_result.get("error") or {}
-        if error.get("name") == _CONTEXT_OVERFLOW_ERROR:
+        if error.get("name") == CONTEXT_OVERFLOW_ERROR:
             return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
         status = _model_request_status(error)
         if status is not None:
@@ -1087,6 +1161,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
     config: OpenCodeAgentConfig
     # Sandbox sessions run the CLI inside the task sandbox, which calls the model server from there.
     calls_model_from_sandbox: ClassVar[bool] = True
+    supports_row_reasoning_effort: ClassVar[bool] = True
     # A one-activation session in a sandbox the agent borrows pauses OpenCode in place at a checkpoint and resumes
     # its saved conversation after a crash. Sessions the agent cannot capture restart (``_seed_restarts``).
     checkpoint_mode: ClassVar[str] = "exported"
@@ -1104,6 +1179,11 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
     def _opencode2(self) -> bool:
         """Whether ``opencode_version`` selects OpenCode 2, whose interfaces the ``opencode2`` package covers."""
         return _is_opencode2(self.config.opencode_version)
+
+    def _check_row_reasoning_effort(self, effort: str | None) -> None:
+        super()._check_row_reasoning_effort(effort)
+        if effort is not None and self.config.model_server is None:
+            raise AgentSessionConflictError("OpenCode requires a Gym model_server for per-row reasoning_effort")
 
     async def _ensure_local_runtime(self) -> str | None:
         """Install the local runtime once; for OpenCode 2, return the pinned release binary to run."""
@@ -1181,7 +1261,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 {"baseURL": self._resolve_model_base_url(rollout_id), "apiKey": "EMPTY"}  # pragma: allowlist secret
             )
             model = nemo.setdefault("models", {}).get(self.config.model, {})
-            model.setdefault("interleaved", {"field": "reasoning_content"})
+            if self.config.interleaved_reasoning_field is not None:
+                model.setdefault("interleaved", {"field": self.config.interleaved_reasoning_field})
             self._deep_merge(
                 model,
                 {
@@ -1189,6 +1270,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                     "limit": {"context": self.config.context_window, "output": self.config.max_output_tokens},
                 },
             )
+            effort = current_model_call_reasoning_effort()
+            if effort and not self._opencode2:
+                model.setdefault("options", {})["reasoningEffort"] = effort
             nemo["models"] = {self.config.model: model}
         if self._model_call_capture_enabled() and not self._opencode2:
             apply_observability_patch(config)
@@ -1382,7 +1466,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         native_result = last_assistant_message(db_path)
         cleanup = {"return_code": return_code, "timed_out": False, "error": None}
         if self._reported_model_error(native_result, cleanup):
-            if native_result["error"]["name"] == _CONTEXT_OVERFLOW_ERROR:
+            if native_result["error"]["name"] == CONTEXT_OVERFLOW_ERROR:
                 return _LocalRunFailure("incomplete", "context_limit", None, native_result)
             return _LocalRunFailure(
                 "failed", "provider_error", _provider_error_message(native_result["error"]), native_result
@@ -1568,6 +1652,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             return response
         # Only genuinely unseeded calls reach local execution; invalid or closed
         # session markers are rejected above, never retried on the host.
+        if self.config.model_sidecar is not None:
+            raise AgentSeedRejectedError("OpenCode model_sidecar requires a borrowed task sandbox session")
         path_params = getattr(request, "path_params", None)
         rollout_id = path_params.get("rollout_id") if isinstance(path_params, Mapping) else None
         participant = self.checkpoint_participant
@@ -1591,11 +1677,13 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         # evidence outside one: their episodes start over after a crash. So does a session that continues an
         # imported conversation: a relaunch could not tell it from one that is not this task's. And so do OpenCode 2
         # sessions: the relaunch that resumes a saved conversation speaks OpenCode 1's server API and reads its store.
+        # A model sidecar's supervisor belongs to this attempt and is not exported with the harness state.
         return (
             body.sandbox_access is None
             or body.continuation is not None
             or self.config.session_import_path is not None
             or self._opencode2
+            or self.config.model_sidecar is not None
         )
 
     async def export_agent_sessions(
@@ -1696,6 +1784,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         checkpoint held: it is taken over in place when it can be, and otherwise ended before a relaunch.
         """
         assert isinstance(state, OpenCodeSandboxSession)
+        # The session's request becomes ``body`` after this hook, so the activation forwards the entries of ``body``.
+        check_sandbox_access_env(body.sandbox_access, harness="OpenCode", reserved_prefixes=_RESERVED_ENV_PREFIXES)
         if state.session is not None:
             return state
         access = body.sandbox_access
@@ -1950,6 +2040,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         if self.config.model_server is None:
             raise HTTPException(422, "OpenCode sandbox execution requires model_server")
         owns_sandbox = body.sandbox_access is None
+        if self.config.model_sidecar is not None and self._token_id_capture_configured():
+            raise AgentSeedRejectedError("OpenCode model_sidecar cannot export training-token capture")
+        if self.config.model_sidecar is not None and owns_sandbox:
+            raise AgentSeedRejectedError("OpenCode model_sidecar requires a borrowed task sandbox")
         if owns_sandbox:
             if not self.config.sandbox_provider:
                 raise HTTPException(422, "OpenCode requires sandbox_access or a configured sandbox_provider")
@@ -1963,6 +2057,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 raise AgentSeedRejectedError(
                     "OpenCode network_access applies only to a sandbox it creates, not a borrowed one"
                 )
+            check_sandbox_access_env(body.sandbox_access, harness="OpenCode", reserved_prefixes=_RESERVED_ENV_PREFIXES)
             workdir = body.sandbox_access.workdir
             provider_ref = body.sandbox_access.connection.provider_config_ref
         if not isinstance(workdir, str):
@@ -2028,6 +2123,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                     ("reasoning_effort", self.config.reasoning_effort is not None),
                     ("interleaved_reasoning_field", self.config.interleaved_reasoning_field != "reasoning_content"),
                     ("output_token_policy", self.config.output_token_policy != "fixed"),
+                    ("cache_prompt_date", self.config.cache_prompt_date),
                     ("declare_model_limits", not self.config.declare_model_limits),
                     ("argv_prompt_quoting", self.config.argv_prompt_quoting),
                 )
@@ -2083,7 +2179,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             raise AgentSeedRejectedError("OpenCode session_import_path must be an absolute, normalized sandbox path")
         ripgrep = self._pinned_file("ripgrep")
         plugin_dependencies = self._plugin_dependencies()
-        provider = create_provider(resolve_provider_config(provider_ref, get_global_config_dict()))
+        global_config = get_global_config_dict()
+        provider = create_provider(resolve_provider_config(provider_ref, global_config))
         if owns_sandbox:
             try:
                 spec = restrict_sandbox_network(
@@ -2203,6 +2300,14 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             )
             if self.config.session_import_path is not None:
                 await self._import_session(state)
+            if self.config.model_sidecar is not None:
+                state.session.model_sidecar = await start_model_sidecar(
+                    sandbox,
+                    global_config,
+                    self.config.model_sidecar,
+                    rollout_id=body.episode_id.capture_key,
+                    on_launch=state.session.hold_model_sidecar,
+                )
         except BaseException as error:
             try:
                 if prepared_directory or owns_sandbox:
@@ -2252,6 +2357,30 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             (digest, path) for digest, path in (line.split(maxsplit=1) for line in listing.read_text().splitlines())
         )
         return _PluginPackages(packages=packages, sandbox_dir=folder, manifests=manifests)
+
+    async def _upload_host_ripgrep(self, sandbox: AsyncSandbox, directory: str) -> _PinnedFile | None:
+        """Keep a working ``rg`` on the task PATH (None); otherwise upload the agent server's pinned ripgrep.
+
+        The upload lands in the session directory and is staged like a pinned rg, so the sandbox checks its SHA-256
+        and ``--version`` before OpenCode uses it.
+        """
+        prefix = ":".join(self.config.sandbox_path_prefix)
+        command = (f'PATH={quote(prefix)}:"$PATH"\n' if prefix else "") + _PROBE_RIPGREP
+        result = await sandbox.exec(command, cwd="/", timeout_s=60)
+        if result.return_code != _RIPGREP_MISSING or result.error_type is not None:
+            self._check_sandbox_setup(command, result)
+            return None
+        machine = (result.stdout or "").strip()
+        try:
+            local, digest = await host_ripgrep(machine)
+        except UnsupportedRipgrepPlatform as error:
+            raise AgentSeedRejectedError(
+                f"{error}; preinstall rg in the task image or pin one with sandbox_ripgrep_path and "
+                "sandbox_ripgrep_sha256"
+            ) from error
+        upload = f"{directory}/ripgrep-upload/rg"
+        await sandbox.upload(local, upload)
+        return _PinnedFile(digest=digest, sandbox_path=upload)
 
     async def _stage_executable(self, sandbox: AsyncSandbox, pin: _PinnedFile, *, target: str, what: str) -> None:
         """Install a pinned executable at ``target`` once a private copy matches its SHA-256 and answers ``--version``."""
@@ -2456,6 +2585,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             self._check_sandbox_setup(command, result)
         installer = f"{directory}/{RUNTIME_INSTALLER_FILE}"
         await sandbox.upload(RUNTIME_INSTALLER_SOURCE, installer)
+        if ripgrep is None and self.config.sandbox_ripgrep_upload and not self.config.sandbox_ripgrep_download:
+            ripgrep = await self._upload_host_ripgrep(sandbox, directory)
         # A pinned rg (below) replaces the installer's package install of ripgrep.
         if ripgrep is not None:
             command = "NG_OPENCODE_SKIP_RIPGREP=1 "
@@ -2528,6 +2659,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             await sandbox.upload(OPENCODE2_PLUGIN_SOURCE, f"{plugin}/{OPENCODE2_PLUGIN_SOURCE.name}")
         else:
             await sandbox.upload(TASK_ENVIRONMENT_PLUGIN_SOURCE, f"{directory}/{TASK_ENVIRONMENT_PLUGIN_FILE}")
+            if self.config.cache_prompt_date:
+                await sandbox.upload(
+                    Path(__file__).with_name(_CACHED_DATE_PLUGIN), f"{directory}/{_CACHED_DATE_PLUGIN}"
+                )
             if self.config.output_token_policy == "remaining_context":
                 await sandbox.upload(
                     Path(__file__).with_name(_REMAINING_CONTEXT_PLUGIN), f"{directory}/{_REMAINING_CONTEXT_PLUGIN}"
@@ -2588,11 +2723,16 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         )
         # A capture that close finished after the activation returned reports its export failure here.
         observations.gaps.extend(state.take_export_gaps())
+        if (gap := state.session.model_sidecar_gap()) is not None:
+            observations = observations.model_copy(deep=True)
+            observations.gaps.append(gap)
         return AgentCloseSessionResponse(
             agent_session_id=state.request.agent_session_id,
             agent_observations=observations,
             trajectory=state.trajectory if state.is_continuation or self.config.return_session_trajectory else None,
-            cleanup_confirmed=state.session.cleanup_confirmed if state.is_continuation else None,
+            cleanup_confirmed=state.session.cleanup_confirmed
+            if state.is_continuation or state.session.model_sidecar is not None
+            else None,
         )
 
     @staticmethod
@@ -2619,6 +2759,34 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         if effort is not None and (not isinstance(effort, str) or not effort):
             raise HTTPException(422, "metadata.chat_template_kwargs reasoning_effort must be a non-empty string")
         return effort
+
+    def _rollout_sandbox_session(self, state: AgentSessionState) -> SandboxSession | None:
+        # A session restored from a checkpoint has none until its replacement attempt re-binds it.
+        return state.session if isinstance(state, OpenCodeSandboxSession) else None
+
+    async def stop_rollout(self, rollout_id: str, body: RolloutStopRequest | None = None) -> RolloutStopResponse:
+        """End the rollout's OpenCode run as at its time limit (``SimpleResponsesAPIAgent.stop_rollout``).
+
+        With partial-rollout checkpoints the activation also keeps the first stop until it ends, so that no launch
+        starts after it: the sandbox session refuses a stop once a checkpoint has stopped its launch, and forgets one
+        when a relaunch rearms it. A stop that arrives while a launch a checkpoint stopped waits for its relaunch is
+        answered as stopped, and the run ends with that launch (``_run_launches``).
+        """
+        reply = await super().stop_rollout(rollout_id, body)
+        record = self._open_rollout_record(rollout_id)
+        state = None if record is None else record.state
+        if not isinstance(state, OpenCodeSandboxSession) or not state.checkpointed or state.rollout_stop is not None:
+            return reply
+        if not reply.stopped and not state.holds_stopped_launch:
+            return reply
+        state.rollout_stop = body or RolloutStopRequest()
+        if not reply.stopped:
+            LOG.info(
+                "Rollout %s stop kept for its activation: a checkpoint stopped launch %d, which is not relaunched",
+                rollout_id,
+                state.launch_count,
+            )
+        return RolloutStopResponse(rollout_id=rollout_id, stopped=True)
 
     def _session_input(self, body: NeMoGymResponseCreateParamsNonStreaming) -> tuple[str, str, list[MediaFile]]:
         """Return the user prompt, the system instructions and the prompt's media files."""
@@ -2883,12 +3051,17 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 task_id=state.request.task_id.task_id,
                 rollout_id=state.request.episode_id.capture_key,
             )
-            return self._make_session_response(
+            response = self._make_session_response(
                 state,
                 body,
                 timeout=timeout,
                 outcome=OpenCodeRunOutcome(status="incomplete", error_type="timeout"),
             )
+            # Only the activation's own deadline is the agent's time limit: a step that timed out before it keeps
+            # its cause and states no limit.
+            if monotonic() >= deadline - _DEADLINE_SEEN_EARLY_SECONDS:
+                response = self.report_outcome(response, {"timed_out": True})
+            return response
         except BaseException as error:
             failure = error
             raise
@@ -3013,15 +3186,19 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                     # and OpenCode runs for what remains.
                     deadline = monotonic() + timeout
                 if state.checkpointed and activation is not None:
-                    await self._run_launches(
-                        state,
-                        activation,
-                        lambda: self._launch_payload(state, body, prompt=prompt, system=system),
-                        prompt=prompt,
-                        media=media,
-                        timeout=timeout,
-                        deadline=deadline,
-                    )
+                    state.launching = True
+                    try:
+                        await self._run_launches(
+                            state,
+                            activation,
+                            lambda: self._launch_payload(state, body, prompt=prompt, system=system),
+                            prompt=prompt,
+                            media=media,
+                            timeout=timeout,
+                            deadline=deadline,
+                        )
+                    finally:
+                        state.launching = False
                 else:
                     await state.execute(
                         self._launch_payload(state, body, prompt=prompt, system=system),
@@ -3089,8 +3266,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         attaches no media: the saved user message already holds the prompt's files. When a launch was stopped and the
         budget runs out before its relaunch has started its harness (before, while or after the relaunch is
         prepared, or while it stages its files), the reply is built from the stopped launch, as for a harness at its
-        deadline. A restored session whose launch survived the restore (``adoption``) takes that launch over first,
-        and relaunches only if the take-over fails.
+        deadline. So it is when a rollout stop (``stop_rollout``) reaches the activation then, which a relaunch would
+        forget; the reply then carries the stop. A restored session whose launch survived the restore (``adoption``)
+        takes that launch over first, and relaunches only if the take-over fails.
         """
         close_timeout = self.config.session_close_timeout_seconds
         clock = _PauseClock(activation)
@@ -3153,19 +3331,32 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                     )
             else:
                 # What the stopped launch produced, kept until its relaunch has started its harness: preparing the
-                # relaunch clears it, and the reply is built from it if the budget runs out before then.
+                # relaunch clears it, and the reply is built from it if a rollout stop arrives or the budget runs out
+                # before then.
                 kept: _StoppedLaunch | None = None
                 if state.launch_count > 0:
                     stopped = state.session.cleanup
-                    if stopped is not None and deadline is not None:
+                    if stopped is not None:
                         kept = _StoppedLaunch.of(state, stopped)
-                        if budget_left() < _MIN_RELAUNCH_BUDGET_S:
-                            kept.report_timeout(state, "before its relaunch was prepared")
-                            return
+                    stop = await self._rollout_stop(state, timeout=close_timeout)
+                    if stop is not None:
+                        # A relaunch would forget the stop: the run ends with the stopped launch, as at its deadline.
+                        if kept is None:
+                            raise RuntimeError(
+                                "OpenCode was stopped (POST /rollouts/{rollout_id}/stop) while a checkpoint stopped "
+                                "its launch before the harness started; it is not relaunched past the stop"
+                            )
+                        await kept.report_stop(state, stop, "before its relaunch was prepared", timeout=close_timeout)
+                        return
+                    if kept is not None and deadline is not None and budget_left() < _MIN_RELAUNCH_BUDGET_S:
+                        kept.report_timeout(state, "before its relaunch was prepared")
+                        return
                     try:
                         # Preparing and reading the saved conversation run commands in the sandbox: they spend the
                         # activation's budget too.
-                        async with asyncio.timeout(None if kept is None else max(budget_left(), 0.0)) as budget:
+                        async with asyncio.timeout(
+                            None if kept is None or deadline is None else max(budget_left(), 0.0)
+                        ) as budget:
                             await state.prepare_launch(state.launch_count + 1, timeout=close_timeout)
                             launch_payload, interrupted = await self._relaunch_payload(state, payload, prompt=prompt)
                     except TimeoutError:
@@ -3175,7 +3366,12 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                             raise
                         kept.report_timeout(state, "while its relaunch was prepared")
                         return
-                    if kept is not None and budget_left() < _MIN_RELAUNCH_BUDGET_S:
+                    if kept is not None and state.rollout_stop is not None:
+                        await kept.report_stop(
+                            state, state.rollout_stop, "while its relaunch was prepared", timeout=close_timeout
+                        )
+                        return
+                    if kept is not None and deadline is not None and budget_left() < _MIN_RELAUNCH_BUDGET_S:
                         kept.report_timeout(state, "once its relaunch was prepared")
                         return
                 else:
@@ -3206,6 +3402,19 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                     state.launch_count -= 1
                     kept.report_timeout(state, "before its relaunch started")
                     return
+                except Exception:
+                    if kept is None or not state.session.expired_before_launch:
+                        raise
+                    # A rollout stop that arrived while the relaunch staged its files kept its harness from starting,
+                    # so the relaunch left nothing to capture.
+                    state.launch_count -= 1
+                    await kept.report_stop(
+                        state,
+                        state.rollout_stop or RolloutStopRequest(),
+                        "while its relaunch staged its files",
+                        timeout=close_timeout,
+                    )
+                    return
             receipt = state.session.cleanup or {}
             state.launch_records.append(
                 {
@@ -3229,6 +3438,24 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 state.request.agent_session_id,
                 outcome.error or "pause not confirmed",
             )
+
+    @staticmethod
+    async def _rollout_stop(state: OpenCodeSandboxSession, *, timeout: float) -> RolloutStopRequest | None:
+        """The rollout stop (POST /rollouts/{rollout_id}/stop) that ends the activation, once a launch was stopped.
+
+        The activation keeps every stop it answered (``stop_rollout``). One that only the sandbox session holds, such
+        as a stop that arrived while the session was seeded, is read from it: its reason and ``completed`` until a
+        relaunch rearms the session, and a stop without either from its marker in the stopped launch's directory.
+        """
+        if state.rollout_stop is not None:
+            return state.rollout_stop
+        session = state.require_session()
+        if session.expire_completed or session.expire_reason is not None:
+            return RolloutStopRequest(reason=session.expire_reason, completed=session.expire_completed)
+        if session.cleanup is not None and await state.rollout_stop_requested(timeout=timeout):
+            return state.rollout_stop or RolloutStopRequest()
+        # A stop answered while the marker was looked for.
+        return state.rollout_stop
 
     async def _adopt_restored_launch(
         self,
@@ -3332,6 +3559,13 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         state.interrupted_tool_call_ids = []
         return payload(), 0
 
+    def _session_model_base_url(self, state: OpenCodeSandboxSession) -> str:
+        sidecar = state.require_session().model_sidecar
+        model_base_url = self.resolve_model_base_url(
+            self.config.model_server.name, state.request.episode_id.capture_key
+        )
+        return sidecar.local_url(model_base_url) if sidecar is not None else model_base_url
+
     def _launch_payload(
         self,
         state: OpenCodeSandboxSession,
@@ -3348,10 +3582,12 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         self, state: OpenCodeSandboxSession, body: NeMoGymResponseCreateParamsNonStreaming, *, prompt: str, system: str
     ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, list[str]]]:
         """The OpenCode 1 configuration, the runner payload and the MCP grants of one activation."""
-        base_url = self.resolve_model_base_url(self.config.model_server.name, state.request.episode_id.capture_key)
+        base_url = self._session_model_base_url(state)
         # The Gym model server substitutes its own model; the ID OpenCode sends selects its model-family prompts.
         model_id = self.config.sandbox_model_id
-        model: dict[str, Any] = {"interleaved": {"field": self.config.interleaved_reasoning_field}}
+        model: dict[str, Any] = {}
+        if self.config.interleaved_reasoning_field is not None:
+            model["interleaved"] = {"field": self.config.interleaved_reasoning_field}
         if model_id != "dummy_model":
             model["reasoning"] = self.config.thinking
         if self.config.declare_model_limits:
@@ -3361,7 +3597,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 "output": self.config.max_output_tokens,
             }
         # A task's own effort replaces the configured one for this session, as request sampling does.
-        reasoning_effort = self._task_reasoning_effort(body) or self.config.reasoning_effort
+        reasoning_effort = (
+            current_model_call_reasoning_effort() or self._task_reasoning_effort(body) or self.config.reasoning_effort
+        )
         if reasoning_effort:
             model["options"] = {"reasoningEffort": reasoning_effort}
         if state.declares_image_input:
@@ -3423,8 +3661,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             config["plugin"].append((Path(state.session.session_dir) / "request_gzip_plugin.mjs").as_uri())
         if mcp_servers:
             config["plugin"].append((Path(state.session.session_dir) / REQUIRED_MCP_PLUGIN_FILE).as_uri())
+        # These are uploaded once at seed into the session root, which every activation shares.
+        if self.config.cache_prompt_date:
+            config["plugin"].append((Path(state.persistent_directory) / _CACHED_DATE_PLUGIN).as_uri())
         if self.config.output_token_policy == "remaining_context":
-            # Uploaded once at seed into the session root, which every activation shares.
             config["plugin"].append((Path(state.persistent_directory) / _REMAINING_CONTEXT_PLUGIN).as_uri())
         # Owner-staged plugins load after Gym's; a plugin that matters must fail closed through its own receipt.
         config["plugin"].extend(PurePosixPath(path).as_uri() for path in self.config.plugins)
@@ -3487,7 +3727,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         environment and receipt files, the request sampling, the MCP grants to check, the activation that prefixes
         ``X-Session-Id`` in continuation sessions, and, with model-call capture on, the file for its call labels.
         """
-        base_url = self.resolve_model_base_url(self.config.model_server.name, state.request.episode_id.capture_key)
+        base_url = self._session_model_base_url(state)
         directory = state.session.session_dir
         mcp_servers: dict[str, Any] = {}
         mcp_grants: dict[str, list[str]] = {"required": [], "optional": []}
@@ -3569,6 +3809,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         export = {}
         # A run whose output could not be read is a harness failure, never graded.
         output_captured = True
+        # A rollout stop (POST /rollouts/{rollout_id}/stop) ended the run before OpenCode saved a conversation, or
+        # before its launch: an empty run, as at its deadline, with nothing else to capture.
+        stopped_empty = failure is None and state.session.expired and state.session.artifacts == EMPTY_EXPORT
         observations = state.activation_observations if state.is_continuation else state.observations
         if observations is None:
             confirmed_oom = isinstance(failure, NgFailureEvent) and state.session.execution_oom is failure
@@ -3586,10 +3829,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                             harness_session_id=state.harness_session_id if state.is_continuation else None,
                         )
                     ]
-                    if confirmed_oom
+                    if confirmed_oom or stopped_empty
                     else []
                 ),
-                gaps=[ObservationGap(code="observation_capture_failed")],
+                gaps=[] if stopped_empty else [ObservationGap(code="observation_capture_failed")],
             )
         if state.is_continuation:
             state.activation_observations = observations
@@ -3598,7 +3841,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         observations.gaps.extend(state.take_export_gaps())
         mcp_unconfirmed = None
         mcp_servers, mcp_grants = self._granted_mcp_servers(state.request)
-        if mcp_servers and not isinstance(failure, asyncio.CancelledError):
+        # A run that never reached OpenCode's MCP connections has none to check.
+        if mcp_servers and not isinstance(failure, asyncio.CancelledError) and not stopped_empty:
             error, mcp_unconfirmed = await self._check_mcp_grants(state, mcp_grants, observations)
         # Required Gym MCP tools that did not connect, or (below) were never confirmed: a setup failure.
         mcp_failed = error is not None
@@ -3654,11 +3898,11 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             and failure is None
             and self._reported_model_error(native_result, result, reprompted=state.reprompted_conversation)
         )
-        context_limit = reported_error and (native_result.get("error") or {}).get("name") == _CONTEXT_OVERFLOW_ERROR
+        context_limit = reported_error and (native_result.get("error") or {}).get("name") == CONTEXT_OVERFLOW_ERROR
         runtime = state.runtime_info
-        if runtime is None:
+        if runtime is None and not stopped_empty:
             observations.gaps.append(ObservationGap(code="runtime_info_unavailable"))
-        if result is not None and result["return_code"] is None:
+        if result is not None and result["return_code"] is None and not stopped_empty:
             observations.gaps.append(ObservationGap(code="worker_exit_code_unavailable"))
         outcome = classify_opencode_run(
             export,
@@ -3667,6 +3911,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             session_id=state.harness_session_id,
             stdout=state.activation_log,
             continuation=state.is_continuation,
+            rollout_stopped=state.session.expired,
         )
         error = error or outcome.error
         # Without a recorded status, work the model did cannot count: the required tools were never confirmed.
@@ -3811,6 +4056,17 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             # The environment decides whether an answer given at or after the step limit is scored.
             response = response.model_copy(
                 update={"metadata": {**(response.metadata or {}), HARNESS_STEP_LIMIT_METADATA_KEY: "true"}}
+            )
+        # A run a rollout stop ended for its task's end answers as completed.
+        response = self.report_rollout_stop(response, state.session)
+        # A run a rollout stop ended states the stop (above), not a limit or a failure kind.
+        if response.status == "incomplete" and not context_limit and not state.session.expired:
+            # The limit that ended the run: the whole-run deadline, or a reply that stopped at its output-token limit.
+            # A context-limit stop is reported below. A checkpoint pause that expired also ends the run as at its
+            # time limit, but the run did not spend its time budget, so it states no time limit.
+            deadline = timed_out and not result.get("pause_expired", False)
+            return self.report_outcome(
+                response, {"timed_out": deadline, "incomplete_reason": outcome.incomplete_reason}
             )
         if graded_error is not None:
             # A graded run is the agent's result, not a provider report for the outcome policy.

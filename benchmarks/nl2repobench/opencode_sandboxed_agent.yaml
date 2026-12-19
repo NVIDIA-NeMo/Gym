@@ -129,6 +129,7 @@ nl2repobench_opencode_sandboxed_agent:
       datasets:
         - name: nl2repobench_v1
           type: benchmark
+          taskset: nl2repobench
           jsonl_fpath: benchmarks/nl2repobench/data/nl2repobench_benchmark.jsonl
           prepare_script: benchmarks/nl2repobench/prepare.py
           num_repeats: 1

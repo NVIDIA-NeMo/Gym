@@ -8,11 +8,11 @@ from contextlib import asynccontextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import ConfigDict, Field, PrivateAttr
 
-from nemo_gym.client import SESSION_ID_KEY, get_response_json, raise_for_status
-from nemo_gym.core import TaskId
+from nemo_gym.client import SESSION_ID_KEY, get_response_json
+from nemo_gym.core import NgFailureEvent, TaskId
 from nemo_gym.sandbox import SandboxAccess, SandboxConfig
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
@@ -27,11 +27,18 @@ from nemo_gym.server_runtime import (
     SimpleResourcesServer,
     lost_session_verification,
 )
+from nemo_gym.server_runtime.sandbox_lending import (
+    DELEGATED_VERIFIER_SANDBOX_BLOCKS,
+    DelegatedVerifierSandboxConfig,
+    delegated_verify_body,
+    raise_for_delegated_verify,
+)
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from resources_servers.aga_visual_tasks.final_answer import final_answer
 
 
 class Config(BaseResourcesServerConfig):
+    delegated_verifier_sandbox: DelegatedVerifierSandboxConfig | None = None
     REVERIFY_MODE: ClassVar[ReverifyMode] = ReverifyMode.STATELESS
     sandbox_provider: str
     sandbox_image: str | None
@@ -46,6 +53,7 @@ class Seed(BaseSeedSessionRequest):
 
 
 class Verify(BaseVerifyRequest):
+    ng_sandbox_access: SandboxAccess | None = Field(default=None, exclude=True)
     # This bridge delegates to different original typed graders. Preserve their
     # private inputs and optional selectors without inventing shared defaults.
     model_config = ConfigDict(extra="allow")
@@ -80,6 +88,7 @@ def scoring_body_for(body: Verify) -> dict[str, Any]:
 
 
 class ResourcesServer(SimpleResourcesServer):
+    owned_sandbox_blocks = DELEGATED_VERIFIER_SANDBOX_BLOCKS
     config: Config
     seed_request_model = Seed
     _sandboxes: LentSandboxes = PrivateAttr()
@@ -154,9 +163,12 @@ class ResourcesServer(SimpleResourcesServer):
             try:
                 resource = self.config.resources_server_by_agent[body.image_tools_base_agent_ref["name"]]
                 scoring_body = scoring_body_for(body)
-                reply = await self.server_client.post(server_name=resource, url_path="/verify", json=scoring_body)
-                await raise_for_status(reply)
-                scored = await get_response_json(reply)
+                async with delegated_verify_body(
+                    resource, scoring_body, config=self.config.delegated_verifier_sandbox, owner_for=self._sandboxes_on
+                ) as payload:
+                    reply = await self.server_client.post(server_name=resource, url_path="/verify", json=payload)
+                    await raise_for_delegated_verify(reply, grader=resource)
+                    scored = await get_response_json(reply)
                 if scored.get("mask_sample"):
                     return Result(
                         **(
@@ -170,6 +182,10 @@ class ResourcesServer(SimpleResourcesServer):
                         )
                     )
                 return Result(**(body.model_dump() | {"reward": float(scored["reward"])}))
+            except (NgFailureEvent, HTTPException):
+                # A typed failure, such as the provider refusing the delegated verifier sandbox, keeps its kind, and the
+                # downstream grader's own refusal fails the request: every retry would repeat either.
+                raise
             except Exception as error:
                 return Result(
                     **(

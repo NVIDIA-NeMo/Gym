@@ -32,6 +32,19 @@ def test_preset_runs_the_entry_with_its_harness(preset: str, harness: str) -> No
     assert (benchmark.agent.instance_name, benchmark.agent.impl_name) == (harness, harness)
 
 
+@pytest.mark.parametrize(
+    ("preset", "harness"),
+    [("terminus_2", "terminus_2_agent"), ("opencode", "opencode_agent"), ("openclaw", "openclaw_agent")],
+)
+def test_preset_reports_a_sandbox_oom_kill_for_the_environment_to_score(preset: str, harness: str) -> None:
+    """The harness answers a sandbox killed at its memory limit with a failed reply, which the Harbor environment
+    server scores 0 instead of retrying; without the setting the harness raises the kill and the row is retried."""
+    _, configs = GlobalConfigDictParser().load_extra_config_paths([str(BENCHMARK_DIR / f"{preset}.yaml")])
+    merged = OmegaConf.merge(*configs)
+    assert merged[harness]["responses_api_agents"][harness]["report_agent_sandbox_oom"] is True
+    assert harbor_benchmark(BENCHMARK_DIR / f"{preset}.yaml").agent.instance_name == harness
+
+
 @pytest.mark.parametrize("harness", ["terminus_2_agent", "opencode_agent"])
 def test_model_server_reads_the_harness_header_without_its_app(harness: str) -> None:
     """A model server imports the harness package in its own environment to read the assistant-message header, so

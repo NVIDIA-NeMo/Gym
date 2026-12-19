@@ -11,6 +11,7 @@ codex_agent:
       model: ${policy_model_name}
       model_context_window: null  # set to the actual custom endpoint context window
       model_auto_compact_token_limit: null  # null -> CLI default; at most 90% of an explicit context window
+      tool_output_token_limit: null  # token budget per tool result in Codex history
       openai_api_key: ""
       openai_base_url: null  # null -> https://api.openai.com/v1 (must include /v1; Codex appends /responses)
       sandbox_mode: danger-full-access  # read-only | workspace-write | danger-full-access

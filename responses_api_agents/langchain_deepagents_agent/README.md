@@ -145,8 +145,10 @@ not list this agent yet, so start its servers with `--allow-unsupported-pairing`
 - **Sandbox.** The session runs in the sandbox the resources server lends (`sandbox_access`, direct connections), or
   in one the agent starts from `sandbox_provider` with an absolute `sandbox_config.workdir` and stops at close. Seed
   refuses with HTTP 422 a session with neither, a `sandbox_access.user` override, a relative `workdir`, a *required*
-  tool grant (an optional one is skipped; keep `resources_tool_transports: []`), and a loopback Model Server URL
-  for a provider whose sandboxes cannot reach the host's loopback.
+  tool grant (an optional one is skipped; keep `resources_tool_transports: []`), a loopback Model Server URL
+  for a provider whose sandboxes cannot reach the host's loopback, and a `sandbox_access.env` entry whose name
+  begins with `NEMO_GYM_` or is not a shell variable name, or whose value holds a NUL character (see
+  [Check the environment variables of a borrowed sandbox](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#check-the-environment-variables-of-a-borrowed-sandbox)).
 - **Runtime.** Seed installs a private Python with deepagents and its dependencies at this server's versions
   (`SandboxPythonRuntime`) under `/tmp/nemo-gym-deepagents-runtime-<key>`, and reuses one that an earlier session
   left there. The sandbox needs x86_64 or aarch64 Linux (glibc 2.17 or newer, or musl), `bash` and `tar`, but no

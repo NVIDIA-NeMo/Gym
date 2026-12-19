@@ -294,6 +294,7 @@ In one terminal, start your agent, model, and resources servers, with profiling 
 gym env start \
     --model-type openai_model \
     --resources-server math_with_judge \
+    --config nemo_gym/sandbox/providers/docker/configs/docker.yaml \
     +profiling_enabled=true \
     +profiling_results_dirpath=results/profiling/math_with_judge
 ```

@@ -14,7 +14,8 @@ whole eval run is a tool that is present but cannot produce a file.
 
 Sections:
   interp    CPython version matches the one pinned in the published closure
-  pins      every expected Python pin, at the exact published version
+  pins      every expected Python pin, including the required serializer replacement
+  deps      installed Python requirements, allowing the active meteorjson shim and pinned Pillow override
   apt       the 762-entry published apt closure, split by whether the gap can
             affect behaviour or is an artefact of the base image differing
   binaries  every command line tool the task prompt advertises
@@ -33,8 +34,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from importlib.metadata import PackageNotFoundError, version
+from importlib.metadata import PackageNotFoundError, distributions, version
 from pathlib import Path
+
+from packaging.requirements import InvalidRequirement, Requirement
+from packaging.utils import canonicalize_name
 
 
 MANIFEST_DIR = Path("/opt/gdpval")
@@ -43,6 +47,7 @@ EFFECTIVE_MANIFEST = MANIFEST_DIR / "effective_requirements.txt"
 EXCLUDED_MANIFEST = MANIFEST_DIR / "excluded_requirements.txt"
 ARM64_EXCLUSIONS = MANIFEST_DIR / "aa_v2_arm64_exclusions.txt"
 APT_MANIFEST = MANIFEST_DIR / "aa_v2_apt_closure.txt"
+PYTHON_OVERRIDES = MANIFEST_DIR / "python_overrides.txt"
 
 # Command line tools the GDPval task prompt tells the model it has. Advertising
 # a tool the sandbox lacks is the expensive failure: the model plans around it
@@ -130,12 +135,31 @@ def check_pins(rep: Report) -> None:
     effective = _read_pins(EFFECTIVE_MANIFEST) or published
     excluded = _read_pins(EXCLUDED_MANIFEST)
 
+    # The published snapshot retains upstream orjson for provenance. Every new
+    # image must substitute the maintained implementation and compatibility shim.
+    replacements = {"meteorjson==3.13.0", "meteorjson-orjson==0.1.0"}
+    retired = {pin for pin in published if pin.startswith("orjson==")}
+    if not retired <= set(excluded):
+        rep.fail("pins", "upstream orjson must be excluded from the published manifest")
+    for pin in sorted(replacements - set(effective)):
+        rep.fail("pins", f"missing required serializer replacement: {pin}")
+    if any(pin.startswith("orjson==") for pin in effective):
+        rep.fail("pins", "effective manifest must not install upstream orjson")
+    try:
+        upstream_version = version("orjson")
+    except PackageNotFoundError:
+        pass
+    else:
+        rep.fail("pins", f"upstream orjson is installed: {upstream_version}")
+
     # An arm64 build may drop pins, but only the ones on the published closed
     # list. Anything else dropped means the build quietly thinned the sandbox.
     allowed = {pin.split("==", 1)[0].lower().replace("_", "-") for pin in _read_pins(ARM64_EXCLUSIONS)}
     for pin in excluded:
         name = pin.split("==", 1)[0].lower().replace("_", "-")
-        if name in allowed:
+        if pin in retired:
+            rep.ok(f"replaced {pin} with meteorjson and its compatibility shim")
+        elif name in allowed:
             rep.warn("pins", f"excluded on {os.uname().machine} (no aarch64 distribution): {pin}")
         else:
             rep.fail("pins", f"excluded but not on the published exclusion list: {pin}")
@@ -156,9 +180,61 @@ def check_pins(rep: Report) -> None:
         rep.fail("pins", f"version drift: {item}")
     if not absent and not wrong:
         rep.ok(
-            f"all {len(effective)} expected pins present at the published versions"
-            + (f" ({len(excluded)} excluded for this architecture)" if excluded else "")
+            f"all {len(effective)} expected pins present at the required versions"
+            + (f" ({len(excluded)} published pins excluded)" if excluded else "")
         )
+
+
+def check_dependencies(rep: Report) -> None:
+    """Check dependencies, allowing the active serializer shim and the pinned MoviePy/Pillow override."""
+    header("dependencies: installed Python requirements")
+    installed = {}
+    for dist in distributions():
+        if name := dist.metadata["Name"]:
+            # Match metadata.version(): the first distribution on sys.path wins.
+            installed.setdefault(canonicalize_name(name), dist)
+    failures_before = len(rep.failures)
+    pillow_override = _read_pins(PYTHON_OVERRIDES) == ["pillow==13.0.0"]
+    try:
+        import meteorjson
+        import orjson
+    except ImportError:
+        shim_active = False
+    else:
+        shim_active = "meteorjson-orjson" in installed and orjson.dumps is meteorjson.dumps
+    if "orjson" in installed:
+        rep.fail("dependencies", "upstream orjson distribution must not be installed")
+
+    for name, dist in installed.items():
+        for requirement in dist.requires or []:
+            try:
+                dependency = Requirement(requirement)
+            except InvalidRequirement as error:
+                rep.fail("dependencies", f"{name} has invalid dependency metadata: {error}")
+                continue
+            if dependency.marker is not None and not dependency.marker.evaluate({"extra": ""}):
+                continue
+            dependency_name = canonicalize_name(dependency.name)
+            target = installed.get(dependency_name)
+            if target is None:
+                if dependency_name == "orjson" and shim_active:
+                    continue
+                rep.fail("dependencies", f"{name} requires {dependency}, which is not installed")
+            elif not dependency.specifier.contains(target.version, prereleases=True):
+                # The security backport deliberately overrides MoviePy's stale Pillow cap.
+                if (
+                    name == "moviepy"
+                    and dist.version == "2.2.1"
+                    and dependency_name == "pillow"
+                    and dependency.specifier == Requirement("pillow>=9.2.0,<12.0").specifier
+                    and target.version == "13.0.0"
+                    and pillow_override
+                ):
+                    rep.warn("dependencies", "MoviePy 2.2.1 uses the explicit Pillow 13.0.0 override")
+                    continue
+                rep.fail("dependencies", f"{name} requires {dependency}, but {target.version} is installed")
+    if len(rep.failures) == failures_before:
+        rep.ok("installed dependencies are consistent (active serializer shim and pinned Pillow override allowed)")
 
 
 def check_interpreter(rep: Report) -> None:
@@ -628,13 +704,19 @@ def main() -> int:
         "--strict-apt", action="store_true", help="treat behavioural apt gaps as failures rather than warnings"
     )
     ap.add_argument("--skip-smoke", action="store_true", help="manifest checks only")
+    ap.add_argument("--dependencies-only", action="store_true", help="check only installed Python dependencies")
     args = ap.parse_args()
 
     rep = Report()
     print(f"python: {sys.version.split()[0]}  platform: {sys.platform}  arch: {os.uname().machine}", flush=True)
 
+    if args.dependencies_only:
+        check_dependencies(rep)
+        return 1 if rep.failures else 0
+
     check_interpreter(rep)
     check_pins(rep)
+    check_dependencies(rep)
     check_apt(rep, args.strict_apt)
     check_binaries(rep)
     check_latex(rep)

@@ -29,6 +29,7 @@ agentic_mme_agent:
       datasets:
       - name: agentic_mme
         type: benchmark
+        taskset: agentic_mme
         jsonl_fpath: benchmarks/agentic_mme/data/agentic_mme_benchmark.jsonl
         prepare_script: benchmarks/agentic_mme/prepare.py
         # prepare.py downscales the images with Pillow and builds the server-tools rows from the image tools, which
