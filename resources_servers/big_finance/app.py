@@ -29,9 +29,11 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sys
 import tempfile
 from typing import Any, ClassVar, Literal, Optional
+from urllib.parse import unquote_plus
 
 from big_finance_harness.tools import (
     FinalAnswerTool,
@@ -46,7 +48,7 @@ from pydantic import BaseModel, Field
 from starlette.requests import Request
 
 from nemo_gym.client import SESSION_ID_KEY, get_response_json, raise_for_status
-from nemo_gym.config import ModelServerRef
+from nemo_gym.config import MASKED_VALUE, ModelServerRef, looks_like_secret_key
 from nemo_gym.core import (
     NeMoGymEasyInputMessage,
     NeMoGymResponse,
@@ -117,6 +119,50 @@ class ScratchDirPythonExecTool(PythonExecTool):
 _MAX_TRACE_CHARS = 150_000
 _TOOL_RESULT_CAP = 4_000
 _TOOL_ARGS_CAP = 1_500
+
+_URL_IN_ERROR = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
+_REDIRECT_IN_ERROR = re.compile(r"^(Redirect location: ')([^\r\n]*)(')$", re.MULTILINE)
+
+
+def _mask_url_secrets(text: str, *, request_url: str | None = None) -> str:
+    """Mask complete query values in requested URLs and HTTP error URLs or redirect locations.
+
+    A rejected request may quote its raw URL, including whitespace or angle brackets. Replace that exact URL
+    before scanning formatted error text, where those characters otherwise mark the end of a URL.
+    """
+
+    def mask_query(url: str) -> str:
+        prefix, separator, query_fragment = url.partition("?")
+        if not separator:
+            return url
+        query, fragment_separator, fragment = query_fragment.partition("#")
+        fields = []
+        for field in query.split("&"):
+            name, equals, _ = field.partition("=")
+            fields.append(f"{name}={MASKED_VALUE}" if equals and looks_like_secret_key(unquote_plus(name)) else field)
+        return f"{prefix}?{'&'.join(fields)}{fragment_separator}{fragment}"
+
+    if request_url:
+        # Fetch tools strip surrounding whitespace before validation and may format rejected URLs with repr().
+        requested = request_url.strip()
+        masked = mask_query(requested)
+        if masked != requested:
+            text = text.replace(requested, masked).replace(repr(requested), repr(masked))
+
+    # HTTPX prints Location as a complete quoted line; it may be relative and contain query apostrophes.
+    text = _REDIRECT_IN_ERROR.sub(lambda match: match[1] + mask_query(match[2]) + match[3], text)
+
+    def mask(match: re.Match[str]) -> str:
+        url = match.group(0)
+        quote = text[match.start() - 1 : match.start()]
+        closing_quote = url.rfind(quote) if quote in ("'", '"') else -1
+        suffix = url[closing_quote:] if closing_quote >= 0 else ""
+        if suffix:
+            url = url[:closing_quote]
+        return mask_query(url) + suffix
+
+    return _URL_IN_ERROR.sub(mask, text)
+
 
 JUDGE_SYSTEM = """\
 You are an impartial grader for a financial-research agent benchmark. You evaluate whether
@@ -502,6 +548,9 @@ class BigFinanceResourcesServer(SimpleResourcesServer):
     _tools: dict[str, Any]
 
     def model_post_init(self, context: Any) -> None:
+        # Default HTTP client logs include complete URLs; importing config types must not change logging.
+        for name in ("httpx", "httpcore"):
+            logging.getLogger(name).setLevel(logging.WARNING)
         cache = SecHttpCache(cache_dir=self.config.cache_dir, use_cache=self.config.use_cache)
         web_search = WebSearchTool(timeout_s=self.config.web_search_timeout_s) if self.config.web_search else None
         if web_search is not None and (self.config.serp_api_key or self.config.tavily_api_key):
@@ -592,7 +641,11 @@ class BigFinanceResourcesServer(SimpleResourcesServer):
                     "no seeded session for this rollout", headers={"x-nemo-gym-tool-error": "true"}
                 )
             args = body if isinstance(body, dict) else {}
-            return await self._run(self._tools[name].run(args, as_of=self._as_of[session_id]))
+            url = args.get("url") if name == "fetch_url" else None
+            return await self._run(
+                self._tools[name].run(args, as_of=self._as_of[session_id]),
+                request_url=url if isinstance(url, str) else None,
+            )
 
         return handler
 
@@ -604,12 +657,14 @@ class BigFinanceResourcesServer(SimpleResourcesServer):
                     f"Tool '{name}' is not configured.",
                     headers={"x-nemo-gym-tool-error": "true"},
                 )
-            return await self._run(tool.run(body if isinstance(body, dict) else {}))
+            args = body if isinstance(body, dict) else {}
+            url = args.get("url") if name == "fetch_url" else None
+            return await self._run(tool.run(args), request_url=url if isinstance(url, str) else None)
 
         return handler
 
     @staticmethod
-    async def _run(call: Any) -> PlainTextResponse:
+    async def _run(call: Any, *, request_url: str | None = None) -> PlainTextResponse:
         try:
             # The shared agent records the HTTP response body verbatim as the
             # function_call_output. Returning the upstream string directly keeps
@@ -620,12 +675,12 @@ class BigFinanceResourcesServer(SimpleResourcesServer):
             )
         except ToolError as exc:
             return PlainTextResponse(
-                str(exc),
+                _mask_url_secrets(str(exc), request_url=request_url),
                 headers={"x-nemo-gym-tool-error": "true"},
             )
         except Exception as exc:  # noqa: BLE001 - tool errors are observations, not HTTP 500s
             return PlainTextResponse(
-                f"unexpected tool error: {type(exc).__name__}: {exc}",
+                _mask_url_secrets(f"unexpected tool error: {type(exc).__name__}: {exc}", request_url=request_url),
                 headers={"x-nemo-gym-tool-error": "true"},
             )
 
