@@ -174,6 +174,21 @@ the `http://unset.local/v1` placeholder of the judge model config. The judge's m
 configured with; a benchmark's README names the judge its reference results use, and scores from other judges are not
 comparable. `judge_max_concurrency` (default 40) bounds in-flight judge calls.
 
+### Judge ratings
+
+The `audio` metrics read a template judge's reply on a 0 to 5 rubric (the judge score is the rating times 20, and a
+rating of 3 or more is correct). A reply is checked in `verify`, before the row is scored:
+
+- `Rating: X` is accepted for any number from 0 to 5, fractions included, and may be written `X/5`.
+- A rating outside 0 to 5 (`Rating: 6`, `Rating: -1`) or written on another scale (`Rating: 8/10`) is not clamped or
+  rescaled. A `Rating:` label without a number is rejected too, so a "yes" in the explanation cannot stand in for it.
+- A reply with no `Rating:` label still falls back to `Judgement: Yes/No`, then to the first plain yes or no.
+- A reply with none of these is rejected rather than scored as a wrong answer.
+
+A rejected reply is a judge error (`failure_kind: judge_unparseable`): the row is masked, `compute_metrics` skips it, and
+recovery judges it again. A metrics module opts in by defining `check_judgement(text)`, which raises `ValueError`; the
+server calls it on every template-judge reply of the profiles that use that module.
+
 ## Dependencies and data
 
 `pyproject.toml` pins `kaldialign`, `whisper-normalizer`, `jiwer` and `jieba`, which define the scoring numerics, and lists
@@ -187,7 +202,7 @@ as they are; an upstream issue should track them rather than this series changin
 - `evaluate_pc_rate` can match several reference punctuation marks to one hypothesis mark, so punctuation F1 can exceed
   100%.
 - A blank hypothesis is replaced by `"empty"` before scoring.
-- A judge reply without `Judgement:` or `Rating:` falls back to the first plain yes or no anywhere in the text.
+- A judge reply without a `Rating:` label falls back to `Judgement: Yes/No`, then to the first plain yes or no anywhere in the text (see "Judge ratings"); it never overrides a `Rating:` grade.
 
 ## Provenance and licensing
 
