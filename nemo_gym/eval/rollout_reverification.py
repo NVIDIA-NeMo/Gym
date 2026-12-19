@@ -354,17 +354,44 @@ def _agent_to_rs_mapping_from_agent_blocks(
     return mapping
 
 
+def _agent_to_rs_mapping_from_environment_server_blocks(
+    global_config_dict: dict[str, Any] | DictConfig,
+) -> dict[str, str]:
+    # An environment server pairs an agent that names no resources server with the one that grades it. An agent
+    # paired with two different resources servers is left out: its rows route by their environment server stamp.
+    mapping: dict[str, str] = {}
+    ambiguous: set[str] = set()
+    for block in global_config_dict.values():
+        if not isinstance(block, (dict, DictConfig)) or "environment_servers" not in block:
+            continue
+        for environment_server in (block["environment_servers"] or {}).values():
+            agent = ((environment_server or {}).get("agent_server") or {}).get("name")
+            rs = ((environment_server or {}).get("resources_server") or {}).get("name")
+            if not agent or not rs:
+                continue
+            if mapping.get(str(agent), str(rs)) != str(rs):
+                ambiguous.add(str(agent))
+            mapping[str(agent)] = str(rs)
+    for agent in ambiguous:
+        del mapping[agent]
+    return mapping
+
+
+def _resources_server_names(global_config_dict: dict[str, Any] | DictConfig) -> list[str]:
+    return [
+        str(name)
+        for name, block in global_config_dict.items()
+        if isinstance(block, (dict, DictConfig)) and "resources_servers" in block
+    ]
+
+
 def _agent_to_rs_mapping_from_resources_only_config(
     global_config_dict: Union[Dict[str, Any], "DictConfig"],
 ) -> Dict[str, str]:
     # The rollout rows still carry agent names that were never started, so fall back to the
     # single resources server for EVERY requested key — loudly, since this also absorbs typos
     # and stale agent names that would otherwise be routing errors.
-    resources_server_names = [
-        str(name)
-        for name, block in global_config_dict.items()
-        if isinstance(block, (dict, DictConfig)) and "resources_servers" in block
-    ]
+    resources_server_names = _resources_server_names(global_config_dict)
     if len(resources_server_names) == 1:
         only = resources_server_names[0]
         warnings.warn(
@@ -411,7 +438,7 @@ def _rs_for_row(
     except KeyError:
         raise ConfigError(
             f"reverify: cannot find a resources server for row (agent_ref.name={agent_name!r}, "
-            f"task_source={ts!r}). Known agents: {sorted(agent_to_rs)}."
+            f"task_source={ts!r}, environment server={server!r}). Known agents: {sorted(agent_to_rs)}."
         ) from None
 
 
@@ -446,6 +473,9 @@ def _build_agent_to_resources_server_mapping(
     global_config_dict: Union[Dict[str, Any], "DictConfig"],
 ) -> Dict[str, str]:
     mapping = _agent_to_rs_mapping_from_agent_blocks(global_config_dict)
+    if len(_resources_server_names(global_config_dict)) > 1:
+        # Environment pairs fill missing agent routes. Rows can also route by their saved stamps.
+        return _agent_to_rs_mapping_from_environment_server_blocks(global_config_dict) | mapping
     if mapping:
         return mapping
     return _agent_to_rs_mapping_from_resources_only_config(global_config_dict)
@@ -1191,7 +1221,26 @@ async def _check_reverify_mode(server_client: "ServerClient", agent_to_rs: Dict[
     return sorted(unsupported)
 
 
-async def _guard_reverify_mode(config: RolloutReverificationConfig) -> Optional[str]:
+def _selected_verify_payloads(config: RolloutReverificationConfig) -> Iterator[Dict]:
+    """The rows a full native re-verification selects, built from its sources before any output is prepared."""
+    rollouts_jsonl_fpath = resolve_rollout_path(
+        _resolve_under_cwd_or_install(config.rollouts_jsonl_fpath), read_only=True
+    )
+    store = RolloutStore.read(rollouts_jsonl_fpath, import_legacy=False)
+    for pair in _yield_inputs_and_rollouts_paired(
+        _resolve_under_cwd_or_install(config.materialized_inputs_jsonl_fpath),
+        rollouts_jsonl_fpath,
+        limit=config.limit,
+        **({"selected_rollouts": _selected_rescoring_rows(store)} if store is not None else {}),
+    ):
+        yield _build_verify_payload(pair)
+
+
+async def _guard_reverify_mode(
+    config: RolloutReverificationConfig,
+    *,
+    selected_rows: Callable[[], Iterable[Dict[str, Any]]] | None = None,
+) -> Optional[str]:
     """Check reverify_mode for every RS in the config before reverification starts.
 
     Returns a warning string when the user runs full re-verification (not judge-failed-only) and force=True and at least one RS is UNSUPPORTED or UNKNOWN (caller must
@@ -1203,6 +1252,16 @@ async def _guard_reverify_mode(config: RolloutReverificationConfig) -> Optional[
         return None
     server_client = setup_server_client()
     agent_to_rs = _build_agent_to_resources_server_mapping(server_client.global_config_dict)
+    if selected_rows is not None and len(_resources_server_names(server_client.global_config_dict)) > 1:
+        # An agent route can be missing even when other agents have direct routes.
+        for row in selected_rows():
+            _rs_for_row(row, agent_to_rs, server_client.global_config_dict)
+    # A row's task_source or environment server stamp can route it to any declared resources server, whatever the
+    # agent routes say, so check them all.
+    agent_to_rs = {
+        **agent_to_rs,
+        **{name: name for name in _resources_server_names(server_client.global_config_dict)},
+    }
     non_stateless_rs = await _check_reverify_mode(server_client, agent_to_rs)
     if not non_stateless_rs:
         return None
@@ -1992,7 +2051,12 @@ class RolloutReverificationHelper(BaseModel):
         force_warning: Optional[str] = None
         output_name_prefix = ""
         if config.input_format != "atif":
-            force_warning = await _guard_reverify_mode(config)
+            # A fresh run verifies every selected row and may delete a previous output first, so route them all up
+            # front. Resume and append delete nothing and route only the rows the cache leaves to verify.
+            fresh = not (config.resume_from_cache or config.append)
+            force_warning = await _guard_reverify_mode(
+                config, selected_rows=(lambda: _selected_verify_payloads(config)) if fresh else None
+            )
             if force_warning:
                 print(force_warning)
                 output_name_prefix = "unsafe_"
