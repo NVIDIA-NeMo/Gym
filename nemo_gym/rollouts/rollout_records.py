@@ -378,17 +378,39 @@ class _IncompleteRow(Exception):
         self.consumed = consumed
 
 
+class _HashingReader:
+    """A binary file whose ``readline`` adds every byte it returns to ``digest``: the digest of exactly what was read."""
+
+    def __init__(self, file: BinaryIO, digest: "hashlib._Hash") -> None:
+        self._file = file
+        self._digest = digest
+
+    def readline(self, size: int = -1) -> bytes:
+        line = self._file.readline(size)
+        self._digest.update(line)
+        return line
+
+    def fileno(self) -> int:
+        return self._file.fileno()
+
+
 def _indexed_records(
-    path: Path, *, end_offset: int | None = None, skip_keys: frozenset[str] = frozenset()
+    path: Path,
+    *,
+    end_offset: int | None = None,
+    skip_keys: frozenset[str] = frozenset(),
+    digest: "hashlib._Hash | None" = None,
 ) -> Iterator[tuple[RolloutRecord, dict]]:
     """Scan one record at a time, retaining its original byte coordinates.
 
     With ``skip_keys`` a row larger than ``PROJECTED_ROW_BYTES`` is read in chunks and parsed without those
     top-level values. A re-judgment that must authenticate a projected predecessor separately reads that full record.
+    ``digest`` receives every byte the scan reads, so a caller can check what was parsed without hashing it again.
     """
     if not path.exists():
         return
-    with path.open("rb") as file:
+    with path.open("rb") as source:
+        file = source if digest is None else _HashingReader(source, digest)
         stat = os.fstat(file.fileno())
         file_identity = (stat.st_dev, stat.st_ino)
         offset = 0
@@ -661,6 +683,8 @@ class RolloutRecords:
         # The masked attempts an operator approved to run again (`--rerun-masked-without-artifact`), by (task, rollout,
         # attempt): each only for the attempt it names.
         self.rerun_masked: frozenset[tuple[int, int, int]] = frozenset()
+        # The SHA-256 of the bytes `load(digest_sources=True)` parsed from each outcome file, by path.
+        self.source_digests: dict[Path, str] = {}
 
     @property
     def attempt_cap(self) -> int:
@@ -829,10 +853,12 @@ class RolloutRecords:
         import_legacy: bool = False,
         outcome_limits: dict[Path, int] | None = None,
         skip_keys: frozenset[str] = frozenset(),
+        digest_sources: bool = False,
     ) -> "RolloutRecords":
         """Index outcomes, optionally restricted to prefixes captured before the manifest read.
 
         ``skip_keys`` names top-level row values that no selection rule reads; large rows are parsed without them.
+        ``digest_sources`` records in ``source_digests`` the SHA-256 of the bytes parsed from each outcome file.
         """
         expected = list(read_records(materialized_path_for(output)))
         if _digest(expected) != manifest.materialized_digest:
@@ -849,8 +875,12 @@ class RolloutRecords:
         resubmit_offset = load_resubmit_offset(output)
         resubmitted = resubmit_offset_path_for(output).exists()
         for path in (failures_path_for(output), output):
+            digest = hashlib.sha256() if digest_sources else None
             for record, payload in _indexed_records(
-                path, end_offset=outcome_limits[path] if outcome_limits is not None else None, skip_keys=skip_keys
+                path,
+                end_offset=outcome_limits[path] if outcome_limits is not None else None,
+                skip_keys=skip_keys,
+                digest=digest,
             ):
                 if payload.get("_ng_omitted_rollout") and (
                     payload.get("_ng_dispatch_drained") or payload.get("_ng_unrouted_run_error")
@@ -890,6 +920,8 @@ class RolloutRecords:
                     if path == failures_path_for(output)
                     else not resubmitted,
                 )
+            if digest is not None:
+                state.source_digests[path] = digest.hexdigest()
         for identity, pending in manifest.pending_rejudge.items():
             latest = state.payloads.get((identity, state.latest.get(identity)))
             if latest is None or not rejudgment_admission_closed_by(

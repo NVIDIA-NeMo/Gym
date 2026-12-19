@@ -148,6 +148,78 @@ def test_manifest_changed_during_store_read_stops(tmp_path, monkeypatch):
     assert after.managed_selection is None and decide(after).action.value == "stop"
 
 
+@pytest.mark.parametrize("name", ["rollouts.jsonl", "rollouts_failures.jsonl"])
+def test_an_outcome_appended_after_the_store_read_stops(tmp_path, monkeypatch, name):
+    # The Store's digests cover the bytes it parsed; only the closing stat check sees a row saved after the parse.
+    save_store_run(tmp_path, "infra")
+    raw = collect_isolated(tmp_path)
+    original = RolloutStore.read
+
+    def appending(*args, **kwargs):
+        store = original(*args, **kwargs)
+        with (tmp_path / "artifacts" / name).open("ab") as handle:
+            handle.write(b"{}\n")
+        return store
+
+    monkeypatch.setattr(RolloutStore, "read", appending)
+    after = select_managed_evidence(raw, tmp_path)
+    assert after.managed_selection is None
+    assert "during authoritative selection" in after.managed_reader_error
+    assert decide(after).action.value == "stop"
+
+
+@pytest.mark.parametrize(("name", "kind"), [("rollouts.jsonl", "healthy"), ("rollouts_failures.jsonl", "infra")])
+def test_a_same_size_rewrite_after_the_store_read_stops_when_stat_is_unchanged(tmp_path, monkeypatch, name, kind):
+    # Within one timestamp tick a same-size rewrite changes no stat field; only the closing hash sees it.
+    save_store_run(tmp_path, kind)
+    raw = collect_isolated(tmp_path)
+    path = tmp_path / "artifacts" / name
+    original_read, real_stat, real_fstat = RolloutStore.read, os.stat, os.fstat
+    frozen = {}
+
+    def rewriting(*args, **kwargs):
+        store = original_read(*args, **kwargs)
+        data = bytearray(path.read_bytes())
+        letter = next(i for i, byte in enumerate(data) if chr(byte).isalpha())
+        data[letter] ^= 0x20
+        frozen["stat"] = real_stat(path)
+        path.write_bytes(bytes(data))
+        return store
+
+    def stat(target, *args, **kwargs):
+        if "stat" in frozen and os.fspath(target) == os.fspath(path):
+            return frozen["stat"]
+        return real_stat(target, *args, **kwargs)
+
+    def fstat(fd):
+        if "stat" in frozen and os.readlink(f"/proc/self/fd/{fd}") == os.fspath(path):
+            return frozen["stat"]
+        return real_fstat(fd)
+
+    monkeypatch.setattr(RolloutStore, "read", rewriting)
+    monkeypatch.setattr(os, "stat", stat)
+    monkeypatch.setattr(os, "fstat", fstat)
+    after = select_managed_evidence(raw, tmp_path)
+    assert "stat" in frozen and (tmp_path / "artifacts" / name).stat() == frozen["stat"]
+    assert after.managed_selection is None
+    assert "during authoritative selection" in after.managed_reader_error
+    assert decide(after).action.value == "stop"
+
+
+def test_outcome_files_linked_under_another_stem_are_selected(tmp_path):
+    save_store_run(tmp_path, "healthy")
+    artifacts = tmp_path / "artifacts"
+    real = tmp_path / "real"
+    real.mkdir()
+    for path in list(artifacts.iterdir()):
+        if path.name.startswith("rollouts"):
+            target = real / path.name.replace("rollouts", "data", 1)
+            path.rename(target)
+            path.symlink_to(target)
+    selected = select_managed_evidence(collect_isolated(tmp_path), tmp_path)
+    assert selected.managed_selection is not None, selected.managed_reader_error
+
+
 def test_missing_saved_attempt_cap_is_not_replaced_by_process_defaults(tmp_path):
     save_store_run(tmp_path, "infra")
     path = tmp_path / "artifacts/rollouts_manifest.json"
@@ -226,6 +298,93 @@ def test_managed_selection_never_materializes_a_whole_rollout_file(tmp_path, mon
     selected = select_managed_evidence(raw, tmp_path)
     assert selected.managed_reader_error is None
     assert decide(selected).action.value == "noop"
+
+
+class _CountingFile:
+    """A binary file that adds the bytes each read returns to ``counts[name]``."""
+
+    def __init__(self, file, counts, name):
+        self._file, self._counts, self._name = file, counts, name
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return self._file.__exit__(*args)
+
+    def __getattr__(self, attribute):
+        return getattr(self._file, attribute)
+
+    def read(self, *args):
+        data = self._file.read(*args)
+        self._counts[self._name] += len(data)
+        return data
+
+    def readline(self, *args):
+        data = self._file.readline(*args)
+        self._counts[self._name] += len(data)
+        return data
+
+
+def test_managed_selection_reads_each_outcome_file_twice(tmp_path, monkeypatch):
+    # The Store hashes the outcome bytes it parses, and one closing hash checks them after the selection. Hashing the
+    # files again before the selection, or twice after it, would read multi-hundred-GB histories several more times
+    # before a continuation can start.
+    save_store_run(tmp_path, "infra", n=64)
+    raw = collect_isolated(tmp_path)
+    artifacts = tmp_path / "artifacts"
+    sizes = {name: (artifacts / name).stat().st_size for name in ("rollouts.jsonl", "rollouts_failures.jsonl")}
+    counts = Counter()
+    path_open = type(tmp_path).open
+
+    def counting(path, mode="r", *args, **kwargs):
+        file = path_open(path, mode, *args, **kwargs)
+        return _CountingFile(file, counts, path.name) if path.name in sizes and "b" in mode else file
+
+    monkeypatch.setattr(type(tmp_path), "open", counting)
+    selected = select_managed_evidence(raw, tmp_path)
+    assert selected.managed_reader_error is None
+    assert decide(selected).action.value == "resubmit"
+    assert {name: counts[name] for name in sizes} == {name: 2 * size for name, size in sizes.items()}
+
+
+def test_a_rewrite_during_the_store_read_is_refused_even_when_undone_after_it(tmp_path, monkeypatch):
+    # A same-size rewrite that the Store parses and that is undone before the selection ends leaves the bytes on
+    # disk as the collector read them. Only the digest of what the Store parsed shows the Store read other bytes.
+    save_store_run(tmp_path, "healthy", n=64)
+    raw = collect_isolated(tmp_path)
+    saved = tmp_path / "artifacts" / "rollouts.jsonl"
+    original = saved.read_bytes()
+    stat = saved.stat()
+    rewritten = original[:-12] + original[-12:].replace(b"1.0", b"0.0")
+    assert len(rewritten) == len(original) and rewritten != original
+    read = RolloutStore.read.__func__
+
+    def rewriting_read(cls, *args, **kwargs):
+        path_open = type(saved).open
+
+        def opening(path, mode="r", *a, **k):
+            file = path_open(path, mode, *a, **k)
+            if path == saved and mode == "rb":
+                # The rewrite lands after the reader has buffered the first rows, so it parses a mix.
+                file.readline()
+                file.seek(0)
+                saved.write_bytes(rewritten)
+            return file
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(type(saved), "open", opening)
+            store = read(cls, *args, **kwargs)
+        saved.write_bytes(original)
+        os.utime(saved, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        return store
+
+    monkeypatch.setattr(RolloutStore, "read", classmethod(rewriting_read))
+    selected = select_managed_evidence(raw, tmp_path)
+    assert saved.read_bytes() == original
+    assert selected.managed_selection is None
+    assert "between the collector and the Store reader" in selected.managed_reader_error
+    assert decide(selected).action.value == "stop"
 
 
 def _select_counting_resolves(job):

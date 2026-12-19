@@ -458,8 +458,8 @@ def trial_items(value, key, fields):
         return None
     return [{k: item[k] for k in fields if k in item} if isinstance(item, dict) else None
             for item in value[key]]
-# Parsed sources whose parsed bytes differ from the opening snapshot: like a changed closing snapshot, unstable.
-changed_while_reading = set()
+# The SHA-256 of the bytes each parsed source was read from (rows()): the snapshot digest of that source.
+parsed_digests = {}
 # Artifacts that exist but cannot be read, relative to the job dir: recorded as unknown, never a crash.
 unreadable = set()
 # A line longer than BIG_LINE bytes is read in chunks and parsed with the long strings of its bulky top-level values
@@ -728,13 +728,14 @@ def rows(name, skip=0):
     if not os.path.exists(p):
         return None
     out = []
-    # The parse hashes every byte it reads: it must read exactly the opening snapshot's bytes. This catches a rewrite
-    # before or during the parse, an ABA one included, without a separate hashing pass.
+    # The parse hashes every byte it reads, so the parsed bytes are the source's snapshot without a hashing pass. A
+    # second reader proves they did not change while read: the Store reader for a Store run, else the closing hash.
     read = hashlib.sha256()
     try:
         source = open(p, "rb")
     except OSError:
         unreadable.add(os.path.relpath(p, d))
+        parsed_digests[name] = "unreadable"
         return None
     with source as fh:
         for i, line in lines(fh, read):
@@ -884,8 +885,7 @@ def rows(name, skip=0):
                     if key in r:
                         selected[key] = r[key]
             out.append(selected)
-    if read.hexdigest() != source_snapshot[name]:
-        changed_while_reading.add(name)
+    parsed_digests[name] = read.hexdigest()
     return out
 def num(name):
     # (value, state): "absent" when the chain never wrote the file, "malformed" when it cannot be read as a number.
@@ -937,8 +937,9 @@ def followup_claims():
     return job_ids(".gym_followup_queued.")
 def sha256(path):
     # One bounded pass with stable stat identity. A same-size in-place rewrite within one timestamp tick keeps the
-    # identity: the opening and closing snapshots compare bytes, and rows() checks the bytes it parses against the
-    # opening snapshot, so such a rewrite of a parsed source is caught even when it is undone before closing.
+    # identity: the opening and closing snapshots compare bytes. A parsed source's opening digest is the digest of
+    # the bytes its parse read, so a rewrite of it is caught even when undone: by the closing hash, or for a Store
+    # run by its Store reader.
     identity = lambda stat: (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
     try:
         source = open(path, "rb")
@@ -977,8 +978,21 @@ def followup_snapshot():
         return (identity(after), claims) if identity(before) == identity(after) else None
     except (OSError, RuntimeError):
         return None
+def stat_identity(path):
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return "unreadable"
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 initial_followups = followup_snapshot()
-source_snapshot = {name: sha256(os.path.join(a, name)) for name in source_files}
+# The parsed sources are hashed by their parse, which runs here so the digest-bound checks below can use them.
+PARSED = ("rollouts_materialized_inputs.jsonl", "rollouts.jsonl", "rollouts_failures.jsonl")
+source_snapshot = {name: sha256(os.path.join(a, name)) for name in source_files if name not in PARSED}
+parsed_stats = {name: stat_identity(os.path.join(a, name)) for name in PARSED}
+parsed = {name: rows(name) for name in PARSED}
+source_snapshot.update({name: parsed_digests.get(name) for name in PARSED})
 accounting_files = (".gym_infra_retries", ".gym_accumulated_walltime", ".gym_job_chain", ".gym_infra_retry_extension",
                     ".gym_chain_incomplete", "../resolved-config.yaml", "artifacts/rollouts_resubmit_offset")
 accounting_snapshot = {name: sha256(os.path.join(d, name)) for name in accounting_files}
@@ -1159,8 +1173,8 @@ except FileNotFoundError:
 except (OSError, ValueError, AttributeError):
     # A selection record that cannot be read still says the run was a subset.
     task_selection = {"source": None, "tasks": None, "rows": None, "task_ids_sha256": None}
-collected = {"materialized": rows("rollouts_materialized_inputs.jsonl"), "results": rows("rollouts.jsonl"),
-                  "failures": rows("rollouts_failures.jsonl") or [], "resubmit_offset": offset, "infra_retries_used": num(".gym_infra_retries")[0],
+collected = {"materialized": parsed["rollouts_materialized_inputs.jsonl"], "results": parsed["rollouts.jsonl"],
+                  "failures": parsed["rollouts_failures.jsonl"] or [], "resubmit_offset": offset, "infra_retries_used": num(".gym_infra_retries")[0],
                   "infra_retries_state": "unknown" if unknown_accounting else num(".gym_infra_retries")[1],
                   "walltime_used_s": num(".gym_accumulated_walltime")[0],
                   "walltime_state": "unknown" if unknown_accounting else num(".gym_accumulated_walltime")[1], "job_chain": chain,
@@ -1169,11 +1183,16 @@ collected = {"materialized": rows("rollouts_materialized_inputs.jsonl"), "result
                   "coverage_allocation_id": coverage_allocation_id, "coverage_writer_unrecorded": coverage_writer_unrecorded,
                   "coverage_scored": coverage_scored,
                   "benchmark_metric_coverage": benchmark_metric_coverage, "task_selection": task_selection}
-# One closing snapshot: every source hash above is the opening one, so a change during collection shows up here.
-closing_snapshot = {name: sha256(os.path.join(a, name)) for name in source_files}
-if quality is not None and (source_snapshot != closing_snapshot or changed_while_reading):
+# One closing snapshot, so a change during collection shows up here. A Store run's parsed sources are parsed again by
+# its Store reader, which refuses bytes other than these digests: their stat is enough here. A run without a Store
+# has no second reader, so its closing snapshot hashes them again, which also catches a rewrite during the parse.
+closing_snapshot = {name: sha256(os.path.join(a, name)) for name in source_files
+                    if name not in PARSED or not any(managed_store)}
+sources_unchanged = (all(source_snapshot[name] == digest for name, digest in closing_snapshot.items())
+                     and parsed_stats == {name: stat_identity(os.path.join(a, name)) for name in PARSED})
+if quality is not None and not sources_unchanged:
     quality["source_matches"] = False
-stable_sources = (not changed_while_reading and source_snapshot == closing_snapshot
+stable_sources = (sources_unchanged
                   and accounting_snapshot == {name: sha256(os.path.join(d, name)) for name in accounting_files}
                   and initial_followups is not None and initial_followups == followup_snapshot())
 collected["source_digests"] = source_snapshot if stable_sources else None
@@ -1448,6 +1467,8 @@ class CollectedEvidence(BaseModel):
     # True when the run's Store reader applies the approvals of ``RERUN_MASKED_JOURNAL_NAME``; None from a reader
     # that predates them, which would not run an approved result again.
     rerun_masked_applied: bool | None = None
+    # The Store's coverage as its reader selected it, None before a Store reader ran.
+    store_coverage: dict[str, Any] | None = None
     # The run's configured infra-retry cap (its saved resume_config), set by the executor that read it.
     infra_retries_configured: int | None = None
     # The marker line of a continuation that ended before it queued its follow-up, None when there is none.
@@ -1468,15 +1489,17 @@ class CollectedEvidence(BaseModel):
 READER_PLACEMENT_FIELDS = ("collector_host", "collector_fallback_reason", "reader_host", "reader_fallback_reason")
 
 
-def _managed_source_digest(path: Path) -> str | None:
+def _managed_source_digest(path: Path, *, passes: int = 2) -> str | None:
     """Hash one stable file with bounded memory, using the exporter's existing identity checks.
 
     Two streaming passes must agree on stat identity and bytes: a same-size in-place rewrite within one timestamp
     tick changes no stat field. This doubles source reads; it does not make the reader atomic against ABA writes.
+    One pass is enough when the caller compares the digest with one an earlier reader recorded: a rewrite during the
+    pass then yields a digest that differs from it.
     """
     identity = lambda stat: (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
     first = None
-    for _ in range(2):
+    for _ in range(passes):
         try:
             source = path.open("rb")
         except FileNotFoundError:
@@ -1567,9 +1590,11 @@ def select_managed_evidence(collected: CollectedEvidence, job_dir: Path) -> Coll
         from nemo_gym.rollouts import RolloutStore, logical_rollout_id
 
         artifacts = job_dir / "artifacts"
+        # The Store hashes the outcome files while it parses them, so they are not hashed before its read. They are
+        # hashed once after the selection: the Store reads some rows again while it loads, which its digest does not
+        # cover, and a same-size rewrite within one timestamp tick changes no stat field.
+        outcome_names = ("rollouts.jsonl", "rollouts_failures.jsonl")
         names = (
-            "rollouts.jsonl",
-            "rollouts_failures.jsonl",
             "rollouts_materialized_inputs.jsonl",
             "rollouts_resolved_config.yaml",
             "rollouts_aggregate_metrics.json",
@@ -1586,12 +1611,37 @@ def select_managed_evidence(collected: CollectedEvidence, job_dir: Path) -> Coll
         def snapshot():
             return {name: _managed_source_digest(artifacts / name) for name in names}
 
-        if collected.source_digests is None or collected.source_digests != snapshot():
+        def outcome_stats():
+            stats = {}
+            for name in outcome_names:
+                try:
+                    stat = (artifacts / name).stat()
+                except FileNotFoundError:
+                    stats[name] = None
+                    continue
+                stats[name] = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+            return stats
+
+        def unchanged(current):
+            return all(collected.source_digests.get(name) == digest for name, digest in current.items())
+
+        if collected.source_digests is None or not unchanged(snapshot()):
             raise ValueError("managed source changed or has no stable collection snapshot")
-        # No selection rule reads a trajectory or model-call capture: large rows are read without them.
-        store = RolloutStore.read(artifacts / "rollouts.jsonl", import_legacy=False, skip_keys=STORE_SKIP_KEYS)
+        outcomes_before = outcome_stats()
+        # No selection rule reads a trajectory or model-call capture: large rows are read without them. The Store
+        # parses exactly the bytes the collector parsed, or the digests differ.
+        store = RolloutStore.read(
+            artifacts / "rollouts.jsonl", import_legacy=False, skip_keys=STORE_SKIP_KEYS, digest_sources=True
+        )
         if store is None or collected.materialized is None:
             raise ValueError("managed source has no readable manifest or inventory")
+        # Compare by resolved path: the Store reads through links that the collector opened by name.
+        outcome_sources = {(artifacts / name).resolve(): name for name in outcome_names}
+        store_digests = {path.resolve(): digest for path, digest in store.source_digests.items()}
+        if set(store_digests) != set(outcome_sources) or not unchanged(
+            {outcome_sources[path]: digest for path, digest in store_digests.items()}
+        ):
+            raise ValueError("managed source changed between the collector and the Store reader")
         if store.manifest.max_rollout_attempts is None:
             raise ValueError("managed manifest does not preserve its rollout attempt cap")
         unresolved_rejudgments = store.unresolved_rejudgments()
@@ -1647,7 +1697,11 @@ def select_managed_evidence(collected: CollectedEvidence, job_dir: Path) -> Coll
         results, checkpoint_enabled = _managed_trial_metadata(
             artifacts, collected.source_digests, collected.quality, results, store
         )
-        if collected.source_digests != snapshot():
+        if (
+            not unchanged(snapshot())
+            or outcome_stats() != outcomes_before
+            or not unchanged({name: _managed_source_digest(artifacts / name, passes=1) for name in outcome_names})
+        ):
             raise ValueError("managed source changed during authoritative selection")
         return collected.model_copy(
             update={
@@ -1658,6 +1712,7 @@ def select_managed_evidence(collected: CollectedEvidence, job_dir: Path) -> Coll
                 "unresolved_rejudgments": unresolved_rejudgments,
                 "attempt_extension_applied": store.attempt_extension,
                 "rerun_masked_applied": True,
+                "store_coverage": coverage,
             }
         )
     except ImportError as error:
