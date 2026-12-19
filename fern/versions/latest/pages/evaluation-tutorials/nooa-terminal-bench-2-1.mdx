@@ -3,7 +3,7 @@ title: "Terminal-Bench 2.1 with NOOA"
 description: "Run NOOA with the canonical Terminal-Bench 2.1 preparation and verifier."
 ---
 
-The [NOOA recipe](https://github.com/NVIDIA-NeMo/Gym/blob/main/benchmarks/terminal_bench_2_1/nooa.yaml)
+The [NOOA recipe](https://github.com/NVIDIA-NeMo/Gym/blob/main/benchmarks/terminal_bench_2_1/nooa_legacy_agent.yaml)
 runs NOOA inside the task sandbox and reuses Terminal-Bench 2.1's existing preparation and resources server.
 The run wrapper composes three parts:
 
@@ -33,21 +33,21 @@ under `benchmark.resources_servers.terminal_bench_2_1`; NOOA overrides belong un
 `agent.responses_api_agents.nooa_agent`.
 
 To run Atom, NOOA's general-purpose agent, under its benchmark policy, pass
-`benchmarks/terminal_bench_2_1/atom.yaml` in place of `benchmarks/terminal_bench_2_1/nooa.yaml` in each command.
+`benchmarks/terminal_bench_2_1/atom_legacy_agent.yaml` in place of `benchmarks/terminal_bench_2_1/nooa_legacy_agent.yaml` in each command.
 
 From the repository root:
 
 ```bash
-gym eval prepare --config benchmarks/terminal_bench_2_1/nooa.yaml \
+gym eval prepare --config benchmarks/terminal_bench_2_1/nooa_legacy_agent.yaml \
     --config private-policy-provider.yaml
 
 gym env resolve \
-    --config benchmarks/terminal_bench_2_1/nooa.yaml \
+    --config benchmarks/terminal_bench_2_1/nooa_legacy_agent.yaml \
     --config responses_api_models/vllm_model/configs/vllm_model.yaml \
     --config private-policy-provider.yaml
 
 gym eval run \
-    --config benchmarks/terminal_bench_2_1/nooa.yaml \
+    --config benchmarks/terminal_bench_2_1/nooa_legacy_agent.yaml \
     --config responses_api_models/vllm_model/configs/vllm_model.yaml \
     --config private-policy-provider.yaml \
     --split benchmark --limit 1 --concurrency 1 --num-repeats 1 \

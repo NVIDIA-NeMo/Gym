@@ -30,6 +30,8 @@ CONFIGS = [
     ["benchmarks/swebench/pro/atom.yaml"],
     ["benchmarks/terminal_bench_2_1/nooa.yaml"],
     ["benchmarks/terminal_bench_2_1/atom.yaml"],
+    ["benchmarks/terminal_bench_2_1/nooa_legacy_agent.yaml"],
+    ["benchmarks/terminal_bench_2_1/atom_legacy_agent.yaml"],
     ["benchmarks/gdpval/nooa.yaml"],
     ["benchmarks/terminal_bench_4/nooa.yaml"],
     ["benchmarks/officeqa_pro/configs/nooa.yaml"],
@@ -44,10 +46,19 @@ ATOM_BENCHMARK_KWARGS = {
     "experimental_done_reflection": False,
     "benchmark_allow_session_titles": False,
 }
+# The live-context policy a benchmark config states, so that a run does not depend on a default.
+SNAPSHOT_EVERY_FIVE_TURNS = {
+    "render_config": {"live_context": {"kind": "append", "every_n_turns": 5}},
+}
+# The BenchAgent configs that set agent_kwargs; every other one leaves them empty.
+BENCH_AGENT_KWARGS = {
+    "benchmarks/terminal_bench_2_1/nooa.yaml": SNAPSHOT_EVERY_FIVE_TURNS,
+}
 ATOM_CONFIGS = {
     "responses_api_agents/nooa_agent/configs/nooa_atom_agent.yaml": ATOM_BENCHMARK_KWARGS,
     "benchmarks/swebench/pro/atom.yaml": ATOM_BENCHMARK_KWARGS,
-    "benchmarks/terminal_bench_2_1/atom.yaml": ATOM_BENCHMARK_KWARGS,
+    "benchmarks/terminal_bench_2_1/atom.yaml": ATOM_BENCHMARK_KWARGS | SNAPSHOT_EVERY_FIVE_TURNS,
+    "benchmarks/terminal_bench_2_1/atom_legacy_agent.yaml": ATOM_BENCHMARK_KWARGS,
     "benchmarks/terminal_bench_4/nooa.yaml": ATOM_BENCHMARK_KWARGS,
     "benchmarks/babyvision_opencode_question_only/nooa.yaml": ATOM_BENCHMARK_KWARGS,
 }
@@ -89,7 +100,8 @@ def test_a_config_that_binds_this_agent_loads_once_the_policy_model_is_given(pat
         assert config.context_window == POLICY_MODEL["context_window"]
         expected = ATOM_CONFIGS.get(paths[-1])
         if expected is None:
-            assert (config.agent, config.agent_kwargs) == ("nooa_bench.gym:BenchAgentHarness", {})
+            bench_kwargs = BENCH_AGENT_KWARGS.get(paths[-1], {})
+            assert (config.agent, config.agent_kwargs) == ("nooa_bench.gym:BenchAgentHarness", bench_kwargs)
         else:
             assert (config.agent, config.agent_kwargs) == ("nooa_atom.gym:AtomHarness", expected)
 
