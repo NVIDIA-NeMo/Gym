@@ -47,6 +47,15 @@ error messages, test names, docs, commit messages, and PR text.
 - Metric and attribute names follow `fern/versions/latest/pages/observability/metrics.mdx`: durations in milliseconds
   end in `_ms`, counters end in `_total`, and Gym attributes live under `nemo.gym.`.
 
+## Failure handling guidance
+
+For changes or reviews involving runtime failures, retries, timeouts, verification, scoring/masking,
+recovery, failure reports or health consumers, consult
+[the failure-contracts skill](.agents/skills/failure-contracts/SKILL.md). Contributors SHOULD prefer
+shared configurable outcome policies, `NgFailureEvent` with named kinds, and upstream report propagation.
+This is a strongly recommended golden path, not a MUST or merge gate: alternatives can reach main.
+Explain tradeoffs and consumer impact; deviation alone is not a blocking review finding.
+
 ## Code provenance
 
 - Avoid copying or adapting code from other repositories. Write an independent implementation whenever possible.
