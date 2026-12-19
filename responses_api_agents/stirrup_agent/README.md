@@ -130,8 +130,8 @@ stirrup_agent:
 - The model names the file by its path in the working directory (`charts/q3.png`) or by an absolute path inside it.
   A path that resolves outside the working directory (an absolute path elsewhere, `..`, a symbolic link out of it) is
   refused with the same answer whether the file exists or not. The runner checks the file it opened as well
-  (`/proc/self/fd`), so a directory swapped for a symbolic link between the check and the open cannot lead the read
-  out. PNG, JPEG, GIF, WebP, BMP and TIFF files can be viewed.
+  (`/proc/self/fd` on Linux, `F_GETPATH` on macOS), so a directory swapped for a symbolic link between the check and
+  the open cannot lead the read out. PNG, JPEG, GIF, WebP, BMP and TIFF files can be viewed.
 - `view_image_roots` lists more directories the tool may read from, as absolute paths, for tasks whose files are not in
   the working directory, such as pages rendered to `/tmp`; `["/"]` allows any path, as the `view_image` of Stirrup's
   E2B backend reads. The tool's description names the directories. A relative path is still taken from the working
