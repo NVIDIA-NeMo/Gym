@@ -1167,6 +1167,105 @@ def test_recover_refuses_a_job_sh_that_would_reset_the_budget(tmp_path: Path, sl
     assert (job_dir / RETRY_FILE_NAME).read_text() == "2\n"
 
 
+def _without_bounded_budgets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> tuple[Path, str, list[bool]]:
+    """A resumable run whose job.sh an older launcher rendered without bounded recovery budgets, and a list that
+    records, for each evidence read, whether the job.sh refusal was already reported."""
+    from nemo_gym.orchestration.executors.slurm.resume_script import BOUNDED_BUDGET_MARKER
+
+    job_dir, script, _ = _resumable_run(tmp_path)
+    script = script.replace(BOUNDED_BUDGET_MARKER, "")
+    (job_dir / "job.sh").write_text(script)
+    reported_before_read: list[bool] = []
+    read = SlurmExecutor.recovery_evidence
+
+    def recovery_evidence(self, *args, **kwargs):
+        reported_before_read.append("predates bounded recovery budgets" in caplog.text)
+        return read(self, *args, **kwargs)
+
+    monkeypatch.setattr(SlurmExecutor, "recovery_evidence", recovery_evidence)
+    return job_dir, script, reported_before_read
+
+
+def test_inspect_reports_an_incompatible_job_sh_as_a_stop_before_the_evidence_read(
+    tmp_path: Path, slurm_bin: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    job_dir, script, reported_before_read = _without_bounded_budgets(tmp_path, monkeypatch, caplog)
+
+    out = inspect_recovery(*_handle(job_dir))
+
+    assert reported_before_read == [True]
+    assert out.ok is False and out.dispatched is None
+    assert out.decision.action.value == "stop"
+    assert "predates bounded recovery budgets" in out.decision.reason
+    assert "(recovery would resubmit:" in out.decision.reason
+    assert out.gate_task["status"] == "FAILED"
+    assert any("predates bounded recovery budgets" in error for error in out.gate_task["errors"])
+    assert not (slurm_bin / "cwd").exists()
+    assert (job_dir / "job.sh").read_text() == script
+
+
+def test_the_verdict_of_an_incompatible_job_sh_names_the_repin_that_renders_it_again(
+    tmp_path: Path, slurm_bin: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    job_dir, _, _ = _without_bounded_budgets(tmp_path, monkeypatch, caplog)
+    commit = "a" * 40
+    monkeypatch.setattr(SlurmExecutor, "gym_pin", lambda self, record: commit)
+    monkeypatch.setattr(SlurmExecutor, "installed_commit", lambda self: commit)
+
+    out = inspect_recovery(*_handle(job_dir))
+
+    assert out.operator_verdict["state"] == "needs_action"
+    assert f"--repin {commit} --repin-reason TEXT" in out.operator_verdict["action"]
+    assert "no recovery command is known" not in out.operator_verdict["action"]
+
+
+def test_recover_refuses_an_incompatible_job_sh_naming_the_commits_and_the_repin(
+    tmp_path: Path, slurm_bin: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    job_dir, script, reported_before_read = _without_bounded_budgets(tmp_path, monkeypatch, caplog)
+    commit = "a" * 40
+    monkeypatch.setattr(SlurmExecutor, "gym_pin", lambda self, record: commit)
+    monkeypatch.setattr(SlurmExecutor, "installed_commit", lambda self: commit)
+
+    with pytest.raises(RuntimeError, match="predates bounded recovery budgets") as refused:
+        recover(*_handle(job_dir))
+
+    assert reported_before_read == [True]
+    assert f"the run is pinned at Gym {commit}, this launcher is Gym {commit}" in str(refused.value)
+    assert f"recover with --repin {commit} --repin-reason TEXT" in str(refused.value)
+    assert not (slurm_bin / "cwd").exists()
+    assert (job_dir / "job.sh").read_text() == script
+    assert (job_dir / RETRY_FILE_NAME).read_text() == "2\n"
+
+
+@pytest.mark.parametrize(
+    "removed, extend_retries, error",
+    [
+        ("GYM_RESUBMIT_KEEP_BUDGET", 0, "predates budget-preserving recovery"),
+        ("# --- Bounded resume budgets v1 ---", 0, "predates bounded recovery budgets"),
+        ("# --- Recorded retry extension v1 ---\n", 1, "predates recorded retry extensions"),
+    ],
+)
+def test_the_locked_resubmit_still_refuses_a_job_sh_the_early_check_could_not_read(
+    tmp_path: Path, slurm_bin: Path, monkeypatch: pytest.MonkeyPatch, removed: str, extend_retries: int, error: str
+) -> None:
+    job_dir, script, _ = _resumable_run(tmp_path)
+    assert removed in script
+    script = script.replace(removed, "UNUSED" if "KEEP_BUDGET" in removed else "")
+    (job_dir / "job.sh").write_text(script)
+    # The early check returns None when it cannot run, so the resubmit's own check is the guard.
+    monkeypatch.setattr(SlurmExecutor, "job_script_refusal", lambda self, *args, **kwargs: None)
+
+    with pytest.raises(RuntimeError, match=error) as refused:
+        recover(*_handle(job_dir), extend_retries=extend_retries)
+
+    assert "the saved job.sh cannot be queued" not in str(refused.value)
+    assert not (slurm_bin / "env").exists()
+    assert (job_dir / RETRY_FILE_NAME).read_text() == "2\n"
+
+
 def _core_pending(job_dir: Path, monkeypatch: pytest.MonkeyPatch, cap: int) -> list[tuple[int, int]]:
     """The inputs rollout collection's resume would run (`_load_from_cache`), as a resume without resubmit loads it."""
     from types import SimpleNamespace
