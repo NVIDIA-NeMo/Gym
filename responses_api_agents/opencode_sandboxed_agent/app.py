@@ -116,6 +116,7 @@ from responses_api_agents.opencode_agent.runtime import (
     OBSERVABILITY_PATCH,
     OPENCODE_VERSION,
     apply_observability_patch,
+    argv_prompt,
     command_failure_reason,
 )
 
@@ -147,6 +148,8 @@ _RIPGREP_UPLOAD_MAX_CONCURRENT = 2
 _REMOTE_ASSISTANT_MESSAGE_PLUGIN = "/tmp/nemo-gym-opencode-assistant-message-header.js"
 # Written by stable-date.js once it pins a date; must match its MARKER.
 STABLE_DATE_MARKER = "/tmp/nemo-gym-stable-date-active"
+# Holds the user message for the first `opencode run`, which reads it on stdin (see the query delivery in responses).
+OPENCODE_QUERY_ENV = "NEMO_GYM_OPENCODE_QUERY"
 # Image parts of the user turn are uploaded here and handed to `opencode run -f`. Outside the task
 # workdir on purpose (see the export path below) and fixed because each rollout owns its sandbox.
 _REMOTE_ATTACHMENTS_DIR = "/tmp/nemo-gym-attachments"
@@ -641,16 +644,19 @@ class OpenCodeSandboxedAgentConfig(BaseResponsesAPIAgentConfig):
     # Values are shell-quoted individually. Keys are not validated: this is a raw passthrough.
     opencode_env: Dict[str, str] = Field(default_factory=dict)
 
-    # Pass the user message on stdin instead of as a positional argv.
+    # Send the user message verbatim instead of as `opencode run` builds it from one argv word.
     #
-    # `opencode run` re-wraps its message argv: cli/cmd/run.ts does
+    # The message always reaches `opencode run` on stdin from an exec environment variable, so the task
+    # text is on no command line (see the query delivery in `responses`). Off, stdin carries the message
+    # run.ts would build from the text as its one argv word, which is what the model received when the
+    # agent passed the text as an argument. `opencode run` re-wraps its message argv: cli/cmd/run.ts does
     #   [...args.message, ...(args["--"] ?? [])]
     #     .map((arg) => (arg.includes(" ") ? `"${arg.replace(/"/g, '\\"')}"` : arg)).join(" ")
     # so a single argv containing spaces -- which is every natural-language question -- reaches
     # the model wrapped in double quotes with every internal quote backslash-escaped. Verified
     # on this stack: all 400 BrowseComp rows arrived starting with a stray `"`, and 30 of 400
-    # had internal quotes mangled. Piping instead takes run.ts's `resolveRunInput(value, piped)`
-    # branch, which returns the piped text verbatim when the argv message is empty.
+    # had internal quotes mangled. On, stdin carries the text itself: run.ts's `resolveRunInput(value, piped)`
+    # returns the piped text verbatim when the argv message is empty.
     opencode_query_via_stdin: bool = False
 
     # Drop auto-compaction summaries from the converted output items. They are assistant messages
@@ -709,6 +715,9 @@ def _build_remote_opencode_install_command(
 
 def _extract_opencode_session_id(session_list_stdout: str) -> str:
     """Return the newest OpenCode session ID from ``session list`` JSON output."""
+    # With no saved session, `opencode session list` prints nothing and exits 0.
+    if not session_list_stdout.strip():
+        raise ValueError("OpenCode did not return any sessions")
     sessions = json.loads(session_list_stdout)
     if not isinstance(sessions, list) or not sessions:
         raise ValueError("OpenCode did not return any sessions")
@@ -1781,32 +1790,24 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
         run_env_str = f"OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX=1000000000 {xdg_home_str} {extra_env_str}"
         unset_proxy_str = f"{UNSET_PROXY_ENV} && " if self.config.opencode_unset_proxy_env else ""
 
-        # Query delivery. argv is the default and preserves today's behaviour exactly; stdin is
-        # opt-in (see `opencode_query_via_stdin`).
+        # Query delivery: stdin, from an environment variable of the exec, so the task text is on no command line. A
+        # task script that stops its service with `pkill -f <name>` signals every process whose command line contains
+        # <name>. With the text as an argument, an instruction that names the service put <name> in the command lines
+        # of `opencode run` and of the shell that runs it, and the task's own script killed the agent. The shell
+        # expands the variable when it runs the builtin `printf`, so no process gets the text as an argument.
         #
-        # The reason is run.ts's own rewrapping, NOT argument length and NOT shell escaping:
-        # `quote()` already makes any question safe as a single argv, and a natural-language
-        # question is nowhere near any execve argument limit. run.ts maps every argv message
-        # through `arg.includes(" ") ? '"' + arg.replace(/"/g, '\\"') + '"' : arg`, so the model
-        # receives a space-bearing question double-quoted with its inner quotes backslash-escaped.
-        # `resolveRunInput(message, piped)` returns the piped text verbatim only when that argv
-        # message is empty, which is why stdin mode passes no positional message at all.
-        query_seed_str = ""
-        query_arg_str = f"-- {quote(query)}"
-        if self.config.opencode_query_via_stdin:
-            # Piped straight into the run rather than staged through a temp file: run.ts gates on
-            # `process.stdin.isTTY`, which is false for a pipe exactly as it is for a redirect, so
-            # the pipe is a drop-in that leaves nothing behind in the sandbox's /tmp. printf '%s'
-            # keeps the bytes exact -- no trailing newline, no shell expansion.
-            #
-            # Precedence: `|` binds tighter than `&&`, so the chain below reads as
-            # `... && (printf ... | ... opencode run ...) && echo "OpenCode run finished"`. The
-            # chain waits on the pipeline, whose status is opencode's, so the trailing `&&` still
-            # gates on the run and no subshell is needed. Kept on one line because the backslashes
-            # in `command` below are Python string continuations: the sandbox shell sees one
-            # physical line, and a real newline here would be the only one.
-            query_seed_str = f"printf '%s' {quote(query)} | "
-            query_arg_str = ""
+        # run.ts reads stdin when the argv message is empty (`process.stdin.isTTY` is false for a pipe) and returns
+        # that text verbatim. By default stdin carries the message run.ts builds from the text as its one argv word
+        # (`argv_prompt`), so the model receives what it received when the text was an argument.
+        # `opencode_query_via_stdin` sends the text verbatim instead.
+        #
+        # Precedence: `|` binds tighter than `&&`, so the chain below reads as
+        # `... && (printf ... | ... opencode run ...) && echo "OpenCode run finished"`, and the trailing `&&` gates on
+        # the pipeline, whose status is opencode's.
+        query_env = {
+            OPENCODE_QUERY_ENV: query if self.config.opencode_query_via_stdin else argv_prompt(query),
+        }
+        query_seed_str = f"printf '%s' \"${OPENCODE_QUERY_ENV}\" | "
 
         # @bxyu-nvidia: Regarding `OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX=1000000000` below:
         # OpenCode defaults to 32k here https://github.com/anomalyco/opencode/blob/58a99916bb96edf5cf605dc03e1be1e4bacf9ff7/packages/opencode/src/provider/transform.ts#L21
@@ -1828,7 +1829,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
         required_mcp_str = f"NEMO_GYM_REQUIRED_MCP_SERVERS={quote(json.dumps(required_mcp_servers))}"
         agent_command = f"""
         {unset_proxy_str}{query_seed_str}{required_mcp_str} OPENCODE_CONFIG_CONTENT={quote(opencode_config_content)} {run_env_str} \
-            opencode run --title "NG dummy title" {opencode_debug_str} {opencode_thinking_str}{opencode_attachment_str} {query_arg_str} \
+            opencode run --title "NG dummy title" {opencode_debug_str} {opencode_thinking_str}{opencode_attachment_str} \
         && echo "OpenCode run finished"
         """
         if self.config.report_agent_sandbox_oom:
@@ -1869,6 +1870,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
         try:
             result = await sandbox.exec(
                 command=command,
+                env=query_env,
                 timeout_s=self.config.sandbox_timeout,
             )
             if self.config.idle_nudge is not None:
@@ -2075,11 +2077,13 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
         try:
             session_id = _extract_opencode_session_id(session_list_result.stdout or "")
         except (ValueError, TypeError) as exc:
+            # No saved session usually means the OpenCode command ended before `opencode run` saved one, for
+            # example in setup, so the reason carries that command's exit code and output.
             raise NgFailureEvent(
                 boundary="harness",
                 failure_kind=AGENT_ROUTE_FAILED,
                 operation="opencode.session_list",
-                failure_reason=str(exc),
+                failure_reason=command_failure_reason(f"{exc} after the OpenCode command", result),
             ) from exc
         try:
             export_result = await sandbox.exec(
