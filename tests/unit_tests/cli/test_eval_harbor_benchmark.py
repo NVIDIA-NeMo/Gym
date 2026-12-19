@@ -25,6 +25,17 @@ from tests.unit_tests.data.tasks.harbor.harbor_build_helpers import PULL_DOCKERF
 MINISWE_CONFIG = "responses_api_agents/mini_swe_agent/configs/mini_swe_agent_sandboxed.yaml"
 
 
+# The real check, kept for the tests that exercise it; the fixture below stubs it for the rest.
+_REQUIRE_SANDBOX_BLOCK = cli_eval.require_sandbox_block
+
+
+@pytest.fixture(autouse=True)
+def _skip_the_sandbox_block_check(monkeypatch):
+    """These tests drive task-folder commands without a sandbox provider to check later steps; the check that
+    refuses such a run is covered in tests/unit_tests/cli/test_cli_eval.py."""
+    monkeypatch.setattr(cli_eval, "require_sandbox_block", lambda *args, **kwargs: None)
+
+
 @pytest.fixture(autouse=True)
 def _isolate_extra_roots_env(monkeypatch: MonkeyPatch):
     monkeypatch.delenv(NEMO_GYM_EXTRA_ROOTS_ENV_VAR_NAME, raising=False)
@@ -315,6 +326,19 @@ class TestRunTargetWithABenchmark:
         assert seen["target"] == args.target == "terminal_bench_4"
         assert seen["agent"] == "mini_swe_agent"
         assert seen["rows_name"] == "tasks_mini_swe_agent.jsonl"
+
+    def test_a_sandbox_block_from_the_benchmark_config_needs_no_flag(
+        self, monkeypatch: MonkeyPatch, tmp_path, capsys
+    ) -> None:
+        """The run loads the benchmark config, so a `sandbox:` block there is what the server reads: no `--sandbox`
+        is needed, and preparation goes ahead. Without the block the run is refused before preparation."""
+        monkeypatch.setattr(cli_eval, "require_sandbox_block", _REQUIRE_SANDBOX_BLOCK)
+        monkeypatch.chdir(tmp_path)  # no env.yaml with a sandbox block
+        seen, _ = self._run(monkeypatch, tmp_path, config=_harbor_config(sandbox={"opensandbox": {}}))
+        assert seen["target"] == "terminal_bench_4"
+        with pytest.raises(SystemExit):
+            self._run(monkeypatch, tmp_path / "no-block")
+        assert "no `sandbox:` block" in capsys.readouterr().err
 
     def test_agent_type_swaps_the_harness(self, monkeypatch: MonkeyPatch, tmp_path) -> None:
         seen, _ = self._run(monkeypatch, tmp_path, agent_type="hermes_agent")

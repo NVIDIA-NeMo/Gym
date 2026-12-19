@@ -45,6 +45,13 @@ from tests.unit_tests.data.tasks.harbor.harbor_build_helpers import (
 from tests.unit_tests.data.tasks.harbor.test_harbor_build_plan import TestPlan as PlanCases
 
 
+@pytest.fixture(autouse=True)
+def _skip_the_sandbox_block_check(monkeypatch):
+    """These tests drive task-folder commands without a sandbox provider to check later steps; the check that
+    refuses such a run is covered in tests/unit_tests/cli/test_cli_eval.py."""
+    monkeypatch.setattr(cli_eval, "require_sandbox_block", lambda *args, **kwargs: None)
+
+
 class TestLoaderBuildMode:
     def test_a_built_image_is_picked_up_in_pull_mode(self, tmp_path):
         folder = tmp_path / "ds"

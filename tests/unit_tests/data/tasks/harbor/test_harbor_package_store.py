@@ -22,6 +22,13 @@ from nemo_gym.data.tasks.harbor.task import discover_tasks
 from tests.unit_tests.data.tasks.harbor.test_harbor_tasks import write_task
 
 
+@pytest.fixture(autouse=True)
+def _skip_the_sandbox_block_check(monkeypatch):
+    """These tests drive task-folder commands without a sandbox provider to check later steps; the check that
+    refuses such a run is covered in tests/unit_tests/cli/test_cli_eval.py."""
+    monkeypatch.setattr("nemo_gym.cli.eval.require_sandbox_block", lambda *args, **kwargs: None)
+
+
 @pytest.fixture
 def short_reply_server():
     """A local HTTP server that advertises a 4096-byte body, sends 10 bytes and closes the connection."""

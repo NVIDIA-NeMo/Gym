@@ -364,3 +364,134 @@ def test_output_limit_hint_names_the_flag_only_for_a_refused_limit_the_harness_c
         )
     else:
         assert hint is None
+
+
+def _agent_config_including_docker(root: Path) -> Path:
+    """A harness config whose `config_paths` include the shipped Docker provider config, as a flavor can."""
+    docker = Path(__file__).resolve().parents[3] / "nemo_gym/sandbox/providers/docker/configs/docker.yaml"
+    agent_config = root / "with_provider.yaml"
+    agent_config.write_text(f"config_paths:\n  - {docker}\n")
+    return agent_config
+
+
+class TestRequireSandboxBlock:
+    """Task-folder commands have no default sandbox provider. Without one, the run used to start its servers and
+    stop with an error about the merged config that did not name `--sandbox`; it is now refused up front."""
+
+    @pytest.mark.parametrize(
+        "command", [["dataset", "validate"], ["eval", "run", "--agent", "hermes_agent", "--model-type", "vllm_model"]]
+    )
+    def test_a_task_folder_without_a_sandbox_is_a_usage_error_naming_the_flag(
+        self, tmp_path: Path, monkeypatch: MonkeyPatch, capsys, command: list[str]
+    ) -> None:
+        from nemo_gym.data.tasks.harbor.scaffold import init_dataset
+
+        folder = init_dataset(tmp_path, "demo")
+        monkeypatch.chdir(tmp_path)  # no env.yaml with a sandbox block
+        monkeypatch.setattr(cli_eval, "prepare_target", lambda *a, **k: pytest.fail("prepared without a sandbox"))
+        monkeypatch.setattr(sys, "argv", ["gym", *command[:2], str(folder), *command[2:]])
+        with pytest.raises(SystemExit) as exc_info:
+            main()
+        assert exc_info.value.code == 2
+        err = capsys.readouterr().err
+        assert "no `sandbox:` block" in err and "--sandbox docker" in err
+
+    def test_a_provider_from_the_flag_or_the_configuration_passes(self, tmp_path: Path, monkeypatch: MonkeyPatch):
+        monkeypatch.chdir(tmp_path)
+        target = str(tmp_path)
+        cli_eval.require_sandbox_block([], "docker", target=target)
+        config = tmp_path / "sandbox.yaml"
+        config.write_text("sandbox:\n  docker: {}\n")
+        cli_eval.require_sandbox_block([f"+config_paths=[{config}]"], None, target=target)
+
+    @pytest.mark.parametrize(
+        "blocks",
+        [
+            "sandbox_base:\n  docker: {}\nsandbox:\n  _inherit_from: sandbox_base\n  docker: {}\n",
+            "sandbox_base:\n  docker: {}\nsandbox:\n  _copy: sandbox_base\n  docker: {}\n",
+        ],
+    )
+    def test_an_inherited_or_copied_block_passes(self, tmp_path: Path, monkeypatch: MonkeyPatch, blocks: str):
+        """The server's config parse applies `_inherit_from` and `_copy` before it reads the block, so the check does
+        too: the directive is not a second provider."""
+        monkeypatch.chdir(tmp_path)
+        config = tmp_path / "sandbox.yaml"
+        config.write_text(blocks)
+        cli_eval.require_sandbox_block([f"+config_paths=[{config}]"], None, target=str(tmp_path))
+
+    @pytest.mark.parametrize("directive", ["_inherit_from", "_copy"])
+    def test_a_directive_to_a_block_naming_no_provider_is_refused(
+        self, tmp_path: Path, monkeypatch: MonkeyPatch, directive: str
+    ) -> None:
+        """Once the directive is applied the block names no provider, so the directive key itself never counts."""
+        monkeypatch.chdir(tmp_path)
+        config = tmp_path / "sandbox.yaml"
+        config.write_text(f"sandbox_base: {{}}\nsandbox:\n  {directive}: sandbox_base\n")
+        with pytest.raises(ValueError, match="--sandbox docker"):
+            cli_eval.require_sandbox_block([f"+config_paths=[{config}]"], None, target=str(tmp_path))
+
+    def test_a_block_may_inherit_from_the_environment_server_config(
+        self, tmp_path: Path, monkeypatch: MonkeyPatch
+    ) -> None:
+        """The run config loads the Harbor environment server's config, so a block may inherit from a name in it."""
+        monkeypatch.chdir(tmp_path)
+        config = tmp_path / "sandbox.yaml"
+        config.write_text("sandbox:\n  docker: {}\nmy_server:\n  _inherit_from: harbor_environment_server\n")
+        cli_eval.require_sandbox_block([f"+config_paths=[{config}]"], None, target=str(tmp_path))
+
+    def test_a_provider_the_harness_config_includes_passes(self, tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+        """The run config loads the harness config and what it includes, so a provider it brings needs no flag."""
+        monkeypatch.chdir(tmp_path)
+        agent_config = _agent_config_including_docker(tmp_path)
+        with pytest.raises(ValueError, match="--sandbox docker"):
+            cli_eval.require_sandbox_block([], None, target=str(tmp_path))
+        cli_eval.require_sandbox_block([], None, target=str(tmp_path), agent_config=agent_config)
+
+    def test_eval_run_reads_the_provider_the_selected_harness_brings(
+        self, tmp_path: Path, monkeypatch: MonkeyPatch
+    ) -> None:
+        from nemo_gym.data.tasks.harbor.scaffold import init_dataset
+
+        folder = init_dataset(tmp_path, "demo")
+        monkeypatch.chdir(tmp_path)
+        agent_config = _agent_config_including_docker(tmp_path)
+        monkeypatch.setattr(cli_eval, "resolve_agent", lambda name: AgentSelection(agent_config, name, name))
+
+        class _Prepared(Exception):
+            pass
+
+        def prepared(*args, **kwargs):
+            raise _Prepared
+
+        monkeypatch.setattr(cli_eval, "prepare_target", prepared)
+        argv = ["gym", "eval", "run", str(folder), "--agent", "with_provider", "--model-type", "vllm_model"]
+        monkeypatch.setattr(sys, "argv", argv)
+        with pytest.raises(_Prepared):
+            main()
+
+    @pytest.mark.parametrize("block", ["sandbox: {}\n", "sandbox: docker\n"])
+    def test_a_block_naming_no_provider_is_refused(self, tmp_path: Path, monkeypatch: MonkeyPatch, block: str):
+        """The server needs exactly one provider key under `sandbox:`; an empty or scalar block would fail at startup."""
+        monkeypatch.chdir(tmp_path)
+        config = tmp_path / "sandbox.yaml"
+        config.write_text(block)
+        with pytest.raises(ValueError, match="--sandbox docker"):
+            cli_eval.require_sandbox_block([f"+config_paths=[{config}]"], None, target=str(tmp_path))
+
+    def test_a_hub_reference_is_checked_before_it_is_fetched(self, tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+        """A `harbor:` reference is not a local path, so the check runs on it rather than leaving it to preparation."""
+        monkeypatch.chdir(tmp_path)
+        with pytest.raises(ValueError, match="--sandbox docker"):
+            cli_eval.require_sandbox_block([], None, target="harbor:org/dataset@1.0")
+
+    def test_a_missing_folder_is_reported_before_the_missing_sandbox(
+        self, tmp_path: Path, monkeypatch: MonkeyPatch, capsys
+    ) -> None:
+        """A wrong path is the first thing to fix, so the sandbox check leaves it to preparation, which names it."""
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(sys, "argv", ["gym", "dataset", "validate", str(tmp_path / "nope")])
+        with pytest.raises(SystemExit) as exc_info:
+            main()
+        assert exc_info.value.code == 2
+        err = capsys.readouterr().err
+        assert "nope" in err and "No sandbox provider" not in err

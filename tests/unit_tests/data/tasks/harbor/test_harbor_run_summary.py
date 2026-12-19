@@ -27,6 +27,13 @@ from tests.unit_tests.data.tasks.harbor.test_harbor_validation import (  # noqa:
 )
 
 
+@pytest.fixture(autouse=True)
+def _skip_the_sandbox_block_check(monkeypatch):
+    """These tests drive task-folder commands without a sandbox provider to check later steps; the check that
+    refuses such a run is covered in tests/unit_tests/cli/test_cli_eval.py."""
+    monkeypatch.setattr("nemo_gym.cli.eval.require_sandbox_block", lambda *args, **kwargs: None)
+
+
 def _selected(task, index, repeat=0, *, taskset="ds", task_input=None):
     """A collector input row: what `_preprocess_rows_from_config` hands the summary as `expected`.
 
