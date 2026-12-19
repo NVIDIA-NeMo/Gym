@@ -61,10 +61,29 @@ officeqa_pro_opencode_agent:
       max_output_tokens: 16384
       timeout: 7200
       opencode_config:
+        # OpenCode applies the last matching rule, so every rule below must follow '*'.
         permission:
           '*': allow
           webfetch: ${officeqa_network_settings.${officeqa_network_access}.web_permission}
           websearch: ${officeqa_network_settings.${officeqa_network_access}.web_permission}
+          # Keep the file tools inside the task. OpenCode's glob, grep and read have no timeout, so a search
+          # from / descends into every mount in the sandbox and can run for most of the agent timeout. OpenCode
+          # still allows its own saved tool outputs, which it adds after these rules.
+          external_directory:
+            '*': deny
+            '/workspace/*': allow
+            '/tmp/*': allow
+            '/tmp/nemo-gym-opencode-sessions/*': deny
+          # The same limit for shell searches, which match these patterns as command text.
+          bash:
+            '*': allow
+            '*/mnt*': deny
+            'find / *': deny
+            'find /': deny
+            'rg * /': deny
+            'rg * / *': deny
+            'grep -r* /': deny
+            'grep -r* / *': deny
 officeqa_pro_environment_server:
   environment_servers:
     single_agent_turn:
