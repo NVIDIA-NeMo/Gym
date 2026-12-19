@@ -9,8 +9,8 @@ import pytest
 import yaml
 
 from nemo_gym.client import ServerClient
-from nemo_gym.core import NgFailureEvent
-from nemo_gym.verification import is_judge_failure
+from nemo_gym.core import JUDGE_UNPARSEABLE, NgFailureEvent
+from nemo_gym.verification import JudgeError, is_judge_failure
 from resources_servers.voicebench.scorers.open_judge import JudgeSettings, OpenJudgeScorer, parse_score, score_outputs
 from resources_servers.voicebench.scorers.reference_qa import ReferenceQAScorer
 
@@ -54,25 +54,45 @@ def test_legacy_formats(value, expected):
     assert parse_score(value) == expected
 
 
-@pytest.mark.parametrize("value", ["garbage", "[[4.5]]"])
-def test_legacy_unparseable_grades_raise(value):
-    with pytest.raises(NotImplementedError):
+@pytest.mark.parametrize(
+    "value",
+    [
+        "garbage",
+        "[[4.5]]",
+        "8",
+        "6",
+        "0",
+        "-1",
+        "nan",
+        "NaN",
+        "inf",
+        "-inf",
+        "[[8]]",
+        r"\boxed{6}",
+        r"\boxed{0}",
+        "5.01",
+    ],
+)
+def test_invalid_grades_are_unparseable_judge_errors(value):
+    """No number, a nonfinite number or one outside the 1 to 5 rubric is a judge failure, never a score."""
+    with pytest.raises(JudgeError) as failure:
         parse_score(value)
+    assert failure.value.failure_kind == JUDGE_UNPARSEABLE
+    with pytest.raises(JudgeError):
+        score_outputs(["4", value])
 
 
-@pytest.mark.parametrize("value", ["NaN", "inf", "-inf", "0", "6"])
-def test_legacy_accepts_nonfinite_and_out_of_range(value):
-    actual = parse_score(value)
-    expected = float(value)
-    assert math.isnan(actual) if math.isnan(expected) else actual == expected
+@pytest.mark.parametrize("value,expected", [("1", 1), ("5", 5), ("5.0", 5), ("[[1]]", 1), (r"\boxed{ 5 }", 5)])
+def test_rubric_boundaries_are_valid(value, expected):
+    assert parse_score(value) == expected
     scored = score_outputs([value])
-    assert scored.valid and not scored.details["judge_numeric_valid"]
-    assert math.isfinite(scored.reward)
+    assert scored.valid and scored.details["judge_numeric_valid"] and scored.reward == expected / 5
 
 
-def test_legacy_missing_content_fails():
-    with pytest.raises(AttributeError):
+def test_missing_content_is_an_unparseable_judge_error():
+    with pytest.raises(JudgeError) as failure:
         parse_score(None)
+    assert failure.value.failure_kind == JUDGE_UNPARSEABLE
 
 
 def test_pure_cached_choices_no_http_and_explicit_mismatch():
@@ -80,7 +100,7 @@ def test_pure_cached_choices_no_http_and_explicit_mismatch():
     assert scored.valid and scored.reward == 0.8
     assert scored.details["judge_choice_count_mismatch"]
     assert scored.metrics == {"score_sum": 4.0, "score_count": 1.0}
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(JudgeError):
         score_outputs(["4", "bad"])
     empty = score_outputs([])
     assert math.isnan(empty.details["voicebench_score"]) and empty.reward == 0

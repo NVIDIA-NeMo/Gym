@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import re
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -350,17 +351,53 @@ def test_legacy_blank_prediction_and_reasoning_fallback(tmp_path):
     assert final_answer(response) == "reasoning answer"
 
 
-def test_unparseable_judge_prevents_partial_legacy_aggregation(tmp_path):
-    svc = server(tmp_path)
-    svc.server_client = client(["garbage"])
+INVALID_GRADES = ["garbage", "8", "6", "0", "-1", "nan", "inf", "[[8]]", r"\boxed{6}"]
+
+
+def _masked_row(svc, value, sample_id="test_1", index=1):
+    """Run verify as the server does, through judge_failsafe, with every judge choice replying ``value``."""
+    svc.server_client = client([value] * 3)
     svc._judge.server_client = svc.server_client
-    row = asyncio.run(svc.verify(request()))
-    assert not row.score_valid and row.legacy_scoring_error
-    with pytest.raises(ValueError, match="legacy VoiceBench evaluation failed"):
-        svc.compute_metrics([[row.model_dump(mode="json")]])
+    response = asyncio.run(judge_failsafe(svc.verify)(body=request(sample_id)))
+    return json.loads(response.body) | {"_ng_task_index": index, "_ng_rollout_index": 0}
 
 
-@pytest.mark.parametrize("outputs, expected", [(["NaN"], "NaN"), ([], "NaN"), (["6"], 120.0)])
+@pytest.mark.parametrize("value", INVALID_GRADES)
+def test_invalid_judge_grade_masks_the_row_and_leaves_the_metrics_unchanged(tmp_path, value):
+    svc = server(tmp_path, expected=2, ids=["test_0", "test_1"])
+    valid = asyncio.run(svc.verify(request())).model_dump(mode="json") | {"_ng_task_index": 0, "_ng_rollout_index": 0}
+    masked = _masked_row(svc, value)
+    assert masked["_ng_failure_class"] == "judge_failed" and masked["mask_sample"]
+    assert masked["failure_kind"] == "judge_unparseable" and masked["reward"] == 0
+    assert masked["response"]["id"] == "candidate" and "judge_unparseable" not in masked["failure_reason"]
+    metrics = asyncio.run(svc.aggregate_metrics(AggregateMetricsRequest(verify_responses=[valid, masked]))).key_metrics
+    # Only the valid row (grade 4, so 80) is scored; the invalid grade neither scores (8 would be 160) nor raises.
+    assert metrics["voicebench/valid_scores"] == metrics["voicebench/invalid_scores"] == 1
+    assert metrics["voicebench/normalized_mean_valid"] == 80 and metrics["voicebench/raw_mean_valid"] == 4
+    assert metrics["voicebench/count"] == 2 and not metrics["voicebench/complete"]
+    assert metrics["voicebench/status_safe_normalized_score"] == 40
+
+
+@pytest.mark.parametrize("value", ["1", "5", "3.5", "[[2]]", r"\boxed{4}"])
+def test_valid_judge_grade_in_every_accepted_format_is_scored(tmp_path, value):
+    svc = server(tmp_path)
+    svc.server_client = client([value] * 3)
+    svc._judge.server_client = svc.server_client
+    body = asyncio.run(svc.verify(request())).model_dump(mode="json")
+    grade = float(re.search(r"[\d.]+", value).group())
+    assert body["score_valid"] and not body.get("mask_sample") and body["failure_kind"] is None
+    assert body["reward"] == grade / 5 and body["voicebench_score"] == grade
+
+
+def test_one_invalid_choice_among_valid_ones_masks_the_row(tmp_path):
+    svc = server(tmp_path)
+    svc.server_client = client(["4", "5", "8"])
+    svc._judge.server_client = svc.server_client
+    body = json.loads(asyncio.run(judge_failsafe(svc.verify)(body=request())).body)
+    assert body["mask_sample"] and body["failure_kind"] == "judge_unparseable"
+
+
+@pytest.mark.parametrize("outputs, expected", [([], "NaN"), (["5"], 100.0)])
 def test_nonfinite_legacy_metrics_survive_json_transport(tmp_path, outputs, expected):
     svc = server(tmp_path)
     svc._judge.server_client = client(outputs)
@@ -368,7 +405,7 @@ def test_nonfinite_legacy_metrics_survive_json_transport(tmp_path, outputs, expe
     saved = json.loads(row.model_dump_json())
     assert saved["score_valid"]
     restored = type(row).model_validate(saved)
-    assert restored.reward == (1.2 if outputs == ["6"] else 0.0)
+    assert restored.reward == (1.0 if outputs else 0.0)
     metrics = svc.compute_metrics([[saved]])
     assert metrics["voicebench/legacy/normalized_score"] == expected
 
