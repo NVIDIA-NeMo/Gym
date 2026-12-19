@@ -20,6 +20,7 @@ inverse direction used by an Anthropic Messages ingress proxy, plus round-trips 
 two directions against drift.
 """
 
+import copy
 import json
 import re
 
@@ -291,6 +292,135 @@ class TestAnthropicRequestToResponses:
             _converter().anthropic_request_to_responses(body)
         with pytest.raises(type(without_note.value), match=re.escape(str(without_note.value))):
             _converter().anthropic_request_to_responses(body, nonleading_system_note="An operator wrote:")
+
+    def test_document_block_becomes_a_text_block_with_the_note(self) -> None:
+        document = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBE"}}
+        image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBO"}}
+        body = {
+            "max_tokens": 10,
+            "messages": [
+                {"role": "system", "content": [{"type": "text", "text": "stay terse"}, document]},
+                {"role": "user", "content": "read report.pdf"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "call", "name": "Read", "input": {}}]},
+                # The Claude Code CLI attaches a PDF that its Read tool read whole after the tool result.
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "call", "content": "PDF file read: report.pdf"},
+                        document,
+                    ],
+                },
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "next", "name": "Read", "input": {}}]},
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "next",
+                            "content": [{"type": "text", "text": "attached:"}, document, image],
+                        },
+                        {"type": "text", "text": "and another"},
+                        document,
+                        image,
+                    ],
+                },
+            ],
+        }
+        sent = copy.deepcopy(body)
+        params = _converter().anthropic_request_to_responses(body, document_note="The file was not read.")
+        items = [item.model_dump(exclude_none=True) for item in params.input]
+        note = {"type": "input_text", "text": "The file was not read."}
+        picture = {"type": "input_image", "image_url": "data:image/png;base64,iVBO", "detail": "auto"}
+
+        assert [(item.get("role"), item["type"]) for item in items] == [
+            ("system", "message"),
+            ("user", "message"),
+            (None, "function_call"),
+            (None, "function_call_output"),
+            ("user", "message"),
+            (None, "function_call"),
+            (None, "function_call_output"),
+            ("user", "message"),
+        ]
+        assert items[0]["content"] == [{"type": "input_text", "text": "stay terse"}, note]
+        assert items[3]["output"] == "PDF file read: report.pdf"
+        assert items[4]["content"] == "The file was not read."
+        # A document among the content blocks of a tool result is replaced there, and the image beside it is kept.
+        assert items[6]["output"] == [{"type": "input_text", "text": "attached:"}, note, picture]
+        assert items[7]["content"] == [{"type": "input_text", "text": "and another"}, note, picture]
+        # The request is left as it was, down to the blocks of a tool result.
+        assert body == sent
+
+    def test_document_block_of_a_nonleading_system_message_is_replaced_with_both_notes(self) -> None:
+        document = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBE"}}
+        wrapped = {"type": "mid_conv_system", "content": [{"type": "text", "text": "the environment"}, document]}
+        body = {
+            "max_tokens": 10,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "system", "content": [wrapped]},
+                {"role": "system", "content": [document]},
+            ],
+        }
+        params = _converter().anthropic_request_to_responses(
+            body, nonleading_system_note="An operator wrote:", document_note="The file was not read."
+        )
+        items = [item.model_dump(exclude_none=True) for item in params.input]
+
+        assert [item["role"] for item in items] == ["user", "user", "user"]
+        assert [part["text"] for part in items[1]["content"]] == [
+            "An operator wrote:",
+            "the environment",
+            "The file was not read.",
+        ]
+        assert [part["text"] for part in items[2]["content"]] == ["An operator wrote:", "The file was not read."]
+
+    @pytest.mark.parametrize("in_tool_result", [False, True])
+    def test_document_block_raises_without_a_note(self, in_tool_result: bool) -> None:
+        document = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBE"}}
+        result = {"type": "tool_result", "tool_use_id": "call", "content": [document] if in_tool_result else "read"}
+        body = {
+            "max_tokens": 10,
+            "messages": [
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "call", "name": "Read", "input": {}}]},
+                {"role": "user", "content": [result] if in_tool_result else [result, document]},
+            ],
+        }
+        with pytest.raises(NotImplementedError, match="document"):
+            _converter().anthropic_request_to_responses(body)
+        params = _converter().anthropic_request_to_responses(body, document_note="The file was not read.")
+        items = [item.model_dump(exclude_none=True) for item in params.input]
+        if in_tool_result:
+            assert [item["type"] for item in items] == ["function_call", "function_call_output"]
+            assert items[1]["output"] == "The file was not read."
+        else:
+            assert [item["type"] for item in items] == ["function_call", "function_call_output", "message"]
+            assert (items[1]["output"], items[2]["content"]) == ("read", "The file was not read.")
+
+    def test_document_note_leaves_a_request_without_a_document_unchanged(self) -> None:
+        image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBO"}}
+        body = {
+            "max_tokens": 10,
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "hi"}, image]},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "call", "name": "run", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call"}]},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "next", "name": "run", "input": {}}]},
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "next",
+                            "content": [{"type": "text", "text": "a"}, image],
+                        }
+                    ],
+                },
+                {"role": "user", "content": "thanks"},
+            ],
+        }
+        with_note = _converter().anthropic_request_to_responses(body, document_note="The file was not read.")
+        assert with_note == _converter().anthropic_request_to_responses(body)
 
     def test_user_text_and_image_blocks(self) -> None:
         params = _converter().anthropic_request_to_responses(

@@ -359,6 +359,19 @@ class BaseResponsesAPIModelConfig(BaseRunServerInstanceConfig):
             "default, which passes every system message on with its role."
         ),
     )
+    anthropic_document_note: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "Hand a `document` block in a message of an Anthropic Messages request, such as an attached PDF, to the "
+            "backend as a text block that holds this text. A document block is replaced where it is a block of the "
+            "message and where a tool result of the message holds it. Its source is dropped, so this text is all "
+            "that the model sees of the file, and it should say that the file was not read. The Claude Code CLI "
+            "attaches a PDF that its Read tool reads whole as a document block after the tool result, and sends it "
+            "again with every later request of the conversation. Unset by default: the conversion then raises on "
+            "such a block, and the request fails with HTTP 500. An empty text is refused at startup."
+        ),
+    )
     stream_keepalive_s: Optional[float] = Field(
         default=None,
         gt=0,
@@ -1032,6 +1045,7 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
             body,
             forward_reasoning_effort=forward_effort,
             nonleading_system_note=self.config.anthropic_nonleading_system_note,
+            document_note=self.config.anthropic_document_note,
         )
         thinking = body.get("thinking")
         if row_effort is not None and isinstance(thinking, dict) and thinking.get("type") == "disabled":
