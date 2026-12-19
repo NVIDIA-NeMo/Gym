@@ -1,0 +1,59 @@
+# MolDraft: 2D drawing (PNG) -> answer.xyz with every atom, scored by the released MolDraft v18 verifier.
+# Boxes: OpenSandbox (chain a provider config that binds `sandbox`, e.g. configs/opensandbox_router.yaml), deny-all egress.
+moldraft:
+  resources_servers:
+    moldraft:
+      entrypoint: app.py
+      domain: other
+      verified: false
+      description: Build the 3D structure a 2D chemical drawing depicts (all atoms, stereo, coordination geometry) with RDKit and xTB in a box, scored by the MolDraft verifier
+      value: Teaches reading chemical drawings and building correct 3D molecules, including metal complexes
+      sandbox_provider: sandbox
+      # The image built from resources_servers/moldraft/Dockerfile, in a registry your provider can pull from, by digest
+      # (OpenSandbox caches images by tag). A private registry needs provider_options.image_auth in sandbox_spec.
+      image: ${oc.env:MOLDRAFT_IMAGE,null}
+      data_dir: ${oc.env:MOLDRAFT_DATA_DIR,resources_servers/moldraft/data/MolDraft-data}
+      # Generated rows carry absolute media paths and use the same released verifier.
+      verifier_file: ${oc.env:MOLDRAFT_VERIFIER_FILE,null}
+      sandbox_spec:
+        ttl_s: 14400
+        ready_timeout_s: 2400
+        resources:
+          cpu: 4
+          memory_mib: 16384
+          disk_gib: 20
+        provider_options:
+          network_policy:
+            defaultAction: deny
+            egress: []
+          resource_requests:
+            cpu: 1
+            memory_mib: 4096
+      bash_timeout_s: 60
+      verify_timeout_s: ${oc.env:MOLDRAFT_VERIFY_TIMEOUT_S,300}
+moldraft_simple_agent:
+  responses_api_agents:
+    simple_agent:
+      entrypoint: app.py
+      max_steps: 100  # MolDraft's cap of 100 model calls per molecule
+      resources_server:
+        type: resources_servers
+        name: moldraft
+      model_server:
+        type: responses_api_models
+        name: policy_model
+      datasets:
+      - name: moldraft
+        type: benchmark
+        jsonl_fpath: benchmarks/moldraft/data/moldraft_benchmark.jsonl
+        prompt_config: null
+        prepare_script: benchmarks/moldraft/prepare.py
+        license: TBD  # MolDraft-data declares no licence: data is fetched by prepare.py, not shipped with Gym
+
+moldraft_environment_server:
+  environment_servers:
+    legacy_agent:
+      entrypoint: app.py
+      agent_server:
+        type: responses_api_agents
+        name: moldraft_simple_agent
