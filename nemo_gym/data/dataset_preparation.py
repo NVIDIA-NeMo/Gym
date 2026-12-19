@@ -22,6 +22,7 @@ from math import sqrt
 from pathlib import Path
 from shutil import copyfileobj
 from typing import Any, Dict, List, Literal, Optional, Self, Tuple, Union
+from urllib.parse import quote
 
 from devtools import pprint
 from omegaconf import DictConfig, OmegaConf
@@ -1329,13 +1330,13 @@ This could be due to a change in how metrics are calculated, leading to outdated
                 # carried the last declarer's stamp). Candidates are tried until one is unused, so
                 # repeats WITHIN one instance also stay distinct: bare stem, then instance-
                 # qualified, then instance+dataset-qualified, then numbered.
+                # Catalog names can contain slashes. Only the filename needs escaping.
+                stem = f"{data_path.stem}_prepare"
+                instance_stem = f"{stem}.{quote(c.name, safe='')}"
+                dataset_stem = f"{instance_stem}.{quote(d.name, safe='')}"
                 candidates = chain(
-                    (
-                        data_path.with_name(f"{data_path.stem}_prepare.jsonl"),
-                        data_path.with_name(f"{data_path.stem}_prepare.{c.name}.jsonl"),
-                        data_path.with_name(f"{data_path.stem}_prepare.{c.name}.{d.name}.jsonl"),
-                    ),
-                    (data_path.with_name(f"{data_path.stem}_prepare.{c.name}.{d.name}.{k}.jsonl") for k in count(2)),
+                    (data_path.with_name(f"{candidate}.jsonl") for candidate in (stem, instance_stem, dataset_stem)),
+                    (data_path.with_name(f"{dataset_stem}.{k}.jsonl") for k in count(2)),
                 )
                 prepare_path = next(p for p in candidates if p not in used_prepare_paths)
                 used_prepare_paths.add(prepare_path)

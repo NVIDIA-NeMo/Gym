@@ -170,8 +170,8 @@ with serve_benchmark("terminal_bench_2_1/opencode", model_type="vllm_model", ove
     outcome = await runner.run_task("fix-git")
 ```
 
-- `task_ids` selects tasks of the target by exact id. An id the target does not have, or a selected task that cannot be
-  prepared, is a `ConfigError`.
+- `task_ids` and `run_task` accept either an exact task ID or the task's folder name. In the example above,
+  `planned.task_ids()` returns `["terminal-bench/fix-git"]`. An unknown or unavailable task raises `ConfigError`.
 - A task that cannot be prepared (its folder does not load, its image does not build, the sandbox provider cannot run
   its Compose file) is left out of the plan and listed with the reason in `PlannedBenchmark.harbor.skipped`, as
   `gym eval run --skip-unloadable` leaves it out.

@@ -24,8 +24,9 @@ The dataset root may hold `dataset.toml`, `task_data.py` (the model that types t
 `verifier.py` (a verifier for every single-step task without `tests/`). Do not edit the records Gym writes there
 at prepare.
 
-The folder name is the task ID, unique across the dataset. Task folders may sit up to six levels down. Hidden
-folders are skipped, and a task folder must not be a symbolic link.
+Folder names must be unique across the dataset. For a catalog entry with `taskset.yaml`, NeMo Gym uses
+`[task].name` as the task ID. Without that file or without the `[task]` table, it uses the folder name.
+Task folders may sit up to six levels down. Hidden folders are skipped, and a task folder must not be a symbolic link.
 
 `gym eval run` and `gym dataset validate` prepare the dataset, stamping each row with a digest of its task folder,
 dataset settings and dataset `verifier.py`. The `harbor` Environment Server refuses a row whose digest no longer
@@ -40,7 +41,7 @@ and `source`, without acting on them, except to refuse [unsupported settings](#w
 
 | Key | Default | What it does |
 | --- | --- | --- |
-| `[task]` | none | Harbor keys a dataset on its `name` (`org/name`); Gym uses the folder name. |
+| `[task]` | none | When present in a catalog entry, `name` must have the form `org/name` and be unique within the taskset. |
 | `artifacts` | `[]` | Paths copied out of the agent's sandbox for a separate verifier, and after each step of a multi-step task. See [Shared and separate verification](/main/data/task-folders/task-folder-verifiers#shared-and-separate-verification). |
 | `[[steps]]` | none | Makes the task multi-step. See [Multi-Step Task Folders](/main/data/task-folders/multi-step-tasks). |
 | `multi_step_reward_strategy` | `"mean"` | `mean` or `final`. |
