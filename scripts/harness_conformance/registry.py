@@ -27,6 +27,7 @@ class HarnessDefinition:
     agent: str
     base_settings: Callable[[Path, float], dict] = lambda directory, timeout: {}
     scenario_settings: dict[str, Callable[[Scenario], dict]] = field(default_factory=dict)
+    config_file: str | None = None
     install_module: str | None = None
     prepare_runtime: Callable[[], None] | None = None
     npm_version_key: str | None = None
@@ -518,6 +519,23 @@ HARNESSES = {
                     ]
                 },
             }
+        },
+    ),
+    "mini_swe": HarnessDefinition(
+        agent="MiniSWESessionsAgent",
+        config_file="mini_swe_agent_sandboxed.yaml",
+        runtime_files={"requirements_sha256": "responses_api_agents/mini_swe_agent/runtime/requirements.txt"},
+        base_settings=lambda directory, timeout: {
+            "requires_sandbox": True,
+            "harness_overrides": {
+                "step_limit": 6,
+                "step_timeout": 10,
+                "sandbox_runner_timeout_seconds": timeout,
+            },
+            "probe_overrides": {"finish_protocol": "bash_marker"},
+        },
+        scenario_settings={
+            "context_compaction": lambda scenario: {"unsupported_reason": "Mini-SWE does not implement compaction."}
         },
     ),
     "miniswe_sandboxed": HarnessDefinition(

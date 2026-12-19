@@ -134,7 +134,7 @@ def run(payload: dict[str, Any], session_dir: Path, output_path: Path) -> int:
             MSWEA_GLOBAL_CONFIG_DIR=str(session_dir / "config"),
             MSWEA_CONFIGURED="true",
             MSWEA_SILENT_STARTUP="true",
-            # Gym's Model Server retries; LiteLLM and mini-SWE do not retry on their own.
+            # The model client owns transient retries. Keep mini-SWE from repeating the client retry loop.
             MSWEA_MODEL_RETRY_STOP_AFTER_ATTEMPT="1",
             LITELLM_LOCAL_MODEL_COST_MAP="true",
         )
@@ -174,15 +174,32 @@ def run(payload: dict[str, Any], session_dir: Path, output_path: Path) -> int:
     return exit_code
 
 
+def _transient_model_error(error: BaseException) -> bool:
+    status = getattr(error, "status_code", None)
+    return isinstance(error, Exception) and isinstance(status, int) and (status == 429 or 500 <= status < 600)
+
+
 def build_agent(payload: dict[str, Any], *, attribute_calls: bool):
     """mini-SWE's ``DefaultAgent`` with ``mini.yaml``, the episode's overlay, and a local environment that times commands."""
     from minisweagent.agents.default import DefaultAgent
     from minisweagent.config import get_config_from_spec
     from minisweagent.environments.local import LocalEnvironment
     from minisweagent.exceptions import Submitted
-    from minisweagent.models import get_model
+    from minisweagent.models.litellm_response_model import LitellmResponseModel
     from minisweagent.models.utils.actions_toolcall_response import BASH_TOOL_RESPONSE_API
     from minisweagent.utils.serialize import recursive_merge
+    from tenacity import Retrying, retry_if_exception, stop_after_attempt, wait_random_exponential
+
+    class Model(LitellmResponseModel):
+        def _query(self, messages: list[dict], **kwargs):
+            # Retry only HTTP rate limits and server failures, before mini-SWE interprets the reply or runs tools.
+            retry = Retrying(
+                retry=retry_if_exception(_transient_model_error),
+                stop=stop_after_attempt(1 + payload.get("model_max_retries", 0)),
+                wait=wait_random_exponential(min=1, max=30),
+                reraise=True,
+            )
+            return retry(super()._query, messages, **kwargs)
 
     class TimedLocalEnvironment(LocalEnvironment):
         """mini-SWE's local environment, adding when each command started and ended.
@@ -250,7 +267,11 @@ def build_agent(payload: dict[str, Any], *, attribute_calls: bool):
     environment_config = {key: value for key, value in config["environment"].items() if key != "environment_class"}
     agent_config = {key: value for key, value in config["agent"].items() if key != "agent_class"}
     agent_config["output_path"] = Path(payload["trajectory_path"])
-    return Agent(get_model(config=model_config), TimedLocalEnvironment(**environment_config), **agent_config)
+    return Agent(
+        Model(**{k: v for k, v in model_config.items() if k != "model_class"}),
+        TimedLocalEnvironment(**environment_config),
+        **agent_config,
+    )
 
 
 def timing(started_at: float, started: float) -> dict[str, float]:

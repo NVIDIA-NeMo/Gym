@@ -78,6 +78,9 @@ def test_launch_uses_local_endpoints_and_isolated_workspaces(harness, use_agent_
     agent = config["probe_agent"]["responses_api_agents"][f"{harness}_agent"]
     assert agent["model_server"] == {"type": "responses_api_models", "name": "policy_model"}
     assert config["model_call_capture_dir"] == str(tmp_path / "capture")
+    if harness == "mini_swe":
+        assert agent["entrypoint"] == "sessions_app.py"
+        assert agent["sandbox_runner_timeout_seconds"] == 12
     if harness == "openclaw":
         assert agent["openclaw_version"] == "2026.11.5"
         assert agent["timeout"] == 12
@@ -976,7 +979,7 @@ def test_compaction_runs_or_declares_failure_at_its_own_priority(retained_episod
     summary, code = run_suite(
         harnesses=list(HARNESSES), scenarios=scenarios, output=source / "run", timeout=1, gate_tier=gate_tier
     )
-    unsupported = {"simple", "miniswe_sandboxed"}
+    unsupported = {"simple", "mini_swe", "miniswe_sandboxed"}
     assert set(launched) == {
         (h, s.name) for h in HARNESSES for s in scenarios if h not in unsupported or s.name != "context_compaction"
     }
