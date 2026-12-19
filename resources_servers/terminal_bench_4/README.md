@@ -185,6 +185,31 @@ The borrower runs as the sandbox's default user, so tasks that declare
 configure the harness timeout from the task's `agent.timeout_sec`. Split sandbox
 endpoints are not supported in this mode.
 
+## Prefix pass@K
+
+`benchmarks/prefix_pass_k/terminal_bench_4_1.yaml` runs this server for prefix pass@K, where a row is one step of a
+captured trajectory rather than the whole task. A task row may carry optional settings beside its identity
+(`TaskRowSettings`), validated at seed (HTTP 422 if invalid); a row without them runs as before:
+
+- `docker_image`, `verifier_docker_image`, `sandbox_resources` and `verifier_sandbox_resources`
+  (`{"cpu", "memory_mib", "disk_gib"}`) replace the package's for that row.
+- `network_policy` is the provider's egress policy for both sandboxes; a role the package declares offline stays
+  offline.
+
+Two settings, both off by default, change the grade:
+
+- `per_test_reward`: a row passes when every test it names in `target_tests` and `no_break_tests` passes in the
+  verifier's CTRF report (`/logs/verifier/ctrf.json`); a row with `task_level_reward` passes when the official reward
+  is 1. The response carries each test's status (`tests`) and the official reward (`task_reward`). Only a verdict
+  the verifier reached is regraded: an attempt it could not grade, a verifier timeout, or a zero decided without it
+  (a sandbox resource limit, a killed agent) is scored as above. A verifier that wrote an official reward but no
+  readable report is masked.
+- `missing_report_is_failure`: with `per_test_reward`, such a verifier scores 0
+  (`terminal_bench_4:no_test_report`) instead.
+
+An explicit `sandbox_provider_options.resource_requests` mapping (rather than `limits`) is capped at each sandbox's
+own limits.
+
 ## Other pinned Harbor datasets
 
 `manifest_path` selects the pinned dataset. It defaults to Terminal-Bench 4.1; a relative

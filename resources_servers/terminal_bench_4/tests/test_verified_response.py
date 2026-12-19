@@ -538,7 +538,7 @@ async def test_rejected_sandbox_credentials_at_setup_are_typed_and_reported_as_t
     monkeypatch.setattr(lifecycle, "exception", lambda *args, **kwargs: None)
     monkeypatch.setattr(lifecycle, "cleanup", nothing)
     session = SimpleNamespace(
-        session_id="session-1", started=asyncio.Event(), request=SimpleNamespace(capture_rollout_id=None)
+        session_id="session-1", started=asyncio.Event(), request=SimpleNamespace(capture_rollout_id=None), row=None
     )
 
     await TerminalBench4ResourcesServer._prepare_session(SimpleNamespace(_loader=None), session)
@@ -566,7 +566,7 @@ async def test_a_refused_sandbox_request_at_setup_is_typed_and_reported_as_the_r
     monkeypatch.setattr(lifecycle, "exception", lambda *args, **kwargs: None)
     monkeypatch.setattr(lifecycle, "cleanup", nothing)
     session = SimpleNamespace(
-        session_id="session-1", started=asyncio.Event(), request=SimpleNamespace(capture_rollout_id=None)
+        session_id="session-1", started=asyncio.Event(), request=SimpleNamespace(capture_rollout_id=None), row=None
     )
 
     await TerminalBench4ResourcesServer._prepare_session(SimpleNamespace(_loader=None), session)
@@ -593,7 +593,7 @@ async def test_other_sandbox_setup_failures_keep_no_kind(monkeypatch, status):
     monkeypatch.setattr(lifecycle, "exception", lambda *args, **kwargs: None)
     monkeypatch.setattr(lifecycle, "cleanup", nothing)
     session = SimpleNamespace(
-        session_id="session-1", started=asyncio.Event(), request=SimpleNamespace(capture_rollout_id=None)
+        session_id="session-1", started=asyncio.Event(), request=SimpleNamespace(capture_rollout_id=None), row=None
     )
 
     await TerminalBench4ResourcesServer._prepare_session(SimpleNamespace(_loader=None), session)

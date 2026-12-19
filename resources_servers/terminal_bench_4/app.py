@@ -66,12 +66,14 @@ from resources_servers.terminal_bench_4.models import (
     ResourcesSessionVerifyRequest,
     SandboxedVerifyRequest,
     SandboxedVerifyResponse,
+    SandboxLimits,
     SeedSessionResponse,
     TaskIdentity,
+    TaskRowSettings,
     TerminalBench4RunRequest,
     VerifierTestCounts,
 )
-from resources_servers.terminal_bench_4.task import PackageLoader
+from resources_servers.terminal_bench_4.task import PackageLoader, Task
 
 
 logger = logging.getLogger(__name__)
@@ -100,12 +102,23 @@ class TerminalBench4Config(BaseResourcesServerConfig):
         allow_inf_nan=False,
         description="How long a completed close fences its session, in seconds; cover the caller's retry horizon.",
     )
+    # Grade by tests instead of by the official reward (prefix pass@K): a row passes when every test it names in
+    # `target_tests` and `no_break_tests` passes in the verifier's CTRF report (or, for a `task_level_reward` row,
+    # when the official reward is 1). A rollout can complete the step its row is about without finishing the task,
+    # so the official reward is the wrong bar. Only a verdict the verifier reached is regraded: an attempt it could
+    # not grade, or a zero decided without it (a sandbox resource limit, a killed agent), is scored as by default.
+    per_test_reward: bool = False
+    # Under `per_test_reward`: a verifier that wrote an official reward but no readable CTRF report scores 0
+    # (`terminal_bench_4:no_test_report`) instead of being masked. On a screened point the gold step always gets a
+    # report, so a missing one is the rollout's doing, such as a gate that rejected its state before any test ran.
+    missing_report_is_failure: bool = False
 
 
 # Users a SandboxAccess borrower runs as: the access carries no user, so harnesses execute as
 # the sandbox's default user, which is root for every image this server provisions.
 _DEFAULT_AGENT_USERS = (None, "root", 0, "0")
 _RESOURCES_SESSION_KEY = "tb4_resources_session_id"
+NO_TEST_REPORT = "terminal_bench_4:no_test_report"
 # Setup errors that no retry can fix: the attempt ends as a final infrastructure failure.
 _DETERMINISTIC_SETUP = frozenset({ExecLimitConfigurationError.__name__, ProviderCapabilityError.__name__})
 # A failure record bounds its failure_reason at this length.
@@ -197,6 +210,55 @@ def _scored_verifier_failure(diagnostics) -> str | None:
         ):
             return diagnostic["exception_type"]
     return None
+
+
+def ctrf_test_statuses(path: Path) -> dict[str, str] | None:
+    """Each test's status in a CTRF report, or None without a readable report. A name reported more than once
+    keeps its first status other than passed."""
+    try:
+        tests = json.loads(path.read_text())["results"]["tests"]
+        statuses: dict[str, str] = {}
+        for test in tests:
+            if statuses.get(test["name"], "passed") == "passed":
+                statuses[test["name"]] = test["status"]
+        return statuses
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _row_settings(data: dict) -> TaskRowSettings:
+    try:
+        return TaskRowSettings.model_validate(data)
+    except ValidationError as error:
+        raise HTTPException(422, f"Invalid task row settings: {error}") from error
+
+
+def _set_limits(settings, limits: SandboxLimits | None) -> None:
+    if limits is not None:
+        settings.cpus = limits.cpu
+        settings.memory_mb = limits.memory_mib
+        settings.storage_mb = limits.disk_gib * 1024
+
+
+class _RowSettingsLoader:
+    """The package loader, with a row's sandbox settings applied to each task it loads."""
+
+    def __init__(self, loader: PackageLoader, row: TaskRowSettings):
+        self._loader, self._row = loader, row
+
+    async def load(self, name: str, ref: str) -> Task:
+        task = await self._loader.load(name, ref)
+        row, verifier = self._row, task.config.verifier.environment
+        if row.docker_image:
+            task.config.environment.docker_image = row.docker_image
+        _set_limits(task.config.environment, row.sandbox_resources)
+        if verifier is None and (row.verifier_docker_image or row.verifier_sandbox_resources):
+            raise ValueError(f"{name} declares no separate verifier environment for the row's verifier settings")
+        if verifier is not None:
+            if row.verifier_docker_image:
+                verifier.docker_image = row.verifier_docker_image
+            _set_limits(verifier, row.verifier_sandbox_resources)
+        return task
 
 
 class TerminalBench4ResourcesServer(SimpleResourcesServer):
@@ -374,6 +436,7 @@ class TerminalBench4ResourcesServer(SimpleResourcesServer):
         session = Session(identity, owner, body, session_id, self.config.artifacts_dir / session_id, **kwargs)
         session.slots = self._slots
         session.config = self.config
+        session.row = TaskRowSettings.model_validate(body.model_dump())
         session.persist = lambda: self._persist(session)
         return session
 
@@ -390,6 +453,7 @@ class TerminalBench4ResourcesServer(SimpleResourcesServer):
         if isinstance(body, ResourcesSeedSessionRequest):
             return await self._seed_resources_session(request, body)
         self._check_task_identity(body)
+        _row_settings(body.model_dump())
         if body.client_session_id:
             request.session["tb4_client_session_id"] = body.client_session_id
         owner = self._owner(request)
@@ -426,7 +490,11 @@ class TerminalBench4ResourcesServer(SimpleResourcesServer):
         session.started.set()
         with rollout_context(session.request.capture_rollout_id):
             try:
-                await lifecycle.prepare_session(session, self._loader)
+                loader = self._loader
+                if session.row is not None and session.row.changes_sandboxes():
+                    loader = _RowSettingsLoader(self._loader, session.row)
+                    session.config = self._session_config(session.row)
+                await lifecycle.prepare_session(session, loader)
                 session.seed_response = SeedSessionResponse(
                     session_id=session.session_id,
                     task_id=session.request.task_name,
@@ -467,6 +535,16 @@ class TerminalBench4ResourcesServer(SimpleResourcesServer):
                     session_id=session.session_id, termination=session.termination
                 )
 
+    def _session_config(self, row: TaskRowSettings) -> TerminalBench4Config:
+        """The config for one session: the server's, with the row's egress policy."""
+        if row.network_policy is None:
+            return self.config
+        environment = self.config.environment.model_copy(deep=True)
+        environment.sandbox_provider_options = environment.sandbox_provider_options | {
+            "network_policy": row.network_policy
+        }
+        return self.config.model_copy(update={"environment": environment})
+
     async def _seed_resources_session(
         self, request: Request, body: ResourcesSeedSessionRequest
     ) -> ResourcesSeedSessionResponse:
@@ -486,6 +564,7 @@ class TerminalBench4ResourcesServer(SimpleResourcesServer):
         except ValidationError as error:
             raise HTTPException(422, f"Task data does not name a pinned package: {error}") from error
         self._check_task_identity(identity)
+        row = _row_settings(body.task_data)
         key = body.resources_session_id
         self._expire_fences()
         async with self._resources_lock(key):
@@ -500,6 +579,7 @@ class TerminalBench4ResourcesServer(SimpleResourcesServer):
                     rollout_id=rollout_id,
                     _ng_rollout_id=rollout_id,
                     **identity.model_dump(),
+                    **row.model_dump(exclude_defaults=True),
                 )
                 owner = hashlib.sha256(key.encode()).hexdigest()
                 episode = hashlib.sha256(f"resources-session:{key}".encode()).hexdigest()
@@ -695,6 +775,10 @@ class TerminalBench4ResourcesServer(SimpleResourcesServer):
                         # Observability must not replace a calculated grade or its original failure.
                         logger.warning("Sandbox lifecycle observation unavailable")
             session.verified_response = self._verified_response(session, body.harness_metadata)
+            if session.row is not None and self.config.per_test_reward:
+                session.verified_response = SandboxedVerifyResponse.model_validate(
+                    session.verified_response.model_dump() | self._per_test_grade(session)
+                )
             session.persist()
         if session.resources_request is not None:
             self._start_fence_expiry(session.resources_request.resources_session_id, session)
@@ -788,6 +872,42 @@ class TerminalBench4ResourcesServer(SimpleResourcesServer):
             verifier_diagnostics=list(session.diagnostics),
             **legacy_failure,
         )
+
+    def _per_test_grade(self, session: Session) -> dict:
+        """`per_test_reward`: the row's grade from the verifier's verdict, with each test's status (`tests`) and
+        the official reward it replaces (`task_reward`). Without a verdict from the verifier the default grade
+        stands."""
+        verifier_result = session.result.get("verifier_result") or {}
+        rewards = verifier_result.get("rewards") or {}
+        if "reward" not in rewards or "source" in verifier_result:
+            return {"tests": None, "task_reward": None}
+        row = session.row
+        task_reward = float(rewards["reward"])
+        if row.task_level_reward:
+            return {"tests": None, "task_reward": task_reward, "reward": 1.0 if task_reward >= 1 else 0.0}
+        tests = ctrf_test_statuses(session.directory / "verifier" / "ctrf.json")
+        if tests is None:
+            reason = "The verifier wrote an official reward but no readable CTRF report"
+            if self.config.missing_report_is_failure:
+                return {
+                    "tests": None,
+                    "task_reward": task_reward,
+                    "reward": 0.0,
+                    "failure_kind": NO_TEST_REPORT,
+                    "failure_reason": reason,
+                }
+            return {
+                "tests": None,
+                "task_reward": task_reward,
+                "reward": 0.0,
+                "evaluation_completed": False,
+                "mask_sample": True,
+                "failure_kind": VERIFIER_ERROR,
+                "failure_reason": reason,
+            }
+        required = [*(row.target_tests or []), *(row.no_break_tests or [])]
+        passed = bool(required) and all(tests.get(name) == "passed" for name in required)
+        return {"tests": tests, "task_reward": task_reward, "reward": 1.0 if passed else 0.0}
 
     def _session(self, request, session_id):
         session = self._sessions.get(session_id)
