@@ -96,6 +96,9 @@ REQUEUE_RECONCILED_NOTE = (
 # sentinel is the job script, so it holds the run's allocation while it waits; the bound keeps that short.
 REQUEUE_SETTLE_POLL_S = 30
 REQUEUE_SETTLE_BOUND_S = 300
+# Reading a large run's saved recovery evidence can take hours with no other output; while it runs, the guard logs the
+# elapsed time this often, so a working job is not mistaken for a hung one.
+ADMISSION_PROGRESS_INTERVAL_S = 300
 # The sacct fields of every incarnation of every allocation of a chain (see recovery.chain_accounting).
 CHAIN_ACCOUNTING_FORMAT = "JobIDRaw,State,ElapsedRaw,Restarts"
 # Appended in the job dir: one JSON row per allocation incarnation of the run's jobs (chain segments, follow-ups and
@@ -186,6 +189,8 @@ _incomplete_file="$OUTPUT_DIR/{incomplete_marker_name}"
 # The chain only stops here after a job that did not finish the run: a finished run's job COMPLETEs,
 # and its follow-up never starts. So the stop exits non-zero, and sacct does not read the run as done.
 _gym_stop_incomplete() {{
+    # A stop while the saved-evidence read runs ends its progress reporter, which would otherwise outlive the job.
+    [[ -z "${{_gym_admission_progress:-}}" ]] || kill "$_gym_admission_progress" 2>/dev/null
     if ! grep -q '^{accounting_unknown_prefix}' "$_incomplete_file" 2>/dev/null; then
         echo "$1" > "$_incomplete_file"
     fi
@@ -776,7 +781,28 @@ if [[ -n "$_gym_stop_reason" || ( -n "$_prev_slurm_job_id" && -e "$OUTPUT_DIR/ar
             printf '; the chain does not retry it'
         }}
         exec 9>&2 2>"$_gym_admission_err"
+        # Progress lines while the reader runs. The waits use read's timeout, not sleep; _gym_stop_incomplete or the
+        # line after the read ends the loop, and it never changes the reader's decision.
+        _gym_admission_start=$SECONDS
+        (
+            _gym_next={admission_progress_interval_s}
+            while :; do
+                read -rt 1 <> <(:) || true
+                # The script has ended when its process is gone or is a zombie not yet reaped (kill -0 still succeeds).
+                _gym_state=$(sed 's/.*) //' /proc/$$/stat 2>/dev/null) || break
+                [[ "${{_gym_state%% *}}" != Z ]] || break
+                if (( SECONDS - _gym_admission_start >= _gym_next )); then
+                    echo "Still reading saved recovery evidence: $((SECONDS - _gym_admission_start))s elapsed."
+                    _gym_next=$((_gym_next + {admission_progress_interval_s}))
+                fi
+            done
+        ) &
+        _gym_admission_progress=$!
         _gym_admission_output=$({admission_command}) || _gym_stop_incomplete "Installed recovery runtime failed$(_gym_admission_error)"
+        kill "$_gym_admission_progress" 2>/dev/null
+        wait "$_gym_admission_progress" 2>/dev/null || true
+        _gym_admission_progress=
+        echo "Read saved recovery evidence in $((SECONDS - _gym_admission_start))s."
         exec 2>&9 9>&-
         cat "$_gym_admission_err" >&2 2>/dev/null
         [[ "$_gym_admission_err" == /dev/null ]] || rm -f -- "$_gym_admission_err"
@@ -1125,6 +1151,7 @@ def render_resume_prologue(resume: ResumeConfig, *, admission_command: str = "fa
             RUNTIME_ADMISSION_MARKER if admission_command != "false" else "# No installed-runtime continuation reader"
         ),
         admission_command=admission_command,
+        admission_progress_interval_s=ADMISSION_PROGRESS_INTERVAL_S,
         continuation_reason_prefix=CONTINUATION_REASON_PREFIX,
         retry_extension_marker=RETRY_EXTENSION_MARKER,
         retry_extension_name=RETRY_EXTENSION_NAME,
