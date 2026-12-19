@@ -184,21 +184,39 @@ def _validate_env_key(key: str) -> None:
         raise ValueError(f"Invalid environment variable name: {key!r}")
 
 
+def _format_env_pair(key: str, value: str) -> str:
+    if key == "PATH":
+        # Preserve the host's inherited PATH (including cluster Slurm bin/sbin directories) after any
+        # user-configured entries so `env PATH=... srun ...` (and `timeout`) still resolves host binaries
+        # while keeping configured directories highest priority.
+        if value.startswith(RUNTIME_ENV_PREFIX):
+            var = value[len(RUNTIME_ENV_PREFIX) :]
+            if var == "PATH":
+                return 'PATH="${PATH:-}"'
+            return f'PATH="${{{var}:-}}${{{var}:+${{PATH:+:}}}}${{PATH:-}}"'
+        if not value:
+            return 'PATH="${PATH:-}"'
+        return f'PATH={shlex.quote(value)}"${{PATH:+:$PATH}}"'
+    if value.startswith(RUNTIME_ENV_PREFIX):
+        return f"{key}=${{{value[len(RUNTIME_ENV_PREFIX) :]}}}"
+    return f"{key}={shlex.quote(value)}"
+
+
 def _resolve_env(env: dict[str, str]) -> str:
     """Return an 'env K=V ...' prefix string (trailing space) scoped to a single command, or '' if empty.
 
     A `runtime:VAR` value (see resolve_env_dict in api.py) is emitted as an unquoted `K=$VAR`
     shell reference instead of a literal, so it's resolved from the job's own environment when
     the command actually runs on the compute node, rather than baked in at script-generation time.
+
+    When `PATH` is set, the host's inherited `$PATH` is appended so cluster Slurm directories
+    stay on `PATH` and `env PATH=... srun ...` never drops `srun`.
     """
     if not env:
         return ""
     for k in env:
         _validate_env_key(k)
-    pairs = " ".join(
-        f"{k}=${{{v[len(RUNTIME_ENV_PREFIX) :]}}}" if v.startswith(RUNTIME_ENV_PREFIX) else f"{k}={shlex.quote(v)}"
-        for k, v in env.items()
-    )
+    pairs = " ".join(_format_env_pair(k, v) for k, v in env.items())
     return f"env {pairs} "
 
 
