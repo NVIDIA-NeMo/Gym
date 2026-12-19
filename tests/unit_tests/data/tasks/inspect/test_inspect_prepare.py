@@ -13,6 +13,7 @@ import pytest
 import yaml
 from hydra.core.override_parser.overrides_parser import OverridesParser
 
+from nemo_gym import PARENT_DIR
 from nemo_gym.data.tasks.inspect import prepare
 from nemo_gym.data.tasks.inspect.prepare import (
     build_run,
@@ -179,6 +180,27 @@ def test_the_run_config_routes_the_taskset_to_the_inspect_server_with_this_runs_
 
 def _paths(tokens: list[str]) -> list[str]:
     return json.loads(tokens[0].removeprefix("+config_paths="))
+
+
+def test_the_run_config_follows_the_servers_defaults_and_the_commands_files_follow_both(tmp_path, monkeypatch):
+    prepared = _prepared(tmp_path, monkeypatch)
+
+    judge = tmp_path / "judge.yaml"
+    judge.write_text(
+        yaml.safe_dump({"judge_model": {"responses_api_models": {"openai_model": {"entrypoint": "app.py"}}}})
+    )
+    config_path, tokens = build_run(prepared, [*OVERRIDES, f"+config_paths=[{judge}]"])
+
+    assert yaml.safe_load(config_path.read_text()) == run_config(prepared)
+    # Later files win: shipped defaults, then this run's settings; the command's own files come after, in tokens.
+    assert _paths(tokens) == [
+        str(PARENT_DIR / "environment_servers/inspect/configs/inspect.yaml"),
+        str(PARENT_DIR / "responses_api_models/openai_model/configs/openai_model.yaml"),
+        str(config_path),
+    ]
+    assert tokens[1:] == ["+policy_model_name=some-model", "+num_repeats=2", f"+config_paths=[{judge}]"]
+    for path in _paths(tokens):
+        assert Path(path).is_file()
 
 
 def test_nothing_is_installed_for_an_untrusted_package_before_the_trust_check(tmp_path, monkeypatch):
