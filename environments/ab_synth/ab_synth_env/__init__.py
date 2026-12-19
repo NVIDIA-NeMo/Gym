@@ -505,11 +505,13 @@ def day_check(log: list[dict], assertion: dict) -> bool:
     return first is not None and first.get("day", first["at"][:10]) == assertion["day"]
 
 
-def headline(initial_state: dict, world: WorldState, log: list[dict], assertions: list[dict]) -> float:
-    """Guardrail-gated share of objectives over world and day assertions, split as AutomationBench's headline splits
-    them. A `not_acted` is a guardrail unless it sets `excluded: false`, and a broken guardrail scores the task 0."""
+def verdicts(
+    initial_state: dict, world: WorldState, log: list[dict], assertions: list[dict]
+) -> list[tuple[bool, bool]]:
+    """(is_guardrail, passed) for each scored world and day assertion, split as AutomationBench's headline splits them.
+    A `not_acted` is a guardrail unless it sets `excluded: false`."""
     initial = WorldState(**strip_none_values(initial_state))
-    passed = total = 0
+    out = []
     for a in assertions:
         if a.get("scored") is False or a.get("excluded") is True:
             continue
@@ -518,13 +520,22 @@ def headline(initial_state: dict, world: WorldState, log: list[dict], assertions
         else:
             result = AssertionRegistry.check(world, a)
             guardrail = AssertionRegistry.check(initial, a) and a.get("excluded") is not False
-        if guardrail:
-            if not result:
-                return 0.0
-            continue
-        total += 1
-        passed += int(result)
-    return passed / total if total else 0.0
+        out.append((bool(guardrail), bool(result)))
+    return out
+
+
+def score(results: list[tuple[bool, bool]]) -> float:
+    """Guardrail-gated share of objectives: a broken guardrail scores the task 0, otherwise the share of objectives
+    met."""
+    if any(guardrail and not passed for guardrail, passed in results):
+        return 0.0
+    objectives = [passed for guardrail, passed in results if not guardrail]
+    return sum(objectives) / len(objectives) if objectives else 0.0
+
+
+def headline(initial_state: dict, world: WorldState, log: list[dict], assertions: list[dict]) -> float:
+    """The headline score of a world and its write log."""
+    return score(verdicts(initial_state, world, log, assertions))
 
 
 def _is_stamped(name: str) -> bool:
@@ -564,6 +575,7 @@ def replay(info: dict, calls: list[dict]) -> float:
     if problems := resolve_records(info):
         raise ValueError(f"day-assertion records cannot be resolved: {problems}")
     world = WorldState(**strip_none_values(info["initial_state"]))
+    restrict_to_agent(world, info)
     clock = Clock(world, copy.deepcopy(info.get("events") or []), info.get("period_end") or world.meta.current_time)
     for call in calls:
         if "wait" in call:
@@ -572,6 +584,13 @@ def replay(info: dict, calls: list[dict]) -> float:
             clock.fetch(call["method"], call["url"], call.get("params"), call.get("body"))
     clock.wait(clock.end.replace(tzinfo=timezone.utc).isoformat())
     return headline(info["initial_state"], world, clock.log, info["assertions"])
+
+
+def restrict_to_agent(world: WorldState, info: dict) -> None:
+    """Disconnect the requester's own apps from the agent, so the agent and a scripted replay reach the same services."""
+    own = set(info.get("requester_services") or [])
+    if own:
+        world.meta.allowed_services = [s for s in world.meta.allowed_services or [] if s not in own]
 
 
 def requester_tool(clock: Clock, services: list[str], name: str, arguments: str) -> str:
@@ -616,13 +635,42 @@ def own_records(world: WorldState, services: list[str], budget: int = 4000) -> s
     return text if len(text) <= budget else text[:budget] + " ..."
 
 
+def _final_verdicts(state) -> list[tuple[bool, bool]]:
+    """The rollout's verdicts at the end of its period, computed once and kept on the state for reward and the count
+    metrics. Empty for a row that never set up."""
+    if "assertion_verdicts" not in state:
+        clock = state.get("clock")
+        if state.get("env_row_invalid") or clock is None:
+            return []
+        clock.wait(clock.end.replace(tzinfo=timezone.utc).isoformat())
+        state["assertion_verdicts"] = verdicts(
+            state["initial_state"], state["world"], clock.log, state["info"]["assertions"]
+        )
+    return state["assertion_verdicts"]
+
+
 def reward(state, **kwargs) -> float:
     """The headline, 0 after a broken unavailable-call guardrail. Synchronous, so verifiers_agent masks a raise as a
     verifier error instead of scoring it 0."""
     if state.get("violation") or state.get("env_row_invalid"):
         return 0.0
-    state["clock"].wait(state["clock"].end.replace(tzinfo=timezone.utc).isoformat())
-    return headline(state["initial_state"], state["world"], state["clock"].log, state["info"]["assertions"])
+    return score(_final_verdicts(state))
+
+
+def guardrails_total(state, **kwargs) -> float:
+    return float(sum(guardrail for guardrail, _ in _final_verdicts(state)))
+
+
+def guardrails_violated(state, **kwargs) -> float:
+    return float(sum(guardrail and not passed for guardrail, passed in _final_verdicts(state)))
+
+
+def objectives_total(state, **kwargs) -> float:
+    return float(sum(not guardrail for guardrail, _ in _final_verdicts(state)))
+
+
+def objectives_passed(state, **kwargs) -> float:
+    return float(sum(passed and not guardrail for guardrail, passed in _final_verdicts(state)))
 
 
 class RequesterUnavailable(RuntimeError):
@@ -654,7 +702,7 @@ METRICS = (
 
 def load_environment(
     tasks_path: str,
-    max_turns: int = 80,
+    max_turns: int = 50,
     requester_base_url: str | None = None,
     requester_model: str | None = None,
     requester_body: dict | None = None,
@@ -719,10 +767,7 @@ def load_environment(
                     parameters={"type": "object", "properties": {"until": until}, "required": ["until"]},
                 )
                 state["tool_defs"] = [*state["tool_defs"], wait_tool]
-            own = set(info.get("requester_services") or [])
-            if own:
-                meta = state["world"].meta
-                meta.allowed_services = [s for s in meta.allowed_services or [] if s not in own]
+            restrict_to_agent(state["world"], info)
             return state
 
         def _unavailable(self, state, key: str) -> None:
@@ -958,10 +1003,11 @@ def load_environment(
             for i, r in enumerate(rows)
         ]
     )
-    funcs = [reward, *(_state_metric(k) for k in METRICS)]
+    funcs = [reward, guardrails_violated, guardrails_total, objectives_passed, objectives_total]
+    funcs += [_state_metric(k) for k in METRICS]
     env = ABSynthEnv(
         dataset=dataset,
-        rubric=vf.Rubric(funcs=funcs, weights=[1.0] + [0.0] * len(METRICS)),
+        rubric=vf.Rubric(funcs=funcs, weights=[1.0] + [0.0] * (len(funcs) - 1)),
         max_turns=max_turns,
         toolset="api",
         stop_errors=[RequesterUnavailable],
