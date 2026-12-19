@@ -573,6 +573,48 @@ class TestLoadDatasets:
                 ],
             )
 
+    def test_load_datasets_downloads_huggingface_only_dataset_without_hf_token(
+        self, tmp_path: Path, monkeypatch: MonkeyPatch
+    ) -> None:
+        """A dataset whose only source is Hugging Face downloads with no `hf_token` set (public repositories need
+        none); the token, when absent, is passed on as None."""
+        monkeypatch.setattr(nemo_gym.data.dataset_preparation, "get_global_config_dict", lambda: DictConfig({}))
+        downloads = []
+        monkeypatch.setattr(nemo_gym.data.dataset_preparation, "download_hf_dataset_as_jsonl", downloads.append)
+
+        server_type_config_dict = {
+            "responses_api_agents": {
+                "simple_agent": {
+                    "host": "127.0.0.1",
+                    "port": 12345,
+                    "entrypoint": "app.py",
+                    "datasets": [
+                        {
+                            "name": "validation",
+                            "type": "validation",
+                            "jsonl_fpath": str(tmp_path / "validation.jsonl"),
+                            "source": {"type": "huggingface", "repo_id": "nvidia/Nemotron-RL-knowledge-mcqa"},
+                            "license": "Apache 2.0",
+                        }
+                    ],
+                }
+            }
+        }
+        TrainDataProcessor().load_datasets(
+            config=TrainDataProcessorConfig(output_dirpath="", mode="train_preparation", should_download=True),
+            server_instance_configs=[
+                ResponsesAPIAgentServerInstanceConfig(
+                    name="mcqa_simple_agent",
+                    server_type_config_dict=DictConfig(server_type_config_dict),
+                    responses_api_agents=server_type_config_dict["responses_api_agents"],
+                )
+            ],
+        )
+
+        assert [(d.repo_id, d.split, d.output_fpath, d.hf_token) for d in downloads] == [
+            ("nvidia/Nemotron-RL-knowledge-mcqa", "validation", str(tmp_path / "validation.jsonl"), None)
+        ]
+
     def test_missing_prepared_dataset_reports_configured_prepare_command(
         self, tmp_path: Path, monkeypatch: MonkeyPatch
     ) -> None:
@@ -642,10 +684,8 @@ class TestLoadDatasets:
         assert "mlflow_tracking_uri" in error_msg
         assert "mlflow_tracking_token" in error_msg
 
-        is_valid, error_msg = validate_backend_credentials("huggingface")
-        assert not is_valid
-        assert "HuggingFace backend selected but missing credentials" in error_msg
-        assert "hf_token" in error_msg
+        # Hugging Face needs no credentials up front: public repositories download without `hf_token`.
+        assert validate_backend_credentials("huggingface") == (True, "")
 
     def test_validate_backend_credentials_valid(self, monkeypatch: MonkeyPatch) -> None:
         monkeypatch.setattr(
