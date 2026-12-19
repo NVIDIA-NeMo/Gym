@@ -71,6 +71,11 @@ def replay_context(items: list[dict], *, render_digest: str | None = None) -> Re
             # Normalize only this message field, never nested tool arguments.
             if value.get("tool_calls") == []:
                 value.pop("tool_calls")
+            # A client that echoes reasoning in a separate field may send it
+            # empty when the reply had none there; empty carries no reasoning.
+            for field in ("reasoning_content", "reasoning"):
+                if value.get(field) == "":
+                    value.pop(field)
             for call in value.get("tool_calls") or []:
                 if isinstance(call, dict) and isinstance(call.get("function"), dict):
                     _normalize_arguments(call["function"])
