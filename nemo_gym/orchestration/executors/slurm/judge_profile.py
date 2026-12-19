@@ -418,7 +418,7 @@ def judge_job_config(
     file at start. It starts the profile's services, the saved judge services of a served-judge profile, and none of
     a CPU profile."""
     original = config.driver.benchmarks[benchmark]
-    bench = original.model_copy(update={"run": {}, "command": command, "resumable": False})
+    bench = original.model_copy(update={"run": {}, "deferred_hosts": [], "command": command, "resumable": False})
     install = config.driver.gym_install
     if gym_ref is not None and install is not None:
         install = install.model_copy(update={"ref": gym_ref})
