@@ -1467,9 +1467,8 @@ def reward_profile():  # pragma: no cover
         run_labels=rollout_run_labels(rows),
     )
 
-    # Each agent carries its own coverage, never the run's. An agent whose every result was
-    # masked has no quality metrics at all, so it is kept as a coverage-only entry rather
-    # than disappearing from the artifact.
+    # Keep a coverage-only entry when an agent has no quality metrics because every
+    # result was masked or missing.
     agent_coverage = coverage_by_agent(rows, results)
     for entry in agent_level_metrics:
         name = (entry.get("agent_ref") or {}).get("name")
