@@ -35,7 +35,7 @@ from nemo_gym.openai_utils import (
 from nemo_gym.server_utils import get_response_json, raise_for_status
 from resources_servers.cuagym import schemas as webarena_schemas
 from resources_servers.cuagym.actions import decode_tool_arguments, validate_tool_arguments
-from resources_servers.cuagym.schemas import WebArenaAgentRunRequest
+from resources_servers.cuagym.schemas import SEED_FAILURE_HEADER, WebArenaAgentRunRequest, WebArenaSeedFailure
 
 
 logger = logging.getLogger(__name__)
@@ -121,9 +121,20 @@ class WebArenaTerminationMetadata(BaseModel):
 class WebArenaRolloutError(RuntimeError):
     """Typed failure raised when no trainable model turn can be returned."""
 
-    def __init__(self, reason: TerminationReason, message: str):
+    def __init__(self, reason: TerminationReason, message: str, *, seed_failure: WebArenaSeedFailure | None = None):
         super().__init__(message)
         self.reason = reason
+        self.seed_failure = seed_failure
+
+
+def _seed_failure(exc: Exception) -> WebArenaSeedFailure | None:
+    if isinstance(exc, (aiohttp.ClientConnectionError, TimeoutError)):
+        return WebArenaSeedFailure.SEED_UNAVAILABLE
+    if isinstance(exc, aiohttp.ClientResponseError) and exc.headers:
+        code = exc.headers.get(SEED_FAILURE_HEADER)
+        if code is not None and code in WebArenaSeedFailure:
+            return WebArenaSeedFailure(code)
+    return None
 
 
 _CLOSE_TIMEOUT_SECONDS = 30.0
@@ -561,9 +572,18 @@ class WebAgent(SimpleResponsesAPIAgent):
                 None,
             )
         except Exception as exc:
+            code = _seed_failure(exc)
+            # Keep recognized failures compact: no task program output or request headers.
+            if code is None:
+                message = repr(exc)
+            elif isinstance(exc, aiohttp.ClientResponseError):
+                message = f"status={exc.status}"
+            else:
+                message = type(exc).__name__
             raise WebArenaRolloutError(
                 TerminationReason.ENVIRONMENT_ERROR,
-                f"WebArena seed failed: {exc!r}",
+                f"WebArena seed failed: {message}",
+                seed_failure=code,
             ) from exc
         seed = WebArenaSeedSessionResponse.model_validate(seed_data)
         if not seed.obs:
@@ -837,11 +857,11 @@ class WebAgent(SimpleResponsesAPIAgent):
                     logical_rollout_id=_path_rollout_id(request) or self.rollout_id_from_run(body),
                 )
             except WebArenaRolloutError as error:
-                # A terminal rollout failure (model call lost, environment step failed,
-                # deadline) is a property of this attempt, not of the server: report it
-                # as 422 so trainers classify it as a per-prompt data failure. Letting it
-                # escape would become a generic 500, which NeMo-RL's SingleController
-                # treats as a transport failure and aborts the whole run on.
+                # Collection retains the /run body, not arbitrary response headers.
+                if error.seed_failure is not None:
+                    raise HTTPException(
+                        status_code=422, detail={"code": error.seed_failure, "message": str(error)}
+                    ) from error
                 raise HTTPException(status_code=422, detail=repr(error)) from error
             termination_json = (rollout_response.metadata or {}).get("webarena_termination")
             termination = (
