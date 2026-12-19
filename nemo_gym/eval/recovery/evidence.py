@@ -854,7 +854,12 @@ def rows(name, skip=0):
                 if isinstance(identity, dict) and all(isinstance(identity.get(k), str) and identity[k] for k in ("task_id", "rollout_id")):
                     task_id = identity["task_id"]
                 else:
-                    task_id = next((r[k] for k in TASK_ID_FIELDS if r.get(k) is not None), r.get("_ng_task_index"))
+                    # flat_row_task_id's rule, which this script cannot import: the ID collation recorded on the row,
+                    # else its own, else its position.
+                    recorded = r.get("_ng_task_id")
+                    task_id = recorded.get("task_id") if isinstance(recorded, dict) else None
+                    if not (isinstance(task_id, str) and task_id):
+                        task_id = next((r[k] for k in TASK_ID_FIELDS if r.get(k) is not None), r.get("_ng_task_index"))
                 # Only the scalar task identity leaves the host; dataset content stays in the saved input.
                 selected["_ng_collected_task_id"] = str(task_id) if type(task_id) in (str, int) else None
             # Operation evidence only: prompts, answers, conversations and model payloads stay on the run host.

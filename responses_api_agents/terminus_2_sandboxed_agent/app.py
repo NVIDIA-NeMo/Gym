@@ -63,6 +63,7 @@ from nemo_gym.core import (
     failure_report_for,
 )
 from nemo_gym.core.failure_kinds import CANCELLED
+from nemo_gym.data import flat_row_task_id
 from nemo_gym.data.tasks.harbor import AGENT_TIMEOUT_METADATA_KEY
 from nemo_gym.sandbox import AsyncSandbox, DirectSandboxConnection, create_provider, resolve_provider_config
 from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyRequest, BaseVerifyResponse
@@ -752,14 +753,10 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
         if invocation_id is not None:
             if task_id is None:
                 # The legacy /run body is the dataset row itself: read the identity the collector reads.
-                task_id = next(
-                    (
-                        str(run_body[key])
-                        for key in ("task_id", "problem_id", "instance_id")
-                        if run_body.get(key) is not None
-                    ),
-                    str(run_body.get("_ng_task_index", rollout_id)),
-                )
+                try:
+                    task_id = flat_row_task_id(run_body)
+                except ValueError:
+                    task_id = rollout_id
             observations = TerminusObservations(invocation_id, task_id, rollout_id, self.config.model_server)
 
         llm = NeMoGymLLM(

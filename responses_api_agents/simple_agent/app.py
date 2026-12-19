@@ -101,6 +101,7 @@ from nemo_gym.core import (
     split_tool_output_images,
     with_saved_failure_report,
 )
+from nemo_gym.data import flat_row_task_id
 from nemo_gym.rollouts.health.timeouts import TimeoutEvent
 from nemo_gym.sandbox import borrow
 from nemo_gym.server_runtime import (
@@ -1722,15 +1723,11 @@ class SimpleAgent(SimpleResponsesAPIAgent):
         )
         if isinstance(raw_trajectory, dict):
             trajectory = TrajectoryRecord.model_validate(raw_trajectory)
-            extra = body.model_extra or {}
-            task_id = next(
-                (
-                    str(extra[key])
-                    for key in ("task_id", "problem_id", "instance_id", "_ng_task_index")
-                    if extra.get(key) is not None
-                ),
-                "unknown",
-            )
+            # The task ID collation recorded on the row, the one rollout collection records.
+            try:
+                task_id = flat_row_task_id(body.model_extra or {})
+            except ValueError:
+                task_id = "unknown"
             rollout_id = expected_rollout_id or trajectory.rollout_id
             trajectory = trajectory.model_copy(
                 update={

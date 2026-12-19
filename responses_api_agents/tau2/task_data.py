@@ -18,6 +18,11 @@ from pydantic import BaseModel, ConfigDict, Field
 class TaskData(BaseModel):
     model_config = ConfigDict(extra="allow")
 
+    task_id: str | None = Field(
+        default=None,
+        description="Names the task in its taskset: tau2's task ID, after its domain when the set spans domains.",
+        json_schema_extra={"consumed_by": ["provenance"]},
+    )
     config: Dict[str, Any] = Field(
         description="tau2 TextRunConfig dict (domain, task_split_name, llm settings, ...).",
         json_schema_extra={"consumed_by": ["run"]},
