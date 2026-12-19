@@ -402,7 +402,6 @@ manifests/       input: what to profile. Hand-edited.
                  nemotron_3_5_super.yaml is the real sweep; example_*.yaml are minimal
                  one-entry manifests for basic / judge / sandbox+judge.
 configs/         generated container config. Reproducible from the manifests.
-                 Also nemotron_3.5_super_vllm.sh, the serving config 03_run_single.sh sources by default.
 infra/           the sweep package itself (manifest schema, materialize, shard, merge, split).
                  Invoked as `PYTHONPATH=$R python -m infra <cmd>`; the scripts set that for you.
                  Never installed — run from the checkout, like the scripts and manifests beside
@@ -456,6 +455,7 @@ rewards before a run finishes.
 | `MODEL`, `CONTAINER` | 03 | checkpoint path, eval sqsh |
 | `SANDBOX_CONTAINER` | 03 | required by `ns_tools` and `math_formal_lean` |
 | `NUM_PREFILL_NODES`, `NUM_DECODE_NODES` | 03 | P/D split; nodes = P + D |
+| `VLLM_PREFILL_ENGINES_PER_NODE`, `ENABLE_MOONCAKE` | 03 | `4` one-GPU DWDP prefill engines per node, `1` to start the Mooncake master: what the default `VLLM_CONFIG` needs. `1` / `0` for a config without `--dwdp-config` / a Mooncake connector |
 | `SBATCH_ACCOUNT`, `SBATCH_GRES` | 03 | `nemotron_n4_post`, `gpu:4` — only when the manifest's `sbatch` block is silent |
 | `WALLTIME`, `MAX_ROUNDS` | 03 | per-job limit; total attempts per shard (100) |
 | `PROFILE_JOBS` | 05 | concurrent label profiles (8) |

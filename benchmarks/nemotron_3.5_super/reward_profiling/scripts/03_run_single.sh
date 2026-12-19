@@ -1,10 +1,11 @@
 #!/bin/bash
 # 03 - Reward profiling in one Slurm job: a vLLM prefill/decode endpoint plus the Gym sweep driver.
 #
-# Forked from ../sbatch_external_vllm.sh; the vLLM half is unchanged, the eval half runs a sweep
-# instead of a benchmark split. Run 01_materialize.sh first to produce SWEEP_DIR. Profiles inside
-# the job when collection finishes, so a completed job leaves a profile behind; use 05_profile.sh
-# to profile a run that was killed, or to re-profile after a merge.
+# Forked from ../sbatch_external_vllm.sh. The vLLM half follows that launcher's prefill/decode path,
+# including its independent prefill engines and Mooncake setup, so port changes made there to here.
+# The eval half runs a sweep instead of a benchmark split. Run 01_materialize.sh first to produce
+# SWEEP_DIR. Profiles inside the job when collection finishes, so a completed job leaves a profile
+# behind; use 05_profile.sh to profile a run that was killed, or to re-profile after a merge.
 #
 # USAGE
 #   MODEL=<ckpt> CONTAINER=<eval sqsh> SANDBOX_CONTAINER=<sandbox sqsh> \
@@ -14,6 +15,7 @@
 #   SWEEP_DIR         the OUT_DIR/<nickname> directory 01 wrote
 #   MODEL             served checkpoint path, also used as policy_model_name
 #   CONTAINER         reward-profiling sqsh (../../build_eval_container.sh with SKIP_PREPARE=1)
+#                     whose vLLM accepts the serving config's flags and includes Mooncake;
 #                     may come from the manifest's srun block instead, as may SANDBOX_CONTAINER
 #                     and MOUNTS; SBATCH_* may come from its sbatch block. An env var set here wins
 #
@@ -21,6 +23,11 @@
 #
 # OPTIONAL - shape
 #   NUM_PREFILL_NODES / NUM_DECODE_NODES   1 / 2. Nodes = P + D, capped ~16 by --segment
+#   VLLM_PREFILL_ENGINES_PER_NODE          4: one-GPU prefill engines that share expert weights (DWDP),
+#                                          as the default VLLM_CONFIG requires. 1 runs one prefill
+#                                          server per node, for a config without --dwdp-config
+#   ENABLE_MOONCAKE                        1: start the Mooncake master that the serving config's
+#                                          MooncakeStoreConnector uses. 0 for a config without one
 #   WALLTIME                               manifest sbatch.timelimit, else 04:00:00
 #   SBATCH_*                               anything sbatch reads from the environment. The
 #                                          manifest's sbatch block sets these; setting one here
@@ -56,6 +63,7 @@
 #
 # OPTIONAL - vllm-router (the single process every Gym server talks to)
 #   ROUTER_REQUEST_TIMEOUT_S               3600
+#   ROUTER_WORKER_STARTUP_TIMEOUT_S        1800, how long the router waits for every engine to start
 #   ROUTER_HEALTH_TIMEOUT_S / _INTERVAL_S  60 / 120
 #   ROUTER_HEALTH_FAILURES                 10
 #   ROUTER_MAX_CONCURRENT / ROUTER_QUEUE_SIZE / ROUTER_QUEUE_TIMEOUT_S
@@ -116,9 +124,28 @@ done
 # --segment requires.
 NUM_PREFILL_NODES=${NUM_PREFILL_NODES:-1}
 NUM_DECODE_NODES=${NUM_DECODE_NODES:-2}
+# Each prefill node splits its four GPUs between this many engines. The default config's DWDP
+# engines share one copy of the expert weights across the node, so they only start as a group of four.
+VLLM_PREFILL_ENGINES_PER_NODE=${VLLM_PREFILL_ENGINES_PER_NODE:-4}
+case "$VLLM_PREFILL_ENGINES_PER_NODE" in
+    1 | 2 | 4) ;;
+    *)
+        echo "ERROR: VLLM_PREFILL_ENGINES_PER_NODE must be 1, 2, or 4." >&2
+        exit 2
+        ;;
+esac
+ENABLE_MOONCAKE=${ENABLE_MOONCAKE:-1}
+case "$ENABLE_MOONCAKE" in
+    0 | 1) ;;
+    *)
+        echo "ERROR: ENABLE_MOONCAKE must be 0 or 1." >&2
+        exit 2
+        ;;
+esac
+# The default config's prefill engines run with this set, as they do during the image's warmup.
+FLASHINFER_PRIMS_TS_DEFER_NVFP4_TOKEN_SCALE=${FLASHINFER_PRIMS_TS_DEFER_NVFP4_TOKEN_SCALE:-1}
 
-# Not vllm_configs/nemotron_3.5_super.sh: its prefill needs four DWDP engines per node, and this script starts one.
-VLLM_CONFIG=${VLLM_CONFIG:-benchmarks/nemotron_3.5_super/reward_profiling/configs/nemotron_3.5_super_vllm.sh}
+VLLM_CONFIG=${VLLM_CONFIG:-benchmarks/nemotron_3.5_super/vllm_configs/nemotron_3.5_super.sh}
 MOUNTS=${MOUNTS:-/lustre:/lustre}
 
 # Logs live inside SWEEP_DIR, so a sharded run keeps each shard's job logs separate.
@@ -347,6 +374,9 @@ ROUTER_HEALTH_FAILURES=${ROUTER_HEALTH_FAILURES:-10}
 # wedged request held a driver concurrency slot until the job died -- observed elapsed_s reached
 # 7,995 s. A request that has not returned in an hour is not coming back.
 ROUTER_REQUEST_TIMEOUT_S=${ROUTER_REQUEST_TIMEOUT_S:-3600}
+# The router exits if any engine is not healthy within this many seconds. Its own default is 600,
+# which engines that tune their kernels at startup (an image without warmed caches) do not meet.
+ROUTER_WORKER_STARTUP_TIMEOUT_S=${ROUTER_WORKER_STARTUP_TIMEOUT_S:-1800}
 # Admission control. The router's own default queue is 100 deep, which overflows to 429 the moment
 # a burst exceeds it, so size the queue to the driver's concurrency instead.
 ROUTER_MAX_CONCURRENT=${ROUTER_MAX_CONCURRENT:-32768}
@@ -492,16 +522,154 @@ export UCX_IB_ADDR_TYPE=eth
 export UCX_RNDV_SCHEME=get_zcopy
 export UCX_RNDV_THRESH=0
 
+export FLASHINFER_PRIMS_TS_DEFER_NVFP4_TOKEN_SCALE=$FLASHINFER_PRIMS_TS_DEFER_NVFP4_TOKEN_SCALE
+
 source "$VLLM_CONFIG"
+
+# Use the caches a warmed image ships, as ../sbatch_external_vllm.sh does: FlashInfer autotuning
+# results, vLLM startup plans and CuTe-DSL kernels. Without them every engine re-tunes its kernels
+# at startup, which took ~35 min instead of ~2.5 min for the default config.
+baked_cache=/opt/flashinfer-autotune-cache
+if [[ -f "\$baked_cache/.baked" ]]; then
+    export VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR="\$baked_cache"
+    echo "Using image-local FlashInfer autotune cache: \$baked_cache on \$(hostname)"
+fi
+if [[ -f "\$baked_cache/.startup-plans-baked" ]]; then
+    export VLLM_CACHE_ROOT=/opt/vllm-cache
+    export VLLM_ENABLE_STARTUP_PLAN="\${VLLM_ENABLE_STARTUP_PLAN:-1}"
+    echo "Using image-local vLLM startup plans: \$VLLM_CACHE_ROOT/startup_plan on \$(hostname)"
+fi
+
+# Custom images contain patched AOT kernels and their build-time smoke check.
+# Do this once on every node before any prefill/decode workers fork.
+flashinfer_manifest=/opt/flashinfer-build.env
+if [[ -f "\$flashinfer_manifest" ]]; then
+    if ! grep -qx 'FLASHINFER_REPLAY_VERIFIED=1' "\$flashinfer_manifest"; then
+        echo "ERROR: Rebuild this image with the updated custom_flashinfer_version.sh (unverified ReplaySSM kernels)." >&2
+        exit 1
+    fi
+    # Retain the caller's cache root, but never reuse a different image build's
+    # kernels under the unchanged public FlashInfer version (e.g. 0.7.0.post1).
+    flashinfer_build_id=\$(sha256sum "\$flashinfer_manifest")
+    flashinfer_build_id=\${flashinfer_build_id%% *}
+    export FLASHINFER_WORKSPACE_BASE="\${FLASHINFER_WORKSPACE_BASE:-/tmp}/flashinfer-builds/\$flashinfer_build_id"
+    mkdir -p "\$FLASHINFER_WORKSPACE_BASE"
+    unset FLASHINFER_DISABLE_JIT
+    echo "FlashInfer build=\$flashinfer_build_id workspace=\$FLASHINFER_WORKSPACE_BASE on \$(hostname)"
+    FLASHINFER_DISABLE_JIT=1 python3 /opt/verify-flashinfer.py \\
+        --verify /opt/flashinfer-warmup.env
+elif [[ -f /opt/flashinfer-slim.json ]]; then
+    # Slim images invalidate native modules instead of compiling them. A new
+    # workspace namespace prevents mounted caches from supplying old binaries.
+    flashinfer_build_id=\$(sha256sum /opt/flashinfer-slim.json)
+    flashinfer_build_id=\${flashinfer_build_id%% *}
+    export FLASHINFER_WORKSPACE_BASE="\${FLASHINFER_WORKSPACE_BASE:-/tmp}/flashinfer-builds/\$flashinfer_build_id"
+    mkdir -p "\$FLASHINFER_WORKSPACE_BASE"
+    unset FLASHINFER_DISABLE_JIT
+    echo "FlashInfer slim build=\$flashinfer_build_id workspace=\$FLASHINFER_WORKSPACE_BASE on \$(hostname)"
+fi
+
+# CuTe-DSL has its own cache, separate from the FlashInfer native module cache.
+prims_cache=/opt/prims-cute-cache
+if [[ -f "\$baked_cache/.cute-cache-baked" ]]; then
+    export CUTE_DSL_CACHE_DIR="\$prims_cache"
+    export CUTE_DSL_DISABLE_FILE_CACHING=False
+    mkdir -p "\$CUTE_DSL_CACHE_DIR"
+    echo "Using image-local CuTe-DSL cache: \$CUTE_DSL_CACHE_DIR on \$(hostname)"
+elif [[ -f "\$prims_cache/.warmed" && -f "\$flashinfer_manifest" ]] && \\
+    grep -qx "FLASHINFER_SHA=\$(cat "\$prims_cache/.warmed")" "\$flashinfer_manifest"; then
+    export CUTE_DSL_CACHE_DIR="\${CUTE_DSL_CACHE_DIR:-\$prims_cache}"
+    export CUTE_DSL_DISABLE_FILE_CACHING="\${CUTE_DSL_DISABLE_FILE_CACHING:-False}"
+    echo "Using Prims CuTe-DSL cache: \$CUTE_DSL_CACHE_DIR"
+fi
 
 if [[ \$(ulimit -Hn) == "unlimited" ]] || [[ 65535 -lt \$(ulimit -Hn) ]]; then
   ulimit -Sn 65535
 fi
 
 this_node_hostname=\$(hostname)
-if (( SLURM_PROCID == 0 )); then
-    read -r -a nodes <<< "\$ALL_NODES"
+read -r -a nodes <<< "\$ALL_NODES"
 
+# Stop the router, the Mooncake master and the prefill engines this task started, on every exit.
+# A signal can arrive before a child's PID is recorded, so take them from the job table.
+worker_rpc_dir=""
+cleanup_services() {
+    local status=\$? child_pid
+    local -a child_pids=()
+    trap - EXIT INT TERM
+    while IFS= read -r child_pid; do
+        child_pids+=("\$child_pid")
+    done < <(jobs -p)
+    if (( \${#child_pids[@]} )); then
+        kill "\${child_pids[@]}" 2>/dev/null || true
+        wait "\${child_pids[@]}" 2>/dev/null || true
+    fi
+    if [[ -n "\$worker_rpc_dir" ]]; then
+        rm -rf -- "\$worker_rpc_dir"
+    fi
+    exit "\$status"
+}
+trap cleanup_services EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# The serving config's MooncakeStoreConnector shares prefix KV cache between engines through a master
+# on the first node. Same embedded setup as ../sbatch_external_vllm.sh without disk offload.
+mooncake_pid=""
+if (( $ENABLE_MOONCAKE )); then
+    export MOONCAKE_CONFIG_PATH="\${MOONCAKE_CONFIG_PATH:-/tmp/mooncake-\$SLURM_JOB_ID/config.json}"
+    mkdir -p "\$(dirname "\$MOONCAKE_CONFIG_PATH")"
+    cat > "\$MOONCAKE_CONFIG_PATH" <<MOONCAKE_CONFIG
+{
+  "mode": "embedded",
+  "metadata_server": "P2PHANDSHAKE",
+  "master_server_address": "\${nodes[0]}:50051",
+  "global_segment_size": "150GB",
+  "local_buffer_size": "4GB",
+  "protocol": "rdma",
+  "device_name": "mlx5_0,mlx5_1,mlx5_3,mlx5_4",
+  "enable_offload": false
+}
+MOONCAKE_CONFIG
+    # The same NICs as device_name above.
+    export MC_TE_FILTERS=mlx5_0,mlx5_1,mlx5_3,mlx5_4
+    export WITH_NVIDIA_PEERMEM=0
+    python3 -c 'from mooncake.engine import TransferEngine; from mooncake.store import MooncakeDistributedStore'
+
+    if (( SLURM_PROCID == 0 )); then
+        echo "Starting mooncake_master on \${nodes[0]}"
+        mooncake_master \
+            -rpc_port=50051 \
+            -enable_offload=false \
+            -rpc_thread_num=4 \
+            -metrics_port=9003 \
+            -eviction_high_watermark_ratio=0.9 \
+            -eviction_ratio=0.1 \
+            -minloglevel=1 \
+            -enable_metric_reporting=false \
+            -default_kv_lease_ttl=180000 \
+            -logtostderr &
+        mooncake_pid=\$!
+    fi
+
+    mooncake_deadline=\$(( SECONDS + 120 ))
+    until curl --fail --silent --noproxy '*' --connect-timeout 2 --max-time 5 \
+        --output /dev/null "http://\${nodes[0]}:9003/health"; do
+        if [[ -n "\$mooncake_pid" ]] && ! kill -0 "\$mooncake_pid" 2>/dev/null; then
+            echo "ERROR: mooncake_master exited during startup." >&2
+            exit 1
+        fi
+        if (( SECONDS >= mooncake_deadline )); then
+            echo "ERROR: timed out waiting for the Mooncake master on \${nodes[0]}." >&2
+            exit 1
+        fi
+        sleep 1
+    done
+    echo "Mooncake master is ready"
+fi
+
+router_pid=""
+if (( SLURM_PROCID == 0 )); then
     # @bxyu-nvidia: for --intra-node-data-parallel-size: Not sure what to set this to other than 1. I can't tell from the docs what is appropriate and 1 seems to work fine.
     # Request timeout is deliberately finite now (ROUTER_REQUEST_TIMEOUT_S, 3600) rather than the
     # 86400 this line used to argue for: inside a 4 h job 'never' means a wedged request holds a
@@ -515,6 +683,7 @@ if (( SLURM_PROCID == 0 )); then
         --port $ROUTER_SERVER_PORT \
         --intra-node-data-parallel-size 1 \
         --request-timeout-secs $ROUTER_REQUEST_TIMEOUT_S \
+        --worker-startup-timeout-secs $ROUTER_WORKER_STARTUP_TIMEOUT_S \
         --health-check-timeout-secs $ROUTER_HEALTH_TIMEOUT_S \
         --health-check-interval-secs $ROUTER_HEALTH_INTERVAL_S \
         --health-failure-threshold $ROUTER_HEALTH_FAILURES \
@@ -527,8 +696,11 @@ if (( SLURM_PROCID == 0 )); then
         router_args+=(--disable-circuit-breaker)
     fi
 
+    # Each prefill engine is its own router endpoint, on consecutive ports from WORKER_SERVER_PORT.
     for (( i = 0; i < $NUM_PREFILL_NODES; i++ )); do
-        router_args+=(--prefill "http://\${nodes[i]}:$WORKER_SERVER_PORT")
+        for (( engine_index = 0; engine_index < $VLLM_PREFILL_ENGINES_PER_NODE; engine_index++ )); do
+            router_args+=(--prefill "http://\${nodes[i]}:\$(( $WORKER_SERVER_PORT + engine_index ))")
+        done
     done
     for (( i = 0; i < $NUM_DECODE_NODES; i++ )); do
         node_idx=\$(( $NUM_PREFILL_NODES + i ))
@@ -538,11 +710,97 @@ if (( SLURM_PROCID == 0 )); then
     vllm-router "\${router_args[@]}" &
 
     router_pid=\$!
-    trap 'kill "\$router_pid" 2>/dev/null || true' EXIT
 fi
 
+# Independent prefill engines, as ../sbatch_external_vllm.sh's serve_independent_engines starts them:
+# each gets its share of the node's GPUs, its own API port, NIXL port and RPC directory, and with
+# --dwdp-config its own DWDP rank.
+serve_prefill_engines() {
+    local tensor_parallel_size=\$(( 4 / $VLLM_PREFILL_ENGINES_PER_NODE ))
+    local arg skip_value="" dwdp_config="" engine_index gpu_mask service_pid failed_status
+    local -a visible_gpus engine_args=() per_engine_args service_pids=()
+    # Respect the allocation's GPU order, including UUID-based masks.
+    IFS=',' read -r -a visible_gpus <<< "\${CUDA_VISIBLE_DEVICES-0,1,2,3}"
+    if (( \${#visible_gpus[@]} < 4 )); then
+        echo "ERROR: $VLLM_PREFILL_ENGINES_PER_NODE prefill engines per node need four visible GPUs." >&2
+        exit 1
+    fi
+
+    # The config's parallel sizes describe one server per node. Replace them in both CLI forms.
+    for arg in "\${VLLM_COMMON_ARGS[@]}" "\${VLLM_PREFILL_ARGS[@]}"; do
+        if [[ "\$skip_value" == dwdp ]]; then
+            dwdp_config=\$arg
+            skip_value=""
+            continue
+        elif [[ -n "\$skip_value" ]]; then
+            skip_value=""
+            continue
+        fi
+        case "\$arg" in
+            (--dwdp-config) skip_value=dwdp ;;
+            (--dwdp-config=*) dwdp_config=\${arg#*=} ;;
+            (--tensor-parallel-size|--pipeline-parallel-size|--data-parallel-size|--data-parallel-size-local|--api-server-count|-tp|-pp|-dp)
+                skip_value=value ;;
+            (--tensor-parallel-size=*|--pipeline-parallel-size=*|--data-parallel-size=*|--data-parallel-size-local=*|--api-server-count=*|-tp=*|-pp=*|-dp=*)
+                ;;
+            (*) engine_args+=("\$arg") ;;
+        esac
+    done
+    engine_args+=(--tensor-parallel-size "\$tensor_parallel_size" --pipeline-parallel-size 1
+        --data-parallel-size 1 --data-parallel-size-local 1 --api-server-count 1)
+
+    # Engines with DP 1 would otherwise share Mooncake's rank-0 lookup socket.
+    worker_rpc_dir=\$(mktemp -d /tmp/vllm-rpc.XXXXXX)
+    for (( engine_index = 0; engine_index < $VLLM_PREFILL_ENGINES_PER_NODE; engine_index++ )); do
+        mkdir "\$worker_rpc_dir/\$engine_index"
+        per_engine_args=()
+        if [[ -n "\$dwdp_config" ]]; then
+            per_engine_args=(--dwdp-config "\$(python3 -c '
+import json, sys
+config = json.loads(sys.argv[1])
+world_size = int(sys.argv[3])
+if config.get("world_size", world_size) != world_size or world_size != 4:
+    raise ValueError("DWDP requires four independent TP1 engines per node")
+config.update(rank=int(sys.argv[2]), world_size=world_size)
+print(json.dumps(config))
+' "\$dwdp_config" "\$engine_index" $VLLM_PREFILL_ENGINES_PER_NODE)")
+        fi
+        printf -v gpu_mask '%s,' "\${visible_gpus[@]:engine_index * tensor_parallel_size:tensor_parallel_size}"
+        gpu_mask=\${gpu_mask%,}
+        echo "Starting prefill engine \$engine_index on GPUs \$gpu_mask, port \$(( $WORKER_SERVER_PORT + engine_index ))"
+        CUDA_VISIBLE_DEVICES="\$gpu_mask" \
+        VLLM_RPC_BASE_PATH="\$worker_rpc_dir/\$engine_index" \
+        VLLM_NIXL_SIDE_CHANNEL_HOST=\$this_node_hostname \
+        VLLM_NIXL_SIDE_CHANNEL_PORT=\$(( $PREFILL_VLLM_NIXL_SIDE_CHANNEL_PORT + engine_index )) \
+        vllm serve "$MODEL" "\${engine_args[@]}" \${per_engine_args[@]+"\${per_engine_args[@]}"} \
+            --host \$this_node_hostname \
+            --port \$(( $WORKER_SERVER_PORT + engine_index )) &
+        service_pids+=(\$!)
+    done
+
+    # vLLM can exit 0 when its engine dies, so any exit fails the task and --kill-on-bad-exit ends
+    # the step. The router is watched too when it runs here.
+    if [[ -n "\$router_pid" ]]; then
+        service_pids+=("\$router_pid")
+    fi
+    while true; do
+        for service_pid in "\${service_pids[@]}"; do
+            if ! kill -0 "\$service_pid" 2>/dev/null; then
+                failed_status=0
+                wait "\$service_pid" || failed_status=\$?
+                (( failed_status != 0 )) || failed_status=1
+                echo "ERROR: prefill engine or router process \$service_pid exited (status=\$failed_status)." >&2
+                exit "\$failed_status"
+            fi
+        done
+        sleep 1
+    done
+}
+
 # Split nodes here by index
-if (( SLURM_PROCID < $NUM_PREFILL_NODES )); then
+if (( SLURM_PROCID < $NUM_PREFILL_NODES && $VLLM_PREFILL_ENGINES_PER_NODE > 1 )); then
+    serve_prefill_engines
+elif (( SLURM_PROCID < $NUM_PREFILL_NODES )); then
     # Prefill
     VLLM_NIXL_SIDE_CHANNEL_HOST=\$this_node_hostname \
     VLLM_NIXL_SIDE_CHANNEL_PORT=$PREFILL_VLLM_NIXL_SIDE_CHANNEL_PORT \
