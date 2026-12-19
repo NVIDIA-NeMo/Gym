@@ -493,10 +493,21 @@ class TestScoreMissingComet:
         server._comet_actors = actors
         return calls
 
-    def test_batches_across_actors_and_checkpoints(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    @pytest.mark.parametrize("explicit_checkpoint", [False, True])
+    def test_batches_across_actors_and_checkpoints(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, explicit_checkpoint: bool
+    ) -> None:
         server = _make_server(compute_comet=True, comet_num_shards=2, comet_batch_size=2)
         calls = self._stub_pool(server, n_actors=2)
-        jsonl = tmp_path / "evaluator_rollouts.jsonl"
+        run_dir = tmp_path / "run-named-at-submit-time"
+        artifacts = run_dir / "artifacts"
+        artifacts.mkdir(parents=True)
+        default_jsonl = artifacts / "rollouts.jsonl"
+        jsonl = tmp_path / "explicit.jsonl" if explicit_checkpoint else default_jsonl
+        monkeypatch.setenv("NEMO_GYM_BENCH_DIR", str(run_dir))
+        monkeypatch.delenv("WMT_COMET_CHECKPOINT_JSONL", raising=False)
+        if explicit_checkpoint:
+            default_jsonl.write_text('{"must_remain_unchanged": true}\n')
         rows = []
         tasks = []
         de_ref = "Der schnelle braune Fuchs springt über den faulen Hund im schönen Garten."
@@ -513,8 +524,13 @@ class TestScoreMissingComet:
             }
             rows.append(row)
             tasks.append([row])
-        jsonl.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
-        monkeypatch.setenv("WMT_COMET_CHECKPOINT_JSONL", str(jsonl))
+        unrelated_row = {"_ng_task_index": 99, "_ng_rollout_index": 0, "comet_score": None, "extra": "keep"}
+        # File order differs from scoring order; repeat 2 must not overwrite repeat 0.
+        repeat_row = {**rows[0], "_ng_rollout_index": 2, "comet_score": 0.4}
+        file_rows = list(reversed(rows)) + [unrelated_row, repeat_row]
+        jsonl.write_text("\n".join(json.dumps(r) for r in file_rows) + "\n")
+        if explicit_checkpoint:
+            monkeypatch.setenv("WMT_COMET_CHECKPOINT_JSONL", str(jsonl))
 
         def _fake_get(refs):
             out = []
@@ -535,7 +551,37 @@ class TestScoreMissingComet:
         assert all(task[0]["comet_score"] == 0.91 for task in tasks)
         assert m["en->de_DE/comet"] == pytest.approx(91.0)
         saved = [json.loads(line) for line in jsonl.read_text().splitlines()]
-        assert all(row["comet_score"] == 0.91 for row in saved)
+        assert saved == [{**row, "comet_score": 0.91} for row in reversed(rows)] + [unrelated_row, repeat_row]
+        assert not jsonl.with_name(jsonl.name + ".comet_tmp").exists()
+        if explicit_checkpoint:
+            assert default_jsonl.read_text() == '{"must_remain_unchanged": true}\n'
+
+    def test_checkpoint_without_run_directory_uses_evaluator_path(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        server = _make_server(compute_comet=True)
+        monkeypatch.delenv("WMT_COMET_CHECKPOINT_JSONL", raising=False)
+        monkeypatch.delenv("NEMO_GYM_BENCH_DIR", raising=False)
+        checkpoint = tmp_path / "evaluator_rollouts.jsonl"
+        checkpoint.write_text('{"_ng_task_index": 7, "_ng_rollout_index": 2, "comet_score": null}\n')
+        original_path = Path
+        with patch(
+            "pathlib.Path",
+            side_effect=lambda value: (
+                checkpoint if value == "/results/evaluator_rollouts.jsonl" else original_path(value)
+            ),
+        ):
+            server._checkpoint_comet_scores([[{"_ng_task_index": 7, "_ng_rollout_index": 2, "comet_score": 0.0}]])
+        assert json.loads(checkpoint.read_text())["comet_score"] == 0.0
+
+    def test_checkpoint_missing_run_file_does_not_create_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        server = _make_server(compute_comet=True)
+        monkeypatch.delenv("WMT_COMET_CHECKPOINT_JSONL", raising=False)
+        monkeypatch.setenv("NEMO_GYM_BENCH_DIR", str(tmp_path / "missing-run"))
+        server._checkpoint_comet_scores([[{"_ng_task_index": 7, "comet_score": 0.5}]])
+        assert not (tmp_path / "missing-run").exists()
 
     def test_skips_already_scored_and_scores_empty_generation(self, monkeypatch: pytest.MonkeyPatch) -> None:
         server = _make_server(compute_comet=True, comet_num_shards=1, comet_batch_size=8)

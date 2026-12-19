@@ -71,8 +71,14 @@ When `compute_comet: true`, `verify()` leaves `comet_score` unset.
 `compute_metrics()` then fills missing scores with batched xCOMET-XXL
 `predict` calls (`comet_batch_size` triples per extra_gpu actor, one
 wave of `comet_num_shards` actors at a time) and checkpoints
-`evaluator_rollouts.jsonl` after each wave. Already-scored resume rows
-are skipped; empty generations are scored like any other row.
+the run's `$NEMO_GYM_BENCH_DIR/artifacts/rollouts.jsonl` after each wave.
+The job driver supplies `NEMO_GYM_BENCH_DIR` at runtime, so no submit-time
+rollout path configuration is needed. `WMT_COMET_CHECKPOINT_JSONL`, when set,
+overrides this path. Without either variable, the checkpoint uses
+`/results/evaluator_rollouts.jsonl` for compatibility. Checkpointing updates
+an existing rollout file, matching each score by task and rollout indices
+while preserving other row fields. Already-scored resume rows are skipped;
+empty generations are scored like any other row.
 
 When `language_consistency_backend` is configured, `verify()` also computes a
 per-row `language_consistency_score` in-process. WMT24++ selects the
