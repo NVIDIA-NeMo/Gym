@@ -73,9 +73,8 @@ def prepare(
         tmp = Path(stream.name)
         for case in selected:
             row = {
-                "task_id": case,
-                "responses_create_params": {"input": []},
-                "verifier_metadata": {"case": case, "split": split},
+                "task_id": {"taskset": "benchcad_v2_1", "task_id": case},
+                "task_input": {"split": split},
             }
             print(json.dumps(row), file=stream)
     tmp.replace(path)

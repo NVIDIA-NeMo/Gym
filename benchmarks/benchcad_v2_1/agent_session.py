@@ -5,7 +5,9 @@
 import asyncio
 import json
 import logging
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from aiohttp import ClientError, ClientTimeout
@@ -16,7 +18,7 @@ from nemo_gym.agents import (
     AGENT_TIMEOUT_METADATA_KEY,
     AgentOutcome,
 )
-from nemo_gym.client import request, rollout_path_prefix
+from nemo_gym.client import ServerClient, get_server_url, request, rollout_path_prefix
 from nemo_gym.core import AGENT_TIMEOUT, EpisodeId
 from nemo_gym.sandbox import AsyncSandbox
 
@@ -37,20 +39,33 @@ def _agent_timed_out(reply: dict, closed: dict) -> bool:
     )
 
 
+@dataclass(frozen=True, kw_only=True)
+class AgentRun:
+    """Evidence from the activation and session close, separate from the verifier's grade."""
+
+    ok: bool
+    params: dict[str, object]
+    response: dict[str, object] | None
+    observations: dict[str, object] | None = None
+    trajectory: dict[str, object] | None = None
+
+
 async def run_agent(
     *,
     box: AsyncSandbox,
     provider_name: str,
     case: str,
     rollout_id: str,
-    agent_url: str,
+    agent_url: str | None,
+    server_client: ServerClient | None = None,
+    agent_name: str = "opencode_agent",
     timeout_s: int,
     prompt: str,
     effort: str | None,
     output: Path,
     workspace_archive: Path,
     use_api_meter: bool = False,
-) -> bool:
+) -> AgentRun:
     """Preserve the workspace on completion or an agent deadline. A budget refusal needs meter confirmation."""
 
     async def checked(command: list[str], *, operation: str) -> str:
@@ -75,16 +90,21 @@ async def run_agent(
     cookies: dict[str, str] = {}
 
     async def post(path: str, data: dict, *, timeout: int, headers: dict[str, str] | None = None) -> dict:
-        response = await request(
-            "POST",
-            agent_url.rstrip("/") + path,
-            json=data,
-            cookies=cookies,
-            headers=headers or {},
-            timeout=ClientTimeout(total=timeout),
-            _max_num_tries=1,
-            _resend_after_disconnect=False,
-        )
+        # ServerClient attaches Gym's run token to the trusted session routes. The standalone CLI
+        # can address a separately hosted agent, which must never receive a local run token.
+        options: dict[str, Any] = {
+            "json": data,
+            "cookies": cookies,
+            "headers": headers or {},
+            "timeout": ClientTimeout(total=timeout),
+            "_max_num_tries": 1,
+            "_resend_after_disconnect": False,
+        }
+        if server_client is not None:
+            response = await server_client.post(agent_name, path, **options)
+        else:
+            url = agent_url or get_server_url(agent_name)
+            response = await request("POST", url.rstrip("/") + path, **options)
         async with response:
             if response.status >= 400:
                 message = f"Gym OpenCode {path} returned HTTP {response.status}: {(await response.text())[:700]}"
@@ -115,11 +135,12 @@ async def run_agent(
     metadata = {AGENT_TIMEOUT_METADATA_KEY: str(timeout_s)}
     if effort:
         metadata["chat_template_kwargs"] = json.dumps({"reasoning_effort": effort})
+    params: dict[str, object] = {"input": [{"role": "user", "content": prompt}], "metadata": metadata}
     activation_error = None
     try:
         reply = await post(
             rollout_path_prefix(rollout_id) + "/v1/responses",
-            {"input": [{"role": "user", "content": prompt}], "metadata": metadata},
+            params,
             timeout=timeout_s + 420,
             headers={AGENT_ACTIVATION_HEADER: "1"},
         )
@@ -176,4 +197,11 @@ async def run_agent(
         session_record["trace_error"] = f"{type(error).__name__}: {error}"
         LOGGER.warning("OpenCode trace unavailable for %s: %s", case, session_record["trace_error"])
     (output / "session.json").write_text(json.dumps(session_record) + "\n")
-    return timed_out or (not reply.get("error") and reply.get("status") in {"completed", "incomplete"})
+    ok = timed_out or (not reply.get("error") and reply.get("status") in {"completed", "incomplete"})
+    return AgentRun(
+        ok=ok,
+        params=params,
+        response=reply if activation_error is None else None,
+        observations=closed.get("agent_observations"),
+        trajectory=closed.get("trajectory"),
+    )

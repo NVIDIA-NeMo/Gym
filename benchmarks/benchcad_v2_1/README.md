@@ -4,7 +4,7 @@ This benchmark implements the customized track with OpenCode.
 
 **TODO** — The BenchCAD 2.1 Standard harness is not implemented yet.
 
-BenchCAD has six CAD and circuit reconstruction tasks. The leaderboard uses 100 Core cases. The 100 Public cases are disjoint and use the same scorers. The nine examples in the source release exercise all six tasks. Treat the datasets as evaluation-only and obtain access under the publisher's terms.
+BenchCAD has six CAD and circuit reconstruction tasks. The leaderboard uses 100 Core cases. The 100 Public cases are disjoint and use the same scorers. The nine examples in the source release exercise all six tasks. Core requires the [BenchCAD Core Evaluation Agreement](https://benchcad.com/access.html). Public requires the [Public evaluation terms](https://huggingface.co/datasets/BenchCAD/benchcad-2.0-public#evaluation-terms). Use these datasets only for evaluation. Do not train on the cases or redistribute them.
 
 ## Release and datasets
 
@@ -15,7 +15,7 @@ BenchCAD has six CAD and circuit reconstruction tasks. The leaderboard uses 100 
 
 ## Prepare the release
 
-Set `BENCHCAD_CHECKOUT` to a path on the driver. Preparation and scoring require the pinned checkout below. It includes the publisher's fix for customized score records larger than 64 KiB.
+Set `BENCHCAD_CHECKOUT` to a path accessible to both the preparation process and the environment server. Preparation and scoring require the pinned checkout below. It includes the publisher's fix for customized score records larger than 64 KiB.
 
 https://github.com/BenchCAD-org/benchcad-2-main/pull/26
 
@@ -46,7 +46,7 @@ for role in opencode verifier; do
 done
 ```
 
-For local OpenSandbox testing, set `sandbox_roles.agent.snapshot_id` and `sandbox_roles.verifier.snapshot_id` in the provider YAML. The snapshots must exist on the selected deployment. Keep snapshot IDs in deployment-local configuration.
+For local OpenSandbox testing, set `sandbox_roles.agent.snapshot_id` and `sandbox_roles.verifier.snapshot_id` in the provider YAML. The snapshots must exist on the selected deployment. Keep snapshot IDs in deployment-local configuration. If the agent snapshot lacks the pinned plugin archive, set `BENCHCAD_OPENCODE_PLUGIN_ARCHIVE` to a local copy of `/opt/opencode/opencode-1.17.11-plugin-dependencies.tar.gz` from the built OpenCode image. The agent server checks its SHA-256 digest before use.
 
 ## OpenCode
 
@@ -72,17 +72,17 @@ The meter counts 500,000 output tokens per case across calls, including reasonin
 
 ## Run
 
-The Gym model server must be reachable from the sandbox. Use Gym's `default_host` override if hostname discovery gives an unusable address. For a metered run, export `BENCHCAD_USE_API_METER=true` before starting Gym.
+Gym's rollout collector sends one case per episode to the [BenchCAD environment server](../../environment_servers/benchcad_v2_1/README.md). The environment server keeps the OpenCode workspace, optional meter and offline verifier in separate sandboxes. The Gym model server must be reachable from the sandbox. Use Gym's `default_host` override if hostname discovery gives an unusable address. For a metered run, export `BENCHCAD_USE_API_METER=true` before starting Gym.
 
 ```bash
-gym eval run --config benchmarks/benchcad_v2_1/config.yaml --agent opencode_agent \
+gym eval run --config benchmarks/benchcad_v2_1/config.yaml --split benchmark \
     --model-type vllm_model --model "$MODEL" --model-url "$MODEL_URL" \
-    --input benchmarks/benchcad_v2_1/data/core.jsonl --output results/benchcad-core.jsonl
+    --output results/benchcad-core.jsonl
 ```
 
-The default is one pass. Use `--num-repeats 5` for five independent attempts per case. To run Public, prepare that split and use `public.jsonl` as input. Use a fresh output path for a different split, case selection, release, model, sampling configuration or meter setting. The driver locks the output and checks the run identity before reusing results.
+The default is one pass. Use `--num-repeats 5` for five independent attempts per case. The Gym split is `benchmark` for all three datasets. To run Public, prepare that split and add `++benchcad_split=public` to the command. For a subset, add `--task-ids` followed by comma-separated case IDs. Use a fresh output path for a different split, case selection, release, model, sampling configuration or meter setting. Gym checks the saved inputs and configuration before resuming.
 
-If a run stops or reports unsettled trials, resolve the reported error and rerun the same `gym eval run` command with `--resume`. Keep the same `--output` path and its sibling `.benchcad` directory. Gym starts a fresh trial for each missing or masked repeat. See [Scores and recovery](#scores-and-recovery) for the scoring rules.
+If a run stops or reports unsettled trials, resolve the reported error and rerun the same `gym eval run` command with `--resume`. Keep the entire output directory, including the manifest, materialized inputs, failure records and sibling `.benchcad` directory. If you used the earlier draft's custom collector, regenerate the input JSONL and use a fresh output path. Its results lack the Gym recovery manifest. See [Scores and recovery](#scores-and-recovery) for the scoring rules.
 
 ### Check one case
 
@@ -91,19 +91,23 @@ Run a shipped PCB example without Core access.
 ```bash
 unset BENCHCAD_DATA
 python -m benchmarks.benchcad_v2_1.prepare --split examples
-gym eval run --config benchmarks/benchcad_v2_1/config.yaml --agent opencode_agent \
+gym eval run --config benchmarks/benchcad_v2_1/config.yaml --split benchmark \
     --model-type vllm_model --model "$MODEL" --model-url "$MODEL_URL" \
-    --input benchmarks/benchcad_v2_1/data/examples.jsonl --task-ids task6/case1 --num-repeats 1 \
+    ++benchcad_split=examples --task-ids task6/case1 --num-repeats 1 \
     --output results/benchcad-opencode.jsonl
 ```
 
 To inspect model calls, add `++observability_enabled=true ++model_call_capture_dir="$PWD/results/benchcad-calls"`
 to the OpenCode run. Use a fresh directory and keep captures private. For the one-case run, inspect the
-grade first. A masked row may have no artifacts.
+grade first. Ungraded attempts are recorded separately. Each graded row includes the agent request
+(`responses_create_params`), the available response and the offline verifier's exit code. Exit code zero means
+the verifier ran successfully. Use `benchcad_status` and `reward` to evaluate the submission.
 
 ```bash
 out=results/benchcad-opencode.jsonl
-jq -c '{task_id, repeat: ._ng_rollout_index, benchcad_status, reward, mask_sample, failure_kind}' "$out"
+jq -c '{task_id, repeat: ._ng_rollout_index, benchcad_status, reward, verifier_exit_code, artifacts}' "$out"
+jq -c '{case: ._ng_task_id.task_id, failure_kind, error}' "${out%.jsonl}_failures.jsonl"
+jq '{expected, measured, retryable, settled}' "${out%.jsonl}_coverage.json"
 ```
 
 For a settled case, inspect the session, count tool events if the trace is available and compare each request's output limit with its actual usage.
@@ -115,7 +119,9 @@ jq '{response_status, agent_timed_out, trace_error}' "$trial/opencode/session.js
 if [ -f "$trial/opencode/opencode.jsonl" ]; then
     jq -nc 'reduce (inputs | select(.type == "tool_use")) as $event (0; . + 1)' "$trial/opencode/opencode.jsonl"
 fi
-capture=$(jq -r '"\(._ng_task_index)-\(._ng_rollout_index).capture.jsonl"' "$out")
+capture=$(jq -r '(._ng_attempt_index // 0) as $attempt |
+    (if $attempt == 0 then "" else "-a\($attempt)" end) as $suffix |
+    "\(._ng_task_index)-\(._ng_rollout_index)\($suffix).capture.jsonl"' "$out")
 jq -c '{limit: (.request.max_completion_tokens // .request.max_tokens), generated: .response.usage.completion_tokens}' \
     "results/benchcad-calls/$capture"
 ```
@@ -126,8 +132,8 @@ The agent server applies the publisher's eight-hour deadline, capped by the conf
 
 Gym saves the workspace before attempting to download OpenCode events. A missing, ambiguous or failed trace leaves a warning in `session.json` under `trace_error`. A partial download never becomes `opencode.jsonl`. Grading still requires successful session cleanup, workspace transfer, verifier evidence and, when enabled, valid meter records.
 
-The driver averages repeats within each case, then takes the unweighted mean over cases. A missing submission counts as zero. Gym checks the offline verifier's case, release and scorer metadata against the prepared task. A mismatch or an infrastructure failure leaves a masked record. The provisional mean excludes cases with any outstanding repeats. The complete selection gets `mean/reward`. Only all 100 settled Core cases get `benchcad/core_mean`. Compare scores within a split and budget policy.
+Gym averages repeats within each case, then takes the unweighted mean over cases. The environment server checks the offline verifier's case, release and scorer metadata against the prepared task. A mismatch or an infrastructure failure leaves the attempt ungraded. The default `require_complete: true` withholds the aggregate until every selected repeat settles. A complete selection gets `mean/reward`. Only all 100 settled Core cases get `benchcad/core_mean`. Compare scores within a split and budget policy.
 
-Gym disables automatic trial retries. An explicit `--resume` reuses settled grades, including genuine zeros, and starts each unresolved trial with a fresh budget. The [publisher's customized collector](https://github.com/BenchCAD-org/benchcad-2-main/blob/e23766bdd033c802a5bb15eb972064d663ef726e/own_agent/collect.py#L221-L240) takes the first N valid scores for a case with N requested passes. After 2N recorded attempts it fills any missing scores with zeros. Gym keeps infrastructure failures masked across resumes and withholds the complete mean until all trials settle.
+`--resume` preserves settled grades, including genuine zeros, and runs missing or retryable repeats with a fresh budget. Gym saves the attempt limit in the manifest (three attempts per repeat by default). Exhausted infrastructure failures stay ungraded. The [publisher's customized collector](https://github.com/BenchCAD-org/benchcad-2-main/blob/e23766bdd033c802a5bb15eb972064d663ef726e/own_agent/collect.py#L221-L240) takes the first N valid scores for a case with N requested passes. After 2N recorded attempts it fills any missing scores with zeros.
 
 The shipped PCB examples use an earlier correspondence format. Their numeric scorer output is labeled `scored_diagnostic` when the Core resolver marks that format pending. Both released 100-case splits keep the publisher's verdict.

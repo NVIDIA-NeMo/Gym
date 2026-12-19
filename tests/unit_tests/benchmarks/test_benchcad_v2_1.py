@@ -3,20 +3,26 @@
 import hashlib
 import io
 import json
+import sys
 import tarfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from omegaconf import DictConfig, OmegaConf
 
-from benchmarks.benchcad_v2_1 import agent_session, collection, opencode, prepare, release
-from benchmarks.benchcad_v2_1.api_meter import meter_spec, validate_usage
-from benchmarks.benchcad_v2_1.collection import aggregate
+from benchmarks.benchcad_v2_1 import agent_session, build_case, opencode, prepare, release
+from benchmarks.benchcad_v2_1.api_meter import connect_meter, meter_spec, start_meter, validate_usage
+from benchmarks.benchcad_v2_1.metrics import aggregate
 from benchmarks.benchcad_v2_1.opencode import agent_prompt, restore_workspace
 from benchmarks.benchcad_v2_1.prepare import verify_inputs
 from benchmarks.benchcad_v2_1.release import case_directory, example_pcb_score
-from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig
+from environment_servers.benchcad_v2_1 import app as benchcad_server
+from environment_servers.benchcad_v2_1.app import BenchCADConfig, BenchCADEnvironmentServer, BenchCADRequest
+from nemo_gym.client.server_client import ServerClient
+from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig, RolloutCollectionHelper
+from nemo_gym.rollouts.rollout_recovery import IncompleteEvaluationError, ResumeRefusedError
 from nemo_gym.sandbox.providers.base import SandboxExecResult, SandboxSpec
 
 
@@ -74,6 +80,83 @@ def test_prepared_case_remains_identical_to_the_release(tmp_path):
         verify_inputs(tmp_path, ["task1/case1"])
 
 
+@pytest.mark.parametrize("split", ["core", "public"])
+def test_preparation_checks_the_split_inventory_and_selected_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, split: str
+) -> None:
+    monkeypatch.setattr(prepare, "check_checkout", lambda path: path)
+    files = {"task1/TASK.md": "Build a part", "task1/eval.toml": ""}
+    counts = {f"task{i}": n for i, n in enumerate((20, 20, 20, 20, 10, 10), start=1)}
+    for task, count in counts.items():
+        for case in range(count):
+            files[f"{task}/cases/case{case:03d}/case.json"] = "{}"
+    files["dataset.json"] = json.dumps(
+        {
+            "name": f"benchcad-2.0-{split}",
+            "version": "1.0",
+            "n_cases": 100,
+            "case_counts": counts,
+            "scorer_digest": release.SCORER_DIGEST,
+        }
+    )
+    for name, text in files.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    (tmp_path / "MANIFEST.sha256").write_text(
+        "".join(f"{hashlib.sha256(text.encode()).hexdigest()}  {name}\n" for name, text in files.items())
+    )
+    case = "task1/case001"
+    args = dict(checkout=str(tmp_path), data=str(tmp_path), cases=[case], output=str(tmp_path / "selected.jsonl"))
+    output = prepare.prepare(split=split, **args)
+    assert json.loads(output.read_text())["task_input"] == {"split": split}
+    with pytest.raises(ValueError, match="identity"):
+        prepare.prepare(split="core" if split == "public" else "public", **args)
+    (case_directory(tmp_path, case) / "extra").touch()
+    with pytest.raises(ValueError, match="Unexpected or missing"):
+        prepare.prepare(split=split, **args)
+    (case_directory(tmp_path, "task2/case001") / "case.json").unlink()
+    with pytest.raises(ValueError, match="Incomplete"):
+        prepare.prepare(split=split, **args)
+
+
+@pytest.mark.parametrize(
+    ("split", "repo"),
+    [
+        ("examples", "BenchCAD-org/benchcad-2-main"),
+        ("public", "BenchCAD/benchcad-2.0-public"),
+        ("core", "BenchCAD/benchcad-2.0-core"),
+    ],
+)
+def test_publisher_task_pins_identify_the_actual_split(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, split: str, repo: str
+) -> None:
+    checkout = tmp_path / "checkout"
+    (checkout / "own_agent").mkdir(parents=True)
+    (checkout / "own_agent/verifier_memory.json").write_text('{"task1": 8192}')
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    publisher = Mock()
+    publisher.harness_rev.return_value = release.REVISION, "2.1"
+    publisher.run_py_constants.return_value = {"SCORER_CHILD": "scorer"}
+    publisher.build_case.return_value = {"name": "t1-case1"}
+    monkeypatch.setitem(sys.modules, "own_agent", SimpleNamespace(build=publisher))
+    pins = tmp_path / "t1-case1/tests/pins.json"
+    pins.parent.mkdir(parents=True)
+    original = {
+        "data_repo": "BenchCAD/benchcad-2.0-core",
+        "data_commit": release.DATA_REVISIONS["core"],
+        "case": "t1-case1",
+    }
+    pins.write_text(json.dumps(original))
+    revision = release.DATA_REVISIONS.get(split, release.REVISION)
+    build_case.build(checkout, tmp_path, "task1/case1", split, revision, tmp_path)
+    stamped = json.loads(pins.read_text())
+    assert stamped["case"] == "t1-case1" and stamped["data_repo"] == repo and stamped["data_commit"] == revision
+    assert publisher.build_case.call_args.args[1:3] == ("task1", "case1")
+    if split == "core":
+        assert stamped == original
+
+
 def test_example_selection_exposes_only_task_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(prepare, "check_checkout", lambda path: path)
     for task in range(1, 7):
@@ -84,9 +167,8 @@ def test_example_selection_exposes_only_task_identity(tmp_path: Path, monkeypatc
     args = dict(checkout=str(tmp_path), split="examples", output=str(tmp_path / "tasks.jsonl"))
     output = prepare.prepare(cases=["task6/case1"], **args)
     assert json.loads(output.read_text()) == {
-        "task_id": "task6/case1",
-        "responses_create_params": {"input": []},
-        "verifier_metadata": {"case": "task6/case1", "split": "examples"},
+        "task_id": {"taskset": "benchcad_v2_1", "task_id": "task6/case1"},
+        "task_input": {"split": "examples"},
     }
     for selection in ([], ["task6/case1", "task6/case1"], ["task6/case2"]):
         with pytest.raises(ValueError, match="Invalid or duplicate"):
@@ -151,6 +233,8 @@ def test_core_uses_only_the_opencode_agent() -> None:
     cfg = OmegaConf.load(DIRECTORY / "config.yaml")
     manifest = OmegaConf.load(DIRECTORY / "manifest.yaml")
     assert manifest.agent_server == "opencode_agent"
+    assert "rollout_collection_driver" not in cfg
+    assert cfg.environment_server_routes[manifest.name] == "opencode_agent_environment_server"
     assert [k for k in cfg if isinstance(cfg[k], DictConfig) and "responses_api_agents" in cfg[k]] == [
         "opencode_agent"
     ]
@@ -164,6 +248,8 @@ def test_core_uses_only_the_opencode_agent() -> None:
     assert agent.output_token_policy == "fixed" and agent.max_output_tokens == 32_768
     assert agent.context_window == 512_000 and agent.timeout == 8 * 3600
     assert agent.opencode_config.permission.task == "deny"
+    cfg.benchcad_split = "examples"
+    assert dataset.jsonl_fpath == "benchmarks/benchcad_v2_1/data/examples.jsonl"
 
 
 def test_api_meter_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -175,6 +261,33 @@ def test_api_meter_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
     assert cfg.benchcad.use_api_meter is True and agent.plugins == ["/opt/benchcad/meter.mjs"]
     cfg.benchcad.use_api_meter = False
     assert agent.plugins == []
+
+
+@pytest.mark.parametrize("split", ["core", "public"])
+def test_download_uses_the_pinned_dataset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, split: str) -> None:
+    download = Mock(return_value=str(tmp_path))
+    monkeypatch.setattr("huggingface_hub.snapshot_download", download)
+    assert prepare.data_root(tmp_path, split=split, data=None) == tmp_path
+    download.assert_called_once_with(
+        f"BenchCAD/benchcad-2.0-{split}", repo_type="dataset", revision=release.DATA_REVISIONS[split]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("address", "message"), [("", "Could not start"), ("127.0.0.1", "reachable peer")])
+async def test_meter_rejects_missing_or_local_addresses(address: str, message: str) -> None:
+    meter = AsyncMock()
+    meter.exec.return_value = SandboxExecResult(address, "", 0)
+    with pytest.raises(RuntimeError, match=message):
+        await start_meter(meter)
+
+
+@pytest.mark.asyncio
+async def test_meter_connection_failure_prevents_an_unmetered_trial() -> None:
+    agent = AsyncMock()
+    agent.exec.return_value = SandboxExecResult("", "connection refused", 1)
+    with pytest.raises(RuntimeError, match="unreachable.*connection refused"):
+        await connect_meter(agent, "192.0.2.3")
 
 
 def test_api_meter_forwards_to_the_specific_rollout() -> None:
@@ -228,102 +341,90 @@ def test_customized_needs_publishers_large_record_fix(tmp_path: Path, monkeypatc
     assert release.check_checkout(tmp_path) == tmp_path
 
 
-@pytest.fixture
-def collection_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[RolloutCollectionConfig, DictConfig]:
-    case = "task1/case1"
+@pytest.mark.parametrize("meter", [False, True])
+async def test_standard_collection_retries_only_ungraded_attempts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, meter: bool
+) -> None:
     source = tmp_path / "input.jsonl"
     out = tmp_path / "rollouts.jsonl"
-    provider = tmp_path / "provider.yaml"
-    provider.write_text("sandbox: {}")
-    row = {
-        "task_id": case,
-        "responses_create_params": {"input": []},
-        "verifier_metadata": {"case": case, "split": "public"},
-    }
-    source.write_text(json.dumps(row) + "\n")
-    args = RolloutCollectionConfig(input_jsonl_fpath=str(source), output_jsonl_fpath=str(out), resume_from_cache=True)
+    case = "task1/case1"
+    task_id = {"taskset": "benchcad_v2_1", "task_id": case}
+    source.write_text(json.dumps({"task_id": task_id, "task_input": {"split": "public"}}) + "\n")
     cfg = OmegaConf.load(DIRECTORY / "config.yaml")
     cfg.benchcad.update(
-        {"checkout": str(tmp_path), "sandbox_config": str(provider), "data": None, "use_api_meter": True}
+        {"checkout": str(tmp_path), "data": str(tmp_path), "sandbox_config": "provider.yaml", "use_api_meter": meter}
     )
-    cfg.policy_model_name = "model"
-    cfg.temperature = 0.6
-    cfg.policy_model.responses_api_models.vllm_model.sampling_overrides = {"temperature": "${temperature}"}
-    monkeypatch.setattr(collection, "check_checkout", lambda checkout: checkout)
-    monkeypatch.setattr(collection, "get_server_url", lambda name: "http://gateway")
-    return args, cfg
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("meter", [False, True])
-async def test_collect_selected_case_five_times(
-    collection_setup, monkeypatch: pytest.MonkeyPatch, meter: bool
-) -> None:
-    args, cfg = collection_setup
-    cfg.benchcad.use_api_meter = meter
-    source = Path(args.input_jsonl_fpath)
-    case = "task2/case3"
-    source.write_text(source.read_text() + source.read_text().replace("task1/case1", case))
-    args.task_ids = [case]
-    args.num_repeats = 5
-
-    async def run_opencode(*, rollout_id, use_api_meter, **kwargs):
-        assert use_api_meter is meter
-        assert kwargs["agent_url"] == "http://gateway/opencode_agent"
-        return {"status": "scored", "score": float(not rollout_id.endswith("-0"))}
-
-    monkeypatch.setattr(collection, "get_server_url", lambda name: f"http://gateway/{name}")
-    monkeypatch.setattr(opencode, "run", run_opencode)
-    await collection.collect(args, cfg)
-    out = Path(args.output_jsonl_fpath)
-    rows = [json.loads(line) for line in out.read_text().splitlines()]
-    assert [(row["task_id"], row["_ng_rollout_index"]) for row in rows] == [(case, i) for i in range(5)]
-    assert len({row["artifacts"] for row in rows}) == 5
-    metrics = json.loads(out.with_name("rollouts_aggregate_metrics.json").read_text())[0]
-    assert metrics["agent_ref"] == {"name": "opencode_agent"}
-    assert metrics["key_metrics"] == {"mean/reward": 0.8}
-    cfg.benchcad.use_api_meter = not meter
-    with pytest.raises(ValueError, match="matching resume"):
-        await collection.collect(args, cfg)
-
-
-@pytest.mark.asyncio
-async def test_opencode_pending_requires_explicit_resume_with_same_settings(
-    collection_setup, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    args, cfg = collection_setup
-    source, out = Path(args.input_jsonl_fpath), Path(args.output_jsonl_fpath)
-    row = json.loads(source.read_text())
-    case = row["task_id"]
+    cfg.policy_model_name = "example"
+    cfg.output_jsonl_fpath = str(out)
+    cfg.num_repeats = 5
+    name = cfg.environment_server_routes.benchcad_v2_1
+    settings = cfg[name].environment_servers.benchcad_v2_1
+    config = BenchCADConfig(name=name, host="127.0.0.1", port=1, **OmegaConf.to_container(settings, resolve=True))
+    client = ServerClient(head_server_config=config, global_config_dict=cfg)
+    server = BenchCADEnvironmentServer(config=config, server_client=client)
     attempts = []
 
-    async def run(**kwargs):
-        attempts.append(kwargs["case"])
-        if len(attempts) == 1:
+    async def trial(**kwargs):
+        key = kwargs["rollout_id"]
+        attempts.append(key)
+        assert kwargs["case"] == case and kwargs["use_api_meter"] is meter
+        assert kwargs["server_client"] is client and kwargs["agent_name"] == "opencode_agent"
+        assert kwargs["model_url"].endswith(f"/{key}")
+        if key == "0-1":
             raise RuntimeError("missing verifier record")
-        return {"score": 0, "status": "no_submission"}
+        return {
+            "score": 0 if key == "0-0" else 1,
+            "status": "no_submission" if key == "0-0" else "scored",
+            "verifier_exit_code": 0,
+            "responses_create_params": {"input": "Build the part."},
+            "response": {"id": key, "output": []},
+            "meter": {"tokens": 7} if meter else None,
+        }
 
-    monkeypatch.setattr(collection.opencode, "run", run)
-    with pytest.raises(RuntimeError, match="unsettled"):
-        await collection.collect(args, cfg)
-    assert attempts == [case] and json.loads(out.read_text())["mask_sample"]
-    row["verifier_metadata"]["split"] = "core"
-    source.write_text(json.dumps(row) + "\n")
-    with pytest.raises(ValueError, match="matching resume"):
-        await collection.collect(args, cfg)
-    row["verifier_metadata"]["split"] = "public"
-    source.write_text(json.dumps(row) + "\n")
-    cfg.temperature = 0.8
-    with pytest.raises(ValueError, match="matching resume"):
-        await collection.collect(args, cfg)
-    cfg.temperature = 0.6
-    await collection.collect(args, cfg)
-    await collection.collect(args, cfg)
-    assert attempts == [case, case]
-    assert not json.loads(out.read_text())["mask_sample"]
-    assert json.loads(out.with_name("rollouts_aggregate_metrics.json").read_text())[0]["key_metrics"] == {
-        "mean/reward": 0
-    }
+    async def post(self, server_name, url_path, json, **kwargs):
+        assert server_name == name
+        if url_path == "/run":
+            result = await server.run_request(BenchCADRequest.model_validate(json))
+        else:
+            assert url_path == "/aggregate_metrics"
+            result = await server.aggregate_metrics(json)
+        return Mock(ok=True, status=200, headers={}, read=AsyncMock(return_value=result.model_dump_json().encode()))
+
+    monkeypatch.setattr(opencode, "run", trial)
+    monkeypatch.setattr(benchcad_server, "get_server_url", lambda name: f"http://{name}")
+    monkeypatch.setattr(ServerClient, "post", post)
+    monkeypatch.setattr(RolloutCollectionHelper, "setup_server_client", lambda *args: client)
+    params = RolloutCollectionConfig(
+        input_jsonl_fpath=str(source),
+        output_jsonl_fpath=str(out),
+        num_repeats=5,
+        num_samples_in_parallel=2,
+        require_complete=cfg.require_complete,
+        environment_server_routes=dict(cfg.environment_server_routes),
+    )
+    with pytest.raises(IncompleteEvaluationError):
+        await RolloutCollectionHelper().run_from_config(params)
+    assert sorted(attempts) == [f"0-{n}" for n in range(5)]
+    failure = json.loads((tmp_path / "rollouts_failures.jsonl").read_text())
+    assert not failure["_ng_failure_terminal"] and "missing verifier record" in str(failure)
+    metrics = tmp_path / "rollouts_aggregate_metrics.json"
+    assert not metrics.exists()
+    params.resume_from_cache = True
+    cfg.benchcad.use_api_meter = not meter
+    with pytest.raises(ResumeRefusedError, match="configuration"):
+        await RolloutCollectionHelper().run_from_config(params)
+    cfg.benchcad.use_api_meter = meter
+    await RolloutCollectionHelper().run_from_config(params)
+    await RolloutCollectionHelper().run_from_config(params)
+    assert attempts[5:] == ["0-1-a1"]
+    rows = [json.loads(line) for line in out.read_text().splitlines()]
+    assert sorted(row["reward"] for row in rows) == [0, 1, 1, 1, 1]
+    assert all(row["_ng_task_id"] == task_id and not row["mask_sample"] for row in rows)
+    assert len({row["artifacts"] for row in rows}) == 5
+    assert all(row["verifier_exit_code"] == 0 and row["evaluation_completed"] for row in rows)
+    assert {row["response"]["id"] for row in rows} == {"0-0", "0-1-a1", "0-2", "0-3", "0-4"}
+    assert sum(bool(row.get("benchcad_meter")) for row in rows) == (5 if meter else 0)
+    assert json.loads(metrics.read_text())[0]["key_metrics"] == {"mean/reward": 0.8}
 
 
 def test_verifier_requires_matching_pins_and_a_consistent_decision() -> None:
@@ -383,13 +484,14 @@ def activation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     monkeypatch.setattr(agent_session, "request", request)
 
-    async def run():
+    async def run(**kwargs):
         return await agent_session.run_agent(
             box=box,
             provider_name="sandbox",
             case="task1/case1",
             rollout_id="0-0",
             agent_url="http://agent",
+            **kwargs,
             timeout_s=3600,
             prompt="Build the part.",
             effort=None,
@@ -398,6 +500,20 @@ def activation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         )
 
     return run, box, calls, replies
+
+
+async def test_agent_routes_all_session_calls_through_gym(activation) -> None:
+    run, _, calls, replies = activation
+    replies["responses"] = {"id": "reply", "status": "completed", "output": []}
+    client = Mock(spec=ServerClient)
+    client.post.side_effect = agent_session.request
+    result = await run(server_client=client, agent_name="configured_agent")
+    assert result.params == calls[1][1] and result.response == replies["responses"]
+    assert [item.args[0] for item in client.post.await_args_list] == ["configured_agent"] * 3
+    assert calls[0][0] == "/v1/agent_sessions" and calls[1][0].endswith("/v1/responses")
+    assert calls[2][0] == "/v1/agent_sessions/close"
+    assert calls[2][2] == {"session": "cookie"}
+    assert all(not item.kwargs["_resend_after_disconnect"] for item in client.post.await_args_list)
 
 
 @pytest.mark.asyncio
@@ -410,7 +526,7 @@ async def test_activation_closes_its_session_even_on_error(tmp_path: Path, activ
             await run()
         box.download.assert_not_awaited()
     else:
-        assert await run()
+        assert (await run()).ok
         assert (tmp_path / "opencode.jsonl").read_text() == '{"type":"step_finish"}\n'
         assert "trace_error" not in json.loads((tmp_path / "session.json").read_text())
         assert box.download.await_args_list[0].args[1] == tmp_path / "work.tar"
@@ -440,7 +556,7 @@ async def test_agent_deadline_recovers_answer_without_trace(tmp_path: Path, acti
             "error": {"code": "server_error"},
             "metadata": {"ng_agent_outcome": json.dumps({"failure_kind": "agent_timeout"})},
         }
-    assert await run()
+    assert (await run()).ok
     restore_workspace(tmp_path / "work.tar", tmp_path / "work")
     assert (tmp_path / "work/answer.py").read_text() == "result = build_part()"
     session = json.loads((tmp_path / "session.json").read_text())
@@ -459,7 +575,7 @@ async def test_trace_download_failure_keeps_workspace_and_records_gap(tmp_path: 
             raise OSError("incomplete download")
 
     box.download.side_effect = fail_trace
-    assert await run()
+    assert (await run()).ok
     assert (tmp_path / "work.tar").is_file() and not (tmp_path / "opencode.jsonl").exists()
     session = json.loads((tmp_path / "session.json").read_text())
     assert "incomplete download" in session["trace_error"] and not session["agent_timed_out"]
@@ -498,19 +614,24 @@ async def test_workspace_transfer_failure_is_fatal(activation) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("meter", [False, True])
 async def test_agent_never_receives_private_tests_or_supplies_its_own_grade(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, meter: bool
 ) -> None:
     case = "task1/case1"
     pins = {"case": "t1-case1", "agent_timeout_s": 28800, "score_timeout_s": 14400, "token_budget": 500000}
     config = tmp_path / "sandbox.yaml"
     config.write_text("sandbox: {opensandbox: {}}")
+    if meter:
+        script = tmp_path / "own_agent/template/environment/meter/meter.py"
+        script.parent.mkdir(parents=True)
+        script.write_text("meter")
     monkeypatch.delenv("BENCHCAD_OPENCODE_PLUGIN_ARCHIVE", raising=False)
     monkeypatch.setattr(opencode, "check_checkout", lambda checkout: checkout)
     monkeypatch.setattr(opencode, "cases_in", lambda root, *, split: [case])
 
     def build(args, **kwargs):
-        folder = args[-1] / pins["case"]
+        folder = Path(args[-1]) / pins["case"]
         inputs = folder / "environment/task"
         inputs.mkdir(parents=True)
         (inputs / "drawing").write_bytes(b"input")
@@ -523,22 +644,37 @@ async def test_agent_never_receives_private_tests_or_supplies_its_own_grade(
         )
 
     async def activate(*, workspace_archive, **kwargs):
+        assert ("500,000" in kwargs["prompt"]) is meter
         # A file in /work with the same name as the verifier's result cannot decide the grade.
         fake = tmp_path / "reward.json"
         fake.write_text('{"reward":1,"error":0,"no_answer":0}')
         with tarfile.open(workspace_archive, "w") as archive:
             archive.add(fake, arcname="reward.json")
-        return True
+        return agent_session.AgentRun(
+            ok=True, params={"input": "Build the part."}, response=None, observations={"records": []}
+        )
 
     async def download(path, dest):
         results = {
+            "/meter/usage.json": {
+                "budget": 500000,
+                "output_tokens": 100,
+                "in_flight": 0,
+                "usage_unread": 0,
+                "generation_requests": 1,
+                "budget_hit": False,
+                "refused": 0,
+                "over_budget": 0,
+                "max_in_flight": 1,
+            },
+            "/meter/requests.jsonl": {"status": 200, "usage_read": True, "output_tokens": 100},
             "/logs/verifier/reward.json": {"reward": 0, "error": 0, "no_answer": 1},
             "/logs/verifier/detail.json": {"status": "no_submission", "pins": pins},
         }
         dest.write_text(json.dumps(results[path]))
 
     provider = Mock()
-    provider.network_options.side_effect = lambda rule, hosts, options: {"rule": rule, "hosts": hosts}
+    provider.network_options = lambda rule, hosts, options: {"rule": rule, "hosts": hosts}
     boxes = []
 
     def sandbox(provider, spec):
@@ -546,8 +682,11 @@ async def test_agent_never_receives_private_tests_or_supplies_its_own_grade(
         box.__aenter__.return_value = box
         box.exec.return_value = SandboxExecResult("", "", 0)
         box.download.side_effect = download
-        if boxes:
-            boxes[0][1].__aexit__.assert_awaited_once()
+        if spec.metadata["benchcad-role"] == "meter":
+            box.exec.return_value = SandboxExecResult("192.0.2.3", "", 0)
+        if spec.metadata["benchcad-role"] == "verifier":
+            for _, previous in boxes:
+                previous.__aexit__.assert_awaited_once()
         boxes.append((spec, box))
         return box
 
@@ -568,14 +707,22 @@ async def test_agent_never_receives_private_tests_or_supplies_its_own_grade(
         output=tmp_path / "run",
         agent_url="http://agent",
         model_url="http://gateway/v1",
+        use_api_meter=meter,
     )
+    if meter:
+        meter_specification, _ = boxes.pop(0)
+        assert meter_specification.provider_options == {"rule": "hosts_only", "hosts": ["gateway"]}
+        assert meter_specification.env["METER_UPSTREAM_OPENAI"] == "http://gateway"
+        assert trial["meter"]["output_tokens"] == 100
     (agent, _), (verifier, box) = boxes
     box.__aexit__.assert_awaited_once()
-    assert agent.provider_options == {"rule": "hosts_only", "hosts": ["gateway"]}
-    assert list(agent.files) == ["/tmp/inputs.tar"]
+    assert agent.provider_options == {"rule": "hosts_only", "hosts": ["192.0.2.3" if meter else "gateway"]}
+    assert set(agent.files) == ({"/tmp/inputs.tar", "/opt/benchcad/meter.mjs"} if meter else {"/tmp/inputs.tar"})
     with tarfile.open(fileobj=io.BytesIO(agent.files["/tmp/inputs.tar"])) as bundle:
         assert set(bundle.getnames()) == {".", "./drawing"}
     assert verifier.provider_options == {"rule": "no_network", "hosts": []}
     assert set(verifier.files) == {"/tmp/benchcad-tests.tar", "/tmp/benchcad-work.tar"}
     assert trial["status"] == "no_submission" and trial["score"] == 0 and not trial["reportable"]
-    assert "token_budget" not in trial["pins"]
+    assert trial["agent_observations"] == {"records": []}
+    assert trial["verifier_exit_code"] == 0
+    assert ("token_budget" in trial["pins"]) is meter

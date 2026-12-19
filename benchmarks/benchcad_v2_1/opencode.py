@@ -15,16 +15,18 @@ from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 
 from benchmarks.benchcad_v2_1.agent_session import run_agent
 from benchmarks.benchcad_v2_1.api_meter import connect_meter, meter_spec, read_meter, start_meter
 from benchmarks.benchcad_v2_1.prepare import data_root, verify_inputs
 from benchmarks.benchcad_v2_1.release import DATA_REVISIONS, REVISION, cases_in, check_checkout, example_pcb_score
-from nemo_gym.client import get_server_url
+from nemo_gym.client import ServerClient
 from nemo_gym.sandbox import (
     AsyncSandbox,
+    NetworkRule,
     SandboxSpec,
+    SupportsSandboxNetworkRules,
     create_provider,
     resolve_provider_config,
     resolve_provider_metadata,
@@ -92,6 +94,8 @@ async def run(
     model_url: str,
     output: Path,
     agent_url: str | None = None,
+    server_client: ServerClient | None = None,
+    agent_name: str = "opencode_agent",
     rollout_id: str | None = None,
     use_api_meter: bool = False,
     meter_image: str = "python:3.12-slim-trixie",
@@ -115,6 +119,8 @@ async def run(
         raise ValueError("Expected a credential-free Gym model gateway URL")
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     config = OmegaConf.load(sandbox_config)
+    if not isinstance(config, DictConfig):
+        raise ValueError("The sandbox configuration must be a mapping")
     name = config.get("sandbox_provider", "sandbox")
     provider_config = resolve_provider_config(name, config)
     metadata = {**resolve_provider_metadata(name, config), "benchmark": "benchcad-2-1"}
@@ -123,7 +129,9 @@ async def run(
         role: str, runtime: str, hosts: list[str], *, files: dict[str, bytes], memory: int, ttl: int
     ) -> AsyncSandbox:
         provider = create_provider(provider_config)
-        rule = "hosts_only" if hosts else "no_network"
+        if not isinstance(provider, SupportsSandboxNetworkRules):
+            raise ValueError("BenchCAD requires a sandbox provider that supports network rules")
+        rule: NetworkRule = "hosts_only" if hosts else "no_network"
         options = {
             **dict(config.get("sandbox_provider_options") or {}),
             **dict((config.get("sandbox_roles") or {}).get(role) or {}),
@@ -134,7 +142,7 @@ async def run(
             ttl_s=ttl,
             provider_options=provider.network_options(rule, hosts, options),
             metadata={**metadata, "benchcad-role": role},
-            files=files,
+            files=dict(files),
             entrypoint=["sleep", "infinity"],
         )
         if role == "meter":
@@ -146,14 +154,14 @@ async def run(
         await asyncio.to_thread(
             subprocess.run,
             [
-                checkout / ".venv/bin/python",
-                Path(__file__).with_name("build_case.py"),
-                checkout,
-                root,
+                str(checkout / ".venv/bin/python"),
+                str(Path(__file__).with_name("build_case.py")),
+                str(checkout),
+                str(root),
                 case,
                 split,
                 DATA_REVISIONS.get(split, REVISION),
-                staging,
+                str(staging),
             ],
             cwd=checkout,
             env={key: value for key, value in os.environ.items() if key != "PYTHONPATH"},
@@ -193,12 +201,14 @@ async def run(
                 await agent.start()
                 if meter:
                     await connect_meter(agent, host)
-                agent_ok = await run_agent(
+                activation = await run_agent(
                     box=agent,
                     provider_name=name,
                     case=case,
                     rollout_id=rollout_id or uuid4().hex,
-                    agent_url=agent_url or get_server_url("opencode_agent"),
+                    agent_url=agent_url,
+                    server_client=server_client,
+                    agent_name=agent_name,
                     timeout_s=timeout_s,
                     prompt=agent_prompt((folder / "instruction.md").read_text(), use_api_meter=use_api_meter),
                     effort=effort,
@@ -207,8 +217,8 @@ async def run(
                     use_api_meter=use_api_meter,
                 )
             if meter:
-                usage = await read_meter(meter, output, budget=budget, agent_ok=agent_ok)
-            elif not agent_ok:
+                usage = await read_meter(meter, output, budget=budget, agent_ok=activation.ok)
+            elif not activation.ok:
                 raise RuntimeError(f"Gym OpenCode activation failed. See {output / 'session.json'}")
 
         work = staging / "submitted"
@@ -255,13 +265,20 @@ async def run(
             "effort": effort,
             "status": status,
             "publisher_status": detail.get("status"),
+            "verifier_exit_code": result.return_code,
             "score": value,
             "pins": pins,
             "reportable": False,
             **({"meter": usage} if usage is not None else {}),
         }
         (output / "trial.json").write_text(json.dumps(record) + "\n")
-        return record
+        return {
+            **record,
+            "responses_create_params": activation.params,
+            "response": activation.response,
+            "agent_observations": activation.observations,
+            "trajectory": activation.trajectory,
+        }
 
 
 if __name__ == "__main__":
@@ -280,4 +297,6 @@ if __name__ == "__main__":
     parser.add_argument("--use-api-meter", action="store_true", help="Use the publisher's per-case output budget")
     parser.add_argument("--meter-image", default=os.environ.get("BENCHCAD_METER_IMAGE", "python:3.12-slim-trixie"))
     parser.add_argument("--output", type=Path, required=True)
-    print(json.dumps(asyncio.run(run(**vars(parser.parse_args())))))
+    args = parser.parse_args()
+    asyncio.run(run(**vars(args)))
+    print((args.output / "trial.json").read_text(), end="")

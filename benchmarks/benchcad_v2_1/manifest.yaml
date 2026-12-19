@@ -2,11 +2,12 @@ name: benchcad_v2_1
 version: 0.1.0
 experimental: true
 kind: benchmark
-integration_profile: external-rollout-driver
+integration_profile: custom-gym-agent-loop
 domain: coding
 description: CAD and circuit reconstruction with the BenchCAD 2.1 customized harness using OpenCode and the published continuous scorers.
 modality: [text, image]
-licensing: unknown
+# The canonical Core dataset uses the publisher's agreement. Public has separate evaluation terms.
+licensing: LicenseRef-BenchCAD-Core-Evaluation-Agreement
 authors: [BenchCAD, NVIDIA]
 maintainers: [amalad]
 domains: [engineering]
@@ -27,7 +28,6 @@ datasets:
     jsonl_fpath: benchmarks/benchcad_v2_1/data/core.jsonl
     prepare_script: benchmarks/benchcad_v2_1/prepare.py
     num_repeats: 1
-rollout_driver: benchmarks.benchcad_v2_1.collection:collect
 canonical_split: core
 prompt_source: agent
 lifecycle: active
