@@ -54,6 +54,7 @@ from nemo_gym.eval.recovery.decision import (
     IdentityState,
 )
 from nemo_gym.rollouts.rollout_recovery import applied_failure_class as _applied_class
+from nemo_gym.rollouts.rollout_recovery import failure_evidence
 from nemo_gym.rollouts.rollout_recovery import failure_stage as _policy_stage
 
 
@@ -169,17 +170,9 @@ def _legacy_agent_outcome(row: Mapping[str, Any]) -> tuple[str | None, int | Non
 def _policy_evidence(row: Mapping[str, Any]) -> tuple[str | None, int | None]:
     """The failure kind and HTTP status the policy selects on: the event ``failure_id`` selects first, then the
     row's own producer fields, then a validated final legacy agent outcome. Unselected events are not causes."""
-    events = row.get(FAILURE_EVENTS)
-    selected_id = row.get(FAILURE_ID)
-    selected = events.get(selected_id) if isinstance(events, Mapping) and isinstance(selected_id, str) else None
-    selected = selected if isinstance(selected, Mapping) else {}
-    kind = selected.get("failure_kind") if isinstance(selected.get("failure_kind"), str) else row.get("failure_kind")
-    status = next(
-        (v for v in (selected.get("http_status"), row.get("_ng_failure_http_status")) if type(v) is int), None
-    )
     if FAILURE_ID not in row and row.get("failure_kind") is None and row.get("_ng_failure_http_status") is None:
         return _legacy_agent_outcome(row)
-    return (kind if isinstance(kind, str) else None), status
+    return failure_evidence(row)
 
 
 def _recovery_action(

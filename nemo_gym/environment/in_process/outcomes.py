@@ -9,12 +9,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal, Optional
 
-from nemo_gym.core.failure_kinds import (
-    FailureStage,
-    is_evaluation_side,
-    is_registered,
-)
+from nemo_gym.core.failure_kinds import FailureClass, FailureStage, classify_failure
 from nemo_gym.rollouts.rollout_outcomes import RolloutFailureRecord
+from nemo_gym.rollouts.rollout_recovery import (
+    applied_failure_class,
+    failure_evidence,
+    failure_stage,
+    is_infrastructure_agent_timeout,
+)
 
 
 @dataclass(frozen=True)
@@ -24,7 +26,17 @@ class TaskFailure:
     `kind` is Gym's failure kind (the vocabulary is in `nemo_gym/core/failure_kinds.py`; a `<server>:<kind>` kind is an
     environment's own): the cause when the reporter named one, else `environment_server_failed` (the environment
     reported a failure without a kind) or `agent_request_failed` (the `/run` call failed). `domain` is derived from
-    it and `evaluation_side` classifies it.
+    it.
+
+    `attribution` says whose failure it is, by the rules `gym eval` recovery applies by default: `model` when the
+    evaluated system caused it (for example `model_context_limit`, `agent_timeout` or `malformed_answer`), `evaluation`
+    when the evaluation's own infrastructure did (for example `model_transport_error`, a model server's 5xx reply, a
+    sandbox provider failure, or an `agent_timeout` whose window held a recorded server-side fault), and `unknown` when
+    the evidence does not say (an environment's own `<server>:<kind>`, or `provider_oom_killed` with no stage). It is
+    the class the reporter applied, when it saved one, else `classify_failure` of the selected failure's kind, stage
+    and HTTP status. A `TaskFailure` built without one classifies `kind`, `stage` and `http_status`. `gym eval`
+    recovery does not run a `model` failure again and reports it as a model fault; whether it scores as zero is the
+    caller's choice, as `count_failure_classes_as_zero` is for `gym eval`.
 
     `source` says who reported the failure. `delivery` is Gym's evidence about whether the `/run` request reached the
     agent: `not_sent` (every connection attempt was refused, so resending cannot start a second episode),
@@ -42,6 +54,15 @@ class TaskFailure:
     reason: Optional[str] = None
     http_status: Optional[int] = None
     exception_type: Optional[str] = None
+    attribution: FailureClass | None = None
+
+    def __post_init__(self) -> None:
+        attribution = (
+            classify_failure(failure_kind=self.kind, stage=self.stage, http_status=self.http_status)
+            if self.attribution is None
+            else FailureClass(self.attribution)
+        )
+        object.__setattr__(self, "attribution", attribution)
 
     @property
     def domain(self) -> str:
@@ -49,32 +70,25 @@ class TaskFailure:
 
         Names are `<domain>_<condition>` and an environment's own are `<server>:<kind>`, so `agent_run_error` is in
         `agent`, `judge_failed` in `judge` and `myenv:bad_input` in `myenv`. A name with neither, such as `cancelled`,
-        is its own domain. It names a layer, not whose fault the failure was: `agent_timeout` and `agent_run_error` are
-        both in `agent`. Use `evaluation_side` for that.
+        is its own domain. It names a layer, not whose failure it was: `model_context_limit` and
+        `model_transport_error` are both in `model`. Use `attribution` for that.
         """
         return re.split(r"[_:]", self.kind, maxsplit=1)[0]
-
-    @property
-    def evaluation_side(self) -> Optional[bool]:
-        """Whether the kind is an evaluation-side fault (True) or the model's own outcome (False).
-
-        None for a kind that is not in Gym's vocabulary, such as an environment's own `<server>:<kind>`. This is the
-        kind's own class; a recorded HTTP status can refine an occurrence of it (see `failure_kinds.py`).
-        """
-        return is_evaluation_side(self.kind) if is_registered(self.kind) else None
 
 
 @dataclass(frozen=True)
 class RolloutOutcome:
     """One rollout's outcome: its reward as the verifier returned it, and the failure if one was reported.
 
-    `reward` is None when no reward exists, as for a failed `/run`: an infrastructure failure is not a score of zero.
-    A masked rollout keeps the reward the verifier returned. `masked` is True when the verifier says that reward is not
-    a valid measurement of the evaluated system (for example a lost session reports 0 and masks it), so a caller that
-    computes scores must leave masked rollouts out. A failed `/run` has no sample, so its `masked` is False and its
-    `reward` is None. `prompt` and `output` are `responses_create_params.input` and `response.output` as JSON text, for
-    display and debugging, or None when the result has no such shape (for example a native episode result). `raw` is
-    Gym's own `/run` response (the failure record for a failed `/run`), whose keys can change: use it for debugging only.
+    `reward` is None when no reward exists, as for a failed `/run`. Gym does not turn a failure into a score: when
+    `failure.attribution` is `model`, the evaluated system caused the failure and a caller may count it as a loss;
+    otherwise the failure says nothing about the system, so retry it or leave it out. A masked rollout keeps the
+    reward the verifier returned. `masked` is True when the verifier says that reward is not a valid measurement of
+    the evaluated system (for example a lost session reports 0 and masks it), so a caller that computes scores must
+    leave masked rollouts out. A failed `/run` has no sample, so its `masked` is False and its `reward` is None.
+    `prompt` and `output` are `responses_create_params.input` and `response.output` as JSON text, for display and
+    debugging, or None when the result has no such shape (for example a native episode result). `raw` is Gym's own
+    `/run` response (the failure record for a failed `/run`), whose keys can change: use it for debugging only.
     """
 
     reward: Optional[float]
@@ -99,7 +113,10 @@ def _outcome(result: Mapping[str, Any] | RolloutFailureRecord) -> RolloutOutcome
             kind=str(kind),
             source="environment",
             delivery="delivered",
+            stage=failure_stage(result),
             reason=None if reason is None else str(reason),
+            http_status=failure_evidence(result)[1],
+            attribution=_result_attribution(result),
         )
     prompt = (result.get("responses_create_params") or {}).get("input")
     output = (result.get("response") or {}).get("output")
@@ -111,6 +128,17 @@ def _outcome(result: Mapping[str, Any] | RolloutFailureRecord) -> RolloutOutcome
         output=None if output is None else json.dumps(output, default=str),
         raw=_raw(result),
     )
+
+
+def _result_attribution(result: Mapping[str, Any]) -> FailureClass:
+    """Whose failure a result row reports, as `gym eval` recovery reads the same saved row."""
+    applied = applied_failure_class(result)
+    if applied is not None:
+        return applied
+    if is_infrastructure_agent_timeout(result):
+        return FailureClass.EVALUATION
+    kind, http_status = failure_evidence(result)
+    return classify_failure(failure_kind=kind, stage=failure_stage(result), http_status=http_status)
 
 
 def _failure_of_record(record: RolloutFailureRecord) -> TaskFailure:

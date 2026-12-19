@@ -138,12 +138,34 @@ A failure reports what Gym observed and leaves the decision to you:
 | Field | Meaning |
 | --- | --- |
 | `kind` | Gym's failure kind. The vocabulary is in `nemo_gym/core/failure_kinds.py`; a `<server>:<kind>` kind is an environment's own. When the reporter named no cause, it is `environment_server_failed` or `agent_request_failed`. |
-| `domain` | The layer that observed the failure: the part of the kind before the first `_` or `:`, such as `agent`, `judge`, `session` or `provider`. It is not a fault class: `agent_timeout` and `agent_run_error` are both in `agent`. |
-| `evaluation_side` | True for an evaluation-side fault, False for the model's own outcome (such as `model_request_error` or `agent_timeout`), None for a kind outside Gym's vocabulary. |
+| `domain` | The layer that observed the failure: the part of the kind before the first `_` or `:`, such as `agent`, `judge`, `session` or `provider`. It does not say whose failure it is: `model_context_limit` and `model_transport_error` are both in `model`. |
+| `attribution` | Whose failure it is, a `FailureClass`: `model` when the evaluated system caused it (such as `model_context_limit`, `agent_timeout` or `malformed_answer`), `evaluation` when the evaluation's infrastructure did (such as `model_transport_error`, a model server's 5xx reply, a sandbox provider failure, or an `agent_timeout` whose window held a recorded server-side fault), `unknown` when the evidence does not say (such as an environment's own `<server>:<kind>`). It is the class the reporter applied, else `classify_failure` of the selected failure's kind, stage and HTTP status: the rules `gym eval` recovery applies by default. |
 | `source` | Who reported it: `environment` or `collector`. |
 | `delivery` | Whether the `/run` request reached the agent: `not_sent` (every connection was refused, so resending cannot start a second episode), `possibly_delivered` or `delivered`. Use it for a retry decision. |
 | `stage`, `terminal` | Where in the episode it happened, when known, and the reporter's statement that the episode must not be attempted again. `terminal=False` is not a retry hint. |
 | `reason`, `http_status`, `exception_type` | Diagnostics. |
+
+Gym does not turn a failure into a score. `gym eval` leaves failed rollouts out of its metrics unless `count_failure_classes_as_zero` names them, its recovery does not run a failure attributed to the model again, and its health report counts failures by attribution. A caller that needs one number per task, such as a prompt optimizer, can follow the same rule: use the reward when the rollout was graded, leave masked rollouts out, count a failure the model caused against the evaluated system, and retry the others a bounded number of times.
+
+```python
+from nemo_gym.core import FailureClass
+from nemo_gym.environment import TaskRunner
+
+
+async def score(runner: TaskRunner, task_id: str, *, max_attempts: int = 3) -> float | None:
+    for _ in range(max_attempts):
+        outcome = await runner.run_task(task_id)
+        if outcome.reward is not None and not outcome.masked:
+            return outcome.reward  # graded: a valid measurement of the system
+        if outcome.failure is not None and outcome.failure.attribution == FailureClass.MODEL:
+            # The evaluated system caused it, for example a context overflow or its own timeout: final, never rerun.
+            # A masked one has no valid reward, so it is left out rather than counted.
+            return None if outcome.masked else 0.0
+        # masked, or a failure of the evaluation or of unknown cause: run it again
+    return None  # no measurement after max_attempts: leave the task out and report it
+```
+
+A rollout that failed but was still graded and not masked, such as an agent timeout the verifier scored, uses its reward.
 
 `TaskRunner.run_task` also counts the rollout in `gym.rollout.completed_total`: `failed` when the outcome has a failure
 (labeled with its kind), otherwise `scored` when it has a reward and `unscored` when it has none. This is Gym's record of
