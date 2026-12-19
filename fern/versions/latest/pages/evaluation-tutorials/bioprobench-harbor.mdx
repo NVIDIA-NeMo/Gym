@@ -1,0 +1,23 @@
+---
+title: "Evaluate BioProBench on the Harbor Path"
+description: "Prepare the pinned BioProBench test split, select a taskset, and find the saved scores and trajectories."
+position: 9
+---
+
+BioProBench has three test tasksets. ORD measures step ordering, ERR measures error detection, and PQA measures protocol question answering. NeMo Gym runs each task as a Harbor task folder. The `direct_text_agent` harness makes one text-only model call per rollout, and the [Harbor environment server](/main/agent-interactions/harbor) runs the deterministic verifier.
+
+The benchmark README covers model and Docker setup, preparation from the pinned test split, reference validation, and evaluation commands. [BioProBench README](https://github.com/NVIDIA-NeMo/Gym/blob/main/benchmarks/bioprobench/README.md)
+
+## Check the integration
+
+For a smoke run, select one task with `--only-tasks` and set `--limit 1 --num-repeats 1` on `gym eval run`. Use the same task selector on `gym dataset validate` to check its reference solution.
+
+| Taskset | Example task ID | Taskset metrics |
+| --- | --- | --- |
+| ERR | `TEST-ERR-000221` | Accuracy, precision, recall, and F1 |
+| PQA | `TEST-PQA-000392` | Accuracy and Brier score |
+| ORD | `TEST-ORD-000005` | Exact match and pooled Kendall's tau |
+
+## Read the results
+
+Open `rollouts_run_summary.json` beside `rollouts.jsonl` for completion counts, rewards, and paths to verifier logs and trajectories. Use the benchmark's report command to aggregate scores by taskset. Record the number of parsed answers alongside each metric and check `quality_summary.json` for evidence gaps.
