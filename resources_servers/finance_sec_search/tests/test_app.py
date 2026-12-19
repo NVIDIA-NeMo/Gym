@@ -52,6 +52,7 @@ from resources_servers.finance_sec_search.app import (
     _extract_judge_rating,
     aggregate_rubric_scores,
     per_worker_rate_limiter,
+    question_type_metrics,
 )
 from resources_servers.sec_local_index.edgar_search_service import EdgarSearchService
 from resources_servers.sec_local_index.live_edgar_search import LiveEdgarSearch
@@ -1712,6 +1713,22 @@ class TestVerify:
         assert res.reward == 0.0
 
     @pytest.mark.asyncio
+    async def test_verify_carries_question_type(self, tmp_path) -> None:
+        server = self._create_server_with_judge(tmp_path)
+        post_mock = MagicMock()
+        post_mock.read = AsyncMock(return_value=self._make_judge_response("Matches. [[2]]"))
+        server.server_client.post = AsyncMock(return_value=post_mock)
+
+        response = self._make_response(
+            self._tool_call("submit_final_result", json.dumps({"final_result": "$391.0 billion"}))
+        )
+        req = self._make_verify_request(response, "$391.0 billion").model_copy(
+            update={"question_type": "Market Analysis"}
+        )
+        res = await server.verify(self._mock_request(), req)
+        assert res.question_type == "Market Analysis"
+
+    @pytest.mark.asyncio
     async def test_verify_unparseable_judge_output(self, tmp_path) -> None:
         """Judge returns no [[N]] rating → reward 0.0, judge_rating is None."""
         server = self._create_server_with_judge(tmp_path)
@@ -1844,29 +1861,67 @@ class TestVerify:
         assert res.judge_rating == 0
         assert "submit_final_result" in res.judge_text
 
+    @pytest.mark.parametrize("reward_mode", ["binary", "scaled"])
     @pytest.mark.asyncio
-    async def test_verify_no_judge_substring_match(self, tmp_path) -> None:
+    async def test_verify_no_judge_substring_match(self, tmp_path, reward_mode) -> None:
         """Without judge configured, uses substring matching."""
+        from nemo_gym.metrics import compute_aggregate_metrics
+
         server = self._create_server_no_judge(tmp_path)
+        server.config.reward_mode = reward_mode
 
         response = self._make_response(
             self._tool_call("submit_final_result", json.dumps({"final_result": "Revenue was $391.0 billion in 2024"}))
         )
-        req = self._make_verify_request(response, "$391.0 billion")
+        req = self._make_verify_request(response, "$391.0 billion").model_copy(
+            update={"question_type": "Market Analysis"}
+        )
         res = await server.verify(self._mock_request(), req)
         assert res.reward == 1.0
 
+        assert res.judge_rating is None
+        result = compute_aggregate_metrics(
+            [{**res.model_dump(), "_ng_task_index": 0, "_ng_rollout_index": 0}],
+            compute_metrics_fn=server.compute_metrics,
+            get_key_metrics_fn=server.get_key_metrics,
+            compute_repeat_metrics_fn=server.compute_repeat_metrics,
+        )
+        assert result.agent_metrics["mean/reward"] == 1.0
+        assert "mean/balanced_accuracy" not in result.agent_metrics
+        assert "mean/balanced_accuracy" not in result.key_metrics
+        assert "slices/question_type/Market%20Analysis/mean/accuracy" not in result.agent_metrics
+        assert result.agent_metrics["slices/question_type/Market%20Analysis/rollout_count"] == 1
+
+    @pytest.mark.parametrize("reward_mode", ["binary", "scaled"])
     @pytest.mark.asyncio
-    async def test_verify_no_judge_substring_mismatch(self, tmp_path) -> None:
+    async def test_verify_no_judge_substring_mismatch(self, tmp_path, reward_mode) -> None:
         """Without judge, substring mismatch → reward 0.0."""
+        from nemo_gym.metrics import compute_aggregate_metrics
+
         server = self._create_server_no_judge(tmp_path)
+        server.config.reward_mode = reward_mode
 
         response = self._make_response(
             self._tool_call("submit_final_result", json.dumps({"final_result": "$100 million"}))
         )
-        req = self._make_verify_request(response, "$391.0 billion")
+        req = self._make_verify_request(response, "$391.0 billion").model_copy(
+            update={"question_type": "Market Analysis"}
+        )
         res = await server.verify(self._mock_request(), req)
         assert res.reward == 0.0
+
+        assert res.judge_rating is None
+        result = compute_aggregate_metrics(
+            [{**res.model_dump(), "_ng_task_index": 0, "_ng_rollout_index": 0}],
+            compute_metrics_fn=server.compute_metrics,
+            get_key_metrics_fn=server.get_key_metrics,
+            compute_repeat_metrics_fn=server.compute_repeat_metrics,
+        )
+        assert result.agent_metrics["mean/reward"] == 0.0
+        assert "mean/balanced_accuracy" not in result.agent_metrics
+        assert "mean/balanced_accuracy" not in result.key_metrics
+        assert "slices/question_type/Market%20Analysis/mean/accuracy" not in result.agent_metrics
+        assert result.agent_metrics["slices/question_type/Market%20Analysis/rollout_count"] == 1
 
     @pytest.mark.asyncio
     async def test_verify_curly_braces_in_content(self, tmp_path) -> None:
@@ -1933,11 +1988,15 @@ def test_the_rubric_judge_prompt_is_finance_agent_v2s() -> None:
     )
 
 
-def test_the_task_data_takes_as_of_date_and_rubric_as_seed_and_verify_do() -> None:
+def test_the_task_data_matches_seed_and_verify_fields() -> None:
     from nemo_gym.data import load_task_data_schema, validate_jsonl_rows
     from resources_servers.finance_sec_search.task_data import TaskData
 
-    for name, wire in (("as_of_date", FinanceAgentSeedSessionRequest), ("rubric", FinanceAgentVerifyRequest)):
+    for name, wire in (
+        ("as_of_date", FinanceAgentSeedSessionRequest),
+        ("rubric", FinanceAgentVerifyRequest),
+        ("question_type", FinanceAgentVerifyRequest),
+    ):
         ours, theirs = TaskData.model_fields[name], wire.model_fields[name]
         assert (ours.annotation, ours.default) == (theirs.annotation, theirs.default)
 
@@ -1959,6 +2018,32 @@ def test_the_task_data_takes_as_of_date_and_rubric_as_seed_and_verify_do() -> No
         None,
         20240301,
     ]
+
+
+@pytest.mark.parametrize("label", [None, "Market Analysis", "Simple retrieval - Quantitative", 7, [], {}])
+def test_question_type_validation_matches_verify(label) -> None:
+    from pydantic import ValidationError
+
+    from nemo_gym.data import load_task_data_schema, validate_jsonl_rows
+    from resources_servers.finance_sec_search.task_data import TaskData
+
+    row = {
+        "question": "What was revenue?",
+        "expected_answer": "$391.0 billion",
+        "responses_create_params": {"input": []},
+        "question_type": label,
+    }
+    valid = label is None or isinstance(label, str)
+    schema = load_task_data_schema(_SERVERS / "finance_sec_search")
+    report = validate_jsonl_rows("finance_sec_search", schema, "rows.jsonl", [json.dumps(row)])
+    assert report.error_rows == (0 if valid else 1)
+    for model in (TaskData, FinanceAgentVerifyRequest):
+        payload = {**row, "response": TestVerify()._make_response()} if model is FinanceAgentVerifyRequest else row
+        if valid:
+            assert model.model_validate(payload).question_type == label
+        else:
+            with pytest.raises(ValidationError, match="question_type"):
+                model.model_validate(payload)
 
 
 class TestRubricReward:
@@ -2328,3 +2413,82 @@ class TestRubricReward:
             "coverage/measured_tasks": 0,
             "coverage/fully_masked_tasks": 1,
         }
+
+
+class TestQuestionTypeMetrics:
+    """Vals AI's balanced accuracy: strict accuracy per question type, averaged with equal weight."""
+
+    @staticmethod
+    def _rollout(task: int, question_type, rating=None, repeat: int = 0, **fields) -> dict:
+        return {
+            "_ng_task_index": task,
+            "_ng_rollout_index": repeat,
+            "reward": 1.0 if rating == 2 else 0.0,
+            "judge_rating": rating,
+            "question_type": question_type,
+            **fields,
+        }
+
+    def test_equal_category_weight_and_full_rating_only(self) -> None:
+        tasks = [
+            [self._rollout(0, "Trends", rating=2)],
+            [self._rollout(1, "Market Analysis", rating=2)],
+            [self._rollout(2, "Market Analysis", rating=1)],
+            [self._rollout(3, "Market Analysis", rating=0)],
+        ]
+        metrics = question_type_metrics(tasks, rubric=False)
+        assert metrics["slices/question_type/Trends/mean/accuracy"] == 1.0
+        assert metrics["slices/question_type/Market%20Analysis/mean/accuracy"] == pytest.approx(1 / 3)
+        assert metrics["slices/question_type/Market%20Analysis/question_count"] == 3
+        assert metrics["mean/balanced_accuracy"] == pytest.approx((1.0 + 1 / 3) / 2)
+
+    def test_rubric_mode_counts_all_pass_not_partial_credit(self) -> None:
+        tasks = [
+            [self._rollout(0, "Trends", reward=0.9, rubric_all_pass=False)],
+            [self._rollout(1, "Trends", reward=1.0, rubric_all_pass=True)],
+            [self._rollout(2, "Trends", reward=0.0, rubric_all_pass=None)],
+        ]
+        assert question_type_metrics(tasks, rubric=True)["mean/balanced_accuracy"] == pytest.approx(1 / 3)
+
+    def test_a_missing_label_withholds_balanced_accuracy(self) -> None:
+        tasks = [[self._rollout(0, "Trends", rating=2)], [self._rollout(1, None, rating=2)]]
+        metrics = question_type_metrics(tasks, rubric=False)
+        assert metrics["slices/question_type/missing_label_rollouts"] == 1
+        assert "mean/balanced_accuracy" not in metrics
+
+    def test_unlabeled_rows_add_nothing(self) -> None:
+        assert question_type_metrics([[self._rollout(0, None, rating=2)]], rubric=False) == {}
+
+    def test_aggregate_reports_spread_across_repeats(self, tmp_path) -> None:
+        from nemo_gym.metrics import compute_aggregate_metrics
+
+        server = TestRubricReward()._server(tmp_path, lambda _: "[[2]]", reward_mode="binary")
+        responses = [
+            self._rollout(0, "Trends", rating=2, repeat=0),
+            self._rollout(1, "Market Analysis", rating=0, repeat=0),
+            self._rollout(0, "Trends", rating=2, repeat=1),
+            self._rollout(1, "Market Analysis", rating=2, repeat=1),
+        ]
+        result = compute_aggregate_metrics(
+            responses,
+            compute_metrics_fn=server.compute_metrics,
+            get_key_metrics_fn=server.get_key_metrics,
+            compute_repeat_metrics_fn=server.compute_repeat_metrics,
+        )
+        assert result.key_metrics["mean/balanced_accuracy"] == 0.75
+        assert result.agent_metrics["min_across_repeats/mean/balanced_accuracy"] == 0.5
+        assert result.agent_metrics["max_across_repeats/mean/balanced_accuracy"] == 1.0
+        assert "se_across_repeats/mean/balanced_accuracy" in result.agent_metrics
+
+    def test_missing_rating_withholds_affected_accuracy_without_dropping_rollouts(self) -> None:
+        tasks = [
+            [self._rollout(0, "Trends", rating=2)],
+            [self._rollout(1, "Market Analysis", rating=2)],
+            [self._rollout(2, "Market Analysis", reward=1.0)],
+        ]
+        metrics = question_type_metrics(tasks, rubric=False)
+        assert "mean/balanced_accuracy" not in metrics
+        assert "slices/question_type/Market%20Analysis/mean/accuracy" not in metrics
+        assert metrics["slices/question_type/Market%20Analysis/rollout_count"] == 2
+        assert metrics["slices/question_type/Market%20Analysis/question_count"] == 2
+        assert metrics["slices/question_type/Trends/mean/accuracy"] == 1.0
