@@ -867,6 +867,11 @@ def _build_verify_payload(
         task_data = fields.pop("task_data", {})
         if not isinstance(task_data, dict):
             raise ConfigError("reverify: task_input.task_data must be an object")
+        # Nested task fields must not override the collected task source or group coordinates.
+        task_data = dict(task_data)
+        for key in (TASK_SOURCE_KEY_NAME, "_ng_group_id", "_ng_group_attempt"):
+            task_data.pop(key, None)
+            fields.pop(key, None)
         for key in fields.keys() & task_data.keys():
             if fields[key] != task_data[key]:
                 raise ConfigError(f"reverify: conflicting task field {key!r} inside and outside task_data")
