@@ -89,6 +89,8 @@ from nemo_gym.core.failure_records import FailureBoundary, FailureReport, Sandbo
 from nemo_gym.core.failure_transport import FailureReportRow
 from nemo_gym.core.responses_api_types import NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.core.typed_exceptions import NgFailureEvent, failure_report_for
+from nemo_gym.data.tasks.harbor.digest import DIGEST_KEY
+from nemo_gym.data.tasks.harbor.materialize import HarborTaskInput
 from nemo_gym.eval.rollout_reverification import RolloutReverificationConfig, _is_judge_failure
 from nemo_gym.metrics.reward_profile import compute_aggregate_metrics, compute_subset_metrics
 from nemo_gym.models.token_capture.config import TokenCaptureConfig
@@ -6143,6 +6145,89 @@ class TestRolloutCollection:
         ]
         assert result[0]["expected_answer"] == "4"
         assert result[1]["responses_create_params"]["input"][1]["content"] == "Solve: What is 3*5?"
+
+    @pytest.mark.parametrize("implementation", ["single_agent_turn", "single_agent_turn_legacy"])
+    @pytest.mark.parametrize("nested_task_data", [False, True])
+    def test_preprocess_rows_with_prompt_config_routes_rendered_input(
+        self, tmp_path: Path, implementation: str, nested_task_data: bool
+    ) -> None:
+        prompt_path = tmp_path / "prompt.yaml"
+        prompt_path.write_text('system: "Normalize dates."\nuser: "Date: {date_text}"\n')
+        task_fields = {"date_text": "05/11/02", DIGEST_KEY: "a" * 64}
+        task_input = {"task_data": task_fields} if nested_task_data else task_fields
+        materialized = {
+            "task_id": {"taskset": "dates:test", "task_id": "t1"},
+            "task_input": {**task_input, "responses_create_params": {"temperature": 0.7}},
+        }
+        fpath = tmp_path / "input.jsonl"
+        fpath.write_text(json.dumps(materialized) + "\n")
+        config = RolloutCollectionConfig(
+            input_jsonl_fpath=str(fpath),
+            output_jsonl_fpath=str(tmp_path / "out.jsonl"),
+            prompt_config=str(prompt_path),
+            environment_server_routes={"dates:test": "date_service"},
+            num_repeats=1,
+        )
+
+        global_config = OmegaConf.create({"date_service": {"environment_servers": {implementation: {}}}})
+        (row,) = RolloutCollectionHelper._preprocess_rows_from_config(None, config, global_config=global_config)
+
+        assert row[NG_ENVIRONMENT_SERVER_KEY] == "date_service"
+        assert _episode_request_body(row)["task"] == {
+            **materialized,
+            "task_input": {
+                **materialized["task_input"],
+                "responses_create_params": {
+                    "temperature": 0.7,
+                    "input": [
+                        {"role": "system", "content": "Normalize dates."},
+                        {"role": "user", "content": "Date: 05/11/02"},
+                    ],
+                },
+            },
+        }
+
+    @pytest.mark.parametrize("multi_step", [False, True])
+    @pytest.mark.parametrize("deployment_available", [False, True])
+    def test_preprocess_rows_prompt_config_preserves_harbor_requests(
+        self, tmp_path: Path, multi_step: bool, deployment_available: bool
+    ) -> None:
+        prompt_path = tmp_path / "prompt.yaml"
+        prompt_path.write_text('user: "Outer prompt for {task_source}."\n')
+        original_params = {"input": [{"role": "user", "content": "Native task instruction."}]}
+        task_input = {"task_data": {} if deployment_available else {DIGEST_KEY: "a" * 64}}
+        if multi_step:
+            task_input["turns"] = [{"name": "first", "responses_create_params": original_params}]
+        else:
+            task_input["responses_create_params"] = original_params
+        materialized = {
+            "task_id": {"taskset": "hello-world", "task_id": "t1"},
+            "task_input": task_input,
+            "task_source": "hello-world",
+        }
+        fpath = tmp_path / "input.jsonl"
+        fpath.write_text(json.dumps(materialized) + "\n")
+        config = RolloutCollectionConfig(
+            input_jsonl_fpath=str(fpath),
+            output_jsonl_fpath=str(tmp_path / "out.jsonl"),
+            prompt_config=str(prompt_path),
+            environment_server_routes={"hello-world": "hello_service"},
+            num_repeats=1,
+        )
+
+        global_config = (
+            OmegaConf.create({"hello_service": {"environment_servers": {"harbor": {}}}})
+            if deployment_available
+            else None
+        )
+        (row,) = RolloutCollectionHelper._preprocess_rows_from_config(None, config, global_config=global_config)
+
+        request = _episode_request_body(row)
+        BaseEpisodeRequest[HarborTaskInput].model_validate(request)
+        assert request["task"]["task_input"] == task_input
+        assert row["responses_create_params"]["input"] == [
+            {"role": "user", "content": "Outer prompt for hello-world."}
+        ]
 
     def test_preprocess_rows_prompt_config_rejects_prebaked(self, tmp_path: Path) -> None:
         """prompt_config raises when rows already have responses_create_params.input."""
