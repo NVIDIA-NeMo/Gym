@@ -122,8 +122,9 @@ def extract_token_stats(usage: Any) -> dict[str, Optional[int]]:
     tokens_total = _token_count(usage.get("total_tokens"))
     if tokens_total is None and tokens_in is not None and tokens_out is not None:
         tokens_total = tokens_in + tokens_out
+    # Anthropic Messages names the count ``output_tokens_details.thinking_tokens``.
     tokens_reasoning = _usage_detail_token(
-        usage, ("output_tokens_details", "completion_tokens_details"), ("reasoning_tokens",)
+        usage, ("output_tokens_details", "completion_tokens_details"), ("reasoning_tokens", "thinking_tokens")
     )
     if tokens_reasoning is None:
         tokens_reasoning = _token_count(usage.get("reasoning_output_tokens"))
@@ -284,9 +285,9 @@ class ModelCallRecord(BaseModel):
     started_at: Optional[float] = None
     completed_at: Optional[float] = None
 
-    # Token accounting. tokens_reasoning is OpenAI/Responses-only
-    # (sourced from *_tokens_details.reasoning_tokens); Anthropic does not expose it, so it is null
-    # there -- consumers must treat null as "unknown", not 0.
+    # Token accounting. tokens_reasoning is the reasoning part of tokens_out: *_tokens_details.reasoning_tokens
+    # in Responses and Chat Completions usage, output_tokens_details.thinking_tokens in Anthropic Messages usage.
+    # It is null when the usage reported none -- consumers must treat null as "unknown", not 0.
     tokens_in: Optional[int] = None
     tokens_out: Optional[int] = None
     tokens_reasoning: Optional[int] = None
