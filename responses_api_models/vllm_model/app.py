@@ -775,6 +775,10 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     # (`400 duplicate field 'reasoning'`).
     # Unset falls back to the NEMO_GYM_REASONING_FIELD environment variable, then "both".
     reasoning_field: ReasoningFieldMode = Field(default_factory=_default_reasoning_field, validate_default=True)
+    match_responses_reasoning: bool = Field(
+        default=False,
+        description="Bind reasoning items and empty replies for Responses clients that echo the complete output.",
+    )
     match_chat_tool_reasoning: bool = Field(
         default=False,
         description=(
@@ -1223,6 +1227,13 @@ class VLLMModel(SimpleResponsesAPIModel):
         context = current_capture_context()
         if context is None:
             return
+        context.match_responses_reasoning = False
+        if self.config.match_responses_reasoning and context.parent_resolution_mode == "fingerprint":
+            # Chat and converted Messages calls can share this server with a Responses agent.
+            is_responses = (
+                isinstance(body, NeMoGymResponseCreateParamsNonStreaming) and not context.from_anthropic_messages
+            )
+            context.match_responses_reasoning = True if is_responses else None
         context.match_chat_tool_reasoning = self.config.match_chat_tool_reasoning and isinstance(
             body, NeMoGymChatCompletionCreateParamsNonStreaming
         )
