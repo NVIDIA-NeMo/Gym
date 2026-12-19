@@ -545,7 +545,7 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
                 task_id=self.context.task_id or self.context.session_id,
                 rollout_id=self.context.rollout_id or self.context.session_id,
             )
-            if native_trajectory is None or termination.reason in {"cancelled", "timeout"}:
+            if native_trajectory is None or termination.reason in {"cancelled", "timeout", "killed"}:
                 trajectory.gaps.append(
                     ObservationGap(
                         code="native_trajectory_unavailable"
@@ -555,6 +555,12 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
                         detail="Native mini-SWE saves after each step; an interrupted active step may be absent.",
                     )
                 )
+                if native_trajectory is not None:
+                    # The lost step's model call is still captured and owned by the invocation, so the saved
+                    # turns (and the response usage summed from them) can miss calls the invocation owns.
+                    trajectory.gaps.append(
+                        ObservationGap(code="turn_model_call_scope_incomplete", invocation_id=invocation.invocation_id)
+                    )
             adapter = TypeAdapter(list[NeMoGymResponseInputItem])
             for index, entry in enumerate(history, start=1):
                 model_response = responses[index - 1]
