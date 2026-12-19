@@ -331,6 +331,31 @@ def test_compactor_accepts_exact_receipted_error_presentation_not_raw_opencode_w
     assert source["messages"][1]["parts"][1]["state"]["error"] == state["error"]
 
 
+@pytest.mark.parametrize(("available", "receipted"), [("create_file, shell", True), ("bash, shell", False)])
+def test_a_compactor_that_alone_consumed_a_rejected_call_receipts_only_the_boundary_s_exact_text(available, receipted):
+    source = compacted()
+    rejected = source["messages"][1]["parts"][1]
+    rejected["tool"] = "invalid"
+    rejected["state"].update(input={"tool": "missing", "error": "unavailable"}, output="unavailable")
+    actor = observation(tool="missing")
+    actor["request"]["tools"] = [{"type": "function", "function": {"name": name}} for name in ("shell", "create_file")]
+    shown = f"missing is unavailable or its arguments are invalid. Available tools: {available}."
+    internal = summary_observation()
+    internal["request"]["messages"] += tool_observation(value=shown)["request"]["messages"]
+    final = final_observation()
+    final["request"]["messages"] = []
+    output, issues = project_output(
+        export_output(actor_export(source)),
+        [actor, internal, final],
+        session_id="root",
+        compaction_messages=frozenset({("root", "summary")}),
+    )
+    assert ("missing_tool_observation:c1" not in issues) is receipted
+    if receipted:
+        assert not issues
+        assert next(item.output for item in output if item.type == "function_call_output") == shown
+
+
 @pytest.mark.parametrize(
     ("full", "prefix", "omitted"),
     [("a" * 2001, "a" * 2000, 1), ("a" * 1999 + "😀z", "a" * 1999 + "\ud83d", 2)],

@@ -25,7 +25,8 @@ def preserve_rejected_calls(
 
     Stock OpenCode replaces invalid calls with recovery inputs. Keep the exact
     model call and that request's tool inventory, including malformed arguments
-    and child sessions.
+    and child sessions. A prefix's rejected call that the continuation keeps in
+    OpenCode's own form (``unreceipted_rejected_calls``) is left as recorded.
     """
     captured = {}
     for observation in observations:
@@ -37,9 +38,10 @@ def preserve_rejected_calls(
                 raise ValueError("ambiguous model call evidence")
             names = sorted(tool["function"]["name"] for tool in observation["request"].get("tools", []))
             captured[key] = {"function": deepcopy(function), "available_names": names}
-    historical = prefix_model_calls(continuation)
+    unreceipted = (continuation.unreceipted_rejected_calls or []) if continuation is not None else []
+    historical = prefix_model_calls(continuation, unreceipted=unreceipted)
     roots = [key for key, document in exports.items() if document.get("info", {}).get("parentID") is None]
-    if historical and len(roots) != 1:
+    if (historical or unreceipted) and len(roots) != 1:
         raise ValueError("rejected-call evidence requires exactly one root session")
     for session, document in exports.items():
         for message in document.get("messages", []):
@@ -50,6 +52,8 @@ def preserve_rejected_calls(
                     continue
                 receipt = captured.get((session, part.get("callID")))
                 if receipt is None and session in roots:
+                    if part.get("callID") in unreceipted:
+                        continue
                     receipt = historical.get(part.get("callID"))
                 if receipt is None:
                     raise ValueError("unobserved rejected model call in an OpenCode export")
@@ -244,6 +248,19 @@ def _compaction_text(text: str) -> str:
     return prefix + f"\n[Tool output truncated for compaction: omitted {len(units) // 2 - 2000} chars]"
 
 
+def _rejection_text(function: Mapping[str, JsonValue], tools: JsonValue) -> str | None:
+    """The boundary's result for a rejected call (if-boundary.mjs restoreRejectedCalls), or None if unreadable.
+
+    It names the model's tool and the sorted tools its request offered. A compaction call of a row that renames tools
+    shows it in place of OpenCode's invalid-tool text, which names the hidden built-in tools.
+    """
+    try:
+        available = ", ".join(sorted(tool["function"]["name"] for tool in tools)) or "none"
+    except (KeyError, TypeError):
+        return None
+    return f"{function['name']} is unavailable or its arguments are invalid. Available tools: {available}."
+
+
 def project_output(
     output: Sequence[NeMoGymResponseOutputItem],
     observations: Sequence[Mapping[str, JsonValue]],
@@ -258,9 +275,12 @@ def project_output(
     OpenCode stored it. Missing or changing observations are explicit capture
     gaps, never reconstructed from execution logs. Sessions are kept separate.
     """
-    calls, tool_outputs, internal_outputs = {}, {}, {}
+    calls, tool_outputs, internal_outputs, offered = {}, {}, {}, {}
     exported_outputs = {
         item.call_id: item.output for item in output if getattr(item, "type", None) == "function_call_output"
+    }
+    recovered = {  # the calls OpenCode's invalid tool answered
+        item.call_id for item in output if getattr(item, "type", None) == "function_call" and item.name == "invalid"
     }
     generated, issues = [], []
     for observation in _without_recovered_rejections(observations):
@@ -269,7 +289,9 @@ def project_output(
         if observation.get("source") == "compaction":
             # An OpenCode compaction can consume the last tool result instead of
             # the next actor request. Accept only an independently audited
-            # summary's exact exported result or OpenCode's pinned truncation. Project
+            # summary's exact exported result or OpenCode's pinned truncation
+            # (for a call OpenCode's invalid tool answered, also the boundary's
+            # rejection text, as a row that renames tools shows it). Project
             # only that captured view, never omitted bytes or a replacement for
             # an earlier actor observation. The full exported receipts stay on disk.
             key = (session_id, observation.get("assistant_message_id"))
@@ -282,7 +304,11 @@ def project_output(
                         and identity in calls
                         and isinstance(content, str)
                         and isinstance(exported_outputs.get(identity), str)
-                        and content in (exported_outputs[identity], _compaction_text(exported_outputs[identity]))
+                        and (
+                            content in (exported_outputs[identity], _compaction_text(exported_outputs[identity]))
+                            or identity in recovered
+                            and content == _rejection_text(calls[identity], offered[identity])
+                        )
                     ):
                         try:
                             content.encode("utf-8")
@@ -314,6 +340,7 @@ def project_output(
             if calls.keys() & observed.keys():
                 raise ValueError("duplicate model call identity")
             calls.update(observed)
+            offered.update(dict.fromkeys(observed, observation.get("request", {}).get("tools", [])))
             generated.extend(_response_output(observation))
         except (TypeError, ValueError, AttributeError):
             issues.append("invalid_model_output_capture")
