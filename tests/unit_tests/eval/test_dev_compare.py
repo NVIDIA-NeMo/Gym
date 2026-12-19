@@ -298,6 +298,99 @@ class TestTaskKey:
         with pytest.raises(CompareInputError, match="row has no 'nope' field"):
             compare_rollouts([old_row("t", 1.0)], [new_row("t", 1.0)], key="nope")
 
+    def test_a_run_without_ng_task_id_joins_on_the_key_both_runs_carry(self) -> None:
+        """Flat rows that name their task in `_ng_task_id` still join a run whose rows do not, on their shared field.
+
+        The `_ng_task_id` of a flat row without an ID of its own is its position, which is not the shared
+        `verifier_metadata.task_id`; joining on it would list every task as missing. A failure that names its task
+        only in `_ng_task_id` cannot join the other run and is listed as masked.
+        """
+        old = [
+            {"verifier_metadata": {"task_id": "alpha"}, "reward": 1.0},
+            {"verifier_metadata": {"task_id": "beta"}, "reward": 0.0},
+        ]
+        new = [
+            {
+                "_ng_task_id": {"taskset": "math", "task_id": "0"},
+                "verifier_metadata": {"task_id": "alpha"},
+                "reward": 0.0,
+            },
+            {
+                "_ng_task_id": {"taskset": "math", "task_id": "1"},
+                "verifier_metadata": {"task_id": "beta"},
+                "reward": 0.0,
+            },
+            {"_ng_task_id": {"taskset": "math", "task_id": "2"}, "_ng_compare_sidecar": True, "reward": None},
+        ]
+
+        result = compare_rollouts(old, new)
+
+        assert result.old_key == result.new_key == "verifier_metadata.task_id"
+        assert {task.task: task.category for task in result.tasks} == {
+            "alpha": "flipped",
+            "beta": "identical",
+            "unknown (new) #1": "masked",
+        }
+
+    def test_two_runs_with_ng_task_id_join_on_it(self) -> None:
+        """When both runs carry `_ng_task_id`, it is the key, even where another field is shared."""
+        rows = [
+            {
+                "_ng_task_id": {"taskset": "math", "task_id": "p-1"},
+                "verifier_metadata": {"task_id": "x"},
+                "reward": 1.0,
+            },
+            {
+                "_ng_task_id": {"taskset": "math", "task_id": "p-2"},
+                "verifier_metadata": {"task_id": "x"},
+                "reward": 1.0,
+            },
+        ]
+
+        result = compare_rollouts(rows, rows)
+
+        assert result.old_key == result.new_key == "_ng_task_id"
+        assert sorted(task.task for task in result.tasks) == ["p-1", "p-2"]
+
+    @pytest.mark.parametrize("ng_side", ["old", "new"])
+    def test_a_run_without_ng_task_id_joins_on_a_field_both_runs_carry(self, ng_side: str) -> None:
+        """The `_ng_task_id` side may carry fields the other does not, here `task_name` with other values: both
+        sides join on `task_id`, the first field they share, never `task_name` against `task_id`."""
+        plain = [{"task_id": "a", "reward": 1.0}, {"task_id": "b", "reward": 0.0}]
+        keyed = [
+            {"_ng_task_id": {"taskset": "s", "task_id": "a"}, "task_id": "a", "task_name": "b", "reward": 1.0},
+            {"_ng_task_id": {"taskset": "s", "task_id": "b"}, "task_id": "b", "task_name": "a", "reward": 0.0},
+        ]
+        old, new = (keyed, plain) if ng_side == "old" else (plain, keyed)
+
+        result = compare_rollouts(old, new)
+
+        assert result.old_key == result.new_key == "task_id"
+        assert [(task.task, task.category) for task in result.tasks] == [("a", "identical"), ("b", "identical")]
+
+    @pytest.mark.parametrize("resumed_side", ["old", "new"])
+    def test_a_resumed_run_joins_on_its_scored_rows_key(self, resumed_side: str) -> None:
+        """A run resumed after an upgrade holds older scored rows that name their task only in
+        `verifier_metadata.task_id` and newer failures that name it only in `_ng_task_id`. The scored rows' key
+        joins the runs, and a failure without it is listed as masked instead of failing the comparison."""
+        resumed = [
+            {"verifier_metadata": {"task_id": "a"}, "reward": 1.0},
+            {"_ng_task_id": {"taskset": "s", "task_id": "1"}, "verifier_metadata": {"task_id": "b"}, "reward": 1.0},
+            {"_ng_task_id": {"taskset": "s", "task_id": "2"}, "_ng_compare_sidecar": True, "reward": None},
+        ]
+        other = [{"verifier_metadata": {"task_id": task}, "reward": 1.0} for task in ("a", "b", "c")]
+        old, new = (resumed, other) if resumed_side == "old" else (other, resumed)
+
+        result = compare_rollouts(old, new)
+
+        assert result.old_key == result.new_key == "verifier_metadata.task_id"
+        assert {task.task: task.category for task in result.tasks} == {
+            "a": "identical",
+            "b": "identical",
+            "c": "missing",
+            f"unknown ({resumed_side}) #1": "masked",
+        }
+
     def test_string_ng_task_id_is_accepted(self) -> None:
         result = compare_rollouts([old_row("t", 1.0)], [new_row("t", 1.0, _ng_task_id="t")])
         assert result.counts()["identical"] == 1
@@ -396,6 +489,27 @@ class TestTaskKey:
             "taskset/task_id): x (tb-a/x, tb-b/x)"
         )
         assert "note: 1 task id(s) recur across tasksets" in render_report(result, roots=[])
+
+    @pytest.mark.parametrize("keyed_side", ["old", "new"])
+    def test_a_name_both_sides_share_does_not_combine_tasks_of_two_tasksets(self, keyed_side: str) -> None:
+        """Both sides carry `task_name`, but on the `_ng_task_id` side one name belongs to tasks of two tasksets.
+        Joining on it would average them into one task, so that side keeps `_ng_task_id` and the id is reported as
+        ambiguous."""
+        plain = [{"task_name": "x", "reward": 1.0}]
+        keyed = [
+            {"_ng_task_id": {"taskset": "tb-a", "task_id": "x"}, "task_name": "x", "reward": 1.0},
+            {"_ng_task_id": {"taskset": "tb-b", "task_id": "x"}, "task_name": "x", "reward": 0.0},
+        ]
+        old, new = (keyed, plain) if keyed_side == "old" else (plain, keyed)
+
+        result = compare_rollouts(old, new)
+
+        assert [(task.task, task.category) for task in result.tasks] == [
+            ("tb-a/x", "missing"),
+            ("tb-b/x", "missing"),
+            ("x", "missing"),
+        ]
+        assert result.notes[1].startswith(f"1 task id(s) recur across tasksets on the {keyed_side} side")
 
     def test_single_taskset_side_picks_its_own_taskset_when_the_id_recurs(self) -> None:
         # The plain side knows its taskset (tb-a), which settles an id that recurs on the two-taskset side.
