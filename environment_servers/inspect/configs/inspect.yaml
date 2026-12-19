@@ -21,6 +21,8 @@ inspect_environment_server:
       trust_unreviewed_packages: false
       # Seed of the random number generators before a task is loaded, in prepare and in every worker.
       load_seed: 0
+      # Samples a worker runs at once: 1 runs them one after another; above 1 (batched mode, at most 64) together.
+      samples_per_worker: 1
       max_workers: 8
       # A worker is replaced after this many samples, and after any sample that went wrong.
       worker_max_samples: 500

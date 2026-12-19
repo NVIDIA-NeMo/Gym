@@ -11,7 +11,8 @@ Every model request of a worker, the model under test and judges alike, comes to
 relay finds the request's episode in its ``x-session-id`` header, which the worker sets, and forwards the request
 to the configured Model Server under that episode. A request that names an episode which is not running, or a
 model no Model Server is configured for, stops the run. A request with no header is its worker's one running
-sample; with none or several running it is forwarded under no episode, with a notice.
+sample; with none or several running it is forwarded under no episode, with a notice. A sample whose episode timed
+out counts as running until the worker reports its result or ends.
 """
 
 import asyncio
@@ -47,6 +48,7 @@ from environment_servers.inspect.inspect_worker import precheck
 from environment_servers.inspect.inspect_worker.hooks import DIRECT_CALL_HEADER
 from environment_servers.inspect.inspect_worker.precheck import Finding
 from environment_servers.inspect.workers import (
+    MAX_SAMPLES_PER_WORKER,
     HostWorkerLauncher,
     RunCancelled,
     Worker,
@@ -84,6 +86,8 @@ LOGGER = logging.getLogger(__name__)
 MODEL_CALL_FAILED_KIND = MODEL_REQUEST_ERROR
 # The relay saw a request under one episode that Inspect recorded on another sample.
 ATTRIBUTION_MISMATCH_KIND = "inspect:model_call_attribution_mismatch"
+# A model request reached the relay while several samples ran in its worker, and it named none of them.
+UNATTRIBUTED_CALL_KIND = "inspect:model_call_unattributed"
 # The eval's own code failed on the sample; no model call did.
 SAMPLE_ERROR_KIND = "inspect:sample_error"
 # The scorer the reward is read from returned no value for the sample (Inspect's NaN), as when a judge's reply holds
@@ -147,7 +151,7 @@ class InspectEpisodeResult(BaseModel):
     task_args: dict[str, JsonValue] = Field(default_factory=dict)
     sample_id: int | str
     sample_hash: str
-    # The inspect_ai, eval package and Python versions of the worker.
+    # The inspect_ai, eval package and Python versions of the worker, and how many samples it ran at once.
     inspect_run: dict[str, Any] = Field(default_factory=dict)
     # Names the Inspect log header the task's metrics are recomputed with (under the server's artifacts folder).
     inspect_header: str | None = None
@@ -194,6 +198,10 @@ class InspectEnvironmentServerConfig(BaseEnvironmentServerConfig):
     # use from worker-requirements.txt plus ``worker_packages``.
     worker_python: Path | None = None
     worker_packages: list[str] = Field(default_factory=list)
+    # How many samples a worker runs at once. 1: one after another, each in its own eval call. Above 1 (batched
+    # mode): up to this many together in one eval call. On the host a worker stays up between samples, so the task
+    # loads once per worker; a fresh worker and sandbox per sample is the rule for workers in a sandbox.
+    samples_per_worker: int = Field(default=1, ge=1, le=MAX_SAMPLES_PER_WORKER)
     max_workers: PositiveInt = 8
     # The seed of the random number generators before a task is loaded, for rows that name none. Prepare and
     # every worker use the same, so an eval that shuffles without a seed at load builds the same samples each time.
@@ -252,6 +260,8 @@ class _Episode:
     # Requests the sample made without an Inspect model (the OpenAI SDK called by the eval's code, or a request
     # Inspect's client adds). Inspect records no model call for them, so the relay does.
     direct_calls: list[dict[str, Any]] = field(default_factory=list)
+    # Requests that named no episode while this one shared its worker with others; any may be this sample's.
+    unattributed_calls: int = 0
 
 
 class _NoRewardScore(ValueError):
@@ -562,7 +572,7 @@ class InspectEnvironmentServer(BaseEnvironmentServer[InspectEpisodeRequest, Insp
                     )
                 self._pool = WorkerPool(
                     self._launcher,
-                    samples_per_worker=1,
+                    samples_per_worker=self.config.samples_per_worker,
                     max_workers=self.config.max_workers,
                     max_samples=self.config.worker_max_samples,
                     retire_after=_sample_went_wrong,
@@ -667,19 +677,30 @@ class InspectEnvironmentServer(BaseEnvironmentServer[InspectEpisodeRequest, Insp
             )
             self._cancelled_by_stop.update(item.key for item in cut_short)
             return self._refusal(403, f"NeMo Gym: the run stopped ({self._stop.code}); no model call is made")
+        open_keys: set[str] = set()
         if session is None:
             # No header: the request passed neither the worker's hook nor its SDK patch (another HTTP client, or a
-            # task outside the sample's own). With one sample running in the worker it is that sample's.
-            running = [item for item in self._episodes.values() if item.worker_id == worker_id]
-            if len(running) == 1:
-                episode = running[0]
+            # task outside the sample's own). With one sample running in the worker it is that sample's. A sample
+            # whose episode has ended (it timed out, say) still counts while the worker runs it: the request may
+            # be that sample's, not the one of the episode still open.
+            open_keys = {item.key for item in self._episodes.values() if item.worker_id == worker_id}
+            running = open_keys | (self._pool.running(worker_id) if self._pool is not None else set())
+            sharing = [self._episodes.get(key) or self._ended.get(key) for key in sorted(running)]
+            if len(running) == 1 and sharing[0] is not None:
+                episode = sharing[0]
             else:
-                # No sample is running in the worker: the request is forwarded under no episode.
+                # Forwarded under no episode. Every sample that shares the worker is marked: the request may be
+                # its own, so its score is not known to rest on recorded calls only.
                 episode = _Episode(key="")
+                for item in sharing:
+                    if item is not None:
+                        item.unattributed_calls += 1
                 self._notice(
                     Finding(
                         "request_outside_samples",
-                        f"A model request from worker {worker_id} named no episode while no sample ran in it.",
+                        f"A model request from worker {worker_id} named no episode while {len(running)} samples "
+                        "ran in it, so Gym cannot tell which sample made it.",
+                        "Run the eval with samples_per_worker=1, where a worker's requests are its one sample's.",
                     )
                 )
         elif episode is None or (episode.worker_id is not None and episode.worker_id != worker_id):
@@ -693,6 +714,9 @@ class InspectEnvironmentServer(BaseEnvironmentServer[InspectEpisodeRequest, Insp
                 )
             )
             return self._refusal(400, "NeMo Gym: this model request names no running episode")
+        # The episodes whose ``/run`` returns the stop if this request stops the run: its own, or, for a request
+        # under no episode, those open in its worker, as no other ``/run`` would return it.
+        met_by = [episode.key] if episode.key else sorted(open_keys)
         if path not in MODEL_PATHS:
             return self._refusal(404, f"NeMo Gym: no model route /v1/{path}")
         try:
@@ -702,7 +726,7 @@ class InspectEnvironmentServer(BaseEnvironmentServer[InspectEpisodeRequest, Insp
         model = str(body.get("model", "")) if isinstance(body, dict) else ""
         server = self._slot_server(slot)
         if server is None:
-            self._stopped_episodes.add(episode.key)
+            self._stopped_episodes.update(met_by)
             self.stop_run(precheck.unrouted_call(f"openai/{model}" if slot == "judge" else model))
             return self._refusal(400, f"NeMo Gym: no Model Server is configured for {model!r}")
         if slot == "judge":
@@ -733,7 +757,7 @@ class InspectEnvironmentServer(BaseEnvironmentServer[InspectEpisodeRequest, Insp
                 {"error": {"message": f"NeMo Gym Model Server request failed: {error}", "type": "server_error"}}
             ).encode("utf-8")
         if status in PERMANENT_STATUSES:
-            self._stopped_episodes.add(episode.key)
+            self._stopped_episodes.update(met_by)
             self.stop_run(
                 Finding(
                     "model_endpoint_refused",
@@ -952,6 +976,7 @@ class InspectEnvironmentServer(BaseEnvironmentServer[InspectEpisodeRequest, Insp
             "sample_hash": task_input.sample_hash,
             "inspect_run": {
                 **self._worker_info.get(worker_id, {}),
+                "samples_per_worker": self.config.samples_per_worker,
                 "load_seed": self.config.load_seed if task_input.load_seed is None else task_input.load_seed,
             },
             "inspect_header": episode.group,
@@ -977,6 +1002,13 @@ class InspectEnvironmentServer(BaseEnvironmentServer[InspectEpisodeRequest, Insp
                 MODEL_CALL_FAILED_KIND,
                 f"{len(failed)} of the sample's {len(calls)} model calls failed, so its score is not a measurement. "
                 f"First: {first.get('model')} (HTTP {first.get('statuses') or 'no reply'}): {first.get('error')}",
+            )
+        if episode.unattributed_calls:
+            return masked(
+                UNATTRIBUTED_CALL_KIND,
+                f"{episode.unattributed_calls} model request(s) named no episode while this sample shared its worker "
+                "with others, so its score may rest on a model call Gym did not record under it. Run the eval with "
+                "samples_per_worker=1.",
             )
         # Every answered request Inspect recorded on this sample must be one the relay filed under this episode.
         recorded = {request_id for call in calls for request_id in call.get("request_ids") or []}

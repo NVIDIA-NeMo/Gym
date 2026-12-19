@@ -30,6 +30,7 @@ OWN_FIELDS = {
     "trust_unreviewed_packages",
     "worker_python",
     "worker_packages",
+    "samples_per_worker",
     "max_workers",
     "load_seed",
     "worker_max_samples",
@@ -66,7 +67,14 @@ def test_the_shipped_config_sets_only_known_fields_and_keeps_the_safe_defaults()
     # The eval's code never runs on the host unless the run asks for it, and never untrusted code.
     assert config.worker_location == "sandbox"
     assert config.trust_unreviewed_packages is False
+    assert config.samples_per_worker == 1
     assert config.judge_model_server is None
+
+
+def test_batched_mode_is_capped_at_64_samples_per_worker():
+    assert InspectEnvironmentServerConfig(**BASE, **MODEL, samples_per_worker=64).samples_per_worker == 64
+    with pytest.raises(ValidationError):
+        InspectEnvironmentServerConfig(**BASE, **MODEL, samples_per_worker=65)
 
 
 def test_a_row_holds_the_task_its_arguments_the_sample_id_its_hash_and_the_load_seed_and_nothing_else():
