@@ -108,7 +108,7 @@ All third-party software is used without modification unless otherwise noted
 | [psycopg](#psycopg) | 3.3.4 | LGPL-3.0-only | https://psycopg.org/ |
 | [psycopg-binary](#psycopg-binary) | 3.3.4 | LGPL-3.0-only | https://psycopg.org/ |
 | [func-timeout](#func-timeout) | Unpinned (OSWorld requirements) | LGPL-3.0-only | https://github.com/kata198/func_timeout |
-| [gprof2dot](#gprof2dot) | 2025.4.14 (recorded; requirements unpinned) | LGPL-3.0-or-later | https://github.com/jrfonseca/gprof2dot |
+| [gprof2dot](#gprof2dot) | 2026.12.5 (resolved for SWE Agents on Linux x86-64; unpinned) | LGPL-3.0-or-later | https://github.com/jrfonseca/gprof2dot |
 | [pynput](#pynput) | Unpinned (OSWorld requirements) | LGPL-3.0-or-later | https://github.com/moses-palmer/pynput |
 | [alembic](#alembic) | 1.19.0 | MIT | https://alembic.sqlalchemy.org |
 | [annotated-doc](#annotated-doc) | 0.0.5 | MIT | https://github.com/fastapi/annotated-doc |
@@ -16455,10 +16455,11 @@ Library.
 
 ### gprof2dot
 
-- **Version:** 2025.4.14
+- **Version:** 2026.12.5
 - **License:** LGPL-3.0-or-later
 - **URL:** https://github.com/jrfonseca/gprof2dot
-- **Scope:** SWE agent profiling. The existing inventory records 2025.4.14; `responses_api_agents/swe_agents/requirements.txt` is unpinned, so it does not establish a resolved runtime version.
+- **Source archive:** https://files.pythonhosted.org/packages/9b/49/5e4c863c5bd04d8a0cdf797283fec93ed252915cbc166080e2009e9a48d6/gprof2dot-2026.12.5.tar.gz
+- **Scope:** SWE Agents profiling. The SWE Agents environment resolved this version when tested with the v0.7.1 wheel on Linux x86-64 with Python 3.13.14. The requirement is unpinned, so future resolutions can select a different version.
 
 ```text
                    GNU LESSER GENERAL PUBLIC LICENSE
