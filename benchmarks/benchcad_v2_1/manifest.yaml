@@ -1,0 +1,33 @@
+name: benchcad_v2_1
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: external-rollout-driver
+domain: coding
+description: CAD and circuit reconstruction with the BenchCAD 2.1 customized harness using OpenCode and the published continuous scorers.
+modality: [text, image]
+licensing: unknown
+authors: [BenchCAD, NVIDIA]
+maintainers: [amalad]
+domains: [engineering]
+capabilities:
+  - coding/code_generation
+  - multimodal_input_understanding/structured_visual_artifact_understanding
+  - multimodal_generation_and_editing/design_and_3d_generation_and_editing
+primary_metric: benchcad/core_mean
+requirements: {gpu: false, network: allowlist}
+reward: {range: [0.0, 1.0], higher_is_better: true}
+determinism: stochastic
+resources_server: null
+agent_server: opencode_agent
+model_server: policy_model
+datasets:
+  - name: benchcad_v2_1_opencode
+    type: benchmark
+    jsonl_fpath: benchmarks/benchcad_v2_1/data/core.jsonl
+    prepare_script: benchmarks/benchcad_v2_1/prepare.py
+    num_repeats: 1
+rollout_driver: benchmarks.benchcad_v2_1.collection:collect
+canonical_split: core
+prompt_source: agent
+lifecycle: active
