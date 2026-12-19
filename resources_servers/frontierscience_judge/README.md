@@ -29,6 +29,11 @@ verification pipeline:
   a number on the rubric scale. Judges with incomplete
   responses or invalid scores raise `JudgeError` and are routed to the failure
   sidecar, preserving the policy answer for judge-only recovery.
+- Olympiad mode: a judge reply with no `Judgement: YES` or `Judgement: NO`
+  line scores 0 and sets `invalid_judge_response`. Set
+  `unparseable_verdict_policy: mask` (default `zero`) to raise `JudgeError`
+  instead, so the row is masked and routed to the failure sidecar like an
+  invalid Research score.
 - Research configuration sets high reasoning effort and no explicit token cap;
   provider limits still apply. Chat Completions forwards the reasoning effort
   and omits token-limit fields when `max_output_tokens` is null.
