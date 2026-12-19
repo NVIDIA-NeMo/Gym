@@ -7,7 +7,10 @@ import logging
 import os
 import re
 import shlex
+import shutil
+import stat
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -2986,4 +2989,39 @@ async def test_the_verdict_survives_a_service_whose_sandbox_ended_before_its_log
     assert str(failure.value) == (
         "Compose service 'seed' exited (7); its command log could not be read "
         "(RuntimeError: Sandbox 89472b25 has ended (OOMKilled))"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restrictive_umask", [0o027, 0o077])
+async def test_generated_run_script_is_world_readable_under_restrictive_umask(tmp_path, restrictive_umask):
+    """Generated service launch scripts keep explicit world-readable permissions regardless of host umask."""
+    recorded_modes: dict[str, int] = {}
+    destination_modes: dict[str, int] = {}
+
+    class ModeCopyingProvider(ShellProvider):
+        async def upload_file(self, handle, source_path, target_path):
+            source = Path(source_path)
+            recorded_modes[str(target_path)] = stat.S_IMODE(source.stat().st_mode)
+            shutil.copy2(source, target_path)
+            destination_modes[str(target_path)] = stat.S_IMODE(Path(target_path).stat().st_mode)
+
+    output = tmp_path / "out.txt"
+    provider = ModeCopyingProvider()
+    group = make_compose(
+        provider,
+        {"services": {"app": {"image": "image", "command": ["sh", "-c", f"printf ok > {output}"]}}},
+        poll_interval_s=0.01,
+    )
+    previous = os.umask(restrictive_umask)
+    try:
+        async with group:
+            await group._wait("app", "service_completed_successfully")
+    finally:
+        os.umask(previous)
+    assert output.read_text() == "ok"
+    assert any(path.endswith("/run.sh") for path in recorded_modes), recorded_modes
+    assert all(mode == 0o644 for path, mode in recorded_modes.items() if path.endswith("/run.sh")), recorded_modes
+    assert all(mode == 0o644 for path, mode in destination_modes.items() if path.endswith("/run.sh")), (
+        destination_modes
     )
