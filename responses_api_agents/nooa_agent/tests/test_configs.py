@@ -119,6 +119,8 @@ def test_a_config_that_binds_this_agent_loads_once_the_policy_model_is_given(pat
             assert (config.agent, config.agent_kwargs) == ("nooa_bench.gym:BenchAgentHarness", bench_kwargs)
         else:
             assert (config.agent, config.agent_kwargs) == ("nooa_atom.gym:AtomHarness", expected)
+            # Every Atom config keeps the session databases with the rollout's artifacts.
+            assert config.artifact_sessions is True and config.artifacts_dir is not None
 
 
 def test_the_atom_config_does_not_load_without_the_config_it_inherits_from():

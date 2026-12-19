@@ -299,7 +299,8 @@ a task that ran without its skills. Such a run fails with a message that says to
   A failed copy is recorded as the gap `trace_artifacts_unavailable` and does not fail the rollout.
   With `artifacts_dir: null` nothing of NOOA's own records leaves the sandbox, and Gym destroys the sandbox when
   the task ends.
-- **Atom's session database:** `artifact_sessions: true` (with `artifacts_dir`, sandboxed mode) also keeps the
+- **Atom's session database:** `artifact_sessions: true` (with `artifacts_dir`, sandboxed mode; set in
+  `configs/nooa_atom_agent.yaml` and in every Atom benchmark config) also keeps the
   agent's session records, as `<artifacts_dir>/<rollout_id>/sessions/`. It is for an agent whose constructor takes
   `sessions_dir`, as `nooa_atom.gym:AtomHarness` does. Without it Atom keeps the database in a temporary folder of
   the sandbox and removes it when the task ends.
