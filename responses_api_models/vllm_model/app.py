@@ -665,6 +665,29 @@ def _remap_tool_call_ids_for_mistral(messages: List[Dict[str, Any]]) -> None:
             message["tool_call_id"] = mapping[message["tool_call_id"]]
 
 
+def _sort_tool_messages_by_call_order(messages: List[Dict[str, Any]]) -> None:
+    """Put each run of tool messages in the order of the tool calls it answers, in place.
+
+    A run is the consecutive tool messages that follow one assistant message. Within it, results are
+    ordered by the position of their call in that assistant message; a result that answers no call of
+    that message goes last. Results keep their relative order otherwise, and no message leaves its run.
+    """
+    index = 0
+    while index < len(messages):
+        tool_calls = messages[index].get("tool_calls") if messages[index].get("role") == "assistant" else None
+        index += 1
+        if not tool_calls:
+            continue
+        end = index
+        while end < len(messages) and messages[end].get("role") == "tool":
+            end += 1
+        position = {tool_call.get("id"): at for at, tool_call in reversed(list(enumerate(tool_calls)))}
+        messages[index:end] = sorted(
+            messages[index:end], key=lambda message: position.get(message.get("tool_call_id"), len(tool_calls))
+        )
+        index = end
+
+
 def _default_reasoning_field() -> str:
     # Environment fallback for launchers that select the mode without a config
     # override; an explicit ``reasoning_field`` in config takes precedence.
@@ -890,6 +913,11 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     # ("Duplicate tool call id"). Valid ids are kept, and the mapping depends only on the id, so a
     # resent history maps the same way on every turn.
     mistral_tool_call_ids: bool = False
+    # Send the tool messages that answer one assistant message in the order of its tool calls. A harness
+    # may return parallel results in another order, and a tokenizer that reorders them itself (vLLM's
+    # Mistral tokenizer does) then renders images inside those results in an order the engine does not
+    # expect, so the request fails with a count of prompt placeholders lower than the count of images.
+    sort_tool_messages_by_call_order: bool = False
 
     drop_unrepresentable_request_fields: bool = Field(
         default=False,
@@ -1936,6 +1964,8 @@ class VLLMModel(SimpleResponsesAPIModel):
 
         if self.config.mistral_tool_call_ids:
             _remap_tool_call_ids_for_mistral(body_dict["messages"])
+        if self.config.sort_tool_messages_by_call_order:
+            _sort_tool_messages_by_call_order(body_dict["messages"])
 
         body_dict["model"] = self.config.model
 
