@@ -27,12 +27,15 @@ from omegaconf import OmegaConf
 from nemo_gym.client import ServerClient
 from nemo_gym.config import GlobalConfigDictParser, ModelServerRef, ResourcesServerRef
 from nemo_gym.core import (
+    ModelCallSampling,
     NeMoGymChatCompletionCreateParamsNonStreaming,
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseFunctionToolCall,
     NeMoGymResponseOutputMessage,
+    encode_model_sampling,
+    model_sampling_context,
 )
 from nemo_gym.models.token_capture import ParentResolutionStatus, TokenEntry, resolve_terminal, stamp_lineage
 from nemo_gym.models.token_capture.consumer import _assemble
@@ -121,6 +124,56 @@ def _session_db(tmp_path, messages, sessions=None) -> Path:
     con.commit()
     con.close()
     return db
+
+
+def _local_recipe_agent(recipe: str, server_client: ServerClient) -> OpenCodeAgent:
+    """The agent a shipped local recipe runs, from the entry point its config selects, not the compatibility class.
+
+    Call it from the repository root: the recipe's config names its paths relative to it.
+    """
+    _, configs = GlobalConfigDictParser().load_extra_config_paths([f"environments/{recipe}/config.yaml"])
+    config = OmegaConf.merge(
+        *configs,
+        {"policy_base_url": "http://unused.invalid/v1", "policy_api_key": "unused", "policy_model_name": "test"},
+    )
+    name = config[f"{recipe}_environment_server"].environment_servers.legacy_agent.agent_server.name
+    settings = config[name].responses_api_agents.opencode_agent
+    agent_config = OpenCodeAgentConfig.model_validate(
+        OmegaConf.to_container(settings, resolve=True) | {"host": "localhost", "port": 8001, "name": name}
+    )
+    module = importlib.import_module(f"responses_api_agents.opencode_agent.{Path(agent_config.entrypoint).stem}")
+    agent_class = getattr(module, "OpenCodeLegacyAgent", module.OpenCodeAgent)
+    return agent_class(config=agent_config, server_client=server_client)
+
+
+_LEGACY_RUN_BODY = OpenCodeAgentRunRequest.model_validate(
+    {"responses_create_params": {"input": "solve"}, "_ng_task_index": 1, "_ng_rollout_index": 2}
+)
+
+
+class _RelayedReply:
+    """The parts of a ServerClient reply the legacy relay reads."""
+
+    ok = True
+    cookies = {}
+
+    def __init__(self, payload):
+        self.payload = payload
+
+    async def read(self):
+        return json.dumps(self.payload).encode()
+
+
+def _relayed_posts(agent: OpenCodeAgent) -> AsyncMock:
+    """The legacy relay's ServerClient calls: the agent's own /v1/responses runs in process, /verify scores 1."""
+
+    async def post(server_name, url_path, json=None, cookies=None, **kwargs):
+        if url_path.endswith("/v1/responses"):
+            response = await agent.responses(MagicMock(path_params={"rollout_id": "1-2"}), json)
+            return _RelayedReply(response.model_dump(mode="json"))
+        return _RelayedReply(json | {"reward": 1.0}) if url_path == "/verify" else _RelayedReply({})
+
+    return AsyncMock(side_effect=post)
 
 
 class TestSanity:
@@ -444,7 +497,7 @@ class TestParseOpencodeSession:
         )
         items, usage = parse_opencode_session(db)
         agent = _make_agent()
-        agent._run_opencode = AsyncMock(return_value=(items, usage, "model", None))
+        agent._run_opencode = AsyncMock(return_value=(items, usage, "model", None, None))
         episode = asyncio.run(
             agent._create_episode(NeMoGymResponseCreateParamsNonStreaming(input="solve"), collect_observations=False)
         )
@@ -475,7 +528,7 @@ class TestParseOpencodeSession:
         # OpenCode stores zero for a cache counter the backend did not report, so zero is not a measurement.
         assert usage["cached_tokens"] == expected
         agent = _make_agent()
-        agent._run_opencode = AsyncMock(return_value=(items, usage, "model", None))
+        agent._run_opencode = AsyncMock(return_value=(items, usage, "model", None, None))
         episode = asyncio.run(
             agent._create_episode(NeMoGymResponseCreateParamsNonStreaming(input="solve"), collect_observations=False)
         )
@@ -765,6 +818,22 @@ class TestEnv:
         assert env["FOO"] == "bar"
         assert "EMPTY" not in env
 
+    @pytest.mark.parametrize("effort", ["low", "none"])
+    def test_local_row_effort_overrides_only_the_opencode_1_solver_option(self, effort: str) -> None:
+        options = {"reasoningEffort": "high", "keep": True}
+        agent = _make_agent(
+            model="solver",
+            opencode_version="1.19.6",
+            model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
+            opencode_config={"provider": {"nemo": {"models": {"solver": {"options": options}}}}},
+        )
+        with patch.object(agent, "_resolve_model_base_url", return_value="http://model/v1"):
+            with model_sampling_context(encode_model_sampling(ModelCallSampling(reasoning_effort=effort))):
+                tagged = agent._build_opencode_config()
+            original = agent._build_opencode_config()
+        assert tagged["provider"]["nemo"]["models"]["solver"]["options"] == {"reasoningEffort": effort, "keep": True}
+        assert original["provider"]["nemo"]["models"]["solver"]["options"] == {"reasoningEffort": "high", "keep": True}
+
     def test_model_server_builds_local_provider(self) -> None:
         agent = _make_agent(
             model="Qwen3.6-35B-A3B",
@@ -852,7 +921,7 @@ class TestRolloutObservability:
         _, usage = parse_opencode_session(tmp_path / "missing.db")
         observations = _parse_opencode_session(tmp_path / "missing.db", "1-2", observation_schema_version="2.0")
         agent = _make_agent(system_prompt="configured system", system_prompt_mode=mode)
-        agent._run_opencode = AsyncMock(return_value=([], usage, "model", observations))
+        agent._run_opencode = AsyncMock(return_value=([], usage, "model", observations, None))
         body = NeMoGymResponseCreateParamsNonStreaming(
             instructions="request instructions",
             input=[
@@ -882,7 +951,7 @@ class TestRolloutObservability:
         assert "agent_transcript_unavailable" in {gap.code for gap in episode.observations.gaps}
         assert "model_call_ownership_unavailable" in {gap.code for gap in episode.observations.gaps}
 
-    @pytest.mark.parametrize("recipe", [None, "opencode_math", "opencode_reasoning_gym"])
+    @pytest.mark.parametrize("recipe", [None, "opencode_reasoning_gym"])
     def test_legacy_run_attaches_artifact_observations_when_enabled(
         self, tmp_path: Path, recipe: str | None, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -893,64 +962,20 @@ class TestRolloutObservability:
         items, usage = parse_opencode_session(db)
         agent = OpenCodeLegacyAgent(config=_config(), server_client=MagicMock(spec=ServerClient))
         if recipe is not None:
-            # Exercise the entry point selected by each shipped local recipe, not just the compatibility class.
             monkeypatch.chdir(Path(__file__).resolve().parents[3])
-            _, configs = GlobalConfigDictParser().load_extra_config_paths([f"environments/{recipe}/config.yaml"])
-            config = OmegaConf.merge(
-                *configs,
-                {
-                    "policy_base_url": "http://unused.invalid/v1",
-                    "policy_api_key": "unused",
-                    "policy_model_name": "test",
-                },
-            )
-            relay = config[f"{recipe}_environment_server"].environment_servers.legacy_agent
-            name = relay.agent_server.name
-            settings = config[name].responses_api_agents.opencode_agent
-            agent_config = OpenCodeAgentConfig.model_validate(
-                OmegaConf.to_container(settings, resolve=True) | {"host": "localhost", "port": 8001, "name": name}
-            )
-            module = importlib.import_module(
-                f"responses_api_agents.opencode_agent.{Path(agent_config.entrypoint).stem}"
-            )
-            agent_class = getattr(module, "OpenCodeLegacyAgent", module.OpenCodeAgent)
-            agent = agent_class(config=agent_config, server_client=agent.server_client)
+            agent = _local_recipe_agent(recipe, agent.server_client)
         agent._ensure_local_runtime = AsyncMock()
         agent.server_client.global_config_dict = {"observability_enabled": True}
 
         async def run_opencode(*args, trajectory, **kwargs):
             observations = _parse_opencode_session(db, "1-2", trajectory, observation_schema_version="2.0")
-            return items, usage, "model", observations
+            return items, usage, "model", observations, None
 
         agent._run_opencode = AsyncMock(side_effect=run_opencode)
-
-        class Response:
-            ok = True
-            cookies = {}
-
-            def __init__(self, payload):
-                self.payload = payload
-
-            async def read(self):
-                return json.dumps(self.payload).encode()
-
-        async def post(server_name, url_path, json=None, cookies=None, **kwargs):
-            if url_path.endswith("/v1/responses"):
-                response = await agent.responses(MagicMock(path_params={"rollout_id": "1-2"}), json)
-                return Response(response.model_dump(mode="json"))
-            return Response(json | {"reward": 1.0}) if url_path == "/verify" else Response({})
-
-        agent.server_client.post = AsyncMock(side_effect=post)
-        body = OpenCodeAgentRunRequest.model_validate(
-            {
-                "responses_create_params": {"input": "solve"},
-                "_ng_task_index": 1,
-                "_ng_rollout_index": 2,
-            }
-        )
+        agent.server_client.post = _relayed_posts(agent)
 
         with TestClient(agent.setup_webserver()) as client:
-            response = client.post("/run", json=body.model_dump(mode="json"))
+            response = client.post("/run", json=_LEGACY_RUN_BODY.model_dump(mode="json"))
         assert response.status_code == 200, response.text
         result = OpenCodeAgentVerifyResponse.model_validate(response.json())
 
@@ -970,6 +995,157 @@ class TestRolloutObservability:
         [turn] = TrajectoryRecord.model_validate(result.ng_trajectory).turns
         assert (turn.task_id, turn.rollout_id, turn.answer[0]["content"][0]["text"]) == ("1", "1-2", "done")
         assert not turn.model_calls
+
+
+# Last assistant messages OpenCode saves when a run ends on a provider failure after its own retries, or on a
+# context overflow; a run that exits for another reason leaves an ordinary one.
+_ENDPOINT_OUTAGE = {
+    "role": "assistant",
+    "time": {"created": 1, "completed": 2},
+    "error": {"name": "APIError", "data": {"message": "Service Unavailable", "statusCode": 503, "isRetryable": True}},
+}
+_REJECTED_REQUEST = {
+    "role": "assistant",
+    "time": {"created": 1, "completed": 2},
+    "error": {"name": "APIError", "data": {"message": "prompt is too long", "statusCode": 400, "isRetryable": False}},
+}
+_CONTEXT_OVERFLOW = {
+    "role": "assistant",
+    "finish": "error",
+    "time": {"created": 1, "completed": 2},
+    "error": {"name": "ContextOverflowError", "data": {"message": "context window exceeded"}},
+}
+
+
+def _opencode_exiting(tmp_path: Path, last_assistant: dict | str, return_code: int):
+    """Stand in for the OpenCode CLI: save a session that ends in ``last_assistant``, then exit with ``return_code``."""
+    prepared = _session_db(tmp_path, [("user", [{"type": "text", "text": "solve"}]), (last_assistant, [])])
+
+    async def create_process(*args, env, **kwargs):
+        database = Path(env["XDG_DATA_HOME"]) / "opencode" / "opencode.db"
+        database.parent.mkdir(parents=True)
+        database.write_bytes(prepared.read_bytes())
+        return MagicMock(returncode=return_code, communicate=AsyncMock(return_value=(b"", b"TypeError: boom")))
+
+    return patch("responses_api_agents.opencode_agent.app.asyncio.create_subprocess_exec", side_effect=create_process)
+
+
+@pytest.mark.parametrize(
+    ("last_assistant", "return_code", "status", "error", "outcome", "error_type"),
+    [
+        (
+            _ENDPOINT_OUTAGE,
+            1,
+            "failed",
+            "HTTP 503: Service Unavailable",
+            {"failure_kind": "model_request_error", "status_code": 503},
+            "provider_error",
+        ),
+        (
+            _REJECTED_REQUEST,
+            1,
+            "failed",
+            "HTTP 400: prompt is too long",
+            {"failure_kind": "model_request_error", "status_code": 400},
+            "provider_error",
+        ),
+        (
+            "assistant",
+            1,
+            "failed",
+            "OpenCode exited with code 1\nstderr: TypeError: boom",
+            {"failure_kind": "unknown"},
+            "server_error",
+        ),
+        (_CONTEXT_OVERFLOW, 1, "incomplete", None, {"failure_kind": "model_context_limit"}, "context_limit"),
+        (_CONTEXT_OVERFLOW, 0, "incomplete", None, {"failure_kind": "model_context_limit"}, "context_limit"),
+        ("assistant", 0, None, None, None, None),
+    ],
+    ids=[
+        "endpoint_outage",
+        "rejected_request",
+        "unexplained_exit",
+        "context_overflow",
+        "context_overflow_exit_0",
+        "completed",
+    ],
+)
+async def test_local_run_reports_how_opencode_ended(
+    tmp_path, last_assistant, return_code, status, error, outcome, error_type
+) -> None:
+    agent = _make_agent(workspace_root=str(tmp_path / "work"))
+    with _opencode_exiting(tmp_path, last_assistant, return_code):
+        episode = await agent._create_episode(NeMoGymResponseCreateParamsNonStreaming(input="solve"), rollout_id="1-2")
+
+    response = episode.response
+    assert response.status == status
+    assert (response.error.message if response.error else None) == error
+    reported = response.metadata.get("ng_agent_outcome")
+    assert (json.loads(reported) if reported else None) == outcome
+    [root] = [record for record in _invocations(episode.observations) if record.parent_invocation_id is None]
+    assert (root.status, root.error_type) == (status or "completed", error_type)
+
+
+@pytest.mark.parametrize(
+    ("last_assistant", "graded"),
+    [(_ENDPOINT_OUTAGE, False), ("assistant", False), (_REJECTED_REQUEST, True), (_CONTEXT_OVERFLOW, True)],
+    ids=["endpoint_outage", "unexplained_exit", "rejected_request", "context_overflow"],
+)
+def test_legacy_recipe_scores_only_runs_the_outcome_policy_grades(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, last_assistant: dict | str, graded: bool
+) -> None:
+    """A run that ends on an endpoint outage or an unexplained exit is not the model's 0: it is never verified."""
+    monkeypatch.chdir(Path(__file__).resolve().parents[3])
+    agent = _local_recipe_agent("opencode_reasoning_gym", MagicMock(spec=ServerClient))
+    agent.config.workspace_root = str(tmp_path / "work")
+    agent._ensure_local_runtime = AsyncMock()
+    agent.server_client.global_config_dict = {"observability_enabled": True}
+    agent.server_client.post = _relayed_posts(agent)
+
+    with _opencode_exiting(tmp_path, last_assistant, 1), TestClient(agent.setup_webserver()) as client:
+        response = client.post("/run", json=_LEGACY_RUN_BODY.model_dump(mode="json"))
+
+    calls = agent.server_client.post.await_args_list
+    verified = [call.kwargs["json"]["response"] for call in calls if call.kwargs["url_path"] == "/verify"]
+    if graded:
+        assert response.status_code == 200, response.text
+        assert [item["status"] for item in verified] == [
+            "failed" if last_assistant is _REJECTED_REQUEST else "incomplete"
+        ]
+    else:
+        assert response.status_code == 502, response.text
+        assert not verified
+        assert response.json()["detail"].startswith(
+            "HTTP 503: Service Unavailable" if last_assistant is _ENDPOINT_OUTAGE else "OpenCode exited with code 1"
+        )
+
+
+@pytest.mark.parametrize("agent_type", [OpenCodeAgent, OpenCodeLegacyAgent])
+def test_direct_endpoint_cannot_silently_drop_row_effort(agent_type):
+    from fastapi.testclient import TestClient
+
+    agent = agent_type(config=_config(openai_base_url="http://model/v1"), server_client=MagicMock(spec=ServerClient))
+    segment = encode_model_sampling(ModelCallSampling(reasoning_effort="low"))
+    with patch.object(agent, "_ensure_local_runtime", AsyncMock()) as install:
+        with TestClient(agent.setup_webserver()) as client:
+            response = client.post(f"/ng-sampling/{segment}/v1/responses", json={"input": "task"})
+    assert response.status_code == 409, response.text
+    assert "model_server" in response.json()["detail"]
+    install.assert_not_awaited()
+
+
+def test_legacy_direct_endpoint_rejects_row_effort_before_seed():
+    from fastapi.testclient import TestClient
+
+    agent = OpenCodeLegacyAgent(
+        config=_config(openai_base_url="http://model/v1"), server_client=MagicMock(spec=ServerClient)
+    )
+    body = _LEGACY_RUN_BODY.model_dump(mode="json") | {"_ng_model_sampling": {"reasoning_effort": "low"}}
+    with TestClient(agent.setup_webserver()) as client:
+        response = client.post("/run", json=body)
+    assert response.status_code == 409, response.text
+    assert "model_server" in response.json()["detail"]
+    agent.server_client.post.assert_not_called()
 
 
 class TestRepoDir:
@@ -1004,7 +1180,7 @@ class TestRepoDir:
                 side_effect=ValueError("invalid observation artifact"),
             ),
         ):
-            output, usage, _, observations = await agent._run_opencode(
+            output, usage, _, observations, _ = await agent._run_opencode(
                 "fix the issue",
                 None,
                 collect_observations=True,
@@ -1113,7 +1289,7 @@ async def test_local_run_splits_a_reply_only_when_opencode_calls_a_gym_model_ser
         patch.object(agent, "_resolve_model_base_url", return_value="http://policy/v1"),
         patch("responses_api_agents.opencode_agent.app.asyncio.create_subprocess_exec", side_effect=run_opencode),
     ):
-        output, _, _, observations = await agent._run_opencode(
+        output, _, _, observations, _ = await agent._run_opencode(
             "task", None, rollout_id="rollout", collect_observations=True, trajectory=trajectory
         )
 
@@ -1392,12 +1568,44 @@ def test_child_invocation_fallback_preserves_tool_outcome(
     ]
 
 
+@pytest.mark.parametrize("override", [{}, {"interleaved": True}])
+def test_gym_provider_without_interleaved_field_keeps_only_an_override(override: dict) -> None:
+    agent = _make_agent(
+        model="policy",
+        model_server=ModelServerRef(type="responses_api_models", name="policy"),
+        opencode_config={"provider": {"nemo": {"models": {"policy": override}}}},
+        interleaved_reasoning_field=None,
+    )
+    with patch.object(agent, "_resolve_model_base_url", return_value="http://model/v1"):
+        config = agent._build_opencode_config("1-2")
+    model = config["provider"]["nemo"]["models"]["policy"]
+    if override:
+        assert model["interleaved"] is True
+    else:
+        assert "interleaved" not in model
+
+
 @pytest.mark.parametrize("override,expected", [({}, {"field": "reasoning_content"}), ({"interleaved": True}, True)])
 def test_gym_provider_preserves_interleaved_override(override: dict, expected: dict | bool) -> None:
     agent = _make_agent(
         model="policy",
         model_server=ModelServerRef(type="responses_api_models", name="policy"),
         opencode_config={"provider": {"nemo": {"models": {"policy": override}}}},
+    )
+    with patch.object(agent, "_resolve_model_base_url", return_value="http://model/v1"):
+        config = agent._build_opencode_config("1-2")
+    assert config["provider"]["nemo"]["models"]["policy"]["interleaved"] == expected
+
+
+@pytest.mark.parametrize("override,expected", [({}, {"field": "reasoning"}), ({"interleaved": True}, True)])
+def test_gym_provider_uses_custom_interleaved_field_and_preserves_override(
+    override: dict, expected: dict | bool
+) -> None:
+    agent = _make_agent(
+        model="policy",
+        model_server=ModelServerRef(type="responses_api_models", name="policy"),
+        opencode_config={"provider": {"nemo": {"models": {"policy": override}}}},
+        interleaved_reasoning_field="reasoning",
     )
     with patch.object(agent, "_resolve_model_base_url", return_value="http://model/v1"):
         config = agent._build_opencode_config("1-2")

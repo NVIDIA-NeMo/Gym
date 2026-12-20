@@ -35,6 +35,7 @@ from nemo_gym.agents import (
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
+    check_sandbox_access_env,
     resolve_agent_timeout,
     restrict_sandbox_network,
 )
@@ -160,6 +161,10 @@ class GooseAgent(SimpleResponsesAPIAgent):
                 raise AgentSeedRejectedError("Goose requires direct SandboxAccess")
             if access.user is not None:
                 raise AgentSeedRejectedError("Goose does not support a SandboxAccess user override")
+            # Variables with these prefixes could redirect Goose's configuration, model calls or traces.
+            check_sandbox_access_env(
+                access, harness="Goose", reserved_prefixes=("GOOSE_", "OPENAI_", "OTEL_", "LANGFUSE_")
+            )
             provider_ref = access.connection.provider_config_ref
             workdir = access.workdir
         path = PurePosixPath(workdir) if isinstance(workdir, str) else None
@@ -288,11 +293,8 @@ class GooseAgent(SimpleResponsesAPIAgent):
 
     def _env(self, state: GooseSession, body: NeMoGymResponseCreateParamsNonStreaming) -> dict[str, str]:
         access = state.request.sandbox_access
-        env = {
-            key: value
-            for key, value in (access.env if access else {}).items()
-            if not key.startswith(("GOOSE_", "OPENAI_", "OTEL_", "LANGFUSE_"))
-        }
+        # SandboxAccess.env, which the seed has checked with check_sandbox_access_env.
+        env = dict(access.env) if access else {}
         if state.ca_bundle:
             env.setdefault("SSL_CERT_FILE", state.ca_bundle)
         env |= {

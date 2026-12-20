@@ -17,10 +17,19 @@ from environment_servers.swe_together.app import Episode, SWETConfig, SWETEnviro
 from environment_servers.swe_together.schemas import CandidateTurn, SWETRequest, UserTurn, episode_response
 from environment_servers.swe_together.simulator import UserAgent
 from environment_servers.swe_together.task import TaskData
-from nemo_gym.core import NeMoGymResponse, NeMoGymResponseUsage, current_verifier_invocation_id
+from nemo_gym.core import (
+    FailureBoundary,
+    FailureEvent,
+    FailureReport,
+    NeMoGymResponse,
+    NeMoGymResponseCreateParamsNonStreaming,
+    NeMoGymResponseUsage,
+    current_verifier_invocation_id,
+)
 from nemo_gym.rollouts.rollout_collection import _episode_record
 from nemo_gym.sandbox import PLACEMENT_GROUP_KEY
-from nemo_gym.trajectory import TrajectoryRecord
+from nemo_gym.trajectory import NG_AGENT_SANDBOX_OBSERVATION_KEY, SandboxObservation, TrajectoryRecord
+from tests.helpers.event_loop_clock import run_on_clock_ahead_loop
 
 
 def activation(index=0, **kwargs):
@@ -221,6 +230,103 @@ async def test_already_expired_budget_stops_without_snapshot_or_simulator(tmp_pa
     value.snapshots.capture.assert_not_awaited()
     llm.call.assert_not_awaited()
     assert value.messages == []
+
+
+@pytest.mark.asyncio
+async def test_context_limit_stops_without_snapshot_or_simulator(tmp_path):
+    value, llm = state(tmp_path, [])
+    turn = activation()
+    turn.response = turn.response.model_copy(
+        update={
+            "status": "incomplete",
+            "_ng_agent_observations": {
+                "records": [{"kind": "agent_invocation", "status": "incomplete", "error_type": "context_limit"}]
+            },
+        }
+    )
+    result = await server(tmp_path)._next_user_turn(value, turn)
+    assert result.kind == "stop" and result.stop_reason == "context_limit"
+    value.snapshots.capture.assert_not_awaited()
+    llm.call.assert_not_awaited()
+
+
+def stopped_at_time_limit(turn, *, states_limit=True, **invocation):
+    """The reply of a candidate whose activation timed out: at its own time limit unless ``states_limit`` is off."""
+    record = {"kind": "agent_invocation", "status": "incomplete", "error_type": "timeout"} | invocation
+    outcome = {"ng_agent_outcome": json.dumps({"failure_kind": "agent_timeout"})} if states_limit else {}
+    turn.response = turn.response.model_copy(
+        update={
+            "status": "incomplete",
+            "metadata": outcome,
+            "_ng_agent_observations": {"records": [record]},
+        }
+    )
+    return turn
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("timed_out", "remaining", "budget_stop"),
+    [
+        # The candidate stopped at its time limit inside the reply reserve: the budget gave it that limit.
+        ({}, 5, True),
+        # The same stop, on a run whose invocation also names an error: the agent outcome decides.
+        ({"stop_reason": "server_error"}, 5, True),
+        # The time limit ran out before the candidate started, while it waited for a worker: the reply has no output.
+        ({"stop_reason": "timeout"}, 5, True),
+        # A step that timed out before the time limit states no limit: budget is left, so the user is consulted.
+        ({"stop_reason": "timeout", "states_limit": False}, 5, False),
+        # It stopped at the activation timeout with budget to spare, so the user is consulted as before.
+        ({}, 30, False),
+        # A reply that is not a time-limit stop is never a budget stop while budget is left.
+        (None, 5, False),
+    ],
+)
+async def test_a_time_limit_stop_inside_the_reply_reserve_ends_on_the_budget(
+    tmp_path, timed_out, remaining, budget_stop
+):
+    value, llm = state(tmp_path, [("redirect", "Fix tests")])
+    value.interaction_deadline = monotonic() + remaining
+    turn = activation() if timed_out is None else stopped_at_time_limit(activation(), **timed_out)
+    result = await server(tmp_path, activation_reply_reserve_seconds=10)._next_user_turn(value, turn)
+    if budget_stop:
+        assert result.kind == "stop" and result.stop_reason == "session_budget_exhausted"
+        value.snapshots.capture.assert_not_awaited()
+        llm.call.assert_not_awaited()
+    else:
+        assert result.kind == "continue"
+        llm.call.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("budget_set_time_limit", "states_limit", "budget_stop"),
+    [
+        # The budget set the candidate's time limit, and the candidate saw it a few milliseconds early.
+        (True, True, True),
+        # The activation timeout set the time limit: the boundary is exact, so the user is consulted.
+        (False, True, False),
+        # A step that timed out before the time limit states no limit, however close to the reserve it ended.
+        (True, False, False),
+    ],
+)
+async def test_a_time_limit_seen_just_before_the_reply_reserve_ends_on_the_budget(
+    tmp_path, monkeypatch, budget_set_time_limit, states_limit, budget_stop
+):
+    value, llm = state(tmp_path, [("redirect", "Fix tests")])
+    now = monotonic()
+    monkeypatch.setattr(app, "monotonic", lambda: now)
+    value.interaction_deadline = now + 10.007
+    value.budget_set_time_limit = budget_set_time_limit
+    turn = stopped_at_time_limit(activation(), stop_reason="timeout", states_limit=states_limit)
+    result = await server(tmp_path, activation_reply_reserve_seconds=10)._next_user_turn(value, turn)
+    if budget_stop:
+        assert result.kind == "stop" and result.stop_reason == "session_budget_exhausted"
+        value.snapshots.capture.assert_not_awaited()
+        llm.call.assert_not_awaited()
+    else:
+        assert result.kind == "continue"
+        llm.call.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -927,6 +1033,18 @@ async def test_shutdown_releases_the_runtime_bundle_after_its_sandboxes_stop(tmp
 async def test_interaction_deadline_closes_remote_work_before_grading(
     tmp_path, monkeypatch, native_outcome, confirmed
 ):
+    await _interaction_deadline_closes_remote_work_before_grading(tmp_path, monkeypatch, native_outcome, confirmed)
+
+
+def test_interaction_deadline_holds_on_an_event_loop_clock_ahead_of_monotonic(tmp_path, monkeypatch):
+    # On a loop clock ahead of monotonic, a monotonic deadline read as a loop time would expire before the activation
+    # starts, so the candidate would never be asked to work.
+    run_on_clock_ahead_loop(
+        _interaction_deadline_closes_remote_work_before_grading(tmp_path, monkeypatch, "interrupted", True)
+    )
+
+
+async def _interaction_deadline_closes_remote_work_before_grading(tmp_path, monkeypatch, native_outcome, confirmed):
     # The deadline must fire while the activation is in flight: 0.5 s leaves a loaded runner time to start it,
     # and the remote work outlasts the deadline, so only the deadline close can end it.
     environment = server(tmp_path, interaction_timeout_seconds=0.5, cleanup_timeout_seconds=1)
@@ -1025,6 +1143,149 @@ async def test_interaction_deadline_closes_remote_work_before_grading(
         assert not verified and result.failure.terminal and result.result is None
 
 
+@pytest.mark.parametrize(
+    ("budget", "activation_timeout", "reserve", "expected"),
+    [
+        # The interaction budget is the nearer limit: the candidate stops the reserve before the deadline.
+        (4800, 6000, 60, 4740),
+        # Less than twice the reserve is left: the candidate keeps half of it.
+        (100, 6000, 60, 50),
+        # The activation timeout ends the activation before the reserve starts.
+        (4800, 1800, 60, 1800),
+        # No reserve: the candidate is given the whole remaining budget.
+        (4800, 6000, 0, 4800),
+    ],
+)
+async def test_the_candidate_time_limit_leaves_the_reply_reserve_before_the_interaction_deadline(
+    tmp_path, monkeypatch, budget, activation_timeout, reserve, expected
+):
+    environment = server(
+        tmp_path,
+        interaction_timeout_seconds=budget,
+        activation_timeout_seconds=activation_timeout,
+        activation_reply_reserve_seconds=reserve,
+    )
+    limits = []
+
+    async def prepare(self, value):
+        value.sandbox = SimpleNamespace(serialize=AsyncMock(return_value={}))
+        value.prompt = "instruction"
+
+    async def stop(self, value, role):
+        value.cleanup_receipts[role + "_sandbox"] = {"cleanup_confirmed": True}
+
+    async def verify(self, value, initial, activations):
+        return {
+            "responses_create_params": initial,
+            "response": episode_response(activations),
+            "reward": 1,
+            "judge_score": 1,
+            "task_id": "task",
+            "evaluation_completed": True,
+        }
+
+    async def post(name, path, *, json, cookies, **kwargs):
+        if path == "/v1/agent_sessions":
+            data = {
+                "agent_session_id": json.agent_session_id,
+                "capabilities": {"mode": "resume_harness_session", "observations": ["trajectory", "timing"]},
+            }
+        elif path == "/v1/agent_sessions/close":
+            data = {"agent_session_id": json.agent_session_id, "cleanup_confirmed": True}
+        else:
+            limits.append(float(json.metadata["agent_timeout_sec"]))
+            data = activation().response.model_dump(mode="json")
+        return SimpleNamespace(cookies={"agent_session_id": SimpleNamespace(value="cookie")}, payload=data)
+
+    monkeypatch.setattr(SWETEnvironmentServer, "_prepare", prepare)
+    monkeypatch.setattr(SWETEnvironmentServer, "_stop_owned_sandbox", stop)
+    monkeypatch.setattr(SWETEnvironmentServer, "_verify", verify)
+    monkeypatch.setattr(SWETEnvironmentServer, "_activation_path", lambda self, req: "/v1/responses")
+    monkeypatch.setattr(
+        SWETEnvironmentServer, "_next_user_turn", AsyncMock(return_value=UserTurn(activation_id=1, kind="stop"))
+    )
+    monkeypatch.setattr(app, "raise_for_status", AsyncMock())
+    monkeypatch.setattr(app, "get_response_json", AsyncMock(side_effect=lambda response: response.payload))
+    environment.server_client = SimpleNamespace(post=post)
+
+    result = await environment.run_request(request())
+
+    assert result.failure is None
+    # The limit is counted from when the activation is sent, a moment after the interaction budget starts.
+    assert limits == [pytest.approx(expected, abs=2)] and limits[0] <= expected
+
+
+@pytest.mark.parametrize("seen_early", [0, 0.007])
+async def test_a_candidate_that_stops_at_its_time_limit_before_the_deadline_reports_its_own_outcome(
+    tmp_path, monkeypatch, seen_early
+):
+    # The candidate honors its time limit, which ends one second before the interaction deadline, so its reply is
+    # collected and the deadline close is not needed. A candidate that sees the limit a few milliseconds early
+    # replies just before the reserve starts, and the episode still ends on the budget.
+    environment = server(tmp_path, interaction_timeout_seconds=2, activation_reply_reserve_seconds=1)
+    close_count = 0
+    usage = NeMoGymResponseUsage(
+        input_tokens=7,
+        output_tokens=3,
+        total_tokens=10,
+        input_tokens_details={"cached_tokens": 0},
+        output_tokens_details={"reasoning_tokens": 0},
+    )
+
+    async def prepare(self, value):
+        value.sandbox = SimpleNamespace(serialize=AsyncMock(return_value={}))
+        value.prompt = "instruction"
+
+    async def stop(self, value, role):
+        value.cleanup_receipts[role + "_sandbox"] = {"cleanup_confirmed": True}
+
+    async def verify(self, value, initial, activations):
+        return {
+            "responses_create_params": initial,
+            "response": episode_response(activations),
+            "reward": 0,
+            "judge_score": 0,
+            "task_id": "task",
+            "evaluation_completed": True,
+        }
+
+    async def post(name, path, *, json, cookies, **kwargs):
+        nonlocal close_count
+        if path == "/v1/agent_sessions":
+            data = {
+                "agent_session_id": json.agent_session_id,
+                "capabilities": {"mode": "resume_harness_session", "observations": ["trajectory", "timing"]},
+            }
+        elif path == "/v1/agent_sessions/close":
+            close_count += 1
+            data = {"agent_session_id": json.agent_session_id, "cleanup_confirmed": True}
+        else:
+            await asyncio.sleep(float(json.metadata["agent_timeout_sec"]) - seen_early)
+            turn = stopped_at_time_limit(activation())
+            turn.response.usage = usage
+            data = turn.response.model_dump(mode="json")
+        return SimpleNamespace(cookies={"agent_session_id": SimpleNamespace(value="cookie")}, payload=data)
+
+    monkeypatch.setattr(SWETEnvironmentServer, "_prepare", prepare)
+    monkeypatch.setattr(SWETEnvironmentServer, "_stop_owned_sandbox", stop)
+    monkeypatch.setattr(SWETEnvironmentServer, "_verify", verify)
+    monkeypatch.setattr(SWETEnvironmentServer, "_activation_path", lambda self, req: "/v1/responses")
+    monkeypatch.setattr(app, "raise_for_status", AsyncMock())
+    monkeypatch.setattr(app, "get_response_json", AsyncMock(side_effect=lambda response: response.payload))
+    environment.server_client = SimpleNamespace(post=post)
+
+    result = await environment.run_request(request())
+
+    assert result.failure is None and close_count == 1
+    [turn] = result.result.ng_activations
+    assert turn.response_source == "agent"
+    assert [(step.kind, step.stop_reason) for step in result.result.ng_steps] == [("stop", "session_budget_exhausted")]
+    # The row's response is the candidate's own: it states the limit that ended the run, and its usage.
+    response = _episode_record(result.model_dump(mode="json"))["response"]
+    assert json.loads(response["metadata"]["ng_agent_outcome"]) == {"failure_kind": "agent_timeout"}
+    assert response["usage"]["input_tokens"] == 7 and response["usage"]["output_tokens"] == 3
+
+
 @pytest.mark.parametrize("transient", [True, False])
 async def test_setup_failures_preserve_retry_classification_and_evidence(tmp_path, monkeypatch, transient):
     from aiohttp import ClientConnectionError
@@ -1055,3 +1316,92 @@ async def test_wrapped_simulator_failure_keeps_upstream_status_in_failure(tmp_pa
     assert saved == result.failure.dependency_error
     assert saved["status_code"] == 408 and "Timeout passed=360.0" in saved["body"]
     assert saved["cause"].startswith("ClientResponseError: 408")
+
+
+@pytest.mark.parametrize("activation_number", [1, 2])
+@pytest.mark.parametrize("case", ["confirmed", "exit137", "verifier", "seed", "cleanup"])
+async def test_only_confirmed_candidate_oom_completes_with_zero(tmp_path, monkeypatch, activation_number, case):
+    environment = server(tmp_path)
+    calls = []
+    event = FailureEvent(boundary=FailureBoundary.SANDBOX, failure_kind="provider_oom_killed", stage="agent")
+    observation = SandboxObservation(
+        role="verifier" if case == "verifier" else "agent",
+        outcome="oom",
+        failure_id=event.event_id,
+        stage="seed" if case == "seed" else "agent",
+    )
+    oom = activation().response.model_copy(
+        update={
+            "status": "failed",
+            "metadata": {
+                "ng_agent_outcome": json.dumps(
+                    {"failure_kind": "unknown" if case == "exit137" else "provider_oom_killed"}
+                ),
+                NG_AGENT_SANDBOX_OBSERVATION_KEY: observation.model_dump_json(),
+            },
+            "failure_report": FailureReport(events={event.event_id: event}).model_dump(mode="json"),
+        }
+    )
+    if case == "exit137":
+        oom.metadata = {"exit_code": "137", "ng_agent_outcome": '{"failure_kind":"unknown"}'}
+
+    async def prepare(self, state):
+        state.sandbox = SimpleNamespace(serialize=AsyncMock(return_value={}))
+        state.task_metadata = {"agent_kwargs": {}}
+        state.prompt = "instruction"
+
+    async def stop(self, state, role):
+        state.cleanup_receipts[role + "_sandbox"] = {"cleanup_confirmed": True}
+
+    async def post(name, path, *, json, cookies, **kwargs):
+        calls.append(path)
+        if path == "/v1/agent_sessions":
+            data = {
+                "agent_session_id": json.agent_session_id,
+                "capabilities": {"mode": "resume_harness_session", "observations": ["trajectory", "timing"]},
+            }
+        elif path == "/v1/agent_sessions/close":
+            data = {"agent_session_id": json.agent_session_id, "cleanup_confirmed": case != "cleanup"}
+        else:
+            data = (oom if calls.count(path) == activation_number else activation().response).model_dump(mode="json")
+        return SimpleNamespace(cookies={"agent_session_id": SimpleNamespace(value="cookie")}, payload=data)
+
+    verify = AsyncMock(side_effect=AssertionError("A dead candidate sandbox must not be sent to the judge"))
+    simulator = AsyncMock(
+        return_value=UserTurn(
+            activation_id=1, kind="continue", responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[])
+        )
+    )
+    monkeypatch.setattr(SWETEnvironmentServer, "_prepare", prepare)
+    monkeypatch.setattr(SWETEnvironmentServer, "_stop_owned_sandbox", stop)
+    monkeypatch.setattr(SWETEnvironmentServer, "_activation_path", lambda self, req: "/v1/responses")
+    monkeypatch.setattr(SWETEnvironmentServer, "_verify", verify)
+    monkeypatch.setattr(SWETEnvironmentServer, "_next_user_turn", simulator)
+    monkeypatch.setattr(app, "raise_for_status", AsyncMock())
+    monkeypatch.setattr(app, "get_response_json", AsyncMock(side_effect=lambda response: response.payload))
+    environment.server_client = SimpleNamespace(post=post, global_config_dict={})
+
+    result = await environment.run_request(request())
+
+    verify.assert_not_awaited()
+    assert simulator.await_count == activation_number - 1
+    assert calls.count("/v1/responses") == activation_number
+    assert "/v1/agent_sessions/close" in calls
+    if case == "confirmed":
+        row = _episode_record(result.model_dump(mode="json"))
+        assert row["reward"] == 0.0 and row["evaluation_completed"] is True and row["mask_sample"] is False
+        assert row["failure_kind"] == "provider_oom_killed"
+        assert row["failure_outcome_action"] == "count_as_zero"
+        assert row["failure_outcome_attribution"] == "model"
+        assert len(result.result.ng_activations) == activation_number
+        retained = result.result.ng_activations[-1].response
+        assert (
+            retained.model_extra["failure_report"]["events"][event.event_id]["failure_kind"] == "provider_oom_killed"
+        )
+        assert (
+            json.loads((tmp_path / "one" / "verification.json").read_text())["failure_outcome_action"]
+            == "count_as_zero"
+        )
+    else:
+        assert result.result is None and result.failure.terminal
+        assert not (tmp_path / "one" / "verification.json").exists()

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -75,7 +75,6 @@ genrm_model:
       # At most 32 judge calls in flight; lower it if your endpoint rate-limits.
       max_concurrent_requests: 32
 
-# Judge output cap (the benchmark default is 2048).
 omniscience_omniscience_resources_server:
   resources_servers:
     omniscience:

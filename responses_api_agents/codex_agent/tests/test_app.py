@@ -28,11 +28,14 @@ from pydantic import ValidationError
 from nemo_gym.client import ServerClient
 from nemo_gym.config import SKILLS_REF_KEY_NAME
 from nemo_gym.core import (
+    ModelCallSampling,
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseFunctionToolCall,
     NeMoGymResponseOutputMessage,
+    encode_model_sampling,
+    model_sampling_context,
 )
 from nemo_gym.trajectory import AgentObservationBundle
 from responses_api_agents.codex_agent.app import (
@@ -104,12 +107,15 @@ class TestSanity:
         assert cfg.model is None
         assert cfg.model_context_window is None
         assert cfg.model_auto_compact_token_limit is None
+        assert cfg.tool_output_token_limit is None
         assert cfg.sandbox_mode == "danger-full-access"
         assert cfg.cwd is None
         assert cfg.extra_config == {}
         assert cfg.features == {"multi_agent": False, "code_mode": False}
 
-    @pytest.mark.parametrize("field", ["model_context_window", "model_auto_compact_token_limit"])
+    @pytest.mark.parametrize(
+        "field", ["model_context_window", "model_auto_compact_token_limit", "tool_output_token_limit"]
+    )
     @pytest.mark.parametrize("value", [0, -1, True, 1.5, "40960"])
     def test_context_settings_require_positive_integers(self, field: str, value: object) -> None:
         with pytest.raises(ValidationError, match=field):
@@ -120,16 +126,59 @@ class TestSanity:
             _config(model_context_window=40960, model_auto_compact_token_limit=36865)
         assert _config(model_context_window=40960, model_auto_compact_token_limit=36864).model_context_window == 40960
 
+    def test_model_catalog_path_must_be_absolute(self) -> None:
+        # Codex resolves a relative path against its per-run CODEX_HOME, which no caller can name.
+        with pytest.raises(ValidationError, match="model_catalog_json"):
+            _config(model_catalog_json="catalog.json")
+
+    @pytest.mark.parametrize(
+        "codex_version, enabled",
+        [("0.144.4", False), ("0.144.4", True), ("0.99.0", False)],
+        ids=["false", "true", "older-version"],
+    )
+    def test_agents_enabled_is_refused_up_to_the_codex_version_that_rejects_the_key(
+        self, codex_version: str, enabled: bool
+    ) -> None:
+        # Codex 0.144.4 stops on the key with a configuration error, which fails the activation with HTTP 502.
+        # 0.99.0 is the older version only when the numbers are compared and not the strings.
+        with pytest.raises(ValidationError) as refusal:
+            _config(codex_version=codex_version, agents_enabled=enabled)
+        assert (
+            f"Codex {codex_version} does not support `agents_enabled`. "
+            "Use a compatible version (verified with 0.163.0) or omit the setting."
+        ) in str(refusal.value)
+
+    @pytest.mark.parametrize(
+        "codex_version, enabled",
+        [
+            ("0.144.4", None),
+            ("0.163.0", False),
+            ("0.163.0", True),
+            ("0.145.0", False),
+            ("0.144.10", False),
+            ("latest", False),
+        ],
+        ids=["unset", "verified-false", "verified-true", "unverified-version", "later-patch", "no-exact-version"],
+    )
+    def test_agents_enabled_is_accepted_otherwise(self, codex_version: str, enabled: bool | None) -> None:
+        # An unset switch writes no key. A version after 0.144.4 or a tag is not known to reject the key.
+        assert _config(codex_version=codex_version, agents_enabled=enabled).agents_enabled is enabled
+
     @pytest.mark.parametrize(
         "settings",
-        [{}, {"model_context_window": 40960}, {"model_auto_compact_token_limit": 32768}],
+        [
+            {},
+            {"model_context_window": 40960},
+            {"model_auto_compact_token_limit": 32768},
+            {"tool_output_token_limit": 8192},
+        ],
     )
     def test_optional_context_settings_preserve_unset_cli_defaults(self, settings: dict[str, int]) -> None:
         config = _make_agent(**settings)._build_config("http://model:9000/v1")
         emitted = {
             key: value
             for key, value in config.items()
-            if key in ("model_context_window", "model_auto_compact_token_limit")
+            if key in ("model_context_window", "model_auto_compact_token_limit", "tool_output_token_limit")
         }
         assert emitted == settings
 
@@ -182,6 +231,14 @@ class TestBuildCommand:
 
 
 class TestBuildConfig:
+    @pytest.mark.parametrize("effort", ["low", "none", "max"])
+    def test_rollout_effort_overrides_only_this_sessions_default(self, effort: str) -> None:
+        agent = _make_agent(reasoning_effort="high", extra_config={"model_reasoning_effort": "medium"})
+        segment = encode_model_sampling(ModelCallSampling(reasoning_effort=effort))
+        with model_sampling_context(segment):
+            assert agent._build_config("http://x/v1")["model_reasoning_effort"] == effort
+        assert agent._build_config("http://x/v1")["model_reasoning_effort"] == "medium"
+
     def test_base_config_isolated_and_pinned_to_gym_provider(self) -> None:
         agent = _make_agent(timeout=30)
         config = agent._build_config("http://model:9000/v1")
@@ -733,7 +790,7 @@ class TestRolloutCorrelation:
         captured: dict = {}
 
         @asynccontextmanager
-        async def proxy(base_url, invocation_id):
+        async def proxy(base_url, invocation_id, *, attempts=None):
             assert invocation_id == run_kwargs["rollout_id"]
             captured["upstream"] = base_url
             yield base_url
@@ -1053,3 +1110,41 @@ async def test_task_timeout_reaches_local_subprocess_wait(tmp_path: Path, budget
     assert wait.await_args.kwargs["timeout"] == expected
     assert response.metadata == {"agent_timeout_sec": str(float(expected))}
     assert agent.config.timeout == 1800
+
+
+class TestLocalRunTerminalResponseId:
+    """Under capture, a local run names its response by the root thread's last call the forwarder relayed."""
+
+    @pytest.mark.parametrize(("capture", "rollout_id"), [(True, "rollout-1"), (False, "rollout-1"), (True, None)])
+    def test_response_id(self, capture, rollout_id) -> None:
+        agent = _make_agent(model_server=ModelServerRef(type="responses_api_models", name="policy"))
+        stdout = _item_completed({"id": "m", "type": "agent_message", "text": "Done"})
+
+        async def run_codex(self, instruction, **kwargs):
+            served = {"response_id": "resp_last", "status": "completed"}
+            kwargs["model_attempts"].extend(
+                [
+                    {"status": 200, "invocation_id": "rollout-1", "request_kind": "turn", "served_response": served},
+                    {
+                        "status": 200,
+                        "invocation_id": "rollout-1",
+                        "request_kind": "compaction",
+                        "served_response": {"response_id": "resp_summary", "status": "completed"},
+                    },
+                ]
+            )
+            return stdout, "codex-default", None, False
+
+        with (
+            patch.object(CodexAgent, "_run_codex", run_codex),
+            patch.object(CodexAgent, "_token_id_capture_enabled", return_value=capture),
+        ):
+            response = asyncio.run(
+                agent._create_response(NeMoGymResponseCreateParamsNonStreaming(input="task"), rollout_id=rollout_id)
+            )
+
+        assert response.output[-1].content[0].text == "Done"
+        if capture and rollout_id is not None:
+            assert response.id == "resp_last"
+        else:
+            assert response.id.startswith("resp_") and response.id not in {"resp_last", "resp_summary"}

@@ -132,6 +132,7 @@ class FakeSession:
         self.sandbox = SimpleNamespace(sandbox_id="sandbox-1")
         self.closing = False
         self.expired = False
+        self.expire_completed = False
         self.artifacts = None
         self.cleanup = None
         self._result = (artifacts, cleanup, raises)
@@ -174,7 +175,7 @@ class LocalSandbox:
     async def download(self, source, destination):
         shutil.copyfile(source, destination)
 
-    async def disconnect(self):
+    async def disconnect(self, **_):
         self.disconnected = True
 
     async def exec(self, command, *, cwd=None, timeout_s=30, user=None):

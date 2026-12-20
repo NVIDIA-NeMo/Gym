@@ -234,7 +234,7 @@ def test_custom_check_is_separate_from_required_ci_and_probe_permissions():
     root = Path(__file__).resolve().parents[3]
     main = yaml.safe_load((root / ".github/workflows/cicd-main.yml").read_text())["jobs"]
     workflow = yaml.safe_load((root / ".github/workflows/harness-conformance.yml").read_text())
-    assert main["harness_conformance"]["needs"] == ["pre-flight", "classify_changes"]
+    assert main["harness_conformance"]["needs"] == ["pre-flight", "classify_changes", "cicd-wait-for-ci-command"]
     assert main["harness_conformance"]["name"] == "Harness conformance (non-blocking)"
     assert "harness_conformance" not in main["Nemo_CICD_Test"]["needs"]
     assert "harness_conformance" not in main["notify-failure"]["needs"]
@@ -271,3 +271,29 @@ def test_install_runtime_syncs_committed_lock_in_job_environment(monkeypatch, ha
     assert options["env"]["UV_PROJECT_ENVIRONMENT"] == sys.prefix
     assert options["check"] is True
     assert options["cwd"] == adapter
+
+
+def test_selection_emits_runtime_requirements_before_dependencies_are_installed(tmp_path):
+    import os
+    import sys
+
+    output = tmp_path / "outputs"
+    subprocess.run(
+        [sys.executable, "-S", "-m", "scripts.harness_conformance.ci", "select", "--base", ""],
+        env=os.environ | {"GITHUB_OUTPUT": str(output)},
+        cwd=Path(__file__).resolve().parents[3],
+        check=True,
+    )
+    values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    matrix = json.loads(values["matrix"])["include"]
+    assert [row["harness"] for row in matrix] == json.loads(values["harnesses"]) == list(HARNESSES)
+    rows = {row["harness"]: row for row in matrix}
+    assert rows["nooa"]["container"] == {
+        "image": "python:3.13.14-slim@sha256:9662417aace5ae7b8e2609cce472b72a8958e134ba372808abe9cc1a0c0125e6",
+        "options": "--init",
+    }
+    assert rows["nooa"]["packages"] == "git curl"
+    assert rows["terminus_2_sandboxed"]["packages"] == "tmux"
+    assert rows["terminus_2_sandboxed"]["requires_root"] is True
+    assert rows["simple"]["container"] == rows["simple"]["packages"] == ""
+    assert rows["simple"]["requires_root"] is False

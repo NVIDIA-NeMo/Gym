@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # The watcher runs set -euo pipefail for days. Every construct below, as written in the script,
 # must survive a transient failure instead of killing the run. Each case is the real line.
 set -uo pipefail

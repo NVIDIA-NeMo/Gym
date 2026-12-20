@@ -9,7 +9,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 
 import pytest
 import uvicorn
-from aiohttp import ClientResponseError, web
+from aiohttp import ClientOSError, ClientResponseError, ClientSession, web
 from fastapi.responses import JSONResponse
 from omegaconf import OmegaConf
 
@@ -24,6 +24,7 @@ from nemo_gym.rollouts import RolloutCollectionConfig, RolloutCollectionHelper, 
 from resources_servers.agentic_if_realworld.app import ResourcesConfig, ResourcesServer
 from resources_servers.agentic_if_realworld.benchmark import core
 from resources_servers.agentic_if_realworld.benchmark.synthetic import create
+from resources_servers.agentic_if_realworld.benchmark.transport import RetryableTransportError
 from resources_servers.agentic_if_realworld.tests.test_transport import indexed_review
 from responses_api_agents.simple_agent.app import SimpleAgent, SimpleAgentConfig
 from responses_api_models.vllm_model.app import VLLMModel, VLLMModelConfig
@@ -46,7 +47,19 @@ async def serve(app, port):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("delivery", ["complete", "incomplete", "disconnect", "overflow", "judge_outage"])
+@pytest.mark.parametrize(
+    "delivery",
+    [
+        "complete",
+        "incomplete",
+        "disconnect",
+        "overflow",
+        "judge_outage",
+        "cached_reset",
+        "cached_reset_exhausted",
+        "cached_http_error",
+    ],
+)
 async def test_configured_session_driver(tmp_path, monkeypatch, unused_tcp_port_factory, delivery):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("NEMO_GYM_EXTRA_ROOTS", raising=False)
@@ -190,6 +203,8 @@ async def test_configured_session_driver(tmp_path, monkeypatch, unused_tcp_port_
         async def record(request, call_next):
             if request.method == "POST":
                 body = await request.json()
+                if delivery == "cached_http_error" and body.get("cached_judge_only"):
+                    return JSONResponse({"error": "synthetic cached verification failure"}, status_code=503)
                 events.append((name, request.url.path, body))
                 if (
                     delivery == "judge_outage"
@@ -225,7 +240,8 @@ async def test_configured_session_driver(tmp_path, monkeypatch, unused_tcp_port_
                 assert all(p.read_bytes() == value for p, value in saved.items())
             else:
                 if delivery == "judge_outage":
-                    with pytest.raises(ClientResponseError, match="503"):
+                    # A 503 from /verify defers the task to a resume instead of failing the whole run.
+                    with pytest.raises(RetryableTransportError, match="503 for .*synthetic judge outage"):
                         await rollout_driver.run_rollout_collection(config, settings)
                     assert len(policy_calls) == 1 and not judge_calls
                     config.resume_from_cache = True
@@ -247,7 +263,41 @@ async def test_configured_session_driver(tmp_path, monkeypatch, unused_tcp_port_
                     if p.is_file() and p.name != ".lock"
                 }
                 config.resume_from_cache = True
-                await rollout_driver.run_rollout_collection(config, settings)
+                cached_attempts = []
+                if delivery.startswith("cached_"):
+                    request = ClientSession._request
+
+                    async def cached_request(session, method, url, **kwargs):
+                        response = await request(session, method, url, **kwargs)
+                        # Gym serializes JSON to bytes before calling aiohttp.
+                        body = json.loads(kwargs["data"]) if str(url).endswith("/verify") else {}
+                        if body.get("cached_judge_only"):
+                            cached_attempts.append(copy.deepcopy(body))
+                            if delivery == "cached_reset_exhausted" or (
+                                delivery == "cached_reset" and len(cached_attempts) == 1
+                            ):
+                                # Lose the reply after the resources server has already validated the cache.
+                                response.release()
+                                raise ClientOSError(104, "Connection reset by peer")
+                        return response
+
+                    monkeypatch.setattr(ClientSession, "_request", cached_request)
+                published = (tmp_path / "out.jsonl").read_bytes()
+                if delivery == "cached_reset_exhausted":
+                    with pytest.raises(ClientOSError, match="Connection reset by peer"):
+                        await rollout_driver.run_rollout_collection(config, settings)
+                elif delivery == "cached_http_error":
+                    with pytest.raises(ClientResponseError) as caught:
+                        await rollout_driver.run_rollout_collection(config, settings)
+                    assert caught.value.status == 503
+                else:
+                    await rollout_driver.run_rollout_collection(config, settings)
+                if delivery.startswith("cached_"):
+                    expected_attempts = {"cached_reset": 2, "cached_reset_exhausted": 3, "cached_http_error": 1}
+                    assert len(cached_attempts) == expected_attempts[delivery]
+                    assert all(body == cached_attempts[0] for body in cached_attempts)
+                if delivery in ("cached_reset_exhausted", "cached_http_error"):
+                    assert (tmp_path / "out.jsonl").read_bytes() == published
                 assert (len(policy_calls), len(judge_calls)) == before[:2]
                 assert not any(path.endswith("/run") for _, path, _ in events[before[2] :])
                 assert all(p.read_bytes() == value for p, value in saved.items())

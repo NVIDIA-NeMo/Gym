@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 import asyncio
 import base64
 import hashlib
@@ -16,7 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
-from fastapi import HTTPException, Request
+from fastapi import HTTPException, Request, Response
 from fastapi.testclient import TestClient
 from omegaconf import OmegaConf
 from pydantic import ValidationError
@@ -24,11 +23,15 @@ from pydantic import ValidationError
 from nemo_gym.agents import (
     AGENT_OUTCOME_METADATA_KEY,
     AgentCloseSessionRequest,
+    AgentSeedRejectedError,
     AgentSeedSessionRequest,
+    ModelSidecarConfig,
+    RolloutStopRequest,
     is_harness_termination_failure,
     parse_cleanup_receipt,
     raises_agent_failure,
 )
+from nemo_gym.agents.utils.model_sidecar import ModelSidecar, ModelSidecarError
 from nemo_gym.client import ServerClient
 from nemo_gym.core import (
     PROVIDER_OOM_KILLED,
@@ -41,10 +44,25 @@ from nemo_gym.core import (
 )
 from nemo_gym.data.tasks.harbor import load_task, materialize_task
 from nemo_gym.sandbox import SandboxHandle
+from nemo_gym.server_runtime import AgentSessionParticipant
+from nemo_gym.server_runtime._checkpoint.steps import CHECKPOINT_RESTART_HEADER
 from nemo_gym.trajectory import NG_AGENT_SANDBOX_OBSERVATION_KEY, SandboxObservation
-from responses_api_agents.opencode_agent.app import OpenCodeAgent, OpenCodeAgentConfig, _sandbox_prepare_command
+from responses_api_agents.opencode_agent.app import (
+    OpenCodeAgent,
+    OpenCodeAgentConfig,
+    _sandbox_prepare_command,
+    _session_opencode_config_error,
+    _slot,
+)
 from responses_api_agents.opencode_agent.legacy_app import OpenCodeLegacyAgent
-from responses_api_agents.opencode_agent.runtime import UNRESTRICTED_IMAGE_ATTACHMENT
+from responses_api_agents.opencode_agent.runtime import (
+    OPENCODE_V2_VERSION,
+    OPENCODE_VERSION,
+    UNRESTRICTED_IMAGE_ATTACHMENT,
+)
+from responses_api_agents.opencode_agent.sandbox import OpenCodeSandboxSession
+from responses_api_agents.opencode_agent.snapshot import NoRootSessionError
+from tests.helpers.event_loop_clock import run_on_clock_ahead_loop
 
 
 def sandbox_oom(reason: str, *, sandbox_id: str = "task-5") -> NgFailureEvent:
@@ -171,6 +189,9 @@ class Sandbox:
             return await self.launch(command=command, **kwargs)
         if "opencode.db-wal" in command:
             return SimpleNamespace(return_code=0, stdout="opencode.db\n", stderr="", error_type=None)
+        if "supervisor.pid" in command and "launch.claim" in command:
+            # The check after a launch command raised: this fake never starts a supervisor of its own.
+            return SimpleNamespace(return_code=1, stdout="", stderr="", error_type=None)
         if "stop.request" in command:
             await self.request_stop()
         if command.startswith("{ [ ! -d /tmp/nemo-gym-media/"):
@@ -251,7 +272,6 @@ def setup():
         entrypoint="app.py",
         num_workers=1,
         model_server={"type": "responses_api_models", "name": "policy"},
-        opencode_version="1.17.11",
         resources_server={"type": "resources_servers", "name": "resources"},
         sandbox_provider="unused",
         sandbox_config={},
@@ -280,6 +300,54 @@ def setup():
 
 def active_sessions(agent):
     return {key: record.state for key, record in agent._session_records.items() if record.state is not None}
+
+
+def test_gzip_rejects_local_execution_before_calling_resources(setup):
+    agent, sandbox = setup
+    agent.config.gzip_requests_enabled = True
+    agent = OpenCodeLegacyAgent(config=agent.config, server_client=agent.server_client)
+    with TestClient(agent.setup_webserver()) as client:
+        response = client.post("/v1/responses", json={"input": "task"})
+        assert response.status_code == 422
+        assert (
+            response.json()["detail"]
+            == "OpenCode requires an agent session for gzip. Set gzip_requests_enabled=false to run locally."
+        )
+
+        run = client.post("/run", json={"responses_create_params": {"input": "task"}})
+        assert run.status_code == 422
+        assert (
+            run.json()["detail"]
+            == "OpenCode requires an agent session for gzip. Set gzip_requests_enabled=false to run locally."
+        )
+    agent.server_client.post.assert_not_called()
+    sandbox.exec.assert_not_awaited()
+
+
+def test_gzip_rejects_opencode_2_configuration():
+    with pytest.raises(ValidationError, match="OpenCode 2 is unsupported"):
+        OpenCodeAgentConfig(
+            name="opencode",
+            host="localhost",
+            port=8001,
+            entrypoint="app.py",
+            opencode_version="2.2.7",
+            gzip_requests_enabled=True,
+        )
+
+
+def test_gzip_accepts_latest_opencode_version_at_config_validation():
+    config = OpenCodeAgentConfig(
+        name="opencode",
+        host="localhost",
+        port=8001,
+        entrypoint="app.py",
+        opencode_version="latest",
+        gzip_requests_enabled=True,
+    )
+
+    assert config.opencode_version == "latest"
+    assert config.gzip_requests_enabled is True
 
 
 @pytest.mark.parametrize("stage", ["prepare", "install"])
@@ -389,6 +457,23 @@ def count_media_decodes(monkeypatch):
 
     monkeypatch.setattr(MediaFile, "from_data_uri", classmethod(counting))
     return decodes
+
+
+@pytest.mark.parametrize("gzip_enabled", [False, True])
+def test_gzip_plugin_is_staged_and_configured_only_when_enabled(setup, gzip_enabled):
+    agent, sandbox = setup
+    agent.config.gzip_requests_enabled = gzip_enabled
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        assert created.status_code == 200, created.text
+        result = client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "Fix the code"})
+        assert result.status_code == 200, result.text
+        directory = sandbox.directory
+        assert (f"{directory}/request_gzip.mjs" in sandbox.files) is gzip_enabled
+        assert (f"{directory}/request_gzip_plugin.mjs" in sandbox.files) is gzip_enabled
+        config = json.loads(sandbox.params()["env"]["OPENCODE_CONFIG_CONTENT"])
+        plugin = (Path(directory) / "request_gzip_plugin.mjs").as_uri()
+        assert (plugin in config["plugin"]) is gzip_enabled
 
 
 def test_session_attaches_prompt_images_and_declares_image_input(setup, monkeypatch):
@@ -505,6 +590,35 @@ def test_session_close_stops_media_staging_before_releasing_the_sandbox(setup):
     assert not sandbox.launch.called
 
 
+def test_slot_wait_holds_its_monotonic_deadline_on_an_event_loop_clock_ahead_of_monotonic():
+    async def main():
+        semaphore = asyncio.Semaphore(1)
+        await semaphore.acquire()
+        asyncio.get_running_loop().call_later(0.05, semaphore.release)
+        async with _slot(semaphore, deadline=monotonic() + 120):
+            return semaphore.locked()
+
+    assert run_on_clock_ahead_loop(main())
+
+
+def test_preparation_deadline_holds_on_an_event_loop_clock_ahead_of_monotonic(setup, monkeypatch):
+    agent, _ = setup
+
+    async def prepare(*args, **kwargs):
+        await asyncio.sleep(0)
+
+    reply = object()
+    state = MagicMock(spec=OpenCodeSandboxSession)
+    state.validated_input = None
+    state.system_instructions = None
+    state.prepare_activation = AsyncMock(side_effect=prepare)
+    monkeypatch.setattr(agent, "_session_response", AsyncMock(return_value=reply))
+    body = NeMoGymResponseCreateParamsNonStreaming(input="Inspect", metadata={"agent_timeout_sec": "30"})
+
+    assert run_on_clock_ahead_loop(agent._activate_agent_session_state(state, body, activation_id=1)) is reply
+    state.prepare_activation.assert_awaited_once()
+
+
 def test_first_activation_budget_bounds_media_staging(setup):
     agent, sandbox = setup
     upload = sandbox.upload
@@ -605,7 +719,7 @@ def test_http_session_flow_runs_opencode_in_borrowed_sandbox(setup, output_budge
         assert body["usage"]["total_tokens"] == 16
         payload = sandbox.params()
         assert payload["prompt"] == "Fix the code"
-        assert payload["command"][0].endswith("nemo-gym-opencode-runtime-1.17.11/opencode")
+        assert payload["command"][0].endswith(f"nemo-gym-opencode-runtime-{OPENCODE_VERSION}/opencode")
         assert payload["env"]["HOME"] == f"{sandbox.directory}/home"
         config = json.loads(payload["env"]["OPENCODE_CONFIG_CONTENT"])
         assert config["provider"]["nemo_gym"]["models"]["dummy_model"]["limit"] == {
@@ -618,6 +732,12 @@ def test_http_session_flow_runs_opencode_in_borrowed_sandbox(setup, output_budge
             config["provider"]["nemo_gym"]["options"]["baseURL"]
             == "http://model.example:9000/ng-rollout/opencode-smoke-a2/v1"
         )
+        # As on opencode_sandboxed_agent with opencode_model_call_timeout null, only the run's own deadline bounds a
+        # model call. Here the provider timeout is off and there is no chunkTimeout; the relay's chunkTimeout is its
+        # run budget.
+        options = config["provider"]["nemo_gym"]["options"]
+        assert options["timeout"] is False
+        assert "chunkTimeout" not in options
         assert client.post("/v1/responses", json={"input": "task"}).status_code == 409
         assert client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "task"}).status_code == 409
         closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
@@ -909,6 +1029,31 @@ def test_rejected_request_does_not_consume_activation(setup):
     sandbox.launch.assert_awaited_once()
 
 
+@pytest.mark.parametrize("interrupted", [0, 2])
+def test_tool_calls_that_a_relaunch_interrupted_are_a_gap_of_the_captured_observations(setup, tmp_path, interrupted):
+    agent, sandbox = setup
+    capture_observations(sandbox, tmp_path)
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        assert created.status_code == 200, created.text
+        session_id = created.json()["agent_session_id"]
+        # What the relaunches of a checkpointed session count when they reprompt its conversation.
+        active_sessions(agent)[session_id].interrupted_tool_calls = interrupted
+        result = client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "task"})
+        assert result.status_code == 200, result.text
+        closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
+        assert closed.status_code == 200, closed.text
+    gaps = closed.json()["agent_observations"]["gaps"]
+    assert not any(gap["code"] == "observation_capture_failed" for gap in gaps)
+    details = [gap["detail"] for gap in gaps if gap["code"] == "tool_call_interrupted_by_relaunch"]
+    if interrupted:
+        assert details == [
+            "2 tool call(s) were running when a launch ended; OpenCode reported them to the model as interrupted"
+        ]
+    else:
+        assert details == []
+
+
 async def activate(agent, sandbox):
     request = Request(
         {"type": "http", "headers": [], "session": {}, "path_params": {"rollout_id": "opencode-smoke-a2"}}
@@ -934,6 +1079,187 @@ async def test_close_cancels_active_opencode_before_detaching(setup, tmp_path):
     assert invocation.status == "incomplete"
     assert invocation.error_type == "cancelled"
     assert invocation.conversation[-1].content[0].text == "Fixed"
+
+
+def expire_on_marker(sandbox):
+    """Stand in for the supervisor's expire file: it ends OpenCode as at its time limit, or keeps it from starting."""
+    sandbox.uploads_independent_of_execs = True
+    upload = sandbox.upload
+
+    async def upload_and_expire(source, destination):
+        await upload(source, destination)
+        if destination.endswith("/expire.request"):
+            sandbox.result.update(timed_out=True, return_code=143 if sandbox.started.is_set() else None)
+            sandbox.exited.set()
+
+    sandbox.upload = upload_and_expire
+
+
+@pytest.mark.parametrize(
+    "stop,status,marker",
+    [
+        (
+            RolloutStopRequest(reason="task_ended", completed=True),
+            "completed",
+            {"reason": "task_ended", "completed": True},
+        ),
+        (RolloutStopRequest(reason="budget"), "incomplete", {"reason": "budget"}),
+    ],
+    ids=["task-ended", "budget"],
+)
+async def test_a_rollout_stop_ends_opencode_as_at_its_time_limit(setup, tmp_path, stop, status, marker):
+    agent, sandbox = setup
+    sandbox.blocked = True
+    capture_observations(sandbox, tmp_path)
+    expire_on_marker(sandbox)
+    request, session_id, task = await activate(agent, sandbox)
+
+    assert (await agent.stop_rollout(seed().episode_id.capture_key, stop)).stopped is True
+    response = await asyncio.wait_for(task, 10)
+
+    # The reply OpenCode's time limit would give, from what it saved, with the stop's marker and no failure kind.
+    assert (response.status, response.error) == (status, None)
+    assert json.loads(response.metadata["ng_rollout_stop"]) == marker
+    assert AGENT_OUTCOME_METADATA_KEY not in response.metadata
+    assert response.output
+    sandbox.request_stop.assert_not_awaited()
+    closed = await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
+    invocation = next(record for record in closed.agent_observations.records if record.kind == "agent_invocation")
+    assert invocation.status == status
+    # The sandbox's own record keeps the supervisor's timeout.
+    agent_sandbox = next(record for record in closed.agent_observations.records if record.kind == "sandbox")
+    assert agent_sandbox.outcome == "timeout"
+
+
+async def test_a_rollout_stop_that_cuts_a_step_short_leaves_its_usage_unknown(setup, tmp_path):
+    agent, sandbox = setup
+    sandbox.blocked = True
+    # The stop came while the step whose tool call ended the task was running, so that step's message kept
+    # OpenCode's placeholder zeros, as at the agent timeout.
+    export = json.loads(sandbox.events)
+    stopped = {
+        "role": "assistant",
+        "time": {"created": 101},
+        "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+    }
+    export["usage_messages"] = [message["info"] for message in export["messages"]] + [stopped]
+    export["activation_message_ids"] = ["msg_user", "msg_answer", "msg_stopped"]
+    sandbox.events = json.dumps(export)
+    capture_observations(sandbox, tmp_path)
+    expire_on_marker(sandbox)
+    request, session_id, task = await activate(agent, sandbox)
+
+    stop = RolloutStopRequest(reason="task_ended", completed=True)
+    assert (await agent.stop_rollout(seed().episode_id.capture_key, stop)).stopped is True
+    response = await asyncio.wait_for(task, 10)
+
+    # Completed for the task's end, without a usage sum that would leave out the stopped step's tokens.
+    assert (response.status, response.error, response.usage) == ("completed", None, None)
+    assert json.loads(response.metadata["ng_rollout_stop"]) == {"reason": "task_ended", "completed": True}
+    closed = await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
+    assert [gap.detail for gap in closed.agent_observations.gaps if gap.code == "model_call_usage_unavailable"] == [
+        "msg_stopped: step stopped before OpenCode stored its usage"
+    ]
+
+
+def list_store(sandbox, *names):
+    """Make the sandbox list ``names`` as the files of OpenCode's session store."""
+    run_exec = sandbox.run_exec
+    listed = "".join(f"{name}\n" for name in names)
+
+    async def listing(command, **kwargs):
+        if "opencode.db-wal" in command:
+            return SimpleNamespace(return_code=0, stdout=listed, stderr="", error_type=None)
+        return await run_exec(command, **kwargs)
+
+    sandbox.exec.side_effect = listing
+
+
+@pytest.mark.parametrize(
+    "stop,status,marker",
+    [
+        (
+            RolloutStopRequest(reason="task_ended", completed=True),
+            "completed",
+            {"reason": "task_ended", "completed": True},
+        ),
+        (None, "incomplete", {"reason": None}),
+    ],
+    ids=["task-ended", "plain"],
+)
+async def test_a_rollout_stop_before_the_launch_never_starts_opencode(setup, stop, status, marker):
+    agent, sandbox = setup
+    expire_on_marker(sandbox)
+    # The launch never started, so the store's listing names no session database.
+    list_store(sandbox)
+    request = Request(
+        {"type": "http", "headers": [], "session": {}, "path_params": {"rollout_id": "opencode-smoke-a2"}}
+    )
+    session_id = (await agent.seed_agent_session(request, seed())).agent_session_id
+
+    assert (await agent.stop_rollout(seed().episode_id.capture_key, stop)).stopped is True
+    response = await agent.responses(request, NeMoGymResponseCreateParamsNonStreaming(input="task"))
+
+    assert (response.status, response.output, response.error) == (status, [], None)
+    assert json.loads(response.metadata["ng_rollout_stop"]) == marker
+    assert agent._session_records[session_id].state.session.expired_before_launch
+    closed = await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
+    [invocation] = [record for record in closed.agent_observations.records if record.kind == "agent_invocation"]
+    assert invocation.status == status
+    # Nothing was there to capture, which is no capture failure.
+    assert {gap.code for gap in closed.agent_observations.gaps}.isdisjoint(
+        {"observation_capture_failed", "runtime_info_unavailable", "worker_exit_code_unavailable"}
+    )
+
+
+async def test_a_rollout_stop_before_opencode_saved_a_conversation_answers_with_no_output(setup):
+    agent, sandbox = setup
+    sandbox.blocked = True
+    expire_on_marker(sandbox)
+    request, session_id, task = await activate(agent, sandbox)
+    stop = RolloutStopRequest(reason="task_ended", completed=True)
+
+    # OpenCode had made its session database, with no conversation in it yet.
+    with patch(
+        "responses_api_agents.opencode_agent.sandbox.snapshot",
+        side_effect=NoRootSessionError("Expected one OpenCode root session, found 0"),
+    ):
+        assert (await agent.stop_rollout(seed().episode_id.capture_key, stop)).stopped is True
+        response = await asyncio.wait_for(task, 10)
+
+    assert (response.status, response.output, response.error) == ("completed", [], None)
+    closed = await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
+    assert "observation_capture_failed" not in {gap.code for gap in closed.agent_observations.gaps}
+
+
+@pytest.mark.parametrize("failing", ["opencode.db", "opencode.db-wal"], ids=["database", "write-ahead-log"])
+async def test_a_rollout_stop_fails_a_run_whose_saved_conversation_cannot_be_copied(setup, tmp_path, failing):
+    agent, sandbox = setup
+    sandbox.blocked = True
+    capture_observations(sandbox, tmp_path)
+    expire_on_marker(sandbox)
+    # OpenCode saved its conversation, its latest messages still in the write-ahead log.
+    list_store(sandbox, "opencode.db", "opencode.db-wal")
+    download = sandbox.download
+
+    async def copy(source, destination):
+        if source.endswith(f"/{failing}"):
+            raise ConnectionError("502 Bad Gateway")
+        if source.endswith("/opencode.db-wal"):
+            Path(destination).write_bytes(b"")
+        else:
+            await download(source, destination)
+
+    sandbox.download = copy
+    request, session_id, task = await activate(agent, sandbox)
+    stop = RolloutStopRequest(reason="task_ended", completed=True)
+
+    assert (await agent.stop_rollout(seed().episode_id.capture_key, stop)).stopped is True
+    # A capture failure, not an empty run answered as completed: the store it could not copy holds the conversation.
+    with pytest.raises(RuntimeError, match=r"could not copy opencode\.db, opencode\.db-wal: ConnectionError"):
+        await asyncio.wait_for(task, 10)
+    closed = await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
+    assert "observation_capture_failed" in {gap.code for gap in closed.agent_observations.gaps}
 
 
 async def test_close_reports_the_cancel_on_the_sandbox_and_running_tools(setup, tmp_path):
@@ -1024,7 +1350,7 @@ def test_cleanup_receipt_is_required():
 def test_instructions_and_text_parts_reach_opencode(setup, mode):
     agent, sandbox = setup
     agent.config.system_prompt_mode = mode
-    agent.config.opencode_config = {"tools": {"*": False}, "permission": {"bash": "deny"}}
+    agent.config.opencode_config = {"tools": {"*": False}, "permission": {"bash": "deny"}, "snapshot": False}
     with TestClient(agent.setup_webserver()) as client:
         client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).raise_for_status()
         result = client.post(
@@ -1042,6 +1368,7 @@ def test_instructions_and_text_parts_reach_opencode(setup, mode):
         config = json.loads(payload["env"]["OPENCODE_CONFIG_CONTENT"])
         assert config["tools"] == {"*": False}
         assert config["permission"] == {"bash": "deny"}
+        assert config["snapshot"] is False
         if mode == "replace":
             assert payload["command"][payload["command"].index("--agent") + 1] == "build"
             assert config["agent"]["build"]["prompt"] == "outer\n\nsystem"
@@ -1073,6 +1400,19 @@ def test_compaction_and_build_steps_reach_opencode(setup, mode):
         assert config["agent"] == {"build": {"steps": 8}}
     # The session's prompt stays out of the configuration that later sessions copy.
     assert agent.config.opencode_config == {"compaction": {"auto": False}, "agent": {"build": {"steps": 8}}}
+
+
+def test_compaction_reserved_reaches_opencode(setup):
+    """OpenCode then compacts after a call of 32000 - 8000 tokens, instead of 32000 - min(20000, 4096)."""
+    agent, sandbox = setup
+    agent.config.opencode_config = {"compaction": {"auto": True, "reserved": 8000}}
+    with TestClient(agent.setup_webserver()) as client:
+        client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).raise_for_status()
+        result = client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "task"})
+        assert result.status_code == 200, result.text
+        config = json.loads(sandbox.params()["env"]["OPENCODE_CONFIG_CONTENT"])
+    assert config["compaction"] == {"auto": True, "reserved": 8000}
+    assert config["provider"]["nemo_gym"]["models"]["dummy_model"]["limit"]["input"] == 32000
 
 
 _ANALYST = {
@@ -1189,13 +1529,92 @@ def test_step_limit_counts_compaction_passes_and_keeps_the_prompt(messages, pass
     assert not reached_step_limit({"messages": messages}, passes + 1)
 
 
+def compacted_events() -> str:
+    """events() with an automatic compaction before the final answer, in the message shapes OpenCode 1.17.11 saves.
+    Every message's info is also in usage_messages, as in the export opencode_agent writes, which usage counts from."""
+    prompt, answer = json.loads(events())["messages"]
+    summary = {
+        "info": {
+            "role": "assistant",
+            "summary": True,
+            "mode": "compaction",
+            "agent": "compaction",
+            "finish": "stop",
+            "tokens": {"input": 100, "output": 20, "reasoning": 5, "cache": {"read": 7, "write": 0}},
+        },
+        "parts": [{"type": "text", "text": "Summary of the work so far"}],
+    }
+    messages = [prompt, _compaction(), summary, _CONTINUE, answer]
+    return json.dumps({"messages": messages, "usage_messages": [message["info"] for message in messages]})
+
+
+@pytest.mark.parametrize("exclude", [False, True])
+def test_exclude_compaction_summaries_leaves_them_out_of_the_output(setup, exclude):
+    agent, sandbox = setup
+    agent.config.exclude_compaction_summaries = exclude
+    sandbox.events = compacted_events()
+    with TestClient(agent.setup_webserver()) as client:
+        client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).raise_for_status()
+        result = client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "task"})
+    assert result.status_code == 200, result.text
+    output = [
+        (item["type"], item["content"][0]["text"] if item["type"] == "message" else None)
+        for item in result.json()["output"]
+    ]
+    answer = [("reasoning", None), ("function_call", None), ("function_call_output", None), ("message", "Fixed")]
+    assert output == (answer if exclude else [("message", "Summary of the work so far"), *answer])
+    # Either way, usage counts the summary call (107 input, 25 output tokens) and the answer's (13, 3).
+    usage = result.json()["usage"]
+    assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (120, 28, 148)
+    assert usage["input_tokens_details"]["cached_tokens"] == 7 + 3
+    assert usage["output_tokens_details"]["reasoning_tokens"] == 5 + 1
+
+
+@pytest.mark.parametrize("marker", [{"summary": True}, {"agent": "compaction"}])
+def test_either_marker_identifies_a_compaction_summary(setup, marker):
+    """OpenCode 1.17.11 sets both markers on a summary; either one alone still identifies it."""
+    from nemo_gym.trajectory import AgentObservationBundle
+
+    agent, _ = setup
+    agent.config.exclude_compaction_summaries = True
+    export = {
+        "messages": [
+            {"info": {"role": "assistant", **marker}, "parts": [{"type": "text", "text": "Summary"}]},
+            {"info": {"role": "assistant", "agent": "build"}, "parts": [{"type": "text", "text": "Answer"}]},
+        ]
+    }
+    output = agent._session_output(export, AgentObservationBundle(source="opencode"))
+    assert [item.content[0].text for item in output] == ["Answer"]
+
+
 @pytest.mark.parametrize(
     ("opencode_config", "detail"),
     [
         ({"provider": {"other": {}}}, "unsupported: ['provider']"),
-        ({"compaction": {"auto": False, "prune": True}}, "compaction supports only auto"),
+        ({"compaction": {"auto": False, "prune": True}}, "compaction supports only auto and reserved"),
+        ({"compaction": {"reserved": 8000, "prune": False}}, "compaction supports only auto and reserved"),
         ({"compaction": {"auto": "false"}}, "compaction.auto must be true or false"),
-        ({"compaction": None}, "compaction supports only auto"),
+        ({"compaction": None}, "compaction supports only auto and reserved"),
+        ({"compaction": {"reserved": 0}}, "compaction.reserved must be a positive integer"),
+        ({"compaction": {"reserved": -8000}}, "compaction.reserved must be a positive integer"),
+        ({"compaction": {"reserved": 8000.5}}, "compaction.reserved must be a positive integer"),
+        ({"compaction": {"reserved": "8000"}}, "compaction.reserved must be a positive integer"),
+        ({"compaction": {"reserved": True}}, "compaction.reserved must be a positive integer"),
+        ({"compaction": {"buffer": 0}}, "compaction.buffer must be a positive integer"),
+        ({"compaction": {"buffer": True}}, "compaction.buffer must be a positive integer"),
+        # The whole context window (32000 here) or more: OpenCode would compact after every call.
+        ({"compaction": {"reserved": 32000}}, "compaction.reserved must be below context_window"),
+        ({"compaction": {"reserved": 40000}}, "compaction.reserved must be below context_window"),
+        # OpenCode 2's name for the buffer, which OpenCode 1.17.11 does not read: the error says what to set instead.
+        # The config refuses it when it loads; the seed refuses it again in a config changed after that, as here.
+        (
+            {"compaction": {"buffer": 8000}},
+            "remove compaction.buffer and set compaction.reserved (OpenCode 1's name for the buffer)",
+        ),
+        (
+            {"compaction": {"reserved": 8000, "buffer": 8000}},
+            "remove compaction.buffer and set compaction.reserved (OpenCode 1's name for the buffer)",
+        ),
         ({"agent": {"plan": {"steps": 4}}}, "agent.plan is not a subagent name"),
         ({"agent": {"build": {"prompt": "other"}}}, "agent.build supports only steps"),
         ({"agent": {"build": {"steps": 0}}}, "agent.build.steps must be a positive integer"),
@@ -1219,6 +1638,45 @@ def test_seed_rejects_opencode_config_outside_the_session_allowlist(setup, openc
     assert response.status_code == 422
     assert detail in response.json()["detail"]
     sandbox.exec.assert_not_awaited()
+
+
+@pytest.mark.parametrize("name", ["reserved", "buffer"])
+def test_the_allowlist_takes_either_versions_name_for_the_compaction_buffer(name):
+    """The allowlist does not know the OpenCode version, so a preset can be checked without an agent; the config, when
+    it loads, and the seed then refuse the name its version does not use."""
+    assert _session_opencode_config_error({"compaction": {"auto": True, name: 8000}}) is None
+
+
+@pytest.mark.parametrize(
+    ("opencode_version", "other", "detail"),
+    [
+        (
+            OPENCODE_V2_VERSION,
+            "reserved",
+            "remove compaction.reserved and set compaction.buffer (OpenCode 2's name for the buffer)",
+        ),
+        (
+            OPENCODE_VERSION,
+            "buffer",
+            "remove compaction.buffer and set compaction.reserved (OpenCode 1's name for the buffer)",
+        ),
+    ],
+)
+def test_the_config_refuses_the_other_versions_compaction_buffer_name_when_it_loads(
+    setup, opencode_version, other, detail
+):
+    """A config that every seed would refuse stops the agent server before it starts, and a local run, which has no
+    seed, never hands OpenCode the other version's name."""
+    agent, _ = setup
+    settings = agent.config.model_dump() | {"opencode_version": opencode_version}
+    with pytest.raises(ValidationError) as refused:
+        OpenCodeAgentConfig(**(settings | {"opencode_config": {"compaction": {"auto": True, other: 8000}}}))
+    assert f"opencode_version {opencode_version} is OpenCode" in str(refused.value)
+    assert detail in str(refused.value)
+    # The version's own name loads.
+    own = "buffer" if other == "reserved" else "reserved"
+    config = OpenCodeAgentConfig(**(settings | {"opencode_config": {"compaction": {"auto": True, own: 8000}}}))
+    assert config.opencode_config == {"compaction": {"auto": True, own: 8000}}
 
 
 def test_token_capture_routes_every_opencode_model_call_to_the_rollout(setup):
@@ -1319,7 +1777,7 @@ async def test_close_retry_window_starts_after_cleanup(setup, monkeypatch):
     request = Request({"type": "http", "session": {}})
     session_id = (await agent.seed_agent_session(request, seed())).agent_session_id
 
-    async def disconnect():
+    async def disconnect(**_):
         clock[0] = 200.0
 
     sandbox.disconnect.side_effect = disconnect
@@ -1336,7 +1794,7 @@ async def test_concurrent_closes_share_the_saved_reply(setup):
     session_id = (await agent.seed_agent_session(request, seed())).agent_session_id
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def disconnect():
+    async def disconnect(**_):
         entered.set()
         await release.wait()
 
@@ -1484,6 +1942,68 @@ def test_optional_reported_usage_stays_unknown_across_root_and_subagent_calls(un
         )
 
 
+@pytest.mark.parametrize(
+    ("step", "stopped"),
+    [
+        ({"finish": "tool-calls", "time": {"created": 1, "completed": 2}}, False),
+        # Process killed while the step's tools were running: OpenCode never reached step-finish or cleanup.
+        ({"time": {"created": 1}}, True),
+        # Stopped and cleaned up: the message has time.completed and a MessageAbortedError, but no finish.
+        ({"time": {"created": 1, "completed": 2}, "error": {"name": "MessageAbortedError"}}, True),
+        # A failed model call has no usage to store, so its zero counters count as measured.
+        ({"time": {"created": 1, "completed": 2}, "error": {"name": "APIError"}}, False),
+        # In an export without step fields, the counters are included in the usage sum.
+        ({}, False),
+    ],
+)
+def test_a_step_stopped_before_step_finish_leaves_the_usage_unknown(step, stopped):
+    infos = [
+        {
+            "role": "assistant",
+            "finish": "stop",
+            "time": {"created": 0, "completed": 1},
+            "tokens": {"input": 10, "output": 3, "reasoning": 2, "cache": {"read": 4, "write": 1}},
+        },
+        {"role": "assistant", "tokens": {"input": 7, "output": 5, "reasoning": 1, "cache": {"read": 2}}, **step},
+    ]
+    usage = OpenCodeAgent._session_usage({"usage_messages": infos})
+    if stopped:
+        assert usage is None
+    else:
+        assert (usage.input_tokens, usage.output_tokens) == (24, 11)
+    assert [OpenCodeAgent._stopped_before_usage(info) for info in infos] == [False, stopped]
+
+
+def test_session_http_reports_a_stopped_step_as_usage_unavailable(setup, tmp_path):
+    agent, sandbox = setup
+    export = json.loads(sandbox.events)
+    # The agent timeout, for example, stopped a subagent's step while its tool was running, so the step's message
+    # kept OpenCode's placeholder zeros. Usage messages include subagent sessions as well and have no IDs of their own.
+    stopped = {
+        "role": "assistant",
+        "time": {"created": 101},
+        "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+    }
+    export["usage_messages"] = [message["info"] for message in export["messages"]] + [stopped]
+    export["activation_message_ids"] = ["msg_user", "msg_answer", "msg_stopped"]
+    sandbox.events = json.dumps(export)
+    capture_observations(sandbox, tmp_path)
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        created.raise_for_status()
+        activated = client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "task"})
+        activated.raise_for_status()
+        response = activated.json()
+        closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
+        closed.raise_for_status()
+    assert response["status"] == "completed"
+    assert response["usage"] is None
+    gaps = closed.json()["agent_observations"]["gaps"]
+    assert [gap["detail"] for gap in gaps if gap["code"] == "model_call_usage_unavailable"] == [
+        "msg_stopped: step stopped before OpenCode stored its usage"
+    ]
+
+
 @pytest.mark.parametrize("cache,reasoning", [(0, 0), (4, 0), (0, 2), (4, 2)])
 def test_session_http_usage_gaps_follow_persisted_optional_counter_availability(setup, tmp_path, cache, reasoning):
     agent, sandbox = setup
@@ -1541,6 +2061,17 @@ def test_invalid_seed_never_connects(setup, option):
     sandbox.exec.assert_not_awaited()
 
 
+@pytest.mark.parametrize("value", ["false", 0, None, {}])
+def test_invalid_snapshot_setting_is_rejected_before_connecting(setup, value):
+    agent, sandbox = setup
+    agent.config.opencode_config = {"snapshot": value}
+    with TestClient(agent.setup_webserver()) as client:
+        reply = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        assert reply.status_code == 422
+        assert "snapshot must be a boolean" in reply.json()["detail"]
+    sandbox.exec.assert_not_awaited()
+
+
 def test_several_workers_seed_sessions(setup):
     """Session routing sends a session's later requests to the worker that seeded it."""
     agent, sandbox = setup
@@ -1580,15 +2111,17 @@ def test_task_repository_project_config_follows_the_session_setting(setup, proje
     assert "OPENCODE_CONFIG_CONTENT" in payload["env"]
 
 
-@pytest.mark.parametrize("kind", ["error", "timeout", "length"])
+@pytest.mark.parametrize("kind", ["error", "timeout", "length", "timeout_after_length"])
 def test_partial_output_survives_model_failure_and_timeout(setup, kind, tmp_path):
     agent, sandbox = setup
     export = json.loads(sandbox.events)
     if kind == "error":
         export["messages"][-1]["info"]["error"] = {"message": "model rejected request"}
-    elif kind == "timeout":
+    elif kind.startswith("timeout"):
         sandbox.result["timed_out"] = True
         sandbox.result["return_code"] = -9
+        if kind == "timeout_after_length":
+            export["messages"][-1]["info"]["finish"] = "length"
     else:
         export["messages"][-1]["info"]["finish"] = "length"
     sandbox.events = json.dumps(export)
@@ -1602,18 +2135,46 @@ def test_partial_output_survives_model_failure_and_timeout(setup, kind, tmp_path
             assert "model rejected request" in result.json()["detail"]
         else:
             assert result.json()["status"] == "incomplete"
+            # The Responses API has a reason for the output-token limit and none for a time limit, and a time limit
+            # takes precedence over a last reply that ended at the output-token limit.
+            assert result.json()["incomplete_details"] == (
+                {"reason": "max_output_tokens"} if kind == "length" else None
+            )
             assert result.json()["output"][-1]["content"][0]["text"] == "Fixed"
+            # An incomplete reply names the limit that ended it.
+            assert json.loads(result.json()["metadata"]["ng_agent_outcome"]) == {
+                "failure_kind": "model_output_limit" if kind == "length" else "agent_timeout"
+            }
         closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
         assert closed.status_code == 200
         invocation = next(
             record for record in closed.json()["agent_observations"]["records"] if record["kind"] == "agent_invocation"
         )
         assert invocation["status"] == ("failed" if kind == "error" else "incomplete")
+        assert invocation.get("error_type") == {"error": "server_error", "length": None}.get(kind, "timeout")
         assert invocation["conversation"][-1]["content"][0]["text"] == "Fixed"
         retry = client.post("/v1/agent_sessions/close", json=close_body(session_id))
         assert retry.json() == closed.json()
         assert client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "task"}).status_code == 409
     sandbox.disconnect.assert_awaited_once()
+
+
+def test_an_expired_checkpoint_pause_is_incomplete_without_an_agent_timeout(setup, tmp_path):
+    """The supervisor ends a run whose checkpoint pause expired as at its time limit (``timed_out`` and
+    ``pause_expired``), but the run did not spend its time budget: the reply names no limit."""
+    agent, sandbox = setup
+    sandbox.result["timed_out"] = True
+    sandbox.result["pause_expired"] = True
+    sandbox.result["return_code"] = -9
+    capture_observations(sandbox, tmp_path)
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        result = client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "task"})
+        assert result.json()["status"] == "incomplete"
+        assert result.json()["output"][-1]["content"][0]["text"] == "Fixed"
+        assert "ng_agent_outcome" not in (result.json()["metadata"] or {})
+        closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
+        assert closed.status_code == 200
 
 
 @pytest.mark.parametrize("case", ["initial", "later", "partial", "auxiliary", "usage", "unknown-usage"])
@@ -1742,18 +2303,18 @@ def test_model_error_does_not_hide_independent_execution_failures(setup, tmp_pat
 
 
 @pytest.mark.parametrize(
-    ("finish", "expected"),
+    ("finish", "expected", "reason"),
     [
-        ("stop", "completed"),
-        ("length", "incomplete"),
-        ("content-filter", "incomplete"),
-        ("tool-calls", "incomplete"),
-        ("error", "failed"),
-        ("unknown", "failed"),
-        (None, "failed"),
+        ("stop", "completed", None),
+        ("length", "incomplete", "max_output_tokens"),
+        ("content-filter", "incomplete", "content_filter"),
+        ("tool-calls", "incomplete", None),
+        ("error", "failed", None),
+        ("unknown", "failed", None),
+        (None, "failed", None),
     ],
 )
-def test_completed_model_turn_is_not_always_terminal(setup, tmp_path, finish, expected):
+def test_completed_model_turn_is_not_always_terminal(setup, tmp_path, finish, expected, reason):
     agent, sandbox = setup
     export = json.loads(sandbox.events)
     export["messages"][-1]["info"]["finish"] = finish
@@ -1768,7 +2329,13 @@ def test_completed_model_turn_is_not_always_terminal(setup, tmp_path, finish, ex
         else:
             assert result.status_code == 200
             assert result.json()["status"] == expected
+            assert result.json()["incomplete_details"] == (None if reason is None else {"reason": reason})
             assert result.json()["output"][-1]["content"][0]["text"] == "Fixed"
+            # Only the reply that stopped at its output-token limit names a limit on the incomplete response.
+            outcome = result.json()["metadata"].get("ng_agent_outcome")
+            assert (json.loads(outcome) if outcome else None) == (
+                {"failure_kind": "model_output_limit"} if finish == "length" else None
+            )
         closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
         assert closed.status_code == 200
         invocation = next(
@@ -1800,6 +2367,7 @@ def test_timeout_preserves_completed_children_and_marks_unfinished_children(setu
         created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
         result = client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "task"})
         assert result.json()["status"] == "incomplete"
+        assert json.loads(result.json()["metadata"]["ng_agent_outcome"]) == {"failure_kind": "agent_timeout"}
         closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
         invocations = {
             record["invocation_id"]: record["status"]
@@ -1858,7 +2426,7 @@ def test_malformed_later_artifact_keeps_partial_output(setup):
         "/tmp/",
         "/tmp/../tmp/task",
         "/tmp/nemo-gym-opencode-sessions",
-        "/tmp/nemo-gym-opencode-runtime-1.17.11/repo",
+        f"/tmp/nemo-gym-opencode-runtime-{OPENCODE_VERSION}/repo",
     ],
 )
 async def test_adapter_workdir_overlap_is_rejected_before_connection(setup, workdir):
@@ -1928,7 +2496,8 @@ async def test_caller_assigned_seed_is_serialized_and_binds_all_inputs(setup):
         agent.seed_agent_session(first_request, body), agent.seed_agent_session(retry_request, body)
     )
     assert first.agent_session_id == retry.agent_session_id == body.agent_session_id
-    assert sandbox.exec.await_count == 2
+    # One seed ran: the bootstrap, the rg probe and the runtime installer.
+    assert sandbox.exec.await_count == 3
     changed = body.model_copy(deep=True)
     changed.sandbox_access.workdir = "/different"
     with pytest.raises(HTTPException, match="another seed request"):
@@ -2192,6 +2761,41 @@ def test_network_access_with_borrowed_sandbox_is_rejected_before_connecting(setu
         factory.connect.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    ("env", "rejected"),
+    [
+        ({"HOME": "/task-home", "OPENAI_BASE_URL": "http://model.invalid"}, ["OPENAI_BASE_URL"]),
+        ({"OPENCODE_CONFIG_DIR": "/config-dir-value"}, ["OPENCODE_CONFIG_DIR"]),
+        ({"NEMO_GYM_SUPERVISOR": "supervisor-value"}, ["NEMO_GYM_SUPERVISOR"]),
+        ({"HOME": "/task-home", "NOT A NAME": "task-value"}, ["NOT A NAME"]),
+        ({"TASK_TOKEN": "secret\0token"}, ["TASK_TOKEN"]),
+    ],
+    ids=["allowed_and_reserved", "opencode", "nemo_gym", "invalid_name", "nul_value"],
+)
+def test_sandbox_access_env_that_opencode_cannot_take_is_rejected_before_connecting(setup, env, rejected):
+    agent, sandbox = setup
+    request = seed()
+    request.sandbox_access.env = env
+    module = "responses_api_agents.opencode_agent.app"
+    with (
+        patch(f"{module}.create_provider") as create_provider,
+        patch(f"{module}.AsyncSandbox") as factory,
+        TestClient(agent.setup_webserver()) as client,
+    ):
+        factory.connect = AsyncMock(return_value=sandbox)
+        refused = client.post("/v1/agent_sessions", json=request.model_dump(mode="json"))
+    # An input another attempt cannot fix: HTTP 422 fails the episode once instead of a retried 500 at activation.
+    assert refused.status_code == 422, refused.text
+    # The refusal names only the rejected entries, and no part of a value.
+    detail = refused.json()["detail"]
+    assert detail.endswith(f": {rejected}")
+    assert not any(part in detail for value in env.values() for part in value.split("\0"))
+    create_provider.assert_not_called()
+    factory.connect.assert_not_awaited()
+    sandbox.exec.assert_not_awaited()
+    assert request.agent_session_id not in agent._session_records
+
+
 def test_network_access_and_explicit_policy_conflict_is_a_terminal_seed_refusal(setup):
     agent, sandbox = setup
     agent.config.sandbox_provider = "agent-provider"
@@ -2371,7 +2975,7 @@ async def test_close_keeps_captured_events_after_sandbox_release(setup, tmp_path
         await asyncio.wait_for(sandbox.started.wait(), 2)
         assert f"{directory}/process_supervisor.sh" in sandbox.files
 
-        async def release():
+        async def release(**_: object):
             assert state.session.cleanup["cleanup_confirmed"] is True
             assert state.session.artifacts is not None
             sandbox.files.clear()
@@ -2579,6 +3183,13 @@ def test_provider_report_does_not_hide_other_execution_outcomes(change):
     assert not OpenCodeAgent._reported_model_error(native, cleanup)
 
 
+def test_only_context_overflow_is_reported_on_exit_zero():
+    cleanup = {"return_code": 0, "timed_out": False, "error": None}
+    overflow = {"error": {"name": "ContextOverflowError"}, "finish": "error", "time": {"completed": 1}}
+    assert OpenCodeAgent._reported_model_error(overflow, cleanup)
+    assert not OpenCodeAgent._reported_model_error({"error": {"name": "APIError"}, "time": {"completed": 1}}, cleanup)
+
+
 @pytest.mark.parametrize(
     "message, code",
     [
@@ -2620,8 +3231,12 @@ def test_statusless_error_without_native_retry_flag_remains_unknown(setup, retry
     assert outcome.failure_kind == "unknown"
 
 
+# OpenCode 1.15.x exits 0 when compaction itself overflows; 1.17.x exits 1.
+@pytest.mark.parametrize("return_code", [0, 1])
 @pytest.mark.parametrize("cleanup_error", [None, "cleanup failed"])
-async def test_context_limit_preserves_partial_work_without_hiding_cleanup_failure(setup, tmp_path, cleanup_error):
+async def test_context_limit_preserves_partial_work_without_hiding_cleanup_failure(
+    setup, tmp_path, cleanup_error, return_code
+):
     from nemo_gym.agents import OutcomeAction, agent_outcome_policy
 
     agent, sandbox = setup
@@ -2633,7 +3248,7 @@ async def test_context_limit_preserves_partial_work_without_hiding_cleanup_failu
         "data": {"message": "context is too large", "responseBody": "provider detail"},
     }
     sandbox.events = json.dumps(export)
-    sandbox.result.update(return_code=1, error=cleanup_error)
+    sandbox.result.update(return_code=return_code, error=cleanup_error)
     capture_observations(sandbox, tmp_path)
     request, session_id, task = await activate(agent, sandbox)
     if cleanup_error:
@@ -2642,10 +3257,13 @@ async def test_context_limit_preserves_partial_work_without_hiding_cleanup_failu
     else:
         response = await task
         assert response.status == "incomplete"
+        # A context overflow has no reason in the Responses API: the root invocation names it below.
+        assert response.incomplete_details is None
         assert response.error is None
         assert response.output
         assert response.usage.total_tokens > 0
         assert agent.classify_outcome(assistant).failure_kind == "model_context_limit"
+        assert json.loads(response.metadata["ng_agent_outcome"]) == {"failure_kind": "model_context_limit"}
         assert agent_outcome_policy(response) == OutcomeAction.VERIFY
     closed = await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
     root = next(r for r in closed.agent_observations.records if r.kind == "agent_invocation")
@@ -2691,3 +3309,263 @@ def test_explicit_native_model_and_runtime_paths_are_passed_to_the_harness(setup
         assert config["provider"]["nemo_gym"]["models"]["gpt-5.5"]["reasoning"] is True
         # The runner puts the preinstalled runtime first and keeps the image PATH after it.
         assert params["setup"].endswith("PATH=/runtime/bin:$PATH\n")
+
+
+def test_a_seed_retries_setup_commands_a_new_sandbox_failed_to_run(setup):
+    """A new sandbox can refuse its first commands (a gateway 502); the seed's idempotent setup is run again."""
+    agent, sandbox = setup
+    original = sandbox.run_exec
+    failed = []
+
+    async def flaky(command, **kwargs):
+        step = next(
+            (name for name in ("install_opencode_runtime.sh", "OpenCode task workdir") if name in command), None
+        )
+        if step is not None and step not in failed:
+            failed.append(step)
+            raise ConnectionError("502: The sandbox could not be reached")
+        return await original(command, **kwargs)
+
+    sandbox.exec.side_effect = flaky
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        assert created.status_code == 200, created.text
+        client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
+    assert failed == ["OpenCode task workdir", "install_opencode_runtime.sh"]
+
+
+def test_a_failed_launch_that_saved_nothing_is_reported_in_one_line(setup, caplog):
+    agent, sandbox = setup
+    sandbox.result["return_code"] = 1
+    original = sandbox.run_exec
+
+    async def no_database(command, **kwargs):
+        if "opencode.db-wal" in command:
+            return SimpleNamespace(return_code=0, stdout="", stderr="", error_type=None)
+        return await original(command, **kwargs)
+
+    sandbox.exec.side_effect = no_database
+    with TestClient(agent.setup_webserver(), raise_server_exceptions=False) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        assert created.status_code == 200, created.text
+        client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "Fix the code"})
+        client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
+    captured = [r for r in caplog.records if "captured nothing" in r.getMessage()]
+    assert captured and captured[0].levelname == "WARNING" and captured[0].exc_info is None
+    assert "exit 1" in captured[0].getMessage()
+    assert not [r for r in caplog.records if "artifact capture failed" in r.getMessage()]
+
+
+def test_a_database_without_a_root_session_raises_the_typed_error(tmp_path: Path) -> None:
+    from responses_api_agents.opencode_agent.snapshot import NoRootSessionError, snapshot
+
+    database = tmp_path / "opencode.db"
+    with sqlite3.connect(database) as connection:
+        connection.execute("create table session (id text, parent_id text, time_created integer)")
+    with pytest.raises(NoRootSessionError, match="found 0"):
+        snapshot(database, tmp_path, harness_session_id=None, previous_message_ids=())
+
+
+@pytest.mark.parametrize("version", [OPENCODE_VERSION, OPENCODE_V2_VERSION])
+async def test_model_sidecar_routes_session_and_stops_before_disconnect(setup, monkeypatch, version):
+    agent, sandbox = setup
+    agent.config.model_server.name = "policy_model"
+    agent.config.opencode_version = version
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="example/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+    )
+    order = []
+    sandbox.disconnect.side_effect = lambda **kwargs: order.append("disconnect")
+    sidecar = SimpleNamespace(
+        base_url="http://gym-model:19001/ng-rollout/opencode-smoke.attempt-2/v1",
+        local_url=lambda url: sidecar.base_url,
+        shutdown=AsyncMock(side_effect=lambda: order.append("shutdown")),
+        shutdown_budget_s=0,
+    )
+    bootstrap = AsyncMock(return_value=sidecar)
+    module = "responses_api_agents.opencode_agent.app"
+    monkeypatch.setattr(f"{module}.start_model_sidecar", bootstrap)
+    monkeypatch.setattr(
+        OpenCodeAgent,
+        "resolve_model_base_url",
+        MagicMock(return_value="http://host.invalid/ng-rollout/episode/v1"),
+    )
+    state = await agent._seed_agent_session_state(seed())
+    assert bootstrap.await_args.args == (sandbox, {}, agent.config.model_sidecar)
+    assert bootstrap.await_args.kwargs == {
+        "rollout_id": state.request.episode_id.capture_key,
+        "on_launch": state.session.hold_model_sidecar,
+    }
+    payload = agent._launch_payload(state, NeMoGymResponseCreateParamsNonStreaming(input=[]), prompt="fix", system="")
+    config = json.loads(payload["env"]["OPENCODE_CONFIG_CONTENT"])
+    options = (
+        config["providers"]["nemo_gym"]["settings"]
+        if version == OPENCODE_V2_VERSION
+        else config["provider"]["nemo_gym"]["options"]
+    )
+    assert options["baseURL"] == sidecar.base_url
+    await asyncio.gather(state.close(30), state.close(30))
+    assert order == ["shutdown", "disconnect"]
+    sandbox.stop.assert_not_awaited()
+
+
+async def test_model_sidecar_failed_seed_releases_borrowed_sandbox(setup, monkeypatch):
+    agent, sandbox = setup
+    agent.config.model_server.name = "policy_model"
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="example/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+    )
+    bootstrap = AsyncMock(side_effect=ModelSidecarError("listener failed"))
+    monkeypatch.setattr("responses_api_agents.opencode_agent.app.start_model_sidecar", bootstrap)
+    with pytest.raises(ModelSidecarError, match="listener failed"):
+        await agent._seed_agent_session_state(seed())
+    sandbox.disconnect.assert_awaited_once()
+    sandbox.stop.assert_not_awaited()
+    sandbox.launch.assert_not_awaited()
+
+
+async def test_model_sidecar_requires_borrowed_sandbox(setup):
+    agent, sandbox = setup
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="example/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+    )
+    with pytest.raises(AgentSeedRejectedError, match="borrowed task sandbox"):
+        await agent._seed_agent_session_state(seed().model_copy(update={"sandbox_access": None}))
+    sandbox.exec.assert_not_awaited()
+
+
+@pytest.mark.parametrize("model", [None, {"type": "responses_api_models", "name": "other"}])
+def test_model_sidecar_requires_policy_model(model):
+    with pytest.raises(ValidationError, match="policy_model"):
+        OpenCodeAgentConfig(
+            name="opencode",
+            host="localhost",
+            port=8001,
+            entrypoint="app.py",
+            num_workers=1,
+            model_server=model,
+            model_sidecar={"image": "example/gym:sidecar", "upstream_base_url": "https://inference.invalid/v1"},
+        )
+
+
+async def test_model_sidecar_uses_episode_restart_at_checkpoints(setup, monkeypatch):
+    agent, sandbox = setup
+    agent.config.model_server.name = "policy_model"
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="example/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+    )
+    agent._checkpoint_participant = AgentSessionParticipant(agent)
+    sidecar = SimpleNamespace(base_url="http://gym-model:19001/v1", shutdown=AsyncMock(), shutdown_budget_s=0)
+    monkeypatch.setattr("responses_api_agents.opencode_agent.app.start_model_sidecar", AsyncMock(return_value=sidecar))
+    request = seed()
+    response = Response()
+    await agent.seed_agent_session(Request({"type": "http", "session": {}}), request, response)
+    assert response.headers[CHECKPOINT_RESTART_HEADER] == "1"
+    state = agent._require_agent_session(request.agent_session_id)
+    assert not state.checkpointed
+    await state.close(30)
+    sidecar.shutdown.assert_awaited_once()
+    sandbox.disconnect.assert_awaited_once()
+
+
+async def test_model_sidecar_rejects_unseeded_local_calls(setup):
+    agent, sandbox = setup
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="example/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+    )
+    with pytest.raises(AgentSeedRejectedError, match="borrowed task sandbox session"):
+        await agent.responses(
+            Request({"type": "http", "session": {}}), NeMoGymResponseCreateParamsNonStreaming(input=[])
+        )
+    sandbox.exec.assert_not_awaited()
+
+
+@pytest.mark.parametrize("skip_capture", [False, True])
+async def test_sidecar_rejects_training_token_capture_before_seed(setup, skip_capture):
+    agent, sandbox = setup
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="example/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+    )
+    from nemo_gym.core import skip_token_capture_context
+
+    agent.server_client.global_config_dict = {"token_id_capture": {"enabled": True, "all_agents": True}}
+    with skip_token_capture_context(skip_capture):
+        with pytest.raises(AgentSeedRejectedError, match="cannot export training-token capture"):
+            await agent._seed_agent_session_state(seed())
+
+
+async def test_failed_sidecar_shutdown_is_reported_with_its_type_and_keeps_the_outcome(setup, monkeypatch):
+    agent, sandbox = setup
+    agent.config.model_server.name = "policy_model"
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="example/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+    )
+    sidecar = ModelSidecar(
+        "http://gym-model:19001",
+        19000,
+        "rollout",
+        AsyncMock(side_effect=ModelSidecarError("Model sidecar shutdown failed (1)")),
+    )
+    monkeypatch.setattr("responses_api_agents.opencode_agent.app.start_model_sidecar", AsyncMock(return_value=sidecar))
+    state = await agent._seed_agent_session_state(seed())
+
+    response = await agent._close_agent_session_state(state)
+
+    # The harness ended cleanly, so the lost stop is an observation gap and cleanup stays confirmed.
+    assert response.cleanup_confirmed is True
+    gap = state.session.model_sidecar_gap()
+    assert gap.detail == "ModelSidecarError: Model sidecar shutdown failed (1)"
+    assert [g.code for g in response.agent_observations.gaps].count("model_sidecar_shutdown_failed") == 1
+    assert sidecar._stop.await_count == 1
+    sandbox.disconnect.assert_awaited_once()
+
+
+class UnreadyModelSidecar:
+    """A model sidecar whose server never reports ready, and whose stop request arrives or is lost."""
+
+    def __init__(self, *, delivered: bool) -> None:
+        self.delivered = delivered
+        self.stop_requests = 0
+        self.stopped = asyncio.Event()
+
+    def url(self, port: int) -> str:
+        return f"http://gym-model:{port}"
+
+    async def upload(self, local_path, remote_path) -> None:
+        pass
+
+    async def exec(self, *argv: str, timeout_s: float, on_stdout=None) -> SimpleNamespace:
+        if on_stdout is not None:
+            # The model server, silent until a stop reaches it.
+            await self.stopped.wait()
+        elif "stop" in argv[2]:
+            self.stop_requests += 1
+            if not self.delivered:
+                return SimpleNamespace(stdout=None, stderr="stop request lost", return_code=-1, error_type="sandbox")
+            self.stopped.set()
+        return SimpleNamespace(stdout="", stderr="", return_code=0, error_type=None)
+
+
+@pytest.mark.parametrize("delivered", [False, True], ids=["stop-lost", "stop-delivered"])
+async def test_a_sidecar_that_never_gets_ready_is_stopped_once_by_the_failed_seed(setup, delivered):
+    agent, sandbox = setup
+    agent.config.model_server.name = "policy_model"
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="example/gym:sidecar", upstream_base_url="https://inference.invalid/v1", start_timeout_s=0.5
+    )
+    sidecar = UnreadyModelSidecar(delivered=delivered)
+    sandbox.sidecar = lambda name: sidecar
+    resolved = {"policy_model": {"responses_api_models": {"vllm_model": {"model": "served-model"}}}}
+    request, body = Request({"type": "http", "session": {}}), seed()
+
+    with patch("responses_api_agents.opencode_agent.app.get_global_config_dict", return_value=resolved):
+        with pytest.raises(TimeoutError):
+            await agent.seed_agent_session(request, body)
+    closed = await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(body.agent_session_id)))
+
+    # The failed start's stop is the sidecar's one shutdown, and the close releases the sandbox once.
+    assert sidecar.stop_requests == 1
+    sandbox.disconnect.assert_awaited_once()
+    sandbox.launch.assert_not_awaited()
+    # Delivered or lost, the stop leaves nothing to report beyond the seed's own error.
+    assert closed.cleanup_confirmed is None and closed.agent_observations is None

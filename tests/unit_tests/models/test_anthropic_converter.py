@@ -21,6 +21,7 @@ two directions against drift.
 """
 
 import json
+import re
 
 import pytest
 from anthropic.types import Message
@@ -62,6 +63,29 @@ class TestAnthropicRequestToResponses:
         assert len(params.input) == 1
         assert params.input[0].role == "user"
         assert params.input[0].content == "Hello"
+
+    @pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh", "max"])
+    def test_forwarded_output_config_effort_becomes_the_reasoning_effort(self, effort: str) -> None:
+        body = {"model": "m", "max_tokens": 8, "messages": [], "output_config": {"effort": effort}}
+        forwarded = _converter().anthropic_request_to_responses(body, forward_reasoning_effort=True)
+        dropped = _converter().anthropic_request_to_responses(body)
+        assert forwarded.reasoning == {"effort": effort}
+        assert "reasoning" not in dropped.model_dump(exclude_unset=True)
+
+    @pytest.mark.parametrize("output_config", ["high", ["effort"], 3])
+    def test_output_config_is_not_read_when_the_effort_is_dropped(self, output_config: object) -> None:
+        params = _converter().anthropic_request_to_responses(
+            {"model": "m", "max_tokens": 8, "messages": [], "output_config": output_config}
+        )
+        assert "reasoning" not in params.model_dump(exclude_unset=True)
+
+    @pytest.mark.parametrize("output_config", [None, {}, {"effort": None}, {"format": {"type": "json_schema"}}])
+    def test_request_without_an_effort_leaves_reasoning_unset(self, output_config: object) -> None:
+        params = _converter().anthropic_request_to_responses(
+            {"model": "m", "max_tokens": 8, "messages": [], "output_config": output_config},
+            forward_reasoning_effort=True,
+        )
+        assert "reasoning" not in params.model_dump(exclude_unset=True)
 
     def test_system_block_list_is_joined(self) -> None:
         params = _converter().anthropic_request_to_responses(
@@ -108,6 +132,165 @@ class TestAnthropicRequestToResponses:
         assert params.input[0].role == "system"
         assert params.input[0].content == "stay terse"
         assert params.input[1].role == "user"
+
+    def test_nonleading_system_message_becomes_a_user_message_with_the_note(self) -> None:
+        body = {
+            "max_tokens": 10,
+            "messages": [
+                {"role": "system", "content": "stay terse"},
+                {"role": "user", "content": "hi"},
+                {"role": "system", "content": "the environment"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "call", "name": "run", "input": {}}]},
+                {"role": "system", "content": [{"type": "text", "text": "a reminder"}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call", "content": "done"}]},
+            ],
+        }
+        params = _converter().anthropic_request_to_responses(body, nonleading_system_note="An operator wrote:")
+        items = [item.model_dump(exclude_none=True) for item in params.input]
+
+        # The system message that opens the conversation keeps its role, and the two nonleading ones become user
+        # messages. The second of them follows the tool result that it preceded.
+        assert [(item.get("role"), item["type"]) for item in items] == [
+            ("system", "message"),
+            ("user", "message"),
+            ("user", "message"),
+            (None, "function_call"),
+            (None, "function_call_output"),
+            ("user", "message"),
+        ]
+        note = {"type": "input_text", "text": "An operator wrote:"}
+        assert items[2]["content"] == [note, {"type": "input_text", "text": "the environment"}]
+        assert items[5]["content"] == [note, {"type": "input_text", "text": "a reminder"}]
+        # Without the note every system message keeps its role and its place.
+        unchanged = _converter().anthropic_request_to_responses(body).input
+        assert [getattr(item, "role", None) for item in unchanged] == [
+            "system",
+            "user",
+            "system",
+            None,
+            "system",
+            None,
+        ]
+
+    @pytest.mark.parametrize("separate", [True, False], ids=["results in separate messages", "results in one message"])
+    def test_nonleading_system_message_follows_every_result_of_parallel_tool_calls(self, separate: bool) -> None:
+        calls = [{"type": "tool_use", "id": call, "name": "run", "input": {}} for call in ("a", "b")]
+        results = [{"type": "tool_result", "tool_use_id": call, "content": "done"} for call in ("a", "b")]
+        if separate:
+            result_messages = [{"role": "user", "content": [result]} for result in results]
+        else:
+            result_messages = [{"role": "user", "content": results}]
+        body = {
+            "max_tokens": 10,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": calls},
+                {"role": "system", "content": "a reminder"},
+                *result_messages,
+            ],
+        }
+        params = _converter().anthropic_request_to_responses(body, nonleading_system_note="An operator wrote:")
+        items = [item.model_dump(exclude_none=True) for item in params.input]
+
+        # The converted message follows the last result, so no message separates a result from its tool call.
+        assert [(item["type"], item.get("call_id") or item.get("role")) for item in items] == [
+            ("message", "user"),
+            ("function_call", "a"),
+            ("function_call", "b"),
+            ("function_call_output", "a"),
+            ("function_call_output", "b"),
+            ("message", "user"),
+        ]
+        assert items[-1]["content"][0] == {"type": "input_text", "text": "An operator wrote:"}
+
+    def test_nonleading_system_message_precedes_the_user_text_behind_tool_results(self) -> None:
+        result = {"type": "tool_result", "tool_use_id": "a", "content": "done"}
+        layouts = {
+            "one message": [{"role": "user", "content": [result, {"type": "text", "text": "NEXT"}]}],
+            "two messages": [{"role": "user", "content": [result]}, {"role": "user", "content": "NEXT"}],
+        }
+        converted = {}
+        for layout, user_messages in layouts.items():
+            body = {
+                "max_tokens": 10,
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": "a", "name": "run", "input": {}}]},
+                    {"role": "system", "content": "NOTICE"},
+                    *user_messages,
+                ],
+            }
+            params = _converter().anthropic_request_to_responses(body, nonleading_system_note="An operator wrote:")
+            converted[layout] = [item.model_dump(exclude_none=True) for item in params.input]
+
+        # The converted message follows the tool result and precedes the user text in both layouts.
+        assert converted["one message"] == converted["two messages"]
+        assert [item.get("call_id") or item["content"] for item in converted["one message"]] == [
+            "hi",
+            "a",
+            "a",
+            [{"type": "input_text", "text": "An operator wrote:"}, {"type": "input_text", "text": "NOTICE"}],
+            "NEXT",
+        ]
+
+    def test_note_precedes_the_text_that_a_mid_conv_system_block_wraps(self) -> None:
+        wrapped = [{"type": "text", "text": "the environment"}, {"type": "text", "text": "a rule"}]
+        system_content = [{"type": "mid_conv_system", "content": wrapped}, {"type": "text", "text": "a reminder"}]
+        body = {
+            "max_tokens": 10,
+            "messages": [{"role": "user", "content": "hi"}, {"role": "system", "content": system_content}],
+        }
+        params = _converter().anthropic_request_to_responses(body, nonleading_system_note="An operator wrote:")
+
+        # The text blocks of the mid_conv_system block take its place, in their order.
+        assert params.input[1].role == "user"
+        assert [part["text"] for part in params.input[1].content] == [
+            "An operator wrote:",
+            "the environment",
+            "a rule",
+            "a reminder",
+        ]
+
+    def test_nonleading_system_message_without_a_block_adds_no_user_message(self) -> None:
+        contents = {"no block": [], "an empty mid_conv_system block": [{"type": "mid_conv_system", "content": []}]}
+        converted = {}
+        for form, content in contents.items():
+            body = {
+                "max_tokens": 10,
+                "messages": [{"role": "user", "content": "hi"}, {"role": "system", "content": content}],
+            }
+            params = _converter().anthropic_request_to_responses(body, nonleading_system_note="An operator wrote:")
+            converted[form] = [item.model_dump(exclude_none=True) for item in params.input]
+
+        # No user message holds the note alone.
+        assert converted == dict.fromkeys(contents, [{"role": "user", "content": "hi", "type": "message"}])
+
+    @pytest.mark.parametrize(
+        ("first", "malformed"),
+        [
+            ("hi", {"role": "system", "content": None}),
+            ("hi", {"role": "system", "content": ["text"]}),
+            ("hi", {"role": "system", "content": [{"type": "mid_conv_system", "content": "text"}]}),
+            ("hi", {"role": "user", "content": ["text"]}),
+            ("hi", {"content": "no role"}),
+            # The conversion refuses the first message before it reaches the block that is no mapping.
+            ([{"type": "document"}], {"role": "user", "content": ["text"]}),
+        ],
+        ids=[
+            "no content",
+            "a system block that is no mapping",
+            "a mid_conv_system block whose content is no list",
+            "a user block that is no mapping",
+            "no role",
+            "a user block that is no mapping behind a refused block",
+        ],
+    )
+    def test_note_leaves_malformed_content_to_the_conversion(self, first: str | list, malformed: dict) -> None:
+        body = {"max_tokens": 10, "messages": [{"role": "user", "content": first}, malformed]}
+        with pytest.raises(Exception) as without_note:
+            _converter().anthropic_request_to_responses(body)
+        with pytest.raises(type(without_note.value), match=re.escape(str(without_note.value))):
+            _converter().anthropic_request_to_responses(body, nonleading_system_note="An operator wrote:")
 
     def test_user_text_and_image_blocks(self) -> None:
         params = _converter().anthropic_request_to_responses(
@@ -485,6 +668,28 @@ class TestResponsesToAnthropicResponse:
         assert message.stop_reason == "tool_use"
         assert message.content[1].input == {"a": 1}
 
+    @pytest.mark.parametrize("blank", ["", " ", "\n\t"])
+    def test_mixed_response_preserves_blank_text_and_other_blocks(self, blank):
+        content = [
+            {"type": "thinking", "thinking": "keep reasoning", "signature": ""},
+            {"type": "text", "text": blank},
+            {"type": "text", "text": "  keep this text\n"},
+            {"type": "tool_use", "id": "call-1", "name": "check", "input": {}},
+        ]
+        conv, response = self._response_from_anthropic({"content": content, "stop_reason": "tool_use"})
+        # Build distinct Responses text parts: the inverse converter coalesces
+        # adjacent Anthropic text blocks before this serialization boundary.
+        payload = response.model_dump(mode="json")
+        for item in payload["output"]:
+            if item["type"] == "message":
+                item["content"] = [
+                    {"type": "output_text", "text": block["text"], "annotations": []} for block in content[1:3]
+                ]
+        response = type(response).model_validate(payload)
+        served = conv.responses_to_anthropic_response(response, model="m")
+        assert served["content"] == content
+        assert served["stop_reason"] == "tool_use"
+
     def test_empty_output_yields_empty_content(self) -> None:
         # Defensive: a downstream response carrying no output items maps to empty content,
         # which is still a valid Anthropic Message. (Realistic empty responses arrive as an
@@ -528,7 +733,7 @@ class TestAnthropicResponseToSSE:
                 ],
                 "stop_reason": "tool_use",
                 "stop_sequence": None,
-                "usage": {"input_tokens": 3, "output_tokens": 4},
+                "usage": {"input_tokens": 3, "output_tokens": 4, "cache_read_input_tokens": 2},
             }
         )
         types = [t for t, _ in events]
@@ -545,6 +750,12 @@ class TestAnthropicResponseToSSE:
         ]
         # message_start carries an empty content list
         assert events[0][1]["message"]["content"] == []
+        assert events[0][1]["message"]["stop_reason"] is None
+        assert events[0][1]["message"]["usage"] == {
+            "input_tokens": 3,
+            "output_tokens": 0,
+            "cache_read_input_tokens": 2,
+        }
         # text delta
         assert events[2][1]["delta"] == {"type": "text_delta", "text": "hi"}
         # tool_use input arrives as input_json_delta
@@ -553,6 +764,12 @@ class TestAnthropicResponseToSSE:
         # message_delta carries stop_reason + output usage
         assert events[7][1]["delta"]["stop_reason"] == "tool_use"
         assert events[7][1]["usage"] == {"output_tokens": 4}
+
+    def test_missing_usage_stays_absent(self) -> None:
+        events = self._events({"content": [{"type": "text", "text": "hi"}], "stop_reason": "end_turn"})
+        assert "usage" not in events[0][1]["message"]
+        assert "usage" not in events[-2][1]
+        assert events[-2][1]["delta"]["stop_reason"] == "end_turn"
 
     def test_thinking_block_delta(self) -> None:
         events = self._events(
@@ -755,7 +972,7 @@ class TestCacheUsage:
         start = next(event for event in events if event["type"] == "message_start")
         delta = next(event for event in events if event["type"] == "message_delta")
         # The split arrives with message_start; message_delta adds only the output, as Anthropic streams it.
-        assert start["message"]["usage"] == out["usage"]
+        assert start["message"]["usage"] == {**out["usage"], "output_tokens": 0}
         assert delta["usage"] == {"output_tokens": 50}
 
     def test_responses_usage_without_a_cache_count_has_no_cache_reads(self) -> None:

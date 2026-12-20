@@ -31,6 +31,11 @@ Reward: per-frame credit averaged per object, then across objects (objects
 weighted equally). GT-invisible frames pay absence_score for a correct
 invisibility claim and 0 for any location. Extra / duplicate / invalid entries
 scale the reward down by targets/(targets+extras). Format failures score 0.
+
+An entry with "visible": false that still carries a location is invalid, so
+the whole answer is a format failure. With `ignore_location_on_invisibility_claim`
+the location of such an entry is ignored and the entry is scored as the
+invisibility claim it states.
 """
 
 import itertools
@@ -198,6 +203,10 @@ class SavTracksResourcesServerConfig(BaseResourcesServerConfig):
     # invisibility claim on a visible object always scores 0, so claiming
     # invisibility is never a cheap escape from localization.
     absence_score: float = Field(default=1.0, ge=0.0, le=1.0)
+    # An entry with "visible": false that still carries a location (`xy` or `bbox`) is invalid by default, which
+    # makes the whole answer a format failure with reward 0. When true, the location is ignored and the entry is
+    # scored as an invisibility claim: `absence_score` on a GT-invisible frame, 0 on a GT-visible one.
+    ignore_location_on_invisibility_claim: bool = False
 
 
 class SavTracksRunRequest(BaseRunRequest):
@@ -308,7 +317,9 @@ def _xy_is_valid(xy: list[float]) -> bool:
     return 0.0 <= xy[0] <= GRID and 0.0 <= xy[1] <= GRID
 
 
-def _parse_track_entry(raw: Any, task: TaskType) -> ParsedEntry:
+def _parse_track_entry(
+    raw: Any, task: TaskType, *, ignore_location_on_invisibility_claim: bool = False
+) -> ParsedEntry:
     if not isinstance(raw, dict):
         return ParsedEntry(error="track entry is not an object")
 
@@ -325,7 +336,7 @@ def _parse_track_entry(raw: Any, task: TaskType) -> ParsedEntry:
         # invisibility by omission but one variant emits explicit entries too.
         # An invisible claim may carry a null (or omitted) location, but not a real one.
         loc = raw.get("bbox") if task == "box" else raw.get("xy")
-        if loc is not None:
+        if loc is not None and not ignore_location_on_invisibility_claim:
             return ParsedEntry(
                 object_id=object_id,
                 frame=frame,
@@ -346,7 +357,9 @@ def _parse_track_entry(raw: Any, task: TaskType) -> ParsedEntry:
     return ParsedEntry(object_id=object_id, frame=frame, xy=xy, valid=True)
 
 
-def _parse_tracks(answer_json: str, task: TaskType) -> tuple[Optional[str], list[ParsedEntry], bool]:
+def _parse_tracks(
+    answer_json: str, task: TaskType, *, ignore_location_on_invisibility_claim: bool = False
+) -> tuple[Optional[str], list[ParsedEntry], bool]:
     try:
         parsed = json.loads(answer_json)
     except json.JSONDecodeError:
@@ -356,7 +369,10 @@ def _parse_tracks(answer_json: str, task: TaskType) -> tuple[Optional[str], list
     if not isinstance(parsed, dict) or not isinstance(parsed.get("tracks"), list):
         return extracted_answer, [], False
 
-    entries = [_parse_track_entry(raw, task) for raw in parsed["tracks"]]
+    entries = [
+        _parse_track_entry(raw, task, ignore_location_on_invisibility_claim=ignore_location_on_invisibility_claim)
+        for raw in parsed["tracks"]
+    ]
     format_ok = all(entry.valid for entry in entries)
     return extracted_answer, entries, format_ok
 
@@ -615,6 +631,10 @@ def _score_tracks(
 
 
 class SavTracksResourcesServer(SimpleResourcesServer):
+    # Each verification scores tracks against the request's targets: there is no session state to export,
+    # and a checkpoint can re-run a verification after a crash instead of waiting for it.
+    checkpoint_mode = "stateless"
+    checkpoint_verify = "replay"
     config: SavTracksResourcesServerConfig
 
     def setup_webserver(self) -> FastAPI:
@@ -659,7 +679,11 @@ class SavTracksResourcesServer(SimpleResourcesServer):
         entries: list[ParsedEntry] = []
         format_ok = False
         if answer_json is not None:
-            extracted_answer, entries, format_ok = _parse_tracks(answer_json, body.task)
+            extracted_answer, entries, format_ok = _parse_tracks(
+                answer_json,
+                body.task,
+                ignore_location_on_invisibility_claim=self.config.ignore_location_on_invisibility_claim,
+            )
             format_ok = format_ok and has_required_wrapper
 
         result = _score_tracks(body, entries, absence_score)

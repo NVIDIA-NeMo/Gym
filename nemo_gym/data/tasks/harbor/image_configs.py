@@ -708,7 +708,7 @@ def dockerfile_base_images(folder: Path, *, select: Callable[[str], bool] | None
             config = apply_dataset_config(config, child.name, dataset)
         except (tomllib.TOMLDecodeError, UnicodeDecodeError, ValueError):
             continue
-        image = dockerfile_base_image(child, config.environment.docker_image or None)
+        image = dockerfile_base_image(child, config.environment.docker_image or None, allow_copy=dataset.overlay_copy)
         if image is not None:
             images.setdefault(image, []).append(child.name)
     return images

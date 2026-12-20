@@ -1209,6 +1209,34 @@ async def test_the_oracle_gets_each_steps_own_solution_before_its_turn(tmp_path,
     ]
 
 
+@pytest.mark.parametrize("mode", ["shared", "separate"])
+async def test_each_turn_of_the_oracle_puts_its_transcript_where_its_verifier_reads(tmp_path, monkeypatch, mode):
+    """Harbor's oracle writes no trajectory.json, but Gym writes each step's transcript to /logs/agent for the oracle as
+    for any other harness, in the agent's sandbox or in the step's own verifier sandbox, and keeps the same bytes with
+    that turn's verifier logs."""
+    steps = '[[steps]]\nname = "plan"\n[[steps]]\nname = "build"\n'
+    if mode == "separate":
+        steps += (
+            '[steps.verifier]\nenvironment_mode = "separate"\n[steps.verifier.environment]\ndocker_image = "org/v:1"\n'
+        )
+    server, task, sandbox, _ = multi_turn_server(
+        tmp_path, monkeypatch, steps, {"plan": "P", "build": "B"}, agent_implementation="harbor_oracle_agent"
+    )
+    verifiers, _ = wire_verifier_sandboxes(server, monkeypatch)
+
+    response = await server.run_request(request_for(task))
+
+    result = response.result
+    assert result is not None, response.failure
+    assert [turn.verifier_mode for turn in result.turns] == ["shared", mode]
+    assert len(verifiers) == (mode == "separate")
+    host_copies = [(Path(turn.verifier_logs_dir) / "trajectory.json").read_bytes() for turn in result.turns]
+    assert [json.loads(copy)["steps"][0]["message"] for copy in host_copies] == ["P", "B"]
+    # Step 1 is verified in the agent's sandbox; step 2 there too in shared mode, else in its own verifier sandbox.
+    uploads = [uploaded_files(box, "trajectory.json") for box in (sandbox, *verifiers)]
+    assert uploads == ([host_copies] if mode == "shared" else [host_copies[:1], host_copies[1:]])
+
+
 async def test_other_harnesses_never_get_a_steps_solution(tmp_path, monkeypatch):
     steps = '[[steps]]\nname = "plan"\n[[steps]]\nname = "build"\n'
     task_dir = tmp_path / "datasets" / "ds" / "hello"
@@ -1712,25 +1740,33 @@ url = "http://legacy:9000/sse"
 """
 
 
-@pytest.mark.parametrize("grants", ["off", "optional", "required"])
-async def test_task_mcp_servers_are_granted_on_request(tmp_path, monkeypatch, grants):
-    server, task, _, _ = make_server(tmp_path, monkeypatch, toml=TASK_TOML + MCP_TOML, task_mcp_grants=grants)
+GRANTED_USER_SERVER = {
+    "kind": "mcp",
+    "name": "user-server",
+    "required": True,
+    "connection": {"transport": "streamable_http", "url": "http://user-server:8000/mcp", "headers": {}},
+}
 
-    await server.run_request(request_for(task))
 
-    (seed,) = server.server_client.seed_bodies()
-    if grants == "off":
-        assert seed["tool_accesses"] == []
-    else:
-        # Only the streamable-http entry can be granted; the URL is the sidecar's own host, as declared.
-        assert seed["tool_accesses"] == [
-            {
-                "kind": "mcp",
-                "name": "user-server",
-                "required": grants == "required",
-                "connection": {"transport": "streamable_http", "url": "http://user-server:8000/mcp", "headers": {}},
-            }
-        ]
+async def test_every_turns_session_is_seeded_with_the_task_mcp_grant(tmp_path, monkeypatch):
+    """One agent session per step: each step's seed carries the grant, since a session that was not handed the
+    server would run that step without its tools. Only the streamable-http entry can be granted, with the sidecar's
+    own host as declared; the SSE one reaches the harness in task.json only."""
+    server, task, sandbox, _ = multi_turn_server(
+        tmp_path,
+        monkeypatch,
+        THREE_STEPS,
+        {"plan": "Agree on a plan.", "build": "Build it.", "check": "Hand off."},
+        head='multi_step_reward_strategy = "final"\n',
+        base=TASK_TOML + MCP_TOML,
+    )
+    rewards_per_turn(server, sandbox, ["1", "1", "1"])
+
+    response = await server.run_request(request_for(task))
+
+    assert response.failure is None, response.failure
+    seeds = server.server_client.seed_bodies()
+    assert [seed["tool_accesses"] for seed in seeds] == [[GRANTED_USER_SERVER]] * 3
 
 
 def turn(
@@ -2946,7 +2982,7 @@ async def test_steps_may_mix_verifier_modes_and_a_step_may_bring_its_own_verifie
     assert len([e for e in agent.execs if "timeout -s KILL" in e["command"]]) == 2
     assert len(verifiers) == 1 and specs[0].image == "org/step-verifier:1" and specs[0].resources.memory_mib == 4096
     # An explicit step verifier image starts in its own WORKDIR (the step block names none) with no network policy.
-    assert specs[0].workdir is None and "network_policy" not in specs[0].provider_options
+    assert specs[0].workdir is None and specs[0].provider_options["network_policy"]["defaultAction"] == "allow"
     assert len([e for e in verifiers[0].execs if "timeout -s KILL" in e["command"]]) == 1
     # The third turn opened on the same, still running, agent sandbox after the separate verification, and its own
     # shared verification ran there with the sandbox still up.
@@ -3118,7 +3154,10 @@ async def test_separate_verifier_for_artifacts_forces_the_turns_with_artifacts_i
     assert [turn.verifier_mode for turn in response.result.turns] == ["shared", "separate"]
     assert len(created) == 1 and len(verifiers) == 1 and specs[0].image == task.image
     # The task image keeps the task's working directory, as the agent's sandbox had it (no overlay here).
-    assert specs[0].workdir == task.workdir == "/app" and "network_policy" not in specs[0].provider_options
+    assert (
+        specs[0].workdir == task.workdir == "/app"
+        and specs[0].provider_options["network_policy"]["defaultAction"] == "allow"
+    )
     assert response.result.verifier_mode == "mixed"
 
 

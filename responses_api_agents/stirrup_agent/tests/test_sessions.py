@@ -6,6 +6,8 @@ import asyncio
 import json
 import os
 import sys
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -15,19 +17,28 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from nemo_gym.agents import (
+    ROLLOUT_STOP_METADATA_KEY,
     AgentCloseSessionRequest,
     AgentSeedSessionRequest,
-    SandboxPythonRuntime,
+    ModelSidecarConfig,
     SandboxSession,
     agent_tools,
     raises_agent_failure,
 )
-from nemo_gym.agents.utils import sandbox_python
-from nemo_gym.agents.utils.sandbox_python import SandboxPlatform
+from nemo_gym.agents.utils.model_sidecar import ModelSidecar, ModelSidecarError
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef, ResourcesServerRef
 from nemo_gym.core import EpisodeId, TaskId
-from nemo_gym.sandbox import AsyncSandbox, DirectSandboxConnection, SandboxAccess, SandboxExecResult, SandboxSpec
+from nemo_gym.sandbox import (
+    AsyncSandbox,
+    DirectSandboxConnection,
+    SandboxAccess,
+    SandboxExecResult,
+    SandboxPlatform,
+    SandboxPythonRuntime,
+    SandboxSpec,
+    python_runtime,
+)
 from nemo_gym.server_runtime import DirectHTTPToolAccess, MCPStreamableHTTPConnection, MCPToolAccess
 from responses_api_agents.stirrup_agent import app, sandbox
 from responses_api_agents.stirrup_agent.app import StirrupAgentWrapper, StirrupAgentWrapperConfig
@@ -234,6 +245,225 @@ def test_an_agent_that_runs_out_of_wall_time_answers_with_its_partial_run_as_inc
     assert invocation["status"] == "incomplete"
 
 
+def test_a_run_stopped_once_its_task_has_ended_answers_as_completed_and_ends_with_its_last_call(
+    agent, root, monkeypatch
+):
+    """POST /rollouts/{rollout_id}/stop with completed (the environment server's stop once the task has ended) ends
+    the runner while its last call waits for an answer, as the call that ended the task waits until the run is over.
+    The run answers as completed, marked as stopped and not as a timeout, and ends with that call."""
+    resources = _Resources(_resources_app([]))
+    model = _ModelServer(
+        [
+            _call("code_exec", json.dumps({"cmd": "echo draft > report.txt"})),
+            _call("code_exec", json.dumps({"cmd": "touch started && sleep 30"})),
+            None,
+        ]
+    )
+    monkeypatch.setattr(StirrupAgentWrapper, "resolve_model_base_url", lambda *_: model.base_url)
+    tool_access = _TOOL_ACCESS.model_copy(update={"base_url": resources.base_url})
+    responses = []
+    try:
+        # One event loop for the activation and the stop, as in a server.
+        with TestClient(agent.setup_webserver()) as client:
+            _seed(client, sandbox_access=_sandbox_access(str(root)), tool_accesses=[tool_access])
+            activation = threading.Thread(
+                target=lambda: responses.append(
+                    client.post(
+                        f"/ng-rollout/{_EPISODE.capture_key}/v1/responses",
+                        json={
+                            "input": [{"role": "user", "content": "Write the report."}],
+                            "model": "policy",
+                            "tools": _TOOLS,
+                        },
+                    )
+                )
+            )
+            activation.start()
+            deadline = time.monotonic() + 60
+            while not (root / "started").exists():
+                assert time.monotonic() < deadline, "the second tool call never started"
+                time.sleep(0.05)
+            stop = client.post(
+                f"/rollouts/{_EPISODE.capture_key}/stop", json={"reason": "task_ended", "completed": True}
+            )
+            activation.join(120)
+            closed = _close(client)
+    finally:
+        model.close()
+        resources.close()
+
+    assert stop.status_code == 200, stop.text
+    assert stop.json()["stopped"]
+    (response,) = responses
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert (body["status"], body["incomplete_details"]) == ("completed", None)
+    assert json.loads(body["metadata"][ROLLOUT_STOP_METADATA_KEY]) == {"reason": "task_ended", "completed": True}
+    assert "stop_reason" not in body["metadata"]
+    calls = [item for item in body["output"] if item["type"] == "function_call"]
+    assert len(calls) == 2
+    assert "sleep 30" in calls[-1]["arguments"]
+    assert body["output"][-1]["type"] == "function_call"
+    assert (root / "report.txt").read_text() == "draft\n"
+    assert closed.status_code == 200, closed.text
+    # The close says the run completed, as its response does (report_completed_rollout_stop).
+    (invocation,) = [r for r in closed.json()["agent_observations"]["records"] if r["kind"] == "agent_invocation"]
+    assert invocation["status"] == "completed"
+
+
+@pytest.mark.parametrize("completed", [True, False])
+@pytest.mark.parametrize("stopped_while", ["seeding", "seeded"])
+def test_a_stop_before_the_runner_starts_answers_without_a_model_call(
+    agent, root, monkeypatch, stopped_while, completed
+):
+    """A rollout stop accepted while the session seeds, or after the seed and before the activation, keeps the runner
+    from starting: the supervisor launches nothing. The activation answers with no turns, the stop's marker and the
+    status the stop asked for, and the session closes with the seed's cookies."""
+    resources = _Resources(_resources_app([]))
+    model = _ModelServer([_call("code_exec", json.dumps({"cmd": "touch ran"}))])
+    monkeypatch.setattr(StirrupAgentWrapper, "resolve_model_base_url", lambda *_: model.base_url)
+    tool_access = _TOOL_ACCESS.model_copy(update={"base_url": resources.base_url})
+    stops = []
+    try:
+        # One event loop for the seed, the activation and the stop, as in a server.
+        with TestClient(agent.setup_webserver()) as client:
+
+            def stop() -> None:
+                stops.append(
+                    client.post(
+                        f"/rollouts/{_EPISODE.capture_key}/stop", json={"reason": "task_ended", "completed": completed}
+                    )
+                )
+
+            if stopped_while == "seeding":
+                install = sandbox.StirrupSessionState.install_runtime
+
+                async def install_after_a_stop(self, *, timeout):
+                    await asyncio.to_thread(stop)
+                    await install(self, timeout=timeout)
+
+                monkeypatch.setattr(sandbox.StirrupSessionState, "install_runtime", install_after_a_stop)
+            seeded = _seed(client, sandbox_access=_sandbox_access(str(root)), tool_accesses=[tool_access])
+            if stopped_while == "seeded":
+                stop()
+            response = client.post(
+                f"/ng-rollout/{_EPISODE.capture_key}/v1/responses",
+                json={"input": [{"role": "user", "content": "Write the report."}], "model": "policy", "tools": _TOOLS},
+            )
+            closed = _close(client)
+    finally:
+        model.close()
+        resources.close()
+
+    assert seeded.status_code == 200, seeded.text
+    (stopped,) = stops
+    assert stopped.status_code == 200, stopped.text
+    assert stopped.json()["stopped"]
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == ("completed" if completed else "incomplete")
+    marker = {"reason": "task_ended", **({"completed": True} if completed else {})}
+    assert json.loads(body["metadata"][ROLLOUT_STOP_METADATA_KEY]) == marker
+    assert "stop_reason" not in body["metadata"]
+    assert body["output"] == []
+    assert model.requests == []
+    assert not (root / "ran").exists()
+    assert closed.status_code == 200, closed.text
+    assert closed.json()["resources_cookies"] == {"session": "seeded"}
+    (invocation,) = [r for r in closed.json()["agent_observations"]["records"] if r["kind"] == "agent_invocation"]
+    assert invocation["status"] == ("completed" if completed else "incomplete")
+
+
+def test_a_run_stopped_before_it_starts_answers_as_an_empty_stopped_run(agent, root, monkeypatch):
+    """A rollout stop that arrives after the seed and before the run ends the runner before launch."""
+    resources = _Resources(_resources_app([]))
+    model = _ModelServer([_call("code_exec", json.dumps({"cmd": "echo draft"}))])
+    monkeypatch.setattr(StirrupAgentWrapper, "resolve_model_base_url", lambda *_: model.base_url)
+    tool_access = _TOOL_ACCESS.model_copy(update={"base_url": resources.base_url})
+    try:
+        with TestClient(agent.setup_webserver()) as client:
+            _seed(client, sandbox_access=_sandbox_access(str(root)), tool_accesses=[tool_access])
+            stop = client.post(
+                f"/rollouts/{_EPISODE.capture_key}/stop", json={"reason": "task_ended", "completed": True}
+            )
+            response = client.post(
+                f"/ng-rollout/{_EPISODE.capture_key}/v1/responses",
+                json={"input": [{"role": "user", "content": "Write the report."}], "model": "policy", "tools": _TOOLS},
+            )
+            closed = _close(client)
+    finally:
+        model.close()
+        resources.close()
+
+    assert stop.json()["stopped"]
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert (body["status"], body["output"]) == ("completed", [])
+    assert json.loads(body["metadata"][ROLLOUT_STOP_METADATA_KEY]) == {"reason": "task_ended", "completed": True}
+    assert model.requests == []
+    assert closed.status_code == 200, closed.text
+    assert closed.json()["agent_observations"]["gaps"] == []
+
+
+@pytest.mark.parametrize("ended_by", ["stop", "deadline"])
+def test_a_runner_ended_during_its_start_is_a_stopped_run_only_when_a_stop_ended_it(
+    agent, root, tmp_path, monkeypatch, ended_by
+):
+    """The supervisor can end the runner during its start, before the runner handles SIGTERM, so it writes no report.
+    A rollout stop that ended it answers as an empty stopped run. A deadline with no stop stays a failure."""
+    # The request names no tools, so no finish tool either.
+    agent.config.finish_tool_names = None
+    started = tmp_path / "runner-started"
+    fake_python = tmp_path / "python"
+    # Only the runner is replaced, by a start that never ends; the supervisor runs on the real interpreter.
+    fake_python.write_text(
+        "#!/bin/sh\n"
+        '[ "$1" = -c ] && exit 0\n'
+        f"case \"$1 $2 $3\" in '-E -s '*sandbox_runner.py) touch {started}; exec sleep 60;; esac\n"
+        f'exec {sys.executable} "$@"\n'
+    )
+    fake_python.chmod(0o755)
+    monkeypatch.setattr(sandbox, "SANDBOX_PYTHON", str(fake_python))
+    monkeypatch.setattr(StirrupAgentWrapper, "resolve_model_base_url", lambda *_: "http://policy.invalid/v1")
+    if ended_by == "deadline":
+        agent.config.sandbox_runner_timeout_seconds = 2
+    responses, errors = [], []
+
+    def activate(client: TestClient) -> None:
+        try:
+            responses.append(_respond(client))
+        except Exception as error:
+            errors.append(error)
+
+    with TestClient(agent.setup_webserver()) as client:
+        _seed(client, sandbox_access=_sandbox_access(str(root)))
+        activation = threading.Thread(target=activate, args=(client,))
+        activation.start()
+        deadline = time.monotonic() + 60
+        while not started.exists():
+            assert time.monotonic() < deadline and not errors and not responses, f"the runner never started: {errors}"
+            time.sleep(0.05)
+        if ended_by == "stop":
+            stop = client.post(f"/rollouts/{_EPISODE.capture_key}/stop", json={"reason": "budget"})
+            assert stop.json()["stopped"], stop.text
+        activation.join(120)
+        closed = _close(client)
+
+    assert closed.status_code == 200, closed.text
+    if ended_by == "deadline":
+        # The agent route failure, raised from the runner's missing report
+        (error,) = errors
+        assert "Stirrup sandbox runner exited without output" in str(error.__cause__)
+        return
+    assert errors == []
+    (response,) = responses
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert (body["status"], body["output"]) == ("incomplete", [])
+    assert json.loads(body["metadata"][ROLLOUT_STOP_METADATA_KEY]) == {"reason": "budget"}
+    assert "stop_reason" not in body["metadata"]
+
+
 def test_a_failed_episode_still_closes_with_its_evidence(agent, client, root, monkeypatch):
     resources = _Resources(_resources_app([]))
     model = _ModelServer([_call("fetch_web_page", json.dumps({"url": "x"}))])
@@ -260,9 +490,22 @@ def test_a_failed_episode_still_closes_with_its_evidence(agent, client, root, mo
 
 
 @pytest.mark.parametrize(
-    ("model_url", "reachable"), [("http://127.0.0.1:8000", False), ("http://10.0.0.5:8000", True)]
+    ("model_url", "sidecar", "reachable"),
+    [
+        ("http://127.0.0.1:8000", False, False),
+        ("http://10.0.0.5:8000", False, True),
+        ("http://127.0.0.1:8000", True, True),
+    ],
+    ids=["loopback", "routable", "loopback with a model sidecar"],
 )
-def test_a_remote_sandbox_needs_a_model_server_address_it_can_reach(client, monkeypatch, model_url, reachable):
+def test_a_remote_sandbox_needs_a_model_server_address_it_can_reach(
+    agent, client, monkeypatch, model_url, sidecar, reachable
+):
+    if sidecar:
+        agent.config.model_sidecar = ModelSidecarConfig(
+            image="test/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+        )
+
     class Remote:
         name = "opensandbox"
         aclose = AsyncMock()
@@ -562,7 +805,7 @@ class _FakeSandbox:
     async def upload(self, local_path, remote_path):
         pass
 
-    async def disconnect(self):
+    async def disconnect(self, **_):
         self.disconnected = True
 
 
@@ -609,9 +852,9 @@ def test_a_failed_runtime_install_fails_the_seed_and_releases_the_sandbox(client
     archive = tmp_path / "archive.tar.gz"
     archive.write_bytes(b"")
     monkeypatch.setattr(
-        sandbox_python, "probe_sandbox_platform", AsyncMock(return_value=SandboxPlatform("x86_64", "gnu"))
+        python_runtime, "probe_sandbox_platform", AsyncMock(return_value=SandboxPlatform("x86_64", "gnu"))
     )
-    monkeypatch.setattr(sandbox_python, "_python_archive", AsyncMock(return_value=archive))
+    monkeypatch.setattr(python_runtime, "_python_archive", AsyncMock(return_value=archive))
     monkeypatch.setattr(SandboxPythonRuntime, "_site_packages_archive", AsyncMock(return_value=archive))
 
     def answer(command):
@@ -671,3 +914,164 @@ def test_legacy_run_route_is_not_supported(client):
 
     assert response.status_code == 422
     assert "StirrupAgentWrapper does not implement /run" in response.json()["detail"]
+
+
+def test_a_model_sidecar_serves_the_runners_model_calls_and_stops_before_the_sandbox_is_released(
+    agent, client, root, monkeypatch
+):
+    agent.config.finish_tool_names = None
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="test/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+    )
+    model = _finishing_model()
+    events = []
+    sidecar = ModelSidecar(
+        model.base_url.removesuffix("/v1"),
+        19000,
+        _EPISODE.capture_key,
+        AsyncMock(side_effect=lambda: events.append("shutdown")),
+    )
+    start = AsyncMock(return_value=sidecar)
+    monkeypatch.setattr(app, "start_model_sidecar", start)
+    # The host's model address does not answer, so only calls through the sidecar reach the model.
+    monkeypatch.setattr(
+        StirrupAgentWrapper,
+        "resolve_model_base_url",
+        lambda *_: f"http://policy.invalid/ng-rollout/{_EPISODE.capture_key}/v1",
+    )
+    disconnect = AsyncSandbox.disconnect
+
+    async def record_disconnect(self, **kwargs):
+        events.append("disconnect")
+        await disconnect(self, **kwargs)
+
+    monkeypatch.setattr(AsyncSandbox, "disconnect", record_disconnect)
+    try:
+        seeded = _seed(client, sandbox_access=_sandbox_access(str(root)))
+        response = _respond(client)
+        closed = _close(client)
+    finally:
+        model.close()
+
+    assert seeded.status_code == 200
+    assert start.await_args.kwargs["rollout_id"] == _EPISODE.capture_key
+    assert response.status_code == 200, response.text
+    assert len(model.requests) == 2
+    assert closed.status_code == 200, closed.text
+    assert events == ["shutdown", "disconnect"]
+
+
+def test_a_sandbox_the_agent_starts_declares_the_model_sidecar(agent, monkeypatch):
+    agent.config.sandbox_provider = "sandbox"
+    agent.config.sandbox_config = {"sidecars": [{"name": "grader", "image": "test/grader"}]}
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="test/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+    )
+    specs = []
+
+    class Started(Exception):
+        pass
+
+    async def start(self, spec):
+        specs.append(spec)
+        raise Started
+
+    monkeypatch.setattr(app, "get_global_config_dict", lambda: {"sandbox": {"local": {}}})
+    monkeypatch.setattr(AsyncSandbox, "start", start)
+
+    with raises_agent_failure(Started):
+        _seed(TestClient(agent.setup_webserver()))
+
+    (spec,) = specs
+    assert [(sidecar.name, sidecar.image, sidecar.ports) for sidecar in spec.sidecars] == [
+        ("grader", "test/grader", ()),
+        ("gym-model", "test/gym:sidecar", (19001,)),
+    ]
+
+
+def test_a_model_sidecar_refuses_a_run_that_captures_training_tokens(agent, client):
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="test/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+    )
+    agent.server_client.global_config_dict = {"token_id_capture": {"enabled": True, "all_agents": True}}
+
+    response = _seed(client, sandbox_access=_sandbox_access())
+
+    assert response.status_code == 422
+    assert "cannot export training-token capture" in response.json()["detail"]
+
+
+def test_a_failed_sidecar_shutdown_is_reported_once_and_the_close_releases_the_sandbox(
+    agent, client, borrow, monkeypatch
+):
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="test/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+    )
+    box, _ = borrow(lambda command: _ok())
+    monkeypatch.setattr(sandbox.StirrupSessionState, "install_runtime", AsyncMock())
+    stop = AsyncMock(side_effect=ModelSidecarError("Model sidecar shutdown failed (1)"))
+    sidecar = ModelSidecar("http://gym-model:19001", 19000, _EPISODE.capture_key, stop)
+    monkeypatch.setattr(app, "start_model_sidecar", AsyncMock(return_value=sidecar))
+    assert _seed(client, sandbox_access=_sandbox_access()).status_code == 200
+
+    closed = _close(client).json()
+
+    # The lost stop is an observation gap, and Stirrup's close reports no harness termination receipt.
+    assert closed.get("cleanup_confirmed") is None
+    gaps = [(gap["code"], gap["detail"]) for gap in closed["agent_observations"]["gaps"]]
+    assert gaps.count(("model_sidecar_shutdown_failed", "ModelSidecarError: Model sidecar shutdown failed (1)")) == 1
+    # The stop runs once and the close is final.
+    assert stop.await_count == 1
+    assert box.disconnected
+
+
+class _UnreadyModelSidecar:
+    """A model sidecar whose server never reports ready, and whose stop request arrives or is lost."""
+
+    def __init__(self, *, delivered: bool) -> None:
+        self.delivered = delivered
+        self.stop_requests = 0
+        self.stopped = asyncio.Event()
+
+    def url(self, port: int) -> str:
+        return f"http://gym-model:{port}"
+
+    async def upload(self, local_path, remote_path) -> None:
+        pass
+
+    async def exec(self, *argv: str, timeout_s: float, on_stdout=None) -> SimpleNamespace:
+        if on_stdout is not None:
+            # The model server, silent until a stop reaches it.
+            await self.stopped.wait()
+        elif "stop" in argv[2]:
+            self.stop_requests += 1
+            if not self.delivered:
+                return SimpleNamespace(stdout=None, stderr="stop request lost", return_code=-1, error_type="sandbox")
+            self.stopped.set()
+        return SimpleNamespace(stdout="", stderr="", return_code=0, error_type=None)
+
+
+@pytest.mark.parametrize("delivered", [False, True], ids=["stop-lost", "stop-delivered"])
+def test_a_sidecar_that_never_gets_ready_is_stopped_once_by_the_failed_seed(
+    agent, client, borrow, monkeypatch, delivered
+):
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="test/gym:sidecar", upstream_base_url="https://inference.invalid/v1", start_timeout_s=0.5
+    )
+    box, _ = borrow(lambda command: _ok())
+    sidecar = _UnreadyModelSidecar(delivered=delivered)
+    box.sidecar = lambda name: sidecar
+    box.disconnect = AsyncMock()
+    monkeypatch.setattr(sandbox.StirrupSessionState, "install_runtime", AsyncMock())
+    model = {"responses_api_models": {"vllm_model": {"model": "served-model"}}}
+    monkeypatch.setattr(app, "get_global_config_dict", lambda: {"sandbox": {"local": {}}, "policy_model": model})
+
+    with raises_agent_failure(TimeoutError):
+        _seed(client, sandbox_access=_sandbox_access())
+    closed = _close(client).json()
+
+    # The failed start's stop is the sidecar's one shutdown, and the close releases the sandbox once.
+    assert sidecar.stop_requests == 1
+    box.disconnect.assert_awaited_once()
+    # Delivered or lost, the stop leaves nothing to report beyond the seed's own error.
+    assert closed.get("cleanup_confirmed") is None and closed.get("agent_observations") is None

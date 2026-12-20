@@ -3,6 +3,7 @@
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -33,11 +34,37 @@ TEST_TEMPLATE_ACTION = REPO_ROOT / ".github" / "actions" / "test-template" / "ac
 UNIT_TEST_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "unit-tests.yml"
 QWEN_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 
+# docker/Dockerfile is the source of truth for the uv pin; every other site must agree with it.
+_V = r"(\d+\.\d+\.\d+)"
+UV_PIN_SOURCES = {
+    "docker/Dockerfile": rf"^ARG UV_VERSION={_V}$",
+    "resources_servers/visual_browser/docker/visual-browser-runtime.Dockerfile": rf"ghcr\.io/astral-sh/uv:{_V}",
+    "scripts/ci/setup_dev.sh": rf"astral\.sh/uv/{_V}/install\.sh|uv-{_V}\"|== \"{_V}\"|= \"{_V}\"",
+    ".github/workflows/component-locks.yml": rf"astral\.sh/uv/{_V}/install\.sh",
+    ".github/workflows/unit-tests.yml": rf"astral\.sh/uv/{_V}/install\.sh",
+    ".github/workflows/full-test-suite.yml": rf"astral\.sh/uv/{_V}/install\.sh",
+}
+[UV_PIN] = set(
+    re.findall(UV_PIN_SOURCES["docker/Dockerfile"], (REPO_ROOT / "docker" / "Dockerfile").read_text(), re.M)
+)
+
+
+def test_uv_pin_is_identical_everywhere() -> None:
+    found: dict[str, set[str]] = {}
+    for rel, pattern in UV_PIN_SOURCES.items():
+        text = (REPO_ROOT / rel).read_text()
+        versions = {v for m in re.finditer(pattern, text, re.M) for v in m.groups() if v}
+        assert versions, f"{rel}: no uv pin matched {pattern!r}"
+        found[rel] = versions
+    assert set().union(*found.values()) == {UV_PIN}, f"uv pin drift: {found}"
+
+
 BEHAVIOR_CHANGING_ENV = {
     "GYM_CI_DEV_VENV_DIR": "/tmp/injected-driver-venv",
     "SKIP": "ruff",
     "NEMO_GYM_EXTRA_ROOTS": "/tmp/external-gym",
     "NEMO_GYM_CONFIG_DICT": '{"search_dir": "/tmp/external-gym"}',
+    "NEMO_GYM_CONFIG_DICT_FILE": "/tmp/external-gym/config.yaml",
     "NEMO_GYM_ALLOW_PRERELEASE": "true",
     "PYTHONPATH": "/tmp/python",
     "PYTHONSAFEPATH": "1",
@@ -70,7 +97,13 @@ def _environment_after_sanitizing(stage: str) -> dict[str, str]:
         ("lint", {"SKIP"}),
         (
             "core",
-            {"GYM_CI_DEV_VENV_DIR", "NEMO_GYM_EXTRA_ROOTS", "NEMO_GYM_CONFIG_DICT", "PYTHONPATH"},
+            {
+                "GYM_CI_DEV_VENV_DIR",
+                "NEMO_GYM_EXTRA_ROOTS",
+                "NEMO_GYM_CONFIG_DICT",
+                "NEMO_GYM_CONFIG_DICT_FILE",
+                "PYTHONPATH",
+            },
         ),
         (
             "server",
@@ -78,6 +111,7 @@ def _environment_after_sanitizing(stage: str) -> dict[str, str]:
                 "GYM_CI_DEV_VENV_DIR",
                 "NEMO_GYM_EXTRA_ROOTS",
                 "NEMO_GYM_CONFIG_DICT",
+                "NEMO_GYM_CONFIG_DICT_FILE",
                 "NEMO_GYM_ALLOW_PRERELEASE",
                 "PYTHONPATH",
                 "PYTHONSAFEPATH",
@@ -94,6 +128,21 @@ def test_ci_stage_removes_only_its_behavior_changing_environment(stage: str, rem
     for name, value in BEHAVIOR_CHANGING_ENV.items():
         if name not in removed:
             assert sanitized[name] == value
+
+
+@pytest.mark.parametrize("stage", ["core", "server"])
+def test_ci_stage_leaves_no_inherited_config(stage: str, tmp_path: Path) -> None:
+    env = os.environ | {
+        "NEMO_GYM_CONFIG_DICT": "sentinel: inherited",
+        # A file that does not exist: reading it would raise.
+        "NEMO_GYM_CONFIG_DICT_FILE": str(tmp_path / "inherited.yaml"),
+    }
+    read_config = "from nemo_gym.config.global_config import maybe_get_global_config_dict as read; print(read())"
+    command = f'source "{SANITIZER}"; gym_ci_sanitize_environment "{stage}"; "{sys.executable}" -c "{read_config}"'
+
+    result = subprocess.run(["bash", "-c", command], check=True, capture_output=True, text=True, env=env)
+
+    assert result.stdout.strip() == "None"
 
 
 def test_ci_environment_sanitizer_rejects_unknown_stage() -> None:
@@ -168,15 +217,220 @@ def test_full_suite_failure_classifier_rejects_deterministic_failures(tmp_path: 
 
 def test_full_suite_retry_is_bounded_and_reruns_only_failed_jobs() -> None:
     workflow = RETRY_FULL_TEST_WORKFLOW.read_text()
+    parsed = yaml.safe_load(workflow)
 
-    assert "github.event.workflow_run.run_attempt == 1" in workflow
-    assert "head_repository.full_name == github.repository" in workflow
-    assert "head_branch == github.event.repository.default_branch" in workflow
+    assert set(parsed[True]) == {"workflow_dispatch"}
+    assert set(parsed[True]["workflow_dispatch"]["inputs"]) == {"run_id"}
+    assert parsed["concurrency"]["group"] == "retry-full-test-suite-${{ inputs.run_id }}"
+    assert ".run_attempt == 1" in workflow
+    assert ".head_repository.full_name == $repository" in workflow
+    assert ".head_branch == $branch" in workflow
     assert "is_retryable_full_suite_failure.sh" in workflow
     assert "rerun-failed-jobs" in workflow
     assert 'select(.conclusion == "failure" and .name != "Server suite")' in workflow
     assert "At least one failed job was deterministic" in workflow
     assert "actions: write" in workflow
+
+
+RETRY_FAILED_JOBS_FILTER = '.jobs[] | select(.conclusion == "failure" and .name != "Server suite") | .id'
+RETRY_RUN_FIELDS = (
+    "name",
+    "path",
+    "run_attempt",
+    "status",
+    "conclusion",
+    "head_branch",
+    "head_sha",
+    "head_repository",
+)
+RETRY_HEAD_SHA = "a" * 40
+FAILED_FULL_SUITE_RUN = {
+    "name": "Full test suite",
+    "path": ".github/workflows/full-test-suite.yml",
+    "run_attempt": 1,
+    "status": "completed",
+    "conclusion": "failure",
+    "head_branch": "main",
+    "head_sha": RETRY_HEAD_SHA,
+    "head_repository": "NVIDIA-NeMo/Gym",
+}
+
+
+def test_full_suite_retry_confines_actions_write_to_the_retry_job() -> None:
+    workflow = yaml.safe_load(RETRY_FULL_TEST_WORKFLOW.read_text())
+    classify = workflow["jobs"]["classify-failed-jobs"]
+    retry = workflow["jobs"]["retry-failed-jobs"]
+
+    assert workflow["permissions"] == {}
+    assert set(workflow["jobs"]) == {"classify-failed-jobs", "retry-failed-jobs"}
+    assert classify["permissions"] == {"actions": "read", "contents": "read"}
+    assert retry["permissions"] == {"actions": "write"}
+    assert retry["name"] == "Retry failed jobs"
+    assert retry["needs"] == ["classify-failed-jobs"]
+    assert "if" not in classify
+    assert retry["if"] == "!cancelled() && needs.classify-failed-jobs.outputs.head_sha != ''"
+    read_run, classify_step = classify["steps"]
+    assert read_run["id"] == "run"
+    assert classify["outputs"]["head_sha"] == "${{ steps.run.outputs.head_sha }}"
+    assert classify_step["if"] == "steps.run.outputs.head_sha != ''"
+    assert classify_step["env"] == {"HEAD_SHA": "${{ steps.run.outputs.head_sha }}"}
+    assert "is_retryable_full_suite_failure.sh?ref=${HEAD_SHA}" in classify_step["run"]
+    assert RETRY_FAILED_JOBS_FILTER in classify_step["run"]
+    assert classify["env"]["RUN_ID"] == "${{ inputs.run_id }}"
+    assert retry["env"]["HEAD_SHA"] == "${{ needs.classify-failed-jobs.outputs.head_sha }}"
+    assert retry["env"]["RUN_ID"] == "${{ inputs.run_id }}"
+    assert retry["env"]["DEFAULT_BRANCH"] == "${{ github.event.repository.default_branch }}"
+    assert retry["env"]["RETRYABLE"] == "${{ needs.classify-failed-jobs.outputs.retryable }}"
+    assert retry["env"]["CLASSIFIED_JOB_IDS"] == "${{ needs.classify-failed-jobs.outputs.failed_job_ids }}"
+    [step] = retry["steps"]
+    assert set(step) == {"name", "run"}, "the retry job must not run actions or a checkout"
+    for repository_code in ("/contents/", "is_retryable", "/tmp/", "source ", "bash "):
+        assert repository_code not in step["run"], repository_code
+    assert RETRY_FAILED_JOBS_FILTER in step["run"]
+    assert f"[{', '.join(f'.{field}' for field in RETRY_RUN_FIELDS)}.full_name] | @tsv" in step["run"]
+
+
+def _run_retry_job(
+    tmp_path: Path, run: dict, failed_job_ids: list[int], **env: str
+) -> tuple[subprocess.CompletedProcess, str]:
+    job = yaml.safe_load(RETRY_FULL_TEST_WORKFLOW.read_text())["jobs"]["retry-failed-jobs"]
+    values = {
+        "GH_TOKEN": "token",
+        "CLASSIFY_RESULT": "success",
+        "CLASSIFIED_JOB_IDS": "7 11",
+        "DEFAULT_BRANCH": "main",
+        "HEAD_SHA": RETRY_HEAD_SHA,
+        "REPOSITORY": "NVIDIA-NeMo/Gym",
+        "RETRYABLE": "true",
+        "RUN_ID": "99",
+        **env,
+    }
+    assert set(values) == set(job["env"])
+    gh = tmp_path / "gh"
+    gh.write_text(
+        "#!/bin/bash\n"
+        'printf "%s\\n" "$*" >> "$GH_CALLS"\n'
+        'case "$*" in\n'
+        '  "api repos/NVIDIA-NeMo/Gym/actions/runs/99 --jq "*) printf "%s\\n" "$RUN_TSV";;\n'
+        '  "api --paginate repos/NVIDIA-NeMo/Gym/actions/runs/99/attempts/1/jobs?per_page=100 --jq "*)\n'
+        '    printf "%s" "$FAILED_JOB_IDS";;\n'
+        '  "api --method POST repos/NVIDIA-NeMo/Gym/actions/runs/99/rerun-failed-jobs") ;;\n'
+        '  *) echo "unexpected gh call: $*" >&2; exit 99;;\n'
+        "esac\n"
+    )
+    gh.chmod(0o755)
+    calls = tmp_path / "calls"
+    result = subprocess.run(
+        ["bash", "-e", "-c", job["steps"][0]["run"]],
+        env={
+            **os.environ,
+            **values,
+            "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+            "GH_CALLS": str(calls),
+            "RUN_TSV": "\t".join(str(run[field]) for field in RETRY_RUN_FIELDS),
+            "FAILED_JOB_IDS": "".join(f"{job_id}\n" for job_id in failed_job_ids),
+        },
+        capture_output=True,
+        text=True,
+    )
+    return result, calls.read_text() if calls.exists() else ""
+
+
+@pytest.mark.parametrize(
+    ("run_change", "failed_job_ids", "env", "outcome"),
+    [
+        ({}, [11, 7], {}, "retried"),
+        ({"run_attempt": 2}, [11, 7], {}, "skipped"),
+        ({"name": "Other workflow"}, [11, 7], {}, "skipped"),
+        ({"path": ".github/workflows/other.yml"}, [11, 7], {}, "skipped"),
+        ({"head_branch": "feature"}, [11, 7], {}, "skipped"),
+        ({"head_sha": "b" * 40}, [11, 7], {}, "skipped"),
+        ({"head_repository": "fork/Gym"}, [11, 7], {}, "skipped"),
+        ({"status": "in_progress"}, [11, 7], {}, "skipped"),
+        ({"conclusion": "success"}, [11, 7], {}, "skipped"),
+        ({}, [11, 7, 3], {}, "failed"),
+        ({}, [11], {}, "failed"),
+        ({}, [], {"CLASSIFIED_JOB_IDS": ""}, "failed"),
+        ({}, [11, 7], {"RETRYABLE": "false"}, "deterministic"),
+        ({}, [11, 7], {"CLASSIFY_RESULT": "failure", "RETRYABLE": "", "CLASSIFIED_JOB_IDS": ""}, "failed"),
+    ],
+)
+def test_full_suite_retry_rechecks_the_run_before_retrying(
+    tmp_path: Path, run_change: dict, failed_job_ids: list[int], env: dict, outcome: str
+) -> None:
+    result, calls = _run_retry_job(tmp_path, {**FAILED_FULL_SUITE_RUN, **run_change}, failed_job_ids, **env)
+
+    assert ("api --method POST" in calls) == (outcome == "retried"), calls
+    assert (result.returncode == 0) == (outcome != "failed"), result.stdout + result.stderr
+    if outcome == "skipped":
+        assert "is no longer a failed first attempt of Full test suite on main; not retrying." in result.stdout
+    if outcome == "deterministic":
+        assert "At least one failed job was deterministic; not retrying the run." in result.stdout
+
+
+def _run_read_run_step(tmp_path: Path, run: dict, run_id: str) -> tuple[subprocess.CompletedProcess, str]:
+    job = yaml.safe_load(RETRY_FULL_TEST_WORKFLOW.read_text())["jobs"]["classify-failed-jobs"]
+    gh = tmp_path / "gh"
+    gh.write_text(
+        "#!/bin/bash\n"
+        'printf "%s\\n" "$*" >> "$GH_CALLS"\n'
+        '[[ "$*" == "api repos/NVIDIA-NeMo/Gym/actions/runs/99" ]] || { echo "unexpected gh call: $*" >&2; exit 99; }\n'
+        'printf "%s\\n" "$RUN_JSON"\n'
+    )
+    gh.chmod(0o755)
+    output = tmp_path / "output"
+    output.touch()
+    result = subprocess.run(
+        ["bash", "-e", "-c", job["steps"][0]["run"]],
+        env={
+            **os.environ,
+            "GH_TOKEN": "token",
+            "DEFAULT_BRANCH": "main",
+            "REPOSITORY": "NVIDIA-NeMo/Gym",
+            "RUN_ID": run_id,
+            "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+            "GH_CALLS": str(tmp_path / "calls"),
+            "GITHUB_OUTPUT": str(output),
+            "RUN_JSON": json.dumps(
+                {**run, "head_repository": {"full_name": run["head_repository"]}, "id": 99, "event": "push"}
+            ),
+        },
+        capture_output=True,
+        text=True,
+    )
+    return result, output.read_text()
+
+
+@pytest.mark.parametrize(
+    ("run_change", "run_id", "outcome"),
+    [
+        ({}, "99", "eligible"),
+        ({"run_attempt": 2}, "99", "skipped"),
+        ({"name": "Other workflow"}, "99", "skipped"),
+        ({"path": ".github/workflows/other.yml"}, "99", "skipped"),
+        ({"head_branch": "feature"}, "99", "skipped"),
+        ({"head_repository": "fork/Gym"}, "99", "skipped"),
+        ({"status": "in_progress", "conclusion": None}, "99", "skipped"),
+        ({"conclusion": "success"}, "99", "skipped"),
+        ({"head_sha": "not-a-sha"}, "99", "failed"),
+        ({}, "0", "failed"),
+        ({}, "99; ls", "failed"),
+        ({}, "1" * 19, "failed"),
+    ],
+)
+def test_full_suite_retry_reads_the_dispatched_run_first(
+    tmp_path: Path, run_change: dict, run_id: str, outcome: str
+) -> None:
+    result, output = _run_read_run_step(tmp_path, {**FAILED_FULL_SUITE_RUN, **run_change}, run_id)
+
+    assert (result.returncode == 0) == (outcome != "failed"), result.stdout + result.stderr
+    assert output == (f"head_sha={RETRY_HEAD_SHA}\n" if outcome == "eligible" else "")
+    if outcome == "skipped":
+        assert "is not a failed first attempt of Full test suite on main; not retrying." in result.stdout
+    if run_id != "99":
+        assert "::error::" in result.stdout
+        assert run_id not in result.stdout
+        assert not (tmp_path / "calls").exists()
 
 
 def test_github_full_test_jobs_reclaim_disk_before_dependency_restore() -> None:
@@ -237,7 +491,7 @@ def test_full_test_server_setup_exposes_uv_in_current_and_later_steps(tmp_path: 
         "#!/bin/sh\n"
         'echo "$*" >> "$UV_TEST_CALLS"\n'
         'case "$1" in\n'
-        "  --version) echo 'uv 0.13.4' ;;\n"
+        f"  --version) echo 'uv {UV_PIN}' ;;\n"
         "  venv) mkdir -p .venv/bin; : > .venv/bin/activate ;;\n"
         "  sync) ;;\n"
         "  *) exit 2 ;;\n"
@@ -283,7 +537,7 @@ def test_full_test_server_setup_exposes_uv_in_current_and_later_steps(tmp_path: 
         text=True,
     )
     assert later_step.returncode == 0, later_step.stderr
-    assert later_step.stdout.strip() == "uv 0.13.4"
+    assert later_step.stdout.strip() == f"uv {UV_PIN}"
 
 
 def test_full_test_suite_installs_telemetry_extra_for_coverage_gate() -> None:
@@ -321,8 +575,13 @@ def test_cicd_main_wires_preflight_cpu_and_gpu_workflows() -> None:
     assert "      send_notification:" in workflow
     assert "  contents: read\n" in workflow
     assert "  pull-requests: read\n" in workflow
-    assert "id-token:" not in workflow
-    assert "uses: ./.github/workflows/unit-tests.yml" in workflow
+    assert workflow.count("id-token:") == 1
+    assert _cicd_main_jobs()["pre-flight"]["permissions"] == {
+        "contents": "read",
+        "pull-requests": "read",
+        "id-token": "write",
+    }
+    assert "uses: $/.github/workflows/unit-tests.yml" in workflow
     jobs = _cicd_main_jobs()
     base_ref = "${{ needs.pre-flight.outputs.base_ref }}"
     assert jobs["unit_tests"]["with"]["base-ref"] == base_ref
@@ -336,9 +595,9 @@ def test_cicd_main_wires_preflight_cpu_and_gpu_workflows() -> None:
         if step.get("uses") == "./.github/actions/classify-changes"
     ] == [base_ref]
     assert "uses: ./.github/actions/classify-changes" in workflow
-    assert "uses: ./.github/actions/test-template" in workflow
+    assert "uses: $/.github/actions/test-template" in workflow
     assert "base-ref: ${{ needs.pre-flight.outputs.base_ref }}" in workflow
-    assert "needs: [pre-flight, classify_changes, unit_tests]" in workflow
+    assert "needs: [pre-flight, classify_changes, cicd-wait-for-ci-command, unit_tests]" in workflow
     assert "needs: [pre-flight, classify_changes, unit_tests, container_build]" in workflow
     # Only unit_tests still uses the plain docs-only gate; container_build/
     # gpu_e2e_tests/provider_e2e_tests are schedule/workflow_dispatch-gated
@@ -390,7 +649,7 @@ def test_cicd_summary_accepts_only_expected_docs_only_skips() -> None:
     workflow = CICD_MAIN_WORKFLOW.read_text()
 
     assert (
-        "needs: [pre-flight, classify_changes, component_locks, unit_tests, container_build, gpu_e2e_tests, provider_e2e_tests]"
+        "needs: [pre-flight, classify_changes, cicd-wait-for-ci-command, component_locks, unit_tests, container_build, gpu_e2e_tests, provider_e2e_tests]"
         in workflow
     )
     assert "if: always() && !cancelled()" in workflow
@@ -416,6 +675,7 @@ def _run_step(job_name: str, step_name: str, env_overrides: dict[str, str]) -> s
 
 
 _ALL_SUCCESS_RESULTS = {
+    "CI_COMMAND_RESULT": "success",
     "PREFLIGHT_RESULT": "success",
     "CLASSIFY_RESULT": "success",
     "COMPONENT_LOCKS_RESULT": "success",
@@ -432,6 +692,13 @@ _ALL_SUCCESS_RESULTS = {
     [
         # PR/push events never gate on the nightly-only jobs.
         ("pull_request", {}, True),
+        ("push", {"CI_COMMAND_RESULT": "failure"}, False),
+        ("push", {"CI_COMMAND_RESULT": "cancelled"}, False),
+        ("push", {"CI_COMMAND_RESULT": "skipped"}, False),
+        ("push", {"CI_COMMAND_RESULT": ""}, False),
+        ("push", {"DOCS_ONLY": "true", "UNIT_TEST_RESULT": "skipped", "CI_COMMAND_RESULT": "failure"}, False),
+        ("schedule", {"CI_COMMAND_RESULT": "failure"}, False),
+        ("workflow_dispatch", {"CI_COMMAND_RESULT": "failure"}, False),
         ("pull_request", {"CONTAINER_BUILD_RESULT": "failure"}, True),
         ("pull_request", {"UNIT_TEST_RESULT": "failure"}, False),
         ("push", {"COMPONENT_LOCKS_RESULT": "failure"}, False),
@@ -488,16 +755,16 @@ def test_nemo_cicd_test_gate_matches_event_and_job_results(
 
 
 def test_component_lock_freshness_runs_in_required_pipeline() -> None:
-    """Check every managed lock on both platforms before the required summary can pass."""
+    """Check every managed lock on Ubuntu before the required summary can pass."""
     jobs = _cicd_main_jobs()
     locks = jobs["component_locks"]
-    assert locks["uses"] == "./.github/workflows/component-locks.yml"
+    assert locks["uses"] == "$/.github/workflows/component-locks.yml"
     assert "if" not in locks
     assert "component_locks" in jobs["Nemo_CICD_Test"]["needs"]
     workflow = yaml.load((REPO_ROOT / ".github/workflows/component-locks.yml").read_text(), Loader=yaml.BaseLoader)
     assert "workflow_call" in workflow["on"]
     check = workflow["jobs"]["check"]
-    assert check["strategy"]["matrix"]["os"] == ["ubuntu-latest", "macos-latest"]
+    assert check["strategy"]["matrix"]["os"] == ["ubuntu-latest"]
     assert any("python scripts/component_locks.py" in step.get("run", "") for step in check["steps"])
 
 
@@ -509,11 +776,12 @@ def test_cicd_nightly_jobs_require_upstream_success() -> None:
     # provider_e2e_tests) instead of each re-deriving github.event_name.
     # notify-failure deliberately does NOT use it (see
     # test_notify_failure_fires_even_if_classify_changes_is_skipped for why).
+    # Neither does publish_docs, which keeps the former workflow_run filter.
     assert workflow.count("needs.classify_changes.outputs.is_nightly == 'true'") == 3
     non_definition = workflow.replace(
         "is_nightly: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}", ""
     )
-    assert non_definition.count("github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'") == 1
+    assert non_definition.count("github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'") == 2
     assert "needs.pre-flight.result == 'success' &&" in workflow
     assert workflow.count("needs.classify_changes.result == 'success' &&") == 3
     assert "(needs.unit_tests.result == 'success' || needs.unit_tests.result == 'skipped')" in workflow
@@ -564,7 +832,7 @@ def test_notify_failure_ref_check_allows_only_main_and_release_branches(
 
 def test_notification_workflows_use_pinned_shared_summary_without_checkout() -> None:
     expected_action = (
-        "NVIDIA-NeMo/FW-CI-templates/.github/actions/notify-ci-failure@631c404d00a9e60afc591cd071d35d2e18f82fc6"
+        "NVIDIA-NeMo/FW-CI-templates/.github/actions/notify-ci-failure@60ab30e64eef6e68648a3c6c31c7521ac686420b"
     )
     ref_scripts = []
     for workflow_file in (CICD_MAIN_WORKFLOW, FULL_TEST_WORKFLOW):
@@ -588,7 +856,8 @@ def test_notification_workflows_use_pinned_shared_summary_without_checkout() -> 
         excluded_jobs = {"notify-failure", "merge-queue-notification"}
         if workflow_file == CICD_MAIN_WORKFLOW:
             # Harness P0 and compliance are reported separately and are not part of Gym's nightly gate.
-            excluded_jobs |= {"harness_conformance", "environment_server_compliance"}
+            # Docs publication runs after the notification.
+            excluded_jobs |= {"harness_conformance", "environment_server_compliance", "publish_docs"}
         assert set(notify["needs"]) == set(jobs) - excluded_jobs
         assert "failure()" in notify["if"]
         assert "always() && !cancelled()" in notify["if"]
@@ -795,15 +1064,14 @@ def test_provider_e2e_matrix_selects_config_model_and_secret_by_name() -> None:
     assert "provider: fireworks" in workflow
     assert "config: responses_api_models/inference_provider/configs/fireworks.yaml" in workflow
     assert "model: accounts/fireworks/models/gpt-oss-20b" in workflow
-    assert "model_api_key_secret_name: FIREWORKS" in workflow
-    assert "MODEL_API_KEY: ${{ secrets[matrix.model_api_key_secret_name] }}" in workflow
-    assert workflow.count("secrets[matrix.model_api_key_secret_name]") == 1
+    assert "MODEL_API_KEY: ${{ secrets.FIREWORKS }}" in workflow
+    assert "secrets[" not in workflow
     assert "model-api-key:" not in workflow
-    assert "needs: [classify_changes, unit_tests]" in workflow
+    assert "needs: [classify_changes, cicd-wait-for-ci-command, unit_tests]" in workflow
     assert "runs-on: ubuntu-latest" in workflow
     assert "UV_VERSION=\"$(sed -n 's/^ARG UV_VERSION=//p' docker/Dockerfile)\"" in workflow
     assert 'curl -LsSf "https://astral.sh/uv/${UV_VERSION}/install.sh" | sh' in workflow
-    assert "https://astral.sh/uv/0.13.4/install.sh" not in workflow
+    assert not re.search(r"astral\.sh/uv/\d", workflow)  # no hard-coded uv version; read from docker/Dockerfile
     assert "E2E_MODEL: ${{ matrix.model }}" in workflow
     assert "E2E_PROVIDER_CONFIG: ${{ matrix.config }}" in workflow
     assert "run: bash tests/e2e/run_inference_provider_e2e.sh" in workflow
@@ -1027,6 +1295,7 @@ printf '%s\\n' "$@" > "$INSTALL_TEST_STATE/installed"
         GITHUB_ENV=str(tmp_path / "github-env"),
         INSTALL_TEST_STATE=str(tmp_path),
         INSTALL_TEST_FAILURE=failure,
+        GYM_CI_APT_ETC=str(tmp_path / "no-apt-etc"),
     )
 
     result = subprocess.run(
@@ -1055,6 +1324,65 @@ printf '%s\\n' "$@" > "$INSTALL_TEST_STATE/installed"
     assert (tmp_path / "github-env").read_text() == f"UV_PYTHON_INSTALL_DIR={tmp_path}/runner/uv-python\n"
 
 
+@pytest.mark.parametrize("mirror_works", [True, False])
+def test_system_dependency_install_tries_the_aws_mirror_before_the_runner_sources(
+    tmp_path: Path, mirror_works: bool
+) -> None:
+    apt_etc = tmp_path / "apt-etc"
+    (apt_etc / "sources.list.d").mkdir(parents=True)
+    runner_sources = "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu/\nSuites: noble noble-updates\n"
+    (apt_etc / "sources.list.d" / "ubuntu.sources").write_text(runner_sources)
+    ppa = "deb https://ppa.launchpadcontent.net/git-core/ppa/ubuntu noble main\n"
+    (apt_etc / "sources.list.d" / "git-core.list").write_text(ppa)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _write_executable(bin_dir / "sudo", '#!/bin/sh\nexec "$@"\n')
+    _write_executable(bin_dir / "timeout", '#!/bin/sh\nshift\nexec "$@"\n')
+    _write_executable(bin_dir / "dpkg", "#!/bin/sh\nexit 0\n")
+    _write_executable(
+        bin_dir / "apt-get",
+        """#!/bin/sh
+set -eu
+sources=runner
+if test -n "${APT_CONFIG:-}"; then
+    parts=$(sed -n 's/^Dir::Etc::SourceParts "\\(.*\\)";$/\\1/p' "$APT_CONFIG")
+    grep -q 'URIs: http://mirror.test/ubuntu/' "$parts/ubuntu.sources"
+    grep -q 'ppa.launchpadcontent.net' "$parts/git-core.list"
+    sources=mirror
+fi
+echo "$1 $sources" >> "$INSTALL_TEST_STATE/calls"
+if test "$sources" = mirror && test "$INSTALL_TEST_MIRROR_WORKS" = 0; then exit 100; fi
+""",
+    )
+    env = os.environ.copy()
+    env.update(
+        PATH=f"{bin_dir}:{env['PATH']}",
+        RUNNER_TEMP=str(tmp_path / "runner"),
+        GITHUB_ENV=str(tmp_path / "github-env"),
+        INSTALL_TEST_STATE=str(tmp_path),
+        INSTALL_TEST_MIRROR_WORKS="1" if mirror_works else "0",
+        GYM_CI_APT_ETC=str(apt_etc),
+        GYM_CI_APT_MIRROR="http://mirror.test/ubuntu",
+    )
+
+    result = subprocess.run(
+        ["bash", str(REPO_ROOT / "scripts" / "ci" / "install_test_dependencies.sh")],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+
+    assert result.returncode == 0, result.stderr
+    calls = (tmp_path / "calls").read_text().splitlines()
+    if mirror_works:
+        assert calls == ["update mirror", "install mirror", "install mirror"]
+    else:
+        assert calls == ["update mirror", "update runner", "install runner", "install runner"]
+        assert "Falling back to the runner's APT sources" in result.stdout
+    assert (apt_etc / "sources.list.d" / "ubuntu.sources").read_text() == runner_sources
+
+
 def test_server_tests_propagates_absolute_cache_and_venv_roots(tmp_path: Path) -> None:
     repo_root = tmp_path / "repo"
     ci_dir = repo_root / "scripts" / "ci"
@@ -1072,7 +1400,7 @@ def test_server_tests_propagates_absolute_cache_and_venv_roots(tmp_path: Path) -
         """#!/usr/bin/env bash
 set -eu
 case "${1:-}" in
-    --version) printf '%s\\n' 'uv 0.13.4' ;;
+    --version) printf '%s\\n' 'uv __UV_PIN__' ;;
     cache) printf '%s\\n' "${UV_CACHE_DIR:-${HOME}/.cache/uv}" ;;
     venv)
         venv_dir="${@: -1}"
@@ -1084,7 +1412,7 @@ case "${1:-}" in
     lock|sync) ;;
     *) printf 'unexpected fake uv command: %s\\n' "$*" >&2; exit 2 ;;
 esac
-""",
+""".replace("__UV_PIN__", UV_PIN),
     )
     _write_executable(
         bin_dir / "ng_test_all",
@@ -1209,13 +1537,13 @@ def test_setup_dev_checks_lock_before_sync(tmp_path: Path, container: bool, lock
         """#!/usr/bin/env bash
 set -eu
 case "$1" in
-    --version) echo 'uv 0.13.4' ;;
+    --version) echo 'uv __UV_PIN__' ;;
     cache) echo "${UV_CACHE_DIR}" ;;
     lock) echo "$*" >> "${GYM_CI_CAPTURE}"; exit "${LOCK_STATUS}" ;;
     sync) echo "$*" >> "${GYM_CI_CAPTURE}" ;;
     *) echo "unexpected uv command: $*" >&2; exit 2 ;;
 esac
-""",
+""".replace("__UV_PIN__", UV_PIN),
     )
     venv = tmp_path / "venv"
     (venv / "bin").mkdir(parents=True)

@@ -21,7 +21,7 @@ import nemo_gym.data.tasks.harbor.manifest as manifest_module
 import nemo_gym.data.tasks.harbor.materialize as materialize_module
 import nemo_gym.data.tasks.harbor.prepare_builds as prepare_builds
 from nemo_gym.data.task_data import TaskDataValidator, load_task_data_schema
-from nemo_gym.data.tasks.harbor.digest import DIGEST_KEY, content_hash, context_digest
+from nemo_gym.data.tasks.harbor.digest import DIGEST_KEY, content_hash, context_digest, dockerignore
 from nemo_gym.data.tasks.harbor.dockerfile import (
     DEFAULT_PATH,
     RECORD_VERSION,
@@ -61,6 +61,7 @@ from nemo_gym.data.tasks.harbor.prepare import (
     AgentSelection,
     PreparedTaskset,
     build_run,
+    harness_output_limit,
     prepare_target,
     resolve_agent,
     run_images,
@@ -573,6 +574,109 @@ class TestLoadTask:
             load_task(write_task(tmp_path / "t", dockerfile="FROM ubuntu\nRUN true\nCOPY . /app"))
         with pytest.raises(HarborTaskError, match=r"needs a build \(RUN with a heredoc"):
             load_task(write_task(tmp_path / "t", dockerfile="FROM ubuntu\nRUN <<EOF\ntrue\nEOF"))
+
+    def write_copy_task(
+        self, tmp_path, dockerfile="FROM ubuntu:24.04\nWORKDIR /w\nCOPY docs /w/docs\n", dockerignore=None
+    ):
+        folder = write_task(tmp_path / "t", dockerfile=dockerfile)
+        (folder / "environment" / "docs").mkdir()
+        (folder / "environment" / "docs" / "a.txt").write_text("a\n")
+        if dockerignore is not None:
+            (folder / "environment" / ".dockerignore").write_text(dockerignore)
+        write_image_config(tmp_path, "ubuntu:24.04", Env=[f"PATH={IMAGE_PATH}"])
+        return folder
+
+    def test_a_copy_is_an_overlay_step_only_when_the_dataset_opts_in(self, tmp_path):
+        folder = self.write_copy_task(tmp_path)
+        with pytest.raises(HarborTaskError, match=r"needs a build \(COPY\)"):
+            load_task(folder)
+        (tmp_path / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
+        task = load_task(folder)
+        assert task.image == "ubuntu:24.04" and [step.command for step in task.overlay] == ["COPY docs /w/docs"]
+        assert task.needs_sandbox
+
+    def test_overlay_copy_refuses_a_missing_source_and_a_link(self, tmp_path):
+        folder = self.write_copy_task(tmp_path, "FROM ubuntu:24.04\nWORKDIR /w\nCOPY nope /w/nope\n")
+        (tmp_path / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
+        with pytest.raises(HarborTaskError, match="'nope' is missing or a link"):
+            load_task(folder)
+        (folder / "environment" / "real.txt").write_text("x")
+        (folder / "environment" / "nope").symlink_to("real.txt")
+        with pytest.raises(HarborTaskError, match="'nope' is missing or a link"):
+            load_task(folder)
+
+    @pytest.mark.parametrize("source", ["docs/secret.txt", "docs/sub"])
+    def test_overlay_copy_refuses_a_source_under_a_linked_folder_outside_the_task(self, tmp_path, source):
+        """`environment/docs` links outside the task: uploading `docs/...` would read host files docker build never sees."""
+        folder = self.write_copy_task(tmp_path, f"FROM ubuntu:24.04\nWORKDIR /w\nCOPY {source} /w/x\n")
+        outside = tmp_path / "outside"
+        (outside / "sub").mkdir(parents=True)
+        (outside / "secret.txt").write_text("host secret")
+        (outside / "sub" / "a.txt").write_text("host file")
+        shutil.rmtree(folder / "environment" / "docs", ignore_errors=True)
+        (folder / "environment" / "docs").symlink_to(outside, target_is_directory=True)
+        (tmp_path / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
+        with pytest.raises(HarborTaskError, match=f"'{source}' leaves the build context through a link"):
+            load_task(folder)
+
+    def test_overlay_copy_refuses_a_source_the_task_digest_skips(self, tmp_path):
+        """Docker would copy `x.pyc`, but the digest skips it, so editing it would not change the task."""
+        folder = self.write_copy_task(tmp_path, "FROM ubuntu:24.04\nWORKDIR /w\nCOPY x.pyc /w/\n")
+        (folder / "environment" / "x.pyc").write_bytes(b"\x00")
+        (tmp_path / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
+        with pytest.raises(HarborTaskError, match="'x.pyc' is a name the task digest skips"):
+            load_task(folder)
+
+    @pytest.mark.parametrize(
+        "dockerignore",
+        ["__pycache__/\n*.pyc\n.DS_Store\n", "Dockerfile\n.dockerignore\n", "*\n!Dockerfile\n!docs/\n!docs/**\n"],
+    )
+    def test_overlay_copy_takes_a_dockerignore_that_keeps_the_sources(self, tmp_path, dockerignore):
+        (tmp_path / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
+        assert load_task(self.write_copy_task(tmp_path, dockerignore=dockerignore)).overlay
+
+    def test_overlay_copy_of_a_source_the_dockerignore_leaves_out_needs_a_build(self, tmp_path):
+        """docker build would not find it, so the overlay must not upload it either."""
+        (tmp_path / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
+        folder = self.write_copy_task(tmp_path, dockerignore="*\n!Dockerfile\n")
+        with pytest.raises(HarborTaskError, match="'docs' is left out by .dockerignore"):
+            load_task(folder)
+
+    @pytest.mark.parametrize(
+        ("lines", "left_out", "kept"),
+        [
+            ("*.pyc\n__pycache__/\n", ["m.pyc", "__pycache__/x"], ["a/m.pyc", "a/__pycache__/x"]),
+            ("**/.git\n# note\n\n", [".git/config", "a/.git"], ["a/git"]),
+            ("*\n!input/\n!input/**\n", ["notes.txt"], ["input", "input/a/b.csv"]),
+            ("docs\n!docs/keep.txt\n", ["docs/x.txt", "docs"], ["docs/keep.txt", "documents"]),
+            ("/data/?.csv\n", ["data/a.csv"], ["data/ab.csv", "x/data/a.csv"]),
+        ],
+    )
+    def test_dockerignore_reads_patterns_as_docker_does(self, tmp_path, lines, left_out, kept):
+        """Docker's rules, through its SDK: patterns are anchored at the context root, `*` stays in one part, `**`
+        spans parts, a folder's match covers what is under it, and the last matching line wins."""
+        for path in left_out + kept:
+            if path != ".dockerignore" and not any(other.startswith(path + "/") for other in left_out + kept):
+                (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+                (tmp_path / path).write_text("x")
+        (tmp_path / ".dockerignore").write_text(lines)
+        ignored = dockerignore(tmp_path)
+        assert [ignored(path) for path in left_out + kept] == [True] * len(left_out) + [False] * len(kept)
+
+    def test_a_copy_the_overlay_cannot_reproduce_runs_the_recorded_build(self, tmp_path):
+        """Prepare plans such a context as a build (`needs_build` asks the same check); its record then wins."""
+        from nemo_gym.data.tasks.harbor.digest import context_digest
+
+        (tmp_path / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
+        folder = self.write_copy_task(tmp_path, dockerignore="docs\n")
+        with pytest.raises(HarborTaskError, match="left out by .dockerignore"):
+            load_task(folder)
+        built = "registry.example/ds-t:abc"
+        (tmp_path / BUILT_IMAGES_FILE).write_text(
+            json.dumps({context_digest(folder / "environment"): {"image": built}})
+        )
+        task = load_task(folder)
+        assert task.image == built and task.overlay == ()
 
     def test_overlay_dockerfile_records_the_run_lines(self, tmp_path):
         toml = HELLO_TOML + '\n[environment.env]\nDEBIAN_FRONTEND = "teletype"\n'
@@ -2504,15 +2608,43 @@ class TestCli:
         prepared.output_dir.mkdir(parents=True)
         return prepared
 
-    def test_build_run_advertises_node_ip_for_the_model_server_only(self, tmp_path):
+    @pytest.mark.parametrize("agent_name", ["hermes_agent", "simple"])
+    def test_build_run_advertises_node_ip_for_the_model_server_only(self, tmp_path, agent_name):
         """The sandboxed harness reaches the model server, so that is the one server the run config moves off
         loopback; the head server (its config endpoint returns the merged configuration), the agent and the
         environment server are not named and keep 127.0.0.1."""
-        agent = resolve_agent("hermes_agent")
+        agent = resolve_agent(agent_name)
         path, _ = build_run(self._prepared(tmp_path), agent, sandbox="opensandbox", overrides=[])
         written = yaml.safe_load(path.read_text())
         assert written["use_absolute_ip"] is True
         assert written["absolute_ip_server_types"] == ["responses_api_models"]
+        # A laptop's hostname may not resolve; a task-folder run falls back to the default route's address.
+        assert written["absolute_ip_route_fallback"] is True
+
+    @pytest.mark.parametrize("agent_name", ["opencode_agent", "hermes_agent"])
+    def test_a_benchmark_run_keeps_the_task_folder_run_settings_out(self, tmp_path, agent_name):
+        """A Harbor-backed ``--benchmark`` run goes through ``build_run`` too, but behaves as any other benchmark run:
+        no default-route fallback, and the model server's configuration refusals stay as they always were."""
+        agent = resolve_agent(agent_name)
+        path, _ = build_run(self._prepared(tmp_path), agent, sandbox="docker", overrides=[], benchmark_run=True)
+        written = yaml.safe_load(path.read_text())
+        assert written["use_absolute_ip"] is True
+        assert "absolute_ip_route_fallback" not in written
+        assert "forward_configuration_refusals" not in written
+
+    @pytest.mark.parametrize(
+        "agent_name,forwarded",
+        [("opencode_agent", True), ("pi_agent", True), ("hermes_agent", False), ("harbor_oracle_agent", False)],
+    )
+    def test_build_run_forwards_configuration_refusals_only_for_harnesses_that_report_them(
+        self, tmp_path, agent_name, forwarded
+    ):
+        """OpenCode and Pi report a refusal of invalid run settings as a rejected request, given its 400; any other
+        harness keeps the 500 the model server always gave it."""
+        agent = AgentSelection(tmp_path / "agent.yaml", agent_name, agent_name)
+        path, _ = build_run(self._prepared(tmp_path), agent, sandbox="docker", overrides=[])
+        written = yaml.safe_load(path.read_text())
+        assert written.get("forward_configuration_refusals", False) is forwarded
 
     def test_build_run_leaves_host_side_agent_on_loopback(self, tmp_path):
         agent = AgentSelection(tmp_path / "agent.yaml", "harbor_oracle_agent", "harbor_oracle_agent")
@@ -2526,6 +2658,82 @@ class TestCli:
         agent = AgentSelection(tmp_path / "agent.yaml", "hermes_agent", "hermes_agent", runs_in_sandbox=True)
         _, tokens = build_run(self._prepared(tmp_path), agent, sandbox=None, overrides=[override])
         assert [token for token in tokens if "use_absolute_ip" in token] == [override]
+
+    def test_resolve_agent_marks_harnesses_with_an_output_limit(self):
+        assert resolve_agent("opencode_agent").has_output_limit is True
+        assert resolve_agent("pi_agent").has_output_limit is True
+        assert resolve_agent("hermes_agent").has_output_limit is False
+        assert resolve_agent("terminus_2_sandboxed").has_output_limit is False
+
+    @pytest.mark.parametrize("flag", ["+responses_create_params.max_output_tokens=16384"])
+    def test_max_output_tokens_sets_the_harness_limit(self, tmp_path, flag):
+        """A task row takes no request overrides (the harness sends its own requests), so `--max-output-tokens`
+        becomes the harness's own `max_output_tokens` and leaves the collector's overrides."""
+        agent = resolve_agent("opencode_agent")
+        path, tokens = build_run(self._prepared(tmp_path), agent, sandbox="docker", overrides=[flag])
+        generated = yaml.safe_load(path.read_text())["harbor_ds_agent"]["responses_api_agents"]["opencode_agent"]
+        assert generated["max_output_tokens"] == 16384
+        assert not any(token.lstrip("+").startswith("responses_create_params.") for token in tokens)
+
+    def test_max_output_tokens_is_a_command_line_override_of_the_generated_agent(self, tmp_path):
+        """A config overlay loads after the generated YAML, so the limit must also reach the command line, which is
+        merged last; otherwise an overlay's `max_output_tokens` would beat the flag."""
+        agent = resolve_agent("opencode_agent")
+        _, tokens = build_run(
+            self._prepared(tmp_path),
+            agent,
+            sandbox="docker",
+            overrides=["+responses_create_params.max_output_tokens=32768"],
+        )
+        assert "++harbor_ds_agent.responses_api_agents.opencode_agent.max_output_tokens=32768" in tokens
+
+    def test_no_output_limit_override_without_the_flag(self, tmp_path):
+        agent = resolve_agent("opencode_agent")
+        _, tokens = build_run(self._prepared(tmp_path), agent, sandbox="docker", overrides=[])
+        assert not any("max_output_tokens" in token for token in tokens)
+
+    @pytest.mark.parametrize(
+        ("agent_name", "value", "message"),
+        [
+            ("hermes_agent", "16384", "hermes_agent has no `max_output_tokens` setting"),
+            ("opencode_agent", "0", "must be a positive integer"),
+            ("opencode_agent", "lots", "must be a positive integer"),
+        ],
+    )
+    def test_max_output_tokens_is_refused_when_it_cannot_apply(self, agent_name, value, message):
+        agent = resolve_agent(agent_name)
+        with pytest.raises(ValueError, match=message):
+            harness_output_limit([f"+responses_create_params.max_output_tokens={value}"], agent)
+
+    def test_max_output_tokens_is_ignored_for_the_oracle(self):
+        agent = resolve_agent("harbor_oracle")
+        assert harness_output_limit(["+responses_create_params.max_output_tokens=16"], agent) is None
+
+    def test_max_output_tokens_takes_the_last_request_limit_given(self):
+        """The command line puts a flag's translation before the raw overrides and merges the last override of a key
+        last, so a raw request limit after the flag is the effective one."""
+        agent = resolve_agent("opencode_agent")
+        overrides = [
+            "+responses_create_params.max_output_tokens=32768",
+            "++responses_create_params.max_output_tokens=8192",
+        ]
+        assert harness_output_limit(overrides, agent) == 8192
+
+    def test_max_output_tokens_flag_comes_before_an_explicit_override_of_the_generated_agent(self, tmp_path):
+        """An explicit override of the generated agent's own limit is more specific than the flag, so it is merged
+        after the flag's translation."""
+        agent = resolve_agent("opencode_agent")
+        limit = "harbor_ds_agent.responses_api_agents.opencode_agent.max_output_tokens"
+        _, tokens = build_run(
+            self._prepared(tmp_path),
+            agent,
+            sandbox="docker",
+            overrides=["+responses_create_params.max_output_tokens=32768", f"++{limit}=8192"],
+        )
+        assert [token for token in tokens if token.startswith(f"++{limit}=")] == [
+            f"++{limit}=32768",
+            f"++{limit}=8192",
+        ]
 
     def test_build_run_merges_caller_overlays_after_component_defaults(self, tmp_path):
         """A later config_paths entry wins and replaces lists, so a run overlay must come after the
@@ -2581,12 +2789,13 @@ def test_discovery_keeps_file_errors_inside_task_boundary(tmp_path, monkeypatch,
     assert isinstance(skipped["bad"], HarborTaskError)
 
 
-@pytest.mark.parametrize("section", ["environment", "agent", "verifier", "verifier.environment"])
+@pytest.mark.parametrize("section", ["environment", "agent", "verifier"])
 @pytest.mark.parametrize(
     "policy", ['network_mode = "no-network"', 'network_mode = "allowlist"', 'allowed_hosts = ["example.org"]']
 )
 def test_loader_rejects_unenforced_network_policies(tmp_path, section, policy):
-    # A shared-mode task: every phase's restriction is refused, the verifier's for a reason that names the fix.
+    # A shared-mode task: every phase's restriction is refused, the verifier's for a reason that names the fix. (A
+    # `[verifier.environment]` makes verification separate; its restriction is covered with the separate verifier.)
     with pytest.raises(HarborTaskError, match="network.*not supported") as excinfo:
         load_task(write_task(tmp_path / "t", toml=f"[{section}]\n{policy}\n"))
     if section == "verifier":
@@ -2630,6 +2839,106 @@ def test_loader_refuses_verifier_allowed_hosts_without_an_allowlist(tmp_path, po
     )
     with pytest.raises(HarborTaskError, match="allowed_hosts is only valid when network_mode='allowlist'"):
         load_task(write_task(tmp_path / "t", toml=toml))
+
+
+VERIFIER_IMAGE_TABLE = '\n[verifier.environment]\ndocker_image = "org/verifier:1"\n'
+
+
+@pytest.mark.parametrize(
+    ("restriction", "network"),
+    [
+        ("allow_internet = false", ("no-network", None)),
+        ('network_mode = "no-network"', ("no-network", None)),
+        ('network_mode = "allowlist"\nallowed_hosts = ["pypi.org"]', ("allowlist", ["pypi.org"])),
+    ],
+)
+def test_a_verifier_environments_restriction_is_the_separate_verifiers_network(tmp_path, restriction, network):
+    """A separate verifier with no `[verifier]` policy runs under its `[verifier.environment]` baseline, as Harbor
+    resolves it, so a restriction there (`allow_internet = false` in upstream tasks) is the verifier's network rather
+    than a refusal: the loader moves it to `[verifier]`, which the server applies to the verifier's sandbox alone, and
+    leaves the environment public. No dataset override is involved, so any task name loads this way."""
+    toml = SEPARATE_VERIFIER_TOML + VERIFIER_IMAGE_TABLE + restriction + "\n"
+    task = load_task(write_task(tmp_path / "any-task", toml=toml))
+    verifier = task.config.verifier
+    assert not task.config.is_shared_verifier
+    assert (verifier.network_mode, verifier.allowed_hosts) == network
+    assert (verifier.environment.network_mode, verifier.environment.allowed_hosts) == ("public", None)
+    assert verifier.environment.docker_image == "org/verifier:1"
+    # The agent's environment is untouched.
+    assert (task.config.environment.network_mode, task.config.environment.allowed_hosts) == ("public", None)
+
+
+PYPI_ALLOWLIST = 'network_mode = "allowlist"\nallowed_hosts = ["pypi.org"]'
+
+
+@pytest.mark.parametrize(
+    ("explicit", "restriction", "network"),
+    [
+        # The environment's own policy: Harbor makes no switch around grading, so one policy for the sandbox is Harbor's.
+        ('network_mode = "no-network"', "allow_internet = false", ("no-network", None)),
+        ('network_mode = "no-network"', 'network_mode = "no-network"', ("no-network", None)),
+        (PYPI_ALLOWLIST, PYPI_ALLOWLIST, ("allowlist", ["pypi.org"])),
+        # Any other: Harbor would start the verifier under the environment's policy and switch only to grade.
+        ('network_mode = "public"', "allow_internet = false", None),
+        ('network_mode = "no-network"', PYPI_ALLOWLIST, None),
+        (PYPI_ALLOWLIST, "allow_internet = false", None),
+        (PYPI_ALLOWLIST, 'network_mode = "allowlist"\nallowed_hosts = ["example.org"]', None),
+    ],
+)
+def test_an_explicit_verifier_policy_must_be_its_restricted_environments(tmp_path, explicit, restriction, network):
+    """Harbor starts a separate verifier under its `[verifier.environment]` policy and switches to an explicit
+    `[verifier]` one only around grading (`Trial._phase_network_policy`). Gym applies one policy for the verifier
+    sandbox's whole lifetime, image startup and health checks included, so next to a restricted environment an explicit
+    `[verifier]` policy loads only when it is the environment's (no switch in Harbor either). One that would need the
+    switch is refused rather than applied from the sandbox's creation."""
+    toml = SEPARATE_VERIFIER_TOML.replace(
+        'environment_mode = "separate"', f'environment_mode = "separate"\n{explicit}'
+    )
+    folder = write_task(tmp_path / "any-task", toml=toml + VERIFIER_IMAGE_TABLE + restriction + "\n")
+    if network is None:
+        with pytest.raises(HarborTaskError, match=r"differs from the restricted \[verifier\.environment\] one"):
+            load_task(folder)
+        return
+    verifier = load_task(folder).config.verifier
+    assert (verifier.network_mode, verifier.allowed_hosts) == network
+    assert (verifier.environment.network_mode, verifier.environment.allowed_hosts) == ("public", None)
+
+
+@pytest.mark.parametrize(
+    ("hosts", "restriction", "table"),
+    [
+        # `[verifier]` hosts with no mode of their own, which the inherited policy used to overwrite.
+        ('allowed_hosts = ["example.org"]', "allow_internet = false", "verifier"),
+        ('allowed_hosts = ["example.org"]', PYPI_ALLOWLIST, "verifier"),
+        # Hosts on a restricted environment that is not an allowlist.
+        ("", 'network_mode = "no-network"\nallowed_hosts = ["example.org"]', "verifier.environment"),
+    ],
+)
+def test_each_tables_allowed_hosts_are_checked_against_its_own_mode_before_inheriting(
+    tmp_path, hosts, restriction, table
+):
+    """`allowed_hosts` is only valid next to `network_mode = "allowlist"` in the same table, as in Harbor. Each table is
+    checked as written before `[verifier]` inherits the environment's restriction, so a `[verifier]` with hosts and no
+    mode is refused as it is without a `[verifier.environment]`, not overwritten by the inherited policy."""
+    toml = SEPARATE_VERIFIER_TOML.replace('environment_mode = "separate"', f'environment_mode = "separate"\n{hosts}')
+    folder = write_task(tmp_path / "any-task", toml=toml + VERIFIER_IMAGE_TABLE + restriction + "\n")
+    message = f"[{table}] allowed_hosts is only valid when network_mode='allowlist'"
+    with pytest.raises(HarborTaskError, match=re.escape(message)):
+        load_task(folder)
+
+
+def test_a_verifier_environments_restriction_with_steps_or_stray_hosts_is_still_refused(tmp_path):
+    """A multi-step task's steps resolve their own verifier environments, so its task-level `[verifier.environment]`
+    restriction is not moved to `[verifier]` and stays refused, as the steps' own are; so are `allowed_hosts` there
+    without an allowlist."""
+    restricted = SEPARATE_VERIFIER_TOML + VERIFIER_IMAGE_TABLE + "allow_internet = false\n"
+    steps = _with_steps(write_task(tmp_path / "steps", toml=restricted + '\n[[steps]]\nname = "plan"\n'), ["plan"])
+    hosts = write_task(
+        tmp_path / "hosts", toml=SEPARATE_VERIFIER_TOML + VERIFIER_IMAGE_TABLE + 'allowed_hosts = ["example.org"]\n'
+    )
+    for folder in (steps, hosts):
+        with pytest.raises(HarborTaskError, match="verifier.environment network restrictions are not supported yet"):
+            load_task(folder)
 
 
 def test_declared_sidecar_inputs_come_from_dataset_toml_and_are_plain_file_names(tmp_path):
@@ -3499,6 +3808,57 @@ def test_generated_run_passes_full_config_validation(tmp_path, monkeypatch, task
     assert taskset in run.environment_server_routes
 
 
+@pytest.mark.usefixtures("fake_registry")  # prepare records base images; never reach Docker Hub
+@pytest.mark.parametrize(
+    ("raw_overrides", "expected"),
+    [
+        # The flag beats a config file that sets the generated agent's own limit.
+        ([], 32768),
+        # An explicit override of that limit is more specific than the flag, so it follows it.
+        (["++harbor_ds_agent.responses_api_agents.opencode_agent.max_output_tokens=8192"], 8192),
+        # A raw request limit given after the flag replaces it, as any later override of a key does.
+        (["++responses_create_params.max_output_tokens=8192"], 8192),
+    ],
+)
+def test_max_output_tokens_precedence_in_the_loaded_run_config(tmp_path, monkeypatch, raw_overrides, expected):
+    import sys
+
+    import nemo_gym.config.global_config as global_config
+    from nemo_gym import PARENT_DIR
+    from nemo_gym.cli.main import _merge_config_paths
+    from nemo_gym.config.global_config import get_global_config_dict
+
+    write_task(tmp_path / "ds" / "a")
+    overlay = tmp_path / "overlay.yaml"
+    overlay.write_text(
+        yaml.safe_dump(
+            {"harbor_ds_agent": {"responses_api_agents": {"opencode_agent": {"max_output_tokens": 131072}}}}
+        )
+    )
+    prepared = prepare_target(str(tmp_path / "ds"), output_root=tmp_path / "out")
+    # The command line puts the translated flags, here the overlay and the limit, before the raw overrides.
+    _, tokens = build_run(
+        prepared,
+        resolve_agent("opencode_agent"),
+        sandbox="opensandbox",
+        overrides=[
+            f"+config_paths=[{PARENT_DIR / 'responses_api_models/openai_model/configs/openai_model.yaml'}]",
+            f"+config_paths=[{overlay}]",
+            "+responses_create_params.max_output_tokens=32768",
+            *raw_overrides,
+            "+policy_model_name=test-model",
+            "+policy_base_url=http://127.0.0.1:1/v1",
+            "+policy_api_key=unused",
+        ],
+    )
+    monkeypatch.setattr(sys, "argv", ["e2e", *_merge_config_paths(tokens)])
+    monkeypatch.setattr(global_config, "_GLOBAL_CONFIG_DICT", None)
+    monkeypatch.setattr(global_config, "gethostbyname", lambda _: "192.0.2.20")
+    config = get_global_config_dict()
+    assert config["harbor_ds_agent"]["responses_api_agents"]["opencode_agent"]["max_output_tokens"] == expected
+    assert "responses_create_params" not in config or "max_output_tokens" not in config["responses_create_params"]
+
+
 def test_interrupted_cache_repair_preserves_pending_pins(tmp_path, registry_repo, monkeypatch):
     import shutil
 
@@ -4066,7 +4426,13 @@ class TestComposeVolumeSourcesAtPrepare:
             "  volume_sources:\n    pgdata: datasets/pgdata\n"
         )
         monkeypatch.setattr(harbor_cli, "resolve_sandbox_config", lambda name: provider)
+        monkeypatch.setattr(
+            "nemo_gym.data.tasks.harbor.prepare_settings.resolve_sandbox_config", lambda name: provider
+        )
         monkeypatch.setattr(cli_eval, "resolve_sandbox_config", lambda name: provider)
+        monkeypatch.setattr(
+            "nemo_gym.data.tasks.harbor.prepare_settings.resolve_sandbox_config", lambda name: provider
+        )
         monkeypatch.delenv("M22_UNSET_KEY", raising=False)
         return dotenv, provider
 
@@ -4204,6 +4570,9 @@ class TestComposeVolumeSourcesAtPrepare:
             "          password: ${gitlab_registry_password}\n"
         )
         monkeypatch.setattr(cli_eval, "resolve_sandbox_config", lambda name: provider)
+        monkeypatch.setattr(
+            "nemo_gym.data.tasks.harbor.prepare_settings.resolve_sandbox_config", lambda name: provider
+        )
 
         from nemo_gym.cli.eval import registry_credentials_from_overrides
 
@@ -4522,12 +4891,23 @@ class TestTrainingMetadata:
         assert dataset_entry("ds", rows, None)["verified"] is False
         assert "allowed_agents" not in dataset_entry("ds", rows, None)
 
+    def test_overlay_copy_is_a_real_boolean(self, tmp_path):
+        from nemo_gym.data.tasks.harbor.dataset_config import read_dataset_config
+
+        (tmp_path / "dataset.toml").write_text('[gym]\noverlay_copy = "yes"\n')
+        with pytest.raises(ValueError, match="overlay_copy"):
+            read_dataset_config(tmp_path)
+        (tmp_path / "dataset.toml").write_text("[gym]\noverlay_copy = true\n")
+        assert read_dataset_config(tmp_path).overlay_copy is True and not read_dataset_config(tmp_path).is_empty
+
     @pytest.mark.parametrize(
         "table",
         [
             {"defaults": {"num_repeats": 4}},
             {"domain": "coding"},
+            {"name": "ds_v2"},
             {"verified": True},
+            {"overlay_copy": True},
             {"allowed_agents": ["hermes_agent"]},
             {"license": "MIT"},
             {"type": "benchmark"},
@@ -4548,6 +4928,80 @@ class TestTrainingMetadata:
         )
         assert shaping.shapes_tasks and task_digest("f" * 64, shaping, "a") != "f" * 64
         assert task_digest("f" * 64, with_repeats, "a") == task_digest("f" * 64, shaping, "a")
+
+    def test_explicit_dataset_identity_preserves_task_routing(self, tmp_path):
+        from nemo_gym.data.tasks.harbor.dataset_config import GymDatasetConfig
+
+        folder = tmp_path / "ds"
+        write_task(folder / "a")
+        (folder / "dataset.toml").write_text('[gym]\nname = "ds_v2"\n')
+        for target in (folder, folder / "a"):
+            prepared = prepare_target(str(target), output_root=tmp_path / "out" / target.name)
+            assert prepared.taskset == target.name
+            assert prepared.task_source == "ds_v2"
+            row = json.loads(prepared.rows_path.read_text().splitlines()[0])
+            assert row[TASK_SOURCE_KEY] == "ds_v2"
+            assert row["task_id"] == {"taskset": target.name, "task_id": "a"}
+            entry = dataset_entry(prepared.taskset, prepared.rows_path, prepared.dataset)
+            assert entry["name"] == "ds_v2"
+        assert dataset_entry("ds", tmp_path / "rows.jsonl", GymDatasetConfig())["name"] == "ds"
+
+    @pytest.mark.parametrize("dataset_name", ["ds", "ds_v2"])
+    @pytest.mark.parametrize("consumer", ["collation", "pairing"])
+    def test_dataset_identity_preserves_schema_and_agent_restrictions(self, tmp_path, dataset_name, consumer):
+        from omegaconf import OmegaConf
+
+        from nemo_gym.config.global_config import GlobalConfigDictParser
+        from nemo_gym.data.dataset_preparation import TrainDataProcessor, TrainDataProcessorConfig
+        from nemo_gym.data.tasks.harbor.dataset_config import GymDatasetConfig
+        from nemo_gym.rollouts.rollout_collection import RolloutCollectionHelper
+
+        folder = tmp_path / "ds"
+        task_path = write_task(folder / "a")
+        (folder / "task_data.py").write_text(
+            "from pydantic import BaseModel\nclass TaskData(BaseModel):\n    question: str\n    answer: str\n"
+        )
+        (task_path / "task_data.json").write_text(json.dumps({"question": "q", "answer": "a"}))
+        tasks = [load_task(task_path)]
+        rows_path = tmp_path / "rows.jsonl"
+        rows = write_rows(tasks, "ds", rows_path, task_source=dataset_name)
+        config = run_config(
+            taskset="ds",
+            folder=folder,
+            tasks=tasks,
+            rows_path=rows_path,
+            agent_instance_name="hermes_agent",
+            agent_impl="hermes_agent",
+            dataset=GymDatasetConfig(name=dataset_name, license="MIT", allowed_agents=["hermes_agent"]),
+        )
+        for name, kind, impl in (
+            ("harbor_ds_agent", "responses_api_agents", "hermes_agent"),
+            ("harbor_ds_environment", "environment_servers", "harbor"),
+        ):
+            config[name].pop("_inherit_from")
+            config[name][kind][impl]["entrypoint"] = "app.py"
+        config = GlobalConfigDictParser().parse_no_environment(OmegaConf.create(config))
+
+        if consumer == "collation":
+            processor = TrainDataProcessor()
+            settings = TrainDataProcessorConfig(output_dirpath=str(tmp_path / "out"), mode="train_preparation")
+            instances = processor.load_and_validate_server_instance_configs(settings, config)
+            paths = processor._collate_samples_single_type(
+                "validation", instances, task_data_validation="error", output_dir=tmp_path / "prepared"
+            )
+            assert len(paths) == 1
+            row = json.loads(paths[0].read_text())
+            assert row["task_source"] == dataset_name
+            assert row["task_id"] == {"taskset": "ds", "task_id": "a"}
+            assert row["task_input"]["task_data"]["question"] == "q"
+            assert row["task_input"]["task_data"]["answer"] == "a"
+        else:
+            paired = [rows[0] | {"agent_ref": {"name": "harbor_ds_agent"}}]
+            RolloutCollectionHelper._validate_agent_pairings(paired, config)
+            config["other_agent"] = {"responses_api_agents": {"codex_agent": {}}}
+            paired[0]["agent_ref"]["name"] = "other_agent"
+            with pytest.raises(ValueError, match=f"dataset '{dataset_name}' admits only: hermes_agent"):
+                RolloutCollectionHelper._validate_agent_pairings(paired, config)
 
     def test_prepare_refuses_a_harness_the_dataset_does_not_admit(self, tmp_path):
         folder = tmp_path / "ds"
@@ -4926,3 +5380,97 @@ def test_a_task_shipping_harbors_seed_trajectory_loads_for_the_oracle_and_the_fi
     assert is_covered("trajectory.json") and content_hash(root) != before
     # The package store's hash (what a fetch verifies) covers the file as the folder digest does.
     assert archive_hash(root) == content_hash(root)
+
+
+class TestHarborOutputRoot:
+    """`+harbor_output_root=DIR` moves a task TARGET's prepared rows and run config out of the working directory."""
+
+    def _target_args(self, tmp_path):
+        import argparse
+
+        def fail(message):
+            raise SystemExit(message)
+
+        folder = tmp_path / "ds"
+        write_task(folder / "a")
+        return argparse.Namespace(
+            target=str(folder), agent="hermes_agent", sandbox="opensandbox", _parser=argparse.Namespace(error=fail)
+        )
+
+    def _prepare(self, args, overrides, sandbox="opensandbox"):
+        agent = resolve_agent("hermes_agent")
+        prepared = cli_eval._prepare_for_agent(args, overrides, agent, sandbox)
+        config_path, tokens = build_run(prepared, agent, sandbox=sandbox, overrides=overrides)
+        return prepared, config_path, tokens
+
+    def test_prepared_rows_do_not_depend_on_the_working_directory_when_the_output_root_is_set(
+        self, tmp_path, monkeypatch
+    ):
+        """A submitted run prepares in a fresh checkout on every allocation. The run config names the rows file, and a
+        continuation compares that config with the saved run's, so with the output root set (to a folder in the job
+        directory) two preparations from different working directories must write the same config."""
+        args = self._target_args(tmp_path)
+        root = tmp_path / "job" / "artifacts" / "harbor"
+        overrides = [f"+harbor_output_root={root}"]
+        configs = []
+        for name in ("checkout_a", "checkout_b"):
+            checkout = tmp_path / name
+            checkout.mkdir()
+            monkeypatch.chdir(checkout)
+            prepared, config_path, tokens = self._prepare(args, overrides)
+            assert config_path.parent == root / "ds" and prepared.rows_path.is_relative_to(root)
+            assert not any("harbor_output_root" in token for token in tokens)
+            configs.append(config_path.read_text())
+            assert not (checkout / "results").exists()
+        assert configs[0] == configs[1]
+        assert str(root / "ds") in configs[0]
+
+    @pytest.mark.parametrize("quoted", ["'{root}'", "{root}"])
+    def test_a_hydra_quoted_output_root_is_the_path_it_spells(self, tmp_path, monkeypatch, quoted):
+        """`+harbor_output_root='/tmp/prepared rows'` is the folder `/tmp/prepared rows`, not a name with quotes in
+        it that lands beneath the working directory."""
+        from nemo_gym.data.tasks.harbor.prepare import output_root_from_overrides
+
+        root = tmp_path / "prepared rows"
+        overrides = ["+harbor_output_root=" + quoted.format(root=root)]
+        assert output_root_from_overrides(overrides) == root
+        monkeypatch.chdir(tmp_path)
+        prepared, config_path, _ = self._prepare(self._target_args(tmp_path), overrides, sandbox=None)
+        assert config_path.parent == root / "ds" and prepared.rows_path.is_relative_to(root)
+        assert not any(path.name.startswith("'") for path in tmp_path.iterdir())
+
+    def test_an_empty_output_root_is_the_default_and_a_non_path_is_refused(self, tmp_path, monkeypatch):
+        from nemo_gym.data.tasks.harbor.prepare import DEFAULT_OUTPUT_ROOT, output_root_from_overrides
+
+        assert output_root_from_overrides([]) == DEFAULT_OUTPUT_ROOT
+        assert output_root_from_overrides(["+harbor_output_root=''"]) == DEFAULT_OUTPUT_ROOT
+        with pytest.raises(ValueError, match="path string"):
+            output_root_from_overrides(["+harbor_output_root=3"])
+        monkeypatch.chdir(tmp_path)
+        with pytest.raises(SystemExit, match="path string"):
+            self._prepare(self._target_args(tmp_path), ["+harbor_output_root=3"])
+
+    @pytest.mark.parametrize("overrides", [[], ["+harbor_output_root={root}"]])
+    def test_the_oracle_run_prepares_under_the_output_root(self, tmp_path, monkeypatch, overrides):
+        """`gym eval run TARGET --agent harbor_oracle_agent` goes through the validation path; with the output root set
+        it prepares and renders there too, keeping its own validation/ folder, so a submitted oracle run does not
+        write into the checkout."""
+        root = tmp_path / "job" / "artifacts" / "harbor"
+        overrides = [token.format(root=root) for token in overrides]
+        seen = {}
+
+        class Stop(Exception):
+            pass
+
+        def capture(target, **kwargs):
+            seen.update(kwargs)
+            raise Stop
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(cli_eval, "prepare_target", capture)
+        args = self._target_args(tmp_path)
+        with pytest.raises(Stop):
+            cli_eval.validate_target(args, overrides, agent=resolve_agent("harbor_oracle_agent"))
+        expected = root if overrides else Path("results/harbor")
+        assert seen["output_root"] == expected / "validation"
+        assert seen["render_root"] == expected

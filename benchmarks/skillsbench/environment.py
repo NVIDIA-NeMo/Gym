@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 
@@ -18,13 +20,30 @@ from benchmarks.skillsbench.observations import VERIFIER_EXECUTION_FILE, verifie
 from responses_api_agents.harbor_agent.custom_envs.nemo_gym_sandbox.environment import NemoGymSandboxEnvironment
 
 
+# Java tasks download from Maven Central during verification, and parallel sandboxes get HTTP 429.
+# This is the read-through Google mirror the SWE servers already use; artifacts are identical.
+MAVEN_MIRROR_SETTINGS = (
+    Path(__file__).resolve().parents[2] / "responses_api_agents" / "swe_agents" / "maven_mirror" / "settings.xml"
+)
+MAVEN_SETTINGS_PATH = "/root/.m2/settings.xml"
+# OpenJDK 7 sends no SNI, so TLS to the mirror fails, and its own settings name dead Travis mirrors. Its Maven 3.6
+# allows HTTP, so the global settings send every repository to the mirror's HTTP endpoint (covers the verifier too).
+MAVEN_HTTP_MIRROR_TASKS = frozenset({"fix-build-google-auto"})
+MAVEN_HTTP_MIRROR_ID = "google-maven-central-http"
+MAVEN_HTTP_MIRROR = (
+    f"<mirror><id>{MAVEN_HTTP_MIRROR_ID}</id><mirrorOf>*</mirrorOf>"
+    "<url>http://maven-central.storage-download.googleapis.com/maven2/</url></mirror>"
+)
+
+
 class SkillsBenchSandboxEnvironment(NemoGymSandboxEnvironment):
     """Use upstream task images and stage skills when a sandbox starts."""
 
-    def __init__(self, *args, skill_mode: str = "with-skill", **kwargs):
+    def __init__(self, *args, skill_mode: str = "with-skill", maven_mirror: bool = True, **kwargs):
         if skill_mode not in {"with-skill", "no-skill"}:
             raise ValueError(f"Invalid SkillsBench skill mode: {skill_mode!r}")
         self._skill_mode = skill_mode
+        self._maven_mirror = maven_mirror
         if "sandbox_provider" not in kwargs:
             # Passed only to the Ray task, never serialized into Harbor job/trial configs.
             kwargs["sandbox_provider"] = json.loads(os.environ["SKILLSBENCH_SANDBOX_CONFIG"])
@@ -40,6 +59,10 @@ class SkillsBenchSandboxEnvironment(NemoGymSandboxEnvironment):
     async def start(self, force_build: bool) -> None:
         await super().start(force_build)
         try:
+            if self._maven_mirror and self.environment_name in MAVEN_HTTP_MIRROR_TASKS:
+                await self._install_global_http_maven_mirror()
+            elif self._maven_mirror:
+                await self._install_maven_mirror()
             await self._stage_skills()
         except BaseException:
             await self.stop(delete=True)
@@ -70,6 +93,28 @@ class SkillsBenchSandboxEnvironment(NemoGymSandboxEnvironment):
                 )
             )
         return result
+
+    async def _install_maven_mirror(self) -> None:
+        # A settings file from the task image or the sandbox provider wins.
+        target = shlex.quote(MAVEN_SETTINGS_PATH)
+        result = await self.exec(
+            f"[ -e {target} ] || {{ mkdir -p /root/.m2 && printf '%s' "
+            f"{shlex.quote(MAVEN_MIRROR_SETTINGS.read_text())} > {target}; }}",
+            timeout_sec=60,
+        )
+        if result.return_code != 0:
+            raise RuntimeError(f"Failed to install the Maven mirror: {result.stderr or result.stdout}")
+
+    async def _install_global_http_maven_mirror(self) -> None:
+        # Maven's global settings live in <maven home>/conf; their single <mirrors> element gets the entry.
+        result = await self.exec(
+            's="$(dirname "$(dirname "$(readlink -f "$(command -v mvn)")")")/conf/settings.xml" && '
+            f'{{ grep -q {MAVEN_HTTP_MIRROR_ID} "$s" || {{ grep -q "<mirrors>" "$s" && '
+            f'sed \'s|<mirrors>|<mirrors>{MAVEN_HTTP_MIRROR}|\' "$s" > "$s.gym" && mv "$s.gym" "$s"; }}; }}',
+            timeout_sec=60,
+        )
+        if result.return_code != 0:
+            raise RuntimeError(f"Failed to install the Maven mirror: {result.stderr or result.stdout}")
 
     async def _stage_skills(self) -> None:
         if self._skill_mode == "no-skill":

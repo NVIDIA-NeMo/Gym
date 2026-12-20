@@ -162,7 +162,7 @@ async def test_runner_sandbox_environment_runs_commands_through_the_provider(tmp
             )
             return SandboxExecResult(done.stdout, done.stderr, done.returncode)
 
-        async def disconnect(self):
+        async def disconnect(self, **_):
             pass
 
     with (
@@ -234,9 +234,12 @@ async def test_close_during_a_run_confirms_cleanup_only_for_an_owned_sandbox(own
         workdir="/repo",
     )
     state.task = asyncio.create_task(asyncio.sleep(60))
-    close = await agent()._close_agent_session_state(state)
+    server = agent()
+    close = await server._close_agent_session_state(state)
     # A borrowed sandbox may still run the interrupted tool command, which disconnect does not stop.
     assert close.cleanup_confirmed is confirmed and state.task.cancelled()
+    release = sandbox.stop if owns_sandbox else sandbox.disconnect
+    release.assert_awaited_once_with(timeout_s=server.config.session_close_timeout_seconds)
 
 
 def test_runner_upload_outage_fails_the_run_instead_of_a_tool_error():
@@ -475,6 +478,32 @@ async def test_seed_connects_to_a_borrowed_sandbox_and_checks_the_workdir():
         state = await agent()._seed_agent_session_state(seed())
     assert (state.owns_sandbox, state.workdir, state.provider_config) == (False, "/repo", {"docker": {}})
     assert "test -d /repo" in sandbox.exec.await_args.args[0]
+
+
+@pytest.mark.parametrize(
+    ("env", "rejected"),
+    [
+        ({"NEMO_GYM_SUPERVISOR": "supervisor-value"}, ["NEMO_GYM_SUPERVISOR"]),
+        ({"TASK_TEST": "task-value", "BAD-NAME": "bad-value"}, ["BAD-NAME"]),
+        ({"TASK_TOKEN": "secret\0token"}, ["TASK_TOKEN"]),
+    ],
+    ids=["nemo_gym", "invalid_name", "nul_value"],
+)
+def test_sandbox_access_env_that_no_command_can_be_given_is_rejected_before_connecting(env, rejected):
+    # The sandbox would accept the workdir check, so a seed that is not refused answers HTTP 200.
+    provider, sandbox = MagicMock(name="opensandbox", aclose=AsyncMock()), seed_sandbox()
+    patches = seed_patches(provider, sandbox)
+    server = agent()
+    request = seed()
+    request.sandbox_access.env = env
+    with patches[0], patches[1], patches[2], patches[3] as create_provider, patches[4]:
+        detail = check_agent_seed_rejected(server.setup_webserver(), request)
+    # The refusal names only the rejected entries, and no part of a value.
+    assert detail.startswith("Simple Strands Agent does not accept these SandboxAccess.env entries: ")
+    assert detail.endswith(f": {rejected}")
+    assert not any(part in detail for value in env.values() for part in value.split("\0"))
+    create_provider.assert_not_called()
+    assert not server._session_records
 
 
 @pytest.mark.asyncio

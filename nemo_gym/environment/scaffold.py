@@ -27,9 +27,11 @@ from nemo_gym.environment.manifest import (
     EnvironmentManifest,
     IntegrationProfile,
     ManifestDataset,
+    ManifestRequirements,
     Reward,
     dump_manifest,
 )
+from nemo_gym.environment.registry import folder_in_other_catalog_tree
 
 
 _NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
@@ -147,6 +149,12 @@ def scaffold_environment(
         reused=reused,
         reward=reward,
     )
+    other_folder = folder_in_other_catalog_tree(composition.asset_dir.parent, name)
+    if other_folder is not None:
+        raise ScaffoldError(
+            f"{other_folder} already exists. A top-level folder name is used in only one of benchmarks/ and "
+            "environments/, so choose another name."
+        )
     files = _render_manifest_composition(scaffold_root, composition)
     return _write_files(scaffold_root, composition.asset_dir, files)
 
@@ -283,9 +291,14 @@ def _manifest(composition: _Composition) -> EnvironmentManifest:
         "integration_profile": composition.profile,
         "domain": "other",
         "description": f"{_TODO}: Describe the {composition.name} {composition.kind.value}.",
-        "modality": "text",
+        "modality": ["text"],
         "licensing": "unknown",
         "authors": [_TODO],
+        # Written out so the author sees every selection field; "unknown" stays valid until someone knows.
+        "maintainers": [_TODO],
+        "capabilities": "unknown",
+        "domains": "unknown",
+        "requirements": dict.fromkeys(ManifestRequirements.model_fields, "unknown"),
         "reward": composition.reward,
         "determinism": Determinism.UNKNOWN,
         "resources_server": composition.resource_implementation,
@@ -295,8 +308,18 @@ def _manifest(composition: _Composition) -> EnvironmentManifest:
         "rollout_driver": composition.rollout_driver,
     }
     if composition.kind == EnvironmentKind.BENCHMARK:
-        data.update(canonical_split=_TODO, standard_prompt_config=composition.prompt_path)
+        data.update(canonical_split=_TODO, standard_prompt_config=composition.prompt_path, primary_metric=_TODO)
     return EnvironmentManifest.model_validate(data)
+
+
+def _config_dataset(composition: _Composition) -> dict[str, Any]:
+    # The config's dataset names its taskset after the catalog entry: the benchmark split by the entry's name, any
+    # other split as `<name>:<split>`. The manifest's copy leaves it out, since a manifest's datasets do not repeat
+    # the manifest's name. Without a route the taskset only names the tasks, so the rows still run as flat rows.
+    dataset = composition.dataset.model_dump(mode="json", exclude_none=True)
+    split = dataset["type"]
+    taskset = composition.name if split == "benchmark" else f"{composition.name}:{split}"
+    return {"name": dataset.pop("name"), "type": dataset.pop("type"), "taskset": taskset, **dataset}
 
 
 def _asset_config(composition: _Composition) -> str:
@@ -305,7 +328,7 @@ def _asset_config(composition: _Composition) -> str:
     # config has exactly one agent referencing the resources server, so benchmark datasets
     # resolve their harness from that edge; the dataset-level `agent:` key stays reserved for
     # genuinely ambiguous configs.
-    dataset_dict = composition.dataset.model_dump(mode="json", exclude_none=True)
+    dataset_dict = _config_dataset(composition)
     agent_config: dict[str, Any] = {
         "resources_server": {"type": "resources_servers", "name": composition.resource_instance},
         "model_server": {"type": "responses_api_models", "name": "policy_model"},
