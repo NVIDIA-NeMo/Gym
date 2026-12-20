@@ -736,6 +736,83 @@ def test_a_timed_out_worker_that_checkpointed_is_graded_as_incomplete(monkeypatc
     assert invocations and all(i.status == "incomplete" and i.error_type == "timeout" for i in invocations)
 
 
+def _receipt(verdict: str, *codes: str) -> str:
+    return json.dumps({"phase": "pending", "verdict": verdict, "violations": [{"code": code} for code in codes]})
+
+
+@pytest.mark.parametrize(
+    ("stop_reason", "receipt", "refused"),
+    [
+        # No rule broken up to the stop: the work so far is graded, as without a policy.
+        ("timeout_exceeded", _receipt("incomplete"), None),
+        ("checkpoint", _receipt("incomplete"), None),
+        # The worker was killed before it could take back a result that knows nothing of a broken rule.
+        ("timeout_exceeded", _receipt("fail", "title_mutation"), "names a broken rule \\(title_mutation\\)"),
+        ("checkpoint", _receipt("fail", "title_mutation"), "names a broken rule \\(title_mutation\\)"),
+        ("checkpoint", _receipt("fail"), "names a broken rule \\(verdict fail\\)"),
+        ("checkpoint", "not json", "receipt is not JSON"),
+        ("checkpoint", None, "policy receipt cannot be read"),
+    ],
+)
+def test_a_stopped_run_under_a_policy_is_graded_only_if_its_receipt_names_no_broken_rule(
+    monkeypatch, stop_reason, receipt, refused
+):
+    """A killed worker can leave a result that was written before a rule was broken. The policy guard
+    writes its receipt at once when a rule is broken, so Gym reads the receipt before it grades."""
+    left = _episode(stop_reason=stop_reason, calls=1, error="the agent was stopped before it finished")
+    left.runtime["benchmark_policy_required"] = "true"
+    read: list[str] = []
+
+    async def upload_text(sandbox, *, path, text):
+        pass
+
+    async def read_text(sandbox, *, path):
+        read.append(path)
+        if not path.endswith(".atom-policy.json"):
+            return left.to_json()
+        if receipt is None:
+            raise FileNotFoundError(path)
+        return receipt
+
+    monkeypatch.setattr(app_module, "upload_text", upload_text)
+    monkeypatch.setattr(app_module, "read_text", read_text)
+    monkeypatch.setattr(
+        NOOAAgent, "resolve_model_base_url", lambda self, name, rollout_id=None, **kwargs: "http://h:1/v1"
+    )
+    state = _sandboxed_state(_Session(_Sandbox(), timed_out=True))
+    run = _agent()._execute(state, "task", _body(), "/ng-rollout/r-0/v1/responses")
+    if refused is None:
+        response = asyncio.run(run)
+        assert response.status == "incomplete" and state.failure is None
+    else:
+        with pytest.raises(RuntimeError, match=refused):
+            asyncio.run(run)
+        assert state.episode is None and "not graded" in state.failure
+    # The receipt is the file beside the result.
+    assert read[1] == read[0] + ".atom-policy.json"
+
+
+def test_a_stopped_run_without_a_policy_reads_no_receipt(monkeypatch):
+    left = _episode(stop_reason="timeout_exceeded", calls=1, error="the agent was stopped before it finished")
+    read: list[str] = []
+
+    async def upload_text(sandbox, *, path, text):
+        pass
+
+    async def read_text(sandbox, *, path):
+        read.append(path)
+        return left.to_json()
+
+    monkeypatch.setattr(app_module, "upload_text", upload_text)
+    monkeypatch.setattr(app_module, "read_text", read_text)
+    monkeypatch.setattr(
+        NOOAAgent, "resolve_model_base_url", lambda self, name, rollout_id=None, **kwargs: "http://h:1/v1"
+    )
+    state = _sandboxed_state(_Session(_Sandbox(), timed_out=True))
+    response = asyncio.run(_agent()._execute(state, "task", _body(), "/ng-rollout/r-0/v1/responses"))
+    assert response.status == "incomplete" and len(read) == 1
+
+
 def test_a_crashed_worker_surfaces_its_log_and_is_recorded_as_the_failure(worker_without_result):
     state = _sandboxed_state(_Session(_Sandbox(), timed_out=False))
     with pytest.raises(RuntimeError, match="without a result.*ModuleNotFoundError"):

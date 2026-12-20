@@ -476,6 +476,33 @@ def _settle_checkpoint(episode: GymEpisode, *, timed_out: bool) -> GymEpisode:
     return episode
 
 
+def _under_a_benchmark_policy(episode: GymEpisode) -> bool:
+    return str((episode.runtime or {}).get("benchmark_policy_required", "")).lower() == "true"
+
+
+def _check_policy_receipt(text: str) -> None:
+    """Refuse to grade a stopped run whose benchmark-policy receipt names a broken rule.
+
+    The worker saves a result that Gym may grade when it is stopped at its budget, and a checkpoint after every
+    model call. Either can be the last thing a killed worker left, written before a rule was broken or before
+    the worker could replace it. The policy guard writes its receipt itself, at once, when a rule is broken, so
+    the receipt is the record to trust: a failed verdict or a named violation means the run is not graded,
+    whatever the result says. A receipt that cannot be read as one is refused too.
+    """
+    try:
+        receipt = json.loads(text)
+    except ValueError as error:
+        raise RuntimeError(f"the benchmark-policy receipt is not JSON ({error}), so the run is not graded") from error
+    if not isinstance(receipt, dict):
+        raise RuntimeError("the benchmark-policy receipt is not a JSON object, so the run is not graded")
+    violations = sorted({str(v.get("code")) for v in receipt.get("violations") or [] if isinstance(v, dict)})
+    if receipt.get("verdict") == "fail" or violations:
+        raise RuntimeError(
+            "the benchmark-policy receipt of a stopped run names a broken rule "
+            f"({', '.join(violations) or 'verdict fail'}), so the run is not graded"
+        )
+
+
 def _check_payload_version(episode: GymEpisode) -> None:
     """Refuse a result written in another version of the format. A worker from before versions wrote none."""
     written = (episode.runtime or {}).get("payload_version")
@@ -1028,6 +1055,17 @@ class NOOAAgent(SimpleResponsesAPIAgent):
                 raise RuntimeError(
                     "NOOA worker reported a budget stop, but the supervisor did not stop it at the budget"
                 )
+            # A result of a worker that was stopped or killed under a benchmark policy never reached the
+            # policy's final check. The policy's own receipt is read before such a result is graded.
+            if episode.stop_reason in ("checkpoint", "timeout_exceeded") and _under_a_benchmark_policy(episode):
+                try:
+                    receipt = await read_text(state.sandbox, path=f"{result}.atom-policy.json")
+                except Exception as error:
+                    raise RuntimeError(
+                        "NOOA's worker was stopped under a benchmark policy and its policy receipt cannot be read "
+                        f"({type(error).__name__}: {error}), so the run is not graded"
+                    ) from error
+                _check_policy_receipt(receipt)
             # A checkpoint that was never replaced: the worker was killed without warning.
             episode = _settle_checkpoint(episode, timed_out=bool(session.cleanup["timed_out"]))
             if artifacts:
