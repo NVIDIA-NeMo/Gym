@@ -9,16 +9,75 @@ import re
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 
-# Matches queries that start with SELECT, WITH, or PRAGMA table_info (any case, leading spaces ok).
-ALLOWED_PREFIX = re.compile(r"^\s*(select|with|pragma\s+table_info)\b", re.IGNORECASE)
+# Matches SELECT/WITH queries or strictly-formed PRAGMA table_info(<table_name>) calls.
+ALLOWED_PREFIX = re.compile(
+    r"^\s*(?:(?:select|with)\b|pragma\s+table_info\s*\(\s*"
+    r"(?:'(?:''|[^'])+'|\"(?:\"\"|[^\"])+\"|`(?:``|[^`])+`|\[[^\]]+\]|[^\W\d][\w$]*)"
+    r"\s*\)\s*$)",
+    re.IGNORECASE,
+)
+
+_ALLOWED_AUTHORIZER_ACTIONS = frozenset(
+    {
+        sqlite3.SQLITE_SELECT,
+        sqlite3.SQLITE_READ,
+        sqlite3.SQLITE_FUNCTION,
+        getattr(sqlite3, "SQLITE_RECURSIVE", 33),
+    }
+)
+_BLOCKED_FUNCTIONS = frozenset(
+    {
+        "load_extension",
+        "fts3_tokenizer",
+        "edit",
+        "writefile",
+        "readfile",
+        "zeroblob",
+        "randomblob",
+    }
+)
+_MIN_SQLITE_LIMIT_LENGTH = 1_048_576
+_MAX_SQLITE_LIMIT_LENGTH = (1 << 31) - 1
 
 
-def check_sql_allowed(sql: str) -> Optional[str]:
+def _readonly_authorizer(
+    action: int,
+    arg1: str | None,
+    arg2: str | None,
+    db_name: str | None,
+    source: str | None,
+) -> int:
+    """Allow only read-only query actions and ``PRAGMA table_info`` at the SQLite C layer."""
+    if action == sqlite3.SQLITE_PRAGMA:
+        return sqlite3.SQLITE_OK if (arg1 or "").lower() == "table_info" else sqlite3.SQLITE_DENY
+    if action not in _ALLOWED_AUTHORIZER_ACTIONS:
+        return sqlite3.SQLITE_DENY
+    if action == sqlite3.SQLITE_READ and (arg1 or "").lower() == "dbstat":
+        return sqlite3.SQLITE_DENY
+    if action == sqlite3.SQLITE_FUNCTION and (arg2 or "").lower() in _BLOCKED_FUNCTIONS:
+        return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK
+
+
+def _clip_cell(cell: Any, max_cell_chars: int) -> Any:
+    """Bound per-cell memory during streaming fetch while preserving format_rows truncation."""
+    cap = max(0, max_cell_chars) + 1
+    if isinstance(cell, bytes):
+        return cell[: cap * 4].decode(errors="replace")[:cap]
+    if isinstance(cell, str) and len(cell) > cap:
+        return cell[:cap]
+    return cell
+
+
+def check_sql_allowed(sql: str) -> str | None:
     """Return an error message if ``sql`` is not allowed, else ``None``."""
-    s = _strip_sql_comments(sql).strip()
+    try:
+        s = _strip_sql_comments(sql).strip()
+    except ValueError as e:
+        return str(e)
     if s.endswith(";"):
         s = s[:-1].strip()
 
@@ -35,16 +94,25 @@ def check_sql_allowed(sql: str) -> Optional[str]:
 
 
 def _has_unquoted_semicolon(sql: str) -> bool:
-    """True if ``sql`` contains a ';' that is not inside '...', "..." or `...`."""
-    quote: Optional[str] = None
-    for ch in sql:
+    """True if ``sql`` contains a ';' outside '...', "...", `...`, or [...]."""
+    i = 0
+    n = len(sql)
+    quote: str | None = None
+    while i < n:
+        ch = sql[i]
         if quote:
             if ch == quote:
+                if quote != "]" and i + 1 < n and sql[i + 1] == quote:
+                    i += 2
+                    continue
                 quote = None
         elif ch in ("'", '"', "`"):
             quote = ch
+        elif ch == "[":
+            quote = "]"
         elif ch == ";":
             return True
+        i += 1
     return False
 
 
@@ -52,9 +120,10 @@ def _strip_sql_comments(sql: str) -> str:
     """Replace ``--`` and ``/* */`` comments with a space, leaving quoted text untouched."""
     out = []
     i = 0
+    n = len(sql)
     state = "NORMAL"
-    quote: Optional[str] = None
-    while i < len(sql):
+    quote: str | None = None
+    while i < n:
         ch = sql[i]
         two = sql[i : i + 2]
 
@@ -62,6 +131,11 @@ def _strip_sql_comments(sql: str) -> str:
             if ch in ("'", '"', "`"):
                 state = "STRING"
                 quote = ch
+                out.append(ch)
+                i += 1
+            elif ch == "[":
+                state = "STRING"
+                quote = "]"
                 out.append(ch)
                 i += 1
             elif two == "--":
@@ -77,9 +151,13 @@ def _strip_sql_comments(sql: str) -> str:
                 i += 1
 
         elif state == "STRING":
-            out.append(ch)
             if ch == quote:
+                if quote != "]" and i + 1 < n and sql[i + 1] == quote:
+                    out.append(two)
+                    i += 2
+                    continue
                 state = "NORMAL"
+            out.append(ch)
             i += 1
 
         elif state == "LINE_COMMENT":
@@ -95,6 +173,9 @@ def _strip_sql_comments(sql: str) -> str:
             else:
                 i += 1
 
+    if state == "BLOCK_COMMENT":
+        raise ValueError("Unclosed block comment.")
+
     return "".join(out)
 
 
@@ -103,7 +184,7 @@ def format_rows(
 ) -> dict[str, Any]:
     """Turn fetched rows into the (truncated) dict returned to the model."""
     result = {"columns": columns}
-    rows = rows[:max_rows]
+    rows = rows[: max(0, max_rows)]
     new_rows = []
     for row in rows:
         new_row = []
@@ -122,32 +203,66 @@ def format_rows(
 
 
 def run_readonly_query(
-    db_path: Path, sql: str, timeout_s: float, max_rows: int, max_cell_chars: int
+    db_path: Path,
+    sql: str,
+    timeout_s: float,
+    max_rows: int,
+    max_cell_chars: int,
+    *,
+    max_count_rows: int | None = None,
+    max_sqlite_length: int | None = None,
 ) -> dict[str, Any]:
-    """Run one allowed query on a read-only connection. Never raises for SQL problems."""
+    """Run one allowed query on a read-only connection. Never raises for SQL problems.
+
+    When ``max_count_rows`` is ``None`` (default), all remaining rows are counted up to ``timeout_s`` so
+    ``total_rows`` matches exact result cardinality while fetched memory stays bounded to ``max(0, max_rows)`` rows.
+    When an integer is supplied, post-preview counting stops after ``max(1, max_count_rows)`` additional rows
+    (bounding ``total_rows`` at ``len(rows) + max(1, max_count_rows)`` when ``truncated`` is True).
+    Negative ``max_rows`` values are treated as ``0`` preview rows.
+    """
     error = check_sql_allowed(sql)
     if error:
         return {"error": error}
 
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    except sqlite3.Error as e:
+        uri = f"{Path(db_path).resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+    except (OSError, ValueError, sqlite3.Error) as e:
         return {"error": f"Could not open database: {e}"}
 
     try:
+        conn.execute("PRAGMA query_only = ON")
+        if hasattr(conn, "setlimit") and hasattr(sqlite3, "SQLITE_LIMIT_LENGTH"):
+            limit = (
+                max_sqlite_length
+                if max_sqlite_length is not None
+                else max(max_cell_chars * 32, _MIN_SQLITE_LIMIT_LENGTH)
+            )
+            clamped_limit = min(max(1, limit), _MAX_SQLITE_LIMIT_LENGTH)
+            conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, clamped_limit)
+        conn.set_authorizer(_readonly_authorizer)
+
         deadline = time.monotonic() + timeout_s
         conn.text_factory = lambda b: b.decode(errors="replace")
-        conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 10_000)
+        conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 1_000)
 
         cur = conn.execute(sql)
         columns = [d[0] for d in cur.description or []]
-        rows = cur.fetchmany(max_rows)
-        # Count the remaining rows without storing them.
+        rows: list[tuple[Any, ...]] = []
+        for _ in range(max(0, max_rows)):
+            row = cur.fetchone()
+            if row is None:
+                break
+            rows.append(tuple(_clip_cell(cell, max_cell_chars) for cell in row))
+        # Count remaining rows (all by default for exact total_rows, or capped via max_count_rows).
+        count_cap = None if max_count_rows is None else max(1, max_count_rows)
         count = 0
         for _ in cur:
             count += 1
+            if count_cap is not None and count >= count_cap:
+                break
         total_rows = len(rows) + count
-    except sqlite3.Error as e:
+    except (sqlite3.Error, ValueError) as e:
         if "interrupted" in str(e):
             return {"error": f"Query timed out after {timeout_s:g} seconds."}
         return {"error": f"SQL error: {e}"}
