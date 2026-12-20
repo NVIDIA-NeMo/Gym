@@ -414,13 +414,23 @@ An activation that ended on a limit of the agent's is returned `incomplete` with
 Environment Server verifies it: `agent_timeout` when `timeout` stopped Claude Code, and `agent_limit` when Claude
 Code ended the turn at `max_turns`. A run that `POST /rollouts/{rollout_id}/stop` ended states no cause.
 
-A turn that ended on a request above the model's context window is returned `incomplete`, without an error, with the
+A turn that ended at the model's context window is returned `incomplete`, without an error, with the
 cause `model_context_limit` in `metadata.ng_agent_outcome`. `SimpleResponsesAPIAgent.report_context_limit` writes that
 cause: see
 [Report a cause; let the environment decide](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#report-a-cause-let-the-environment-decide).
 The Environment Server verifies an `incomplete` response,
-whatever its `agent_outcome_policy` holds. The agent recognizes two `result` events of Claude Code 2.1.312. In one,
-Claude Code names the overflow itself with the terminal reason `prompt_too_long`. In the other, vLLM refused the
+whatever its `agent_outcome_policy` holds. The agent recognizes three `result` events of Claude Code 2.1.312. In the
+first, Claude Code names the overflow of a refused request itself with the terminal reason `prompt_too_long`. In the
+second, Claude Code ended the turn itself, with the terminal reason `blocking_limit` and
+the text `Prompt is too long`. Its count of the conversation's tokens had reached the context window less 23,000
+tokens. The count is the tokens that the last answered model call reported for its request and its response, and
+Claude Code's estimate of the messages after that call. In the runs that showed this event,
+`CLAUDE_CODE_MAX_CONTEXT_TOKENS` and `CLAUDE_CODE_AUTO_COMPACT_WINDOW` in `extra_env` set the window to 98,304 tokens.
+With `DISABLE_AUTO_COMPACT=1` Claude Code ended the turn at that count without a model request. With automatic
+compaction on, it asked the model for the summary of a compaction, and it wrote the event after the endpoint had
+refused that request with the status 400. The text of that event goes on with `· automatic compaction failed:` and the
+error. The event states no HTTP status, so the agent reports `model_context_limit` also where the request for the
+summary failed for another reason. In the third, vLLM refused the
 request with the status 400 and a message that names the maximum context length or the maximum model length, such as
 `This model's maximum context length is 32768 tokens.` Claude Code states that refusal like a refused parameter: the
 text of its `result` event is `API Error: 400` and then the engine's message, which the agent reads. A message that

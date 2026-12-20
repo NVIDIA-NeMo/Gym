@@ -286,8 +286,8 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
 
         ``api_error_status`` is the HTTP status of the failed model request that ended it. A turn that ended on a
         limit names the limit: the agent's own deadline (``timed_out``, which the caller adds, since a run stopped
-        at its deadline writes no ``result`` event), the turn cap, or the per-call output cap. Any other ending
-        stays unknown.
+        at its deadline writes no ``result`` event), the turn cap, the per-call output cap, or the model's context
+        window. Any other ending stays unknown.
         """
         if native_result.get("timed_out"):
             return AgentOutcome(failure_kind=AGENT_TIMEOUT)
@@ -313,6 +313,9 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         # names it.
         if native_result.get("api_error") == OUTPUT_LIMIT_API_ERROR:
             return AgentOutcome(failure_kind=MODEL_OUTPUT_LIMIT)
+        # Claude Code ended the turn at its own count of the conversation's tokens. The event states no failed request.
+        if native_result.get("terminal_reason") == "blocking_limit":
+            return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
         # A request without an HTTP response, such as a refused connection, has no status either.
         if native_result.get("terminal_reason") == "api_error":
             return AgentOutcome(failure_kind=MODEL_TRANSPORT_ERROR)
@@ -1065,7 +1068,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         else:
             status, reason = _invocation_outcome(run_metadata, cleanup["return_code"] if cleanup else None)
             if status == "failed" and outcome.failure_kind == MODEL_CONTEXT_LIMIT:
-                # A request above the context window ends the turn at a limit of the model, not with a failure.
+                # The context window is a limit of the model, so a turn that stopped there did not fail.
                 status, reason = "incomplete", "context_limit"
         if artifacts is not None:
             state.observations = await asyncio.to_thread(

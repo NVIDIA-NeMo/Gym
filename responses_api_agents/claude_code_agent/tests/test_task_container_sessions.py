@@ -156,8 +156,15 @@ def failed_result(**fields):
             "server_error",
             OutcomeAction.RETRY,
         ),
+        # The status of a failed request names the cause, also beside the terminal reason `blocking_limit`.
+        (
+            {"terminal_reason": "blocking_limit", "api_error_status": 503},
+            {"failure_kind": "model_request_error", "status_code": 503},
+            "server_error",
+            OutcomeAction.RETRY,
+        ),
     ],
-    ids=["400", "413", "401", "429", "503", "no response"],
+    ids=["400", "413", "401", "429", "503", "no response", "503 with the terminal reason blocking_limit"],
 )
 async def test_failed_model_request_is_reported_with_its_cause(monkeypatch, fields, outcome, code, action):
     instance = agent(anthropic_base_url="https://model.example")
@@ -182,18 +189,25 @@ OUTPUT_LIMIT_RESULT = failed_result(
 
 
 @pytest.mark.asyncio
-async def test_turn_that_ended_at_the_output_cap_is_incomplete(monkeypatch):
+@pytest.mark.parametrize(
+    "result",
+    # The second event is not one of Claude Code's. The output cap names the cause, also beside the terminal reason
+    # `blocking_limit`.
+    [OUTPUT_LIMIT_RESULT, json.dumps(json.loads(OUTPUT_LIMIT_RESULT) | {"terminal_reason": "blocking_limit"})],
+    ids=["Claude Code's event", "the same event with the terminal reason blocking_limit"],
+)
+async def test_turn_that_ended_at_the_output_cap_is_incomplete(monkeypatch, result):
     instance = agent(anthropic_base_url="https://model.example")
     state = sandbox_session()
     transcripts = transcript_archive(PROMPT_RECORD)
-    _, response = await launch(monkeypatch, instance, result=OUTPUT_LIMIT_RESULT, state=state, transcripts=transcripts)
+    _, response = await launch(monkeypatch, instance, result=result, state=state, transcripts=transcripts)
     assert response.status == "incomplete"
     assert response.incomplete_details.reason == "max_output_tokens"
     # The limit is named, and every request of that turn got a response, so the turn is no transport error.
     assert response.error is None
     assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": "model_output_limit"}
     assert agent_outcome_policy(response) == OutcomeAction.VERIFY
-    _, metadata = app.parse_stream_json(OUTPUT_LIMIT_RESULT)
+    _, metadata = app.parse_stream_json(result)
     assert instance.classify_outcome(metadata).failure_kind == "model_output_limit"
     # The invocation that the observation extraction builds from the transcript states the same ending.
     invocation = next(record for record in state.observations.records if isinstance(record, AgentInvocation))
@@ -265,6 +279,22 @@ PROMPT_TOO_LONG_RESULT = failed_result(
         "conversation cannot be compacted; reduce attached files/tools or start with less context."
     ),
 )
+# The result event of a turn that Claude Code 2.1.312 ended itself, without a further model request. Its count of
+# the conversation's tokens had reached the context window less 23000 tokens: the window was 98304 tokens, the model
+# call before had reported 75294 tokens, and Claude Code counted 10 tokens for the tool result after that call. A
+# stand-in for a chat completions endpoint behind Gym's vLLM model server had answered the call. Automatic
+# compaction was off (`DISABLE_AUTO_COMPACT=1`).
+BLOCKING_LIMIT_RESULT = failed_result(
+    terminal_reason="blocking_limit", api_error_status=None, result="Prompt is too long"
+)
+# The result event at the same count with automatic compaction on. Claude Code asked for the summary of a
+# compaction, and the stand-in refused that request with the status 400. The text states the refusal as the text of
+# `refused_request` does. Here it carries PROMPT_ABOVE_WINDOW in place of the sentence that the stand-in sent.
+FAILED_COMPACTION_RESULT = failed_result(
+    terminal_reason="blocking_limit",
+    api_error_status=None,
+    result=f"Prompt is too long · automatic compaction failed: API Error: 400 {PROMPT_ABOVE_WINDOW}",
+)
 
 
 # The event of a reply that the model gave earlier in the turn.
@@ -284,6 +314,8 @@ REPLY = json.dumps(
         refused_request(PROMPT_ABOVE_MODEL_LENGTH),
         refused_request(json.dumps({"detail": json.dumps({"error": {"message": PROMPT_ABOVE_WINDOW, "code": 400}})})),
         PROMPT_TOO_LONG_RESULT,
+        BLOCKING_LIMIT_RESULT,
+        FAILED_COMPACTION_RESULT,
     ],
     ids=[
         "the prompt and the output",
@@ -295,6 +327,8 @@ REPLY = json.dumps(
         "the decoder prompt",
         "a body without a message",
         "Claude Code's own reason",
+        "Claude Code's blocking limit",
+        "Claude Code's blocking limit after a failed compaction",
     ],
 )
 async def test_request_above_the_context_window_is_incomplete_with_its_cause(monkeypatch, result):
@@ -370,9 +404,10 @@ async def test_turn_that_ended_at_the_turn_cap_names_the_limit(monkeypatch, fiel
 
 
 @pytest.mark.asyncio
-async def test_turn_that_completed_is_no_context_overflow(monkeypatch):
-    """The terminal reason `prompt_too_long` alone does not turn a completed turn into a context overflow."""
-    result = json.dumps(json.loads(RESULT) | {"terminal_reason": "prompt_too_long"})
+@pytest.mark.parametrize("reason", ["prompt_too_long", "blocking_limit"])
+async def test_turn_that_completed_is_no_context_overflow(monkeypatch, reason):
+    """A terminal reason that names the context window does not alone turn a completed turn into a context overflow."""
+    result = json.dumps(json.loads(RESULT) | {"terminal_reason": reason})
     instance = agent(anthropic_base_url="https://model.example")
     _, response = await launch(monkeypatch, instance, result=result)
     assert response.status == "completed"
