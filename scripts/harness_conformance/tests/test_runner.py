@@ -225,9 +225,9 @@ async def test_episode_selects_interface_and_collects_through_environment(tmp_pa
         episode,
         "importlib",
         SimpleNamespace(
-            import_module=lambda name, **kwargs: module
-            if name == "responses_api_agents.codex_agent.app"
-            else import_module(name, **kwargs)
+            import_module=lambda name, **kwargs: (
+                module if name == "responses_api_agents.codex_agent.app" else import_module(name, **kwargs)
+            )
         ),
     )
     monkeypatch.setattr(episode, "sys", SimpleNamespace(platform="linux"))
@@ -964,7 +964,7 @@ def test_compaction_runs_or_declares_failure_at_its_own_priority(retained_episod
     launched = []
 
     def run(command, *, directory, timeout):
-        launched.append((directory.parent.name, directory.name))
+        launched.append((command[command.index("--harness") + 1], command[command.index("--scenario") + 1]))
         for name, content in files.items():
             destination = directory / name
             destination.parent.mkdir(exist_ok=True)
@@ -1174,3 +1174,56 @@ def test_missing_judge_reference_fails_p1_without_blocking_p0(retained_episode):
     assert result["behavioral_status"] == "fail"
     assert result["verdict"] == "fulfilled"
     assert all(c["status"] in {"pass", "not_applicable"} for c in result["checks"] if c["tier"] == "P0")
+
+
+@pytest.mark.parametrize("failure", [None, "default", "safeguard", "inspection"])
+def test_named_runs_are_isolated_and_all_required(tmp_path, monkeypatch, failure):
+    from scripts.harness_conformance import runner
+    from scripts.harness_conformance.rendering import scenario_counts, scenario_details
+
+    scenario = SCENARIO["context_compaction"]
+    launched = []
+
+    def launch(command, *, directory, timeout):
+        name = command[command.index("--run") + 1]
+        launched.append(name)
+        assert directory.name == name and directory.parent.name == scenario.name
+        settings = _settings("openclaw", directory, timeout, scenario, run=name)
+        assert settings.harness_overrides.compaction_mode == name
+        return {"returncode": 0, "timed_out": False}
+
+    def inspect(scenario, directory, execution):
+        if failure == "inspection" and directory.name == "safeguard":
+            raise ValueError("missing evidence")
+        passed = directory.name != failure
+        return {
+            "scenario": scenario.name,
+            "tier": "P1",
+            "exercised": True,
+            "verdict": "fulfilled" if passed else "not_fulfilled",
+            "evidence": {},
+            "checks": [
+                {
+                    "id": "compaction.event",
+                    "kind": "behavioral",
+                    "tier": "P1",
+                    "status": "pass" if passed else "fail",
+                    "reasons": [] if passed else ["missing event"],
+                }
+            ],
+        }
+
+    monkeypatch.setattr(runner, "run_process", launch)
+    monkeypatch.setattr(runner, "inspect_episode", inspect)
+    summary, code = run_suite(
+        harnesses=["openclaw"], scenarios=(scenario,), output=tmp_path / "run", timeout=1, gate_tier="P1"
+    )
+    assert launched == ["default", "safeguard"]
+    assert code == (0 if failure is None else 2 if failure == "inspection" else 1)
+    results = summary["harnesses"]["openclaw"]["scenarios"]
+    assert len(results) == 1 and len(results[0]["runs"]) == 2
+    assert ("1/1" if failure is None else "0/1") in scenario_counts(results)[0]
+    assert "default:" in scenario_details(results) and "safeguard:" in scenario_details(results)
+    assert all(
+        (tmp_path / "run" / "openclaw" / scenario.name / name / "scenario_result.json").is_file() for name in launched
+    )
