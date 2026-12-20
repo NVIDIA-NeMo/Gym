@@ -429,8 +429,13 @@ Claude Code's estimate of the messages after that call. In the runs that showed 
 With `DISABLE_AUTO_COMPACT=1` Claude Code ended the turn at that count without a model request. With automatic
 compaction on, it asked the model for the summary of a compaction, and it wrote the event after the endpoint had
 refused that request with the status 400. The text of that event goes on with `· automatic compaction failed:` and the
-error. The event states no HTTP status, so the agent reports `model_context_limit` also where the request for the
-summary failed for another reason. In the third, Claude Code ended the turn itself with automatic compaction on: the
+error of that request, such as `API Error: 400` and then the engine's message. The event states no HTTP status in
+`api_error_status`, so the agent reads the status from that error. It reads the error by the rules for the fourth
+event below. So when the engine refused that request with the status 400 for the context window, the agent reports
+`model_context_limit`. Any other failed request, such as one with the status 503 or a 400 for a refused parameter,
+leaves the turn `failed` with `model_request_error` and its status. Where the text states no status from 400 to 599,
+the agent reports `model_context_limit`.
+In the third, Claude Code ended the turn itself with automatic compaction on: the
 terminal reason is `rapid_refill_breaker`, `api_error` is `autocompact_thrashing`, and the text says that the context
 refilled to the limit within 3 turns of the previous compaction, 3 times in a row. In the fourth, vLLM refused the
 request with the status 400 and a message that names the maximum context length or the maximum model length, such as

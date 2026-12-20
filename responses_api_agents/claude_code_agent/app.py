@@ -158,6 +158,9 @@ _CONTEXT_WINDOW_MARKERS = ("maximum context length", "maximum model length")
 # output tokens" and in "'max_tokens' or 'max_completion_tokens' is too large: C".
 _CONTEXT_WINDOW_SIZE = re.compile(r"maximum context length is (\d+) tokens")
 _OUTPUT_BUDGET = re.compile(r"(\d+) in the completion|requested (\d+) output tokens|is too large: (\d+)")
+# The text of a ``blocking_limit`` event goes on with this when the request for the summary of a compaction failed
+# with an HTTP status. Group 1 is that request's error, and group 2 is its status.
+_FAILED_COMPACTION = re.compile(r"automatic compaction failed: (API Error: ([45]\d\d)\b.*)")
 
 
 def _output_budget_exceeds_window(message: str) -> bool:
@@ -172,6 +175,22 @@ def _output_budget_exceeds_window(message: str) -> bool:
     if window is None or budget is None:
         return False
     return int(budget[budget.lastindex]) > int(window[1])
+
+
+def _failed_request_outcome(status: int, message: str) -> AgentOutcome:
+    """The cause of a model request that failed with the HTTP ``status``, from 400 to 599.
+
+    ``message`` is Claude Code's text for the error, such as ``API Error: 400`` and then the engine's message.
+    """
+    # vLLM's refusal for the context window differs from a refused parameter only in the engine's message.
+    if (
+        status == 400
+        and any(marker in message for marker in _CONTEXT_WINDOW_MARKERS)
+        # An output budget above the whole window is a refused parameter, although the message names the window.
+        and not _output_budget_exceeds_window(message)
+    ):
+        return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
+    return AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=status)
 
 
 class ClaudeCodeAgentConfig(BaseResponsesAPIAgentConfig):
@@ -284,10 +303,11 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
         """Read what ended the turn from Claude Code 2.1.312's ``result`` event.
 
-        ``api_error_status`` is the HTTP status of the failed model request that ended it. A turn that ended on a
-        limit names the limit: the agent's own deadline (``timed_out``, which the caller adds, since a run stopped
-        at its deadline writes no ``result`` event), the turn cap, the per-call output cap, or the model's context
-        window. Any other ending stays unknown.
+        ``api_error_status`` is the HTTP status of the failed model request that ended it. The text of an event with
+        the terminal reason ``blocking_limit`` can state the status of a failed request for a compaction's summary
+        instead. A turn that ended on a limit names the limit: the agent's own deadline (``timed_out``, which the
+        caller adds, since a run stopped at its deadline writes no ``result`` event), the turn cap, the per-call
+        output cap, or the model's context window. Any other ending stays unknown.
         """
         if native_result.get("timed_out"):
             return AgentOutcome(failure_kind=AGENT_TIMEOUT)
@@ -297,25 +317,23 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         # Claude Code names a context overflow itself.
         if native_result.get("terminal_reason") == "prompt_too_long":
             return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
-        # vLLM's refusal for the context window differs from a refused parameter only in the text of the result,
-        # which is ``API Error: 400`` and then the engine's message.
         message = native_result.get("error_message", "")
-        if (
-            status == 400
-            and any(marker in message for marker in _CONTEXT_WINDOW_MARKERS)
-            # An output budget above the whole window is a refused parameter, although the message names the window.
-            and not _output_budget_exceeds_window(message)
-        ):
-            return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
         if type(status) is int and 400 <= status <= 599:
-            return AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=status)
+            return _failed_request_outcome(status, message)
         # A turn at the per-call output cap has no status, although its requests got responses, and ``api_error``
         # names it.
         if native_result.get("api_error") == OUTPUT_LIMIT_API_ERROR:
             return AgentOutcome(failure_kind=MODEL_OUTPUT_LIMIT)
-        # Claude Code ended the turn itself: at its own count of the conversation's tokens, or because the context
-        # had filled again soon after each of several compactions. Neither event states a failed request's status.
-        if native_result.get("terminal_reason") in ("blocking_limit", "rapid_refill_breaker"):
+        # Claude Code ended the turn itself at its own count of the conversation's tokens. With automatic compaction
+        # on, the text goes on with the error of the failed request for the summary of a compaction.
+        if native_result.get("terminal_reason") == "blocking_limit":
+            compaction = _FAILED_COMPACTION.search(message)
+            if compaction is not None:
+                return _failed_request_outcome(int(compaction[2]), compaction[1])
+            return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
+        # Claude Code ended the turn itself because the context had filled again soon after each of several
+        # compactions. The event states no failed request's status.
+        if native_result.get("terminal_reason") == "rapid_refill_breaker":
             return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
         # A request without an HTTP response, such as a refused connection, has no status either.
         if native_result.get("terminal_reason") == "api_error":

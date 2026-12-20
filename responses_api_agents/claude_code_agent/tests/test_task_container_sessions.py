@@ -284,6 +284,19 @@ def refused_request(text, status=400):
     return failed_result(result=f"API Error: {status} {text}", terminal_reason="api_error", api_error_status=status)
 
 
+def failed_compaction(error):
+    """The result event of a turn that Claude Code 2.1.312 ended at its blocking limit after a failed compaction.
+
+    With automatic compaction on, Claude Code asks the model for the summary of a compaction at that limit. When the
+    request fails, the text goes on with the request's ``error``, and the event states no HTTP status.
+    """
+    return failed_result(
+        terminal_reason="blocking_limit",
+        api_error_status=None,
+        result=f"Prompt is too long · automatic compaction failed: {error}",
+    )
+
+
 # The result event in which Claude Code 2.1.312 names the overflow itself. It wrote the event after a stand-in
 # endpoint had refused the request with the status 400 and a message in the wording of the Messages API. That
 # wording was not taken from a real endpoint.
@@ -307,11 +320,7 @@ BLOCKING_LIMIT_RESULT = failed_result(
 # The result event at the same count with automatic compaction on. Claude Code asked for the summary of a
 # compaction, and the stand-in refused that request with the status 400. The text states the refusal as the text of
 # `refused_request` does. Here it carries PROMPT_ABOVE_WINDOW in place of the sentence that the stand-in sent.
-FAILED_COMPACTION_RESULT = failed_result(
-    terminal_reason="blocking_limit",
-    api_error_status=None,
-    result=f"Prompt is too long · automatic compaction failed: API Error: 400 {PROMPT_ABOVE_WINDOW}",
-)
+FAILED_COMPACTION_RESULT = failed_compaction(f"API Error: 400 {PROMPT_ABOVE_WINDOW}")
 # The result event of a turn that Claude Code 2.1.312 ended itself with automatic compaction on, because the context
 # had filled again right after each of three compactions. The window was 98304 tokens. The stand-in answered every
 # model call, and the one call after each compaction reported 75999 input tokens, which is above the count at which
@@ -397,6 +406,31 @@ async def test_request_refused_for_another_reason_stays_a_failed_model_request(m
     instance = agent(anthropic_base_url="https://model.example")
     _, response = await launch(monkeypatch, instance, result=refused_request(text, status))
     assert response.status == "failed" and response.error.message == f"API Error: {status} {text}"
+    outcome = {"failure_kind": "model_request_error", "status_code": status}
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == outcome
+    assert agent_outcome_policy(response) == action
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "status", "action"),
+    [
+        ("API Error: 503 Service Unavailable", 503, OutcomeAction.RETRY),
+        (
+            "API Error: 400 max_completion_tokens=40000 cannot be greater than max_model_len (32768).",
+            400,
+            OutcomeAction.VERIFY,
+        ),
+        (f"API Error: 400 {OUTPUT_BUDGET_ABOVE_WINDOW[0]}", 400, OutcomeAction.VERIFY),
+    ],
+    ids=["503", "the output-token parameter", "an output budget above the whole window"],
+)
+async def test_compaction_that_failed_for_another_reason_is_a_failed_model_request(monkeypatch, error, status, action):
+    """The status in a failed compaction's text names the cause, unless vLLM refused the request for the window."""
+    instance = agent(anthropic_base_url="https://model.example")
+    result = failed_compaction(error)
+    _, response = await launch(monkeypatch, instance, result=result)
+    assert response.status == "failed" and response.error.message == json.loads(result)["result"]
     outcome = {"failure_kind": "model_request_error", "status_code": status}
     assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == outcome
     assert agent_outcome_policy(response) == action
