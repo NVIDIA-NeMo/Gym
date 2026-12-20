@@ -1373,10 +1373,10 @@ requires-dist = [
     { name = "jsonschema", specifier = ">=4.25.1,<5" },
     { name = "nemo-gym", extras = ["dev", "sandbox"], editable = "../../" },
     { name = "nemo-gym", extras = ["telemetry"], marker = "extra == 'telemetry'", editable = "../../" },
-    { name = "nooa", extras = ["mcp"], git = "https://github.com/NVIDIA-NeMo/labs-OO-Agents.git?rev=217261c20768969430dc65e2b169b5640b086793" },
-    { name = "nooa-atom", url = "https://github.com/NVIDIA-NeMo/labs-OO-Agents/archive/217261c20768969430dc65e2b169b5640b086793.tar.gz", subdirectory = "packages/nooa-atom" },
-    { name = "nooa-bench", url = "https://github.com/NVIDIA-NeMo/labs-OO-Agents/archive/217261c20768969430dc65e2b169b5640b086793.tar.gz", subdirectory = "packages/nooa-bench" },
-    { name = "nooa-cli", url = "https://github.com/NVIDIA-NeMo/labs-OO-Agents/archive/217261c20768969430dc65e2b169b5640b086793.tar.gz", subdirectory = "packages/nooa-cli" },
+    { name = "nooa", extras = ["mcp"], git = "https://github.com/NVIDIA-NeMo/labs-OO-Agents.git?rev=66f825c6727a04c136dbceb57d41ad1d01bc9165" },
+    { name = "nooa-atom", url = "https://github.com/NVIDIA-NeMo/labs-OO-Agents/archive/66f825c6727a04c136dbceb57d41ad1d01bc9165.tar.gz", subdirectory = "packages/nooa-atom" },
+    { name = "nooa-bench", url = "https://github.com/NVIDIA-NeMo/labs-OO-Agents/archive/66f825c6727a04c136dbceb57d41ad1d01bc9165.tar.gz", subdirectory = "packages/nooa-bench" },
+    { name = "nooa-cli", url = "https://github.com/NVIDIA-NeMo/labs-OO-Agents/archive/66f825c6727a04c136dbceb57d41ad1d01bc9165.tar.gz", subdirectory = "packages/nooa-cli" },
 ]
 provides-extras = ["telemetry"]
 
@@ -2527,8 +2527,8 @@ wheels = [
 
 [[package]]
 name = "nooa"
-version = "0.0.14.dev790"
-source = { git = "https://github.com/NVIDIA-NeMo/labs-OO-Agents.git?rev=217261c20768969430dc65e2b169b5640b086793#217261c20768969430dc65e2b169b5640b086793" }
+version = "0.0.14.dev816"
+source = { git = "https://github.com/NVIDIA-NeMo/labs-OO-Agents.git?rev=66f825c6727a04c136dbceb57d41ad1d01bc9165#66f825c6727a04c136dbceb57d41ad1d01bc9165" }
 dependencies = [
     { name = "anthropic" },
     { name = "anyio" },
@@ -2552,7 +2552,7 @@ mcp = [
 [[package]]
 name = "nooa-atom"
 version = "0.0.6"
-source = { url = "https://github.com/NVIDIA-NeMo/labs-OO-Agents/archive/217261c20768969430dc65e2b169b5640b086793.tar.gz", subdirectory = "packages/nooa-atom" }
+source = { url = "https://github.com/NVIDIA-NeMo/labs-OO-Agents/archive/66f825c6727a04c136dbceb57d41ad1d01bc9165.tar.gz", subdirectory = "packages/nooa-atom" }
 dependencies = [
     { name = "agent-client-protocol" },
     { name = "click" },
@@ -2563,7 +2563,7 @@ dependencies = [
     { name = "ripgrep-bin" },
     { name = "websockets" },
 ]
-sdist = { hash = "sha256:293b22ef26bb67f38fa117a5e34076c49c01095ccb65aa39bc604e2b6e1c2156" }
+sdist = { hash = "sha256:79bc6b8d313ac6dcc6756859286f3624488803b578a15515324c9278d555f12e" }
 
 [package.metadata]
 requires-dist = [
@@ -2613,13 +2613,13 @@ provides-extras = ["ast", "benchmark"]
 [[package]]
 name = "nooa-bench"
 version = "0.0.6"
-source = { url = "https://github.com/NVIDIA-NeMo/labs-OO-Agents/archive/217261c20768969430dc65e2b169b5640b086793.tar.gz", subdirectory = "packages/nooa-bench" }
+source = { url = "https://github.com/NVIDIA-NeMo/labs-OO-Agents/archive/66f825c6727a04c136dbceb57d41ad1d01bc9165.tar.gz", subdirectory = "packages/nooa-bench" }
 dependencies = [
     { name = "click" },
     { name = "nooa" },
     { name = "nooa-cli" },
 ]
-sdist = { hash = "sha256:293b22ef26bb67f38fa117a5e34076c49c01095ccb65aa39bc604e2b6e1c2156" }
+sdist = { hash = "sha256:79bc6b8d313ac6dcc6756859286f3624488803b578a15515324c9278d555f12e" }
 
 [package.metadata]
 requires-dist = [
@@ -2631,14 +2631,14 @@ requires-dist = [
 [[package]]
 name = "nooa-cli"
 version = "0.0.6"
-source = { url = "https://github.com/NVIDIA-NeMo/labs-OO-Agents/archive/217261c20768969430dc65e2b169b5640b086793.tar.gz", subdirectory = "packages/nooa-cli" }
+source = { url = "https://github.com/NVIDIA-NeMo/labs-OO-Agents/archive/66f825c6727a04c136dbceb57d41ad1d01bc9165.tar.gz", subdirectory = "packages/nooa-cli" }
 dependencies = [
     { name = "click" },
     { name = "nooa" },
     { name = "prompt-toolkit" },
     { name = "pyyaml" },
 ]
-sdist = { hash = "sha256:293b22ef26bb67f38fa117a5e34076c49c01095ccb65aa39bc604e2b6e1c2156" }
+sdist = { hash = "sha256:79bc6b8d313ac6dcc6756859286f3624488803b578a15515324c9278d555f12e" }
 
 [package.metadata]
 requires-dist = [
