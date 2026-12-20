@@ -163,8 +163,25 @@ def failed_result(**fields):
             "server_error",
             OutcomeAction.RETRY,
         ),
+        # This event is not one of Claude Code's. The status names the cause, also beside the terminal reason
+        # `rapid_refill_breaker` and the `api_error` that Claude Code states with it.
+        (
+            {"terminal_reason": "rapid_refill_breaker", "api_error": "autocompact_thrashing", "api_error_status": 503},
+            {"failure_kind": "model_request_error", "status_code": 503},
+            "server_error",
+            OutcomeAction.RETRY,
+        ),
     ],
-    ids=["400", "413", "401", "429", "503", "no response", "503 with the terminal reason blocking_limit"],
+    ids=[
+        "400",
+        "413",
+        "401",
+        "429",
+        "503",
+        "no response",
+        "503 with the terminal reason blocking_limit",
+        "503 with the terminal reason rapid_refill_breaker",
+    ],
 )
 async def test_failed_model_request_is_reported_with_its_cause(monkeypatch, fields, outcome, code, action):
     instance = agent(anthropic_base_url="https://model.example")
@@ -295,6 +312,19 @@ FAILED_COMPACTION_RESULT = failed_result(
     api_error_status=None,
     result=f"Prompt is too long · automatic compaction failed: API Error: 400 {PROMPT_ABOVE_WINDOW}",
 )
+# The result event of a turn that Claude Code 2.1.312 ended itself with automatic compaction on, because the context
+# had filled again right after each of three compactions. The window was 98304 tokens. The stand-in answered every
+# model call, and the one call after each compaction reported 75999 input tokens, which is above the count at which
+# Claude Code compacts for that window. The text is the first sentence of the event's text.
+RAPID_REFILL_RESULT = failed_result(
+    terminal_reason="rapid_refill_breaker",
+    api_error_status=None,
+    api_error="autocompact_thrashing",
+    result=(
+        "Autocompact is thrashing: the context refilled to the limit within 3 turns of the previous compact, 3 times "
+        "in a row."
+    ),
+)
 
 
 # The event of a reply that the model gave earlier in the turn.
@@ -316,6 +346,7 @@ REPLY = json.dumps(
         PROMPT_TOO_LONG_RESULT,
         BLOCKING_LIMIT_RESULT,
         FAILED_COMPACTION_RESULT,
+        RAPID_REFILL_RESULT,
     ],
     ids=[
         "the prompt and the output",
@@ -329,6 +360,7 @@ REPLY = json.dumps(
         "Claude Code's own reason",
         "Claude Code's blocking limit",
         "Claude Code's blocking limit after a failed compaction",
+        "a context that filled again after each compaction",
     ],
 )
 async def test_request_above_the_context_window_is_incomplete_with_its_cause(monkeypatch, result):
@@ -404,7 +436,7 @@ async def test_turn_that_ended_at_the_turn_cap_names_the_limit(monkeypatch, fiel
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reason", ["prompt_too_long", "blocking_limit"])
+@pytest.mark.parametrize("reason", ["prompt_too_long", "blocking_limit", "rapid_refill_breaker"])
 async def test_turn_that_completed_is_no_context_overflow(monkeypatch, reason):
     """A terminal reason that names the context window does not alone turn a completed turn into a context overflow."""
     result = json.dumps(json.loads(RESULT) | {"terminal_reason": reason})

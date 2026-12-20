@@ -313,8 +313,9 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         # names it.
         if native_result.get("api_error") == OUTPUT_LIMIT_API_ERROR:
             return AgentOutcome(failure_kind=MODEL_OUTPUT_LIMIT)
-        # Claude Code ended the turn at its own count of the conversation's tokens. The event states no failed request.
-        if native_result.get("terminal_reason") == "blocking_limit":
+        # Claude Code ended the turn itself: at its own count of the conversation's tokens, or because the context
+        # had filled again soon after each of several compactions. Neither event states a failed request's status.
+        if native_result.get("terminal_reason") in ("blocking_limit", "rapid_refill_breaker"):
             return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
         # A request without an HTTP response, such as a refused connection, has no status either.
         if native_result.get("terminal_reason") == "api_error":

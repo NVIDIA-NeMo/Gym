@@ -419,7 +419,7 @@ cause `model_context_limit` in `metadata.ng_agent_outcome`. `SimpleResponsesAPIA
 cause: see
 [Report a cause; let the environment decide](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#report-a-cause-let-the-environment-decide).
 The Environment Server verifies an `incomplete` response,
-whatever its `agent_outcome_policy` holds. The agent recognizes three `result` events of Claude Code 2.1.312. In the
+whatever its `agent_outcome_policy` holds. The agent recognizes four `result` events of Claude Code 2.1.312. In the
 first, Claude Code names the overflow of a refused request itself with the terminal reason `prompt_too_long`. In the
 second, Claude Code ended the turn itself, with the terminal reason `blocking_limit` and
 the text `Prompt is too long`. Its count of the conversation's tokens had reached the context window less 23,000
@@ -430,7 +430,9 @@ With `DISABLE_AUTO_COMPACT=1` Claude Code ended the turn at that count without a
 compaction on, it asked the model for the summary of a compaction, and it wrote the event after the endpoint had
 refused that request with the status 400. The text of that event goes on with `· automatic compaction failed:` and the
 error. The event states no HTTP status, so the agent reports `model_context_limit` also where the request for the
-summary failed for another reason. In the third, vLLM refused the
+summary failed for another reason. In the third, Claude Code ended the turn itself with automatic compaction on: the
+terminal reason is `rapid_refill_breaker`, `api_error` is `autocompact_thrashing`, and the text says that the context
+refilled to the limit within 3 turns of the previous compaction, 3 times in a row. In the fourth, vLLM refused the
 request with the status 400 and a message that names the maximum context length or the maximum model length, such as
 `This model's maximum context length is 32768 tokens.` Claude Code states that refusal like a refused parameter: the
 text of its `result` event is `API Error: 400` and then the engine's message, which the agent reads. A message that
