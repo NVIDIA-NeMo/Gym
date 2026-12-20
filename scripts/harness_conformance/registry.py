@@ -143,7 +143,6 @@ def _prepare_crewai() -> None:
 _NOOA_ATOM = {
     "probe": ".nooa:AtomProbe",
     "harness_overrides": {
-        "execution_mode": "embedded",
         "agent": "nooa_atom.gym:AtomHarness",
         "agent_kwargs": {
             "turn_method": "handle_batch",
@@ -180,12 +179,19 @@ _NOOA_ATOM_TOOLS = {
 
 
 def _nooa_settings(timeout: float) -> dict:
-    """Base settings for the NOOA agent; two environment variables choose the agent and the mode."""
+    """Base settings for the NOOA agent; NOOA_CONFORMANCE_AGENT chooses the agent."""
     from omegaconf import OmegaConf
 
     agent = {"atom": _NOOA_ATOM, "atom_tools": _NOOA_ATOM_TOOLS}.get(os.environ.get("NOOA_CONFORMANCE_AGENT", ""), {})
-    # NOOA_CONFORMANCE_MODE=sandboxed runs NOOA's worker in the task sandbox, under Gym's supervisor.
-    mode = os.environ.get("NOOA_CONFORMANCE_MODE", "embedded")
+    # NOOA's worker runs in the task sandbox, under Gym's supervisor. NOOA_CONFORMANCE_MODE chose between
+    # that and the embedded mode, which was removed; a run that still asks for another mode is refused.
+    mode = os.environ.get("NOOA_CONFORMANCE_MODE") or "sandboxed"
+    if mode != "sandboxed":
+        raise RuntimeError(
+            f"NOOA_CONFORMANCE_MODE={mode} is not supported: the embedded execution mode of nooa_agent was "
+            "removed, and the suite runs NOOA's worker in the task sandbox. Unset the variable or set it to "
+            "`sandboxed`"
+        )
     # The agent requires the policy model to be declared; the scripted model server accepts any values.
     overrides = {
         "context_window": 131072,
@@ -195,16 +201,12 @@ def _nooa_settings(timeout: float) -> dict:
         "reasoning_effort": "none",
         "media_inputs": [],
         "timeout": timeout,
-        "execution_mode": mode,
-        # The suite's sandbox is this host, so an agent with a shell of its own (Atom) acts where the
-        # task may act. A deployment leaves this false, which refuses such an agent in embedded mode.
-        "embedded_local_shell": True,
     }
     # The suite's sandbox is this host, so the worker can use this interpreter. With
     # NOOA_CONFORMANCE_RUNTIME=staged the agent builds and installs NOOA's private runtime instead.
     if os.environ.get("NOOA_CONFORMANCE_RUNTIME") != "staged":
         overrides["runtime_python"] = sys.executable
-    # NOOA_CONFORMANCE_ARTIFACTS=<dir> also collects NOOA's own trace of each sandboxed rollout there.
+    # NOOA_CONFORMANCE_ARTIFACTS=<dir> also collects NOOA's own trace of each rollout there.
     if os.environ.get("NOOA_CONFORMANCE_ARTIFACTS"):
         overrides["artifacts_dir"] = os.environ["NOOA_CONFORMANCE_ARTIFACTS"]
     # The probes drive NOOA's plain shell agent unless the environment names Atom: the agent server's own
@@ -499,7 +501,7 @@ HARNESSES = {
             "options": "--init",
         },
         ci_packages=("git", "curl"),
-        runtime_metadata={"execution_mode": "embedded"},
+        runtime_metadata={"execution_mode": "sandboxed"},
         # NOOA_CONFORMANCE_AGENT=atom (or atom_tools) runs Atom instead of the shell agent, with the same adapter.
         base_settings=lambda directory, timeout: _nooa_settings(timeout),
         scenario_settings={

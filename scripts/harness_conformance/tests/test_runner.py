@@ -113,6 +113,22 @@ def test_launch_uses_local_endpoints_and_isolated_workspaces(harness, use_agent_
         getattr(module, HARNESSES[harness].agent).model_fields["config"].annotation.model_validate(agent)
 
 
+def test_nooa_settings_run_the_worker_in_the_sandbox_and_refuse_the_removed_mode(monkeypatch, tmp_path):
+    monkeypatch.delenv("NOOA_CONFORMANCE_AGENT", raising=False)
+    monkeypatch.delenv("NOOA_CONFORMANCE_RUNTIME", raising=False)
+    for mode in (None, "sandboxed"):
+        monkeypatch.delenv("NOOA_CONFORMANCE_MODE", raising=False)
+        if mode:
+            monkeypatch.setenv("NOOA_CONFORMANCE_MODE", mode)
+        overrides = _settings("nooa", tmp_path, 30.0)["harness_overrides"]
+        # The worker runs in the suite's local sandbox on this interpreter; no setting names another mode.
+        assert overrides["agent"] == "nooa_bench.gym:ShellAgent" and overrides["runtime_python"] == sys.executable
+        assert "execution_mode" not in overrides and "embedded_local_shell" not in overrides
+    monkeypatch.setenv("NOOA_CONFORMANCE_MODE", "embedded")
+    with pytest.raises(RuntimeError, match="NOOA_CONFORMANCE_MODE=embedded is not supported.*was removed"):
+        _settings("nooa", tmp_path, 30.0)
+
+
 def test_session_runtime_does_not_require_host_cli(monkeypatch):
     from scripts.harness_conformance import episode
 
