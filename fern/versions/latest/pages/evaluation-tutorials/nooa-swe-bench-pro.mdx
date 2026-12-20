@@ -10,9 +10,10 @@ verify, and closes Resources. Call the Environment Server's `/run`; NOOA
 no longer implements `/run` or assigns rewards. Sessions support one activation, with identical retries sharing it.
 Use one agent-server worker; independent sessions can still execute concurrently.
 
-The Agent Server starts NOOA's own worker (`nooa_bench.gym_worker`), which runs the configured agent class and
-calls its `solve(task)`. The `agent` setting names the class as `module:Class`; the default is
-`nooa_bench.gym:BenchAgentHarness`, and `agent_kwargs` go to its constructor. The NOOA agent requirements
+The Agent Server starts NOOA's own worker (`nooa_bench.gym_worker`), which runs the configured class through
+NOOA's harness protocol and calls its `solve(task)`. The `agent` setting names a harness class or a plain NOOA
+agent class as `module:Class`; the default is `nooa_bench.gym:BenchAgentHarness`, and `agent_kwargs` are the
+run's settings for it. The agent opens its own shell in the task's workspace. The NOOA agent requirements
 install `nooa`, `nooa-cli`, `nooa-bench`, and `nooa-atom` at the same revision. Normal `gym env prefetch` prepares
 these dependencies for the agent server; the runtime built for the sandbox holds the same pinned packages.
 The [`nooa_agent` README](https://github.com/NVIDIA-NeMo/Gym/blob/main/responses_api_agents/nooa_agent/README.md)

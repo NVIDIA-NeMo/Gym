@@ -173,9 +173,10 @@ class NOOAAgentConfig(BaseResponsesAPIAgentConfig):
     model_server: ModelServerRef
     # Rows rollout collection reads for this agent, such as a Harbor taskset's; this server does not.
     datasets: list[DatasetConfig | BenchmarkDatasetConfig] | None = None
-    # The NOOA agent to run, as module:Class with a `solve(task)` method. The default is NOOA's BenchAgent.
+    # The NOOA agent to run, as module:Class: a harness class of NOOA's harness protocol, or a plain agent
+    # class with a `solve(task)` method. The default is the harness of NOOA's BenchAgent.
     agent: str = "nooa_bench.gym:BenchAgentHarness"
-    # Extra constructor arguments for the agent class (for AtomHarness: turn_method).
+    # The run's settings for the agent class, as keyword arguments (for AtomHarness: its benchmark policy).
     agent_kwargs: dict[str, Any] = Field(default_factory=dict)
     # The policy model as NOOA must know it. All six are required and have no default: a run evaluates a
     # model it has described, never one this agent guesses at. Same names and meanings as nooa_agent's.

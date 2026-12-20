@@ -10,10 +10,14 @@ nooa_agent:
       model_server:
         type: responses_api_models
         name: policy_model
-      # NOOA agent to run: module:Class with (llm, run_command) constructor args.
+      # NOOA agent to run, as module:Class. A harness class (BenchAgentHarness, AtomHarness) is built as
+      # Harness(llm, setup, **agent_kwargs), where setup holds what the task brings. Any other class is a
+      # plain agent, built as Agent(llm=..., **agent_kwargs). No shell is handed in: the agent opens its own
+      # in the task's workspace.
       agent: nooa_bench.gym:BenchAgentHarness
-      # Constructor arguments of the agent class. nooa_atom.gym:AtomHarness needs turn_method and its three
-      # benchmark policy settings; nooa_atom_agent.yaml sets them.
+      # The run's settings for the agent class, as keyword arguments. nooa_atom.gym:AtomHarness needs its
+      # three benchmark policy settings; nooa_atom_agent.yaml sets them. What the task brings (its workspace,
+      # tools, MCP servers, skills folder, session folder) is not a setting and is refused here.
       agent_kwargs: {}
       # The policy model, required for every run: set them in the run's config or as
       # ++<instance>.responses_api_agents.nooa_agent.<key>=<value> overrides.

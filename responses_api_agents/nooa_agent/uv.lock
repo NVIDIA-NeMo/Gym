@@ -22,7 +22,9 @@ constraints = [
     { name = "transformers", specifier = ">=5.17.0" },
 ]
 overrides = [
+    { name = "anthropic", specifier = "==2.8.0" },
     { name = "gprof2dot", marker = "sys_platform == 'never'" },
+    { name = "openai", specifier = "==2.54.0" },
     { name = "opencv-python-headless", marker = "sys_platform == 'never'" },
     { name = "pathspec", marker = "sys_platform == 'never'" },
     { name = "pycountry", marker = "sys_platform == 'never'" },
@@ -250,21 +252,21 @@ wheels = [
 
 [[package]]
 name = "anthropic"
-version = "0.109.2"
+version = "2.8.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
-    { name = "distro" },
     { name = "docstring-parser" },
-    { name = "httpx" },
+    { name = "httpx2" },
     { name = "jiter" },
+    { name = "opentelemetry-api" },
     { name = "pydantic" },
     { name = "sniffio" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/1b/b7/9a8e2f79011e89dd6eeb599c27332aed765dac9d6fbee3a55e68e4e3ec25/anthropic-0.109.2.tar.gz", hash = "sha256:d37db299597c7bc124b49b767ff135f1e6456b64af2b2fad4b63b2a1df333cf0", size = 927559, upload-time = "2026-06-15T17:30:25.024Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/75/e6/aabc3c266a0aaf38fa542648585741fce9616ba4cd034ddde74548f790a0/anthropic-2.8.0.tar.gz", hash = "sha256:d34e389ba0544cd64e033eb7475f46cc1ac6f2a388cdcd472b33ad4ac29ef40c", size = 1976933, upload-time = "2026-11-10T16:33:19.38Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d1/f2/bee5de8a2699fc8a3cce34d61c7a2626a2c310ddde7ea5611327eb0ddbe9/anthropic-0.109.2-py3-none-any.whl", hash = "sha256:e0fb4ca5df0ed983248c9c6c3242adc81d9cfddb8725902da53698554117abac", size = 923800, upload-time = "2026-06-15T17:30:23.124Z" },
+    { url = "https://files.pythonhosted.org/packages/96/8e/f8ef271dcbe3b187879b660c129ee36ef655c7b878f6878460891d9b2a26/anthropic-2.8.0-py3-none-any.whl", hash = "sha256:76ad332e2d500fc54d0112cf100544ad1a7605e71e092b98d9eb664d2b66e283", size = 2456925, upload-time = "2026-11-10T16:33:21.388Z" },
 ]
 
 [[package]]
@@ -1371,10 +1373,10 @@ requires-dist = [
     { name = "jsonschema", specifier = ">=4.25.1,<5" },
     { name = "nemo-gym", extras = ["dev", "sandbox"], editable = "../../" },
     { name = "nemo-gym", extras = ["telemetry"], marker = "extra == 'telemetry'", editable = "../../" },
-    { name = "nooa", extras = ["mcp"], git = "https://github.com/NVIDIA-NeMo/labs-OO-Agents.git?rev=cd89f1762982439be898a690d5438ebba45e26be" },
-    { name = "nooa-atom", url = "https://github.com/NVIDIA-NeMo/labs-OO-Agents/archive/cd89f1762982439be898a690d5438ebba45e26be.tar.gz", subdirectory = "packages/nooa-atom" },
-    { name = "nooa-bench", url = "https://github.com/NVIDIA-NeMo/labs-OO-Agents/archive/cd89f1762982439be898a690d5438ebba45e26be.tar.gz", subdirectory = "packages/nooa-bench" },
-    { name = "nooa-cli", url = "https://github.com/NVIDIA-NeMo/labs-OO-Agents/archive/cd89f1762982439be898a690d5438ebba45e26be.tar.gz", subdirectory = "packages/nooa-cli" },
+    { name = "nooa", extras = ["mcp"], git = "https://github.com/NVIDIA-NeMo/labs-OO-Agents.git?rev=217261c20768969430dc65e2b169b5640b086793" },
+    { name = "nooa-atom", url = "https://github.com/NVIDIA-NeMo/labs-OO-Agents/archive/217261c20768969430dc65e2b169b5640b086793.tar.gz", subdirectory = "packages/nooa-atom" },
+    { name = "nooa-bench", url = "https://github.com/NVIDIA-NeMo/labs-OO-Agents/archive/217261c20768969430dc65e2b169b5640b086793.tar.gz", subdirectory = "packages/nooa-bench" },
+    { name = "nooa-cli", url = "https://github.com/NVIDIA-NeMo/labs-OO-Agents/archive/217261c20768969430dc65e2b169b5640b086793.tar.gz", subdirectory = "packages/nooa-cli" },
 ]
 provides-extras = ["telemetry"]
 
@@ -2525,13 +2527,15 @@ wheels = [
 
 [[package]]
 name = "nooa"
-version = "0.0.14.dev736"
-source = { git = "https://github.com/NVIDIA-NeMo/labs-OO-Agents.git?rev=cd89f1762982439be898a690d5438ebba45e26be#cd89f1762982439be898a690d5438ebba45e26be" }
+version = "0.0.14.dev790"
+source = { git = "https://github.com/NVIDIA-NeMo/labs-OO-Agents.git?rev=217261c20768969430dc65e2b169b5640b086793#217261c20768969430dc65e2b169b5640b086793" }
 dependencies = [
+    { name = "anthropic" },
     { name = "anyio" },
     { name = "filelock", marker = "sys_platform == 'win32'" },
     { name = "httpx" },
     { name = "litellm" },
+    { name = "openai" },
     { name = "openinference-instrumentation-litellm" },
     { name = "pydantic" },
     { name = "urllib3" },
@@ -2548,7 +2552,7 @@ mcp = [
 [[package]]
 name = "nooa-atom"
 version = "0.0.6"
-source = { url = "https://github.com/NVIDIA-NeMo/labs-OO-Agents/archive/cd89f1762982439be898a690d5438ebba45e26be.tar.gz", subdirectory = "packages/nooa-atom" }
+source = { url = "https://github.com/NVIDIA-NeMo/labs-OO-Agents/archive/217261c20768969430dc65e2b169b5640b086793.tar.gz", subdirectory = "packages/nooa-atom" }
 dependencies = [
     { name = "agent-client-protocol" },
     { name = "click" },
@@ -2559,7 +2563,7 @@ dependencies = [
     { name = "ripgrep-bin" },
     { name = "websockets" },
 ]
-sdist = { hash = "sha256:f292d7c492f21a047f3bc2e0eefe889d4ffcc07e66e6b5fdb3c2ba4aee5fe4a7" }
+sdist = { hash = "sha256:293b22ef26bb67f38fa117a5e34076c49c01095ccb65aa39bc604e2b6e1c2156" }
 
 [package.metadata]
 requires-dist = [
@@ -2609,13 +2613,13 @@ provides-extras = ["ast", "benchmark"]
 [[package]]
 name = "nooa-bench"
 version = "0.0.6"
-source = { url = "https://github.com/NVIDIA-NeMo/labs-OO-Agents/archive/cd89f1762982439be898a690d5438ebba45e26be.tar.gz", subdirectory = "packages/nooa-bench" }
+source = { url = "https://github.com/NVIDIA-NeMo/labs-OO-Agents/archive/217261c20768969430dc65e2b169b5640b086793.tar.gz", subdirectory = "packages/nooa-bench" }
 dependencies = [
     { name = "click" },
     { name = "nooa" },
     { name = "nooa-cli" },
 ]
-sdist = { hash = "sha256:f292d7c492f21a047f3bc2e0eefe889d4ffcc07e66e6b5fdb3c2ba4aee5fe4a7" }
+sdist = { hash = "sha256:293b22ef26bb67f38fa117a5e34076c49c01095ccb65aa39bc604e2b6e1c2156" }
 
 [package.metadata]
 requires-dist = [
@@ -2627,14 +2631,14 @@ requires-dist = [
 [[package]]
 name = "nooa-cli"
 version = "0.0.6"
-source = { url = "https://github.com/NVIDIA-NeMo/labs-OO-Agents/archive/cd89f1762982439be898a690d5438ebba45e26be.tar.gz", subdirectory = "packages/nooa-cli" }
+source = { url = "https://github.com/NVIDIA-NeMo/labs-OO-Agents/archive/217261c20768969430dc65e2b169b5640b086793.tar.gz", subdirectory = "packages/nooa-cli" }
 dependencies = [
     { name = "click" },
     { name = "nooa" },
     { name = "prompt-toolkit" },
     { name = "pyyaml" },
 ]
-sdist = { hash = "sha256:f292d7c492f21a047f3bc2e0eefe889d4ffcc07e66e6b5fdb3c2ba4aee5fe4a7" }
+sdist = { hash = "sha256:293b22ef26bb67f38fa117a5e34076c49c01095ccb65aa39bc604e2b6e1c2156" }
 
 [package.metadata]
 requires-dist = [
@@ -2766,7 +2770,7 @@ wheels = [
 
 [[package]]
 name = "openai"
-version = "2.45.0"
+version = "2.54.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -2778,9 +2782,9 @@ dependencies = [
     { name = "tqdm" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/78/60/d4219875289b11d2c2f7da93c36283da224a2e55865ed865ab64e0ce9217/openai-2.45.0.tar.gz", hash = "sha256:10d34ca9c5643bce775852fddbfc172505cb1d4de1ccd101696c3ecff358765d", size = 1109653, upload-time = "2026-07-09T18:02:44.091Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/50/9a/8c75e8c8a5b407a0586faeb2afac91674ff955c191ecc1d6d3b6669f6788/openai-2.54.0.tar.gz", hash = "sha256:e3e6f8bc1ba30ddf381ace1a14340eed381cb984a1a59bd0f34b5be3b5d49cfa", size = 1100285, upload-time = "2026-08-11T18:46:59.035Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f1/b0/2291689e3ec4723fbf5bbf3b54afcd7b160f9ddc98ca7aedfd0132af5677/openai-2.45.0-py3-none-any.whl", hash = "sha256:5df105f5f8c9b711fcb9d06d2d3888cebc82506db216484c14a4e53cdf651777", size = 1629470, upload-time = "2026-07-09T18:02:42.21Z" },
+    { url = "https://files.pythonhosted.org/packages/64/a8/bb76c7356de8ad57f59d5ff993d434df0607f07f08bcc9c9a5c275e399c0/openai-2.54.0-py3-none-any.whl", hash = "sha256:89089789197ccdb87f173a03145ed1598d00795220c93e96cf712b1cbf5e5f2b", size = 1660351, upload-time = "2026-08-11T18:46:56.684Z" },
 ]
 
 [[package]]

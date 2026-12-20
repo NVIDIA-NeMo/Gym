@@ -34,12 +34,13 @@ Benchmark configs, one per benchmark and agent:
 
 ## Choosing the agent
 
-The agent is configuration. `agent` is `module:Class` of a NOOA agent; `agent_kwargs` go to its constructor.
+The agent is configuration. `agent` is `module:Class`: a harness class or a plain NOOA agent class.
+`agent_kwargs` are the run's own settings for it.
 
 ```yaml
-agent: nooa_bench.gym:BenchAgentHarness   # NOOA's BenchAgent, the default
+agent: nooa_bench.gym:BenchAgentHarness   # a harness: NOOA's BenchAgent, the default
 agent: nooa_bench.gym:ShellAgent          # a plain NOOA agent with one shell tool
-agent: nooa_atom.gym:AtomHarness          # Atom, one session per rollout
+agent: nooa_atom.gym:AtomHarness          # a harness: Atom, one session per rollout
 agent_kwargs:                             # Atom needs all four; see configs/nooa_atom_agent.yaml
   turn_method: handle_batch
   benchmark_policy: no_reflection_no_titles_v1
@@ -47,9 +48,27 @@ agent_kwargs:                             # Atom needs all four; see configs/noo
   benchmark_allow_session_titles: false
 ```
 
-An agent needs a constructor that takes `llm`, and an `async def solve(self, task: str)` method; to take a task's
-images as well, `solve(self, task: str, attachments=None)`. The constructor also
-receives `run_command` (a shell into the task workspace) and `workdir` when it names them.
+NOOA's worker runs the class through NOOA's harness protocol (`nooa_bench.harness`):
+
+- **A harness class** sets `harness_protocol = 1`. The worker builds it as `Harness(llm, setup, **agent_kwargs)`,
+  awaits `solve(task, attachments)` and then `close()`. `setup` is NOOA's `TaskSetup`: the task's workspace, its
+  tools, the MCP servers granted to it, its skills folder, its metadata, the folder for session records and the
+  time limit of one shell command. The harness binds what its agent can use. `BenchAgentHarness` and
+  `AtomHarness` are harnesses.
+- **A plain agent class** is any other class. It needs a constructor that takes `llm`, and an
+  `async def solve(self, task: str)` method; to take a task's images as well,
+  `solve(self, task: str, attachments=None)`. The worker runs it through NOOA's default harness, which builds it
+  as `Agent(llm=..., **agent_kwargs)` and also gives it `workdir` (or `working_dir`), `sessions_dir` and
+  `command_timeout_seconds` when the constructor names them. The default harness binds the task's tools and
+  MCP servers, and refuses a task that brings skills. `ShellAgent` is a plain agent.
+
+No shell is handed to the agent: the worker runs in the task sandbox, and the agent opens its own shell in the
+task's workspace.
+
+What the task brings is never a setting. The worker refuses `agent_kwargs` that name `llm`, `setup` or
+`benchmark_policy_path`, and `skills_dir`, `task_metadata`, `task_context` or `mcp_servers` when the task gives
+them. `AtomHarness` also refuses `workdir`, `sessions_dir`, `skills_dir` and `mcp_servers` as settings. The
+session folder is chosen with `artifact_sessions`, not with `agent_kwargs`.
 
 - **`AtomHarness`** runs only under Atom's benchmark policy: `agent_kwargs` must carry `benchmark_policy`,
   `experimental_done_reflection` and `benchmark_allow_session_titles`, as `configs/nooa_atom_agent.yaml` does.
@@ -237,12 +256,13 @@ whether its value is usable, is the worker's to decide: it refuses what it canno
 rollout. The one part read here is `mcp_servers`, because the task's servers are merged with the servers the
 environment server granted, which only Gym knows.
 
-NOOA's worker hands these to the agent's constructor by argument name: `skills_dir` (the task's folder of
-skills), `task_metadata` and `task_context`. An agent class takes what it names; `BenchAgentHarness` and
-`AtomHarness` take `skills_dir`. The worker's result says what it handed over (`runtime.task_information`).
+NOOA's worker puts these into the `TaskSetup` it builds the harness with: the task's folder of skills
+(`skills_dir`), `task_metadata` and `task_context`. `BenchAgentHarness` and `AtomHarness` bind the skills; a
+plain agent class is refused for a task that brings skills. The worker's result names every part the task
+brought (`runtime.task_information`, of `skills_dir`, `task_context` and `task_metadata`, joined by commas).
 
 One check is made here, on the result of a task that brought a skills folder. The result must name
-`skills_dir` among what the worker handed over (`runtime.task_information`), and it must hold the agent's own
+`skills_dir` among the parts the task brought (`runtime.task_information`), and it must hold the agent's own
 record of at least one skill it bound (`runtime.task_skill_bindings`). A NOOA from before this hand-over ignores
 the folder; that it accepted the payload is no evidence that the skills were delivered, and its result would be
 a normal episode of a task that ran without them. Such a run fails with a message that says what is missing.
@@ -308,8 +328,8 @@ server starts.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `agent` | `nooa_bench.gym:BenchAgentHarness` | the NOOA agent class |
-| `agent_kwargs` | `{}` | extra constructor arguments for it |
+| `agent` | `nooa_bench.gym:BenchAgentHarness` | the harness class or plain NOOA agent class |
+| `agent_kwargs` | `{}` | the run's settings for it, as keyword arguments |
 | `execution_mode` | `sandboxed` | the only value: NOOA runs in the task sandbox. The setting can be left out |
 | `timeout` | `21420` | the agent's time for one task, in seconds; a task's own `agent_timeout_sec` can shorten it |
 | `close_timeout` | `30` | seconds to stop the worker and collect its result and trace |
@@ -357,10 +377,16 @@ Other differences:
 - A resources server that lives in another uv workspace needs its own `uv.toml`, because that workspace's
   `exclude-newer` setting breaks Gym's install.
 - The worker this agent starts is NOOA's own (`nooa_bench.gym_worker`). The pin in `pyproject.toml` names the NOOA
-  commit that carries it, a commit of NOOA's main branch. The stops `text_only_limit_exceeded` and
-  `result_validation_limit_exceeded`, the `model_call_*` settings and the report of a failed task tool need the
-  worker of NVIDIA-NeMo/labs-OO-Agents#824 or later; a run that names an earlier NOOA (`nooa_source`) gets none
-  of them.
+  commit that carries it. For now that is a commit of NOOA's `stack/gym-protocol` branch, which holds the harness
+  protocol; the pin moves to a commit of NOOA's main branch once the protocol is merged there. The stops
+  `text_only_limit_exceeded` and `result_validation_limit_exceeded`, the `model_call_*` settings and the report
+  of a failed task tool need the worker of NVIDIA-NeMo/labs-OO-Agents#824 or later; a run that names an earlier
+  NOOA (`nooa_source`) gets none of them. In a NOOA from before the harness protocol BenchAgent takes no
+  folder for session records: a run that names one with BenchAgent sets `artifact_sessions: false`.
+- NOOA at this commit needs `openai>=2.54.0` and `anthropic>=2.8.0`, and Gym pins `openai==2.45.0` and
+  `anthropic<=0.109.2`. This server's environment therefore overrides both, to `openai==2.54.0` and
+  `anthropic==2.8.0`, the versions NOOA's own lock holds (`[tool.uv] override-dependencies`, recorded in
+  `scripts/component-lock-policy.json`). Gym's other servers keep Gym's versions.
 - To develop against a local NOOA checkout, install all four NOOA packages from that one checkout over the pinned
   ones, in `.venv-host` and in the environment Gym builds for the server (`.venv`): a runtime cannot mix a `nooa`
   pinned to a commit with a local `nooa-bench`.
