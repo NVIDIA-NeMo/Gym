@@ -1,0 +1,42 @@
+config_paths:
+- resources_servers/regllm/configs/regllm.yaml
+
+regllm_agent:
+  responses_api_agents:
+    simple_agent:
+      entrypoint: app.py
+      resources_server:
+        type: resources_servers
+        name: regllm_resources_server
+      model_server:
+        type: responses_api_models
+        name: policy_model
+regllm_resources_server:
+  resources_servers:
+    regllm:
+      datasets:
+      - name: regllm_train
+        type: train
+        taskset: regllm:train
+        jsonl_fpath: resources_servers/regllm/data/train.jsonl
+        num_repeats: 1
+        license: Apache 2.0
+      - name: regllm_validation
+        type: validation
+        taskset: regllm:validation
+        jsonl_fpath: resources_servers/regllm/data/validation.jsonl
+        num_repeats: 1
+        license: Apache 2.0
+      - name: example
+        type: example
+        taskset: regllm:example
+        jsonl_fpath: resources_servers/regllm/data/example.jsonl
+        num_repeats: 1
+        license: Apache 2.0
+regllm_environment_server:
+  environment_servers:
+    legacy_agent:
+      entrypoint: app.py
+      agent_server:
+        type: responses_api_agents
+        name: regllm_agent

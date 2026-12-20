@@ -1,0 +1,51 @@
+name: regllm
+version: 0.1.0
+experimental: true
+kind: environment
+integration_profile: custom-gym-verifier
+domain: knowledge
+description: Financial-regulation questions built by regllm from regulation text (Q&A, definitions, Yes/No
+  compliance checks and comparisons), scored by a deterministic grader on the Yes/No verdict, naming the cited
+  provisions and recall of the reference text.
+modality:
+- text
+licensing: Apache-2.0
+authors:
+- dipankar
+maintainers:
+- dipankar
+capabilities:
+- knowledge
+- knowledge/expert_knowledge
+- retrieval_and_grounding
+- retrieval_and_grounding/long_context_learning
+- retrieval_and_grounding/evidence_synthesis
+domains:
+- law
+- finance
+requirements:
+  gpu: false
+  network: no-network
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: unknown
+resources_server: regllm
+agent_server: simple_agent
+datasets:
+- name: regllm_train
+  type: train
+  jsonl_fpath: resources_servers/regllm/data/train.jsonl
+  num_repeats: 1
+- name: regllm_validation
+  type: validation
+  jsonl_fpath: resources_servers/regllm/data/validation.jsonl
+  num_repeats: 1
+- name: example
+  type: example
+  jsonl_fpath: resources_servers/regllm/data/example.jsonl
+  num_repeats: 1
+model_server: policy_model
+lifecycle: active
