@@ -111,7 +111,12 @@ EQUIVALENCE_USER_TEMPLATE = """First snippet: {first} \n
 
 
 def _binarize(prompt: str) -> str:
-    """Drop the partial-compliance tier from the unified judge prompt."""
+    """Drop the partial-compliance tier from the unified judge prompt.
+
+    Trailing whitespace is stripped first: the unified prompt keeps upstream's trailing spaces
+    byte for byte, and the binary prompt does not carry them.
+    """
+    prompt = "\n".join(line.rstrip() for line in prompt.split("\n"))
     start, end = prompt.index("## SCORING SCALE:"), prompt.index("## EVALUATION INSTRUCTIONS:")
     prompt = (
         prompt[:start]

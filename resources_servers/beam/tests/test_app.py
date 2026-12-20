@@ -289,6 +289,12 @@ def test_unified_judge_prompt_is_byte_identical_to_upstream() -> None:
     assert "0.5" not in BINARY_LLM_JUDGE_BASE_PROMPT
 
 
+def test_binary_judge_prompt_is_unchanged() -> None:
+    # The default (binary) prompt must not pick up the unified prompt's trailing spaces.
+    digest = hashlib.sha256(BINARY_LLM_JUDGE_BASE_PROMPT.encode()).hexdigest()
+    assert digest == "fe9c69ba005a434107e38782a5031cf49d5730208826f63b40a6927eddeac9a3"
+
+
 def test_strict_upstream_keeps_think_blocks_and_judges_empty_answers(monkeypatch) -> None:
     server = _server(strict_upstream=True, judge_scale="partial")
     calls = _mock_judge(server, _score_reply(0.5), monkeypatch)

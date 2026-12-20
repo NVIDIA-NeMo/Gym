@@ -14,13 +14,12 @@ beam:
         name: judge_model
       judge_responses_create_params:
         input: []
-        # Default judge is GPT-5.4 at temperature 0 (upstream used gpt-4.1-mini). The
-        # judge returns a short JSON object ({"score", "reason"}); 2048 leaves headroom for a
-        # reasoning-capable judge.
+        # Judge is gpt-4.1-mini at temperature 0, as upstream. The judge returns a short JSON
+        # object ({"score", "reason"}); 2048 leaves headroom.
         max_output_tokens: 2048
         temperature: 0.0
       judge_endpoint_max_concurrency: 64
-      # Retries on 429/5xx happen in the judge_model server (openai_model). A judge call
+      # Retries on 429/5xx happen in the judge_model server (vllm_model). A judge call
       # that still fails masks the row and sends it to the failures sidecar
       # (rerun with `gym eval reverify --judge-failed-only`).
       # binary: pass / fail per rubric item (default); partial: upstream 0 / 0.5 / 1.
@@ -33,9 +32,8 @@ beam:
       strict_upstream: true
 
 # The judge goes through chat completions (vllm_model), as upstream's ChatOpenAI does. The
-# openai_model server used by beam.yaml calls /v1/responses instead, which on the NVIDIA
-# inference API gives different gpt-4.1-mini verdicts for the same prompt (on a 400-question run,
-# 90 of 1,051 per-nugget verdicts differed between the two routes).
+# openai_model server used by beam.yaml calls /v1/responses instead, and the two routes can give
+# different verdicts for the same prompt.
 judge_model:
   responses_api_models:
     vllm_model:
