@@ -18,10 +18,10 @@ these dependencies for the agent server; the runtime built for the sandbox holds
 The [`nooa_agent` README](https://github.com/NVIDIA-NeMo/Gym/blob/main/responses_api_agents/nooa_agent/README.md)
 lists every setting.
 
-## Execution modes
+## Where NOOA runs
 
-`execution_mode: sandboxed`, the default, runs the complete NOOA agent in the task sandbox, as
-`python -m nooa_bench.gym_worker`. This SWE-bench Pro recipe borrows the sandbox from Resources through direct
+The complete NOOA agent runs in the task sandbox, as `python -m nooa_bench.gym_worker`. `execution_mode` has one
+value, `sandboxed`, and can be left out. This SWE-bench Pro recipe borrows the sandbox from Resources through direct
 `SandboxAccess`, so Resources owns its cleanup. When no sandbox access is supplied, a NOOA agent configured with
 `sandbox_provider` creates and stops its own sandbox, which takes the sandbox provider's network rule. NOOA keeps
 session files under `/tmp/nemo-gym-nooa` and executes in the task workdir.
@@ -29,13 +29,7 @@ NOOA closes its worker and session before Resources verifies; a Resources-owned 
 Verification can inspect persisted artifacts after agent cleanup. Tasks whose verifier requires a
 NOOA-started service to remain live are not supported by this lifecycle.
 
-`execution_mode: embedded` runs NOOA in the agent server's process, and NOOA works in the task sandbox through a
-shell into it. Embedded mode also needs a sandbox: the one Resources lends, or one created through
-`sandbox_provider`. An agent class with a shell of its own, such as Atom or BenchAgent, would run the model's
-commands on the agent server host, so it is refused in embedded mode unless `embedded_local_shell: true`. Set that
-only where the agent server host is the place the task may act in.
-
-For sandboxed mode the Agent Server builds NOOA's runtime on its own host, for the sandbox's architecture
+The Agent Server builds NOOA's runtime on its own host, for the sandbox's architecture
 (x86_64 or aarch64) and C library (glibc or musl), and copies it into the sandbox when the session is seeded. The
 sandbox needs no network for this and no Python of its own; it needs `bash`, `tar`, `gzip` and a writable `/tmp`.
 The Agent Server host needs `uv`, and package index and GitHub access the first time it builds for a platform.
@@ -63,8 +57,8 @@ training records. Resources remains responsible for rewards.
 ## Stateful resource example
 
 `resources_servers/example_session_state_mgmt/configs/example_session_state_mgmt_nooa.yaml` runs the
-resource-tool bindings against a real model in embedded mode. It sets `embedded_local_shell: true` and Gym's
-local sandbox provider, so NOOA and its shell run on the agent server host with a working folder there. Its
+resource-tool bindings against a real model. It sets Gym's local sandbox provider, so the agent creates a
+sandbox that is a working folder on the agent server host, and NOOA's worker and its shell run there. Its
 materialized task rows are in
 `resources_servers/example_session_state_mgmt/data/example_nooa_tasks.jsonl`; other agents retain the original rows.
 The config routes `nooa-counter` tasks to `example_session_state_mgmt_environment_server`.
@@ -72,7 +66,7 @@ A run needs the policy model and all six model declarations on `example_session_
 `context_window`, `max_output_tokens`, `temperature`, `top_p`, `reasoning_effort`, and `media_inputs`. Set them to
 the served model's actual capabilities and sampling settings. Use `none` for no reasoning setting, and a Hydra
 list such as `'[]'` for text-only media or `'[image]'` for image input.
-This example does not exercise sandbox provisioning.
+This example does not exercise a remote sandbox provider.
 
 ## SWE-bench Pro
 

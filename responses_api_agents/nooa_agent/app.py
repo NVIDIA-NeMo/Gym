@@ -2,17 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Thin NOOA agent server for NeMo Gym.
 
-Two execution modes share one evidence path:
+NOOA runs inside the task sandbox as ``python -m nooa_bench.gym_worker`` under
+Gym's shared ``SandboxSession``. The sandbox is the one an environment server
+lends, or one this agent creates through ``sandbox_provider``.
 
-* ``embedded``: NOOA runs in this process and shells into the task sandbox
-  through ``AsyncSandbox.exec``.
-* ``sandboxed``: NOOA runs inside the task sandbox as ``python -m
-  nooa_bench.gym_worker`` under Gym's shared ``SandboxSession``.
-
-Either way the model seam is NOOA's own Responses client pointed at the
-rollout-prefixed Gym model server, and the agent returns the verbatim wire
-record that ``nooa_bench.gym.run_gym_episode`` produced. Gym's model server
-holds the authoritative capture, so a lost worker loses no training evidence.
+The model seam is NOOA's own Responses client pointed at the rollout-prefixed
+Gym model server, and the agent returns the verbatim wire record that
+``nooa_bench.gym.run_gym_episode`` produced. Gym's model server holds the
+authoritative capture, so a lost worker loses no training evidence.
 """
 
 from __future__ import annotations
@@ -39,7 +36,6 @@ from uuid import uuid4
 
 from fastapi import Body, HTTPException, Request
 from nooa_bench.gym import CompactionRecord, GymEpisode, ModelCallRecord, ToolCallRecord
-from nooa_bench.gym_worker import run_payload
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from nemo_gym.agents import (
@@ -148,18 +144,26 @@ class AgentSource(BaseModel):
         return self
 
 
-# Settings this agent took before it ran NOOA's own worker, and what replaces each. A config that still sets
+# Settings this agent no longer takes, and what replaces each. A config that still sets
 # one is refused with this text: ignoring it would run another agent, or another limit, than the one asked for.
 _REPLACED_SETTINGS = {
     "nooa": (
-        "set `agent` (was nooa.agent_class), `agent_kwargs` (was nooa.init_kwargs) and `execution_mode` "
-        "(was nooa.execution_mode); nooa.invocation_adapter has no replacement, the agent's `solve` is called"
+        "set `agent` (was nooa.agent_class) and `agent_kwargs` (was nooa.init_kwargs); nooa.execution_mode "
+        "and nooa.invocation_adapter have no replacement: NOOA runs in the task sandbox, and the agent's "
+        "`solve` is called"
     ),
     "sandbox_runner_timeout_seconds": "set `timeout`",
     "runtime_wheelhouse": "remove it: the runtime is built on this host and copied into the sandbox",
     "runtime_wheelhouse_musl": "remove it: the runtime is built on this host and copied into the sandbox",
     "runtime_wheelhouse_required": "remove it: the runtime is built on this host and copied into the sandbox",
+    "embedded_local_shell": "remove it: it applied to the embedded execution mode, which was removed",
 }
+# The answer to `execution_mode: embedded`. That mode ran NOOA in this server's process; it was removed.
+_EMBEDDED_MODE_REMOVED = (
+    "`execution_mode: embedded` was removed: NOOA always runs in the task sandbox. Remove the setting or set "
+    "`execution_mode: sandboxed`; the sandbox is the one the environment server lends, or one this agent "
+    "creates when `sandbox_provider` is set"
+)
 
 
 class NOOAAgentConfig(BaseResponsesAPIAgentConfig):
@@ -193,25 +197,22 @@ class NOOAAgentConfig(BaseResponsesAPIAgentConfig):
     # chat-backed servers downconvert to image_url parts; tool outputs stay text.
     # The Responses API takes no audio or video, so neither can be declared.
     media_inputs: tuple[Literal["image", "pdf"], ...]
-    execution_mode: Literal["embedded", "sandboxed"] = "sandboxed"
-    # Embedded mode only. An agent with a shell of its own (Atom, BenchAgent) does not use this server's
-    # shell into the sandbox: its commands run in this server's process, with this host's files and
-    # environment. NOOA refuses that unless this is true. Set it only where this host is the place the task
-    # may act in, such as a test or a server that itself runs inside the task sandbox.
-    embedded_local_shell: bool = False
+    # Where NOOA runs: in the task sandbox, the only way. The setting stays so that a config that names
+    # it still loads; `embedded`, the mode that was removed, is refused with what to do instead.
+    execution_mode: Literal["sandboxed"] = "sandboxed"
     # Interpreter inside the sandbox that already has NOOA installed. None builds NOOA's private
     # runtime for the sandbox's platform on this host and installs it at seed (see stage_runtime).
     runtime_python: str | None = None
     runtime_install_timeout: float = Field(default=1800, gt=0)
-    # Sandboxed mode only. The NOOA to run, as a repository and commit; None runs the NOOA this server has
-    # installed. The commit must hold NOOA's Gym worker and read this agent's payload version.
+    # The NOOA to run, as a repository and commit; None runs the NOOA this server has installed. The
+    # commit must hold NOOA's Gym worker and read this agent's payload version.
     nooa_source: NOOASource | None = None
-    # Sandboxed mode only. Other repositories that hold the agent named by `agent`, each at one commit.
+    # Other repositories that hold the agent named by `agent`, each at one commit.
     agent_sources: tuple[AgentSource, ...] = ()
     # Versions the sandbox runtime's packages are held to when `nooa_source` or `agent_sources` is set, as
     # requirement lines (for example a `uv pip compile` lock). None resolves them when the runtime is built.
     runtime_constraints: tuple[str, ...] | None = None
-    # Host directory for NOOA's own trace of each sandboxed rollout, as <artifacts_dir>/<rollout_id>/.
+    # Host directory for NOOA's own trace of each rollout, as <artifacts_dir>/<rollout_id>/.
     # None collects nothing. Gym's model-call capture is the record either way; this is for debugging.
     artifacts_dir: Path | None = Path("nooa-artifacts")
     artifact_trace_jsonl: bool = True
@@ -254,16 +255,17 @@ class NOOAAgentConfig(BaseResponsesAPIAgentConfig):
             replaced = [f"`{name}`: {advice}" for name, advice in _REPLACED_SETTINGS.items() if name in values]
             if replaced:
                 raise ValueError("nooa_agent no longer takes these settings. " + "; ".join(replaced))
+            if values.get("execution_mode") == "embedded":
+                raise ValueError(f"nooa_agent: {_EMBEDDED_MODE_REMOVED}")
         return values
 
     @model_validator(mode="after")
     def _session_records_need_somewhere_to_go(self) -> "NOOAAgentConfig":
         if not self.artifact_sessions:
             return self
-        if self.artifacts_dir is None or self.execution_mode != "sandboxed":
+        if self.artifacts_dir is None:
             raise ValueError(
-                "artifact_sessions keeps the agent's session records with a sandboxed rollout's artifacts: "
-                "set artifacts_dir, and run in sandboxed mode"
+                "artifact_sessions keeps the agent's session records with the rollout's artifacts: set artifacts_dir"
             )
         if "sessions_dir" in self.agent_kwargs:
             raise ValueError(
@@ -276,11 +278,6 @@ class NOOAAgentConfig(BaseResponsesAPIAgentConfig):
     def _sources_need_a_runtime_of_their_own(self) -> "NOOAAgentConfig":
         if not (self.nooa_source or self.agent_sources):
             return self
-        if self.execution_mode != "sandboxed":
-            raise ValueError(
-                "nooa_source and agent_sources choose the code that runs in the sandbox; embedded mode runs "
-                "the NOOA this server has installed"
-            )
         if self.runtime_python is not None:
             raise ValueError(
                 "runtime_python names an interpreter the sandbox already has; nooa_source and agent_sources "
@@ -656,18 +653,16 @@ def _zero_usage() -> NeMoGymResponseUsage:
 
 class NOOAAgent(SimpleResponsesAPIAgent):
     config: NOOAAgentConfig
-    # In sandboxed mode the worker inside the task container calls the model server itself.
+    # The worker inside the task container calls the model server itself.
     calls_model_from_sandbox: ClassVar[bool] = True
 
     def supports_task_tool_context(self) -> bool:
         """Whether a Harbor task's own MCP servers and skills folder reach the agent.
 
-        In sandboxed mode NOOA's worker runs inside the task sandbox: it connects to the task's servers
-        there, starting the ones the task gives as a command. In embedded mode NOOA runs in this server's
-        process, where such a command would run on this host, so the capability is not declared and an
-        environment server refuses such a task to this agent.
+        NOOA's worker runs inside the task sandbox: it connects to the task's servers there, starting the
+        ones the task gives as a command.
         """
-        return self.config.execution_mode == "sandboxed"
+        return True
 
     # -- sessions ---------------------------------------------------------------------------------
 
@@ -706,16 +701,15 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             raise HTTPException(422, "NOOA supports at most one direct HTTP tool grant")
         mcp_servers = _mcp_grants([a for a in accesses if isinstance(a, MCPToolAccess)])
         provider_config = resolve_provider_config(provider_ref, get_global_config_dict())
-        if self.config.execution_mode == "sandboxed":
-            # The worker in the container dials the model server: a loopback URL would make every
-            # call fail inside a remote sandbox and the episode score 0 without a visible error.
-            try:
-                assert_model_url_reachable_from_sandbox(
-                    self.resolve_model_base_url(self.config.model_server.name),
-                    provider_name=next(iter(provider_config), None),
-                )
-            except ValueError as error:
-                raise HTTPException(422, str(error)) from error
+        # The worker in the container dials the model server: a loopback URL would make every
+        # call fail inside a remote sandbox and the episode score 0 without a visible error.
+        try:
+            assert_model_url_reachable_from_sandbox(
+                self.resolve_model_base_url(self.config.model_server.name),
+                provider_name=next(iter(provider_config), None),
+            )
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
         provider = create_provider(provider_config)
         if owns:
             try:
@@ -783,8 +777,6 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         assert sandbox is not None
         if state.owns_sandbox:
             await sandbox.exec(f"mkdir -p -- {shlex.quote(state.workdir)}", cwd="/", timeout_s=30)
-        if self.config.execution_mode != "sandboxed":
-            return
         if self.config.runtime_python is None:
             state.runtime_python = await stage_runtime(
                 sandbox, self.config, timeout_s=self.config.runtime_install_timeout
@@ -811,25 +803,16 @@ class NOOAAgent(SimpleResponsesAPIAgent):
     async def _release(self, state: NOOASession) -> None:
         """Stop the harness if one ran, then stop an owned sandbox or disconnect a borrowed one."""
         if state.execution is not None and not state.execution.done():
+            # The activation is given `close_timeout` to end. The close does not depend on it: closing the
+            # session below stops the worker's process group.
             state.execution.cancel()
             await asyncio.wait({state.execution}, timeout=self.config.close_timeout)
-            if state.session is None and not state.execution.done():
-                # An embedded activation is this process's own task, and nothing but its own cooperation ends
-                # it. While it runs it may still act in the sandbox, so the sandbox is not released and the
-                # close does not report success: the caller retries, and this session stays as it is until a
-                # close finds the task ended. A sandboxed activation needs no such wait: closing its session
-                # below stops the worker's process group.
-                raise HTTPException(
-                    503,
-                    f"NOOA's embedded activation has not stopped {self.config.close_timeout:g} s after it was "
-                    "cancelled; the session is kept, retry the close",
-                    headers={"Retry-After": "1"},
-                )
         if state.session is not None:
             await state.session.close(timeout=self.config.close_timeout)
             if state.episode is None and isinstance(state.session.artifacts, GymEpisode):
                 state.episode = state.session.artifacts
         elif state.sandbox is not None:
+            # A seed that failed before the worker's session was opened: there is only the sandbox to release.
             await (state.sandbox.stop() if state.owns_sandbox else state.sandbox.disconnect())
 
     async def _close_agent_session_state(self, state: AgentSessionState) -> AgentCloseSessionResponse:
@@ -846,7 +829,8 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             agent_session_id=state.request.agent_session_id,
             agent_observations=self._evidence(state),
             resources_cookies=cookies,
-            # Embedded mode tracks no harness process, so it reports nothing rather than a guess.
+            # A seed that failed before the worker's session was opened started no harness process to
+            # confirm, so the close reports nothing rather than a guess.
             cleanup_confirmed=state.session.cleanup_confirmed if state.session is not None else None,
         )
 
@@ -896,11 +880,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
     ) -> NeMoGymResponse:
         budget = resolve_agent_timeout(body.metadata, ceiling=self.config.timeout)
         try:
-            if state.session is not None:
-                state.episode = await self._run_sandboxed(state, task, self._model_url(route), budget, body)
-            else:
-                async with asyncio.timeout(budget):
-                    state.episode = await self._run_embedded(state, task, self._model_url(route), body)
+            state.episode = await self._run_sandboxed(state, task, self._model_url(route), budget, body)
         except TimeoutError as error:
             state.failure = "timeout_exceeded"
             raise HTTPException(504, f"NOOA agent exceeded its time budget: {error}") from error
@@ -909,37 +889,6 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             raise
         captured = f"/{TOKEN_CAPTURE_PATH_SEGMENT}/" in route
         return self._response(state.episode, body, state.request.episode_id.capture_key, captured=captured)
-
-    async def _run_embedded(
-        self, state: NOOASession, task: str, model_url: str, body: NeMoGymResponseCreateParamsNonStreaming
-    ) -> GymEpisode:
-        assert state.sandbox is not None
-        sandbox, workdir = state.sandbox, state.workdir
-
-        async def run_command(command: str) -> str:
-            result = await sandbox.exec(command, cwd=workdir, timeout_s=self.config.shell_timeout_seconds)
-            text = ((result.stdout or "") + (("\n" + result.stderr) if result.stderr else "")).rstrip()
-            if result.error_type or result.return_code != 0:
-                raise RuntimeError(f"{text}\n[exit {result.return_code}]")
-            return f"{text}\n[exit 0]"
-
-        # The same payload and the same NOOA code as the sandboxed worker; only the shell differs.
-        with tempfile.TemporaryDirectory(prefix="nemo-gym-nooa-") as directory:
-            payload = self._payload(state, task, model_url, body)
-            # The worker runs in this process: the task's media go into its own temporary directory.
-            staged = []
-            for index, file in enumerate(state.task_media, start=1):
-                path = Path(directory) / f"task-media-{index}.{file.extension}"
-                path.write_bytes(file.data)
-                staged.append({"path": str(path), "media_type": file.media_type})
-            payload["task_media"] = staged
-            return await run_payload(
-                payload,
-                Path(directory) / "result.json",
-                run_command=run_command,
-                handle_sigterm=False,
-                allow_local_shell=self.config.embedded_local_shell,
-            )
 
     def _check_media(self, media: list[MediaFile]) -> None:
         """Refuse a task with images for a model that was not declared to take them: it would be a different task."""
@@ -965,7 +914,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
     def _payload(
         self, state: NOOASession, task: str, model_url: str, body: NeMoGymResponseCreateParamsNonStreaming
     ) -> dict[str, Any]:
-        """What ``nooa_bench.gym_worker`` needs for one episode, in either execution mode."""
+        """What ``nooa_bench.gym_worker`` needs for one episode."""
         return {
             "payload_version": PAYLOAD_VERSION,
             "task": task,

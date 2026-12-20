@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+import sys
 
 import pytest
 import uvicorn
@@ -276,34 +277,47 @@ def test_atom_show_images_downconvert_to_chat_completions(tmp_path, monkeypatch,
         assert any("image" in json.dumps(item).lower() for item in second["input"] if item.get("role") == "user")
 
 
-def test_a_tasks_image_reaches_the_model_in_the_first_request(tmp_path):
-    """End to end in embedded mode: the request's image is decoded, handed to NOOA's worker as a file, and
-    arrives at the model server as an input_image part of the first request, with the task's text."""
-    from responses_api_agents.nooa_agent.app import NOOASession, _task
-    from responses_api_agents.nooa_agent.tests.test_app import (
-        _agent,
-        _image_part,
-        _params,
-        _Sandbox,
-        _seed_request,
-    )
+@pytest.mark.skipif(sys.platform != "linux", reason="agent sessions run on Linux only")
+def test_a_tasks_image_reaches_the_model_in_the_first_request(tmp_path, monkeypatch):
+    """End to end, in a sandbox of Gym's local provider: the request's image is decoded, written into the
+    sandbox, handed to NOOA's worker as a file, and arrives at the model server as an input_image part of
+    the first request, with the task's text."""
+    from responses_api_agents.nooa_agent import app as app_module
+    from responses_api_agents.nooa_agent.app import NOOAAgent, _task
+    from responses_api_agents.nooa_agent.tests.test_app import _agent, _image_part, _params, _seed_request
+    from responses_api_agents.nooa_agent.tests.test_budget_stop import QUIET_TRACING
 
+    for key, value in QUIET_TRACING.items():
+        monkeypatch.setenv(key, value)
     agent = _agent()
-    agent.config.execution_mode = "embedded"
-    agent.config.agent = "nooa_bench.gym:ShellAgent"  # the default agent has a shell of its own
+    agent.config.agent = "nooa_bench.gym:ShellAgent"
     agent.config.media_inputs = ("image",)
+    agent.config.runtime_python = sys.executable  # the sandbox is this host
+    agent.config.artifacts_dir = None
+    agent.config.sandbox_provider = "task_sandbox"
+    agent.config.sandbox_config = {"workdir": str(tmp_path)}
+    monkeypatch.setattr(app_module, "get_global_config_dict", lambda: {"task_sandbox": {"local": {}}})
+    monkeypatch.setattr(NOOAAgent, "effective_tool_accesses", lambda self, body: [])
     body = _params(
         input=[{"role": "user", "content": [{"type": "input_text", "text": "What is in the picture?"}, _image_part()]}]
     )
     task, media = _task(body)
     agent._check_media(media)
-    state = NOOASession(request=_seed_request(), sandbox=_Sandbox(), workdir=str(tmp_path), task_media=media)
 
     async def run() -> tuple[list[dict], object]:
         bodies: list[dict] = []
         server, serving, port = await _serve(_policy_app(bodies, SHELL_SCRIPT))
+        monkeypatch.setattr(
+            NOOAAgent, "resolve_model_base_url", lambda self, name, **kwargs: f"http://127.0.0.1:{port}/v1"
+        )
         try:
-            episode = await agent._run_embedded(state, task, f"http://127.0.0.1:{port}/ng-rollout/r1/v1", body)
+            state = await agent._seed_agent_session_state(_seed_request(borrowed=False))
+            try:
+                state.task_media = media
+                model_url = f"http://127.0.0.1:{port}/ng-rollout/r1/v1"
+                episode = await agent._run_sandboxed(state, task, model_url, 120, body)
+            finally:
+                await agent._close_agent_session_state(state)
         finally:
             server.should_exit = True
             await serving

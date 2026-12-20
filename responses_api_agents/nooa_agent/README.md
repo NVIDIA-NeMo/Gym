@@ -63,7 +63,7 @@ receives `run_command` (a shell into the task workspace) and `workdir` when it n
 ### Choosing the NOOA version and the agent's repository
 
 By default the sandbox runs the NOOA this agent server has installed (the commit in `pyproject.toml`). A run can
-name another commit, and a second repository that holds the agent. Sandboxed mode only.
+name another commit, and a second repository that holds the agent.
 
 ```yaml
 # 1. A NOOA commit, and an agent in it.
@@ -129,21 +129,14 @@ needs them, `gym eval prepare` included.
   parameter fails the rollout for a task with images.
 - Audio, video and documents in the task are not supported.
 
-## Execution modes
+## Where NOOA runs
 
-| Mode | Where NOOA runs | Shell commands |
-|---|---|---|
-| `embedded` | In the agent server's process | Through Gym's sandbox `exec` |
-| `sandboxed` | In the task sandbox, as `python -m nooa_bench.gym_worker` on NOOA's private runtime | Locally in the sandbox |
+NOOA runs in the task sandbox, as `python -m nooa_bench.gym_worker` on NOOA's private runtime. The agent server
+writes the payload into the sandbox, starts the worker under Gym's process supervisor, and reads the result. The
+agent's shell commands run in the sandbox, and the worker calls the model server from there. The agent server's
+process runs no NOOA agent.
 
-Embedded mode is for an agent that takes this server's shell (`ShellAgent`). An agent with a shell of its own
-(Atom, BenchAgent) would run the model's commands in this server's process, on this host, and never touch the
-sandbox. NOOA refuses that combination. `embedded_local_shell: true` lifts the refusal; set it only where this host
-is the place the task may act in, as in the conformance suite, whose sandbox is the host. Run Atom and BenchAgent in
-`sandboxed` mode, the default.
-
-Both modes build the same payload and run the same NOOA code (`nooa_bench.gym_worker.run_payload`). Both need a
-sandbox for the task workspace: the one the environment server lends, or one the agent creates through
+The sandbox is the one the environment server lends, or one the agent creates through
 `sandbox_provider` (with `sandbox_config`). A sandbox the agent creates takes the sandbox provider's network rule
 unless `network_access` restricts it: `model_only` allows the model server's host and nothing else,
 `model_and_tools` also the hosts of the tool grants. The agent copies its runtime into the sandbox, so a restricted
@@ -155,7 +148,7 @@ The sampling settings (`temperature`, `top_p`, `max_output_tokens`, `reasoning_e
 under [Policy model settings](#policy-model-settings). The agent sends them on every model call unless the
 benchmark request sets its own.
 
-In sandboxed mode Gym's shared `SandboxPythonRuntime` builds the runtime on the agent server host for the sandbox's
+Gym's shared `SandboxPythonRuntime` builds the runtime on the agent server host for the sandbox's
 architecture and C library, and installs it at seed: a pinned CPython plus the NOOA packages this server runs. The
 sandbox needs no network and no Python of its own. Set `runtime_python` to use an interpreter that is already there.
 The build ignores uv workspace sources (`UV_NO_SOURCES=1`), so a NOOA installed from a local checkout is
@@ -207,7 +200,7 @@ rule.
 ### A Harbor task's own MCP servers and skills
 
 A Harbor task can declare `[[environment.mcp_servers]]` and `skills_dir`. The `harbor` environment server leaves
-them in `/tmp/.nemo-gym/task.json` in the sandbox. In sandboxed mode this agent declares
+them in `/tmp/.nemo-gym/task.json` in the sandbox. This agent declares
 `supports_task_tool_context`, reads that file at seed, and hands the task's servers to NOOA's worker with the
 grants, under the same naming rules:
 
@@ -223,9 +216,7 @@ grants, under the same naming rules:
 
 A server declaration NOOA cannot be given refuses the seed with HTTP 422: no name, a name that cannot be an
 attribute or that two servers would share, no address or command, an unknown transport or one that is not in
-`task_mcp_transports`. A file that cannot be read fails the seed, rather than run the task without its tools. Embedded mode does
-not declare the capability: there NOOA runs in this server's process, and a task's command would run on this
-host.
+`task_mcp_transports`. A file that cannot be read fails the seed, rather than run the task without its tools.
 
 This needs a NOOA with labs-OO-Agents#774 in the sandbox: before it, NOOA's worker takes servers given by address
 only, and Atom takes `streamable-http` only. With an older NOOA such a task fails at the start of the rollout
@@ -238,7 +229,7 @@ only:
 
 - `task_context`: what the environment server left about the task in the sandbox, the object in
   `/tmp/.nemo-gym/task.json`. A `harbor` environment server writes the task's `mcp_servers` and `skills_dir`
-  there. Sandboxed mode with a lent sandbox only.
+  there. Only a lent sandbox holds it.
 - `task_metadata`: the task row's own `metadata`.
 
 This agent checks only that the file can be read and holds a JSON object. What a field means for the agent, and
@@ -268,7 +259,7 @@ a normal episode of a task that ran without them. Such a run fails with a messag
   call goes to the model server under the rollout's training prefix, and the agent returns its output without
   token ids, so Gym rebuilds the verified chain of calls from its own records. Checked by
   `tests/test_training_capture.py` against a fake engine behind the real `vllm_model` server: one chain,
-  delivered whole, in both modes.
+  delivered whole, for the shell agent and for Atom.
   - A model that thinks needs two things, or every call becomes its own chain and the rollout is masked:
     `replay_reasoning` on this agent (the default), so NOOA sends earlier thinking back, and a chat template
     that keeps it. Atom's cell outputs are user messages, and templates such as Nemotron 3.5's drop the thinking of every
@@ -291,16 +282,14 @@ a normal episode of a task that ran without them. Such a run fails with a messag
   side (a 5xx answer or no answer; the model's code may have caught it and carried on), or a worker that ended
   without a final result (it was killed without
   warning; its last checkpoint keeps the records). A worker stopped at its time budget is `incomplete` and graded.
-- **Closing:** a sandboxed session's close stops the worker's process group. An embedded activation is a task of
-  this server; while it has not ended `close_timeout` seconds after it was cancelled, the close answers HTTP 503,
-  keeps the session and the sandbox, and succeeds on a retry once the task has ended.
-- **NOOA's own trace, for debugging:** a sandboxed rollout's trace files are copied to
+- **Closing:** a session's close stops the worker's process group.
+- **NOOA's own trace, for debugging:** a rollout's trace files are copied to
   `<artifacts_dir>/<rollout_id>/traces/` (OTLP JSONL, which `artifact_trace_jsonl: false` turns off; ATIF with
   `artifact_atif: true`). `artifacts_dir` is a directory on the agent server host and defaults to `nooa-artifacts`.
   A failed copy is recorded as the gap `trace_artifacts_unavailable` and does not fail the rollout.
   With `artifacts_dir: null` nothing of NOOA's own records leaves the sandbox, and Gym destroys the sandbox when
   the task ends.
-- **Atom's session database:** `artifact_sessions: true` (with `artifacts_dir`, sandboxed mode; set in
+- **Atom's session database:** `artifact_sessions: true` (with `artifacts_dir`; set in
   `configs/nooa_atom_agent.yaml` and in every Atom benchmark config) also keeps the
   agent's session records, as `<artifacts_dir>/<rollout_id>/sessions/`. It is for an agent whose constructor takes
   `sessions_dir`, as `nooa_atom.gym:AtomHarness` does. Without it Atom keeps the database in a temporary folder of
@@ -321,8 +310,7 @@ server starts.
 | --- | --- | --- |
 | `agent` | `nooa_bench.gym:BenchAgentHarness` | the NOOA agent class |
 | `agent_kwargs` | `{}` | extra constructor arguments for it |
-| `execution_mode` | `sandboxed` | where NOOA runs |
-| `embedded_local_shell` | `false` | embedded mode: allow an agent with a shell of its own |
+| `execution_mode` | `sandboxed` | the only value: NOOA runs in the task sandbox. The setting can be left out |
 | `timeout` | `21420` | the agent's time for one task, in seconds; a task's own `agent_timeout_sec` can shorten it |
 | `close_timeout` | `30` | seconds to stop the worker and collect its result and trace |
 | `shell_timeout_seconds` | `180` | time limit of one shell command |
@@ -347,7 +335,9 @@ the replacement.
 | --- | --- |
 | `nooa.agent_class` | `agent` |
 | `nooa.init_kwargs` | `agent_kwargs` |
-| `nooa.execution_mode` | `execution_mode`, at the top level; the default is `sandboxed` (was `embedded`) |
+| `nooa.execution_mode` | none: NOOA always runs in the task sandbox. `execution_mode: sandboxed` at the top level is accepted |
+| `execution_mode: embedded` | remove it, or set `sandboxed`: NOOA no longer runs in the agent server's process. The agent needs a sandbox: one the environment server lends, or one it creates through `sandbox_provider` |
+| `embedded_local_shell` | remove: it applied to embedded mode only |
 | `nooa.invocation_adapter` | none: the agent class's `solve(task)` is called |
 | `sandbox_runner_timeout_seconds` | `timeout` |
 | `runtime_wheelhouse`, `runtime_wheelhouse_musl`, `runtime_wheelhouse_required` | remove: the agent server builds the runtime on its host and copies it into the sandbox |
@@ -355,7 +345,6 @@ the replacement.
 Other differences:
 
 - The offline runtime bundle, its builder and the `NOOA_SWE_RUNTIME_WHEELHOUSE` variable no longer exist.
-- Embedded mode needs a sandbox, and refuses an agent with a shell of its own unless `embedded_local_shell: true`.
 - The agent's Python calls a granted Gym tool as `await self.task_tools.<tool>(...)` (was `await self.<tool>(...)`).
 - `media_inputs` takes `image` and `pdf` only.
 - Input with earlier assistant or tool turns is refused; see [Task input](#task-input).
@@ -392,16 +381,16 @@ Other differences:
 .venv-host/bin/python -m scripts.run_harness_conformance --harness nooa --gate-tier P1 --output <new dir>
 NOOA_CONFORMANCE_AGENT=atom        ...   # Atom
 NOOA_CONFORMANCE_AGENT=atom_tools  ...   # Atom with only the environment's HTTP tool
-NOOA_CONFORMANCE_MODE=sandboxed    ...   # NOOA's worker in the task sandbox, under Gym's supervisor
 ```
 
-Without these variables the suite runs `nooa_bench.gym:ShellAgent` in embedded mode. In the suite the
-sandbox is Gym's local provider, so sandboxed mode there uses the host's Python by default;
-`NOOA_CONFORMANCE_RUNTIME=staged` makes the agent build and install NOOA's runtime instead.
-`NOOA_CONFORMANCE_ARTIFACTS=<dir>` collects NOOA's own trace of each sandboxed rollout there.
+Without `NOOA_CONFORMANCE_AGENT` the suite runs `nooa_bench.gym:ShellAgent`. NOOA's worker runs in the task
+sandbox, under Gym's supervisor. In the suite the sandbox is Gym's local provider, so the worker uses the host's
+Python by default; `NOOA_CONFORMANCE_RUNTIME=staged` makes the agent build and install NOOA's runtime instead.
+`NOOA_CONFORMANCE_ARTIFACTS=<dir>` collects NOOA's own trace of each rollout there.
+`NOOA_CONFORMANCE_MODE` chose between this and embedded mode, which was removed: the suite accepts
+`sandboxed` and refuses any other value.
 
-Result recorded while this code was developed: each of the three agents passed all nine scenarios at gate P1 in
-both modes (690 checks per run).
+Result recorded while this code was developed: each of the three agents passed all nine scenarios at gate P1.
 
 ## Not done yet
 

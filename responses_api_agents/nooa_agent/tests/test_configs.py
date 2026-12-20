@@ -4,6 +4,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -141,7 +144,7 @@ def test_a_config_keeps_the_policy_settings_and_limits_it_sets_itself():
     (example,) = _agent_blocks(
         ["resources_servers/example_session_state_mgmt/configs/example_session_state_mgmt_nooa.yaml"]
     ).values()
-    assert (example["execution_mode"], example["embedded_local_shell"]) == ("embedded", True)
+    assert example["sandbox_provider"] == "example_session_state_mgmt_nooa_sandbox"
 
 
 def _scripted_model(log: list[dict]):
@@ -182,6 +185,23 @@ def _scripted_model(log: list[dict]):
     return app
 
 
+async def _run_worker(payload: dict, directory: Path):
+    """Run NOOA's worker on one payload the way the agent starts it in a sandbox: as a process of its own."""
+    from responses_api_agents.nooa_agent.app import read_episode, worker_argv
+
+    inputs, result = directory / "input.json", directory / "result.json"
+    inputs.write_text(json.dumps(payload))
+    process = await asyncio.create_subprocess_exec(
+        *worker_argv(sys.executable, [], str(inputs), str(result)),
+        cwd=directory,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+    )
+    output, _ = await asyncio.wait_for(process.communicate(), 300)
+    assert result.exists(), f"the worker left no result: {output.decode(errors='replace')[-3000:]}"
+    return read_episode(result.read_text())
+
+
 @pytest.mark.parametrize("path", list(ATOM_CONFIGS), ids=list(ATOM_CONFIGS))
 async def test_the_worker_starts_a_rollout_with_the_settings_an_atom_config_ships(path, tmp_path, monkeypatch):
     """The config's own settings reach NOOA's worker, and the worker gets as far as the model.
@@ -191,8 +211,6 @@ async def test_the_worker_starts_a_rollout_with_the_settings_an_atom_config_ship
     through the worker the agent ships, against a scripted model.
     """
     pytest.importorskip("nooa_atom")
-    from nooa_bench.gym_worker import run_payload
-
     from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
     from responses_api_agents.nooa_agent.app import NOOAAgent, NOOASession
     from responses_api_agents.nooa_agent.tests.test_app import _seed_request
@@ -219,7 +237,7 @@ async def test_the_worker_starts_a_rollout_with_the_settings_an_atom_config_ship
         )
         # Two model calls are enough to show the rollout started; the scripted model never finishes a task.
         payload["max_policy_calls"] = 2
-        episode = await run_payload(payload, tmp_path / "result.json", handle_sigterm=False, allow_local_shell=True)
+        episode = await _run_worker(payload, tmp_path)
     finally:
         server.should_exit = True
         await task
@@ -233,10 +251,6 @@ async def test_a_model_that_only_replies_in_text_is_graded_as_an_unfinished_atte
     call. That is the model's result on the task, so Gym grades what the sandbox holds, as the earlier agent
     did. It is not a broken run to be run again."""
     pytest.importorskip("nooa_atom")
-    import json
-
-    from nooa_bench.gym_worker import run_payload
-
     from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, OutcomeAction, agent_outcome_policy
     from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
     from responses_api_agents.nooa_agent.app import NOOAAgent, NOOASession
@@ -257,7 +271,7 @@ async def test_a_model_that_only_replies_in_text_is_graded_as_an_unfinished_atte
     try:
         state = NOOASession(request=_seed_request(), workdir=str(tmp_path))
         payload = agent._payload(state, "Do the task.", f"http://127.0.0.1:{port}/ng-rollout/r1/v1", body)
-        episode = await run_payload(payload, tmp_path / "result.json", handle_sigterm=False, allow_local_shell=True)
+        episode = await _run_worker(payload, tmp_path)
     finally:
         server.should_exit = True
         await task

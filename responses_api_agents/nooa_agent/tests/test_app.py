@@ -200,6 +200,7 @@ def test_the_defaults_are_benchagent_in_the_sandbox_with_traces_kept():
         ({"sandbox_runner_timeout_seconds": 600}, "set `timeout`"),
         ({"runtime_wheelhouse": "/wheels"}, "built on this host"),
         ({"runtime_wheelhouse_required": True}, "built on this host"),
+        ({"embedded_local_shell": True}, "embedded execution mode, which was removed"),
     ],
 )
 def test_a_setting_this_agent_no_longer_takes_is_refused_with_its_replacement(setting, advice):
@@ -207,6 +208,15 @@ def test_a_setting_this_agent_no_longer_takes_is_refused_with_its_replacement(se
     with pytest.raises(ValueError, match="no longer takes these settings") as refused:
         NOOAAgentConfig(**POLICY_MODEL, **_SERVER, **setting)
     assert advice in str(refused.value) and next(iter(setting)) in str(refused.value)
+
+
+def test_the_embedded_execution_mode_is_refused_with_what_to_do_instead():
+    """A config that asks for the removed mode does not start as if it had asked for the sandbox."""
+    with pytest.raises(ValueError, match="`execution_mode: embedded` was removed") as refused:
+        NOOAAgentConfig(**POLICY_MODEL, **_SERVER, execution_mode="embedded")
+    assert "execution_mode: sandboxed" in str(refused.value) and "sandbox_provider" in str(refused.value)
+    # The name the benchmark configs set still loads.
+    assert NOOAAgentConfig(**POLICY_MODEL, **_SERVER, execution_mode="sandboxed").execution_mode == "sandboxed"
 
 
 def test_a_setting_the_agent_does_not_know_is_refused():
@@ -451,7 +461,7 @@ class _Sandbox:
             raise ConnectionError("provider gone")
         self.disconnected = True
 
-    async def stop(self):
+    async def stop(self, timeout_s=None):
         if self.fail_stop:
             raise ConnectionError("provider gone")
         self.stopped = True
@@ -828,7 +838,8 @@ def test_close_reports_the_supervisors_confirmation():
     assert response.cleanup_confirmed is False and session.closed and state.closing
 
 
-def test_embedded_close_reports_no_confirmation():
+def test_closing_a_session_whose_seed_never_opened_the_workers_session_reports_no_confirmation():
+    # The state a failed seed hands to the base server: a sandbox, and no harness process to confirm.
     sandbox = _Sandbox()
     state = NOOASession(request=_seed_request(), sandbox=sandbox, workdir="/app")
     response = asyncio.run(_agent()._close_agent_session_state(state))
@@ -1417,9 +1428,9 @@ def test_a_network_restriction_that_cannot_be_enforced_refuses_the_seed_before_a
 
 def test_closing_stops_a_sandbox_the_agent_created(seeding):
     agent, provider, sandbox, _, monkeypatch = seeding
-    agent.config.execution_mode = "embedded"
+    monkeypatch.setattr(app_module, "stage_runtime", _python)
     state = asyncio.run(agent._seed_agent_session_state(_seed_request(borrowed=False)))
-    assert state.sandbox is sandbox and state.session is None
+    assert state.sandbox is sandbox and state.session.owns_sandbox
     asyncio.run(agent._close_agent_session_state(state))
     assert sandbox.stopped and not sandbox.disconnected
 
@@ -1440,40 +1451,6 @@ def test_the_close_receipt_carries_the_episodes_resource_cookies_or_else_the_gra
     assert close(grant=True, episode=None) == {"sid": "granted"}
     # Without a grant the agent called no resources server: there are no cookies to hand back.
     assert close(grant=False, episode=ran) is None
-
-
-async def test_close_does_not_succeed_while_an_embedded_activation_still_runs():
-    """A task that delays its cancellation may still act in the sandbox: no receipt, no released sandbox."""
-    agent = _agent()
-    agent.config.close_timeout = 0.05
-    release = asyncio.Event()
-
-    async def stubborn():
-        while True:
-            try:
-                await release.wait()
-                return
-            except asyncio.CancelledError:
-                continue  # keeps working past the cancellation, as a blocked call would
-
-    sandbox = _Sandbox()
-    state = NOOASession(request=_seed_request(), sandbox=sandbox, workdir="/app")
-    state.execution = asyncio.create_task(stubborn())
-    await asyncio.sleep(0)  # the task is running, as an activation is by the time a close arrives
-    with pytest.raises(HTTPException) as refused:
-        await agent._close_agent_session_state(state)
-    assert refused.value.status_code == 503 and "retry the close" in refused.value.detail
-    assert not sandbox.disconnected and not sandbox.stopped
-    assert not state.execution.done()
-    # Still pending: a second close is refused the same way and does not report success.
-    with pytest.raises(HTTPException):
-        await agent._close_agent_session_state(state)
-    assert not sandbox.disconnected
-    # Once the task ends, the close finishes the cleanup.
-    release.set()
-    await asyncio.sleep(0.01)
-    receipt = await agent._close_agent_session_state(state)
-    assert sandbox.disconnected and receipt.agent_session_id == "s"
 
 
 async def test_closing_a_sandboxed_session_does_not_wait_for_its_activation_task():
@@ -1797,58 +1774,3 @@ def test_a_checkpoint_the_supervisor_did_not_stop_at_the_budget_is_a_failed_run_
         ("agent_invocation", "failed"),
         ("tool_call", "completed"),
     ]
-
-
-# -- embedded mode --------------------------------------------------------------------------------
-
-
-def test_an_embedded_run_past_its_time_budget_is_a_504(monkeypatch):
-    async def never(self, state, task, model_url, body):
-        await asyncio.sleep(30)
-
-    monkeypatch.setattr(NOOAAgent, "_run_embedded", never)
-    monkeypatch.setattr(
-        NOOAAgent, "resolve_model_base_url", lambda self, name, rollout_id=None, **kwargs: "http://h:1/v1"
-    )
-    agent = _agent()
-    agent.config.timeout = 0.05
-    state = NOOASession(request=_seed_request(), sandbox=_Sandbox(), workdir="/app")
-    with pytest.raises(HTTPException) as info:
-        asyncio.run(agent._execute(state, "task", _body(), "/ng-rollout/r-0/v1/responses"))
-    assert info.value.status_code == 504 and "time budget" in info.value.detail
-    assert state.failure == "timeout_exceeded" and state.episode is None
-
-
-def test_an_embedded_shell_command_runs_in_the_workdir_and_a_failing_one_raises_with_its_output(monkeypatch):
-    """NOOA's shell tool gets the output and the exit code either way: returned on success, raised on failure."""
-    results = {
-        "ls": SimpleNamespace(return_code=0, stdout="a.txt\n", stderr="", error_type=None),
-        "make": SimpleNamespace(return_code=2, stdout="cc main.c", stderr="main.c:1: error", error_type=None),
-        "sleep 999": SimpleNamespace(return_code=None, stdout=None, stderr=None, error_type="timeout"),
-    }
-    calls = []
-
-    class Sandbox(_Sandbox):
-        async def exec(self, command, *, cwd=None, timeout_s=None):
-            calls.append((command, cwd, timeout_s))
-            return results[command]
-
-    outcomes = {}
-
-    async def run_payload(payload, result, *, run_command, handle_sigterm, allow_local_shell):
-        for command in results:
-            try:
-                outcomes[command] = await run_command(command)
-            except RuntimeError as error:
-                outcomes[command] = error
-        return _episode()
-
-    monkeypatch.setattr(app_module, "run_payload", run_payload)
-    state = NOOASession(request=_seed_request(), sandbox=Sandbox(), workdir="/work")
-    asyncio.run(_agent()._run_embedded(state, "task", "http://model/v1", _body()))
-    assert calls == [("ls", "/work", 180), ("make", "/work", 180), ("sleep 999", "/work", 180)]
-    assert outcomes["ls"] == "a.txt\n[exit 0]"
-    assert isinstance(outcomes["make"], RuntimeError)
-    assert str(outcomes["make"]) == "cc main.c\nmain.c:1: error\n[exit 2]"
-    # A command the sandbox could not report an exit code for (a timeout) is a failure too.
-    assert isinstance(outcomes["sleep 999"], RuntimeError)

@@ -23,15 +23,14 @@ nooa_agent:
       top_p: ???                  # sent on every model call
       reasoning_effort: ???       # none, minimal, low, medium, high or max; none sends no reasoning setting
       media_inputs: ???           # what the policy accepts: image, pdf; [] is text only
-      # embedded: NOOA runs in this server and shells into the sandbox.
-      # sandboxed: NOOA runs inside the sandbox as `python -m nooa_bench.gym_worker`.
+      # NOOA runs inside the task sandbox as `python -m nooa_bench.gym_worker`. `sandboxed` is the only value.
       execution_mode: sandboxed
-      # NOOA's trace of each sandboxed rollout is copied to <artifacts_dir>/<rollout_id>/. Set it to null to
+      # NOOA's trace of each rollout is copied to <artifacts_dir>/<rollout_id>/. Set it to null to
       # keep nothing: then none of NOOA's own records leave the sandbox.
       artifacts_dir: nooa-artifacts
       artifact_sessions: false    # with artifacts_dir: also keep the agent's session records (Atom)
       runtime_python: null
-      # Sandboxed mode: another NOOA commit, and other repositories that hold the agent (see the README).
+      # Another NOOA commit, and other repositories that hold the agent (see the README).
       nooa_source: null           # {commit: <40 hex>} or {repository: <url>, commit: <40 hex>}
       agent_sources: []           # [{repository: <url>, commit: <40 hex>, packages: {<name>: <folder>}, import_paths: [...]}]
       runtime_constraints: null   # requirement lines that pin the sandbox environment of such a run

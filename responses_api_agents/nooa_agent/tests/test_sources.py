@@ -113,7 +113,6 @@ def test_a_chosen_commit_gets_a_runtime_of_its_own_that_does_not_take_this_serve
         ({"media_inputs": ("audio",)}, "media_inputs"),
         ({"nooa_source": {"commit": "main"}}, "commit"),
         ({"nooa_source": {"commit": NOOA_COMMIT[:12]}}, "commit"),
-        ({"nooa_source": {"commit": NOOA_COMMIT}, "execution_mode": "embedded"}, "embedded mode runs"),
         ({"nooa_source": {"commit": NOOA_COMMIT}, "runtime_python": "/opt/python"}, "one or the other"),
         ({"agent_sources": [{"repository": AGENT_REPOSITORY, "commit": OTHER_COMMIT}]}, "names `packages`"),
         (
@@ -351,7 +350,6 @@ def test_session_records_are_kept_with_the_artifacts_when_asked(tmp_path):
     ("options", "message"),
     [
         ({"artifact_sessions": True, "artifacts_dir": None}, "set artifacts_dir"),
-        ({"artifact_sessions": True, "artifacts_dir": "/tmp/a", "execution_mode": "embedded"}, "sandboxed mode"),
         (
             {"artifact_sessions": True, "artifacts_dir": "/tmp/a", "agent_kwargs": {"sessions_dir": "/x"}},
             "remove sessions_dir",
@@ -510,7 +508,5 @@ def test_task_information_goes_to_the_worker_whole_and_unread():
     assert bare["task_context"] is None and bare["task_metadata"] is None
 
 
-def test_only_the_sandboxed_mode_takes_a_tasks_own_tools():
+def test_the_agent_declares_that_it_takes_a_tasks_own_tools():
     assert NOOAAgent.model_construct(config=_config()).supports_task_tool_context() is True
-    embedded = NOOAAgent.model_construct(config=_config(execution_mode="embedded"))
-    assert embedded.supports_task_tool_context() is False
