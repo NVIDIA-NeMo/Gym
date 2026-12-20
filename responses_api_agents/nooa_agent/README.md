@@ -309,11 +309,13 @@ a normal episode of a task that ran without them. Such a run fails with a messag
   A failed copy is recorded as the gap `trace_artifacts_unavailable` and does not fail the rollout.
   With `artifacts_dir: null` nothing of NOOA's own records leaves the sandbox, and Gym destroys the sandbox when
   the task ends.
-- **Atom's session database:** `artifact_sessions: true` (with `artifacts_dir`; set in
-  `configs/nooa_atom_agent.yaml` and in every Atom benchmark config) also keeps the
-  agent's session records, as `<artifacts_dir>/<rollout_id>/sessions/`. It is for an agent whose constructor takes
-  `sessions_dir`, as `nooa_atom.gym:AtomHarness` does. Without it Atom keeps the database in a temporary folder of
-  the sandbox and removes it when the task ends.
+- **The agent's session databases:** `artifact_sessions: true` (with `artifacts_dir`; set in
+  `configs/nooa_agent.yaml`, `configs/nooa_atom_agent.yaml` and in every BenchAgent and Atom benchmark config)
+  also keeps the agent's session records, as `<artifacts_dir>/<rollout_id>/sessions/`. The worker gives the
+  folder to the harness: `BenchAgentHarness` keeps one SQLite file per agent there, and `AtomHarness` keeps
+  Atom's session database there. Without it BenchAgent keeps no session records, and Atom keeps the database in
+  a temporary folder of the sandbox and removes it when the task ends. A plain agent gets the folder when its
+  constructor names `sessions_dir`. A run with `artifacts_dir: null` must also set `artifact_sessions: false`.
 
 ## Task input
 
@@ -341,7 +343,7 @@ server starts.
 | `runtime_python` | `null` | an interpreter in the sandbox that already has NOOA; `null` builds and installs the runtime |
 | `nooa_source`, `agent_sources`, `runtime_constraints` | none | see [Choosing the NOOA version and the agent's repository](#choosing-the-nooa-version-and-the-agents-repository) |
 | `artifacts_dir` | `nooa-artifacts` | host directory for NOOA's own records |
-| `artifact_trace_jsonl`, `artifact_atif`, `artifact_sessions` | `true`, `false`, `false` | which records are kept there |
+| `artifact_trace_jsonl`, `artifact_atif`, `artifact_sessions` | `true`, `false`, `false` (`true` in `configs/nooa_agent.yaml`) | which records are kept there |
 | `sandbox_provider`, `sandbox_config` | none | the sandbox the agent creates when the environment server lends none |
 | `network_access` | `inherit` | outbound network of a sandbox the agent creates: `inherit`, `model_only` or `model_and_tools` |
 | `task_mcp_transports` | `[streamable-http, sse, stdio]` | transports of a Harbor task's own MCP servers that the NOOA worker of this run accepts |

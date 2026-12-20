@@ -35,6 +35,9 @@ babyvision_nooa_agent:
         render_config:
           live_context: {kind: append, every_n_turns: 5}
       execution_mode: sandboxed
+      # Keep BenchAgent's session databases with the rollout's artifacts (<artifacts_dir>/<rollout_id>/sessions/),
+      # so a session can be inspected after the run. Without it no session records are kept.
+      artifact_sessions: true
       context_window: ???
       max_output_tokens: ???
       temperature: ???

@@ -32,7 +32,9 @@ nooa_agent:
       # NOOA's trace of each rollout is copied to <artifacts_dir>/<rollout_id>/. Set it to null to
       # keep nothing: then none of NOOA's own records leave the sandbox.
       artifacts_dir: nooa-artifacts
-      artifact_sessions: false    # with artifacts_dir: also keep the agent's session records (Atom)
+      # Also keep the agent's session records, as <artifacts_dir>/<rollout_id>/sessions/ (BenchAgent: one
+      # database file per agent). It needs artifacts_dir: set it to false where artifacts_dir is null.
+      artifact_sessions: true
       runtime_python: null
       # Another NOOA commit, and other repositories that hold the agent (see the README).
       nooa_source: null           # {commit: <40 hex>} or {repository: <url>, commit: <40 hex>}

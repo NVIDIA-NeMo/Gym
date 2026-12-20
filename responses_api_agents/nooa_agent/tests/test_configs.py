@@ -122,8 +122,8 @@ def test_a_config_that_binds_this_agent_loads_once_the_policy_model_is_given(pat
             assert (config.agent, config.agent_kwargs) == ("nooa_bench.gym:BenchAgentHarness", bench_kwargs)
         else:
             assert (config.agent, config.agent_kwargs) == ("nooa_atom.gym:AtomHarness", expected)
-            # Every Atom config keeps the session databases with the rollout's artifacts.
-            assert config.artifact_sessions is True and config.artifacts_dir is not None
+        # Every config keeps the agent's session databases with the rollout's artifacts.
+        assert config.artifact_sessions is True and config.artifacts_dir is not None
 
 
 def test_the_atom_config_does_not_load_without_the_config_it_inherits_from():
@@ -244,6 +244,56 @@ async def test_the_worker_starts_a_rollout_with_the_settings_an_atom_config_ship
     violations = episode.runtime.get("benchmark_policy_violations") or ""
     assert "configuration_invalid" not in violations, (episode.stop_reason, episode.error, violations)
     assert log, f"the worker made no model request: {episode.stop_reason}: {episode.error}"
+
+
+BENCH_AGENT_CONFIGS = [AGENT_CONFIG, *BENCH_AGENT_KWARGS]
+
+
+@pytest.mark.parametrize("path", BENCH_AGENT_CONFIGS, ids=BENCH_AGENT_CONFIGS)
+async def test_the_worker_keeps_session_records_with_the_settings_a_bench_agent_config_ships(
+    path, tmp_path, monkeypatch
+):
+    """The config's own settings, with the artifact settings this agent adds, reach NOOA's worker; the
+    worker starts the rollout and BenchAgent leaves a session database in the folder this agent copies out.
+
+    The worker refuses a setting that belongs to the task's set-up, and a harness that keeps no session
+    records would leave the folder empty: a config that loads is not yet a config that keeps them.
+    """
+    from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
+    from responses_api_agents.nooa_agent.app import NOOAAgent, NOOASession
+    from responses_api_agents.nooa_agent.tests.test_app import _seed_request
+    from responses_api_agents.nooa_agent.tests.test_budget_stop import QUIET_TRACING, _serve
+
+    paths = next(paths for paths in CONFIGS if paths[-1] == path)
+    (block,) = [
+        block for block in _agent_blocks(paths).values() if block["agent"] == "nooa_bench.gym:BenchAgentHarness"
+    ]
+    for key, value in QUIET_TRACING.items():
+        monkeypatch.setenv(key, value)
+    agent = NOOAAgent.model_construct(
+        config=NOOAAgentConfig(**{"name": "agent", "host": "localhost", "port": 8001, **block})
+    )
+    artifacts = tmp_path / "artifacts"
+    log: list[dict] = []
+    server, task, port = await _serve(_scripted_model(log))
+    try:
+        state = NOOASession(request=_seed_request(), workdir=str(tmp_path))
+        payload = agent._payload(
+            state,
+            "Reply that there is nothing to do.",
+            f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+            NeMoGymResponseCreateParamsNonStreaming(input="task"),
+        )
+        payload.update(agent._artifact_settings(str(artifacts)))
+        # Two model calls are enough to show the rollout started; the scripted model never finishes a task.
+        payload["max_policy_calls"] = 2
+        episode = await _run_worker(payload, tmp_path)
+    finally:
+        server.should_exit = True
+        await task
+    assert log, f"the worker made no model request: {episode.stop_reason}: {episode.error}"
+    databases = list((artifacts / "sessions").glob("*.db"))
+    assert databases and all(database.stat().st_size > 0 for database in databases), episode.runtime.get("setup")
 
 
 async def test_a_model_that_only_replies_in_text_is_graded_as_an_unfinished_attempt(tmp_path, monkeypatch):

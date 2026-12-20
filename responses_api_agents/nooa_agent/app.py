@@ -219,8 +219,9 @@ class NOOAAgentConfig(BaseResponsesAPIAgentConfig):
     artifact_trace_jsonl: bool = True
     artifact_atif: bool = False
     # Keep the agent's own session records with the artifacts, as <artifacts_dir>/<rollout_id>/sessions/.
-    # For an agent whose constructor takes `sessions_dir` (Atom's harness): without it Atom keeps its
-    # session database in a temporary folder of the sandbox and removes it when the task ends.
+    # NOOA's worker gives the folder to the agent's harness. BenchAgent's and Atom's harnesses keep their
+    # session databases there. Without it BenchAgent keeps no session records, and Atom keeps its database
+    # in a temporary folder of the sandbox and removes it when the task ends.
     artifact_sessions: bool = False
     # The agent's time for one task, in seconds; a task's own `agent_timeout_sec` can shorten it.
     timeout: float = Field(default=21420, gt=0)
