@@ -392,7 +392,9 @@ release; the owner must destroy that sandbox and leave the activation ungraded.
 
 A sandbox activation that Claude Code ends because a model request failed is returned `failed` with the cause in
 `metadata.ng_agent_outcome`. The Environment Server's `agent_outcome_policy` acts on that cause. The cause is
-`model_request_error` with the HTTP status that the `result` event of Claude Code states in `api_error_status`. A
+`model_request_error` with the HTTP status that the `result` event of Claude Code states in `api_error_status`. The
+text of an event with the terminal reason `blocking_limit` can carry the status of a failed request for the summary of
+a compaction instead, as the paragraph on the model's context window below describes. A
 request that got no HTTP response, such as a refused connection, ends the turn for an API error without a status, and
 the cause is `model_transport_error`. Claude Code 2.1.312 does not wait after the status 400, 413 or 422, and the turn
 ends within a second. After 413 it sends no further request. After 400 or 422 it sends the request again without a
@@ -429,12 +431,17 @@ Claude Code's estimate of the messages after that call. In the runs that showed 
 With `DISABLE_AUTO_COMPACT=1` Claude Code ended the turn at that count without a model request. With automatic
 compaction on, it asked the model for the summary of a compaction, and it wrote the event after the endpoint had
 refused that request with the status 400. The text of that event goes on with `· automatic compaction failed:` and the
-error of that request, such as `API Error: 400` and then the engine's message. The event states no HTTP status in
-`api_error_status`, so the agent reads the status from that error. It reads the error by the rules for the fourth
-event below. So when the engine refused that request with the status 400 for the context window, the agent reports
-`model_context_limit`. Any other failed request, such as one with the status 503 or a 400 for a refused parameter,
-leaves the turn `failed` with `model_request_error` and its status. Where the text states no status from 400 to 599,
-the agent reports `model_context_limit`.
+error of that request. The event states no HTTP status in `api_error_status`, so the agent reads the status from that
+error. It reads the status in three wordings of Claude Code 2.1.312. The first is `API Error:` and then the status, as
+in `API Error: 400` and then the engine's message. The second is `API Error: Request rejected (429)`, and the third is
+`API Error: Repeated 529 Overloaded errors`. Claude Code can put a hint before `API Error`, such as
+`Please run /login ·` or `Failed to authenticate.` before the error of a request refused with the status 401 or 403.
+The agent reads only a status from 400 to 599. It classifies the error by the rules for the fourth event below. So
+when the engine refused that request with the status 400 for the context window, the agent reports
+`model_context_limit`. Every other error with a status that the agent reads, such as 503, 429 or a 400 for a refused
+parameter, leaves the turn `failed` with `model_request_error` and that status. Where it reads no status, the agent
+reports `model_context_limit`. That is also the case for a request for the summary that got no HTTP response, which
+Claude Code states with wordings such as `API Error: Unable to connect to API` or `API Error: Connection refused`.
 In the third, Claude Code ended the turn itself with automatic compaction on: the
 terminal reason is `rapid_refill_breaker`, `api_error` is `autocompact_thrashing`, and the text says that the context
 refilled to the limit within 3 turns of the previous compaction, 3 times in a row. In the fourth, vLLM refused the

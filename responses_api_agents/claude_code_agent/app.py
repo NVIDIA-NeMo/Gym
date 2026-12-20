@@ -158,9 +158,14 @@ _CONTEXT_WINDOW_MARKERS = ("maximum context length", "maximum model length")
 # output tokens" and in "'max_tokens' or 'max_completion_tokens' is too large: C".
 _CONTEXT_WINDOW_SIZE = re.compile(r"maximum context length is (\d+) tokens")
 _OUTPUT_BUDGET = re.compile(r"(\d+) in the completion|requested (\d+) output tokens|is too large: (\d+)")
-# The text of a ``blocking_limit`` event goes on with this when the request for the summary of a compaction failed
-# with an HTTP status. Group 1 is that request's error, and group 2 is its status.
-_FAILED_COMPACTION = re.compile(r"automatic compaction failed: (API Error: ([45]\d\d)\b.*)")
+# In the text of a ``blocking_limit`` event, the error of a failed request for a compaction's summary follows this.
+_COMPACTION_FAILED = "automatic compaction failed: "
+# The HTTP status from 400 to 599 in Claude Code's three wordings of a failed request: "API Error: " and the status,
+# "API Error: Request rejected (429)" and "API Error: Repeated 529 Overloaded errors". A hint such as
+# "Please run /login · " can stand before "API Error".
+_ERROR_STATUS = re.compile(
+    r"API Error: (?:([45]\d\d)\b|Request rejected \(([45]\d\d)\)|Repeated (529) Overloaded errors)"
+)
 
 
 def _output_budget_exceeds_window(message: str) -> bool:
@@ -324,12 +329,13 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         # names it.
         if native_result.get("api_error") == OUTPUT_LIMIT_API_ERROR:
             return AgentOutcome(failure_kind=MODEL_OUTPUT_LIMIT)
-        # Claude Code ended the turn itself at its own count of the conversation's tokens. With automatic compaction
-        # on, the text goes on with the error of the failed request for the summary of a compaction.
+        # Claude Code ended the turn itself at its own count of the conversation's tokens. When its request for the
+        # summary of a compaction failed, the text goes on with that request's error.
         if native_result.get("terminal_reason") == "blocking_limit":
-            compaction = _FAILED_COMPACTION.search(message)
-            if compaction is not None:
-                return _failed_request_outcome(int(compaction[2]), compaction[1])
+            error = message.partition(_COMPACTION_FAILED)[2]
+            error_status = _ERROR_STATUS.search(error)
+            if error_status is not None:
+                return _failed_request_outcome(int(error_status[error_status.lastindex]), error)
             return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
         # Claude Code ended the turn itself because the context had filled again soon after each of several
         # compactions. The event states no failed request's status.

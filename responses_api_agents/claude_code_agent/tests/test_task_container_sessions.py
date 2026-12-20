@@ -23,6 +23,7 @@ from nemo_gym.agents import (
     HARNESS_RUNNER_SCRIPT,
     AgentOutcomePolicyConfig,
     OutcomeAction,
+    agent_outcome_credentials_rejected,
     agent_outcome_policy,
 )
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
@@ -287,8 +288,9 @@ def refused_request(text, status=400):
 def failed_compaction(error):
     """The result event of a turn that Claude Code 2.1.312 ended at its blocking limit after a failed compaction.
 
-    With automatic compaction on, Claude Code asks the model for the summary of a compaction at that limit. When the
-    request fails, the text goes on with the request's ``error``, and the event states no HTTP status.
+    With automatic compaction on, Claude Code asks the model for the summary of a compaction before its count of the
+    conversation's tokens reaches the blocking limit. When that request failed, the text of the event names the
+    request's ``error``, and the event states no HTTP status.
     """
     return failed_result(
         terminal_reason="blocking_limit",
@@ -355,6 +357,10 @@ REPLY = json.dumps(
         PROMPT_TOO_LONG_RESULT,
         BLOCKING_LIMIT_RESULT,
         FAILED_COMPACTION_RESULT,
+        # The request for the summary got no HTTP response, so the text states no status.
+        failed_compaction("API Error: Unable to connect to API (ECONNREFUSED)"),
+        # This event is not one of Claude Code's. A status outside 400 to 599 names no failed request.
+        failed_compaction("API Error: 307 Temporary Redirect"),
         RAPID_REFILL_RESULT,
     ],
     ids=[
@@ -369,6 +375,8 @@ REPLY = json.dumps(
         "Claude Code's own reason",
         "Claude Code's blocking limit",
         "Claude Code's blocking limit after a failed compaction",
+        "a compaction whose request got no response",
+        "a compaction that states a status outside 400 to 599",
         "a context that filled again after each compaction",
     ],
 )
@@ -411,29 +419,69 @@ async def test_request_refused_for_another_reason_stays_a_failed_model_request(m
     assert agent_outcome_policy(response) == action
 
 
+# Claude Code 2.1.312 ends its text of a server error, and of a request refused with the status 429 without a message,
+# with this sentence when `anthropic_base_url` names an endpoint other than Anthropic's API.
+GATEWAY_HINT = " If it persists, check your inference gateway (model.example)."
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("error", "status", "action"),
+    ("error", "status", "code", "action"),
     [
-        ("API Error: 503 Service Unavailable", 503, OutcomeAction.RETRY),
+        (
+            "API Error: 503 Service Unavailable. This is a server-side issue, usually temporary — try again in a "
+            f"moment.{GATEWAY_HINT}",
+            503,
+            "server_error",
+            OutcomeAction.RETRY,
+        ),
+        (
+            f"API Error: Request rejected (429) · this may be a temporary capacity issue.{GATEWAY_HINT}",
+            429,
+            "rate_limit_exceeded",
+            OutcomeAction.RETRY,
+        ),
+        (
+            "API Error: Repeated 529 Overloaded errors. The API is at capacity — this is usually temporary. Try again "
+            f"in a moment.{GATEWAY_HINT}",
+            529,
+            "server_error",
+            OutcomeAction.RETRY,
+        ),
+        ("Please run /login · API Error: 401 Invalid API key", 401, "server_error", OutcomeAction.FAIL),
+        ("Failed to authenticate. API Error: 403 Forbidden", 403, "server_error", OutcomeAction.FAIL),
         (
             "API Error: 400 max_completion_tokens=40000 cannot be greater than max_model_len (32768).",
             400,
+            "server_error",
             OutcomeAction.VERIFY,
         ),
-        (f"API Error: 400 {OUTPUT_BUDGET_ABOVE_WINDOW[0]}", 400, OutcomeAction.VERIFY),
+        (f"API Error: 400 {OUTPUT_BUDGET_ABOVE_WINDOW[0]}", 400, "server_error", OutcomeAction.VERIFY),
     ],
-    ids=["503", "the output-token parameter", "an output budget above the whole window"],
+    ids=[
+        "503",
+        "429",
+        "repeated 529",
+        "401 after a hint",
+        "403 after a hint",
+        "the output-token parameter",
+        "an output budget above the whole window",
+    ],
 )
-async def test_compaction_that_failed_for_another_reason_is_a_failed_model_request(monkeypatch, error, status, action):
+async def test_compaction_that_failed_for_another_reason_is_a_failed_model_request(
+    monkeypatch, error, status, code, action
+):
     """The status in a failed compaction's text names the cause, unless vLLM refused the request for the window."""
     instance = agent(anthropic_base_url="https://model.example")
     result = failed_compaction(error)
     _, response = await launch(monkeypatch, instance, result=result)
-    assert response.status == "failed" and response.error.message == json.loads(result)["result"]
+    assert response.status == "failed"
+    assert (response.error.code, response.error.message) == (code, json.loads(result)["result"])
     outcome = {"failure_kind": "model_request_error", "status_code": status}
     assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == outcome
     assert agent_outcome_policy(response) == action
+    # An Environment Server ends the evaluation when the endpoint refused the key.
+    assert agent_outcome_credentials_rejected(response) == (status in (401, 403))
 
 
 @pytest.mark.asyncio
