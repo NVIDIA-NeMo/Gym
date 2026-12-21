@@ -11,7 +11,8 @@ Which models are scored follows the benchmark's own harness (`agentic/benchmark/
 EXPERT bundle, five models `expert/rank_01.pdb` .. `rank_05.pdb`, unless the workflow withheld it with
 `DO_NOT_SHIP.md`; else the BASE bundle with five models; else nothing. Unlike the harness, a target without a bundle
 does not fall back to the Nucleo fleet's own prediction: the reward measures the agent, so it scores 0 and says so
-(`no_bundle`).
+(`no_bundle`). A model must be a file inside the bundle: a symbolic link that leaves it is no model, because the
+verifier's sandbox holds files the agent's does not (the reference).
 
 The reward is the best of the five models' TM-score (`tm` of benchmark/scoring: USalign on C1', on-register, all
 chains). The best of the five lDDT (OpenStructure, stereochemistry-checked) and the top-ranked model's TM are written
@@ -121,20 +122,28 @@ def find_bundle(bundle_dir: Path) -> tuple[str, list[Path], bool] | None:
     """(source, five model files, expert withheld) of the bundle to score, or None when there is none.
 
     A source counts only with all five models, the EXPERT one only when `DO_NOT_SHIP.md` is absent, as in the harness.
+    A model is a file inside the shipped bundle (see `_is_model_file`).
     """
     withheld = (bundle_dir / WITHHELD_MARKER).exists()
+    bundle_root = bundle_dir.resolve()
     for source in BUNDLE_SOURCES:
         if source == "expert" and withheld:
             continue
         files = [bundle_dir / source / name for name in MODEL_NAMES]
-        if all(_is_file(file) for file in files):
+        if all(_is_model_file(file, bundle_root) for file in files):
             return source, files, withheld
     return None
 
 
-def _is_file(path: Path) -> bool:
+def _is_model_file(path: Path, bundle_root: Path) -> bool:
+    """Whether `path` is a regular file whose real location is inside `bundle_root`.
+
+    Gym restores the agent's symbolic links in the verifier's sandbox. A link that dangles for the agent (the
+    references are not in its image) can resolve there, to the reference this script scores against, so a link that
+    leaves the bundle is no model. A link between the bundle's own files is one.
+    """
     try:
-        return path.is_file()
+        return path.is_file() and path.resolve().is_relative_to(bundle_root)
     except OSError:
         return False
 

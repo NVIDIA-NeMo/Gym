@@ -14,6 +14,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -24,6 +25,7 @@ from types import SimpleNamespace
 import pytest
 
 from benchmarks.nucleo_prepare.prepare_tasks import PINNED_COMMIT
+from nemo_gym.sandbox.transfer import _pack, _unpack
 from tests.unit_tests.benchmarks.nucleo_dockerfile import env_values, parse_dockerfile, run_containing, runs
 
 
@@ -185,6 +187,104 @@ def test_models_not_named_rank_01_to_rank_05_do_not_make_a_bundle(sb, world):
         (folder / name).write_text("0.9\n")
     assert _run(sb, world, StubScorer(sb)) == 0
     assert _reward(world)["no_bundle"] == 1
+
+
+# --- links: a model is a file of the shipped bundle ----------------------------------------------------------------
+
+
+def _link(path: Path, target: Path | str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(target)
+
+
+@pytest.fixture
+def outside(tmp_path):
+    """A file beside the bundle that scores 1.0 if it is ever scored: what the reference is to the verifier."""
+    path = tmp_path / "verifier-only" / "T1.pdb"
+    path.parent.mkdir()
+    path.write_text("1.0\n")
+    return path
+
+
+def test_a_link_to_a_file_outside_the_bundle_is_no_model(sb, world, outside):
+    _write_models(world, "expert", [0.20, 0.30, 0.10, 0.25], only={1, 2, 3, 4})
+    _link(world.bundle / "expert" / "rank_05.pdb", outside)
+    scorer = StubScorer(sb)
+    assert _run(sb, world, scorer) == 0
+    reward = _reward(world)
+    assert (reward["reward"], reward["no_bundle"]) == (0.0, 1)
+    assert scorer.calls == []
+
+
+def test_an_expert_bundle_with_a_link_out_of_the_bundle_falls_back_to_the_base_bundle(sb, world, outside):
+    _write_models(world, "expert", [0.20, 0.30, 0.10, 0.25], only={1, 2, 3, 4})
+    _link(world.bundle / "expert" / "rank_05.pdb", outside)
+    _write_models(world, "base", [0.20, 0.50, 0.30, 0.10, 0.40])
+    scorer = StubScorer(sb)
+    assert _run(sb, world, scorer) == 0
+    reward = _reward(world)
+    assert reward["reward"] == pytest.approx(0.50)  # not the 1.0 behind the link
+    assert (reward["bundle_expert"], reward["bundle_base"]) == (0, 1)
+    assert not any(parent == "expert" for parent, _, _ in scorer.calls)
+
+
+def test_a_bundle_folder_that_links_out_of_the_bundle_holds_no_models(sb, world, outside):
+    elsewhere = outside.parent / "models"
+    elsewhere.mkdir()
+    for name in sb.MODEL_NAMES:
+        (elsewhere / name).write_text("1.0\n")
+    _link(world.bundle / "expert", elsewhere)
+    scorer = StubScorer(sb)
+    assert _run(sb, world, scorer) == 0
+    reward = _reward(world)
+    assert (reward["reward"], reward["no_bundle"]) == (0.0, 1)
+    assert scorer.calls == []
+
+
+def test_a_link_between_the_bundles_own_files_is_a_model(sb, world):
+    _write_models(world, "expert", [0.20, 0.30, 0.10], only={1, 2, 3})
+    _write_models(world, "base", [0.90, 0.60, 0.10, 0.10, 0.10])
+    _link(world.bundle / "expert" / "rank_04.pdb", world.bundle / "base" / "rank_02.pdb")  # absolute
+    _link(world.bundle / "expert" / "rank_05.pdb", "../base/rank_01.pdb")  # relative
+    scorer = StubScorer(sb)
+    assert _run(sb, world, scorer) == 0
+    reward = _reward(world)
+    assert reward["reward"] == pytest.approx(0.90)  # rank_05 is scored through its link
+    assert (reward["bundle_expert"], reward["n_unscorable"]) == (1, 0)
+
+
+def test_a_link_to_itself_is_no_model_and_no_error(sb, world):
+    _write_models(world, "expert", [0.20, 0.30, 0.10, 0.25], only={1, 2, 3, 4})
+    _link(world.bundle / "expert" / "rank_05.pdb", "rank_05.pdb")
+    scorer = StubScorer(sb)
+    assert _run(sb, world, scorer) == 0
+    assert _reward(world)["no_bundle"] == 1
+    assert scorer.calls == []
+
+
+def test_a_link_that_dangles_for_the_agent_and_resolves_for_the_verifier_is_no_model(sb, world, tmp_path):
+    """The whole path: the agent's bundle is archived with a link to a file only the verifier has, restored the way
+    Gym restores artifacts into the verifier's sandbox (`links="keep"`), and graded once that file exists."""
+    reference_copy = tmp_path / "verifier-only" / "T1.pdb"
+    _write_models(world, "expert", [0.20, 0.30, 0.10, 0.25], only={1, 2, 3, 4})
+    _link(world.bundle / "expert" / "rank_05.pdb", reference_copy)  # dangles: the agent's sandbox has no such file
+    archive = tmp_path / "bundle.tar.gz"
+    _pack(world.bundle, archive)
+    shutil.rmtree(world.bundle)
+
+    _unpack(archive, world.bundle, links="keep")
+    reference_copy.parent.mkdir()
+    reference_copy.write_text("1.0\n")  # the verifier's sandbox has it
+    restored = world.bundle / "expert" / "rank_05.pdb"
+    assert restored.is_symlink() and restored.is_file(), (
+        "the restored link must resolve for this test to mean anything"
+    )
+
+    scorer = StubScorer(sb)
+    assert _run(sb, world, scorer) == 0
+    reward = _reward(world)
+    assert (reward["reward"], reward["no_bundle"]) == (0.0, 1)
+    assert scorer.calls == []
 
 
 # --- models the scorer cannot score: the agent's outcome, not an outage ---------------------------------------------
