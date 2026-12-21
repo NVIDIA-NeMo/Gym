@@ -44,7 +44,9 @@ gym eval run --benchmark terminal_bench_2_1 --sandbox opensandbox --model-type v
 
 ### Scoring
 
-Each harness gets the task's agent budget (`[agent].timeout_sec`, capped by its own 10,800-second limit). When the
+Each harness gets the task's agent budget (`[agent].timeout_sec`, capped by the harness's own limit: 10,800 seconds,
+except for the two NOOA presets, whose limit is 21,420 seconds and so never cuts a task's budget; the longest is
+12,000 seconds). When the
 budget runs out, the harness stops and the task's `tests/test.sh` grades the sandbox as the agent left it. Once
 `test.sh` has run, the row counts: a missing reward file scores 0. Infrastructure endings are retried or masked,
 never scored 0: a model-server or transport failure the harness reports, a sandbox or provider failure, a lost
