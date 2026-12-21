@@ -1033,6 +1033,11 @@ class NOOAAgent(SimpleResponsesAPIAgent):
                     ) from error
                 raise RuntimeError(f"NOOA worker exited without a result; output log tail: {log}") from error
             _check_payload_version(episode)
+            # Copied out before the checks below, which refuse a result by raising: the trace and the session
+            # records are what explain a run that is not graded. The copy records its own failure and never
+            # raises, so it cannot stand in for a refusal.
+            if artifacts:
+                await self._collect_artifacts(state, artifacts)
             _check_task_skills_reached_the_agent(episode, state.task_context)
             # The supervisor's receipt is the authority on budget stops: a `timeout_exceeded` result it
             # does not vouch for (a stop the worker was not asked for, or a forged file) is not gradable.
@@ -1055,8 +1060,6 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             episode = _settle_checkpoint(episode, timed_out=bool(session.cleanup["timed_out"]))
             # Checked once the stop is settled, so a checkpoint that became a budget stop is covered too.
             _check_cleanup_of_a_stopped_run(episode)
-            if artifacts:
-                await self._collect_artifacts(state, artifacts)
             return episode
 
         return await session.execute(

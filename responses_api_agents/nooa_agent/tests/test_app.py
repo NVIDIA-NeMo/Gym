@@ -1018,6 +1018,58 @@ def test_a_slow_trace_copy_is_given_up_and_recorded_without_losing_the_result(tm
     assert [gap.code for gap in agent._evidence(state).gaps] == ["trace_artifacts_unavailable"]
 
 
+@pytest.mark.parametrize(
+    ("episode", "task_context", "copy_fails", "refused"),
+    [
+        (_episode(), None, False, None),
+        (_episode(), {"skills_dir": "/task/skills"}, False, "did not hand it to the agent"),
+        (_episode(stop_reason="timeout_exceeded", calls=1), None, False, "supervisor did not stop it at the budget"),
+        (_episode(stop_reason="loop_detected", calls=1), None, False, "could not confirm"),
+        # A copy that fails is a gap of its own: the refusal is still what the run reports.
+        (_episode(), {"skills_dir": "/task/skills"}, True, "did not hand it to the agent"),
+    ],
+    ids=["graded", "skills-not-bound", "unvouched-budget-stop", "unconfirmed-close", "refused-and-copy-failed"],
+)
+def test_a_refused_run_keeps_its_trace(worker, tmp_path, episode, task_context, copy_fails, refused):
+    """The trace is what explains a run that is not graded, so it is copied out before the checks that refuse
+    a result, once, and a refusal is raised whatever the copy did."""
+    import io
+    import tarfile
+
+    downloads: list[str] = []
+
+    class Sandbox(_Sandbox):
+        async def download(self, remote_path, local_path):
+            downloads.append(remote_path)
+            if copy_fails:
+                raise ConnectionError("provider gone")
+            with tarfile.open(local_path, "w:gz") as bundle:
+                data = b'{"span": 1}\n'
+                member = tarfile.TarInfo("traces/run.jsonl")
+                member.size = len(data)
+                bundle.addfile(member, io.BytesIO(data))
+
+    if episode.stop_reason == "loop_detected":
+        episode.runtime["cleanup_unconfirmed"] = CLOSE_FAILED
+    worker.result = episode.to_json()
+    state = _sandboxed_state(_Session(Sandbox()))
+    state.task_context = task_context
+    run = _artifact_agent(tmp_path)._execute(state, "task", _body(), "/ng-rollout/r-0/v1/responses")
+    if refused is None:
+        asyncio.run(run)
+        assert state.failure is None
+    else:
+        with pytest.raises(RuntimeError, match=refused):
+            asyncio.run(run)
+        assert state.episode is None and refused in state.failure
+    assert downloads == ["/tmp/nemo-gym-nooa/x/artifacts.tar.gz"]
+    trace = tmp_path / "artifacts" / "r-0" / "traces" / "run.jsonl"
+    if copy_fails:
+        assert not trace.exists() and state.artifact_failure == "ConnectionError: provider gone"
+    else:
+        assert trace.read_text() == '{"span": 1}\n' and state.artifact_failure is None
+
+
 def test_the_response_id_is_the_root_agents_last_model_response():
     episode = _episode()
     episode.terminal_response_id = "resp_root_final"

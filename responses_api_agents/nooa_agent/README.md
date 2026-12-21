@@ -313,6 +313,8 @@ for example a skills folder that holds no `SKILL.md`.
   `<artifacts_dir>/<rollout_id>/traces/` (OTLP JSONL, which `artifact_trace_jsonl: false` turns off; ATIF with
   `artifact_atif: true`). `artifacts_dir` is a directory on the agent server host and defaults to `nooa-artifacts`.
   A failed copy is recorded as the gap `trace_artifacts_unavailable` and does not fail the rollout.
+  The files are copied once the worker's result is read and its version accepted, so a run that a later check on
+  the result refuses keeps them too.
   With `artifacts_dir: null` nothing of NOOA's own records leaves the sandbox, and Gym destroys the sandbox when
   the task ends.
 - **The agent's session databases:** `artifact_sessions: true` (with `artifacts_dir`; set in
