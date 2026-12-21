@@ -38,7 +38,15 @@ async def main():
         for port in ports:
             servers.append(await asyncio.start_server(relay, "127.0.0.1", int(port)))
             try:
-                servers.append(await asyncio.start_server(relay, "::1", int(port), family=socket.AF_INET6))
+                # Preserve bind errno. asyncio can wrap EADDRNOTAVAIL in an OSError with no errno.
+                listener = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+                try:
+                    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    listener.bind(("::1", int(port)))
+                    servers.append(await asyncio.start_server(relay, sock=listener))
+                except BaseException:
+                    listener.close()
+                    raise
             except OSError as error:
                 if error.errno not in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL):
                     raise
