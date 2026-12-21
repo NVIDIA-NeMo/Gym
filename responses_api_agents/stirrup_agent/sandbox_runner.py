@@ -696,7 +696,7 @@ async def run(payload: dict[str, Any], scratch: Path, observer: Observer) -> dic
         if payload.get("finish_reason_as_answer") and finish_params is not None:
             history = [*history, [AssistantMessage.model_validate({"content": finish_params.reason})]]
         input_items, output_items = convert_stirrup_history_to_output_items(history)
-        return {
+        report = {
             "input_items": input_items,
             "output_items": output_items,
             "elapsed_seconds": time.time() - started,
@@ -709,6 +709,14 @@ async def run(payload: dict[str, Any], scratch: Path, observer: Observer) -> dic
             "finish_accepted": finish_params is None and observer.finish_accepted,
             **observer.report(status, history, output_items),
         }
+        # Drain the MCP sessions here, while we can still return the completed trajectory if SIGTERM
+        # interrupts a disconnect. The enclosing stack also handles errors before a report exists.
+        try:
+            await stack.aclose()
+        except asyncio.CancelledError:
+            if task := asyncio.current_task():
+                task.uncancel()
+        return report
 
 
 def _completed_turns(session: Any, messages: list[Any]) -> list[list[Any]]:

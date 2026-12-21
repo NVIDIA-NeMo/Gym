@@ -5,6 +5,7 @@
 
 import asyncio
 import json
+import logging
 import re
 from contextlib import AsyncExitStack
 from typing import TypedDict
@@ -15,6 +16,11 @@ from mcp.client.streamable_http import streamable_http_client
 from stirrup.core.models import Tool, ToolResult, ToolUseCountMetadata
 
 from responses_api_agents.stirrup_agent.stirrup_utils import RemoteParams, remote_parameters
+
+
+LOGGER = logging.getLogger(__name__)
+# Leave time to write the trajectory within the supervisor's default ten-second termination grace period.
+_DISCONNECT_TIMEOUT_S = 5
 
 
 class _Connection(TypedDict):
@@ -28,6 +34,16 @@ class _Grant(TypedDict):
     connection: _Connection
 
 
+def _matches_json(text: str, encoded: str) -> bool:
+    """Ignore JSON formatting and key order without equating booleans and numbers as Python does."""
+    if text == encoded:
+        return True
+    try:
+        return json.dumps(json.loads(text), sort_keys=True, ensure_ascii=False) == encoded
+    except (ValueError, RecursionError):
+        return False
+
+
 def _tool(name: str, spec: types.Tool, session: ClientSession) -> Tool:
     async def execute(arguments: RemoteParams) -> ToolResult:
         try:
@@ -38,10 +54,12 @@ def _tool(name: str, spec: types.Tool, session: ClientSession) -> Tool:
                 return ToolResult(content=error.message, success=False, metadata=ToolUseCountMetadata())
             raise RuntimeError(f"MCP tool {name!r} failed ({type(error).__name__})") from None
 
-        # Keep the transcript text-only. Structured tools often return the same information twice.
+        # A text block can be a summary or a full copy of the structured result.
         parts = [block.text for block in result.content if isinstance(block, types.TextContent)]
-        if not parts and result.structured_content is not None:
-            parts.append(json.dumps(result.structured_content, ensure_ascii=False))
+        if result.structured_content is not None:
+            encoded = json.dumps(result.structured_content, sort_keys=True, ensure_ascii=False)
+            if not any(_matches_json(part, encoded) for part in parts):
+                parts.append(encoded)
         success = not result.is_error
         if any(not isinstance(block, types.TextContent) for block in result.content):
             success = success and bool(parts)
@@ -86,31 +104,50 @@ async def connect_mcp_tools(
     """Keep each server's session open through the run. Discover all required tools before inference."""
     tools: dict[str, Tool] = {}
     skipped = []
+    loop = asyncio.get_running_loop()
+    deadline: float | None = None
+
+    async def disconnect(server: str, session: AsyncExitStack) -> None:
+        nonlocal deadline
+        # Start one budget at teardown. Re-arm it for each server even if the previous DELETE timed out.
+        if deadline is None:
+            deadline = loop.time() + _DISCONNECT_TIMEOUT_S
+        try:
+            # The SDK's task groups must exit in the same task that entered them.
+            async with asyncio.timeout_at(deadline):
+                await session.aclose()
+        except Exception as error:
+            # Transport errors can contain credentials. Keep the completed report.
+            LOGGER.warning("Failed to close MCP server %r (%s)", server, type(error).__name__)
+
     # An optional grant cannot claim a name that a required server needs.
     for grant in sorted(grants, key=lambda g: not g["required"]):
         server = grant["name"]
         pending = AsyncExitStack()
+        failure = None
         try:
             try:
                 async with asyncio.timeout(60):
                     session, specs = await _discover(pending, grant["connection"], timeout=timeout)
-            except Exception as error:
-                # SDK exceptions can include request details. Only identify the failing grant.
-                if grant["required"]:
-                    raise RuntimeError(
-                        f"Cannot discover required MCP server {server!r} ({type(error).__name__})"
-                    ) from None
-                skipped.append(server)
-                continue
-            names = [re.sub(r"[^A-Za-z0-9_-]", "_", f"{server}_{spec.name}") for spec in specs]
-            if len(set(names)) != len(names) or (reserved | tools.keys()).intersection(names):
-                if grant["required"]:
-                    raise RuntimeError(f"Tool name collision for MCP server {server!r}")
-                skipped.append(server)
-                continue
-            tools.update((name, _tool(name, spec, session)) for name, spec in zip(names, specs, strict=True))
-            stack.push_async_callback(pending.pop_all().aclose)
-        finally:
-            # Close rejected sessions without passing the discovery error into the SDK's task group.
-            await pending.aclose()
+                names = [re.sub(r"[^A-Za-z0-9_-]", "_", f"{server}_{spec.name}") for spec in specs]
+                if len(set(names)) != len(names) or (reserved | tools.keys()).intersection(names):
+                    failure = f"Tool name collision for MCP server {server!r}"
+                else:
+                    discovered = {name: _tool(name, spec, session) for name, spec in zip(names, specs, strict=True)}
+                    stack.push_async_callback(disconnect, server, pending.pop_all())
+                    tools.update(discovered)
+                    continue
+            finally:
+                # A failed SDK task group can cancel tools/list and only raise its transport error on exit.
+                # Close rejected sessions inside the discovery error boundary, before deciding whether to skip.
+                async with asyncio.timeout(_DISCONNECT_TIMEOUT_S):
+                    await pending.aclose()
+        except Exception as error:
+            # AnyIO withdraws its own cancellations on exit. A supervisor stop must still propagate.
+            if (task := asyncio.current_task()) and task.cancelling():
+                raise asyncio.CancelledError from None
+            failure = failure or f"Cannot discover required MCP server {server!r} ({type(error).__name__})"
+        if grant["required"]:
+            raise RuntimeError(failure)
+        skipped.append(server)
     return list(tools.values()), skipped

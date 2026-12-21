@@ -75,6 +75,19 @@ SHA-256 of `dataset.toml` and each published task digest, then writes `apex_agen
 Pass `--source /path/to/hydrated/checkout` for offline preparation. Gym builds the images and
 rematerializes the rows with the dataset digest on launch.
 
+## Local Stirrup MCP check
+
+This test runs the staged Stirrup runner with a scripted model server and two authenticated
+MCP sessions. It checks tool discovery, the result sent back to the model, the final answer
+in ATIF and session cleanup. It needs no policy or judge key. Use the Docker smoke below
+to exercise a public task and its verifier.
+
+```bash
+agent=responses_api_agents/stirrup_agent
+uv run --project "$agent" --frozen python -m pytest -q \
+  "$agent/tests/test_sessions.py::test_mcp_tool_reaches_the_model_and_finish_reaches_harbor[borrowed]"
+```
+
 ## Local Docker smoke
 
 Gym's Docker provider runs one container per sandbox. This preset combines the agent workspace

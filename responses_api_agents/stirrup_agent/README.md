@@ -17,7 +17,9 @@ Stirrup runs only in agent sessions, seeded by an environment server with these 
 - With `mcp_tools: true`, one or more streamable HTTP MCP servers. The runner connects from inside the sandbox
   before the first model call, names each tool `<server>_<tool>`, and closes its connections on exit. A missing
   required server or a conflicting required tool name fails the run. A skipped optional server leaves an
-  `mcp_server_skipped` observation gap. MCP tools return text or serialized structured data to the model.
+  `mcp_server_skipped` observation gap. The model receives both the tool's text and its structured result
+  unless a text block already contains the same JSON. The runner gives MCP sessions five seconds in total
+  to disconnect and preserves a completed answer if a stop arrives during disconnect.
 
 The sandbox must be x86_64 or aarch64 Linux with glibc 2.28 or newer, `bash`, and `tar` with gzip. musl images, such as
 Alpine, and older glibc are not supported: `imageio-ffmpeg` publishes no musllinux wheel, and the Pillow version in

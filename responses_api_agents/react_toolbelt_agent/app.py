@@ -139,9 +139,21 @@ class ToolbeltSession(AgentSessionState):
 
 
 def _instruction(body: NeMoGymResponseCreateParamsNonStreaming) -> str:
-    if body.tools or body.instructions or body.previous_response_id:
-        raise HTTPException(422, "ReAct Toolbelt requires the pinned prompt and only the session's MCP tools")
-    value = body.model_dump(mode="json")["input"]
+    # Harbor can send the schema defaults explicitly, including automatic and parallel tool calls.
+    params = body.model_dump(mode="json", exclude_defaults=True, exclude_none=True)
+    if (body.metadata or {}).get("chat_template_kwargs"):
+        raise HTTPException(422, "ReAct Toolbelt does not support metadata.chat_template_kwargs")
+    supported = {"input", "metadata", "model", "max_output_tokens", "temperature", "top_p"}
+    for name, value in params.items():
+        if name in supported or value in ("", [], {}):
+            continue
+        if name in {"stream", "background"} and value is False:
+            continue
+        if name == "text" and value == {"format": {"type": "text"}}:
+            continue
+        raise HTTPException(422, f"ReAct Toolbelt does not support request field {name}")
+
+    value = params["input"]
     if isinstance(value, list) and len(value) == 1 and value[0].get("role") == "user":
         value = value[0]["content"]
         if isinstance(value, list) and len(value) == 1 and value[0]["type"] == "input_text":
@@ -238,7 +250,7 @@ class ReactToolbeltAgent(SimpleResponsesAPIAgent):
         return super().classify_outcome(native_result)
 
     async def _activate(
-        self, body: NeMoGymResponseCreateParamsNonStreaming, state: ToolbeltSession
+        self, body: NeMoGymResponseCreateParamsNonStreaming, state: ToolbeltSession, *, instruction: str
     ) -> NeMoGymResponse:
         config = self.config
         limit = config.wall_clock_timeout_sec
@@ -253,7 +265,7 @@ class ReactToolbeltAgent(SimpleResponsesAPIAgent):
         key = state.request.episode_id.capture_key
         model = body.model or config.model_name
         payload = {
-            "instruction": _instruction(body),
+            "instruction": instruction,
             "system_prompt": state.prompt,
             "model": model,
             "base_url": self.resolve_model_base_url(config.model_server.name, key),
@@ -301,8 +313,9 @@ class ReactToolbeltAgent(SimpleResponsesAPIAgent):
         if request.path_params.get("rollout_id") != state.request.episode_id.capture_key:
             raise AgentSessionConflictError("Rollout route does not match the seeded episode")
         if state.task is None:
+            instruction = _instruction(body)
             state.activation = body.model_copy(deep=True)
-            state.task = asyncio.create_task(self._activate(body, state))
+            state.task = asyncio.create_task(self._activate(body, state, instruction=instruction))
         elif body != state.activation:
             raise AgentSessionConflictError("Toolbelt sessions support a single activation")
         return (await asyncio.shield(state.task)).model_copy(deep=True)

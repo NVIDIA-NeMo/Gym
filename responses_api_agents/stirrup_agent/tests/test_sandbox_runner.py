@@ -11,15 +11,18 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import AsyncExitStack, closing
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 import stirrup.core.agent as stirrup_agent
+from mcp import types
 from stirrup.clients.utils import to_openai_tools
 
+from responses_api_agents.stirrup_agent import mcp_tools, sandbox_runner
 from responses_api_agents.stirrup_agent import nemo_agent as runner_agent
-from responses_api_agents.stirrup_agent import sandbox_runner
 from responses_api_agents.stirrup_agent.nemo_agent import NeMoAgent
 from responses_api_agents.stirrup_agent.sandbox import HARNESS_FILES, _stopped_without_output
 from responses_api_agents.stirrup_agent.sandbox_runner import (
@@ -216,6 +219,62 @@ def test_a_cancelled_run_reports_the_turns_it_completed(tmp_path, resources, mar
     assert [item["type"] for item in output["output_items"]].count("function_call") == 1
     assert [t["tool_name"] for t in output["observations"]["tool_calls"]] == ["code_exec"]
     assert (workdir / "report.txt").read_text() == "draft\n"
+
+
+@pytest.mark.parametrize("cancel", [True, False], ids=["supervisor-stop", "disconnect-timeout"])
+async def test_completed_finish_survives_slow_mcp_disconnect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel: bool
+) -> None:
+    disconnecting = asyncio.Event()
+    closed: list[tuple[str, bool]] = []
+
+    async def discover(
+        stack: AsyncExitStack, connection: dict, *, timeout: float
+    ) -> tuple[AsyncMock, list[types.Tool]]:
+        owner = asyncio.current_task()
+
+        async def disconnect() -> None:
+            disconnecting.set()
+            try:
+                await asyncio.sleep(1)
+                pytest.fail("MCP disconnect was not bounded by the cleanup budget")
+            finally:
+                closed.append((connection["url"], asyncio.current_task() is owner))
+
+        stack.push_async_callback(disconnect)
+        return AsyncMock(), [types.Tool(name="list", input_schema={"type": "object"})]
+
+    monkeypatch.setattr(mcp_tools, "_discover", discover)
+    monkeypatch.setattr(mcp_tools, "_DISCONNECT_TIMEOUT_S", 0.1)
+    with closing(_ModelServer([_call("finish", '{"reason":"Ready.","paths":[]}')])) as model:
+        payload = {
+            **_payload(model.base_url, "", tmp_path),
+            "tools": [],
+            "code_exec": False,
+            "finish_tool_names": None,
+            "finish_reason_as_answer": True,
+            "mcp_accesses": [
+                {"name": name, "required": True, "connection": {"url": name, "headers": {}}}
+                for name in ("files", "docs")
+            ],
+        }
+        async with asyncio.timeout(5):
+            task = asyncio.create_task(run(payload, tmp_path, Observer()))
+            await disconnecting.wait()
+            if cancel:
+                task.cancel()
+            output = await task
+
+    assert closed == [("docs", True), ("files", True)]
+    assert not task.cancelling()
+    assert output["stop_reason"] is None and not output["finish_accepted"]
+    assert output["observations"]["status"] == "completed"
+    assert output["observations"]["model_response_ids"] == ["chatcmpl-1"]
+    assert output["usages"][0]["total_tokens"] == 15
+    call, result, answer = output["output_items"]
+    assert call["name"] == "finish" and call["call_id"] == result["call_id"]
+    assert result["type"] == "function_call_output"
+    assert answer["role"] == "assistant" and answer["content"][0]["text"] == "Ready."
 
 
 async def _cancelled_while_a_tool_call_runs(payload: dict, tmp_path: Path, started: Path) -> dict:

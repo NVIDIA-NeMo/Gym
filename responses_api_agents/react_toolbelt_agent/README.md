@@ -16,6 +16,10 @@ stops the process and disconnects from the sandbox.
 - Send a single text instruction to the episode's `/v1/responses` route. The runner uses the
   leaderboard prompt, Toolbelt, todo checks, ReSum and `final_answer`. Only tools discovered
   through the grants can enter the Toolbelt. Image results require a compatible model.
+- The request can set `model`, `temperature`, `top_p` and a lower `max_output_tokens` limit.
+  Configure reasoning effort in `orchestrator_extra_args` on the agent server. Request-level reasoning
+  settings, tool choices other than `auto` and `parallel_tool_calls: false` return HTTP 422 before
+  the runner starts. You can correct the request and retry in the same session.
 - The sandbox must reach Gym's model server and the granted MCP URLs. Both the action loop and
   ReSum use the same rollout route. The model server holds the policy credential. The separate
   verifier holds the judge credential. The runner removes the grant file after reading it.

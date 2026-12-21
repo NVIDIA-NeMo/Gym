@@ -233,6 +233,80 @@ def test_rejects_non_harbor_inputs(client: TestClient, request_body: dict) -> No
 
 
 @pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("tool_choice", "none"),
+        ("tool_choice", "required"),
+        ("tool_choice", {"type": "function", "name": "shell"}),
+        ("parallel_tool_calls", False),
+        ("max_tool_calls", 1),
+        ("reasoning", {"effort": "low"}),
+        ("reasoning", {"effort": "none"}),
+        ("reasoning", {"summary": "auto"}),
+        ("metadata", {"chat_template_kwargs": '{"reasoning_effort":"low"}'}),
+        ("text", {"format": {"type": "json_object"}}),
+        ("previous_response_id", "resp"),
+        ("conversation", "conv"),
+        ("prompt", {"id": "pmpt"}),
+        ("truncation", "auto"),
+        ("background", True),
+        ("store", True),
+        ("include", ["reasoning.encrypted_content"]),
+        ("top_logprobs", 2),
+    ],
+)
+def test_unsupported_controls_do_not_consume_the_activation(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, field: str, value: object
+) -> None:
+    execute = AsyncMock(return_value=_report())
+    monkeypatch.setattr(app.ToolbeltSession, "execute", execute)
+    assert client.post("/v1/agent_sessions", json=_seed()).status_code == 200
+    rejected = client.post(_ROUTE, json={"input": "Check.", field: value})
+    assert rejected.status_code == 422, rejected.text
+    assert field in rejected.json()["detail"]
+    execute.assert_not_awaited()
+
+    assert client.post(_ROUTE, json={"input": "Check."}).status_code == 200
+    execute.assert_awaited_once()
+
+
+def test_explicit_defaults_and_supported_overrides_reach_the_runner(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    execute = AsyncMock(return_value=_report())
+    monkeypatch.setattr(app.ToolbeltSession, "execute", execute)
+    assert client.post("/v1/agent_sessions", json=_seed()).status_code == 200
+    request = {
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": "Check."}]}],
+        "metadata": {"agent_timeout_sec": "45", "label": "smoke"},
+        "tools": [],
+        "tool_choice": "auto",
+        "parallel_tool_calls": True,
+        "reasoning": {"effort": None},
+        "text": {"format": {"type": "text"}},
+        "background": False,
+        "stream": False,
+        "model": "test-model",
+        "max_output_tokens": 1024,
+        "temperature": 0.0,
+        "top_p": 0.8,
+    }
+    response = client.post(_ROUTE, json=request)
+    assert response.status_code == 200, response.text
+    (activation,) = execute.await_args_list
+    payload = activation.args[0]
+    assert payload["instruction"] == "Check."
+    assert payload["agent_config"]["wall_clock_timeout_sec"] == 45
+    assert payload["model"] == "test-model"
+    assert payload["orchestrator_extra_args"] == {
+        "max_tokens": 1024,
+        "reasoning_effort": "high",
+        "temperature": 0.0,
+        "top_p": 0.8,
+    }
+
+
+@pytest.mark.parametrize(
     "values",
     [
         {"max_steps": 0},
