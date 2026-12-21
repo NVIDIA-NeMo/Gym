@@ -451,10 +451,12 @@ The agent reads only a status from 400 to 599. It classifies the error by the ru
 when the engine refused that request with the status 400 for the context window, the agent reports
 `model_context_limit`. Every other error with a status that the agent reads, such as 503, 429 or a 400 for a refused
 parameter, leaves the turn `failed` with `model_request_error` and that status. When that request got no complete
-response, the error is one of Claude Code 2.1.312's wordings for such a request: `Request timed out` alone when
+response, the error can be one of Claude Code 2.1.312's wordings for such a request: `Request timed out` alone when
 Claude Code's own timeout for the request (`API_TIMEOUT_MS`) expired, or else `API Error:` and then
 `Unable to connect to API`, `Connection lost`, `Connection closed before the response finished`, `Connection dropped`,
 `Connection refused`, `Connection to the API was lost`, `No response from API`, `Request timed out`,
+`Stream idle timeout`, `Stream ended without receiving any events`,
+`The response stalled before a response was produced`, `The response stopped arriving`,
 `Can't reach the API server`, `No internet route` or `Couldn't connect through your proxy`. The turn is then `failed`
 with `model_transport_error`,
 as a turn that ended for an API error without a status. Where the agent reads neither a status nor one of these

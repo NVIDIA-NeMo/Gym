@@ -495,6 +495,11 @@ async def test_compaction_that_failed_for_another_reason_is_a_failed_model_reque
 # which Claude Code writes outside a cloud session without a disk.
 NO_RESPONSE_ERRORS = [
     "Request timed out",
+    "API Error: Stream idle timeout - no chunks received",
+    "API Error: Stream idle timeout - partial response received",
+    "API Error: Stream ended without receiving any events",
+    "API Error: The response stalled before a response was produced. Try again.",
+    "API Error: The response stopped arriving. The response above may be incomplete.",
     "API Error: Unable to connect to API (ECONNREFUSED)",
     "API Error: Unable to connect to API",
     "API Error: Unable to connect to API. Check your internet connection",
