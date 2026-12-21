@@ -17,12 +17,15 @@
 The section is a report. It changes no row, reward, score or health verdict, and
 ``gym eval health-check`` recomputes it from the saved rows.
 
-A rollout counts as timed out on one of two kinds of evidence:
+A rollout counts as timed out on one of three kinds of evidence, read in this order:
 
 - ``typed``: a :class:`TimeoutEvent` in the row's ``timeouts`` list, added by the component that enforces
   the limit. The operation records in ``ng_trajectory`` have no field for it, so the event goes on the row.
 - ``legacy``: a field that a Gym component writes today when its own deadline fires. Each one is listed in
   :data:`LEGACY_TIMEOUT_SIGNALS` together with the component that writes it.
+- ``agent_outcome``: the agent outcome in the row's response names the agent's time limit, ``agent_timeout``.
+  It counts a rollout that neither of the other two identifies, so every rollout that
+  ``run.stats.agent_outcomes`` counts under ``agent_timeout`` is counted here too.
 
 How long a rollout took never makes it count as timed out.
 
@@ -39,6 +42,9 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from nemo_gym.core.failure_kinds import AGENT_TIMEOUT
+from nemo_gym.rollouts.health.agent_outcomes import agent_outcome_kind
+
 
 if TYPE_CHECKING:
     from nemo_gym.rollouts.health.types import HealthCheckResult
@@ -51,7 +57,10 @@ ELAPSED_S_KEY = "_ng_elapsed_s"
 # Calls to any other model server, such as a judge or a user simulator, count as other-model time.
 POLICY_MODEL_SERVER = "policy_model"
 
-Evidence = Literal["typed", "legacy"]
+Evidence = Literal["typed", "legacy", "agent_outcome"]
+
+# What `by_limit` names a rollout that only its agent outcome identifies as timed out.
+AGENT_OUTCOME_TIMEOUT_LIMIT = f"agent_outcome={AGENT_TIMEOUT}"
 
 
 class TimeoutEvent(BaseModel):
@@ -287,13 +296,16 @@ def _timeout_events(row: Mapping[str, Any]) -> tuple[list[TimeoutEvent], int]:
 
 def classify_timeout(row: Mapping[str, Any]) -> Optional[TimedOut]:
     """Why a rollout's record counts as timed out, or None: the one classifier for this section and the run timing
-    table. A typed event wins over a legacy signal; of several events, the first one names the limit."""
+    table. A typed event wins over a legacy signal, and both win over the agent outcome; of several events, the
+    first one names the limit."""
     events, _ = _timeout_events(row)
     if events:
         return TimedOut("typed", events[0].limit, events[0].enforcer)
     for signal in LEGACY_TIMEOUT_SIGNALS:
         if signal.matches(row):
             return TimedOut("legacy", signal.name, None)
+    if agent_outcome_kind(row) == AGENT_TIMEOUT:
+        return TimedOut("agent_outcome", AGENT_OUTCOME_TIMEOUT_LIMIT, None)
     return None
 
 
@@ -442,7 +454,8 @@ def summarize_timeouts(timings: Iterable[RolloutTiming], attempts: Iterable[Roll
         rollouts=len(timings),
         timed_out=len(timed_out),
         by_evidence={
-            evidence: sum(t.timed_out.evidence == evidence for t in timed_out) for evidence in ("typed", "legacy")
+            evidence: sum(t.timed_out.evidence == evidence for t in timed_out)
+            for evidence in ("typed", "legacy", "agent_outcome")
         },
         by_limit=dict(sorted(by_limit.items())),
         by_enforcer=dict(sorted(by_enforcer.items())),

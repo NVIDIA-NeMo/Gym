@@ -32,6 +32,7 @@ from nemo_gym.artifacts.run_files import (
     ROLLOUT_VERDICTS_FILENAME,
 )
 from nemo_gym.core.failure_kinds import AGENT_LIMIT, AGENT_TIMEOUT, MODEL_CONTEXT_LIMIT, MODEL_OUTPUT_LIMIT
+from nemo_gym.rollouts.health.agent_outcomes import agent_outcome_kind
 from nemo_gym.rollouts.health.checks import (
     _INCOMPLETE_MODEL_CALL_GAPS,
     _LENGTH_LIMIT_FINISH_REASONS,
@@ -41,7 +42,6 @@ from nemo_gym.rollouts.health.checks import (
     CHECK_REGISTRY,
     REFERENCED_CONVERSATION_HEADS,
     PayloadUnavailable,
-    _agent_outcome_kind,
     _bind_policy_call_views,
     _canonical_trajectory,
     _ended_on_failed_call,
@@ -100,7 +100,9 @@ logger = logging.getLogger(__name__)
 # Bump the minor version for fixes and additions, the major for incompatible changes to health results.
 # 1.0: First versioned suite, including agent outcome counts.
 # 1.1: Count scored Harbor verifier timeouts.
-HEALTH_CHECK_VERSION = "1.1"
+# 1.2: Not used.
+# 1.3: Count a rollout as timed out when its agent outcome names the agent's time limit.
+HEALTH_CHECK_VERSION = "1.3"
 
 _PROCESS_POOL_CHUNKS_PER_WORKER = 4
 _PROCESS_POOL_MAX_CHUNKSIZE = 128
@@ -314,7 +316,7 @@ def _evaluate_record(
                 continue
         if spec.id == "rollout_token_count_mismatch":
             _, _, states_usage_total = _transcript_tokens(record)
-            if not states_usage_total and _agent_outcome_kind(record) in _LIMIT_OUTCOME_KINDS:
+            if not states_usage_total and agent_outcome_kind(record) in _LIMIT_OUTCOME_KINDS:
                 # A limit can end a run inside a step whose usage was never stored, so the agent states no usage
                 # total. The check has no total to compare, and the rollout is not left unobserved for it.
                 continue
@@ -400,7 +402,7 @@ def _evaluate_record(
         errors_by_status=dict(errors_by_status),
         ended_on_error=ended_on_error,
         context_window_exceeded=_context_window_exceeded(record),
-        agent_outcome_kind=_agent_outcome_kind(record),
+        agent_outcome_kind=agent_outcome_kind(record),
         verification_skipped=(
             record.get("verification_skipped") if isinstance(record.get("verification_skipped"), bool) else None
         ),
