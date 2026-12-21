@@ -1,8 +1,7 @@
 name: skillsbench_no_skill
 version: 0.1.0
 kind: benchmark
-description: The 87 official SkillsBench tasks without skills, run by the Harbor environment
-  server.
+description: The 87 official SkillsBench tasks with skills disabled.
 maintainers:
 - abukharin-nv
 capabilities:
@@ -41,6 +40,8 @@ licensing: Apache-2.0
 requirements:
   gpu: false
   network: public
+overlaps_with:
+- skillsbench/harbor
 primary_metric: mean/reward
 data_access: public
 intended_use: evaluation
