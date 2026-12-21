@@ -308,6 +308,7 @@ TAG_COMMIT = "a" * 40
 MAIN_HEAD = "b" * 40
 RELEASE_HEAD = "c" * 40
 OTHER_HEAD = "d" * 40
+WIDE_RELEASE_HEAD = "e" * 40
 API = "repos/NVIDIA-NeMo/Gym"
 FAKE_GH = """#!/usr/bin/env python3
 import json, os, sys
@@ -321,10 +322,12 @@ print(answer)
 """
 
 
-def tag_answers(*, main_status: str, release_status: str, other_status: str = "diverged") -> dict[str, str]:
-    """Answer gh api like GitHub for a docs tag; protected branches main, r0.7.0 and three others may hold it."""
-    protected = ["main", "r0.7.0", "deploy-release/x", "fake-release/x", "v1-train-client"]
-    heads = {"main": MAIN_HEAD, "r0.7.0": RELEASE_HEAD}
+def tag_answers(
+    *, main_status: str, release_status: str, other_status: str = "diverged", wide_release_status: str = "diverged"
+) -> dict[str, str]:
+    """Answer gh api like GitHub for a docs tag; protected main, r0.7.0, r0.10.0 and three others may hold it."""
+    protected = ["main", "r0.10.0", "r0.7.0", "deploy-release/x", "fake-release/x", "v1-train-client"]
+    heads = {"main": MAIN_HEAD, "r0.7.0": RELEASE_HEAD, "r0.10.0": WIDE_RELEASE_HEAD}
     return {
         f"{API}/commits/{TAG}": TAG_COMMIT,
         f"{API}/branches/main": MAIN_HEAD,
@@ -332,6 +335,7 @@ def tag_answers(*, main_status: str, release_status: str, other_status: str = "d
         f"{API}/branches?protected=true&per_page=100": "\n".join(f"{n} {heads.get(n, OTHER_HEAD)}" for n in protected),
         f"{API}/compare/{TAG_COMMIT}...{RELEASE_HEAD}": release_status,
         f"{API}/compare/{TAG_COMMIT}...{OTHER_HEAD}": other_status,
+        f"{API}/compare/{TAG_COMMIT}...{WIDE_RELEASE_HEAD}": wide_release_status,
     }
 
 
@@ -408,6 +412,14 @@ def test_tag_on_a_protected_branch_that_is_not_main_or_a_release_branch_is_refus
     assert result.returncode != 0 and output == ""
     assert "::error::The docs tag must point to a commit on main or a release branch." in result.stdout
     assert OTHER_HEAD not in calls
+
+
+def test_tag_on_a_release_branch_with_multi_digit_parts_is_accepted(tmp_path):
+    answers = tag_answers(main_status="diverged", release_status="diverged", wide_release_status="ahead")
+    result, output, _ = run_tag_step(tmp_path, TAG, answers)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert output == f"sha={TAG_COMMIT}\n"
 
 
 def test_tag_on_an_unprotected_main_is_refused(tmp_path):
