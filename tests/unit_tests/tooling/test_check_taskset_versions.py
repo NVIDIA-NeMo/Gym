@@ -38,7 +38,12 @@ def _repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _write_index(version: str = "1", folder: Path = ENTRY) -> None:
-    index = {"taskset_id": FIELDS["name"], "taskset_version": version, "dataset_digest": "a" * 64}
+    index = {
+        "taskset_id": FIELDS["name"],
+        "taskset_version": version,
+        "dataset_digest": "a" * 64,
+        "tasks": [{"task_id": "org/one", "folder": "one"}, {"task_id": "two"}],
+    }
     (folder / "taskset-index.json").write_text(json.dumps(index))
 
 
@@ -207,3 +212,51 @@ def test_untracked_downloads_are_ignored_but_tracked_executable_changes_count() 
     _git("commit", "-qm", "Track the task")
     _git("update-index", "--chmod=+x", str(script))
     _check("Set a new taskset version", stage=False)
+
+
+def _update_tasks(tasks: list[dict[str, str]], **fields: object) -> None:
+    (ENTRY / "taskset.yaml").write_text(yaml.safe_dump({**FIELDS, "version": "2", **fields}))
+    path = ENTRY / "taskset-index.json"
+    index = json.loads(path.read_text())
+    path.write_text(json.dumps({**index, "taskset_version": "2", "tasks": tasks}))
+
+
+def test_task_edits_moves_and_additions_keep_existing_ids() -> None:
+    _update_tasks(
+        [{"task_id": "org/one", "folder": "moved", "digest": "b" * 64}, {"task_id": "two"}, {"task_id": "three"}]
+    )
+    _check()
+
+
+def test_version_bump_cannot_hide_rename_and_removal() -> None:
+    tasks = [{"task_id": "org/replacement", "folder": "one"}]
+    _update_tasks(tasks)
+    _check("possible rename to 'org/replacement' in one/")
+    reasons = {"org/one": "The upstream package was replaced."}
+    _update_tasks(tasks, removed_task_ids=reasons)
+    _check("task IDs disappeared: 'two'")
+    _update_tasks(tasks, removed_task_ids={**reasons, "two": "  "})
+    _check("nonempty reasons")
+    _update_tasks(tasks, removed_task_ids={**reasons, "two": "The upstream verifier is broken."})
+    _check()
+
+
+def test_active_task_cannot_be_preapproved_for_removal() -> None:
+    _update_tasks([{"task_id": "org/one"}, {"task_id": "two"}], removed_task_ids={"two": "Retire later."})
+    _check("remove active IDs")
+
+
+def test_task_removal_is_checked_against_pr_base_after_commit(monkeypatch: pytest.MonkeyPatch) -> None:
+    base = _git("rev-parse", "HEAD")
+    _update_tasks([{"task_id": "two"}])
+    _git("commit", "-qam", "Remove one task")
+    event = Path("event.json")
+    event.write_text(json.dumps({"pull_request": {"base": {"sha": base}}}))
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    _check("task IDs disappeared: 'org/one'")
+
+
+@pytest.mark.parametrize("tasks", [[], [{"task_id": "two"}, {"task_id": "two"}], [{}]])
+def test_invalid_index_cannot_mask_removals(tasks: list[dict[str, str]]) -> None:
+    _update_tasks(tasks)
+    _check("nonempty task list" if not tasks else "missing or duplicate task ID")
