@@ -35,8 +35,8 @@ The agent works in `/workspace` on a GPU of compute capability below 10 (A100, H
 one GPU (it lists H100, H200 and A100; the `harbor` environment server sends a type only when `request_gpu_type` is
 set), 8 CPUs, 64 GB of memory and 100 GB of disk. The agent has 4 hours, which the instruction tells it. Per target it is given the target label, a one-line description and the cutoff date, plus the
 staged inputs the paper's cells ran on (`/opt/nucleo_inputs/<target>/`: the input JSON, MSAs and template
-candidates). It ships its bundle under `/workspace/run/bundle`: five models `expert/rank_01.pdb` to `rank_05.pdb`
-or, when the workflow ships no expert bundle, the same under `base/`.
+candidates; see Deviations for the one table that differs). It ships its bundle under `/workspace/run/bundle`: five
+models `expert/rank_01.pdb` to `rank_05.pdb` or, when the workflow ships no expert bundle, the same under `base/`.
 
 The agent image (`environment/Dockerfile`, 39 GB on disk) holds Nucleo, its three conda environments (`nucleo`,
 `nucleo_ost`, `nucleo_openmm`), the released weights and the staged inputs. The run is blind: everything that carries
@@ -61,6 +61,11 @@ the verifier's own image (`tests/Dockerfile`), in a different sandbox.
   lDDT pass keeps the reward.
 - **Unscorable models.** A model the scorer cannot read or match to the reference scores 0 for that model; the other
   models still count. That is the agent's outcome, never an outage.
+- **A model is a file inside the bundle, with the chains of the target.** A symbolic link that leaves the bundle is
+  no model, because the verifier's sandbox holds the reference and the agent's does not (the bundle is then
+  incomplete, as when a model is missing). A model with more chains than the reference, on a target whose chains are
+  interchangeable, scores 0: Nucleo's chain matcher would choose which of the model's chains to score by their
+  closeness to the reference, so extra chains would let an agent pack several candidate arrangements into one file.
 - **Masked rollouts (exit 75, `harbor:verifier_unavailable`).** Only what the agent cannot influence: a missing
   setting, a reference that is not the pinned file (its sha256 is checked), a USalign or OpenStructure that is not the
   pinned version, or a reference that does not score 1 against itself.
@@ -78,6 +83,12 @@ noisy, so judge a harness on repeats (`--num-repeats`), not on one rollout.
 - The agent reads the instruction and `SKILL.md` from the image; there is no operator, resume protocol or harness
   script. The 300-prediction cap and the 4-hour budget are stated in the instruction.
 - No fleet fallback when the agent ships no bundle (see Scoring).
+- The staged template candidates are the paper's cells' except for slots that are an answer. The MMseqs table of
+  9M6CMONO lists 18 entries released on 2026-09-16, after its 2025-06-30 cutoff, two of them chains of 9M6D, another
+  evaluation target, and every agent can read every target's folder. `environment/strip_eval_templates.py` blanks, at
+  image build, each slot that names an evaluation target or is not dated before its target's cutoff (Nucleo's own
+  template pipeline drops what is not before the cutoff), and fails the build if one is left. Only that table
+  changes, and it is left without templates, so the result of 9M6CMONO is not comparable to the paper's.
 - Optional tools Nucleo cannot bundle (x3dna-dssr, Phenix, the RibonanzaNet-SS weights) are absent; the workflow's
   documented fallbacks apply and the instruction tells the agent to log what it skipped.
 - Only the `nucleo` environment is installed, not `nucleo_bw`: Blackwell GPUs are not supported.
@@ -85,12 +96,19 @@ noisy, so judge a harness on repeats (`--num-repeats`), not on one rollout.
 
 ## Known limits
 
-- **Blindness is structural against accidental leakage only.** The agent may research on the web before the cutoff,
-  as in the paper, and could look up the target's own deposition. The instruction forbids it (RES-01); nothing blocks
-  it. Audit trajectories before reporting a number.
+- **Evaluation-grade as shipped; not a training reward with open network access.** Every reference is public: the
+  pinned Nucleo commit on GitHub, which is where the oracle fetches it, and for the 27 external targets the deposited
+  entry in the PDB. A copy of a reference scores a TM-score of 1, and no check in the verifier can close that: a copy
+  with some noise added still scores high. The benchmark keeps Nucleo's trust model. The workflow keeps web research on
+  in every mode (RES-01), Nucleo's own harness runs its agents with network access, and blindness rests on the
+  instruction not to fetch the target's own entry or any reference. A policy trained on this reward has every incentive
+  to ignore the instruction. So audit trajectories before reporting a number, and to train, deny the agent's sandbox
+  all egress but the model servers: on OpenSandbox set `create.network_rule: hosts_only` with the model servers in
+  `create.allowed_hosts`. The provider's default, `model_only`, does not hold here, because Gym keeps the internet a
+  task folder declares and a task folder defaults to public; a task folder cannot restrict its agent's network.
+  Web research and the oracle then need a run without that rule, and a score is not comparable to the paper's, which
+  allowed web research.
 - **Content-filter refusals.** A harness whose model refuses the task on a viral target ships nothing and scores 0.
-- **The oracle needs network access from the sandbox.** It fetches the reference from the pinned commit, because the
-  agent image deliberately holds none.
 - **Cost.** Upstream measured about 0.3 to 0.4 GPU-hours (H100-equivalent) and about $2 to $20 of model API per target.
 
 ## Run it
