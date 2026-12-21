@@ -198,6 +198,15 @@ those processes may still change task files. The stop-time cutoff also has PID r
 cannot classify later service forks. It is not a security boundary.
 The supervisor and the runner above OpenCode are bash scripts, so a task agent's
 `pkill -f python3`, `pkill python3` or `killall python3` does not end OpenCode.
+The supervisor counts a SIGTERM, SIGINT or SIGHUP as a stop only once `stop.request` exists.
+It ignores such a signal that arrives earlier and counts it in its cleanup receipt.
+The agent server reports the count in a `harness_signals_ignored` observation gap.
+If a harness process dies anyway and nobody stopped it, the error of the failed run and its
+observation gaps say `harness_killed`: the supervisor left no receipt and the launch shell ended
+by a signal or its status is unknown, or the runner exited with 128+N, N up to 64 (it or OpenCode
+ended by signal N; 137 is also an OOM kill).
+The label is `agent_killed_harness` only with positive evidence that tools signalled the
+supervisor (ignored stop signals).
 The CLI must exit before
 its SQLite database is copied to the agent server and exported there; services must use task-owned files rather than the
 agent session directory, which close removes. Capture requires confirmed termination.

@@ -51,6 +51,7 @@ from nemo_gym.agents import (
     SandboxSession,
     SimpleResponsesAPIAgent,
     check_sandbox_access_env,
+    harness_kill_evidence,
     resolve_agent_timeout,
     restrict_sandbox_network,
     stage_skills,
@@ -1147,6 +1148,26 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         )
         if state.runtime_info is None:
             state.observations.gaps.append(ObservationGap(code="runtime_info_unavailable"))
+        # Nobody stopped the harness, yet a harness process died in a turn that failed or ended without its result
+        # (a tool command's signal, the OOM killer or a crash). Blame the agent only on positive evidence: stop
+        # signals that its tools sent the supervisor.
+        if failure is None and (status == "failed" or reason == "result_missing"):
+            harness_kill = harness_kill_evidence(
+                harness="Claude Code",
+                cleanup=cleanup,
+                cleanup_receipt_missing=state.session.cleanup_receipt_missing,
+                launch_return_code=state.session.launch_return_code,
+            )
+            if harness_kill:
+                label = "agent_killed_harness" if (cleanup or {}).get("foreign_signals") else "harness_killed"
+                state.observations.gaps.append(ObservationGap(code=label, detail=harness_kill))
+        if foreign_signals := (cleanup or {}).get("foreign_signals"):
+            state.observations.gaps.append(
+                ObservationGap(
+                    code="harness_signals_ignored",
+                    detail=f"stop signals from inside the sandbox, ignored: supervisor {foreign_signals}",
+                )
+            )
         if cleanup:
             access = state.request.sandbox_access
             state.observations.records.append(
