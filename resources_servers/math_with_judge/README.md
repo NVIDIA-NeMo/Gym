@@ -6,6 +6,15 @@ The problems in the OpenMathReasoning dataset are taken from the
 on Hugging Face.
 
 
+## What the judge sees
+
+For boxed answers, `boxed_judge_input` controls what the LLM judge sees if Math-Verify does not confirm a match.
+
+- `box` (default) sends only the contents of the last box.
+- `final_answer` sends the full assistant answer, including all boxes and surrounding text. Separate reasoning items are excluded.
+
+This setting leaves Math-Verify, judge eligibility and the optional extraction of unboxed answers unchanged.
+
 # Example usage
 
 ## Running servers

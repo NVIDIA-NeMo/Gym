@@ -630,6 +630,54 @@ class TestApp:
             second_judge_equal_item,
         )
 
+    @mark.parametrize(
+        ("mode", "generated", "shown"),
+        [
+            ("box", r"\boxed{-3} and \boxed{3}", "3"),
+            ("final_answer", r"\boxed{-3} and \boxed{3}", r"\boxed{-3} and \boxed{3}"),
+            ("final_answer", r"\[\boxed{3}\]", r"\[\boxed{3}\]"),
+        ],
+    )
+    async def test_boxed_judge_input_in_both_orders(self, config, mode, generated, shown):
+        config.boxed_judge_input = mode
+        client = MagicMock(spec=ServerClient)
+        item = self._create_response_output_message("[[A=B]]")
+        reply = json.dumps(self._create_response("judge", item))
+        client.post = AsyncMock(return_value=MagicMock(read=AsyncMock(return_value=reply)))
+        server = LibraryJudgeMathResourcesServer(config=config, server_client=client)
+        server._verify_answer_with_library_async = AsyncMock(return_value=(0.0, "extracted"))
+
+        reward, extracted, library_reward, evaluations = await server._verify_answer("question", "expected", generated)
+
+        server._verify_answer_with_library_async.assert_awaited_once_with("expected", generated, raise_on_failure=True)
+        assert (reward, extracted, library_reward) == (1.0, "extracted", 0.0)
+        first, second = evaluations
+        self._check_judge_evaluation(first, "question", "expected", shown, {}, "judge", item)
+        self._check_judge_evaluation(second, "question", shown, "expected", {}, "judge", item)
+
+    async def test_full_answer_preserves_box_requirement_and_symbolic_shortcut(self, config):
+        config.boxed_judge_input = "final_answer"
+        server = LibraryJudgeMathResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+        server._verify_answer_with_library_async = AsyncMock(return_value=(1.0, "4"))
+        server._verify_answer_with_judge = AsyncMock()
+
+        for answer in ("4", r"\boxed{}", r"\boxed{4"):
+            assert await server._verify_answer("question", "4", answer) == (0.0, None, 0.0, None)
+        server._verify_answer_with_library_async.assert_not_awaited()
+        assert await server._verify_answer("question", "4", r"\boxed{4}") == (1.0, "4", 1.0, None)
+        server._verify_answer_with_judge.assert_not_awaited()
+
+    async def test_boxed_judge_input_leaves_unboxed_fallback_alone(self, config):
+        config.boxed_judge_input = "final_answer"
+        config.format_tolerant_answer_extraction = True
+        server = LibraryJudgeMathResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+        server._verify_answer_with_library_async = AsyncMock(return_value=(0.0, "19"))
+        server._verify_answer_with_judge = AsyncMock(return_value=(0.0, []))
+
+        await server._verify_answer("question", "18", "Intermediate value: 18\nFinal answer: 19")
+
+        server._verify_answer_with_judge.assert_awaited_once_with("question", "18", "19")
+
     def test_library_verifier_returns_promptly_for_pathological_sympy_expression(self) -> None:
         if "fork" not in mp.get_all_start_methods():
             skip("This regression test requires fork to bound a stuck SymPy verifier.")
