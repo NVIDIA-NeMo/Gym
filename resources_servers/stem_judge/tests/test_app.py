@@ -214,6 +214,11 @@ class TestAnswerOptions:
             (r"\boxed{\frac{1}{2}} and a literal \\boxed{7}", "7", r"\frac{1}{2}"),
             (r"\boxed {\{a,b\}}", None, r"\{a,b\}"),
             (r"\boxed{1} then \boxedExtra{2}", "1", "1"),
+            (r"\boxed{1} then \boxed", "1", None),
+            (r"\boxed{A \boxed{B} C}", "B", r"A \boxed{B} C"),
+            (r"\boxed{A \boxed[\big]{B} C}", r"A \boxed[\big]{B} C", r"A \boxed[\big]{B} C"),
+            (r"\boxed{A \boxed{B}} then \boxed{C}", "C", "C"),
+            (r"\boxed{A} then \boxed{B \boxed{C}", "C", None),
         ],
     )
     def test_box_parser(self, text, exact, command):
@@ -744,6 +749,12 @@ def question_bank_config(config):
 
 
 class TestQuestionBankJudging:
+    async def test_judge_receives_last_outer_box(self, question_bank_config: StemJudgeConfig) -> None:
+        reply = '{"verdict":"incorrect","reason_code":"mismatch","evidence":"extra terms"}'
+        server = _server(question_bank_config, reply)
+        await server.verify(_request(_split(r"discard \boxed{1} then \boxed {A \boxed{2} C} end")))
+        assert _judge_prompt(server).endswith("**Student Solution**:\n" + r"A \boxed{2} C")
+
     @mark.parametrize("wording", ["the problem", "the following problem"])
     async def test_strip_only_policy_suffix(self, question_bank_config, wording):
         suffix = f"Solve {wording} step by step. " + r"Put your final answer, and only your final answer, in \boxed{}."
@@ -935,10 +946,10 @@ class TestShippedConfig:
         assert [r.answer_format for r in requests] == [None, "free", "free", None, None]
         assert [r.rubric is not None for r in requests] == [False, False, True, False, False]
 
-    def test_answer_template_is_stem_v11(self) -> None:
-        # Pins the stem_v11 prompt as it was measured offline.
+    def test_shipped_answer_template(self) -> None:
+        # Pin the shared answer prompt, including the revised chemistry rules.
         digest = hashlib.sha256((SERVER_DIR / "prompt_templates" / "stem_v11.txt").read_bytes()).hexdigest()
-        assert digest == "9b9dd45f94b114c0ea03c7a4bf91a41b37f6f62bbcbafea5eac0b99be8598498"  # pragma: allowlist secret
+        assert digest == "7e105713067f2499dda49be30d3a819ab4db1d89df892b80f493fb3de7768238"  # pragma: allowlist secret
 
 
 class TestFinalAnswer:

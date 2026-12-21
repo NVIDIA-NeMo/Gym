@@ -14,8 +14,8 @@
 # limitations under the License.
 """stem_judge resources server.
 
-LLM-as-judge rewards for STEM RL. The answer-row judge prompt, ``stem_v11``, is the
-prompt of Grigor Nalbandyan's ``stem_llm_judge`` server, byte for byte: branch
+LLM-as-judge rewards for STEM RL. The answer-row judge prompt, ``stem_v11``, revises
+the chemistry rules from Grigor Nalbandyan's ``stem_llm_judge`` server on branch
 ``gnalbandyan/stem_llm_judge`` at d002fd98a175865e465699bb434ddcf691bffbb6 in this
 repository (https://github.com/NVIDIA-NeMo/Gym/tree/d002fd98a175865e465699bb434ddcf691bffbb6/resources_servers/stem_llm_judge,
 Apache-2.0). Adapted from that server's ``app.py``: the verdict patterns, the
@@ -308,17 +308,18 @@ def last_boxed(text: str, *, last_command: bool = False) -> Optional[str]:
     ``\boxed{f=\left\{ ... \right.}`` closes at its last brace.
     """
     if last_command:
-        # Select the final unescaped command first. An invalid final argument
-        # belongs to that command and cannot expose an earlier boxed answer.
+        # Only a command outside the current box can supersede it.
         opening = None
-        for match in re.finditer(r"\\\\|\\boxed(?![A-Za-z])", text):
-            if match[0].endswith("boxed"):
+        depth = 0
+        for match in re.finditer(r"\\[\\{}]|\\boxed(?![A-Za-z])\s*|[{}]", text):
+            token = match[0]
+            if token.startswith(r"\boxed") and depth == 0:
                 opening = match.end()
-        if opening is None:
-            return None
-        while opening < len(text) and text[opening].isspace():
-            opening += 1
-        if opening == len(text) or text[opening] != "{":
+            elif token == "{" and (depth or match.start() == opening):
+                depth += 1
+            elif token == "}" and depth:
+                depth -= 1
+        if opening is None or opening == len(text) or text[opening] != "{":
             return None
         content_start = opening + 1
     else:
