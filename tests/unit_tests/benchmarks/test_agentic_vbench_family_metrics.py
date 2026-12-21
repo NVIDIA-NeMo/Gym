@@ -43,6 +43,28 @@ def test_family_means_count_masked_rows_apart_and_average_the_families_equally(t
     assert metrics["equal_family"] == {"mean": pytest.approx((0.5 + 0.5 + 0.25) / 3), "families": 3}
 
 
+def test_full_harbor_names_and_folder_ids_give_the_same_equal_family_score(tmp_path: Path) -> None:
+    sizes = {"assembly": 18, "repair": 18, "sequencing": 28, "repurpose": 36}
+    tasks = {f"{family}-{i}": family for family, size in sizes.items() for i in range(size)}
+    entry = _entry(tmp_path, tasks)
+    index = [{"folder": folder, "task_id": f"agentic-vbench/{folder}"} for folder in tasks]
+    (entry / "taskset-index.json").write_text(json.dumps({"tasks": index}))
+    families = task_families(entry)
+
+    for key in ("folder", "task_id"):
+        rows = [_row(task[key], float(tasks[task["folder"]] == "assembly")) for task in index]
+        assert sum(row["reward"] for row in rows) / len(rows) == 0.18
+        assert family_metrics(rows, families)["equal_family"] == {"mean": 0.25, "families": 4}
+
+
+def test_an_indexed_but_unprepared_task_is_refused(tmp_path: Path) -> None:
+    entry = _entry(tmp_path, {"a1": "assembly"})
+    task = {"folder": "r1", "task_id": "agentic-vbench/r1"}
+    (entry / "taskset-index.json").write_text(json.dumps({"tasks": [task]}))
+    with pytest.raises(ValueError, match="no task_data.json"):
+        family_metrics([_row("agentic-vbench/r1", 1.0)], task_families(entry))
+
+
 def test_rows_of_unprepared_tasks_and_unscored_rewards_are_refused(tmp_path: Path) -> None:
     families = task_families(_entry(tmp_path, {"a1": "assembly"}))
     with pytest.raises(ValueError, match="no task_data.json"):

@@ -17,7 +17,8 @@ licensing: Apache-2.0
 requirements:
   gpu: false
   network: public
-primary_metric: mean/reward
+# The equal-family mean comes from benchmarks.agentic_vbench.family_metrics, outside Gym's aggregate metrics.
+primary_metric: unknown
 data_access: public
 intended_use: evaluation
 source_revision: 410a75fe3dae37de4344fc9e5317da089505330a
