@@ -45,6 +45,24 @@ def _install_strict_claw_eval_stubs(monkeypatch: pytest.MonkeyPatch) -> None:
             self.model_id = model_id
             self.api_key = api_key
             self.base_url = base_url
+            # As upstream ClawEval decides it: every model named "gemini" takes the generateContent route.
+            self._use_gemini = "gemini" in model_id.lower()
+            self.chat_requests: list[dict[str, str]] = []
+
+        def evaluate_visual(
+            self,
+            rubric: str,
+            reference_images_b64: list[str],
+            candidate_images_b64: list[str],
+            context: str = "",
+            **kwargs: Any,
+        ) -> Any:
+            if self._use_gemini:
+                raw = self._call_gemini("system", rubric)
+            else:
+                self.chat_requests.append({"model": self.model_id, "base_url": self.base_url})
+                raw = '{"score": 0.75}'
+            return JudgeResult(score=json.loads(raw)["score"])
 
     class TextBlock(BaseModel):
         type: str
@@ -477,8 +495,7 @@ def test_nvidia_gemini_judge_transport(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ValueError, match="neither candidates nor a block reason"):
         judge._call_gemini("sys", "user")
 
-    # Verify _use_gemini is forced True and max_tokens is accepted & propagated.
-    assert judge._use_gemini is True
+    # A caller that asks for the generateContent route by name still gets max_tokens accepted and propagated.
     captured_bodies: list[dict] = []
 
     def _capture_post(url, *, json=None, headers=None, timeout=None):
@@ -488,6 +505,80 @@ def test_nvidia_gemini_judge_transport(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(jt.httpx, "post", _capture_post)
     assert judge._call_gemini("sys", "user", json_mode=False, max_tokens=2048) == '{"score": 1.0}'
     assert captured_bodies[-1]["generationConfig"]["maxOutputTokens"] == 2048
+
+
+@pytest.mark.parametrize("base_url", ["https://inference-api.nvidia.com/v1", "https://inference-api.nvidia.com"])
+def test_a_hub_gemini_judge_scores_through_chat_completions_not_generate_content(
+    monkeypatch: pytest.MonkeyPatch, base_url: str
+) -> None:
+    """Seen in a training run: no doc or web rollout could pass. Inference Hub refuses the ``generateContent`` route
+    (403), the judge was forced onto it, every scored request was retried until the judge gave up, and the
+    grader scored the judged part 0 with no error. A scored request must take the chat completions route, with
+    the full model ID, whatever route the LLMJudge at hand would pick for a model named "gemini"."""
+    _, jt = _import_verifier(monkeypatch)
+
+    def refused(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("the generateContent route is refused by Inference Hub")
+
+    monkeypatch.setattr(jt.httpx, "post", refused)
+    judge = jt.create_judge(model_id="gcp/google/gemini-3-flash-preview", api_key="test-token", base_url=base_url)
+
+    result = judge.evaluate_visual("rubric", [], ["candidate"])
+
+    assert result.score == 0.75
+    assert judge.chat_requests == [
+        {"model": "gcp/google/gemini-3-flash-preview", "base_url": "https://inference-api.nvidia.com/v1"}
+    ]
+
+
+def test_grade_meta_counts_judge_requests_and_those_left_unanswered(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A judge that gives up returns None and the grader scores that part 0, with no error and no mask. The counts
+    in ``grade_meta.json`` are then the only sign: here two scored requests, one of them without a result. The
+    reward record itself is unchanged, and the grader receives exactly what the judge returned."""
+    jc, _ = _import_verifier(monkeypatch)
+
+    class Judge:
+        def __init__(self) -> None:
+            self.answers = [jc.JudgeResult(score=1.0), None]
+
+        def evaluate_visual(self, rubric: str, reference_images_b64: list[str], candidate_images_b64: list[str]):
+            return self.answers.pop(0)
+
+    received: list[Any] = []
+
+    class Grader:
+        def grade(self, messages, dispatches, task, judge=None):
+            received.extend(judge.evaluate_visual("rubric", [], ["chart"]) for _ in range(2))
+            return types.SimpleNamespace(completion=0.5, robustness=1.0, safety=1.0)
+
+    logs = _prepare_judged_main(jc, monkeypatch, tmp_path, lambda **kwargs: Judge())
+    task = types.SimpleNamespace(
+        task_id="T1",
+        environment=types.SimpleNamespace(env_snapshot_timeout=30.0),
+        sandbox_grader_files=[],
+        env_snapshot_commands=[],
+        env_snapshot_files=[],
+        local_grader_files=[],
+    )
+    monkeypatch.setattr(jc.TaskDefinition, "from_yaml", classmethod(lambda cls, path: task))
+    monkeypatch.setattr(jc, "_load_staged_grader", lambda task_id, tests: Grader())
+    monkeypatch.setattr(jc, "WORKSPACE", tmp_path / "workspace")
+    monkeypatch.setattr(jc, "TESTS", tmp_path / "tests")
+    monkeypatch.setattr(jc, "TRUSTED_FIXTURES", tmp_path / "tests" / "_trusted_fixtures")
+    (tmp_path / "workspace").mkdir()
+    traj = tmp_path / "trajectory.json"
+    traj.write_text(json.dumps({"session_id": "s1", "steps": []}), encoding="utf-8")
+    monkeypatch.setattr(jc, "TRAJECTORY_PATH", traj)
+
+    jc.main()
+
+    assert [None if item is None else item.score for item in received] == [1.0, None]
+    reward = json.loads((logs / "reward.json").read_text(encoding="utf-8"))
+    assert reward["completion"] == 0.5 and "judge_requests" not in reward
+    meta = json.loads((logs / jc.GRADE_META_NAME).read_text(encoding="utf-8"))
+    assert meta["judge_requests"] == 2 and meta["judge_unanswered"] == 1
 
 
 def test_strip_escaping_symlinks_blocks_snapshot_command_read_of_tests(

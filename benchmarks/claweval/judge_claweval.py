@@ -60,6 +60,11 @@ JUDGE_MODE_ENV = "CLAW_EVAL_JUDGE_MODE"
 JUDGE_MODE_NONE = "none"
 JUDGE_MODE_ZERO = "zero"
 JUDGE_ZEROED_KEY = "judge_zeroed"
+# The scored requests a configured judge received (`evaluate`, `evaluate_visual`) and how many of them got no
+# result. A judge that gives up returns None and the grader scores that part 0 with no error, so a judge that
+# never answers is visible only here. Numbers only, in `grade_meta.json`.
+JUDGE_REQUESTS_KEY = "judge_requests"
+JUDGE_UNANSWERED_KEY = "judge_unanswered"
 SNAPSHOT_EXIT_CODES_KEY = "snapshot_exit_codes"
 # `CLAW_EVAL_SNAPSHOT_USER` sets who runs a task's snapshot commands. Unset, empty or `verifier`: the verifier's
 # own user, and no file mode or owner is changed for them. `nobody`: when the verifier is root, the unprivileged
@@ -895,6 +900,36 @@ def _configured_judge() -> object | None:
     )
 
 
+def _count_judge_requests(judge: object) -> dict[str, int]:
+    """Count the scored requests ``judge`` receives from now on and those that end with no result.
+
+    A request has no result when it returns None or raises. The judge is otherwise unchanged: the grader gets
+    what the judge returned or raised.
+    """
+    counts = {JUDGE_REQUESTS_KEY: 0, JUDGE_UNANSWERED_KEY: 0}
+    for name in ("evaluate", "evaluate_visual"):
+        method = getattr(judge, name, None)
+        if not callable(method):
+            continue
+
+        def counted(*args: object, _method: object = method, **kwargs: object) -> object:
+            counts[JUDGE_REQUESTS_KEY] += 1
+            try:
+                result = _method(*args, **kwargs)
+            except BaseException:
+                counts[JUDGE_UNANSWERED_KEY] += 1
+                raise
+            if result is None:
+                counts[JUDGE_UNANSWERED_KEY] += 1
+            return result
+
+        try:
+            setattr(judge, name, counted)
+        except (AttributeError, TypeError):
+            continue
+    return counts
+
+
 def main(*, restore_output: bool = True) -> None:
     with _foreign_output_discarded(restore=restore_output):
         _grade()
@@ -910,6 +945,7 @@ def _grade() -> None:
         # Load the verifier-owned grader and judge before any snapshot command runs.
         grader = _load_staged_grader(task.task_id, TESTS)
         judge = _configured_judge()
+        judge_counts = _count_judge_requests(judge) if judge is not None and not isinstance(judge, ZeroJudge) else None
         # Restore trusted source fixtures (when staged for separate verification) before clearing or staging grader files.
         staged_files: list[str] = []
         try:
@@ -962,6 +998,8 @@ def _grade() -> None:
         }
         if isinstance(judge, ZeroJudge):
             record[JUDGE_ZEROED_KEY] = judge.zeroed
+        if judge_counts is not None:
+            trace_meta.update(judge_counts)
         _write_reward_record(record, meta={"task_id": task.task_id, **trace_meta})
     except SystemExit as stop:
         if stop.code is None or isinstance(stop.code, int):
