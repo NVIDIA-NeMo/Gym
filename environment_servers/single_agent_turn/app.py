@@ -521,7 +521,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         model_config = next(iter(bindings.values())) if isinstance(bindings, Mapping) and len(bindings) == 1 else None
         if not isinstance(model_config, Mapping):
             raise self._attempt_sandbox_refusal("verifier_sandbox requires a configured model server")
-        for key in ("extra_body", "request_overrides", "sampling_overrides"):
+        for key in ("extra_body", "request_overrides", "sampling_overrides", "sampling_overrides_without_tools"):
             overrides = model_config.get(key)
             if overrides is not None and not _model_only_overrides(overrides):
                 raise self._attempt_sandbox_refusal(f"verifier_sandbox requires model-only {model_name}.{key}")

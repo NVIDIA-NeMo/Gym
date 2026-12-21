@@ -1040,6 +1040,18 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     # Unset means no pin.
     # A null value for a parameter removes it from the request, so the engine applies its own default.
     sampling_overrides: Optional[Dict[str, Any]] = None
+    # The pins of a request that carries no tools, used for it in place of ``sampling_overrides``.
+    # An agent harness makes side calls of its own without tools, such as the summary of a conversation it is
+    # about to compact, with an output-token limit and a reasoning effort it chose for that call. Pins sized for
+    # the agent's turns (a large output-token limit, a high reasoning effort) can make such a call run far longer
+    # than the harness waits for it.
+    #
+    # Set, a request without tools gets these pins and none of ``sampling_overrides``, so a parameter that is
+    # left out here keeps the request's own value. Repeat here every pin of ``sampling_overrides`` such a call
+    # should still get. Values follow the rules of ``sampling_overrides``, null included.
+    #
+    # Unset, every request gets ``sampling_overrides``.
+    sampling_overrides_without_tools: dict[str, Any] | None = None
 
     # Corresponds to the extra_body of OpenAI Client.
     extra_body: Optional[Dict[str, Any]] = None
@@ -1189,6 +1201,7 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             or not self.uses_interleaved_reasoning
             or self.preserve_reasoning_in_assistant_content
             or "messages" in (self.sampling_overrides or {})
+            or "messages" in (self.sampling_overrides_without_tools or {})
         ):
             raise ValueError(
                 "match_chat_tool_reasoning requires Chat Completions with interleaved reasoning parsing "
@@ -1588,11 +1601,20 @@ class VLLMModel(SimpleResponsesAPIModel):
         return await super().responses_dispatch(request, body)
 
     def _sampling_pins(self) -> List[str]:
-        """The ``sampling_overrides`` fields that change how the engine samples."""
-        return sorted(set(self.config.sampling_overrides or {}) - _REPORTING_ONLY_SAMPLING_OVERRIDES)
+        """The fields of ``sampling_overrides`` and ``sampling_overrides_without_tools`` that change how the engine
+        samples."""
+        pinned = set(self.config.sampling_overrides or {}) | set(self.config.sampling_overrides_without_tools or {})
+        return sorted(pinned - _REPORTING_ONLY_SAMPLING_OVERRIDES)
+
+    def _sampling_overrides_for(self, *, has_tools: bool) -> dict[str, Any] | None:
+        """The pins of one request: ``sampling_overrides_without_tools`` when it is set and the request carries no
+        tools, ``sampling_overrides`` otherwise."""
+        if not has_tools and self.config.sampling_overrides_without_tools is not None:
+            return self.config.sampling_overrides_without_tools
+        return self.config.sampling_overrides
 
     def _post_init(self) -> None:
-        if self.config.sampling_overrides:
+        if self.config.sampling_overrides or self.config.sampling_overrides_without_tools:
             sampling_config = model_call_sampling_config(getattr(self.server_client, "global_config_dict", None))
             pins = self._sampling_pins()
             if pins and sampling_config is not None and self.config.name in sampling_config.required_model_servers:
@@ -1600,6 +1622,7 @@ class VLLMModel(SimpleResponsesAPIModel):
                     f"Model Server {self.config.name!r} serves an agent that the training framework trains, so it "
                     f"cannot set sampling_overrides {pins}: that agent samples with the framework's values."
                 )
+        if self.config.sampling_overrides:
             LOG.info(
                 "`%s` pins sampling on every request to the engine: %s",
                 self.config.name,
@@ -1607,6 +1630,15 @@ class VLLMModel(SimpleResponsesAPIModel):
             )
             warn_on_mismatched_limit_pins(
                 server_name=self.config.name, sampling_overrides=self.config.sampling_overrides
+            )
+        if self.config.sampling_overrides_without_tools is not None:
+            LOG.info(
+                "`%s` pins sampling on a request without tools to these values instead: %s",
+                self.config.name,
+                self.config.sampling_overrides_without_tools,
+            )
+            warn_on_mismatched_limit_pins(
+                server_name=self.config.name, sampling_overrides=self.config.sampling_overrides_without_tools
             )
 
         self._clients = [
@@ -1662,7 +1694,11 @@ class VLLMModel(SimpleResponsesAPIModel):
         capture_config = token_capture_config(global_config) if global_config is not None else None
         self._external_capture_handler = None
         if capture_config is not None and capture_config.token_id_capture.external_staging:
-            overrides = (self.config.extra_body or {}) | (self.config.sampling_overrides or {})
+            overrides = (
+                (self.config.extra_body or {})
+                | (self.config.sampling_overrides_without_tools or {})
+                | (self.config.sampling_overrides or {})
+            )
             if capture_config.token_id_capture.parent_resolution == "source_history":
                 if self.config.continue_final_assistant_message:
                     raise ValueError("Framework context requires continue_final_assistant_message=false")
@@ -1772,9 +1808,17 @@ class VLLMModel(SimpleResponsesAPIModel):
         return response
 
     def _apply_sampling_overrides(
-        self, body_dict: Dict[str, Any], *, api: Literal["chat", "completions", "responses"]
+        self,
+        body_dict: Dict[str, Any],
+        *,
+        api: Literal["chat", "completions", "responses"],
+        has_tools: bool | None = None,
     ) -> Dict[str, Any]:
-        """Force ``config.sampling_overrides`` onto an outbound body, in place.
+        """Force the request's pins onto an outbound body, in place: ``config.sampling_overrides``, or
+        ``config.sampling_overrides_without_tools`` for a request that carries no tools when that is set.
+
+        ``has_tools`` says whether the request carries tools; left out, the body's own ``tools`` decide. A caller
+        whose body no longer holds them (``/v1/completions``, where they are rendered into the prompt) passes it.
 
         Applied last at every site that builds a request for the engine, so the pinned values win
         over both what the client sent and anything ``extra_body`` merged in, and are present when
@@ -1783,7 +1827,10 @@ class VLLMModel(SimpleResponsesAPIModel):
         sampling is pinned. ``apply_sampling_overrides`` says how a null pin and a pinned output-token
         limit are sent.
         """
-        if not self.config.sampling_overrides:
+        if has_tools is None:
+            has_tools = bool(body_dict.get("tools"))
+        sampling_overrides = self._sampling_overrides_for(has_tools=has_tools)
+        if not sampling_overrides:
             return body_dict
         pins = self._sampling_pins()
         if pins and current_model_sampling_segment() not in (None, MODEL_SAMPLING_NULL):
@@ -1795,7 +1842,7 @@ class VLLMModel(SimpleResponsesAPIModel):
                 "from this Model Server's sampling_overrides, and give an untrained agent that needs a pin a "
                 "Model Server of its own.",
             )
-        return apply_sampling_overrides(body_dict, sampling_overrides=self.config.sampling_overrides, api=api)
+        return apply_sampling_overrides(body_dict, sampling_overrides=sampling_overrides, api=api)
 
     async def _responses_native(
         self, request: Request, body: NeMoGymResponseCreateParamsNonStreaming
@@ -3153,7 +3200,7 @@ class VLLMModel(SimpleResponsesAPIModel):
         # chat_completions() branches here before preprocessing, so the pin has to be applied again.
         # vLLM accepts the same sampling field names on /v1/completions, and the body is forwarded as raw JSON,
         # so params without a first-class OpenAI completion field (top_k, min_p) pass through.
-        return self._apply_sampling_overrides(out, api="completions")
+        return self._apply_sampling_overrides(out, api="completions", has_tools=bool(chat_body_dict.get("tools")))
 
     def _completion_dict_to_chat_completion(self, completion_dict: Dict[str, Any]) -> NeMoGymChatCompletion:
         """Wrap a /v1/completions response as a NeMoGymChatCompletion.

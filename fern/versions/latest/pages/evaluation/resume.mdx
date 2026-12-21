@@ -229,7 +229,8 @@ configuration at resume differs from the saved one, Gym compares the two setting
 - **Semantic settings** change what is measured, and a difference refuses the resume, naming each setting. These are
   the dataset, split and task limits, task data, repeats, the agent and the policy model and its served window,
   sampling (temperature, top-p/top-k/min-p, penalties, output tokens, seed, `responses_create_params`,
-  `sampling_overrides`, `extra_body`, `chat_template_kwargs`), and judge, grader, verifier, reward, rubric,
+  `sampling_overrides`, `sampling_overrides_without_tools`, `extra_body`, `chat_template_kwargs`), and judge,
+  grader, verifier, reward, rubric,
   reference-answer and prompt settings.
 - **Operational settings** are everything else, for example timeouts, retries, transport versions, ports,
   concurrency, health limits, paths and tracking flags. The resume proceeds, Gym prints a warning that names the

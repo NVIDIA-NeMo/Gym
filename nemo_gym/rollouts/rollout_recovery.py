@@ -1218,6 +1218,7 @@ _SEMANTIC_KEYS = frozenset(
         "max_new_tokens",
         "seed",
         "sampling_overrides",
+        "sampling_overrides_without_tools",
         "extra_body",
         "chat_template_kwargs",
     }
