@@ -13,14 +13,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import json
 import os
 import shlex
 import shutil
 import socket
+import threading
+from collections.abc import Coroutine
 from pathlib import Path
+from types import ModuleType
 from typing import Any, Callable
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import anyio
 import pytest
@@ -795,6 +799,25 @@ async def test_upload_fast_path(fake_binary: str, monkeypatch: pytest.MonkeyPatc
     assert rec.calls == []  # fast path never shells out
 
 
+@pytest.mark.parametrize("name", ["\U0001f680" * 60, "a" * 255], ids=["utf8-240-bytes", "ascii-255-bytes"])
+async def test_upload_accepts_long_basenames(
+    fake_binary: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, name: str
+) -> None:
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    provider, _rec = _make_provider(monkeypatch, lambda argv: (0, "", ""))
+    src = tmp_path / "src"
+    src.write_bytes(b"\x00payload\xff")
+
+    with patch.object(os, "replace", wraps=os.replace) as replace:
+        await provider.upload_file(_make_handle(staging), src, f"/sandbox/{name}")
+
+    # Some filesystems accept more than 255 bytes for a Unicode basename.
+    assert len(os.fsencode(replace.call_args.args[0])) <= 255
+    assert (staging / name).read_bytes() == b"\x00payload\xff"
+    assert list(staging.iterdir()) == [staging / name]
+
+
 async def test_upload_copies_a_large_file_in_chunks_to_a_new_nested_path(
     fake_binary: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1035,10 +1058,77 @@ async def test_upload_fallback_stages_a_regular_file_for_the_copy(
     assert list(staging.iterdir()) == []  # temp staging file cleaned up
 
 
+async def _cancel_upload_during(upload: Coroutine[None, None, None], module: ModuleType, operation: str) -> None:
+    loop = asyncio.get_running_loop()
+    blocked = asyncio.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    original = getattr(module, operation)
+
+    def pause_worker(*args: object, **kwargs: object) -> None:
+        loop.call_soon_threadsafe(blocked.set)
+        assert release.wait(timeout=5)
+        original(*args, **kwargs)
+        finished.set()
+
+    with patch.object(module, operation, pause_worker):
+        task = asyncio.create_task(upload)
+        try:
+            await asyncio.wait_for(blocked.wait(), timeout=5)
+            # A second cancellation during the join must also wait for the worker.
+            for _ in range(2):
+                task.cancel()
+                await asyncio.sleep(0)  # Let the upload handle the cancellation while the worker is blocked.
+                assert not task.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert finished.is_set()
+
+
+async def test_cancelled_upload_cannot_overwrite_a_retry(
+    fake_binary: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    provider, _rec = _make_provider(monkeypatch, lambda argv: (0, "", ""))
+    handle = _make_handle(staging)
+    dest = staging / "dest"
+    dest.write_bytes(b"original")
+    src = tmp_path / "src"
+    src.write_bytes(b"cancelled")
+
+    await _cancel_upload_during(provider.upload_file(handle, src, "/sandbox/dest"), shutil, "copyfileobj")
+
+    assert dest.read_bytes() == b"original"
+    assert list(staging.iterdir()) == [dest]
+    retry = tmp_path / "retry"
+    retry.write_bytes(b"retry")
+    await provider.upload_file(handle, retry, "/sandbox/dest")
+    assert dest.read_bytes() == b"retry"
+
+
+async def test_cancelled_upload_fallback_removes_the_file_published_during_cancellation(
+    fake_binary: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    provider, rec = _make_provider(monkeypatch, lambda argv: (0, "", ""))
+    src = tmp_path / "src"
+    src.write_bytes(b"payload")
+
+    # Once the rename is in progress, cancellation cannot prevent the staging file from appearing.
+    upload = provider.upload_file(_make_handle(staging), src, "/etc/app.conf")
+    await _cancel_upload_during(upload, os, "replace")
+
+    assert list(staging.iterdir()) == []
+    assert rec.calls == []
+
+
 async def test_upload_does_not_block_the_event_loop(
     fake_binary: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    import threading
     import time
 
     staging = tmp_path / "staging"

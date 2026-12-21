@@ -28,11 +28,14 @@ import signal
 import socket
 import stat
 import tempfile
+import threading
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar
+
+import anyio
 
 from nemo_gym.sandbox.providers.base import (
     SandboxCapabilities,
@@ -327,7 +330,32 @@ def _private_env_file(staging_dir: Path, content: bytes) -> Iterator[Path | None
             path.unlink(missing_ok=True)
 
 
-def _write_staged_file(staging_dir: Path, relative_path: str, source_path: Path, target_path: str) -> None:
+async def _stage_upload(staging_dir: Path, relative_path: str, source_path: Path, target_path: str) -> None:
+    """Wait for the writer to stop before a retry or fallback cleanup can touch its destination."""
+    cancelled = threading.Event()
+    worker = asyncio.get_running_loop().run_in_executor(
+        None, _write_staged_file, staging_dir, relative_path, source_path, target_path, cancelled
+    )
+    try:
+        await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        cancelled.set()
+        # The rename may already be in progress. Even repeated cancellation must wait for it.
+        with anyio.CancelScope(shield=True):
+            while not worker.done():
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.wait({worker})
+        worker.exception()  # Retrieve any concurrent write failure without masking cancellation.
+        raise
+
+
+def _write_staged_file(
+    staging_dir: Path,
+    relative_path: str,
+    source_path: Path,
+    target_path: str,
+    cancelled: threading.Event | None = None,
+) -> None:
     """Copy the host file ``source_path`` to ``relative_path`` under the staging dir. Blocking: run in a thread.
 
     Code inside the sandbox can write anything into the staging dir, so nothing in it is trusted. The path is
@@ -371,7 +399,7 @@ def _write_staged_file(staging_dir: Path, relative_path: str, source_path: Path,
                 if stat.S_ISREG(existing.st_mode):
                     mode = stat.S_IMODE(existing.st_mode) & 0o777
 
-            temp_name = f".{name[:64]}.{uuid.uuid4().hex}.upload"
+            temp_name = f".upload-{uuid.uuid4().hex}"
             temp_fd = os.open(
                 temp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o666, dir_fd=fd
             )
@@ -380,6 +408,8 @@ def _write_staged_file(staging_dir: Path, relative_path: str, source_path: Path,
                     shutil.copyfileobj(source, target, STAGED_WRITE_CHUNK_BYTES)
                     if mode is not None:
                         os.fchmod(target.fileno(), mode)
+                if cancelled is not None and cancelled.is_set():
+                    raise asyncio.CancelledError
                 try:
                     os.replace(temp_name, name, src_dir_fd=fd, dst_dir_fd=fd)
                 except IsADirectoryError as e:
@@ -838,22 +868,21 @@ class ApptainerProvider:
         of the shared folder. Fallback (arbitrary path): stage into the shared
         folder, then cp inside the container.
 
-        Both paths write the shared folder, which the sandbox can also write,
-        through ``_write_staged_file``: no symbolic link is followed, and the
-        copy runs in a worker thread. A target that would leave the shared
-        folder, or that is a directory, raises ``RuntimeError``.
+        Writes within the shared folder reject directory targets and replace
+        files atomically without following symbolic links. Outside the mount,
+        the final copy uses the container's ``cp`` semantics.
         """
         inst = handle.raw
 
         rel = _path_under_mount(inst.mount_point, target_path)
         if rel is not None:
-            await asyncio.to_thread(_write_staged_file, inst.staging_dir, rel, source_path, target_path)
+            await _stage_upload(inst.staging_dir, rel, source_path, target_path)
             return
 
         tmp_name = uuid.uuid4().hex
         host_tmp = inst.staging_dir / tmp_name
-        await asyncio.to_thread(_write_staged_file, inst.staging_dir, tmp_name, source_path, target_path)
         try:
+            await _stage_upload(inst.staging_dir, tmp_name, source_path, target_path)
             container_tmp = f"{inst.mount_point.rstrip('/')}/{tmp_name}"
             parent = posixpath.dirname(target_path)
             script = f"mkdir -p {shlex.quote(parent)} && cp {shlex.quote(container_tmp)} {shlex.quote(target_path)}"

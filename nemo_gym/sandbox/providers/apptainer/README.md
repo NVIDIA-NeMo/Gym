@@ -198,12 +198,15 @@ channel:
 - **Fallback** — for arbitrary in-container paths, the provider stages the bytes in the
   shared folder and runs an in-container `cp` (as root) to move them to/from the target.
 
-Code inside the sandbox can write to the shared folder, so an upload does not trust what
-it finds there. It never follows a symbolic link below the mount: a symlinked directory
-in the target path raises `RuntimeError`, and a symlink or FIFO at the target name is
-replaced by the uploaded file. A target that is an existing directory also raises
-`RuntimeError`. The upload is written to a temporary name and renamed into place, in a
-worker thread and in chunks, so a command in the sandbox never sees a half-written file.
+For both direct uploads and fallback staging, the provider writes to the shared folder
+without following symbolic links below the mount. A symlinked parent or an existing
+directory at the destination raises `RuntimeError`. A worker thread copies the data in
+chunks to a temporary file, then atomically renames it into place, replacing any symlink
+or FIFO at that name.
+
+These guarantees apply only to the write in the shared folder. For destinations outside
+the mount, the final in-container `cp` can copy into an existing directory or follow a
+destination symlink. It does not guarantee atomic replacement.
 
 ### Running as a specific user
 
