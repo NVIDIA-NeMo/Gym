@@ -60,6 +60,7 @@ JUDGE_MODE_ENV = "CLAW_EVAL_JUDGE_MODE"
 JUDGE_MODE_NONE = "none"
 JUDGE_MODE_ZERO = "zero"
 JUDGE_ZEROED_KEY = "judge_zeroed"
+SNAPSHOT_EXIT_CODES_KEY = "snapshot_exit_codes"
 
 sys.path.insert(0, str(TESTS))
 
@@ -261,9 +262,94 @@ def _chown_workspace_for_snapshot(workspace: Path, uid: int, gid: int) -> None:
                 continue
 
 
+def _open_tests_for_snapshot(tests: Path) -> list[tuple[Path, int]]:
+    """Let the unprivileged snapshot user read ``tests`` and never write it; returns the modes to put back.
+
+    A task's checker is written for the evaluation sandbox, where it may look for its contract and reference
+    files under ``/tests`` before it falls back to the copies staged in the workspace
+    (``Path("/tests/.grade_contract.json").is_file()``). A ``/tests`` the snapshot user cannot search turns that
+    question into ``PermissionError``: the checker dies before it inspects anything and the grader scores a
+    completion of 0 for work that was done. A staged tree also carries whatever modes the staging host's umask
+    gave it. So every folder becomes searchable and listable and every regular file readable by others, and no
+    entry stays writable by them. Symbolic links are left alone.
+    """
+    saved: list[tuple[Path, int]] = []
+    count = 0
+    for dirpath, dirnames, filenames in os.walk(tests, followlinks=False):
+        folder = Path(dirpath)
+        for entry in (folder, *(folder / name for name in filenames)):
+            count += 1
+            if count > MAX_USAGE_WALK_ENTRIES:
+                return saved
+            try:
+                st = entry.lstat()
+            except OSError:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                opened = 0o005
+            elif stat.S_ISREG(st.st_mode):
+                opened = 0o004
+            else:
+                continue
+            mode = stat.S_IMODE(st.st_mode)
+            wanted = (mode | opened) & ~0o002
+            if wanted == mode:
+                continue
+            try:
+                os.chmod(entry, wanted)
+            except OSError:
+                continue
+            saved.append((entry, mode))
+    return saved
+
+
+# What the snapshot user must be able to do before a task's commands run as it: read the staged task files and
+# create a file in the workspace (a checker writes its report there). Run with ``python -I -c``.
+_SNAPSHOT_USER_PROBE = """\
+import os, sys, tempfile
+tests, workspace = sys.argv[1:3]
+os.listdir(tests)
+with open(os.path.join(tests, "task.yaml"), "rb") as handle:
+    handle.read(1)
+fd, name = tempfile.mkstemp(prefix=".snapshot-probe-", dir=workspace)
+os.close(fd)
+os.unlink(name)
+"""
+SNAPSHOT_USER_MASK_CODE = "snapshot_user_unusable"
+
+
+def _snapshot_user_probe(identity: tuple[int, int], workspace: Path) -> int | None:
+    """Run :data:`_SNAPSHOT_USER_PROBE` as ``identity``: its exit status, or None when it could not be run."""
+    env = _scrubbed_snapshot_env()
+    env["HOME"] = "/tmp"
+    try:
+        done = subprocess.run(
+            [sys.executable, "-I", "-c", _SNAPSHOT_USER_PROBE, str(TESTS), str(workspace)],
+            cwd="/",
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=60,
+            user=identity[0],
+            group=identity[1],
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.returncode
+
+
 @contextmanager
-def _isolated_snapshot_context(workspace: Path) -> Iterator[tuple[int, int] | None]:
-    """Lock ``TESTS`` and ``VERIFIER_LOGS`` to root-only while running unprivileged snapshot commands."""
+def _isolated_snapshot_context(workspace: Path, *, probe: bool = False) -> Iterator[tuple[int, int] | None]:
+    """Run snapshot commands as an unprivileged user that can read ``TESTS`` and cannot write it or reach
+    ``VERIFIER_LOGS``.
+
+    The reward files and the judge stay out of reach of whatever a checker executes from the agent's output:
+    ``VERIFIER_LOGS`` is root-only for the time of the commands and ``TESTS`` is not writable. ``TESTS`` stays
+    readable, because the checkers read it (:func:`_open_tests_for_snapshot`). With ``probe``, the snapshot user
+    is first asked to do what a checker needs (:data:`_SNAPSHOT_USER_PROBE`); when it cannot, the sample is
+    masked as :data:`SNAPSHOT_USER_MASK_CODE` instead of being graded on commands that could only fail.
+    """
     identity = _snapshot_unprivileged_identity()
     if identity is None:
         yield None
@@ -271,18 +357,31 @@ def _isolated_snapshot_context(workspace: Path) -> Iterator[tuple[int, int] | No
     saved_modes: list[tuple[Path, int]] = []
     try:
         VERIFIER_LOGS.mkdir(parents=True, exist_ok=True)
-        for protected in (TESTS, VERIFIER_LOGS):
-            if protected.exists():
-                saved_modes.append((protected, stat.S_IMODE(protected.stat().st_mode)))
-                os.chmod(protected, 0o700)
+        if VERIFIER_LOGS.exists():
+            saved_modes.append((VERIFIER_LOGS, stat.S_IMODE(VERIFIER_LOGS.stat().st_mode)))
+            os.chmod(VERIFIER_LOGS, 0o700)
+        if TESTS.is_dir():
+            saved_modes.extend(_open_tests_for_snapshot(TESTS))
         _chown_workspace_for_snapshot(workspace, identity[0], identity[1])
+        if probe:
+            status = _snapshot_user_probe(identity, workspace)
+            if status != 0:
+                raise SnapshotUserUnusable(status)
         yield identity
     finally:
-        for protected, mode in saved_modes:
+        for protected, mode in reversed(saved_modes):
             try:
                 os.chmod(protected, mode)
             except OSError:
                 pass
+
+
+class SnapshotUserUnusable(RuntimeError):
+    """The unprivileged snapshot user cannot read the task files or write the workspace: masks the sample."""
+
+    def __init__(self, status: int | None) -> None:
+        super().__init__("the snapshot user cannot run a task's commands")
+        self.status = status
 
 
 def _restore_trusted_fixtures(source_root: Path = TRUSTED_FIXTURES, workspace: Path = WORKSPACE) -> list[str]:
@@ -353,7 +452,7 @@ def collect_snapshot(task: TaskDefinition) -> dict:
     snapshot: dict = {}
     timeout = task.environment.env_snapshot_timeout
     _strip_escaping_symlinks(WORKSPACE)
-    with _isolated_snapshot_context(WORKSPACE) as identity:
+    with _isolated_snapshot_context(WORKSPACE, probe=bool(task.env_snapshot_commands)) as identity:
         for command in task.env_snapshot_commands:
             snapshot[f"cmd:{command}"] = _run_snapshot_command(
                 command, cwd=WORKSPACE, timeout=timeout, identity=identity
@@ -819,6 +918,12 @@ def _grade() -> None:
         }
         accepted = inspect.signature(grader.grade).parameters
         trace_meta: dict[str, object] = {}
+        if task.env_snapshot_commands:
+            # How each of the task's commands ended, in order: numbers only. A checker that died (a non-zero
+            # status) is then visible beside the score it led to.
+            trace_meta[SNAPSHOT_EXIT_CODES_KEY] = [
+                snapshot.get(f"cmd:{command}", {}).get("exit_code") for command in task.env_snapshot_commands
+            ]
         messages, dispatches = load_grade_trace(TRAJECTORY_PATH, trace_meta=trace_meta)
         scores = grader.grade(
             messages, dispatches, task, **{key: value for key, value in kwargs.items() if key in accepted}
@@ -841,6 +946,8 @@ def _grade() -> None:
             raise
         # The interpreter prints a non-integer exit code on its way out. Keep the status it implies, drop the text.
         raise SystemExit(1) from None
+    except SnapshotUserUnusable as error:
+        _finish_masked(task_id, SNAPSHOT_USER_MASK_CODE, {"probe_exit": error.status})
     except Exception as error:
         code = grading_mask_code(error)
         if code is not None:

@@ -8,6 +8,7 @@ import errno
 import importlib
 import json
 import os
+import stat
 import subprocess
 import sys
 import types
@@ -519,6 +520,194 @@ def test_strip_escaping_symlinks_blocks_snapshot_command_read_of_tests(
     assert (ws / "intra_link.txt").is_symlink()
     assert "secret_alias" not in snap["cmd:cat output.md"]["stdout"]
     assert snap["cmd:cat output.md"]["exit_code"] != 0
+
+
+# What every doc and web task's checker does first (`.grade_artifacts.py`, `main`): look for the contract under the
+# tests folder, read it, write its report into the workspace. It also reports the modes it found, for the test.
+_CHECKER = """\
+import json, os, stat, sys
+from pathlib import Path
+
+tests, logs, workspace = (Path(arg) for arg in sys.argv[1:4])
+contract_path = workspace / ".grade_contract.json"
+ro_contract = tests / ".grade_contract.json"
+if ro_contract.is_file():
+    contract_path = ro_contract
+contract = json.loads(contract_path.read_text(encoding="utf-8"))
+reference = (tests / "grader_reference" / "gt.csv").read_text(encoding="utf-8")
+
+
+def mode(path):
+    return stat.S_IMODE(os.lstat(path).st_mode)
+
+
+def writable(folder):
+    try:
+        (folder / ".planted").write_text("x")
+    except OSError:
+        return False
+    return True
+
+
+report = {
+    "valid": contract["outputs"] == ["out.csv"] and reference == "a,b\\n",
+    "contract_from": str(contract_path),
+    "modes": {name: mode(tests / name) for name in (".", ".grade_contract.json", "grader_reference")},
+    "logs_mode": mode(logs),
+    "uid": os.geteuid(),
+}
+if os.environ.get("PROBE_WRITES"):
+    report["tests_writable"] = writable(tests)
+    report["logs_writable"] = writable(logs)
+(workspace / ".grade_report.json").write_text(json.dumps(report), encoding="utf-8")
+"""
+
+
+def _checker_task(jc: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Any, Path, Path, Path]:
+    """A staged doc task as a host with a private umask leaves it: nothing under ``tests`` is open to others."""
+    ws, tests, logs = tmp_path / "workspace", tmp_path / "tests", tmp_path / "logs"
+    for folder in (ws, tests / "grader_reference", logs):
+        folder.mkdir(parents=True)
+    (tests / "task.yaml").write_text("task_id: T1\n", encoding="utf-8")
+    (tests / ".grade_contract.json").write_text('{"outputs": ["out.csv"]}', encoding="utf-8")
+    (tests / "grader_reference" / "gt.csv").write_text("a,b\n", encoding="utf-8")
+    (tests / "checker.py").write_text(_CHECKER, encoding="utf-8")
+    for path in (tests / "task.yaml", tests / ".grade_contract.json", tests / "grader_reference" / "gt.csv"):
+        path.chmod(0o600)
+    (tests / "grader_reference").chmod(0o700)
+    tests.chmod(0o700)
+    monkeypatch.setattr(jc, "WORKSPACE", ws)
+    monkeypatch.setattr(jc, "TESTS", tests)
+    monkeypatch.setattr(jc, "VERIFIER_LOGS", logs)
+    task = types.SimpleNamespace(
+        task_id="T1",
+        environment=types.SimpleNamespace(env_snapshot_timeout=30.0),
+        sandbox_grader_files=[],
+        env_snapshot_commands=[f"{sys.executable} -I {tests / 'checker.py'} {tests} {logs} {ws}"],
+        env_snapshot_files=[str(ws / ".grade_report.json")],
+        local_grader_files=[],
+    )
+    return task, ws, tests, logs
+
+
+def _modes(tests: Path) -> dict[str, int]:
+    return {
+        name: stat.S_IMODE(os.lstat(tests / name).st_mode)
+        for name in (".", ".grade_contract.json", "grader_reference")
+    }
+
+
+def test_a_checker_run_as_the_snapshot_user_can_read_the_tests_folder(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Seen in a training run: every doc and web rollout scored a completion of 0. The tests folder was root-only
+    for the time of the snapshot commands, the checker's first question (is the contract under the tests folder?)
+    then raised ``PermissionError`` as the unprivileged user, and the grader scored a checker that never ran.
+
+    Here the snapshot user is this test's own user, which cannot show the denial itself; the modes the checker sees
+    do: the folder searchable and its files readable by others, none writable by them, the logs folder closed, and
+    the modes the staged tree came with back in place afterwards."""
+    jc, _ = _import_verifier(monkeypatch)
+    task, ws, tests, logs = _checker_task(jc, monkeypatch, tmp_path)
+    monkeypatch.setattr(jc, "_snapshot_unprivileged_identity", lambda: (os.getuid(), os.getgid()))
+    before = _modes(tests)
+
+    snap = jc.collect_snapshot(task)
+
+    assert snap[f"cmd:{task.env_snapshot_commands[0]}"]["exit_code"] == 0
+    report = json.loads(snap[f"file:{ws / '.grade_report.json'}"]["content"])
+    assert report["valid"] is True and report["contract_from"] == str(tests / ".grade_contract.json")
+    assert report["modes"] == {".": 0o705, ".grade_contract.json": 0o604, "grader_reference": 0o705}
+    assert report["logs_mode"] == 0o700
+    assert _modes(tests) == before == {".": 0o700, ".grade_contract.json": 0o600, "grader_reference": 0o700}
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason="switching to the unprivileged snapshot user needs root")
+def test_a_checker_run_as_nobody_reads_the_tests_folder_and_cannot_write_it_or_the_logs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The same checker under the real switch, as the verifier sandbox runs it: root grades, ``nobody`` runs the
+    command. It reads its contract and reference from the tests folder and can write neither that folder nor the
+    verifier's logs."""
+    jc, _ = _import_verifier(monkeypatch)
+    for parent in (tmp_path, *tmp_path.parents):
+        if stat.S_IMODE(parent.stat().st_mode) & 0o005 != 0o005:
+            parent.chmod(stat.S_IMODE(parent.stat().st_mode) | 0o005)
+    task, ws, tests, logs = _checker_task(jc, monkeypatch, tmp_path)
+    monkeypatch.setenv("PROBE_WRITES", "1")
+
+    snap = jc.collect_snapshot(task)
+
+    assert snap[f"cmd:{task.env_snapshot_commands[0]}"]["exit_code"] == 0
+    report = json.loads(snap[f"file:{ws / '.grade_report.json'}"]["content"])
+    assert report["valid"] is True and report["uid"] != 0
+    assert report["tests_writable"] is False and report["logs_writable"] is False
+    assert not (tests / ".planted").exists() and not (logs / ".planted").exists()
+
+
+def _checker_main(jc: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, task: Any) -> None:
+    traj = tmp_path / "trajectory.json"
+    traj.write_text(json.dumps({"session_id": "s1", "steps": []}), encoding="utf-8")
+    monkeypatch.setattr(jc, "TRAJECTORY_PATH", traj)
+    monkeypatch.setattr(jc, "TRUSTED_FIXTURES", jc.TESTS / "_trusted_fixtures")
+    monkeypatch.setenv("CLAW_EVAL_JUDGE_MODE", "none")
+    monkeypatch.setattr(jc.TaskDefinition, "from_yaml", classmethod(lambda cls, path: task))
+
+    class Grader:
+        def grade(self, messages, dispatches, task, env_snapshot=None):
+            ran = all(env_snapshot[f"cmd:{command}"]["exit_code"] == 0 for command in task.env_snapshot_commands)
+            return types.SimpleNamespace(completion=1.0 if ran else 0.0, robustness=1.0, safety=1.0)
+
+    monkeypatch.setattr(jc, "_load_staged_grader", lambda task_id, tests: Grader())
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory modes")
+def test_a_snapshot_user_that_cannot_do_a_checkers_work_masks_the_sample(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A snapshot user that cannot write the workspace (or read the tests folder) could only fail the task's
+    commands, and the grader would score that failure as the agent's. The sample is masked before any command
+    runs. A task with no commands never asks the snapshot user for anything and is graded as before."""
+    jc, _ = _import_verifier(monkeypatch)
+    task, ws, tests, logs = _checker_task(jc, monkeypatch, tmp_path)
+    monkeypatch.setattr(jc, "_snapshot_unprivileged_identity", lambda: (os.getuid(), os.getgid()))
+    _checker_main(jc, monkeypatch, tmp_path, task)
+    ws.chmod(0o500)
+    try:
+        with pytest.raises(SystemExit) as exc:
+            jc.main()
+        assert exc.value.code == 75
+        assert not (logs / "reward.json").exists() and not (logs / "reward.txt").exists()
+        assert json.loads((logs / "mask.json").read_text(encoding="utf-8")) == {
+            "mask_reason": "snapshot_user_unusable",
+            "task_id": "T1",
+            "detail": {"probe_exit": 1},
+        }
+
+        (logs / "mask.json").unlink()
+        task.env_snapshot_commands = []
+        task.env_snapshot_files = []
+        jc.main()
+        assert json.loads((logs / "reward.json").read_text(encoding="utf-8"))["reward"] == 1.0
+        assert "snapshot_exit_codes" not in json.loads((logs / jc.GRADE_META_NAME).read_text(encoding="utf-8"))
+    finally:
+        ws.chmod(0o700)
+
+
+def test_grade_meta_records_how_each_snapshot_command_ended(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """``grade_meta.json`` lists the exit status of the task's snapshot commands, in order, so a checker that died
+    is visible beside the score it led to. Numbers only; the reward record itself is unchanged."""
+    jc, _ = _import_verifier(monkeypatch)
+    task, ws, tests, logs = _checker_task(jc, monkeypatch, tmp_path)
+    task.env_snapshot_commands = [*task.env_snapshot_commands, "exit 3"]
+    _checker_main(jc, monkeypatch, tmp_path, task)
+
+    jc.main()
+
+    reward = json.loads((logs / "reward.json").read_text(encoding="utf-8"))
+    assert reward["completion"] == 0.0 and "snapshot_exit_codes" not in reward
+    meta = json.loads((logs / jc.GRADE_META_NAME).read_text(encoding="utf-8"))
+    assert meta["snapshot_exit_codes"] == [0, 3] and meta["task_id"] == "T1"
 
 
 def test_clear_workspace_target_unlinks_fifo_and_staging_preserves_mode(
