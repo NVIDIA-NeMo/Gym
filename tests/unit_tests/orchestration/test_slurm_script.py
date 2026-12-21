@@ -863,7 +863,7 @@ def test_render_driver_entrypoint_puts_uv_on_path_without_env_file():
     out = render_driver_entrypoint("https://github.com/NVIDIA-NeMo/gym", "main", None)
     assert ".local/bin/env" not in out
     assert 'export PATH="$HOME/.local/bin:$PATH"' in out
-    assert out.index("astral.sh/uv/install.sh") < out.index('export PATH="$HOME/.local/bin:$PATH"')
+    assert out.index("astral.sh/uv/0.13.8/install.sh") < out.index('export PATH="$HOME/.local/bin:$PATH"')
     assert out.index('export PATH="$HOME/.local/bin:$PATH"') < out.index("uv venv --seed .venv")
 
 
