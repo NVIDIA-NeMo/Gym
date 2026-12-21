@@ -6030,6 +6030,92 @@ async def test_sdk_request_timeout_reaps_the_orphan_like_the_attempt_budget_does
     assert opensandbox_provider._is_request_timeout(RuntimeError("not a timeout")) is False
 
 
+async def test_lost_create_reply_reaps_orphan_before_retry(
+    fake_opensandbox_sdk: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A mid-request disconnect loses the create reply while the server may still have created the sandbox;
+    the provider deletes that attempt's sandbox before retrying, while unsent connect/pool errors skip reaping."""
+    import aiohttp
+    from opensandbox.exceptions import SandboxInternalException
+
+    service = FakeLifecycleService(sandboxes=[])
+    install_lifecycle(monkeypatch, service)
+
+    server_disconnected = aiohttp.ServerDisconnectedError("Server disconnected")
+    read_error = httpx.ReadError("Server disconnected")
+    read_error.__cause__ = server_disconnected
+
+    # Also cover Gym's aiohttp transport mapping that wraps a mid-request disconnect in httpx.ConnectError.
+    wrapped_disconnect = httpx.ConnectError("Server disconnected")
+    wrapped_disconnect.__cause__ = aiohttp.ServerDisconnectedError("Server disconnected")
+
+    remote_protocol = httpx.RemoteProtocolError("Server disconnected without sending a response.")
+
+    outcomes: list[Exception | FakeSandbox] = [
+        SandboxInternalException("Network connectivity error", cause=read_error),
+        SandboxInternalException("Network connectivity error", cause=wrapped_disconnect),
+        SandboxInternalException("Network connectivity error", cause=remote_protocol),
+        FakeSandbox("recovered-sandbox"),
+    ]
+    attempt_metadata: list[dict[str, str]] = []
+
+    class FlakyCreateSandbox(FakeSandbox):
+        @classmethod
+        async def create(cls, **kwargs: Any) -> "FakeSandbox":
+            cls.created_kwargs = kwargs
+            attempt_metadata.append(dict(kwargs["metadata"]))
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+    monkeypatch.setattr(
+        opensandbox_provider,
+        "_require_opensandbox_sdk",
+        lambda: (FlakyCreateSandbox, FakeConnectionConfig, object, FakePlatformSpec, object),
+    )
+    provider = opensandbox_provider.OpenSandboxProvider(
+        create={"retries": 3, "retry_delay_s": 0.0, "retry_max_delay_s": 0.0},
+        probe={"command": None},
+    )
+    real_reap = provider._reap_orphaned_create
+    reap_idx = 0
+
+    def seed(metadata: dict[str, str], attempt_key: str) -> Any:
+        nonlocal reap_idx
+        reap_idx += 1
+        service.sandboxes = [
+            orphan(f"lost-reply-{reap_idx}", dict(metadata), state="RUNNING"),
+            orphan("unrelated-attempt", {**metadata, attempt_key: "other-attempt"}, state="RUNNING"),
+        ]
+        return real_reap(metadata, attempt_key)
+
+    monkeypatch.setattr(provider, "_reap_orphaned_create", seed)
+
+    handle = await provider.create(SandboxSpec(image="image:tag", ready_timeout_s=1200))
+    assert handle.sandbox_id == "recovered-sandbox"
+    assert service.killed == ["lost-reply-1", "lost-reply-2", "lost-reply-3"]
+    assert len(attempt_metadata) == 4
+
+    # Unsent connect errors and pool timeouts never reach the server and must skip orphan reaping.
+    listed_before = len(service.filters)
+    for unsent_cause in (
+        httpx.ConnectError("connection refused"),
+        httpx.ConnectTimeout("connect timeout"),
+        httpx.PoolTimeout("pool exhausted"),
+        ConnectionRefusedError("refused"),
+        httpx.UnsupportedProtocol("bad scheme"),
+    ):
+        failure = SandboxInternalException("Network connectivity error", cause=unsent_cause)
+        outcomes.append(failure)
+        with pytest.raises(SandboxInternalException) as raised:
+            await provider._create_once(SandboxSpec(image="image:tag", ready_timeout_s=1200))
+        assert raised.value is failure
+    assert len(service.filters) == listed_before
+    assert opensandbox_provider._may_have_left_orphaned_create(ConnectionResetError("reset")) is True
+    assert opensandbox_provider._may_have_left_orphaned_create(ConnectionRefusedError("refused")) is False
+
+
 async def test_orphan_reap_failures_never_hide_the_create_timeout(
     fake_opensandbox_sdk: None, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
