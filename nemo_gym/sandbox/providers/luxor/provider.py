@@ -24,10 +24,11 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from nemo_gym.sandbox.attribution import RUN_KEY, log_attribution_once, resolve_attribution, resolve_run_id
 from nemo_gym.sandbox.providers.base import (
+    SandboxCapabilities,
     SandboxCreateError,
     SandboxCreateVerificationError,
     SandboxEndpoint,
@@ -254,6 +255,9 @@ def _is_home_path(path: str) -> bool:
 
 class LuxorProvider:
     """Run Gym sandboxes with the asynchronous Luxor SDK."""
+
+    # connect() looks a sandbox up by id through the API, so any process with the same credentials can borrow it.
+    capabilities: ClassVar[SandboxCapabilities] = SandboxCapabilities()
 
     name = "luxor"
 
