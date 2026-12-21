@@ -33,6 +33,8 @@ from uuid import uuid4
 from harbor.agents.terminus_2.terminus_2 import Terminus2
 from harbor.agents.terminus_2.tmux_session import TmuxSession
 from harbor.environments.base import ExecResult
+from harbor.llms.base import ContextLengthExceededError, LLMResponse
+from harbor.llms.chat import Chat
 from harbor.models.agent.context import AgentContext
 
 
@@ -152,7 +154,61 @@ class StandaloneTerminus2(Terminus2):
 
     # Harbor sends a turn again up to three times on any error, 4xx included, around NemoGymLLM.call's own retries.
     # Its undecorated method leaves NemoGymLLM.call's retry of transient model errors as the only layer.
-    _query_llm = Terminus2._query_llm.__wrapped__
+    _query_llm_without_retries = Terminus2._query_llm.__wrapped__
+
+    # Context recovery removes at least this many of the latest message pairs before it summarizes. It stops on a
+    # token estimate that can fall well short of the server's count, so stopping as soon as the estimate fits can leave
+    # a chat that still overflows.
+    _MIN_UNWOUND_MESSAGE_PAIRS = 10
+
+    async def _query_llm(self, chat: Chat, *args: Any, **kwargs: Any) -> LLMResponse:
+        """Send a turn and keep the server's token count for the chat it leaves behind."""
+        response = await self._query_llm_without_retries(chat, *args, **kwargs)
+        usage = getattr(response, "usage", None)
+        if usage is not None:
+            self._token_count_anchor = (list(chat.messages), usage.prompt_tokens + usage.completion_tokens)
+        return response
+
+    def _count_total_tokens(self, chat: Chat) -> int:
+        """The server's count for the chat at its last answered turn, plus an estimate of the messages added since.
+
+        Harbor estimates the whole chat with litellm's tokenizer, which can fall well short of the server's count:
+        proactive summarization then never fires and context recovery unwinds too little. A chat that no longer starts
+        with the counted messages, after unwinding or summarization, falls back to that estimate.
+        """
+        anchor = getattr(self, "_token_count_anchor", None)
+        if anchor is not None:
+            counted_messages, counted_tokens = anchor
+            messages = chat.messages
+            if len(messages) >= len(counted_messages) and all(
+                counted is message for counted, message in zip(counted_messages, messages)
+            ):
+                added = messages[len(counted_messages) :]
+                if not added:
+                    return counted_tokens
+                from litellm.utils import token_counter
+
+                return counted_tokens + token_counter(model=self._model_name, messages=added)
+        return super()._count_total_tokens(chat)
+
+    def _unwind_messages_to_free_tokens(self, chat: Chat, target_free_tokens: int = 4000) -> None:
+        """Remove the latest message pairs until ``target_free_tokens`` are free, and no fewer than the minimum.
+
+        Harbor calls this only after a turn overflowed the context window, right before its full summary. The first
+        message, which holds the task and the response format, stays.
+        """
+        context_limit = self._llm.get_model_context_limit()
+        removed_pairs = 0
+        while len(chat.messages) > 1:
+            if (
+                removed_pairs >= self._MIN_UNWOUND_MESSAGE_PAIRS
+                and context_limit - self._count_total_tokens(chat) >= target_free_tokens
+            ):
+                break
+            chat._messages = chat.messages[: max(len(chat.messages) - 2, 1)]
+            removed_pairs += 1
+        self._recovering_from_context_overflow = True
+        self.logger.debug("Unwound %d message pairs. Remaining messages: %d", removed_pairs, len(chat.messages))
 
     async def _handle_llm_interaction(self, *args: Any, **kwargs: Any) -> tuple[Any, ...]:
         """Track Terminus-2's consecutive two-response completion handshake."""
@@ -199,18 +255,27 @@ class StandaloneTerminus2(Terminus2):
                 except Exception:
                     pass
 
-    async def _summarize(self, *args: Any, **kwargs: Any) -> Any:
+    async def _summarize(self, chat: Chat, original_instruction: str, session: TmuxSession) -> Any:
+        # Set by _unwind_messages_to_free_tokens: this summary answers a turn that overflowed the context window.
+        recovering = self.__dict__.pop("_recovering_from_context_overflow", False)
         llm = getattr(self, "_llm", None)
         first_response = len(llm.response_ids) if isinstance(llm, NemoGymLLM) else 0
         record: dict[str, Any] = {"observed_at": time(), "outcome": "unknown", "response_ids": []}
         self.compactions.append(record)
         try:
-            result = await super()._summarize(*args, **kwargs)
+            result = await super()._summarize(chat, original_instruction, session)
         except asyncio.CancelledError:
             record["outcome"] = "aborted"
             raise
-        except BaseException:
+        except BaseException as exc:
             record["outcome"] = "failed"
+            if recovering and isinstance(exc, ContextLengthExceededError):
+                # Harbor then sends its short summary as a turn on this chat, which overflows again, as does every
+                # later turn, unless the chat restarts from its first message.
+                self.logger.info(
+                    "Full summary overflowed the context window. Restarting the chat from its first message."
+                )
+                chat._messages = chat.messages[:1]
             raise
         finally:
             if isinstance(llm, NemoGymLLM):

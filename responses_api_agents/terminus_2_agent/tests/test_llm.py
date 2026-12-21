@@ -229,6 +229,29 @@ async def test_context_length_error_from_http_400():
 
 
 @pytest.mark.asyncio
+async def test_context_length_error_from_a_raw_vllm_400():
+    llm = _make_llm()
+    message = (
+        "You passed 262200 input tokens and requested 0 output tokens. However, the model's context length is only "
+        "262144 tokens, resulting in a maximum input length of 262144 tokens. Please reduce the length of the input "
+        "prompt. (parameter=input_tokens, value=262200)"
+    )
+    client = AsyncMock()
+    client.post = AsyncMock(
+        return_value=httpx.Response(
+            status_code=400,
+            json={"object": "error", "message": message, "type": "BadRequestError", "param": None, "code": 400},
+            request=httpx.Request("POST", "http://localhost:8000/v1/chat/completions"),
+        )
+    )
+
+    with patch("httpx.AsyncClient", return_value=client):
+        with pytest.raises(ContextLengthExceededError):
+            await llm.call(prompt="hello")
+    assert llm.context_length_exceeded is True
+
+
+@pytest.mark.asyncio
 async def test_fake_response_id_raises_context_length_error():
     llm = _make_llm()
     with pytest.raises(ContextLengthExceededError, match="chtcmpl-123"):
