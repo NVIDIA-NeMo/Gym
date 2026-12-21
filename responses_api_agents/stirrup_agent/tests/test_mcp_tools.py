@@ -105,9 +105,11 @@ async def test_disconnect_during_tools_list(monkeypatch: pytest.MonkeyPatch, req
     # Exercise real SDK task groups. A transport failure cancels the caller of list_tools,
     # then surfaces as an ExceptionGroup when the transport exits.
     requests: list[tuple[str, str]] = []
+    timeouts: dict[tuple[str, str], float] = {}
 
     async def respond(request: httpx2.Request) -> httpx2.Response:
         path = request.url.path
+        timeouts[path, request.method] = request.extensions["timeout"]["read"]
         if request.method != "POST":
             requests.append((path, request.method))
             return httpx2.Response(405)
@@ -144,7 +146,7 @@ async def test_disconnect_during_tools_list(monkeypatch: pytest.MonkeyPatch, req
         "required": required,
     }
     async with AsyncExitStack() as stack:
-        connect = mcp_tools.connect_mcp_tools(stack, [_GRANT, offline], reserved=set(), timeout=5)
+        connect = mcp_tools.connect_mcp_tools(stack, [_GRANT, offline], reserved=set(), timeout=900)
         if required:
             with pytest.raises(RuntimeError, match="Cannot discover required MCP server 'archive'") as caught:
                 await connect
@@ -158,6 +160,9 @@ async def test_disconnect_during_tools_list(monkeypatch: pytest.MonkeyPatch, req
         assert ("/offline", "tools/list") in requests
         assert ("/mcp", "DELETE") not in requests
     assert [path for path, method in requests if method == "DELETE"] == ["/offline", "/mcp"]
+    for path in ("/offline", "/mcp"):
+        assert timeouts[path, "POST"] == 900
+        assert 0 < timeouts[path, "DELETE"] <= mcp_tools._DISCONNECT_TIMEOUT_S / 2
 
 
 @pytest.mark.parametrize("required", [True, False])

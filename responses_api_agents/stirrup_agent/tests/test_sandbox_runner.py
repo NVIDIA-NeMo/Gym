@@ -229,7 +229,7 @@ async def test_completed_finish_survives_slow_mcp_disconnect(
     closed: list[tuple[str, bool]] = []
 
     async def discover(
-        stack: AsyncExitStack, connection: dict, *, timeout: float
+        stack: AsyncExitStack, connection: dict, *, timeout: float, limit_delete: object
     ) -> tuple[AsyncMock, list[types.Tool]]:
         owner = asyncio.current_task()
 
@@ -440,6 +440,28 @@ def _run_main(tmp_path: Path, payload: dict) -> dict:
     input_path.write_text(json.dumps(payload))
     main(str(input_path), str(output_path))
     return json.loads(output_path.read_text())
+
+
+def test_teardown_failure_cannot_replace_a_saved_finish(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    saved = []
+
+    def fail_on_close() -> None:
+        saved.append(json.loads((tmp_path / "output.json").read_text()))
+        raise ConnectionError("disconnected")
+
+    async def connect(stack: AsyncExitStack, *args: object, **kwargs: object) -> tuple[list, list]:
+        stack.callback(fail_on_close)
+        return [], []
+
+    monkeypatch.setattr(mcp_tools, "connect_mcp_tools", connect)
+    with closing(_ModelServer([_call("finish", '{"reason":"Ready.","paths":[]}')])) as model:
+        payload = _payload(model.base_url, "", tmp_path)
+        payload.update(tools=[], finish_tool_names=None, finish_reason_as_answer=True, mcp_accesses=[{}])
+        output = _run_main(tmp_path, payload)
+
+    assert saved == [output]
+    assert output["observations"]["status"] == "completed"
+    assert output["output_items"][-1]["content"][0]["text"] == "Ready."
 
 
 def test_web_tools_are_answered_by_the_runner_and_not_the_resources_server(tmp_path, calls, resources):

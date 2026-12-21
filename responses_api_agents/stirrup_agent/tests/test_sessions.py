@@ -8,8 +8,9 @@ import os
 import sys
 import threading
 import time
-from collections.abc import Iterator
-from contextlib import closing
+from collections.abc import Awaitable, Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -31,7 +32,7 @@ from nemo_gym.agents import (
 )
 from nemo_gym.agents.utils.model_sidecar import ModelSidecar, ModelSidecarError
 from nemo_gym.client import ServerClient
-from nemo_gym.config import ModelServerRef, ResourcesServerRef
+from nemo_gym.config import ModelServerRef
 from nemo_gym.core import EpisodeId, TaskId
 from nemo_gym.sandbox import (
     AsyncSandbox,
@@ -51,8 +52,13 @@ from responses_api_agents.stirrup_agent.tests.fakes import _TOOLS, _call, _Model
 
 
 _EPISODE = EpisodeId(rollout_id="rollout", attempt=0)
-_TOOL_ACCESS = DirectHTTPToolAccess(
-    name="gdpval.direct_http", required=True, base_url="http://resources:8000", cookies={"session": "seeded"}
+_TOOL_ACCESS = DirectHTTPToolAccess.model_validate(
+    {
+        "name": "gdpval.direct_http",
+        "required": True,
+        "base_url": "http://resources:8000",
+        "cookies": {"session": "seeded"},
+    }
 )
 
 
@@ -69,7 +75,6 @@ def agent() -> StirrupAgentWrapper:
         port=8080,
         entrypoint="",
         name="stirrup_agent",
-        resources_server=ResourcesServerRef(type="resources_servers", name="gdpval_resources_server"),
         model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
         finish_tool_names=["finish", "abandon_task_finish"],
     )
@@ -672,8 +677,8 @@ _MCP_TOKEN = "test-filesystem-credential"
 type _Filesystem = tuple[MCPToolAccess, list[str], list[str]]
 
 
-@pytest.fixture
-def filesystem() -> Iterator[_Filesystem]:
+@contextmanager
+def _serve_filesystem(*, delay_delete: Callable[[str], Awaitable[None]] | None = None) -> Iterator[_Filesystem]:
     """Serve one authenticated, stateful MCP tool and record its calls and session closure."""
     calls, terminated = [], []
     server = MCPServer("filesystem")
@@ -692,6 +697,8 @@ def filesystem() -> Iterator[_Filesystem]:
         token = request.headers.get("authorization")
         if token != f"Bearer {_MCP_TOKEN}":
             return Response(f"Invalid credential: {token}", status_code=403)
+        if request.method == "DELETE" and delay_delete is not None:
+            await delay_delete(request.headers["mcp-session-id"])
         response = await call_next(request)
         if request.method == "DELETE" and 200 <= response.status_code < 300:
             terminated.append(request.headers["mcp-session-id"])
@@ -705,7 +712,13 @@ def filesystem() -> Iterator[_Filesystem]:
 
 
 @pytest.fixture
-def mcp_model(agent: StirrupAgentWrapper, monkeypatch: pytest.MonkeyPatch) -> Iterator[_ModelServer]:
+def filesystem() -> Iterator[_Filesystem]:
+    with _serve_filesystem() as server:
+        yield server
+
+
+@pytest.fixture
+def mcp_model(supervised_mcp_model: _ModelServer, monkeypatch: pytest.MonkeyPatch) -> _ModelServer:
     # The Linux supervisor reads /proc. These sessions only run a foreground Python runner, so on
     # other hosts the local provider can launch the staged command directly and wait for its exit.
     if not Path("/proc/uptime").exists():
@@ -718,7 +731,11 @@ def mcp_model(agent: StirrupAgentWrapper, monkeypatch: pytest.MonkeyPatch) -> It
             return session.artifacts
 
         monkeypatch.setattr(SandboxSession, "execute", execute)
+    return supervised_mcp_model
 
+
+@pytest.fixture
+def supervised_mcp_model(agent: StirrupAgentWrapper, monkeypatch: pytest.MonkeyPatch) -> Iterator[_ModelServer]:
     agent.config.mcp_tools = True
     agent.config.finish_tool_names = None
     agent.config.finish_reason_as_answer = True
@@ -779,6 +796,59 @@ def test_mcp_tool_reaches_the_model_and_finish_reaches_harbor(
     ]
     last = trajectory.steps[-1]
     assert (last.source, last.message) == ("agent", "The report is ready.")
+
+
+def test_stop_during_slow_mcp_disconnect_preserves_the_completed_report(
+    agent: StirrupAgentWrapper, root: Path, supervised_mcp_model: _ModelServer
+) -> None:
+    first_delete: Future[tuple[float, str]] = Future()
+    disconnecting: set[str] = set()
+    release = threading.Event()
+
+    async def delay_delete(session_id: str) -> None:
+        disconnecting.add(session_id)
+        # Snapshot the report before the server handles the first DELETE or the supervisor sends SIGTERM.
+        if not first_delete.done():
+            first_delete.set_result((time.monotonic(), output.read_text() if output.exists() else ""))
+        await asyncio.to_thread(release.wait, 30)
+
+    with (
+        _serve_filesystem(delay_delete=delay_delete) as (grant, calls, _),
+        TestClient(agent.setup_webserver()) as client,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        grants = [grant.model_copy(update={"name": name}) for name in ("filesystem", "pdfs", "docs", "sheets")]
+        seeded = _seed(client, sandbox_access=_sandbox_access(str(root)), tool_accesses=grants)
+        assert seeded.status_code == 200, seeded.text
+        state = agent._require_agent_session("agent-session")
+        assert isinstance(state, sandbox.StirrupSessionState)
+        output = Path(state.session.session_dir) / "output.json"
+        activation = pool.submit(_respond, client)
+        try:
+            started, before_stop = first_delete.result(timeout=60)
+            stop = client.post(f"/rollouts/{_EPISODE.capture_key}/stop", json={"reason": "budget"})
+            assert stop.status_code == 200 and stop.json()["stopped"], stop.text
+            assert before_stop, "The runner started disconnecting before it saved the report"
+            response = activation.result(timeout=5)
+            assert time.monotonic() - started < 5
+            assert len(disconnecting) == 4
+            assert state.session.expired
+            assert state.session.cleanup and state.session.cleanup["return_code"] == 0
+            assert json.loads(before_stop) == state.session.artifacts
+        finally:
+            release.set()
+            closed = _close(client)
+
+    assert calls == ["/filesystem"] and len(supervised_mcp_model.requests) == 2
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "completed" and ROLLOUT_STOP_METADATA_KEY not in body["metadata"]
+    finish, result, answer = body["output"][-3:]
+    assert finish["name"] == "finish" and finish["call_id"] == result["call_id"]
+    assert result["type"] == "function_call_output"
+    assert answer["role"] == "assistant" and answer["content"][0]["text"] == "The report is ready."
+    assert closed.status_code == 200, closed.text
+    assert closed.json()["agent_observations"]["records"][0]["status"] == "completed"
 
 
 @pytest.mark.parametrize("required", [True, False], ids=["required", "optional"])

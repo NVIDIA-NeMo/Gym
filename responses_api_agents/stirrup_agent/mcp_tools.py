@@ -7,9 +7,11 @@ import asyncio
 import json
 import logging
 import re
+from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from typing import TypedDict
 
+import httpx2
 from httpx_aiohttp.httpx2 import Httpx2AiohttpClient
 from mcp import ClientSession, MCPError, types
 from mcp.client.streamable_http import streamable_http_client
@@ -19,7 +21,7 @@ from responses_api_agents.stirrup_agent.stirrup_utils import RemoteParams, remot
 
 
 LOGGER = logging.getLogger(__name__)
-# Leave time to write the trajectory within the supervisor's default ten-second termination grace period.
+# Leave time for the runner to exit within the supervisor's termination grace period.
 _DISCONNECT_TIMEOUT_S = 5
 
 
@@ -75,11 +77,17 @@ def _tool(name: str, spec: types.Tool, session: ClientSession) -> Tool:
 
 
 async def _discover(
-    stack: AsyncExitStack, connection: _Connection, *, timeout: float
+    stack: AsyncExitStack,
+    connection: _Connection,
+    *,
+    timeout: float,
+    limit_delete: Callable[[httpx2.Request], Awaitable[None]],
 ) -> tuple[ClientSession, list[types.Tool]]:
     # The runner has no Gym installation. Keep the SDK on aiohttp, with a separate cookie jar per grant.
     http = await stack.enter_async_context(
-        Httpx2AiohttpClient(headers=connection["headers"], timeout=timeout, trust_env=False)
+        Httpx2AiohttpClient(
+            headers=connection["headers"], timeout=timeout, trust_env=False, event_hooks={"request": [limit_delete]}
+        )
     )
     streams = await stack.enter_async_context(streamable_http_client(connection["url"], http_client=http))
     session = await stack.enter_async_context(ClientSession(*streams, read_timeout_seconds=timeout))
@@ -107,6 +115,18 @@ async def connect_mcp_tools(
     loop = asyncio.get_running_loop()
     deadline: float | None = None
 
+    async def limit_delete(request: httpx2.Request) -> None:
+        if request.method != "DELETE":
+            return
+        # The SDK can start its DELETE in a finally block after consuming cancellation.
+        # Split the budget across serial requests and reserve one share for local cleanup.
+        budget = min(timeout, _DISCONNECT_TIMEOUT_S / (len(grants) + 1))
+        if deadline is not None:
+            budget = min(budget, deadline - loop.time())
+        if budget <= 0:
+            raise TimeoutError("MCP disconnect deadline expired")
+        request.extensions["timeout"] = httpx2.Timeout(budget).as_dict()
+
     async def disconnect(server: str, session: AsyncExitStack) -> None:
         nonlocal deadline
         # Start one budget at teardown. Re-arm it for each server even if the previous DELETE timed out.
@@ -128,7 +148,9 @@ async def connect_mcp_tools(
         try:
             try:
                 async with asyncio.timeout(60):
-                    session, specs = await _discover(pending, grant["connection"], timeout=timeout)
+                    session, specs = await _discover(
+                        pending, grant["connection"], timeout=timeout, limit_delete=limit_delete
+                    )
                 names = [re.sub(r"[^A-Za-z0-9_-]", "_", f"{server}_{spec.name}") for spec in specs]
                 if len(set(names)) != len(names) or (reserved | tools.keys()).intersection(names):
                     failure = f"Tool name collision for MCP server {server!r}"

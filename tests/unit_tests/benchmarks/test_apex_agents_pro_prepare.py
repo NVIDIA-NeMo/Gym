@@ -17,7 +17,6 @@ from omegaconf import DictConfig, OmegaConf
 
 import nemo_gym.cli.main as cli_main
 from benchmarks.apex_agents_pro import prepare
-from environment_servers.harbor.session import resolve_env_templates
 from nemo_gym import NEMO_GYM_EXTRA_ROOTS_ENV_VAR_NAME
 from nemo_gym.config.global_config import GlobalConfigDictParser, get_global_config_dict
 from nemo_gym.data.tasks.harbor import prepare_builds
@@ -180,15 +179,26 @@ def test_prepare_and_load_harbor_preset(
     config.policy_image_input = True
     assert harness.image_input is True
     assert harness.opencode_config.agent.build.steps == 1000
+    # Only the environment server resolves the credential at verification time.
+    assert task.config.verifier.env == {
+        "APEX_JUDGE_API_KEY": "${APEX_JUDGE_API_KEY}",
+        "APEX_JUDGE_BASE_URL": "${APEX_JUDGE_BASE_URL:-https://openrouter.ai/api/v1}",
+        "REWARDKIT_JUDGE": "${REWARDKIT_JUDGE:-openrouter/deepseek/deepseek-v4.1-flash}",
+        "REWARDKIT_REASONING_EFFORT": "${REWARDKIT_REASONING_EFFORT:-low}",
+    }
     secrets = config[environment_server_instance(prepared.taskset)].environment_servers.harbor.secrets
-    assert "APEX_JUDGE_API_KEY" not in secrets
-    env = resolve_env_templates(task.config.verifier.env, secrets)
-    assert env["APEX_JUDGE_API_KEY"] == "test-credential"
-    assert env["REWARDKIT_JUDGE"] == "openrouter/deepseek/deepseek-v4.1-flash"
-    assert env["REWARDKIT_REASONING_EFFORT"] == "low"
+    assert secrets == {
+        "REWARDKIT_JUDGE": "openrouter/deepseek/deepseek-v4.1-flash",
+        "REWARDKIT_REASONING_EFFORT": "low",
+        "APEX_JUDGE_BASE_URL": "https://openrouter.ai/api/v1",
+    }
     config.judge_model_name, config.judge_base_url = "openai/test", "https://judge.invalid/v1"
-    env = resolve_env_templates(task.config.verifier.env, secrets)
-    assert (env["REWARDKIT_JUDGE"], env["APEX_JUDGE_BASE_URL"]) == ("openai/test", "https://judge.invalid/v1")
+    config.judge_reasoning_effort = "high"
+    assert secrets == {
+        "REWARDKIT_JUDGE": "openai/test",
+        "REWARDKIT_REASONING_EFFORT": "high",
+        "APEX_JUDGE_BASE_URL": "https://judge.invalid/v1",
+    }
 
 
 @pytest.mark.parametrize(("backend", "model"), [("docker", None), ("opensandbox", "custom-policy")])

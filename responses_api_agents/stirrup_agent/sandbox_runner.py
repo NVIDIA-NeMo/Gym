@@ -573,7 +573,13 @@ class Observer:
         }
 
 
-async def run(payload: dict[str, Any], scratch: Path, observer: Observer) -> dict[str, Any]:
+async def run(
+    payload: dict[str, Any],
+    scratch: Path,
+    observer: Observer,
+    *,
+    save_report: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
     from responses_api_agents.stirrup_agent.nemo_agent import CompactionSummaryError, NeMoAgent
     from responses_api_agents.stirrup_agent.nemo_client import DynamicMaxTokensChatCompletionsClient
     from responses_api_agents.stirrup_agent.stirrup_utils import (
@@ -709,8 +715,9 @@ async def run(payload: dict[str, Any], scratch: Path, observer: Observer) -> dic
             "finish_accepted": finish_params is None and observer.finish_accepted,
             **observer.report(status, history, output_items),
         }
-        # Drain the MCP sessions here, while we can still return the completed trajectory if SIGTERM
-        # interrupts a disconnect. The enclosing stack also handles errors before a report exists.
+        # The supervisor can kill the runner during teardown. Publish the trajectory before the first disconnect.
+        if save_report is not None:
+            save_report(report)
         try:
             await stack.aclose()
         except asyncio.CancelledError:
@@ -784,25 +791,40 @@ def _stop_reason(payload: dict[str, Any]) -> str:
     return "cancelled" if marker and Path(marker).exists() else "wall_time"
 
 
-async def _run_until_terminated(payload: dict[str, Any], scratch: Path, observer: Observer) -> dict[str, Any]:
+async def _run_until_terminated(
+    payload: dict[str, Any], scratch: Path, observer: Observer, save_report: Callable[[dict[str, Any]], None]
+) -> None:
     task = asyncio.current_task()
     assert task is not None
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
-    return await run(payload, scratch, observer)
+    await run(payload, scratch, observer, save_report=save_report)
 
 
 def main(input_path: str, output_path: str) -> None:
     payload = json.loads(Path(input_path).read_text())
     observer = Observer()
+    output = Path(output_path)
+    saved = False
+
+    def save_report(report: dict[str, Any]) -> None:
+        nonlocal saved
+        with tempfile.TemporaryDirectory(dir=output.parent) as directory:
+            pending = Path(directory) / "report.json"
+            pending.write_text(json.dumps(report))
+            pending.replace(output)
+            saved = True
+
     try:
-        output = asyncio.run(_run_until_terminated(payload, Path(input_path).parent, observer))
+        asyncio.run(_run_until_terminated(payload, Path(input_path).parent, observer, save_report))
     except BaseException as error:
-        output = {
-            "error": repr(error),
-            "traceback": traceback.format_exc(),
-            **observer.report(InvocationStatus.FAILED),
-        }
-    Path(output_path).write_text(json.dumps(output))
+        if not saved:
+            save_report(
+                {
+                    "error": repr(error),
+                    "traceback": traceback.format_exc(),
+                    **observer.report(InvocationStatus.FAILED),
+                }
+            )
 
 
 if __name__ == "__main__":
