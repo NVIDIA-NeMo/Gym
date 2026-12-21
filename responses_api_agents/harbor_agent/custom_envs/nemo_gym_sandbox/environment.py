@@ -1,16 +1,5 @@
-# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Harbor environment backed by the NeMo Gym sandbox API.
 
 Makes every provider ``nemo_gym.sandbox`` supports a Harbor execution backend,
@@ -47,6 +36,7 @@ from nemo_gym.sandbox import (
     resolve_provider_metadata,
     rewrite_image,
 )
+from nemo_gym.utils import public_network_options
 
 
 # The sandbox-side scratch directory used for tar-based directory transfer.
@@ -217,6 +207,11 @@ class NemoGymSandboxEnvironment(BaseEnvironment):
         if config.gpus:
             resources["gpu"] = int(config.gpus)
 
+        provider_options = dict(self._sandbox_provider_options)
+        if self.task_env_config.allow_internet is not False:
+            # A task that allows internet access keeps it where the provider would deny egress by default.
+            provider_options = public_network_options(self._provider_config(), provider_options)
+
         metadata = {
             "harbor-session": self.session_id,
             "harbor-task": self.environment_name,
@@ -232,7 +227,7 @@ class NemoGymSandboxEnvironment(BaseEnvironment):
             env=self._sandbox_env,
             metadata=metadata,
             resources=resources,
-            provider_options=dict(self._sandbox_provider_options),
+            provider_options=provider_options,
         )
 
     async def start(self, force_build: bool) -> None:

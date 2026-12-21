@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # Build the per-task PinchBench container image (Node 22 + openclaw@2026.6.5 + brave plugin).
 #   Docker (default):   bash build_image.sh
 #   Apptainer/Slurm:    bash build_image.sh --apptainer   (also builds pinchbench.sif)

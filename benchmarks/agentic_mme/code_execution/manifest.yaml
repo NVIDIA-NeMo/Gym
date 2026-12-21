@@ -1,0 +1,69 @@
+name: agentic_mme/code_execution
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-agent-loop
+domain: other
+description: Agentic-MME's 418 tasks with the task images in a sandbox, where the
+  model works with its own shell, Python and read tools instead of the 14 fixed image
+  tools. Its scores are a separate track from agentic_mme.
+modality:
+- text
+- image
+licensing: Apache-2.0
+authors:
+- DanialTaheri
+maintainers:
+- DanialTaheri
+capabilities:
+- instruction_and_format_following
+- instruction_and_format_following/structured_output
+- instruction_and_format_following/instruction_following
+- multimodal_input_understanding
+- multimodal_input_understanding/scene_understanding
+- multimodal_input_understanding/structured_visual_artifact_understanding
+- reasoning
+- reasoning/quantitative_reasoning
+- reasoning/spatial_temporal_reasoning
+- tool_and_computer_use
+- tool_and_computer_use/web_search
+- tool_and_computer_use/tool_calling
+- retrieval_and_grounding
+- retrieval_and_grounding/open_retrieval
+- retrieval_and_grounding/evidence_synthesis
+- knowledge
+domains:
+- general
+- data_science
+- sports_recreation
+primary_metric: mean/reward
+requirements:
+  gpu: false
+  network: allowlist
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: unknown
+config_path: ../opencode.yaml
+resources_server: agentic_mme
+agent_server: opencode_agent
+datasets:
+- name: agentic_mme_opencode
+  type: benchmark
+  jsonl_fpath: benchmarks/agentic_mme/data/agentic_mme_opencode_benchmark.jsonl
+  prepare_script: benchmarks/agentic_mme/prepare_opencode.py
+  num_repeats: 1
+- name: example
+  type: example
+  jsonl_fpath: resources_servers/agentic_mme/data/example_opencode.jsonl
+  num_repeats: 1
+model_server: policy_model
+canonical_split: train
+prompt_source: prepared
+adopted_from:
+  source: https://huggingface.co/datasets/Crystal1047/Agentic-MME
+  ref: b9ea9d3f68ff896d83fec666b6143da594c054a8  # pragma: allowlist secret
+  reconciled: '2026-11-09'
+lifecycle: active

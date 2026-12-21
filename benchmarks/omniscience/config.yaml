@@ -21,6 +21,7 @@ omniscience_omniscience_simple_agent:
       datasets:
       - name: omniscience
         type: benchmark
+        taskset: omniscience
         jsonl_fpath: benchmarks/omniscience/data/omniscience_benchmark.jsonl
         prompt_config: benchmarks/omniscience/prompts/generation.yaml
         prepare_script: benchmarks/omniscience/prepare.py

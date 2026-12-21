@@ -33,6 +33,12 @@ image_tools_simple_agent:
           type: resources_servers
           name: gui_coordinate
       max_steps: 21
+      delegated_verifier_sandbox:
+        targets: [math_with_judge]
+        provider: sandbox
+        image: python:3.13-slim
+        ttl_s: 3600
+        resources: {memory_mib: 6144}
       max_output_tokens: 4096
       stop_strings: ["</tool_call>"]
       include_stop_str_in_output: true

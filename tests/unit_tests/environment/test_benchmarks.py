@@ -1217,8 +1217,8 @@ class TestMaterializedTasksetBenchmark:
     @pytest.mark.parametrize(
         "change, message",
         [
-            ({"environment_server_routes": {}}, "No Environment Server route"),
             ({"environment_server_routes": {"swe:test": "agent"}}, "must name an Environment Server"),
+            ({"environment_server_routes": {"swe:test": ""}}, "must name an Environment Server"),
             (
                 {"environment": {"environment_servers": {"single_agent_turn": {"agent_server": {"name": "missing"}}}}},
                 "agent_server",
@@ -1232,6 +1232,72 @@ class TestMaterializedTasksetBenchmark:
         config.update(change)
         with pytest.raises(ConfigError, match=message):
             resolve_dataset_agent(config, "resources", taskset="swe:test")
+
+    @pytest.mark.parametrize("pin", [None, "agent"])
+    def test_a_taskset_without_a_route_resolves_like_a_flat_dataset(self, config, pin):
+        from nemo_gym.config.global_config import resolve_dataset_agent
+
+        # Without a route the taskset only names the tasks, so the dataset needs today's agent -> resources edge and
+        # may pin its agent, as a dataset without a taskset may.
+        config.environment_server_routes = {}
+        config.agent.responses_api_agents.impl.resources_server = {"type": "resources_servers", "name": "resources"}
+
+        assert resolve_dataset_agent(config, "resources", pin=pin, taskset="swe:test") == "agent"
+
+    @pytest.mark.parametrize("routes", ["absent", {}, {"other:test": "environment"}])
+    def test_routes_without_the_taskset_leave_its_dataset_flat(self, config, routes):
+        from nemo_gym.config.global_config import resolve_dataset_agent
+
+        if routes == "absent":
+            del config["environment_server_routes"]
+        else:
+            config.environment_server_routes = routes
+        config.agent.responses_api_agents.impl.resources_server = {"type": "resources_servers", "name": "resources"}
+
+        assert resolve_dataset_agent(config, "resources", taskset="swe:test") == "agent"
+
+    @pytest.mark.parametrize("routes", [["environment"], "environment", None])
+    def test_a_routes_value_that_is_not_a_mapping_is_refused(self, config, routes):
+        from nemo_gym.config.config_types import ConfigError
+        from nemo_gym.config.global_config import resolve_dataset_agent
+
+        # Only an absent key means no routes. Collation and rollout collection refuse a list, a string or null, so
+        # discovery and manifest validation must not accept it as a dataset without a route.
+        config.environment_server_routes = routes
+        config.agent.responses_api_agents.impl.resources_server = {"type": "resources_servers", "name": "resources"}
+
+        with pytest.raises(ConfigError, match="must map each taskset to an Environment Server"):
+            resolve_dataset_agent(config, "resources", taskset="swe:test")
+
+    def test_an_unrouted_taskset_lists_collates_and_dispatches_as_flat_rows(self, config, tmp_path):
+        import json
+
+        from nemo_gym.config.global_config import TASKSET_STAMP_KEY_NAME
+        from nemo_gym.data.dataset_preparation import TrainDataProcessor
+        from nemo_gym.environment.benchmarks import BenchmarkConfig
+        from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig, RolloutCollectionHelper
+
+        config.environment_server_routes = {}
+        config.agent.responses_api_agents.impl.resources_server = {"type": "resources_servers", "name": "resources"}
+        benchmark = BenchmarkConfig.from_initial_config_dict(
+            path=tmp_path / "config.yaml", initial_config_dict=config, strict=False
+        )
+        assert (benchmark.agent_name, benchmark.environment_server) == ("agent", None)
+
+        row = {"instance_id": "task", "responses_create_params": {"input": "fix it"}, "answer": "expected"}
+        (tmp_path / "source.jsonl").write_text(json.dumps(row) + "\n")
+        config.update({"mode": "train_preparation", "output_dirpath": str(tmp_path / "collated")})
+        TrainDataProcessor().run(config)
+        (loaded,) = RolloutCollectionHelper()._preprocess_rows_from_config(
+            RolloutCollectionConfig(
+                input_jsonl_fpath=str(tmp_path / "collated/benchmark.jsonl"), output_jsonl_fpath="unused"
+            )
+        )
+
+        assert "task_input" not in loaded and loaded["answer"] == "expected"
+        assert loaded[TASKSET_STAMP_KEY_NAME] == "swe:test"
+        assert loaded["task_source"] == "resources"
+        assert "_ng_environment_server" not in loaded  # today's flat routing: the agent's Environment Server
 
     def test_conflicting_pin_is_rejected(self, config):
         from nemo_gym.config.config_types import ConfigError

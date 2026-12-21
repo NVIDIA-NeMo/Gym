@@ -130,6 +130,29 @@ When `return_token_id_information: true`, generation token IDs are read from
 the native `logprobs.tokens` (`"token_id:<int>"`) entries and prompt token IDs
 from `prompt_logprobs` — no separate `/tokenize` round-trip is needed.
 
+### Comparing reasoning in captured Chat tool turns
+
+`match_chat_tool_reasoning: true` lets the capture matcher compare an
+assistant tool reply that starts with one `<think>...</think>` block with
+an echo of the same text in `reasoning_content`. The comparison requires
+the same thinking, visible text, and tool calls, including argument key order.
+Requests and replies retain their original format. Responses and Messages
+endpoints do not use this comparison.
+
+Enable this at the beginning of a fresh capture lineage after checking that
+the model's Chat renderer treats these forms equivalently. Existing capture
+rows retain the fingerprints recorded when they were written.
+
+### Matching Hermes parallel tool IDs with `fingerprint` parent resolution
+
+Set `match_hermes_parallel_tool_ids: true` alongside `match_chat_tool_reasoning: true` on a
+fresh Chat capture lineage with `parent_resolution: fingerprint` and a renderer that omits tool-call IDs. This matches
+Hermes's exact deterministic aliases for a reasoning-bearing assistant turn
+with a complete parallel batch of `chatcmpl-tool-…` IDs. The echoed batch must bind every result to its own call
+in order. Tool names, argument order and values, and visible text still have to
+match. Model requests, replies, and terminal attribution retain their original IDs.
+Qualify the renderer and a parallel-tool replay before enabling this setting.
+
 ## Turn priority
 
 With `priority_by_turn: true`, every engine call carries vLLM's request `priority`, set to minus the number of assistant messages in the call's history: 0 for the first model call of a rollout, -1 for the second, and so on. Serve the engine with `--scheduling-policy priority` (vLLM runs a smaller priority first and preempts it last), and the later model calls of rollouts already in flight are scheduled before the first model calls of new ones, so started rollouts finish sooner when the engine is saturated. Without that policy the value does not change scheduling.

@@ -557,7 +557,12 @@ def _openclaw_reported_version(openclaw_bin: str, node_bin_dir: str | None) -> s
         return None
     if completed.returncode != 0:
         return None
-    match = re.search(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", completed.stdout)
+    return parse_openclaw_version_output(completed.stdout)
+
+
+def parse_openclaw_version_output(stdout: str) -> str | None:
+    """Extract the release from the output of openclaw --version."""
+    match = re.search(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", stdout)
     return match.group(0) if match else None
 
 

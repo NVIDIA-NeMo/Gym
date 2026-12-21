@@ -90,9 +90,18 @@ references. Tool arguments currently live in the canonical invocation conversati
 Missing canonical evidence is not repaired from duplicate capture/observation
 attachments, and those copies are not compared for consistency.
 
-`--capture-dir` retains capture sidecars in input provenance only. It cannot
-supply or invalidate evidence at the designated locations. `--require-sandbox`
-requires a saved sandbox record; sandbox records are checked whenever present.
+`--capture-dir` names the run's `model_call_capture_dir`. Its capture files join
+the input provenance, and it is the one place evidence is read from outside the
+row: a run with `model_call_payloads: reference` keeps each model call's request
+in the capture and only a `payload_ref` in the row, so those requests (and the
+turn questions built from them) are resolved from the capture before the checks
+run, and a referenced row gets the same result as the row written inline.
+Without `--capture-dir`, or when a referenced capture line cannot be read, the
+row is not checked: the inspection stops with `PayloadsUnresolved`, naming the
+capture lines it could not read, and publishes no report. Pass the run's capture
+dir, or resolve the rows first with `nemo_gym.rollouts.resolve_model_call_payloads`.
+`--require-sandbox` requires a saved sandbox record; sandbox records are checked
+whenever present.
 
 Each inspection atomically publishes an immutable directory containing:
 
