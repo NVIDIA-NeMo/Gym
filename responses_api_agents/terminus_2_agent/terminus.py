@@ -156,9 +156,9 @@ class StandaloneTerminus2(Terminus2):
     # Its undecorated method leaves NemoGymLLM.call's retry of transient model errors as the only layer.
     _query_llm_without_retries = Terminus2._query_llm.__wrapped__
 
-    # Context recovery removes at least this many of the latest message pairs before it summarizes. It stops on a
-    # token estimate that can fall well short of the server's count, so stopping as soon as the estimate fits can leave
-    # a chat that still overflows.
+    # Context recovery removes at least this many of the latest message pairs, or half the pairs of a shorter chat,
+    # before it summarizes. It stops on a token estimate that can fall well short of the server's count, so stopping as
+    # soon as the estimate fits can leave a chat that still overflows.
     _MIN_UNWOUND_MESSAGE_PAIRS = 10
 
     async def _query_llm(self, chat: Chat, *args: Any, **kwargs: Any) -> LLMResponse:
@@ -195,15 +195,15 @@ class StandaloneTerminus2(Terminus2):
         """Remove the latest message pairs until ``target_free_tokens`` are free, and no fewer than the minimum.
 
         Harbor calls this only after a turn overflowed the context window, right before its full summary. The first
-        message, which holds the task and the response format, stays.
+        message, which holds the task and the response format, stays. A short chat keeps its older half for the summary.
+        Past the minimum, the unwind stops on litellm's estimate: the chat is then shorter than the messages the server
+        counted, so ``_count_total_tokens`` falls back to it.
         """
         context_limit = self._llm.get_model_context_limit()
+        minimum_pairs = min(self._MIN_UNWOUND_MESSAGE_PAIRS, (len(chat.messages) // 2 + 1) // 2)
         removed_pairs = 0
         while len(chat.messages) > 1:
-            if (
-                removed_pairs >= self._MIN_UNWOUND_MESSAGE_PAIRS
-                and context_limit - self._count_total_tokens(chat) >= target_free_tokens
-            ):
+            if removed_pairs >= minimum_pairs and context_limit - self._count_total_tokens(chat) >= target_free_tokens:
                 break
             chat._messages = chat.messages[: max(len(chat.messages) - 2, 1)]
             removed_pairs += 1
