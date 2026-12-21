@@ -31,24 +31,40 @@ For example, in Terminal-Bench 2.1 a log can show `fix-git` while the result rec
 
 ## Taskset versions
 
-Record the full taskset after pulling or generating it. This example saves the index beside the
-Terminal-Bench 2.1 entry. Run the last command in any checkout with the same inputs to verify the
-version without changing the files.
+Each catalog version has a `taskset-index.json` beside `taskset.yaml` in Git. The index lists every
+task and its checksums, including tasks excluded from a run. Compare two versions in Git to see which
+tasks changed. Keep the original inputs available for rollback. An index cannot restore missing files.
+
+**Verify an existing version.** Terminal-Bench 2.1 already has an index. Pull the tasks and check all
+89 against that file. The check leaves the index and task files untouched.
 
 ```bash
 gym dataset pull terminal_bench_2_1
 folder=environments/harbor/terminal_bench_2_1
-gym dataset index "$folder" --output "$folder/taskset-index.json"
 gym dataset index "$folder" --output "$folder/taskset-index.json" --check
 ```
+
+**Publish a version.** Set `version` in `taskset.yaml` and prepare the full taskset. Set `folder` to the
+entry directory. For the first version, generate the index directly there. For an update, generate it
+at a fresh path outside the taskset, review the changes and replace the tracked file. NeMo Gym refuses
+to overwrite an existing index.
+
+```bash
+# First version only
+gym dataset index "$folder" --output "$folder/taskset-index.json"
+
+# For each version, verify before committing
+gym dataset index "$folder" --output "$folder/taskset-index.json" --check
+git add "$folder/taskset.yaml" "$folder/taskset-index.json"
+```
+
+Commit any changed inputs with these files. Git keeps the previous index at the previous commit.
+Only publish entries where the task names and source references can be shared with every reader.
 
 The index copies `name` and `version` from `taskset.yaml` into `taskset_id` and `taskset_version`.
 `taskset_id` is the stable catalog name. For example, a run can use `taskset: wordle:train` while
 the index records `wordle`. Use `taskset_id`, `taskset_version` and `task_id` together to look up
 a task because different tasksets can reuse the same task ID.
-
-The index covers every task, including those a run leaves out. You can commit it with an entry when the task
-names and source information are shareable. Keep a retrievable copy of the inputs for rollback.
 
 | To find | Look for |
 | --- | --- |
@@ -59,18 +75,19 @@ names and source information are shareable. Keep a retrievable copy of the input
 | A Harbor package | `task_id` comes from `[task].name` or the folder name if the table is absent. `task_version` appears only when Harbor declares a version. Use `digest` for content checks. |
 
 Use a new taskset version and regenerate the index when the tasks change. A shared verifier fix can change
-Gym scores while the upstream dataset version stays the same. Pre-commit checks tracked task folders and
-templates (including `tasks.jsonl`) even when there is no saved index. It also checks source pins, task overrides,
-timeout and resource multipliers, dataset-level `task_data.py` and `verifier.py`, and saved indexes.
-Changing only the repeat count or a catalog label leaves the tasks unchanged.
+NeMo Gym scores while the upstream dataset version stays the same. Pre-commit requires the index and
+checks its name and version. It requires a version change for edits to tracked tasks, templates,
+`dataset.toml`, shared `task_data.py` or `verifier.py`, source revisions, original ID mappings or index content.
+Editing maintainers or the description in `taskset.yaml` leaves the index unchanged.
 
 For example, increasing the verifier timeout for `fix-git` in `dataset.toml` changes that task's
 `digest` and the `dataset_digest`. All 89 task folders stay the same, so their `folder_digest` values
 stay the same too. The index covers image references in task files. To reproduce the container,
 also record the image digest resolved by the build or the run.
 
-The unit tests verify saved indexes against task folders and templates in the checkout. For externally
-stored tasks, pull or generate the inputs and run `--check` where the files are available.
+The unit tests rebuild indexes for task folders and templates in Git. For external tasks, they check
+the source and recompute the dataset checksum from the recorded folder checksums and files in Git.
+Pull or generate the tasks and run `--check` to verify the actual files and each task's settings.
 
 The dataset digest covers the bytes of `dataset.toml`, including comments and line endings. When resuming,
 Gym compares the selected tasks' digests and any taskset version recorded on both sides. It accepts older

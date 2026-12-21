@@ -393,11 +393,11 @@ once. See [Add a Benchmark](/main/contribute/environments/adding-a-benchmark#con
 
 ### `gym dataset index`
 
-Run `gym dataset index FOLDER --output FILE` after pulling or generating the tasks. Pass the folder containing
-`taskset.yaml`. Save the [taskset index](/main/reference/task-folder-storage#taskset-versions) as
-`FOLDER/taskset-index.json` or outside the dataset. Gym refuses to overwrite a file.
-Add `--check` to compare the local tasks with an existing index without updating any input files.
-Both commands work offline and require no image builds.
+Run `gym dataset index FOLDER --output FOLDER/taskset-index.json` after preparing the full taskset.
+Commit the [taskset index](/main/reference/task-folder-storage#taskset-versions) beside `taskset.yaml`.
+Add `--check` to verify an existing index without writing files. To update a version, generate the
+replacement outside the taskset first. NeMo Gym refuses to overwrite a file. Neither operation needs
+network access or image builds once the tasks are present.
 
 For a taskset with `taskset.yaml`, the index and results share the same task ID. For example, when
 running `gym eval run` or `gym dataset validate`, both `--only-tasks fix-git` and

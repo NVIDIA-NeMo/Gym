@@ -70,7 +70,7 @@ repos:
         files: ^(benchmarks|environments)/.*manifest\.yaml$
         pass_filenames: true
       - id: check-taskset-versions
-        name: Require a version change for changed taskset inputs or index
+        name: Require a taskset index and a version change for changed inputs or index
         language: python
         entry: python scripts/check_taskset_versions.py
         additional_dependencies: [pyyaml]

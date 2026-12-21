@@ -32,8 +32,14 @@ def _repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ENTRY.mkdir(parents=True)
     (ENTRY / "taskset.yaml").write_text(yaml.safe_dump(FIELDS))
     (ENTRY / "dataset.toml").write_text(CONFIG)
+    _write_index()
     _git("add", "environments")
     _git("commit", "-qm", "Add taskset")
+
+
+def _write_index(version: str = "1", folder: Path = ENTRY) -> None:
+    index = {"taskset_id": FIELDS["name"], "taskset_version": version, "dataset_digest": "a" * 64}
+    (folder / "taskset-index.json").write_text(json.dumps(index))
 
 
 def _check(error: str | None = None, *, stage: bool = True) -> None:
@@ -46,15 +52,16 @@ def _check(error: str | None = None, *, stage: bool = True) -> None:
         assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize("change", ["source", "upstream", "revision"])
+@pytest.mark.parametrize("change", ["source", "upstream", "revision", "original_ids"])
 def test_pin_requires_a_version_change_after_a_move(change: str) -> None:
     moved = ENTRY.rename("environments/example")
-    config = CONFIG + "# comment only\n"
-    (moved / "dataset.toml").write_text(config)
+    config = CONFIG
     _check()
     fields = {**FIELDS, "version": " 1 "}
     if change == "revision":
         fields["source_revision"] = "b" * 40
+    elif change == "original_ids":
+        fields["original_task_ids"] = {"example": "original/example"}
     elif change == "source":
         config = config.replace("@v1", "@v2")
     else:
@@ -63,15 +70,32 @@ def test_pin_requires_a_version_change_after_a_move(change: str) -> None:
     (moved / "taskset.yaml").write_text(yaml.safe_dump(fields))
     _check("Set a new taskset version")
     (moved / "taskset.yaml").write_text(yaml.safe_dump({**fields, "version": "2"}))
+    _write_index("2", moved)
     _check()
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_index_must_be_staged_for_new_and_existing_entries(existing: bool) -> None:
+    _git("rm", "--cached", str(ENTRY / "taskset-index.json"))
+    if not existing:
+        _git("rm", "--cached", str(ENTRY / "taskset.yaml"))
+    _git("commit", "-qm", "Simulate a base without an index")
+    if not existing:
+        _check(stage=False)
+        _git("add", str(ENTRY / "taskset.yaml"))
+    _check("taskset-index.json", stage=False)
+    _check()
+
+
+def test_index_cannot_be_dropped_on_version_change() -> None:
+    (ENTRY / "taskset-index.json").unlink()
+    (ENTRY / "taskset.yaml").write_text(yaml.safe_dump({**FIELDS, "version": "2"}))
+    _check("taskset-index.json")
 
 
 def test_index_must_match_the_version_and_stay_fixed() -> None:
     path = ENTRY / "taskset-index.json"
-    index = {"taskset_id": "examples/demo", "taskset_version": "1", "dataset_digest": "a" * 64}
-    path.write_text(json.dumps(index))
-    _check()
-    _git("commit", "-qm", "Record first index")
+    index = json.loads(path.read_text())
     path.write_text(json.dumps(index, indent=2))
     _check()
     path.write_text(json.dumps({**index, "dataset_digest": "b" * 64}))
@@ -106,13 +130,15 @@ def test_gym_overrides_require_a_version_change(setting: str) -> None:
     config.write_text(CONFIG + setting + "\n")
     _check("Set a new taskset version")
     (ENTRY / "taskset.yaml").write_text(yaml.safe_dump({**FIELDS, "version": "2"}))
+    _write_index("2")
     _check()
 
 
-def test_repeat_count_and_catalog_labels_do_not_change_tasks() -> None:
-    config = CONFIG.replace("[gym]", "[gym]\nverified = true\nname = 'label'")
-    (ENTRY / "dataset.toml").write_text(config + "[gym.defaults]\nnum_repeats = 3\n")
+def test_catalog_edits_do_not_change_the_index_but_toml_bytes_do() -> None:
+    (ENTRY / "taskset.yaml").write_text(yaml.safe_dump({**FIELDS, "description": "Updated description"}))
     _check()
+    (ENTRY / "dataset.toml").write_text(CONFIG + "# comment only\n")
+    _check("Set a new taskset version")
 
 
 @pytest.mark.parametrize("filename", ["verifier.py", "task_data.py"])
@@ -121,6 +147,7 @@ def test_dataset_files_require_a_version_change_for_add_edit_and_delete(filename
     path.write_text("SCORE = 1\n")
     _check("Set a new taskset version")
     (ENTRY / "taskset.yaml").write_text(yaml.safe_dump({**FIELDS, "version": "2"}))
+    _write_index("2")
     _check()
     _git("commit", "-qm", "Add dataset file")
     path.write_text("SCORE = 0\n")
@@ -139,7 +166,7 @@ def test_dataset_files_require_a_version_change_for_add_edit_and_delete(filename
         "tests/verifier.py",
     ],
 )
-def test_tracked_task_and_template_edits_require_a_version_without_an_index(filename: str) -> None:
+def test_tracked_task_and_template_edits_require_a_version_even_if_the_index_is_unchanged(filename: str) -> None:
     (ENTRY / "dataset.toml").unlink()
     template = not filename.startswith("group/")
     task = ENTRY if template else ENTRY / "group/one"
@@ -153,7 +180,7 @@ def test_tracked_task_and_template_edits_require_a_version_without_an_index(file
     if path != rows:
         path.write_text("before\n")
     _git("add", "environments")
-    _git("commit", "-qm", "Track task inputs without an index")
+    _git("commit", "-qm", "Track task inputs")
 
     (ENTRY / "README.md").write_text("Documentation only")
     _check()
@@ -161,6 +188,7 @@ def test_tracked_task_and_template_edits_require_a_version_without_an_index(file
     _check(stage=False)
     _check("Set a new taskset version")
     (ENTRY / "taskset.yaml").write_text(yaml.safe_dump({**FIELDS, "version": "2"}))
+    _write_index("2")
     _check()
     _git("commit", "-qm", "Update the taskset version")
     path.unlink()

@@ -1,12 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Require a taskset version change when an entry changes the source, Gym inputs or saved index."""
+"""Require a committed index per taskset and a version change when its inputs or index change."""
 
 import json
 import os
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 
 import yaml
@@ -44,9 +43,8 @@ def _entries(base: str | None) -> dict[Path, dict[Path, bytes]]:
 def _task_inputs(files: dict[Path, bytes]) -> dict[Path, bytes]:
     """Tracked tasks, template inputs and shared Gym code, relative to the catalog entry."""
     roots = {path.parent for path in files if path.name == "task.toml"}
-    # The template renderer skips these at the root. Source pins and overrides are compared separately.
+    # The template renderer skips these at the root.
     excluded = {
-        "dataset.toml",
         "taskset.yaml",
         "taskset-index.json",
         "README.md",
@@ -54,13 +52,15 @@ def _task_inputs(files: dict[Path, bytes]) -> dict[Path, bytes]:
         "compose-images.json",
         "built-images.json",
     }
+    # The dataset checksum covers the entire TOML file, even for pulled tasks.
+    shared = {Path("dataset.toml"), Path("task_data.py"), Path("verifier.py")}
     inputs = {}
     for path, identity in files.items():
         if path.parent == Path(".") and path.name in excluded:
             continue
         if path.parts[0].startswith(".") and path.name != ".gitignore":
             continue
-        if path in (Path("task_data.py"), Path("verifier.py")) or any(parent in roots for parent in path.parents):
+        if path in shared or any(parent in roots for parent in path.parents):
             inputs[path] = identity
     return inputs
 
@@ -81,21 +81,16 @@ def _pins(base: str | None) -> dict[str, tuple[str, object, object, Path]]:
         name, version = fields["name"].strip(), fields["version"].strip()
         if name in pins:
             raise ValueError(f"{path}: duplicate taskset name {name!r}")
-        config = tomllib.loads(_read(base, root / "dataset.toml").decode()) if Path("dataset.toml") in files else {}
-        upstream = config.get("dataset", {})
-        gym = config.get("gym", {})
-        # Match GymDatasetConfig.shapes_tasks. A run's repeat count and catalog labels do not change a task.
-        defaults = {key: value for key, value in gym.get("defaults", {}).items() if key != "num_repeats"}
-        inputs = (
-            gym.get("source"),
-            defaults,
-            gym.get("tasks", {}),
-            _task_inputs(files),
-            fields.get("source_revision"),
-            upstream.get("name"),
-            upstream.get("version"),
-        )
-        saved = _read(base, root / "taskset-index.json") if Path("taskset-index.json") in files else None
+        inputs = (_task_inputs(files), fields.get("source_revision"), fields.get("original_task_ids", {}))
+        # The base can predate indexing. Only enforce the requirement on what will be committed.
+        index_file = Path("taskset-index.json")
+        index_path = root / index_file
+        if base is None and index_file not in files:
+            raise ValueError(
+                f"{path}: commit {index_path} alongside taskset.yaml. "
+                f"Generate it with gym dataset index {root} --output {index_path}"
+            )
+        saved = _read(base, index_path) if index_file in files else None
         index = json.loads(saved) if saved is not None else None
         if saved is not None and (
             not isinstance(index, dict) or (index.get("taskset_id"), index.get("taskset_version")) != (name, version)

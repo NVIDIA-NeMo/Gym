@@ -1225,7 +1225,7 @@ def _register_dataset_index(parser: argparse.ArgumentParser) -> None:
         "--output",
         type=Path,
         required=True,
-        help="Taskset index file. Use taskset-index.json to keep it in the entry.",
+        help="Index path. Commit taskset-index.json beside taskset.yaml for catalog entries.",
     )
     parser.add_argument("--check", action="store_true", help="Verify the saved index instead of writing it.")
 

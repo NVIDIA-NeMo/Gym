@@ -156,10 +156,20 @@ A benchmark made of task folders carries its own verifiers and runs on the `harb
 
 ### Contribute a taskset
 
-For a pulled dataset, add `taskset.yaml` under `environments/harbor/<name>/`. For tasks you commit to Git,
-put it in `environments/<name>/` beside the task folders or template. Gym lists entries in both locations.
-You can still run a local Harbor dataset without this file. Keep the existing environment or benchmark
-manifest while its config is supported.
+To list a Harbor taskset in the NeMo Gym catalog, commit **`taskset.yaml` and `taskset-index.json` together**.
+Use `environments/harbor/<name>/` for pulled or generated tasks and `environments/<name>/` for task folders
+or templates you commit to Git. You can still run a local Harbor folder without registering it.
+
+| File | Purpose |
+| --- | --- |
+| `taskset.yaml` | Give the taskset its catalog name and version. Describe who maintains it and how it can be used. |
+| `dataset.toml` | Pin the source for a download and configure how the tasks run. Locally authored tasks can omit this file. |
+| `taskset-index.json` | Generate the full list of task IDs and checksums for this version, even when the task files live elsewhere. |
+
+NeMo Gym includes the entire `dataset.toml` in the dataset checksum. Keeping catalog fields in
+`taskset.yaml` lets you edit the description or maintainers without changing that checksum.
+Keep an existing `manifest.yaml` with its run config while that config is supported.
+
 The command below copies the selection fields from the current manifest. Run it once from the repository
 root with a converted Wordle training set in `$FOLDER` and the SHA-256 of the input rows in `$SHA256`.
 
@@ -201,7 +211,9 @@ if it declares a license. Without a type, a license selects `validation` and no 
 
 Pin a Harbor source in `dataset.toml` with a version or digest. For generated tasks, record the input commit
 or SHA-256 in `source_revision` and the exact preparation command and dependencies in the README. Keep the
-entry usable from a fresh checkout. Bump `version` when a pin or task changes.
-[Save a taskset index](/main/reference/task-folder-storage#taskset-versions) to let another checkout verify
-the exact inputs. Compare scores on the same tasks before and after conversion, including
-an incorrect answer. Attach the comparison to the pull request. Run the validation and smoke checks above before switching users to the converted entry.
+entry usable from a fresh checkout.
+
+After pulling or generating **all** tasks, [generate and verify the index](/main/reference/task-folder-storage#taskset-versions).
+Commit it beside `taskset.yaml` in the same pull request. Include the `--check` result for external tasks
+so reviewers know the files match. Compare scores on the same tasks before and after conversion, including
+an incorrect answer. Attach the comparison to the pull request and run the validation and smoke checks above.

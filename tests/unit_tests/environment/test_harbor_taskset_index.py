@@ -13,11 +13,13 @@ import yaml
 from nemo_gym.cli.main import main
 from nemo_gym.data.tasks.harbor import entries
 from nemo_gym.data.tasks.harbor.dataset_config import TASKSET_INDEX_FILE, read_dataset_config
-from nemo_gym.data.tasks.harbor.manifest import Manifest
+from nemo_gym.data.tasks.harbor.hub import canonical_reference
+from nemo_gym.data.tasks.harbor.manifest import Manifest, dataset_digest, dataset_files_digest, dataset_toml_digest
 from nemo_gym.data.tasks.harbor.parameterized import is_template_folder
 from nemo_gym.data.tasks.harbor.prepare import prepare_target, resolve_agent
 from nemo_gym.data.tasks.harbor.run_summary import build_run_summary
-from nemo_gym.data.tasks.harbor.task import iter_task_folders
+from nemo_gym.data.tasks.harbor.task import iter_task_folders, task_digest
+from nemo_gym.data.tasks.harbor.taskset import read_taskset
 from nemo_gym.environment.registry import _taskset_entries
 from nemo_gym.environment.taskset_index import index_taskset
 from tests.helpers.harbor_taskset import write_taskset
@@ -196,7 +198,7 @@ def test_pulled_data_uses_entry_metadata_and_checks_source(tmp_path: Path, monke
     _catalog(folder)
     destination = entries.prepare_destination(entries.find_entry("example"))
     write_task(destination / "hello")
-    output = tmp_path / "version.json"
+    output = folder / TASKSET_INDEX_FILE
     with pytest.raises(ValueError, match="no fetch record"):
         index_taskset(folder, output)
     with pytest.raises(ValueError, match="no fetch record"):
@@ -205,6 +207,12 @@ def test_pulled_data_uses_entry_metadata_and_checks_source(tmp_path: Path, monke
     index_taskset(folder, output)
     index = json.loads(output.read_text())
     assert index["source"] == source
+    assert _check_checkout_indexes(tmp_path) == [output]
+    stale = {**index["tasks"][0], "digest": "0" * 64}
+    output.write_text(json.dumps({**index, "tasks": [stale]}))
+    with pytest.raises(AssertionError, match="task digest"):
+        _check_checkout_indexes(tmp_path)
+    output.write_text(json.dumps(index))
     prepared = prepare_target("example", output_root=tmp_path / "results")
     assert prepared.folder == destination
     assert prepared.taskset == index["taskset_id"]
@@ -212,6 +220,8 @@ def test_pulled_data_uses_entry_metadata_and_checks_source(tmp_path: Path, monke
     table = folder / "dataset.toml"
     original = table.read_bytes()
     table.write_bytes(original + b"# changed\n")
+    with pytest.raises(AssertionError, match="dataset_digest"):
+        _check_checkout_indexes(tmp_path)
     with pytest.raises(ValueError, match="entry files differ"):
         index_taskset(folder, output, check=True)
     assert (destination / "dataset.toml").read_bytes() == original
@@ -278,14 +288,34 @@ def _check_checkout_indexes(root: Path) -> list[Path]:
     for entry in _taskset_entries(root):
         folder = entry.path
         index = folder / TASKSET_INDEX_FILE
-        if not index.is_file() or read_dataset_config(folder).source:
-            continue
-        if is_template_folder(folder) or iter_task_folders(folder):
+        saved = json.loads(index.read_text(encoding="utf-8"))
+        assert (saved["taskset_id"], saved["taskset_version"]) == (entry.name, entry.taskset_version), index
+        config = read_dataset_config(folder)
+        if not config.source and (is_template_folder(folder) or iter_task_folders(folder)):
             index_taskset(folder, index, check=True)
-            checked.append(index)
+        else:
+            # Git has the settings and shared code. Use the recorded folder checksums until the tasks are available.
+            metadata = read_taskset(folder)
+            if config.source:
+                assert saved["source"] == canonical_reference(config.source), index
+            assert saved.get("source_revision") == metadata.source_revision, index
+            tasks = saved["tasks"]
+            assert tasks and len({row["task_id"] for row in tasks}) == len(tasks), index
+            digests = {}
+            for row in tasks:
+                name = row.get("folder", row["task_id"])
+                digests[name] = row["folder_digest"]
+                assert row.get("original_task_id") == metadata.original_task_ids.get(name), index
+                # Only the task files tell us which tasks use a shared verifier.
+                if not (folder / "verifier.py").exists():
+                    expected = task_digest(row["folder_digest"], config, name)
+                    assert row["digest"] == expected, f"{index}: stale task digest for {name}"
+            assert len(digests) == len(tasks), index
+            expected = dataset_digest(digests, dataset_toml_digest(folder), dataset_files_digest(folder))
+            assert saved["dataset_digest"] == expected, f"{index}: stale dataset_digest"
+        checked.append(index)
     return checked
 
 
 def test_repository_taskset_indexes() -> None:
-    if not _check_checkout_indexes(ROOT):
-        pytest.skip("No indexed tasksets with tasks or templates in this checkout")
+    _check_checkout_indexes(ROOT)
