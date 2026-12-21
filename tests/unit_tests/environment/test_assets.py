@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+from nemo_gym.data.tasks.harbor.dataset_config import TASKSET_FILE
+from nemo_gym.data.tasks.harbor.entries import entry_target
 from nemo_gym.environment.assets import asset_config_path
 from nemo_gym.environment.registry import RegistryError, discover_environment_catalog
 from tests.unit_tests.environment.test_registry import _manifest, _write_manifest
@@ -171,11 +173,17 @@ class TestConfigPaths:
             asset_config_path("benchmark", "suite/verifed")
 
 
-def test_every_listed_catalog_name_selects_its_own_config() -> None:
-    # Every benchmark and environment `gym list` prints must load, through the selector, the config it lists.
+def test_every_listed_catalog_entry_selects_its_own_config_or_task_folder() -> None:
     for entry in discover_environment_catalog():
         if entry.resources_server_selector is not None:
             continue  # resources-server workloads are selected with `--resources-server`
+        if entry.config_path == entry.taskset_path:
+            # Standalone Harbor entries run with `gym eval run <target>` by entry name or folder path.
+            assert entry.harbor_target, entry.name
+            target = entry_target(entry.harbor_target)
+            folder = target.folder if target is not None else Path(entry.harbor_target)
+            assert (folder / TASKSET_FILE).resolve() == entry.taskset_path.resolve(), entry.name
+            continue
         resolved = Path(asset_config_path(entry.kind, entry.name))
         assert resolved == entry.config_path.resolve(), f"`--{entry.kind} {entry.name}` does not select its config"
 
