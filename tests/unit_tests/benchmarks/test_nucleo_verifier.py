@@ -457,14 +457,25 @@ class _Metric:
         return self.status.value == "OK" and self.value is not None
 
 
+def _record(tm, lddt_ost, flags=(), n_model_chains=1, n_ref_chains=1):
+    return type("Record", (), {
+        "tm": tm, "lddt_ost": lddt_ost, "flags": list(flags),
+        "n_model_chains": n_model_chains, "n_ref_chains": n_ref_chains,
+    })()
+
+
 def score_pair(model, reference, *, tm_only=False, **kwargs):
-    """The model file holds `tm,lddt`, or `fail`."""
+    """The model file holds `tm,lddt`, or `fail`; `tm,lddt,FLAG+FLAG,n_model_chains,n_ref_chains` adds the flags and
+    the chain counts of the record."""
     text = Path(model).read_text().strip()
     if text == "fail":
-        return type("Record", (), {"tm": _Metric(None, "ALIGNMENT_FAILED"), "lddt_ost": _Metric(None, "ALIGNMENT_FAILED")})()
-    tm, lddt = (float(part) for part in text.split(","))
+        return _record(_Metric(None, "ALIGNMENT_FAILED"), _Metric(None, "ALIGNMENT_FAILED"))
+    parts = text.split(",")
+    tm, lddt = float(parts[0]), float(parts[1])
+    flags = parts[2].split("+") if len(parts) > 2 and parts[2] else []
+    n_model_chains, n_ref_chains = (int(parts[3]), int(parts[4])) if len(parts) > 4 else (1, 1)
     lddt_metric = _Metric(None, "NOT_APPLICABLE") if tm_only else _Metric(lddt)
-    return type("Record", (), {"tm": _Metric(tm), "lddt_ost": lddt_metric})()
+    return _record(_Metric(tm), lddt_metric, flags, n_model_chains, n_ref_chains)
 ''',
 }
 
@@ -502,6 +513,42 @@ def test_the_wrapper_maps_the_scorer_record_to_a_pair_score(sb, tmp_path, isolat
     assert "ALIGNMENT_FAILED" in failed.note
     model.write_text("inf,0.4\n")  # a non-finite TM-score is no TM-score
     assert scorer.score(model, model, tm_only=False).tm is None
+
+
+PACKED = "SURPLUS_MODEL_CHAIN+CHAIN_MAP_AMBIGUOUS"
+
+
+@pytest.mark.parametrize("tm_only", [True, False])
+def test_a_model_with_chains_to_spare_on_an_ambiguous_chain_map_has_no_score(sb, tmp_path, isolated_imports, tm_only):
+    """Nucleo's matcher would pick which of the model's chains to score by their closeness to the reference."""
+    _fake_nucleo(tmp_path)
+    scorer = sb.NucleoScorer(tmp_path)
+    model = tmp_path / "model.pdb"
+    model.write_text(f"1.0,0.9,{PACKED},8,2\n")  # a perfect-looking score: four dimers packed into one file
+    packed = scorer.score(model, model, tm_only=tm_only)
+    assert (packed.tm, packed.lddt) == (None, None)
+    assert "8 model chains against 2" in packed.note and "ambiguous" in packed.note
+
+
+@pytest.mark.parametrize(
+    "flags, counts",
+    [
+        pytest.param("SURPLUS_MODEL_CHAIN", "5,4", id="surplus-chain-alone-is-an-honest-outcome-with-a-dna-strand"),
+        pytest.param("CHAIN_MAP_AMBIGUOUS", "2,2", id="ambiguous-map-alone-is-the-two-copies-of-a-homodimer"),
+        pytest.param("CHAIN_MAP_AMBIGUOUS+CHAIN_MAP_RESOLVED_BY_GEOMETRY", "2,2", id="resolved-by-geometry"),
+        pytest.param("STOICHIOMETRY_DIFFERS+COVERAGE_INCOMPLETE", "1,2", id="other-flags"),
+        pytest.param("", "1,1", id="no-flags"),
+    ],
+)
+def test_a_model_is_scored_unless_it_has_both_the_surplus_and_the_ambiguity(
+    sb, tmp_path, isolated_imports, flags, counts
+):
+    _fake_nucleo(tmp_path)
+    scorer = sb.NucleoScorer(tmp_path)
+    model = tmp_path / "model.pdb"
+    model.write_text(f"0.6,0.5,{flags},{counts}\n")
+    scored = scorer.score(model, model, tm_only=False)
+    assert (scored.tm, scored.lddt) == (0.6, 0.5)
 
 
 # --- test.sh, run for real against the fake package --------------------------------------------------------------------
@@ -553,6 +600,19 @@ def test_test_sh_grades_a_bundle_through_the_wrapper_and_exits_zero(world, shell
     assert reward["reward"] == pytest.approx(0.72)
     assert reward["n_unscorable"] == 1
     assert reward["lddt_best5"] == pytest.approx(0.60)
+
+
+def test_test_sh_scores_a_packed_model_zero_and_the_honest_models_as_they_are(world, shell):
+    """Five files, one of them four dimers packed into eight chains that the fake scorer would rate 0.99: the reward
+    is the best of the others, and the file is counted as unscorable."""
+    packed = f"0.99,0.90,{PACKED},8,2"
+    _write_real_format_models(world, "expert", ["0.41,0.30", "0.72,0.60", packed, "0.30,0.20", "0.60,0.52"])
+    status, output = shell()
+    assert status == 0, output
+    reward = _reward(world)
+    assert reward["reward"] == pytest.approx(0.72)
+    assert reward["n_unscorable"] == 1
+    assert reward["lddt_n"] == 5  # the packed model counts as lDDT 0, like its TM
 
 
 def test_test_sh_exits_zero_with_a_zero_reward_when_there_is_no_bundle(world, shell):

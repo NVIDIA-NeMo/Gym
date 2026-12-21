@@ -23,6 +23,8 @@ What may end in exit 75 (a masked rollout, `harbor:verifier_unavailable`) is onl
 missing setting, a reference that is not the pinned file, a scorer or tool that is not the pinned version, and a
 reference that does not score 1 against itself. Everything derived from the agent's files is a measured outcome: a
 missing or incomplete bundle, or a model the scorer cannot read or match to the reference, scores 0 for that model.
+So does a model with more chains than the reference on a target whose chains are interchangeable: the scorer would
+choose which of the model's chains to score by their closeness to the reference.
 """
 
 import hashlib
@@ -45,6 +47,11 @@ WITHHELD_MARKER = "DO_NOT_SHIP.md"
 MAX_MODEL_BYTES = 128 * 1024 * 1024
 # A reference scored against itself must reproduce itself, or the scorer or the file is broken.
 CANARY_MIN_TM = 0.99
+# Flags of Nucleo's chain matcher (`benchmark/scoring/align.py`). It resolves interchangeable chains by their closeness
+# to the reference. With chains to spare it also picks WHICH of the model's chains to score that way, and no metric
+# penalises the rest. Together the two flags mean the model's own extra chains were a menu the reference chose from.
+SURPLUS_CHAINS_FLAG = "SURPLUS_MODEL_CHAIN"
+AMBIGUOUS_CHAIN_MAP_FLAG = "CHAIN_MAP_AMBIGUOUS"
 
 
 class VerifierUnavailable(Exception):
@@ -84,6 +91,17 @@ class NucleoScorer:
 
     def score(self, model: Path, reference: Path, *, tm_only: bool) -> PairScore:
         record = self._score_pair(model, reference, tm_only=tm_only)
+        if SURPLUS_CHAINS_FLAG in record.flags and AMBIGUOUS_CHAIN_MAP_FLAG in record.flags:
+            # Either flag alone is an honest outcome: a surplus chain on a target with a DNA strand, an ambiguous map
+            # for the two copies of a homodimer. Both together let an agent pack candidate arrangements into one file.
+            return PairScore(
+                tm=None,
+                lddt=None,
+                note=(
+                    f"{record.n_model_chains} model chains against {record.n_ref_chains} in the reference, "
+                    "and the chain map is ambiguous: extra chains would let the reference choose what is scored"
+                ),
+            )
         return PairScore(
             tm=_finite(record.tm.value) if record.tm.is_ok else None,
             lddt=_finite(record.lddt_ost.value) if record.lddt_ost.is_ok else None,
