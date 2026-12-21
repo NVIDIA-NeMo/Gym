@@ -1,6 +1,6 @@
 # Deployment overlay for SWE-Interact (https://github.com/scaleapi/SWE-Interact) on the Harbor task shape:
 #
-#   gym eval run <SWE-Interact>/data/multiturn --agent codex_agent --sandbox opensandbox \
+#   gym eval run swe_interact --agent codex_agent --sandbox opensandbox \
 #     --config environments/harbor/swe_interact/swe_interact.yaml \
 #     --model-type openai_model --model <model> --model-url <url>
 #

@@ -1,0 +1,23 @@
+name: agentic_vbench
+version: 0.1.0
+kind: benchmark
+description: The 100 Agentic-VBench tasks for repairing, assembling, sequencing and repurposing videos.
+maintainers:
+- goelarushi
+capabilities:
+- multimodal_input_understanding
+- multimodal_input_understanding/temporal_media_understanding
+- tool_and_computer_use
+- tool_and_computer_use/multi_step_tool_use
+- reasoning
+- reasoning/spatial_temporal_reasoning
+domains:
+- general
+licensing: Apache-2.0
+requirements:
+  gpu: false
+  network: public
+primary_metric: mean/reward
+data_access: public
+intended_use: evaluation
+source_revision: 410a75fe3dae37de4344fc9e5317da089505330a

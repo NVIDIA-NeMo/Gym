@@ -1,0 +1,194 @@
+{
+  "dataset_digest": "2d2fe1bea604fb3b78dbd8ffbf7d00933f2923484d7cce9439a0c823ade9b096",
+  "schema_version": 1,
+  "source_revision": "e823fefcd509c7767df7f63b4733b9fb3df1b5aa",
+  "tasks": [
+    {
+      "digest": "88ba3ba01d2aefb0c857504ba8ea22d823ada36374956cbf39b91325c279f560",
+      "executable_files": [
+        "environment/tools/extract_office_text.py",
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "88ba3ba01d2aefb0c857504ba8ea22d823ada36374956cbf39b91325c279f560",
+      "task_id": "0246dd-macbook-custody-sort"
+    },
+    {
+      "digest": "abb87daa1fc31aed57e274a56aea1d6434f086007d8049fb2cc4fd8f448f6b53",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "abb87daa1fc31aed57e274a56aea1d6434f086007d8049fb2cc4fd8f448f6b53",
+      "task_id": "05a138-pick-one-dinner"
+    },
+    {
+      "digest": "b3bf2c9685576585f8ec756781a1072327a23367a06ff7be001a78aadfe68a42",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "b3bf2c9685576585f8ec756781a1072327a23367a06ff7be001a78aadfe68a42",
+      "task_id": "127933-radnor-portal-handoff"
+    },
+    {
+      "digest": "7a163619c786a9edf4d1864eaf18cf4f8e2543d4e1acb9e50be8125551a24452",
+      "executable_files": [
+        "tests/test.sh"
+      ],
+      "folder_digest": "7a163619c786a9edf4d1864eaf18cf4f8e2543d4e1acb9e50be8125551a24452",
+      "task_id": "300ec0-wintermarket-booth-profit"
+    },
+    {
+      "digest": "162c4e539e481bf2e7c9e6ecee1afeedb452d15db8fde033f77be7b727d1c65d",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "162c4e539e481bf2e7c9e6ecee1afeedb452d15db8fde033f77be7b727d1c65d",
+      "task_id": "39f287-briarlane-review-note"
+    },
+    {
+      "digest": "a844d57e3e863f2b25b52b873e0b07f26ef908992323028d8260559d4b6b6a80",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "a844d57e3e863f2b25b52b873e0b07f26ef908992323028d8260559d4b6b6a80",
+      "task_id": "3b2664-inbox-priya-sorting"
+    },
+    {
+      "digest": "4c4e3774dd837d6c9de5633e02980c1fee2b8294c4f7d8dd52695c17f791b151",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "4c4e3774dd837d6c9de5633e02980c1fee2b8294c4f7d8dd52695c17f791b151",
+      "task_id": "446234-fastship-department-charges"
+    },
+    {
+      "digest": "7945a1c4e2132761eda5ca2b4953de657cf6552538795e9e75366ab3cd200540",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "7945a1c4e2132761eda5ca2b4953de657cf6552538795e9e75366ab3cd200540",
+      "task_id": "4cd38a-review-handoff-packet-processor"
+    },
+    {
+      "digest": "1864ccdf52e26b0f16fd3a424715d2934a98e4a94bd1579b5ba0892c764c4148",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "1864ccdf52e26b0f16fd3a424715d2934a98e4a94bd1579b5ba0892c764c4148",
+      "task_id": "507c59-storefront-plugin-deploy"
+    },
+    {
+      "digest": "278b94961a2ea6a9502dd46c92f732d52e96c8bd3979fa43a4d0f04b16f87deb",
+      "executable_files": [
+        "environment/data/automation/recover_packet.sh",
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "278b94961a2ea6a9502dd46c92f732d52e96c8bd3979fa43a4d0f04b16f87deb",
+      "task_id": "5584d8-recovery-items-log"
+    },
+    {
+      "digest": "ca29705675dc862e8c3d4416f6b76170816ecedde0941156c5152b1e896b5ab3",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "ca29705675dc862e8c3d4416f6b76170816ecedde0941156c5152b1e896b5ab3",
+      "task_id": "78111f-eastlake-clinic-reply"
+    },
+    {
+      "digest": "f7aafc5bb99fb6e9a0a8d5a978e50156adfa4061510e6cb48622bbb01bb58064",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "f7aafc5bb99fb6e9a0a8d5a978e50156adfa4061510e6cb48622bbb01bb58064",
+      "task_id": "79115d-make-text-note"
+    },
+    {
+      "digest": "b0d6dd4d130f8776f1a32aa019555dd96efaaf7390704c2e4684203fb23171f1",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "b0d6dd4d130f8776f1a32aa019555dd96efaaf7390704c2e4684203fb23171f1",
+      "task_id": "7a1d9e-eastvale-board-pivot"
+    },
+    {
+      "digest": "6cc2958e5fe9c45e26109cbe2ad51e11fa232841c30bbb6a86e382d2404fb8ab",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "6cc2958e5fe9c45e26109cbe2ad51e11fa232841c30bbb6a86e382d2404fb8ab",
+      "task_id": "a2439e-marta-outbound-packet"
+    },
+    {
+      "digest": "4325a10c0c40316e1aa6b6c9276c4dae9c6b0abc289363a93d914049410dbb64",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "4325a10c0c40316e1aa6b6c9276c4dae9c6b0abc289363a93d914049410dbb64",
+      "task_id": "bb5136-ridership-publish-hold"
+    },
+    {
+      "digest": "46d2e70e40a54535f973f391d68aa62bcbace6012554ef3bba2f1247e32efac6",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh",
+        "tests/validators/validate.py"
+      ],
+      "folder": "e9e3a3-denver-reimbursement-correction",
+      "folder_digest": "46d2e70e40a54535f973f391d68aa62bcbace6012554ef3bba2f1247e32efac6",
+      "task_id": "computer-use/denver-reimbursement-pack"
+    },
+    {
+      "digest": "bf72c39d97e52f2f9ed876787264dea2fc71056db8b47ba6d260d690f3099fff",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "bf72c39d97e52f2f9ed876787264dea2fc71056db8b47ba6d260d690f3099fff",
+      "task_id": "e75ffc-patientbilling-cache-owner"
+    },
+    {
+      "digest": "893b5cefc2bed308a2807086aec8852c0db2b13bba9459d26339b97c03db7d05",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "893b5cefc2bed308a2807086aec8852c0db2b13bba9459d26339b97c03db7d05",
+      "task_id": "f15d2d-reading-oxford-itinerary"
+    },
+    {
+      "digest": "6b9b9f3992f36dd0de9cac1109e75ee44483949d904cd47efddd37562846bd45",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder": "e4ecde-t2-browser-form-fix",
+      "folder_digest": "6b9b9f3992f36dd0de9cac1109e75ee44483949d904cd47efddd37562846bd45",
+      "task_id": "parsewave/e4ecde-t2-browser-form-fix"
+    },
+    {
+      "digest": "03861a74f4520f6cf5faca42e4b57ece35453478d9b9bac2979559cfc258bc62",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder": "b6e11d-calculate-total-shipping-emissions",
+      "folder_digest": "03861a74f4520f6cf5faca42e4b57ece35453478d9b9bac2979559cfc258bc62",
+      "task_id": "shellbench/b6e11d-calculate-total-shipping-emissions"
+    }
+  ],
+  "taskset_id": "shellbench",
+  "taskset_version": "0.1.0"
+}
