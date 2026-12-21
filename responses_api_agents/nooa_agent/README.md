@@ -379,16 +379,12 @@ Other differences:
 - A resources server that lives in another uv workspace needs its own `uv.toml`, because that workspace's
   `exclude-newer` setting breaks Gym's install.
 - The worker this agent starts is NOOA's own (`nooa_bench.gym_worker`). The pin in `pyproject.toml` names the NOOA
-  commit that carries it. For now that is a commit of NOOA's `stack/gym-protocol` branch, which holds the harness
-  protocol; the pin moves to a commit of NOOA's main branch once the protocol is merged there. The stops
+  commit that carries it and the harness protocol. NOOA at that commit installs under Gym's own `openai` and
+  `anthropic` pins, so this server's environment overrides neither. The stops
   `text_only_limit_exceeded` and `result_validation_limit_exceeded`, the `model_call_*` settings and the report
   of a failed task tool need the worker of NVIDIA-NeMo/labs-OO-Agents#824 or later; a run that names an earlier
   NOOA (`nooa_source`) gets none of them. In a NOOA from before the harness protocol BenchAgent takes no
   folder for session records: a run that names one with BenchAgent sets `artifact_sessions: false`.
-- NOOA at this commit needs `openai>=2.54.0` and `anthropic>=2.8.0`, and Gym pins `openai==2.45.0` and
-  `anthropic<=0.109.2`. This server's environment therefore overrides both, to `openai==2.54.0` and
-  `anthropic==2.8.0`, the versions NOOA's own lock holds (`[tool.uv] override-dependencies`, recorded in
-  `scripts/component-lock-policy.json`). Gym's other servers keep Gym's versions.
 - To develop against a local NOOA checkout, install all four NOOA packages from that one checkout over the pinned
   ones, in `.venv-host` and in the environment Gym builds for the server (`.venv`): a runtime cannot mix a `nooa`
   pinned to a commit with a local `nooa-bench`.
