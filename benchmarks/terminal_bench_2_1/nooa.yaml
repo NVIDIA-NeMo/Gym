@@ -7,8 +7,8 @@
 # episode with the task's own tests. Each task's own agent time limit, resources, MCP servers and skills come
 # from its task.toml, as for the other harnesses on this path. See README.md, "Run".
 #
-# atom.yaml is the same preset with Atom. nooa_legacy_agent.yaml and atom_legacy_agent.yaml are the earlier
-# recipes on the benchmark's resources server, where every task got the agent's ceiling as its time limit.
+# atom.yaml is the same preset with Atom. nooa_single_agent_turn.yaml and atom_single_agent_turn.yaml are the
+# earlier recipes on the benchmark's resources server, where every task got the agent's ceiling as its time limit.
 harbor_target: terminal_bench_2_1
 config_paths:
 - responses_api_agents/nooa_agent/configs/nooa_agent.yaml

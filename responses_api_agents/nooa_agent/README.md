@@ -24,9 +24,10 @@ Benchmark configs, one per benchmark and agent:
 | BabyVision, question only | `benchmarks/babyvision_opencode_question_only/bench_agent.yaml` | `nooa.yaml` | the benchmark's resources server |
 
 - On the Harbor environment server each task's own time limit, resources, MCP servers and skills come from its
-  `task.toml`, as for every other harness there. `benchmarks/terminal_bench_2_1/nooa_legacy_agent.yaml` and
-  `atom_legacy_agent.yaml` are the earlier Terminal-Bench 2.1 recipes on the resources server, where every task
-  got the agent's `timeout` as its limit.
+  `task.toml`, as for every other harness there. `benchmarks/terminal_bench_2_1/nooa_single_agent_turn.yaml` and
+  `atom_single_agent_turn.yaml` are the earlier Terminal-Bench 2.1 recipes, which run through the
+  `single_agent_turn` environment server on the benchmark's resources server; there every task got the agent's
+  `timeout` as its limit.
 - An Atom config sets Atom under its benchmark policy. Where a `nooa.yaml` already ran Atom it keeps doing so,
   and the BenchAgent config beside it is `bench_agent.yaml`.
 - Every one of these configs states the live-context policy in `agent_kwargs.render_config` (a snapshot every

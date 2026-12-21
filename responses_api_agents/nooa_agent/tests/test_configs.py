@@ -33,8 +33,8 @@ CONFIGS = [
     ["benchmarks/swebench/pro/atom.yaml"],
     ["benchmarks/terminal_bench_2_1/nooa.yaml"],
     ["benchmarks/terminal_bench_2_1/atom.yaml"],
-    ["benchmarks/terminal_bench_2_1/nooa_legacy_agent.yaml"],
-    ["benchmarks/terminal_bench_2_1/atom_legacy_agent.yaml"],
+    ["benchmarks/terminal_bench_2_1/nooa_single_agent_turn.yaml"],
+    ["benchmarks/terminal_bench_2_1/atom_single_agent_turn.yaml"],
     ["benchmarks/gdpval/nooa.yaml"],
     ["benchmarks/gdpval/atom.yaml"],
     ["benchmarks/terminal_bench_4/nooa.yaml"],
@@ -72,7 +72,7 @@ BENCH_AGENT_KWARGS = {
 ATOM_ON_A_BENCHMARK = ATOM_BENCHMARK_KWARGS | SNAPSHOT_EVERY_FIVE_TURNS
 ATOM_CONFIGS = {
     "responses_api_agents/nooa_agent/configs/nooa_atom_agent.yaml": ATOM_BENCHMARK_KWARGS,
-    "benchmarks/terminal_bench_2_1/atom_legacy_agent.yaml": ATOM_BENCHMARK_KWARGS,
+    "benchmarks/terminal_bench_2_1/atom_single_agent_turn.yaml": ATOM_BENCHMARK_KWARGS,
     "benchmarks/swebench/pro/atom.yaml": ATOM_ON_A_BENCHMARK,
     "benchmarks/terminal_bench_2_1/atom.yaml": ATOM_ON_A_BENCHMARK,
     "benchmarks/gdpval/atom.yaml": ATOM_ON_A_BENCHMARK,

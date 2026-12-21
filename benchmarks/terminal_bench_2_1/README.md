@@ -9,7 +9,7 @@ Terminal-Bench 2.1 evaluates agents on 89 terminal tasks, each in its own contai
 | `terminal_bench_2_1/openclaw` | OpenClaw 2026.6.11 (`openclaw_agent`) | Harbor environment server |
 | `terminal_bench_2_1/nooa` | NOOA's BenchAgent (`nooa_agent`) | Harbor environment server |
 | `terminal_bench_2_1/atom` | NOOA's Atom (`nooa_agent`) | Harbor environment server |
-| `terminal_bench_2_1/nooa_legacy_agent`, `terminal_bench_2_1/atom_legacy_agent` | the previous NOOA recipes | `single_agent_turn` on the `terminal_bench_2_1` resources server |
+| `terminal_bench_2_1/nooa_single_agent_turn`, `terminal_bench_2_1/atom_single_agent_turn` | the previous NOOA recipes | `single_agent_turn` on the `terminal_bench_2_1` resources server |
 | `terminal_bench_2_1/inkling_small` | Terminus 2, pinned rows with a terminal-interaction note | the resources server's `legacy_agent` relay |
 | `terminal_bench_2_1/terminus_2_legacy_agent`, `terminal_bench_2_1/opencode_legacy_agent` | the previous `terminus_2` and `opencode` recipes (deprecated) | the resources server's `legacy_agent` relay |
 

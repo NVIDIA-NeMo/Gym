@@ -103,8 +103,8 @@ def test_preset_keeps_eight_repeats_over_the_entrys_default(tmp_path: Path, pres
     [
         "benchmarks/terminal_bench_2_1/terminus_2_legacy_agent.yaml",
         "benchmarks/terminal_bench_2_1/opencode_legacy_agent.yaml",
-        "benchmarks/terminal_bench_2_1/nooa_legacy_agent.yaml",
-        "benchmarks/terminal_bench_2_1/atom_legacy_agent.yaml",
+        "benchmarks/terminal_bench_2_1/nooa_single_agent_turn.yaml",
+        "benchmarks/terminal_bench_2_1/atom_single_agent_turn.yaml",
         "benchmarks/terminal_bench_2_1/inkling_small.yaml",
         "benchmarks/nemotron_3.5_super/eval_container_config.yaml",
         "benchmarks/nemotron_3.5_super/eval_container_config_with_staged.yaml",

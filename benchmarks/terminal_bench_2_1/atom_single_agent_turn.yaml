@@ -17,7 +17,7 @@
 # nooa.yaml routes the benchmark's taskset to the `experiment` environment, whose agent server is the
 # `agent` instance; this file swaps that instance's agent class, so the override must target `agent`.
 config_paths:
-  - benchmarks/terminal_bench_2_1/nooa_legacy_agent.yaml
+  - benchmarks/terminal_bench_2_1/nooa_single_agent_turn.yaml
 
 agent:
   responses_api_agents:
