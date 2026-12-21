@@ -167,6 +167,14 @@ _COMPACTION_FAILED = "automatic compaction failed: "
 _ERROR_STATUS = re.compile(
     r"API Error: (?:([45]\d\d)\b|Request rejected \(([45]\d\d)\)|Repeated (529) Overloaded errors)"
 )
+# Claude Code 2.1.312's wordings of a request that got no complete response: "Request timed out" alone when its own
+# timeout for the request expired, else after "API Error: " a refused or lost connection, a timeout, a failed name
+# lookup or TLS handshake, or a proxy that refused the tunnel.
+_NO_RESPONSE = re.compile(
+    r"^Request timed out$|API Error: (?:Unable to connect to API|Connection (?:lost|closed before the response "
+    r"finished|dropped|refused|to the API was lost)|No response from API|Request timed out|Can't reach the API server"
+    r"|No internet route|Couldn't connect through your proxy)"
+)
 
 
 def _output_budget_exceeds_window(message: str) -> bool:
@@ -311,9 +319,9 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
 
         ``api_error_status`` is the HTTP status of the failed model request that ended it. The text of an event with
         the terminal reason ``blocking_limit`` can state the status of a failed request for a compaction's summary
-        instead. A turn that ended on a limit names the limit: the agent's own deadline (``timed_out``, which the
-        caller adds, since a run stopped at its deadline writes no ``result`` event), the turn cap, the per-call
-        output cap, or the model's context window. Any other ending stays unknown.
+        instead, or that this request got no complete response. A turn that ended on a limit names the limit: the agent's
+        own deadline (``timed_out``, which the caller adds, since a run stopped at its deadline writes no ``result``
+        event), the turn cap, the per-call output cap, or the model's context window. Any other ending stays unknown.
         """
         if native_result.get("timed_out"):
             return AgentOutcome(failure_kind=AGENT_TIMEOUT)
@@ -337,6 +345,10 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
             error_status = _ERROR_STATUS.search(error)
             if error_status is not None:
                 return _failed_request_outcome(int(error_status[error_status.lastindex]), error)
+            # The request for the summary got no complete response, as when a turn ends for an API error without a
+            # status.
+            if _NO_RESPONSE.search(error):
+                return AgentOutcome(failure_kind=MODEL_TRANSPORT_ERROR)
             return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
         # Claude Code ended the turn itself because the context had filled again soon after each of several
         # compactions. The event states no failed request's status.

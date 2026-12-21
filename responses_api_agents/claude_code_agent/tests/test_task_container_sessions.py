@@ -359,8 +359,12 @@ REPLY = json.dumps(
         PROMPT_TOO_LONG_RESULT,
         BLOCKING_LIMIT_RESULT,
         FAILED_COMPACTION_RESULT,
-        # The request for the summary got no HTTP response, so the text states no status.
-        failed_compaction("API Error: Unable to connect to API (ECONNREFUSED)"),
+        # The request for the summary failed at the per-call output cap, which states no status and is no transport
+        # error.
+        failed_compaction(
+            "API Error: Claude's response exceeded the 32000 output token maximum. To configure this behavior, set "
+            "the CLAUDE_CODE_MAX_OUTPUT_TOKENS environment variable."
+        ),
         # This event is not one of Claude Code's. A status outside 400 to 599 names no failed request.
         failed_compaction("API Error: 307 Temporary Redirect"),
         RAPID_REFILL_RESULT,
@@ -377,7 +381,7 @@ REPLY = json.dumps(
         "Claude Code's own reason",
         "Claude Code's blocking limit",
         "Claude Code's blocking limit after a failed compaction",
-        "a compaction whose request got no response",
+        "a compaction whose request reached the output cap",
         "a compaction that states a status outside 400 to 599",
         "a context that filled again after each compaction",
     ],
@@ -484,6 +488,44 @@ async def test_compaction_that_failed_for_another_reason_is_a_failed_model_reque
     assert agent_outcome_policy(response) == action
     # An Environment Server ends the evaluation when the endpoint refused the key.
     assert agent_outcome_credentials_rejected(response) == (status in (401, 403))
+
+
+# Claude Code 2.1.312's wordings of a request that got no complete response. Claude Code writes the first alone when
+# its own timeout for the request expired. Some state the error code of the connection, and some have a longer form,
+# which Claude Code writes outside a cloud session without a disk.
+NO_RESPONSE_ERRORS = [
+    "Request timed out",
+    "API Error: Unable to connect to API (ECONNREFUSED)",
+    "API Error: Unable to connect to API",
+    "API Error: Unable to connect to API. Check your internet connection",
+    "API Error: Unable to connect to API: SSL certificate has expired",
+    "API Error: Connection lost",
+    "API Error: Connection lost while your computer was asleep",
+    "API Error: Connection closed before the response finished",
+    "API Error: Connection dropped (ECONNRESET)",
+    "API Error: Connection refused \u2014 a firewall or proxy may be blocking it (ECONNREFUSED)",
+    "API Error: Connection to the API was lost (ECONNRESET). This is usually temporary \u2014 try again.",
+    "API Error: No response from API",
+    "API Error: Request timed out",
+    "API Error: Request timed out. Check your internet connection and proxy settings",
+    "API Error: Can't reach the API server \u2014 check your internet or DNS (ENOTFOUND)",
+    "API Error: No internet route \u2014 check your connection or VPN (EHOSTUNREACH)",
+    "API Error: Couldn't connect through your proxy (ERR_PROXY_TUNNEL) \u2014 the proxy refused the tunnel: check its "
+    "credentials and that it allows this host",
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", NO_RESPONSE_ERRORS)
+async def test_compaction_whose_request_got_no_response_is_a_transport_error(monkeypatch, error):
+    """A request for the summary that got no complete response fails the turn, which is retried as for a 503."""
+    instance = agent(anthropic_base_url="https://model.example")
+    result = failed_compaction(error)
+    _, response = await launch(monkeypatch, instance, result=result)
+    assert response.status == "failed"
+    assert (response.error.code, response.error.message) == ("server_error", json.loads(result)["result"])
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": "model_transport_error"}
+    assert agent_outcome_policy(response) == OutcomeAction.RETRY
 
 
 @pytest.mark.asyncio
