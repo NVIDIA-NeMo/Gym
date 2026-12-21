@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Haystack tools that dispatch directly to a Gym Resources Server HTTP route."""
 
@@ -66,6 +66,8 @@ class HTTPTool(Tool):
             url_path=f"/{self.name}",
             json=arguments,
             cookies=state.resources_server_cookies,
+            # The request's tools name this path: without the run's token it reaches no route that requires it.
+            send_run_token=False,
         )
         await raise_for_status(response)
         state.resources_server_cookies = {**(state.resources_server_cookies or {}), **response.cookies}

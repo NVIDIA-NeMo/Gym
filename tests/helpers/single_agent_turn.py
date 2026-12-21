@@ -39,6 +39,17 @@ class _Response:
         return self.body
 
 
+def _sandbox_access(sandbox_id: str) -> dict:
+    return {
+        "connection": {
+            "kind": "direct",
+            "provider_config_ref": "opensandbox",
+            "descriptor": {"sandbox_id": sandbox_id},
+        },
+        "workdir": "/testbed",
+    }
+
+
 def _agent_response() -> NeMoGymResponse:
     return NeMoGymResponse(
         id="response",

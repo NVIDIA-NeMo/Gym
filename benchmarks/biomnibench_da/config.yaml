@@ -12,6 +12,7 @@ biomnibench_da:
       datasets:
         - name: biomnibench_da
           type: benchmark
+          taskset: biomnibench_da
           jsonl_fpath: ${prepare_script_args.output_dir}/gym.jsonl
           prepare_script: benchmarks/biomnibench_da/harbor/adapter.py
           prepare_project: benchmarks/biomnibench_da

@@ -19,6 +19,7 @@ trial failure, when each failed attempt joins that operation. A scored row whose
 request and was scored zero is a settled trial failure, counted once in the trial family.
 """
 
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -31,6 +32,7 @@ from nemo_gym.eval.recovery.gate import (
 )
 from nemo_gym.eval.recovery.planner import decide_from_collected
 from nemo_gym.eval.recovery.trials import final_zero_trials
+from nemo_gym.trajectory.trajectory_record import grading_result_binding
 
 
 FIXTURE = Path(__file__).parent / "fixtures/cpu-grading-mcqa-healthy.json"
@@ -224,6 +226,219 @@ def test_a_graded_row_that_ended_on_the_models_own_failed_request_is_a_model_res
     assert final_zero_trials(decision, collected) == {}
     passed, reason = trial_health(decision, collected)
     assert passed is True, reason
+
+
+def _graded_after_context_limit_refusals(*, namespace: str = "context") -> CollectedEvidence:
+    collected = _collected()
+    answered = deepcopy(_policy_call(collected))
+    answered["started_at"] = 0.0
+    _end_on_a_failed_request(collected, reward=1.0)
+    row = collected.results[0]
+    observed = row["ng_trial_observations"]
+    [terminal] = observed["model_calls"]
+    [invocation] = observed["invocations"]
+    [verifier] = observed["verifier_invocations"]
+    verifier["grading_operations"] = None
+    verifier["grading_record"] = {
+        "verifier": "mcqa",
+        "verdict": "scored",
+        "score": row["reward"],
+        "result_binding_sha256": row["_ng_collected_grading_binding"],
+    }
+    policy = terminal["response_metadata"]["model_ref"]
+    row["ng_policy_model_server"] = policy["name"]
+    row["_ng_failure_events"] = {}
+    calls = [deepcopy(terminal), deepcopy(terminal), terminal]
+    references = list(invocation["model_calls"])
+    for index, call in enumerate(calls, start=1):
+        call_id = f"{namespace}-call-{index}"
+        operation_id = f"{namespace}-request-{index}"
+        attempt_id = f"{operation_id}-1"
+        event_id = f"{namespace}-refusal-{index}"
+        call.update(model_call_id=call_id, started_at=float(index), output_items=[])
+        meta = call["response_metadata"]
+        meta.update(status_code=400, upstream_status_code=400, response_id=None, response_status=None)
+        [operation] = meta["model_operations"]
+        operation.update(operation_id=operation_id, final_attempt_id=attempt_id, failure_id=event_id)
+        [event] = meta["failure_report"]["events"].values()
+        event.update(event_id=event_id, operation_id=operation_id, attempt_id=attempt_id, stage=None)
+        meta["failure_report"].update(failure_id=event_id, events={event_id: event})
+        row["_ng_failure_events"][event_id] = dict(event)
+        references.append({"model_call_id": call_id, "response_id": meta["response_id"], "model_ref": policy})
+    observed["model_calls"] = [answered, *calls]
+    invocation.update(status="failed", error_type="ClientResponseError", model_calls=references)
+    collected.quality["observed_upstream_recovery"].update(observed_attempt_errors=3, observed_failed_operations=3)
+    return collected
+
+
+def test_a_positive_grade_after_several_context_limit_refusals_has_exact_health():
+    collected = _graded_after_context_limit_refusals()
+    decision = _decide(collected)
+    passed, reason, report = trial_verdict(decision, collected)
+    assert passed is True, reason
+    assert report["exact"] is True
+    assert report["evaluation"]["count"] == 0
+    assert decision.counts == {"scored": 1}
+    assert final_zero_trials(decision, collected) == {}
+
+
+def _two_graded_trials_after_context_limit_refusals() -> CollectedEvidence:
+    collected = _graded_after_context_limit_refusals()
+    second = _graded_after_context_limit_refusals(namespace="second-context")
+    [row] = second.results
+    row.update(_ng_task_index=1, _line=1)
+    row["response"]["id"] = "second-answer"
+    row["_ng_collected_grading_binding"] = grading_result_binding(row)
+    observed = row["ng_trial_observations"]
+    observed.update(task_id="1", rollout_id="1-0")
+    [verifier] = observed["verifier_invocations"]
+    verifier["invocation_id"] = "second-verifier"
+    verifier["grading_record"]["result_binding_sha256"] = row["_ng_collected_grading_binding"]
+    answered = observed["model_calls"][0]
+    answered["model_call_id"] = "second-answered-call"
+    meta = answered["response_metadata"]
+    meta["response_id"] = row["response"]["id"]
+    [operation] = meta["model_operations"]
+    operation.update(operation_id="second-answered-operation", final_attempt_id="second-answered-attempt")
+    observed["invocations"][0]["model_calls"][0]["response_id"] = meta["response_id"]
+    [turn] = observed["turns"]
+    turn.update(task_id=observed["task_id"], rollout_id=observed["rollout_id"])
+    turn["model_calls"][0]["response_id"] = meta["response_id"]
+    collected.materialized.append(second.materialized[0] | {"_ng_task_index": 1, "_ng_collected_task_id": "1"})
+    collected.results.append(row)
+    collected.quality["observed_upstream_recovery"].update(observed_attempt_errors=6, observed_failed_operations=6)
+    return collected
+
+
+@pytest.mark.parametrize("reused_id", [None, "call", "operation", "attempt", "event"])
+def test_context_limit_refusals_must_use_distinct_ids_across_trials(reused_id: str | None):
+    collected = _two_graded_trials_after_context_limit_refusals()
+    first, second = [row["ng_trial_observations"]["model_calls"][1] for row in collected.results]
+    first_meta, second_meta = first["response_metadata"], second["response_metadata"]
+    [first_operation], [second_operation] = first_meta["model_operations"], second_meta["model_operations"]
+    row = collected.results[1]
+    report = second_meta["failure_report"]
+    [(event_id, event)] = report["events"].items()
+    saved = row["_ng_failure_events"]
+    if reused_id == "call":
+        [invocation] = row["ng_trial_observations"]["invocations"]
+        second["model_call_id"] = invocation["model_calls"][1]["model_call_id"] = first["model_call_id"]
+    elif reused_id == "operation":
+        shared_operation_id = first_operation["operation_id"]
+        second_operation["operation_id"] = event["operation_id"] = saved[event_id]["operation_id"] = (
+            shared_operation_id
+        )
+    elif reused_id == "attempt":
+        shared_attempt_id = first_operation["final_attempt_id"]
+        second_operation["final_attempt_id"] = event["attempt_id"] = saved[event_id]["attempt_id"] = shared_attempt_id
+    elif reused_id == "event":
+        shared_event_id = first_operation["failure_id"]
+        second_operation["failure_id"] = report["failure_id"] = event["event_id"] = shared_event_id
+        report["events"] = {shared_event_id: event}
+        saved.pop(event_id)
+        saved[shared_event_id] = dict(event)
+
+    decision = _decide(collected)
+    assert decision.counts == {"scored": 2}
+    passed, reason, health = trial_verdict(decision, collected)
+    distinct_ids = reused_id is None
+    assert passed is (True if distinct_ids else None), reason
+    assert health["exact"] is distinct_ids
+    assert health["evaluation"]["count"] == 0
+
+
+@pytest.mark.parametrize("collision", ["captured_event", "failed_operation"])
+def test_context_limit_evidence_cannot_cover_an_earlier_call_with_the_same_failure_id(collision):
+    collected = _graded_after_context_limit_refusals()
+    observed = collected.results[0]["ng_trial_observations"]
+    answered, first_refusal, *_ = observed["model_calls"]
+    [(event_id, event)] = first_refusal["response_metadata"]["failure_report"]["events"].items()
+    # Each collision adds either an event or a failed operation to the observed counters.
+    if collision == "captured_event":
+        answered["response_metadata"]["failure_report"]["events"] = {
+            event_id: event
+            | {"operation_id": "server-error-request", "attempt_id": "server-error-attempt", "http_status": 503}
+        }
+        collected.quality["observed_upstream_recovery"]["observed_attempt_errors"] = 4
+    else:
+        failed = deepcopy(first_refusal)
+        failed.update(model_call_id="server-error-call", started_at=0.5)
+        meta = failed["response_metadata"]
+        meta.update(status_code=503, upstream_status_code=503, error_category=None)
+        [operation] = meta["model_operations"]
+        operation.update(
+            operation_id="server-error-request", final_attempt_id="server-error-attempt", failure_id=event_id
+        )
+        meta["failure_report"]["events"] = {}
+        observed["model_calls"].insert(1, failed)
+        observed["invocations"][0]["model_calls"].insert(
+            1, {"model_call_id": failed["model_call_id"], "response_id": None, "model_ref": meta["model_ref"]}
+        )
+        collected.quality["observed_upstream_recovery"]["observed_failed_operations"] = 4
+
+    passed, reason, report = trial_verdict(_decide(collected), collected)
+    assert passed is None, reason
+    assert report["status"] == "UNVERIFIED"
+    assert report["exact"] is False
+
+
+@pytest.mark.parametrize("shared_response_id", [None, "shared-response"])
+def test_one_reference_without_a_call_id_cannot_bind_two_context_limit_refusals(shared_response_id):
+    collected = _graded_after_context_limit_refusals()
+    observed = collected.results[0]["ng_trial_observations"]
+    first, second, terminal = [call["response_metadata"] for call in observed["model_calls"][1:]]
+    first["response_id"] = second["response_id"] = shared_response_id
+    terminal["response_id"] = "terminal-response"
+    [invocation] = observed["invocations"]
+    refs = invocation["model_calls"]
+    refs[-1]["response_id"] = terminal["response_id"]
+    refs[1:3] = [{"model_call_id": None, "response_id": shared_response_id, "model_ref": terminal["model_ref"]}]
+
+    passed, reason, report = trial_verdict(_decide(collected), collected)
+    assert passed is None, reason
+    assert report["status"] == "UNVERIFIED"
+    assert report["exact"] is False
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "ordinary_http_400",
+        "missing_upstream_status",
+        "foreign_model",
+        "missing_saved_event",
+        "mismatched_event",
+        "mismatched_attempt",
+        "mismatched_grade",
+    ],
+)
+def test_a_context_limit_does_not_explain_unbound_failures_or_grading(defect: str):
+    collected = _graded_after_context_limit_refusals()
+    row = collected.results[0]
+    observed = row["ng_trial_observations"]
+    meta = observed["model_calls"][1]["response_metadata"]
+    [(event_id, event)] = meta["failure_report"]["events"].items()
+    saved = row["_ng_failure_events"]
+    if defect == "ordinary_http_400":
+        meta["error_category"] = None
+    elif defect == "missing_upstream_status":
+        meta["upstream_status_code"] = None
+    elif defect == "foreign_model":
+        model_ref = meta["model_ref"] | {"name": "other-model"}
+        meta["model_ref"] = model_ref
+        observed["invocations"][0]["model_calls"][1]["model_ref"] = model_ref
+    elif defect == "missing_saved_event":
+        del saved[event_id]
+    elif defect == "mismatched_event":
+        saved[event_id]["operation_id"] = "other-request"
+    elif defect == "mismatched_attempt":
+        event["attempt_id"] = saved[event_id]["attempt_id"] = "other-attempt"
+    else:
+        observed["verifier_invocations"][0]["grading_record"]["result_binding_sha256"] = "0" * 64
+    passed, reason, report = trial_verdict(_decide(collected), collected)
+    assert passed is None, reason
+    assert report["status"] == "UNVERIFIED"
+    assert report["exact"] is False
 
 
 def test_a_graded_row_that_ended_on_an_evaluation_side_failed_request_stays_unverified():

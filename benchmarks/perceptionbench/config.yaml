@@ -11,6 +11,7 @@ perceptionbench_benchmark_resources_server:
       datasets:
       - name: perceptionbench
         type: benchmark
+        taskset: perceptionbench
         jsonl_fpath: benchmarks/perceptionbench/data/perceptionbench_benchmark.jsonl
         prepare_script: benchmarks/perceptionbench/prepare.py
         num_repeats: 1

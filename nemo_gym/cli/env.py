@@ -62,6 +62,7 @@ from nemo_gym.config.global_config import (
     GlobalConfigDictParserConfig,
     get_global_config_dict,
 )
+from nemo_gym.environment.catalog_renames import renamed_catalog_name
 from nemo_gym.environment.manifest import EnvironmentKind, IntegrationProfile
 from nemo_gym.environment.onboarding import (
     EnvironmentOnboardingError,
@@ -1096,6 +1097,8 @@ def publish_environment_manifest() -> None:
         raise ConfigError(f"'{entry.name}' has no manifest and cannot be published.")
 
     validation = validate_environment(entry.manifest_path, entry.config_path)
+    for warning in validation.warnings:
+        rich.print(f"[yellow]Warning:[/yellow] {warning}", file=sys.stderr)
     verifier = _run_manifest_verifier(entry, update_expected=False, validation=validation)
     report = finalize_publication(entry, validation, verifier)
     if command_dict.get(JSON_OUTPUT_KEY_NAME, False):
@@ -1179,6 +1182,8 @@ def _inspect_environment(
         raise RegistryError(f"Unknown catalog kind '{kind}'.")
     # Scope the did-you-mean pool to the requested kind so it never suggests the kind the user did not ask for.
     matching_names = {entry.name: entry for entry in entries if kind is None or entry.kind == kind}
+    if name not in matching_names and renamed_catalog_name(name, kind) in matching_names:
+        name = resolve_catalog_entry(name, kind, entries=entries).name  # follows the rename, with a warning
     if name not in matching_names:
         # A `kind` is always set here when the name exists at all, since an unset one matches everything.
         known = next((entry for entry in entries if entry.name == name), None)
@@ -1200,7 +1205,7 @@ def _inspect_environment(
     for label, value in (
         ("version", entry.version),
         ("profile", entry.integration_profile),
-        ("modality", entry.modality),
+        ("modality", ", ".join(entry.modality or ())),
         ("licensing", entry.licensing),
         ("lifecycle", entry.lifecycle),
     ):
@@ -1322,7 +1327,11 @@ def list_environments() -> None:
                 f"{attribute} metadata and could not be matched.",
                 file=sys.stderr,
             )
-        entries = [entry for entry in entries if getattr(entry, attribute) == expected]
+        if field == "modality":
+            # A manifest lists every kind of input; the filter keeps entries whose list includes the one asked for.
+            entries = [entry for entry in entries if expected in (entry.modality or ())]
+        else:
+            entries = [entry for entry in entries if getattr(entry, attribute) == expected]
 
     if global_config_dict.get(JSON_OUTPUT_KEY_NAME, False):
         print(json.dumps([_catalog_payload(entry) for entry in entries]))

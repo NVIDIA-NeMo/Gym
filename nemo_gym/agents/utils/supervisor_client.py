@@ -228,6 +228,39 @@ def parse_cleanup_receipt(payload: object) -> CleanupReceipt:
     return receipt
 
 
+def harness_kill_evidence(
+    *,
+    harness: str,
+    cleanup: CleanupReceipt | None,
+    cleanup_receipt_missing: bool,
+    launch_return_code: int | None,
+) -> str | None:
+    """Describe a harness process that was killed although nobody asked it to stop, else None.
+
+    Only call this when the controller did not cancel the activation, did not stop the harness
+    through the supervisor's stop request and did not hit the deadline: then the supervisor, the
+    runner and the harness end only on their own, or because something in the sandbox (in practice
+    an agent tool command, rarely the OOM killer) killed them. The receipt's return code is the
+    runner's shell status: 128+N when it, or the harness under it, ended by signal N (N up to 64).
+    This says the harness was killed, not by whom: 137 is also a memory-cgroup OOM kill and 134 an
+    abort, such as Node's heap abort. The description names the harness by ``harness``.
+
+    A missing receipt counts only when the launch shell itself ended by a signal or its
+    status is unknown; a launch that exited normally (0, 2, 127, ...) before the
+    supervisor ran is a launch failure, not a kill.
+    """
+    if cleanup_receipt_missing:
+        if launch_return_code is None or 128 < launch_return_code <= 128 + 64:
+            return f"the process supervisor exited ({launch_return_code}) without writing its cleanup receipt"
+        return None
+    if cleanup is None or cleanup["timed_out"]:
+        return None
+    return_code = cleanup["return_code"]
+    if return_code is not None and 128 < return_code <= 128 + 64:
+        return f"the {harness} runner or {harness} was killed by signal {return_code - 128}"
+    return None
+
+
 def supervision_timeouts(*, timeout: float, close_timeout: float, pause_allowance: float = 0.0) -> tuple[float, float]:
     """Return the per-cleanup-phase and provider execution deadlines.
 
@@ -256,6 +289,7 @@ def supervised_launch_command(
     pausable: bool = False,
     max_pause: float | None = None,
     pause_mode: PauseMode = "stop",
+    subreaper_python: str | None = None,
 ) -> str:
     """Fence delayed launches and run a harness command under the shared supervisor.
 
@@ -284,6 +318,7 @@ def supervised_launch_command(
         if pausable
         else ""
     )
+    child_cleanup = f"--subreaper-python {quote(subreaper_python)} " if subreaper_python else ""
     claim_path = quote(f"{session_dir}/{LAUNCH_CLAIM_FILE}")
     return (
         f"[ -d {quote(session_dir)} ] && [ ! -L {claim_path} ] || exit 0; "
@@ -294,7 +329,7 @@ def supervised_launch_command(
         f"--timeout {_seconds(timeout)} --cleanup-timeout {_seconds(cleanup_timeout)} "
         f"--stop-file {quote(f'{session_dir}/{STOP_REQUEST_FILE}')} "
         f"--expire-file {quote(f'{session_dir}/{EXPIRE_REQUEST_FILE}')} "
-        f"--receipt {quote(f'{session_dir}/{CLEANUP_RECEIPT_FILE}')} {pause_options}-- {join(command)} "
+        f"--receipt {quote(f'{session_dir}/{CLEANUP_RECEIPT_FILE}')} {pause_options}{child_cleanup}-- {join(command)} "
         f">{quote(f'{session_dir}/{OUTPUT_LOG_FILE}')} 2>&1"
     )
 
