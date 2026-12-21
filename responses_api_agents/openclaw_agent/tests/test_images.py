@@ -216,6 +216,115 @@ def test_wall_timeout_does_not_require_native_prompt_images(setup, monkeypatch, 
         assert client.post("/v1/agent_sessions/close", json=close_body(session_id)).status_code == 200
 
 
+def test_context_limit_stop_does_not_require_native_prompt_images(setup, monkeypatch):
+    """The CLI's own precheck ends the run before it writes the prompt, so the transcript holds no image."""
+    agent, sandbox = setup
+    sandbox.result["return_code"] = 1
+    sandbox.events = ""
+    message = "Context overflow: prompt too large for the model (precheck)."
+    sandbox.stdout = json.dumps({"meta": {"error": {"kind": "context_overflow", "message": message}}})
+    original_upload = sandbox.upload
+
+    async def upload(source, destination):
+        if "/media/" not in destination:
+            await original_upload(source, destination)
+
+    monkeypatch.setattr(sandbox, "upload", upload)
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        result = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json=image_body())
+        assert result.status_code == 200, result.text
+        body = result.json()
+        assert (body["status"], body["error"]) == ("incomplete", None)
+        assert json.loads(body["metadata"]["ng_agent_outcome"]) == {"failure_kind": "model_context_limit"}
+        assert client.post("/v1/agent_sessions/close", json=close_body(session_id)).status_code == 200
+
+
+@pytest.mark.parametrize("retained", [1, 2])
+def test_context_limit_stop_after_the_prompt_still_requires_native_prompt_images(setup, monkeypatch, retained):
+    """A provider refusal after the prompt was recorded did its work with the images the transcript holds."""
+    agent, sandbox = setup
+    message = "400 maximum context length exceeded"
+    transcript = [json.loads(line) for line in events(stop_reason="error").splitlines()]
+    transcript[2]["message"].update(errorMessage=message, content=[], usage={"input": 0, "output": 0})
+    native = native_image_event(distinct=True)
+    native["message"]["content"] = native["message"]["content"][: retained + 1]
+    sandbox.events = "\n".join(json.dumps(event) for event in [native, *transcript])
+    sandbox.result["return_code"] = 1
+    sandbox.stdout = json.dumps({"meta": {"error": {"kind": "context_overflow", "message": message}}})
+    original_upload = sandbox.upload
+
+    async def upload(source, destination):
+        if "/media/" not in destination:
+            await original_upload(source, destination)
+
+    monkeypatch.setattr(sandbox, "upload", upload)
+    with TestClient(agent.setup_webserver(), raise_server_exceptions=False) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        result = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json=image_body(distinct=True))
+        if retained == 2:
+            assert result.status_code == 200, result.text
+            assert (result.json()["status"], result.json()["error"]) == ("incomplete", None)
+        else:
+            assert result.status_code >= 500
+        closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
+        assert closed.status_code == 200
+        if retained < 2:
+            assert closed.json()["agent_observations"]["records"][0]["status"] == "failed"
+
+
+def test_context_limit_refusal_without_a_recorded_prompt_still_requires_native_prompt_images(setup, monkeypatch):
+    """A provider refused the request: a model call was made, so the missing prompt is not the CLI's precheck."""
+    agent, sandbox = setup
+    message = "400 maximum context length exceeded"
+    refusal = json.loads(events(stop_reason="error").splitlines()[2])
+    refusal["message"].update(errorMessage=message, content=[], usage={"input": 0, "output": 0})
+    sandbox.events = json.dumps(refusal)
+    sandbox.result["return_code"] = 1
+    sandbox.stdout = json.dumps({"meta": {"error": {"kind": "context_overflow", "message": message}}})
+    original_upload = sandbox.upload
+
+    async def upload(source, destination):
+        if "/media/" not in destination:
+            await original_upload(source, destination)
+
+    monkeypatch.setattr(sandbox, "upload", upload)
+    with TestClient(agent.setup_webserver(), raise_server_exceptions=False) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        result = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json=image_body(distinct=True))
+        assert result.status_code >= 500
+        closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
+        assert closed.status_code == 200
+        assert closed.json()["agent_observations"]["records"][0]["status"] == "failed"
+
+
+def test_context_limit_refusal_with_usage_and_no_transcript_still_requires_native_prompt_images(setup, monkeypatch):
+    """Reported token usage shows a model call was made, so an unreadable transcript does not waive the check."""
+    agent, sandbox = setup
+    sandbox.events = ""
+    sandbox.result["return_code"] = 1
+    sandbox.stdout = json.dumps(
+        {
+            "meta": {
+                "error": {"kind": "context_overflow", "message": "400 maximum context length exceeded"},
+                "agentMeta": {"usage": {"input": 18, "output": 0}},
+            }
+        }
+    )
+    original_upload = sandbox.upload
+
+    async def upload(source, destination):
+        if "/media/" not in destination:
+            await original_upload(source, destination)
+
+    monkeypatch.setattr(sandbox, "upload", upload)
+    with TestClient(agent.setup_webserver(), raise_server_exceptions=False) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        result = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json=image_body(distinct=True))
+        assert result.status_code >= 500
+        assert client.post("/v1/agent_sessions/close", json=close_body(session_id)).status_code == 200
+
+
 @pytest.mark.parametrize("ending", ["close", "deadline", "failure"])
 async def test_image_staging_is_fenced_and_spends_activation_deadline(setup, monkeypatch, ending):
     agent, sandbox = setup

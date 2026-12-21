@@ -35,7 +35,7 @@ CONTEXT_ERROR = "This model's maximum context length is 32768 tokens. However, y
     reason="Run the pinned Linux CLI in the OpenClaw conformance job (HARNESS=openclaw)",
 )
 @pytest.mark.parametrize("case", CASES)
-def test_openclaw_failure_reaches_environment(case: str, tmp_path: Path) -> None:
+def test_openclaw_model_error_or_context_limit_reaches_environment(case: str, tmp_path: Path) -> None:
     # CI runs the suite after pytest; its PROBE_OUTPUT must not exist yet.
     # Keep regression evidence beside it so the same artifact upload retains both.
     output = (
@@ -51,23 +51,30 @@ def test_openclaw_failure_reaches_environment(case: str, tmp_path: Path) -> None
     witness = json.loads((output / "witness.json").read_text())
     assert not witness["violations"]
     assert witness["seeded"] == witness["closed"] == 1
-    assert not witness["verifications"]
     (response,) = witness["agent_responses"]
-    assert response["status"] == "failed"
     outcome = json.loads(response["metadata"]["ng_agent_outcome"])
-    if case.startswith("http-"):
-        status = int(case.removeprefix("http-"))
-        assert outcome == {"failure_kind": "model_request_error", "status_code": status}
-        assert len(witness["attempts"]) == 3
-        assert all(attempt["status_code"] == status for attempt in witness["attempts"])
-    elif case.startswith("context-"):
+    if case.startswith("context-"):
+        # The model's context window is a limit of the run: the reply is incomplete, without an error, and the
+        # verifier grades the work done so far in the sandbox the agent used.
+        assert (response["status"], response["error"]) == ("incomplete", None)
         assert outcome == {"failure_kind": "model_context_limit"}
-        assert "context" in response["error"]["message"].lower()
         if case == "context-precheck":
             assert witness["attempts"] == []
         else:
             assert witness["attempts"]
             assert all(attempt["status_code"] == 400 for attempt in witness["attempts"])
+        assert witness["verifications"] == [{"reward": 0.0, "answer_seen": False}]
+        assert not (output / "rollouts_failures.jsonl").read_text().strip()
+        (rollout,) = [json.loads(line) for line in (output / "rollouts.jsonl").read_text().splitlines()]
+        assert rollout["reward"] == 0.0
+        return
+    assert not witness["verifications"]
+    assert response["status"] == "failed"
+    if case.startswith("http-"):
+        status = int(case.removeprefix("http-"))
+        assert outcome == {"failure_kind": "model_request_error", "status_code": status}
+        assert len(witness["attempts"]) == 3
+        assert all(attempt["status_code"] == status for attempt in witness["attempts"])
     else:
         assert outcome == {"failure_kind": "model_transport_error"}
         expected = {"reset": "Connection error.", "stream-reset": "terminated", "idle": "LLM idle timeout"}
@@ -81,9 +88,8 @@ def test_openclaw_failure_reaches_environment(case: str, tmp_path: Path) -> None
     retained = failure["_ng_failure_partial_response"]
     assert json.loads(retained["metadata"]["ng_agent_outcome"]) == outcome
     assert retained["error"] == response["error"]
-    # Context limits default to fail; transport / exhausted HTTP errors default
-    # to retry. Neither becomes a verified, rewarded rollout by accident.
-    assert failure["_ng_failure_terminal"] == case.startswith("context-")
+    # Transport and exhausted HTTP errors default to retry: they never become a verified, rewarded rollout.
+    assert failure["_ng_failure_terminal"] is False
     assert failure["ng_agent_observations"]["records"][0]["status"] == "failed"
 
 

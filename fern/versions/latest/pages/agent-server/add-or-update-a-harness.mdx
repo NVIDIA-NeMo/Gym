@@ -903,7 +903,7 @@ On an `incomplete` response `report_outcome` writes only the three limits above,
 decides from the harness's own evidence that the turn ended this way, and it sets the
 status and no error. The method adds `model_context_limit` to the response's metadata
 and changes nothing else. `codex_agent`, `claude_code_agent`, `droid_agent`,
-`opencode_agent` and `mini_swe_agent` call it.
+`opencode_agent`, `openclaw_agent` and `mini_swe_agent` call it.
 
 `report_outcome` and `report_context_limit` write JSON to
 `response.metadata.ng_agent_outcome`; `status_code` is the

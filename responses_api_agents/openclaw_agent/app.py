@@ -56,6 +56,7 @@ from nemo_gym.agents import (
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
+    reported_agent_outcome,
     resolve_agent_timeout,
     restrict_sandbox_network,
     shell_assignments,
@@ -1473,7 +1474,20 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             transcript = (state.session.artifacts or {}).get(
                 f"home/.openclaw/agents/main/sessions/{session_id}.jsonl", ""
             )
-            messages = parse_openclaw_session_items(parse_openclaw_session_events(transcript), include_input=True)
+            recorded = parse_openclaw_session_events(transcript)
+            messages = parse_openclaw_session_items(recorded, include_input=True)
+            # The CLI's own precheck can end a run at the context window before it records the prompt. Such a run
+            # did no work with the prompt, so there are no retained images to count. A context-limit stop that
+            # reports token usage, or whose transcript holds the prompt, a model reply (a failed one included) or a
+            # tool result, is checked like every other gradable response.
+            stopped_before_the_prompt = (
+                reported_agent_outcome(response) == AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
+                and not (response.usage and response.usage.total_tokens)
+            ) and not any(
+                isinstance(event.get("message"), dict)
+                and event["message"].get("role") in {"user", "assistant", "toolResult"}
+                for event in recorded
+            )
             image_count = max(
                 (
                     sum(
@@ -1485,7 +1499,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                 ),
                 default=0,
             )
-            if image_count < len(media):
+            if image_count < len(media) and not stopped_before_the_prompt:
                 if state.observations is not None and state.observations.records:
                     state.observations.records[0].status = "failed"
                 raise RuntimeError("OpenClaw retained fewer prompt images than supplied")
@@ -1876,7 +1890,43 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             # assistant text. Only transcript content can survive this outcome.
             if output is fallback:
                 output = []
-        incomplete = bool(result and result["timed_out"]) or last.get("stopReason") == "length"
+        # 2026.6.11 can surface model errors by throwing FailoverError and
+        # exiting 1; 2026.11.5 exits 1 after an envelope that reports the error.
+        # Require that terminal diagnostic as well as the assistant error; an
+        # unrelated worker exit must still raise. The environment
+        # owns verify/retry/fail policy for the preserved model response.
+        # An idle watchdog abort is a model failure; the supervisor's whole-run
+        # deadline and unrelated aborts must not be classified as transport errors.
+        reported_model_error = bool(
+            result
+            and (
+                result["return_code"] == 0
+                or (
+                    result["return_code"] == 1
+                    and (
+                        artifacts.get("stderr.log", "").strip().rsplit("\n", 1)[-1].startswith("FailoverError: ")
+                        or envelope_error is not None
+                    )
+                )
+            )
+            and not result["timed_out"]
+            and not result["error"]
+            and (
+                last.get("stopReason") == "error"
+                or (
+                    last.get("stopReason") == "aborted"
+                    and self.classify_outcome(last).failure_kind == MODEL_TRANSPORT_ERROR
+                )
+            )
+        )
+        # The model's context window ended the run. Like the whole-run deadline and a reply cut at its output-token
+        # limit, it is a limit of the run and not an error: the response is incomplete and its partial work is graded.
+        context_limited = (context_error is not None or reported_model_error) and (
+            self.classify_outcome(terminal_result).failure_kind == MODEL_CONTEXT_LIMIT
+        )
+        if context_limited:
+            error = None
+        incomplete = context_limited or bool(result and result["timed_out"]) or last.get("stopReason") == "length"
         if not incomplete and not error and last.get("stopReason") != "stop":
             error = "OpenClaw produced no terminal assistant result"
         status = "failed" if error else "incomplete" if incomplete else "completed"
@@ -1975,37 +2025,9 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             except Exception:
                 LOG.warning("Could not reconcile OpenClaw captured calls", exc_info=True)
                 state.observations.gaps.append(ObservationGap(code="model_call_reconciliation_failed"))
-        if context_error:
-            return self.report_outcome(response, context_error)
-        if (
-            result
-            and (
-                result["return_code"] == 0
-                or (
-                    result["return_code"] == 1
-                    and (
-                        artifacts.get("stderr.log", "").strip().rsplit("\n", 1)[-1].startswith("FailoverError: ")
-                        or envelope_error is not None
-                    )
-                )
-            )
-            and not result["timed_out"]
-            and not result["error"]
-            and (
-                last.get("stopReason") == "error"
-                or (
-                    last.get("stopReason") == "aborted"
-                    and self.classify_outcome(last).failure_kind == MODEL_TRANSPORT_ERROR
-                )
-            )
-        ):
-            # 2026.6.11 can surface model errors by throwing FailoverError and
-            # exiting 1; 2026.11.5 exits 1 after an envelope that reports the error.
-            # Require that terminal diagnostic as well as the assistant error; an
-            # unrelated worker exit must still raise. The environment
-            # owns verify/retry/fail policy for the preserved model response.
-            # An idle watchdog abort is a model failure; the supervisor's whole-run
-            # deadline and unrelated aborts must not be classified as transport errors.
+        if context_limited:
+            return self.report_context_limit(response)
+        if reported_model_error:
             return self.report_outcome(response, terminal_result)
         if status == "incomplete":
             # The limit that ended the run: the whole-run deadline, or a reply that stopped at its output-token limit.

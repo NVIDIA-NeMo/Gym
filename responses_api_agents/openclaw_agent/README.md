@@ -438,10 +438,11 @@ output, usage, and `ng_agent_outcome`. HTTP errors retain their upstream status 
 to verify, retry, or fail using its outcome policy. Runtime, cancellation, and cleanup failures
 still raise errors, with transcript evidence retained by close.
 
-A CLI precheck or provider refusal reported as `context_overflow` returns a failed response with
-`model_context_limit`, its original message, partial output and usage. The Environment Server defaults
-to failing this outcome. Set `agent_outcome_policy.by_failure_kind.model_context_limit` to `verify`
-to grade the partial work or `retry` to run the episode again. Cleanup failures still fail the activation.
+A run that the model's context window ended returns an `incomplete` response with `model_context_limit` in
+`ng_agent_outcome`, no error, and its partial output and usage. This covers a CLI precheck or provider refusal
+reported as `context_overflow`, and a last model call that failed with "Context window exceeded". The Environment
+Server verifies the partial work, as for a time limit, without retrying the episode. Cleanup failures still fail
+the activation.
 
 Sandbox sessions report these endings of OpenClaw 2026.11.5 with a cause:
 
@@ -467,7 +468,7 @@ all backend calls. Missing per-call usage and
 unavailable reasoning-token details are also reported as observation gaps; the full branch history is retained.
 Reasoning tokens are reported only when every counted call carries a count. The CLI envelope's total is never used
 for them, because it counts a call without one as zero.
-An explicit wall or model-output limit returns partial output as `incomplete`.
+An explicit wall, model-output or context-window limit returns partial output as `incomplete`.
 Do not infer rollout success from reward alone. Close returns the captured observations,
 including salvaged transcript evidence after cancellation.
 
