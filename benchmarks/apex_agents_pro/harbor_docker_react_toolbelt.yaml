@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+harbor_target: benchmarks/apex_agents_pro/data/docker/apex_agents_pro
+config_paths:
+  - benchmarks/apex_agents_pro/react_toolbelt.yaml
+
+# Local Docker needs a host address that the policy sandbox can reach.
+absolute_ip_route_fallback: true

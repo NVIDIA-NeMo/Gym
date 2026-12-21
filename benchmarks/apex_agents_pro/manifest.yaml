@@ -1,0 +1,53 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: apex_agents_pro
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-agent-loop
+domain: agent
+description: >-
+  Mercor's 100 public professional tasks across ten domains. The agent uses MCP tools in a workspace
+  isolated from the apps. Each task's verifier scores the deliverables against its rubric.
+modality:
+- text
+- image
+licensing: CC-BY-4.0
+authors:
+- Mercor
+maintainers:
+- Kh4L
+capabilities:
+- tool_and_computer_use
+- tool_and_computer_use/multi_step_tool_use
+- tool_and_computer_use/file_operations
+- planning_and_autonomy/long_horizon_execution
+- data_analysis
+- reasoning/quantitative_reasoning
+domains:
+- business_management
+- finance
+- accounting_audit
+- law
+- medicine
+primary_metric: mean/reward
+requirements:
+  gpu: false
+  network: public
+reward:
+  range: [0.0, 1.0]
+  higher_is_better: true
+determinism: stochastic
+config_path: harbor_opensandbox_react_toolbelt.yaml
+harbor_target: benchmarks/apex_agents_pro/data/opensandbox/apex_agents_pro
+resources_server: null
+agent_server: react_toolbelt_agent
+datasets: []
+model_server: policy_model
+canonical_split: benchmark
+prompt_source: prepared
+adopted_from:
+  source: https://huggingface.co/datasets/mercor/apex-agents-pro
+  ref: bf0de4575ba21dd0e51eeac45e23d194b9fc9012
+  reconciled: '2026-12-20'
+lifecycle: active

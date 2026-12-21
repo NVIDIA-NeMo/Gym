@@ -1,19 +1,23 @@
 # Stirrup Agent
 
 A NeMo Gym responses API agent that runs the [Stirrup](https://github.com/ArtificialAnalysis/Stirrup) agent loop.
-It is benchmark-agnostic: the task prompt, the task tools and the sandbox come from the environment. GDPVal
-(`benchmarks/gdpval/`) is the benchmark that uses it.
+The task prompt, task tools and sandbox come from the environment. Examples include
+[GDPVal](../../benchmarks/gdpval/) and [APEX-Agents Pro](../../benchmarks/apex_agents_pro/).
 
 ## How it works
 
 Stirrup runs only in agent sessions, seeded by an environment server with these grants:
 
-- `sandbox_access`: the task sandbox, owned by the resources server. Without it, the agent starts its own sandbox from
-  `sandbox_provider` and `sandbox_config`. At seed, the agent uploads a Python runtime with the server's Stirrup
+- `sandbox_access`: the task sandbox, lent by the environment server or resources server. Without it, the agent starts
+  its own sandbox from `sandbox_provider` and `sandbox_config`. At seed, the agent uploads a Python runtime with the server's Stirrup
   version, built on the agent's host, to a directory outside the working directory, and stages `sandbox_runner.py`
-  with the modules it imports. The sandbox needs no network access or Python of its own.
+  with the modules it imports. The sandbox needs no package downloads or Python of its own.
 - At most one `direct_http` tool access: the resources server's routes and the session cookies. A request with `tools`
   needs it, unless its only tools are the web tools the runner answers itself (see [Web tools](#web-tools)).
+- With `mcp_tools: true`, one or more streamable HTTP MCP servers. The runner connects from inside the sandbox
+  before the first model call, names each tool `<server>_<tool>`, and closes its connections on exit. A missing
+  required server or a conflicting required tool name fails the run. A skipped optional server leaves an
+  `mcp_server_skipped` observation gap. MCP tools return text or serialized structured data to the model.
 
 The sandbox must be x86_64 or aarch64 Linux with glibc 2.28 or newer, `bash`, and `tar` with gzip. musl images, such as
 Alpine, and older glibc are not supported: `imageio-ffmpeg` publishes no musllinux wheel, and the Pillow version in
@@ -34,7 +38,7 @@ supervisor. The runner builds Stirrup's messages from `responses_create_params.i
 
 The model server is reached directly from the sandbox, so its address must be reachable from there, unless a
 [model server sidecar](#model-server-sidecar) serves the model inside the sandbox. The trajectory comes back as the
-response's output items; verification belongs to the resources server.
+response's output items. The environment selects the verifier.
 
 If the model server rejects a request as invalid (HTTP 400, 413 or 422, such as a context overflow), the episode ends
 there. The response carries the turns completed so far, with `status: failed`, an `error` and
@@ -62,6 +66,9 @@ it writes anything (during the seed, before the activation or while the runner s
 | `agent_max_turns` | `250` | Turn cap for the agent loop. A run that uses every turn without a finish call answers `status: incomplete` with `metadata.stop_reason: max_turns`. |
 | `concurrency` | `32` | Maximum concurrent episodes. |
 | `temperature` | `0.6` | Sampling temperature when the request sets none. |
+| `system_prompt` | `null` | Additional instructions between Stirrup's base prompt and the request's instructions. |
+| `mcp_tools` | `false` | Discover tools on the session's MCP servers. With this off, required MCP grants are rejected at seed. |
+| `finish_reason_as_answer` | `false` | Include the accepted built-in `finish` reason as a final assistant message for transcript-based verification. Requires the built-in finish tool. |
 | `finish_tool_names` | `null` | Request tools that end the episode when they succeed; `null` uses Stirrup's own finish tool. |
 | `code_exec` | `true` | Whether the model gets the `code_exec` shell tool. Off when the request's tools are the only tools the task allows (EnterpriseOps-Gym). |
 | `view_image` | `false` | Whether the model gets the `view_image` tool, for vision models. It does not need `code_exec`. See [Viewing images](#viewing-images). |
@@ -243,5 +250,4 @@ continue it.
 ## Licensing
 
 - **Code**: Apache License 2.0 (see repository `LICENSE`).
-- **Dependencies**: `stirrup` (Apache 2.0). See `pyproject.toml` and the top-level `pyproject.toml` for full
-  attribution.
+- The pinned versions of `stirrup` and `mcp` use the MIT license. `httpx-aiohttp` uses BSD-3-Clause.

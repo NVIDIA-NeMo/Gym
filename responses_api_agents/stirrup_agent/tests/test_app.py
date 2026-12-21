@@ -143,6 +143,7 @@ async def _run_episode(
             model_sidecar=None,
         ),
         tool_access=tool_access,
+        mcp_accesses=[],
         resources_cookies={},
         execute=execute,
     )
@@ -170,6 +171,16 @@ class TestApp:
         assert config.prompt_estimator_truncate_history_thinking is None
         assert config.min_compaction_summary_words == 1
         assert config.truncation_recovery is False
+        assert not config.mcp_tools and not config.finish_reason_as_answer
+
+    def test_custom_finish_tools_cannot_supply_a_builtin_finish_reason(self) -> None:
+        with pytest.raises(ValidationError, match="requires Stirrup's built-in finish tool"):
+            _make_config(finish_tool_names=["submit"], finish_reason_as_answer=True)
+
+    async def test_prompt_preserves_request_instructions(self) -> None:
+        request = NeMoGymResponseCreateParamsNonStreaming(input="Task", instructions="Request")
+        payload = await _runner_payload(_make_config(system_prompt="Preset"), request)
+        assert payload["instructions"] == "Preset\n\nRequest"
 
     @pytest.mark.asyncio
     async def test_request_output_cap_does_not_replace_model_context_window(self) -> None:
@@ -558,6 +569,7 @@ class TestApp:
                 model_sidecar=None,
             ),
             tool_access=None,
+            mcp_accesses=[],
             resources_cookies={},
             execute=execute,
         )

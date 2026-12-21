@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+harbor_target: benchmarks/apex_agents_pro/data/opensandbox/apex_agents_pro
+config_paths:
+  - benchmarks/apex_agents_pro/stirrup.yaml
+
+builds:
+  repository: ${oc.env:NEMO_GYM_BUILD_REPOSITORY}
+sandbox:
+  opensandbox:
+    networking:
+      enabled: true
+      loopback_forwarding: true
+    shared_storage:
+      host_path: ${oc.env:APEX_SHARED_STORAGE}
+    operations:
+      background_exec: true
