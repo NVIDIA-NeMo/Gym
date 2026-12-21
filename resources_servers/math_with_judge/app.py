@@ -19,7 +19,7 @@ import unicodedata
 from collections.abc import Awaitable, Callable, Iterator
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, ClassVar, Dict, List, Optional, TypeVar, Union
+from typing import Any, ClassVar, Dict, List, Literal, Optional, TypeVar, Union
 
 from fastapi import FastAPI, HTTPException
 from omegaconf import DictConfig, OmegaConf
@@ -101,6 +101,7 @@ class LibraryJudgeMathResourcesServerConfig(BaseResourcesServerConfig):
     judge_model_server: ModelServerRef
     judge_responses_create_params: NeMoGymResponseCreateParamsNonStreaming
     should_use_judge: bool = True
+    boxed_judge_input: Literal["box", "final_answer"] = "box"
     format_tolerant_answer_extraction: bool = False
     library_verifier_timeout_seconds: PositiveFloat = 10.0
     # Additional address space the verifier child may allocate in the Linux grading sandbox.
@@ -456,16 +457,51 @@ class LibraryJudgeMathResourcesServer(SimpleResourcesServer):
     # been customized for a specific judge model.
     JUDGE_SYSTEM_MESSAGE: ClassVar[
         str
-    ] = """Please act as an impartial judge and evaluate the equivalence of the solutions given by two AI assistants to the mathematical problem displayed below. You will be given AI assistant A's answer and AI assistant B's answer. Your job is to evaluate whether assistant A's answer is equivalent to assistant B's answer.
+    ] = """Act as an impartial judge and evaluate the equivalence of the solutions given by two AI assistants to the mathematical problem displayed below. You will be given AI assistant A's answer and AI assistant B's answer. Your job is to evaluate whether assistant A's answer is equivalent to assistant B's answer.
 
 Consider the mathematical equivalence of the AI assistants' answers above all other considerations. If the problem requests special formatting instructions, you may disregard any formatting considerations when evaluating the answers -- consider only mathematical equivalence.
 
-After evaluating both answers for equivalence, you must output only one of the following choices as your final verdict with a label:
+Judge A and B symmetrically. Neither answer should be assumed correct or used as the grading standard for the other.
 
-1.  The AI assistants' answers are equivalent: [[A=B]]
-2.  The AI assistants' answers are different: [[A!=B]]
+What does each answer establish?
 
-Example output: "My final verdict is different [[A!=B]]"."""
+- Read each answer as a whole. A definition or result given in one part can be used in another.
+- Count a conclusion as stated if it follows by direct substitution or simple algebra. Do not supply a missing argument, make a new assumption or work through a missing case.
+- A set of solutions is a definite answer. A list of competing guesses leaves the question unresolved.
+- A necessary condition alone is insufficient when the question also requires sufficiency.
+- Ignore extra material unless it makes a false claim about a requested result or undermines a required argument.
+
+When do different answers agree?
+
+- Use the question to determine what each answer must establish. Extra detail in one answer does not create a new requirement for the other.
+- Compare meanings after accounting for notation, units and conventions. Follow any convention specified in the question.
+- For a fixed result, require the same mathematical object, including its type and dimensions. Equivalent representations are fine.
+- When all solutions are requested, require the same complete set, including endpoints and restrictions.
+- When the question specifies how many results to provide, whether they must be distinct, or how they must be ordered, enforce those requirements.
+- When repeated values carry mathematical meaning, account for how many times each value occurs.
+- If a parameter must be determined to answer the question, leaving it unspecified makes the answer incomplete. A quantity being mathematically determinable does not, by itself, mean the question requires it to be reported.
+- If a requested mathematical object or value does not exist in the relevant domain, correctly stating its nonexistence is a complete answer unless the question explicitly asks for further characterization. A more precise, mathematically correct description of that behavior is also acceptable.
+- If one answer gives a stronger true result that directly implies the other, accept both as long as the question does not explicitly require the additional information. The implication need not run both ways.
+- On an open-ended question, accept a shared correct conclusion even if one answer also gives a sharper bound, a rate, or a more precise description of the behavior. Reject a false refinement of that conclusion.
+- If one answer gives a mathematical expression and the other expresses it in words, check that the interpretation follows from the mathematical expression and still unambiguously answers the same question.
+
+How should you check a disagreement?
+
+- Check the point of disagreement directly before trying to solve the whole problem.
+- When comparing expressions, align units, variables and indices. Substitute definitions and use relevant mathematical identities to determine whether one expression can be transformed into the other.
+- Formulas must agree over the entire requested domain, including exceptional cases. A few matching values cannot establish equivalence.
+- Apply the requested precision or tolerance. If neither is specified, check whether one value could round to both reported approximations at the precisions shown.
+- Verify any claimed exact value before rounding it. A wrong exact value can round to the right decimal.
+- Check any numerical value reported alongside a formula. Agreement on the formula cannot resolve a conflicting numerical claim.
+
+Verdict
+
+Return exactly one marker and nothing else.
+- [[A=B]] if the answers are equivalent under these rules.
+- [[A!=B]] otherwise.
+
+Example output if equivalent: "My final verdict is [[A=B]]"
+Example output if not equivalent: "My final verdict is [[A!=B]]"."""
 
     JUDGE_PROMPT_TEMPLATE: ClassVar[str] = (
         "<|Problem|>\n{question}\n\n<|Start of Assistant A's Answer|>\n{first_answer}\n<|End of Assistant A's Answer|>\n\n<|Start of Assistant B's Answer|>\n{second_answer}\n<|End of Assistant B's Answer|>"
@@ -607,6 +643,7 @@ Example output: "My final verdict is different [[A!=B]]"."""
             verification_response = _prepare_format_tolerant_response(generated_answer)
 
         answer_candidate = _extract_last_boxed_answer(verification_response)
+        use_full_answer = answer_candidate is not None and self.config.boxed_judge_input == "final_answer"
         if answer_candidate is None and self.config.format_tolerant_answer_extraction:
             answer_candidate = _extract_unboxed_answer_candidate(verification_response)
             # Grade only the selected final answer. Parsing the full response can
@@ -639,7 +676,7 @@ Example output: "My final verdict is different [[A!=B]]"."""
             return library_reward, extracted_answer, library_reward, None
 
         judge_reward, judge_evaluations = await self._verify_answer_with_judge(
-            question, expected_answer, answer_candidate
+            question, expected_answer, generated_answer if use_full_answer else answer_candidate
         )
         return judge_reward, extracted_answer, library_reward, judge_evaluations
 
