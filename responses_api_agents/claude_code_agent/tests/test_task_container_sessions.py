@@ -23,6 +23,7 @@ from nemo_gym.agents import (
     HARNESS_RUNNER_SCRIPT,
     AgentOutcomePolicyConfig,
     OutcomeAction,
+    agent_outcome_credentials_rejected,
     agent_outcome_policy,
 )
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
@@ -158,8 +159,32 @@ def failed_result(**fields):
             "server_error",
             OutcomeAction.RETRY,
         ),
+        # The status of a failed request names the cause, also beside the terminal reason `blocking_limit`.
+        (
+            {"terminal_reason": "blocking_limit", "api_error_status": 503},
+            {"failure_kind": "model_request_error", "status_code": 503},
+            "server_error",
+            OutcomeAction.RETRY,
+        ),
+        # This event is not one of Claude Code's. The status names the cause, also beside the terminal reason
+        # `rapid_refill_breaker` and the `api_error` that Claude Code states with it.
+        (
+            {"terminal_reason": "rapid_refill_breaker", "api_error": "autocompact_thrashing", "api_error_status": 503},
+            {"failure_kind": "model_request_error", "status_code": 503},
+            "server_error",
+            OutcomeAction.RETRY,
+        ),
     ],
-    ids=["400", "413", "401", "429", "503", "no response"],
+    ids=[
+        "400",
+        "413",
+        "401",
+        "429",
+        "503",
+        "no response",
+        "503 with the terminal reason blocking_limit",
+        "503 with the terminal reason rapid_refill_breaker",
+    ],
 )
 async def test_failed_model_request_is_reported_with_its_cause(monkeypatch, fields, outcome, code, action):
     instance = agent(anthropic_base_url="https://model.example")
@@ -184,18 +209,25 @@ OUTPUT_LIMIT_RESULT = failed_result(
 
 
 @pytest.mark.asyncio
-async def test_turn_that_ended_at_the_output_cap_is_incomplete(monkeypatch):
+@pytest.mark.parametrize(
+    "result",
+    # The second event is not one of Claude Code's. The output cap names the cause, also beside the terminal reason
+    # `blocking_limit`.
+    [OUTPUT_LIMIT_RESULT, json.dumps(json.loads(OUTPUT_LIMIT_RESULT) | {"terminal_reason": "blocking_limit"})],
+    ids=["Claude Code's event", "the same event with the terminal reason blocking_limit"],
+)
+async def test_turn_that_ended_at_the_output_cap_is_incomplete(monkeypatch, result):
     instance = agent(anthropic_base_url="https://model.example")
     state = sandbox_session()
     transcripts = transcript_archive(PROMPT_RECORD)
-    _, response = await launch(monkeypatch, instance, result=OUTPUT_LIMIT_RESULT, state=state, transcripts=transcripts)
+    _, response = await launch(monkeypatch, instance, result=result, state=state, transcripts=transcripts)
     assert response.status == "incomplete"
     assert response.incomplete_details.reason == "max_output_tokens"
     # The limit is named, and every request of that turn got a response, so the turn is no transport error.
     assert response.error is None
     assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": "model_output_limit"}
     assert agent_outcome_policy(response) == OutcomeAction.VERIFY
-    _, metadata = app.parse_stream_json(OUTPUT_LIMIT_RESULT)
+    _, metadata = app.parse_stream_json(result)
     assert instance.classify_outcome(metadata).failure_kind == "model_output_limit"
     # The invocation that the observation extraction builds from the transcript states the same ending.
     invocation = next(record for record in state.observations.records if isinstance(record, AgentInvocation))
@@ -255,6 +287,20 @@ def refused_request(text, status=400):
     return failed_result(result=f"API Error: {status} {text}", terminal_reason="api_error", api_error_status=status)
 
 
+def failed_compaction(error):
+    """The result event of a turn that Claude Code 2.1.312 ended at its blocking limit after a failed compaction.
+
+    With automatic compaction on, Claude Code asks the model for the summary of a compaction before its count of the
+    conversation's tokens reaches the blocking limit. When that request failed, the text of the event names the
+    request's ``error``, and the event states no HTTP status.
+    """
+    return failed_result(
+        terminal_reason="blocking_limit",
+        api_error_status=None,
+        result=f"Prompt is too long · automatic compaction failed: {error}",
+    )
+
+
 # The result event in which Claude Code 2.1.312 names the overflow itself. It wrote the event after a stand-in
 # endpoint had refused the request with the status 400 and a message in the wording of the Messages API. That
 # wording was not taken from a real endpoint.
@@ -265,6 +311,31 @@ PROMPT_TOO_LONG_RESULT = failed_result(
         "Prompt is too long · the request is ~215000 tokens (limit 200000) but this conversation is only ~2435 "
         "tokens — the rest is system prompt, tool definitions, and attachment content. A single-exchange "
         "conversation cannot be compacted; reduce attached files/tools or start with less context."
+    ),
+)
+# The result event of a turn that Claude Code 2.1.312 ended itself, without a further model request. Its count of
+# the conversation's tokens had reached the context window less 23000 tokens: the window was 98304 tokens, the model
+# call before had reported 75294 tokens, and Claude Code counted 10 tokens for the tool result after that call. A
+# stand-in for a chat completions endpoint behind Gym's vLLM model server had answered the call. Automatic
+# compaction was off (`DISABLE_AUTO_COMPACT=1`).
+BLOCKING_LIMIT_RESULT = failed_result(
+    terminal_reason="blocking_limit", api_error_status=None, result="Prompt is too long"
+)
+# The result event at the same count with automatic compaction on. Claude Code asked for the summary of a
+# compaction, and the stand-in refused that request with the status 400. The text states the refusal as the text of
+# `refused_request` does. Here it carries PROMPT_ABOVE_WINDOW in place of the sentence that the stand-in sent.
+FAILED_COMPACTION_RESULT = failed_compaction(f"API Error: 400 {PROMPT_ABOVE_WINDOW}")
+# The result event of a turn that Claude Code 2.1.312 ended itself with automatic compaction on, because the context
+# had filled again right after each of three compactions. The window was 98304 tokens. The stand-in answered every
+# model call, and the one call after each compaction reported 75999 input tokens, which is above the count at which
+# Claude Code compacts for that window. The text is the first sentence of the event's text.
+RAPID_REFILL_RESULT = failed_result(
+    terminal_reason="rapid_refill_breaker",
+    api_error_status=None,
+    api_error="autocompact_thrashing",
+    result=(
+        "Autocompact is thrashing: the context refilled to the limit within 3 turns of the previous compact, 3 times "
+        "in a row."
     ),
 )
 
@@ -286,6 +357,17 @@ REPLY = json.dumps(
         refused_request(PROMPT_ABOVE_MODEL_LENGTH),
         refused_request(json.dumps({"detail": json.dumps({"error": {"message": PROMPT_ABOVE_WINDOW, "code": 400}})})),
         PROMPT_TOO_LONG_RESULT,
+        BLOCKING_LIMIT_RESULT,
+        FAILED_COMPACTION_RESULT,
+        # The request for the summary failed at the per-call output cap, which states no status and is no transport
+        # error.
+        failed_compaction(
+            "API Error: Claude's response exceeded the 32000 output token maximum. To configure this behavior, set "
+            "the CLAUDE_CODE_MAX_OUTPUT_TOKENS environment variable."
+        ),
+        # This event is not one of Claude Code's. A status outside 400 to 599 names no failed request.
+        failed_compaction("API Error: 307 Temporary Redirect"),
+        RAPID_REFILL_RESULT,
     ],
     ids=[
         "the prompt and the output",
@@ -297,6 +379,11 @@ REPLY = json.dumps(
         "the decoder prompt",
         "a body without a message",
         "Claude Code's own reason",
+        "Claude Code's blocking limit",
+        "Claude Code's blocking limit after a failed compaction",
+        "a compaction whose request reached the output cap",
+        "a compaction that states a status outside 400 to 599",
+        "a context that filled again after each compaction",
     ],
 )
 async def test_request_above_the_context_window_is_incomplete_with_its_cause(monkeypatch, result):
@@ -338,6 +425,109 @@ async def test_request_refused_for_another_reason_stays_a_failed_model_request(m
     assert agent_outcome_policy(response) == action
 
 
+# Claude Code 2.1.312 ends its text of a server error, and of a request refused with the status 429 without a message,
+# with this sentence when `anthropic_base_url` names an endpoint other than Anthropic's API.
+GATEWAY_HINT = " If it persists, check your inference gateway (model.example)."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "status", "code", "action"),
+    [
+        (
+            "API Error: 503 Service Unavailable. This is a server-side issue, usually temporary — try again in a "
+            f"moment.{GATEWAY_HINT}",
+            503,
+            "server_error",
+            OutcomeAction.RETRY,
+        ),
+        (
+            f"API Error: Request rejected (429) · this may be a temporary capacity issue.{GATEWAY_HINT}",
+            429,
+            "rate_limit_exceeded",
+            OutcomeAction.RETRY,
+        ),
+        (
+            "API Error: Repeated 529 Overloaded errors. The API is at capacity — this is usually temporary. Try again "
+            f"in a moment.{GATEWAY_HINT}",
+            529,
+            "server_error",
+            OutcomeAction.RETRY,
+        ),
+        ("Please run /login · API Error: 401 Invalid API key", 401, "server_error", OutcomeAction.FAIL),
+        ("Failed to authenticate. API Error: 403 Forbidden", 403, "server_error", OutcomeAction.FAIL),
+        (
+            "API Error: 400 max_completion_tokens=40000 cannot be greater than max_model_len (32768).",
+            400,
+            "server_error",
+            OutcomeAction.VERIFY,
+        ),
+        (f"API Error: 400 {OUTPUT_BUDGET_ABOVE_WINDOW[0]}", 400, "server_error", OutcomeAction.VERIFY),
+    ],
+    ids=[
+        "503",
+        "429",
+        "repeated 529",
+        "401 after a hint",
+        "403 after a hint",
+        "the output-token parameter",
+        "an output budget above the whole window",
+    ],
+)
+async def test_compaction_that_failed_for_another_reason_is_a_failed_model_request(
+    monkeypatch, error, status, code, action
+):
+    """The status in a failed compaction's text names the cause, unless vLLM refused the request for the window."""
+    instance = agent(anthropic_base_url="https://model.example")
+    result = failed_compaction(error)
+    _, response = await launch(monkeypatch, instance, result=result)
+    assert response.status == "failed"
+    assert (response.error.code, response.error.message) == (code, json.loads(result)["result"])
+    outcome = {"failure_kind": "model_request_error", "status_code": status}
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == outcome
+    assert agent_outcome_policy(response) == action
+    # An Environment Server ends the evaluation when the endpoint refused the key.
+    assert agent_outcome_credentials_rejected(response) == (status in (401, 403))
+
+
+# Claude Code 2.1.312's wordings of a request that got no complete response. Claude Code writes the first alone when
+# its own timeout for the request expired. Some state the error code of the connection, and some have a longer form,
+# which Claude Code writes outside a cloud session without a disk.
+NO_RESPONSE_ERRORS = [
+    "Request timed out",
+    "API Error: Unable to connect to API (ECONNREFUSED)",
+    "API Error: Unable to connect to API",
+    "API Error: Unable to connect to API. Check your internet connection",
+    "API Error: Unable to connect to API: SSL certificate has expired",
+    "API Error: Connection lost",
+    "API Error: Connection lost while your computer was asleep",
+    "API Error: Connection closed before the response finished",
+    "API Error: Connection dropped (ECONNRESET)",
+    "API Error: Connection refused \u2014 a firewall or proxy may be blocking it (ECONNREFUSED)",
+    "API Error: Connection to the API was lost (ECONNRESET). This is usually temporary \u2014 try again.",
+    "API Error: No response from API",
+    "API Error: Request timed out",
+    "API Error: Request timed out. Check your internet connection and proxy settings",
+    "API Error: Can't reach the API server \u2014 check your internet or DNS (ENOTFOUND)",
+    "API Error: No internet route \u2014 check your connection or VPN (EHOSTUNREACH)",
+    "API Error: Couldn't connect through your proxy (ERR_PROXY_TUNNEL) \u2014 the proxy refused the tunnel: check its "
+    "credentials and that it allows this host",
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", NO_RESPONSE_ERRORS)
+async def test_compaction_whose_request_got_no_response_is_a_transport_error(monkeypatch, error):
+    """A request for the summary that got no complete response fails the turn, which is retried as for a 503."""
+    instance = agent(anthropic_base_url="https://model.example")
+    result = failed_compaction(error)
+    _, response = await launch(monkeypatch, instance, result=result)
+    assert response.status == "failed"
+    assert (response.error.code, response.error.message) == ("server_error", json.loads(result)["result"])
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": "model_transport_error"}
+    assert agent_outcome_policy(response) == OutcomeAction.RETRY
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("text", OUTPUT_BUDGET_ABOVE_WINDOW, ids=["the completion", "the output tokens", "max_tokens"])
 async def test_output_budget_above_the_context_window_stays_a_failed_model_request(monkeypatch, text):
@@ -372,9 +562,10 @@ async def test_turn_that_ended_at_the_turn_cap_names_the_limit(monkeypatch, fiel
 
 
 @pytest.mark.asyncio
-async def test_turn_that_completed_is_no_context_overflow(monkeypatch):
-    """The terminal reason `prompt_too_long` alone does not turn a completed turn into a context overflow."""
-    result = json.dumps(json.loads(RESULT) | {"terminal_reason": "prompt_too_long"})
+@pytest.mark.parametrize("reason", ["prompt_too_long", "blocking_limit", "rapid_refill_breaker"])
+async def test_turn_that_completed_is_no_context_overflow(monkeypatch, reason):
+    """A terminal reason that names the context window does not alone turn a completed turn into a context overflow."""
+    result = json.dumps(json.loads(RESULT) | {"terminal_reason": reason})
     instance = agent(anthropic_base_url="https://model.example")
     _, response = await launch(monkeypatch, instance, result=result)
     assert response.status == "completed"
