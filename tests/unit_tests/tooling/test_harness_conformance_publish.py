@@ -4,6 +4,7 @@
 """Keep periodic updates tied to their source run without blocking unrelated docs."""
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -261,7 +262,7 @@ def test_workflow_renders_in_ci_and_publishes_from_trusted_helper():
     assert job["permissions"] == {"contents": "read", "actions": "read", "id-token": "write"}
     assert "concurrency" not in workflow and job["concurrency"]["cancel-in-progress"] is False
     checkout = next(s for s in job["steps"] if s.get("name") == "Checkout repository")
-    assert checkout["with"]["ref"] == "${{ inputs.tag || (inputs.periodic && 'main') || '' }}"
+    assert checkout["with"]["ref"] == "${{ steps.tag.outputs.sha || (inputs.periodic && 'main') || '' }}"
     helper = next(s for s in job["steps"] if s.get("name") == "Checkout current table publishing helper")
     assert helper["with"]["ref"] == "main" and helper["with"]["persist-credentials"] is False
     insert = next(s for s in job["steps"] if s.get("name") == "Insert rendered harness measurements")
@@ -300,3 +301,120 @@ def test_workflow_renders_in_ci_and_publishes_from_trusted_helper():
     assert "conformance-evidence" not in render["run"]
     upload = docs["steps"][-1]
     assert upload["with"]["name"] == "harness-conformance-docs-${{ github.run_id }}-${{ github.run_attempt }}"
+
+
+TAG = "refs/tags/docs/v1.2.0"
+TAG_COMMIT = "a" * 40
+MAIN_HEAD = "b" * 40
+RELEASE_HEAD = "c" * 40
+API = "repos/NVIDIA-NeMo/Gym"
+FAKE_GH = """#!/usr/bin/env python3
+import json, os, sys
+with open(os.environ["GH_CALLS"], "a") as calls:
+    calls.write(" ".join(sys.argv[1:]) + "\\n")
+endpoint = next(arg for arg in sys.argv[2:] if arg.startswith("repos/"))
+answer = json.loads(os.environ["GH_ANSWERS"]).get(endpoint)
+if answer is None:
+    sys.exit("gh: Not Found (HTTP 404)")
+print(answer)
+"""
+
+
+def tag_answers(*, main_status: str, release_status: str) -> dict[str, str]:
+    """Answer gh api like GitHub for a docs tag whose commit main and a release branch may contain."""
+    return {
+        f"{API}/commits/{TAG}": TAG_COMMIT,
+        f"{API}/branches/main": MAIN_HEAD,
+        f"{API}/compare/{TAG_COMMIT}...{MAIN_HEAD}": main_status,
+        f"{API}/branches?protected=true&per_page=100": f"{MAIN_HEAD}\n{RELEASE_HEAD}",
+        f"{API}/compare/{TAG_COMMIT}...{RELEASE_HEAD}": release_status,
+    }
+
+
+def run_tag_step(tmp_path: Path, tag: str, answers: dict[str, str]) -> tuple[subprocess.CompletedProcess, str, str]:
+    """Run the publish job's tag verification step against a fake gh; return the result, outputs and calls."""
+    root = Path(__file__).resolve().parents[3]
+    job = yaml.safe_load((root / ".github/workflows/publish-fern-docs.yml").read_text())["jobs"]["publish"]
+    step = next(s for s in job["steps"] if s.get("id") == "tag")
+    gh = tmp_path / "gh"
+    gh.write_text(FAKE_GH)
+    gh.chmod(0o755)
+    output = tmp_path / "output"
+    output.touch()
+    calls = tmp_path / "calls"
+    calls.touch()
+    result = subprocess.run(
+        ["bash", "-e", "-c", step["run"]],
+        env={
+            **os.environ,
+            "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+            "GH_TOKEN": "token",
+            "GITHUB_REPOSITORY": "NVIDIA-NeMo/Gym",
+            "GITHUB_OUTPUT": str(output),
+            "GH_CALLS": str(calls),
+            "GH_ANSWERS": json.dumps(answers),
+            "TAG": tag,
+        },
+        capture_output=True,
+        text=True,
+    )
+    return result, output.read_text(), calls.read_text()
+
+
+def test_tag_is_verified_before_the_publish_job_checks_out_its_code():
+    root = Path(__file__).resolve().parents[3]
+    steps = yaml.safe_load((root / ".github/workflows/publish-fern-docs.yml").read_text())["jobs"]["publish"]["steps"]
+    names = [step.get("name") for step in steps]
+    verify = steps[names.index("Verify the docs tag commit is on a protected branch")]
+    assert verify["id"] == "tag" and verify["if"] == "inputs.tag != ''"
+    assert names.index("Verify the docs tag commit is on a protected branch") < names.index("Checkout repository")
+    assert "inputs.tag" not in steps[names.index("Checkout repository")]["with"]["ref"]
+
+
+@pytest.mark.parametrize(
+    ("main_status", "release_status", "accepted"),
+    [
+        ("identical", "diverged", True),
+        ("ahead", "diverged", True),
+        ("diverged", "ahead", True),
+        ("behind", "identical", True),
+        ("diverged", "diverged", False),
+        ("behind", "behind", False),
+    ],
+)
+def test_tag_publishes_only_a_commit_on_main_or_another_protected_branch(
+    tmp_path, main_status, release_status, accepted
+):
+    answers = tag_answers(main_status=main_status, release_status=release_status)
+    result, output, calls = run_tag_step(tmp_path, TAG, answers)
+
+    assert (result.returncode == 0) == accepted, result.stdout + result.stderr
+    assert output == (f"sha={TAG_COMMIT}\n" if accepted else "")
+    assert calls.splitlines()[0] == f"api {API}/commits/{TAG} --jq .sha"
+    assert ("branches?protected=true" in calls) == (main_status not in ("identical", "ahead"))
+    if not accepted:
+        assert "::error::The docs tag must point to a commit on main or another protected branch." in result.stdout
+
+
+def test_tag_that_resolves_to_no_commit_is_refused(tmp_path):
+    answers = tag_answers(main_status="identical", release_status="identical")
+    del answers[f"{API}/commits/{TAG}"]
+    result, output, calls = run_tag_step(tmp_path, TAG, answers)
+
+    assert result.returncode != 0 and output == ""
+    assert "::error::The docs tag does not resolve to a commit." in result.stdout
+    assert "compare" not in calls
+
+
+@pytest.mark.parametrize(
+    "tag",
+    ["refs/heads/main", "docs/v1.2.0", "refs/tags/docs/v1 2", "refs/tags/docs/v1;ls", "refs/tags/docs/v1/../main"],
+)
+def test_malformed_tag_is_refused_without_api_calls_or_echo(tmp_path, tag):
+    result, output, calls = run_tag_step(
+        tmp_path, tag, tag_answers(main_status="identical", release_status="identical")
+    )
+
+    assert result.returncode != 0 and output == "" and calls == ""
+    assert "::error::Input tag must be a docs tag ref" in result.stdout
+    assert tag not in result.stdout + result.stderr

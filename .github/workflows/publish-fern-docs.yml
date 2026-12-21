@@ -67,20 +67,54 @@ jobs:
       actions: read
       id-token: write
     steps:
-      - name: Validate dispatch inputs
+      # This job can mint an OIDC token for the shared Fern docs service, so it
+      # runs a tag's code only when that commit is on main or another protected branch.
+      - name: Verify the docs tag commit is on a protected branch
+        id: tag
         if: inputs.tag != ''
         env:
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
         run: |
-          if [[ ! "$TAG" =~ ^refs/tags/docs/v ]]; then
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^refs/tags/docs/v[0-9A-Za-z._-]+$ ]]; then
             echo "::error::Input tag must be a docs tag ref (refs/tags/docs/v...)."
             exit 1
           fi
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha 2>/dev/null || true)
+          if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The docs tag does not resolve to a commit."
+            exit 1
+          fi
+
+          branch_contains_commit() {
+            local branch_sha=$1 status
+            [[ "$branch_sha" =~ ^[0-9a-f]{40}$ ]] || return 1
+            status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$commit...$branch_sha" --jq .status 2>/dev/null || true)
+            [[ "$status" == identical || "$status" == ahead ]]
+          }
+
+          commit_on_protected_branch() {
+            local branch_sha
+            branch_sha=$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq .commit.sha 2>/dev/null || true)
+            branch_contains_commit "$branch_sha" && return 0
+            while read -r branch_sha; do
+              branch_contains_commit "$branch_sha" && return 0
+            done < <(gh api --paginate "repos/$GITHUB_REPOSITORY/branches?protected=true&per_page=100" \
+              --jq '.[].commit.sha' 2>/dev/null || true)
+            return 1
+          }
+
+          if ! commit_on_protected_branch; then
+            echo "::error::The docs tag must point to a commit on main or another protected branch."
+            exit 1
+          fi
+          echo "sha=$commit" | tee -a "$GITHUB_OUTPUT"
 
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ inputs.tag || (inputs.periodic && 'main') || '' }}
+          ref: ${{ steps.tag.outputs.sha || (inputs.periodic && 'main') || '' }}
           persist-credentials: false
 
       - name: Setup Node.js
