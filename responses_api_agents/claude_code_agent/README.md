@@ -390,9 +390,21 @@ harness execution; setup and close use the limits above. The close response's
 sandbox was stopped. A false value can accompany successful borrowed-connection
 release; the owner must destroy that sandbox and leave the activation ungraded.
 
+The supervisor counts a SIGTERM, SIGINT or SIGHUP as a stop only once `stop.request` exists.
+It ignores such a signal that arrives earlier and counts it in its cleanup receipt.
+The agent server reports the count in a `harness_signals_ignored` observation gap.
+If a harness process dies anyway and nobody stopped it, the observations of an activation that is
+returned `failed`, or that ended without Claude Code's `result` event, hold the gap `harness_killed`:
+the supervisor left no receipt and the launch shell ended by a signal or its status is unknown, or the
+runner exited with 128+N, N up to 64 (it or Claude Code ended by signal N; 137 is also an OOM kill).
+The gap is `agent_killed_harness` only with positive evidence that tools signalled the supervisor
+(ignored stop signals).
+
 A sandbox activation that Claude Code ends because a model request failed is returned `failed` with the cause in
 `metadata.ng_agent_outcome`. The Environment Server's `agent_outcome_policy` acts on that cause. The cause is
-`model_request_error` with the HTTP status that the `result` event of Claude Code states in `api_error_status`. A
+`model_request_error` with the HTTP status that the `result` event of Claude Code states in `api_error_status`. The
+text of an event with the terminal reason `blocking_limit` can carry the status of a failed request for the summary of
+a compaction instead, as the paragraph on the model's context window below describes. A
 request that got no HTTP response, such as a refused connection, ends the turn for an API error without a status, and
 the cause is `model_transport_error`. Claude Code 2.1.312 does not wait after the status 400, 413 or 422, and the turn
 ends within a second. After 413 it sends no further request. After 400 or 422 it sends the request again without a
@@ -414,13 +426,42 @@ An activation that ended on a limit of the agent's is returned `incomplete` with
 Environment Server verifies it: `agent_timeout` when `timeout` stopped Claude Code, and `agent_limit` when Claude
 Code ended the turn at `max_turns`. A run that `POST /rollouts/{rollout_id}/stop` ended states no cause.
 
-A turn that ended on a request above the model's context window is returned `incomplete`, without an error, with the
+A turn that ended at the model's context window is returned `incomplete`, without an error, with the
 cause `model_context_limit` in `metadata.ng_agent_outcome`. `SimpleResponsesAPIAgent.report_context_limit` writes that
 cause: see
 [Report a cause; let the environment decide](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#report-a-cause-let-the-environment-decide).
 The Environment Server verifies an `incomplete` response,
-whatever its `agent_outcome_policy` holds. The agent recognizes two `result` events of Claude Code 2.1.312. In one,
-Claude Code names the overflow itself with the terminal reason `prompt_too_long`. In the other, vLLM refused the
+whatever its `agent_outcome_policy` holds. The agent recognizes four `result` events of Claude Code 2.1.312. In the
+first, Claude Code names the overflow of a refused request itself with the terminal reason `prompt_too_long`. In the
+second, Claude Code ended the turn itself, with the terminal reason `blocking_limit` and
+the text `Prompt is too long`. Its count of the conversation's tokens had reached the context window less 3,000
+tokens and the smaller of the per-call output cap and 20,000 tokens, which is 23,000 tokens when the output cap is at
+least 20,000. The count is the tokens that the last answered model call reported for its request and its response, and
+Claude Code's estimate of the messages after that call. In the runs that showed this event,
+`CLAUDE_CODE_MAX_CONTEXT_TOKENS` and `CLAUDE_CODE_AUTO_COMPACT_WINDOW` in `extra_env` set the window to 98,304 tokens.
+With `DISABLE_AUTO_COMPACT=1` Claude Code ended the turn at that count without a model request. With automatic
+compaction on, it asked the model for the summary of a compaction, and it wrote the event after the endpoint had
+refused that request with the status 400. The text of that event goes on with `· automatic compaction failed:` and the
+error of that request. The event states no HTTP status in `api_error_status`, so the agent reads the status from that
+error. It reads the status in three wordings of Claude Code 2.1.312. The first is `API Error:` and then the status, as
+in `API Error: 400` and then the engine's message. The second is `API Error: Request rejected (429)`, and the third is
+`API Error: Repeated 529 Overloaded errors`. Claude Code can put a hint before `API Error`, such as
+`Please run /login ·` or `Failed to authenticate.` before the error of a request refused with the status 401 or 403.
+The agent reads only a status from 400 to 599. It classifies the error by the rules for the fourth event below. So
+when the engine refused that request with the status 400 for the context window, the agent reports
+`model_context_limit`. Every other error with a status that the agent reads, such as 503, 429 or a 400 for a refused
+parameter, leaves the turn `failed` with `model_request_error` and that status. When that request got no complete
+response, the error is one of Claude Code 2.1.312's wordings for such a request: `Request timed out` alone when
+Claude Code's own timeout for the request (`API_TIMEOUT_MS`) expired, or else `API Error:` and then
+`Unable to connect to API`, `Connection lost`, `Connection closed before the response finished`, `Connection dropped`,
+`Connection refused`, `Connection to the API was lost`, `No response from API`, `Request timed out`,
+`Can't reach the API server`, `No internet route` or `Couldn't connect through your proxy`. The turn is then `failed`
+with `model_transport_error`,
+as a turn that ended for an API error without a status. Where the agent reads neither a status nor one of these
+wordings, it reports `model_context_limit`.
+In the third, Claude Code ended the turn itself with automatic compaction on: the
+terminal reason is `rapid_refill_breaker`, `api_error` is `autocompact_thrashing`, and the text says that the context
+refilled to the limit within 3 turns of the previous compaction, 3 times in a row. In the fourth, vLLM refused the
 request with the status 400 and a message that names the maximum context length or the maximum model length, such as
 `This model's maximum context length is 32768 tokens.` Claude Code states that refusal like a refused parameter: the
 text of its `result` event is `API Error: 400` and then the engine's message, which the agent reads. A message that

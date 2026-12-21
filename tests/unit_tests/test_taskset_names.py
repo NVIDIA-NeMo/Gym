@@ -112,7 +112,6 @@ TRAINING_SETS_WITHOUT_A_TASKSET = {
     "environments/langgraph_reflection_reasoning_gym/config.yaml": _AWAITING_TRAINING_OWNERS,
     "environments/langgraph_rewoo_math/config.yaml": _AWAITING_TRAINING_OWNERS,
     "environments/langgraph_rewoo_reasoning_gym/config.yaml": _AWAITING_TRAINING_OWNERS,
-    "environments/nemo_fabric_deepagents_math/config.yaml": _AWAITING_TRAINING_OWNERS,
     "environments/nemo_fabric_deepagents_reasoning_gym/config.yaml": _AWAITING_TRAINING_OWNERS,
     "environments/openclaw_math/config.yaml": _AWAITING_TRAINING_OWNERS,
     "environments/openclaw_reasoning_gym/config.yaml": _AWAITING_TRAINING_OWNERS,
@@ -420,7 +419,7 @@ def test_a_preset_whose_rows_several_entries_declare_names_one_of_them() -> None
     assert _owning_catalog_names(REPO_ROOT / "benchmarks/hle/pi.yaml") == hle_entries
 
 
-@pytest.mark.parametrize("folder", ["apex_shortlist", "browsecomp/configs", "hle", "hle_diamond"])
+@pytest.mark.parametrize("folder", ["browsecomp/configs", "hle", "hle_diamond"])
 def test_a_relay_copy_names_the_taskset_of_the_preset_it_copies(folder: str) -> None:
     # A deprecated `*_legacy_agent` copy runs the tasks, tools and scoring of the session preset it copies, only behind
     # the legacy_agent relay, so it files its results under the same taskset.

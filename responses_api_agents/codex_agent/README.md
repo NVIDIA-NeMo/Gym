@@ -159,7 +159,9 @@ model states `multi_agent_version: v2` (see `model_catalog_json` and `agents_ena
   then the task. `vllm_model` sends those developer messages with the `developer` role, which a
   chat template may not render: the chat template of `Qwen/Qwen3-8B` renders no message of that
   role. With `replace_developer_role_with_system: true` it sends them as system messages, which a
-  chat template that admits a system message only at the start refuses.
+  chat template that admits a system message only at the start refuses. With
+  `fold_nonleading_system_messages: true`, with or without the replacement, it sends them as user
+  messages.
 - Training token capture delivers one chain of model calls per rollout (see
   [Training on External Agent Harnesses](https://docs.nvidia.com/nemo/gym/main/tutorials/training-tutorials/external-agent-harnesses)).
   By default a subagent's first call continues the call of its parent that spawned it, so the
@@ -169,7 +171,9 @@ model states `multi_agent_version: v2` (see `model_catalog_json` and `agents_ena
   answer starts with the tokens of the parent's earlier calls. Otherwise the rollout is masked.
   The second condition fails with an engine that renders every request anew by a chat template
   that leaves out the reasoning of the assistant turns before the last user message, because the
-  answer reaches the engine as a user message.
+  answer reaches the engine as a user message. A developer message that Codex adds later in a
+  conversation has the same effect when `fold_nonleading_system_messages` sends it as a user
+  message.
 
 These request forms are those of Codex 0.172.0.
 

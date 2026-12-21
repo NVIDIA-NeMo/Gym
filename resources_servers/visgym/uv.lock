@@ -1180,7 +1180,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "gprof2dot", specifier = ">=2025.4.14" },
-    { name = "gymnasium", git = "https://github.com/aroshanghias-nvd/VisGym.git?rev=33f996cda320db5f127b1e2a858c5653bebc90fc" },
+    { name = "gymnasium", git = "https://github.com/aroshanghias-nvd/VisGym.git?rev=ec7d7461fac435f24fec3f094974ffa1b3466ba7" },
     { name = "matplotlib", specifier = ">=3.10" },
     { name = "mujoco", specifier = ">=3,<4" },
     { name = "nemo-gym", extras = ["dev"], editable = "../../" },
@@ -1198,7 +1198,7 @@ requires-dist = [
 [[package]]
 name = "gymnasium"
 version = "1.1.1"
-source = { git = "https://github.com/aroshanghias-nvd/VisGym.git?rev=33f996cda320db5f127b1e2a858c5653bebc90fc#33f996cda320db5f127b1e2a858c5653bebc90fc" }
+source = { git = "https://github.com/aroshanghias-nvd/VisGym.git?rev=ec7d7461fac435f24fec3f094974ffa1b3466ba7#ec7d7461fac435f24fec3f094974ffa1b3466ba7" }
 dependencies = [
     { name = "cloudpickle" },
     { name = "farama-notifications" },

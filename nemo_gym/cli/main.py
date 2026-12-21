@@ -2317,6 +2317,14 @@ COMMANDS = {
                 metavar="METRIC",
                 quote=True,
             ),
+            _value_flag(
+                "screening-report",
+                "screening_report",
+                "Screening comparison JSON. Confirm the selection metric with fresh runs of the selected checkpoint "
+                "and either the complete screening baseline or fresh baseline runs.",
+                metavar="PATH",
+                quote=True,
+            ),
             _comma_list_flag(
                 "baseline-runs",
                 "baseline_rollouts_jsonl_fpaths",

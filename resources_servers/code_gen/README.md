@@ -56,13 +56,12 @@ the sandbox interpreter uses `-O`, `-OO`, or `PYTHONOPTIMIZE`. Results use the h
 
 ### Running unit tests in a sandbox
 Configure a [sandbox provider](https://docs.nvidia.com/nemo/gym/main/infrastructure/sandbox)
-and a runtime image before starting the server. Set `sandbox_provider` and `sandbox_config.image` on the
-code_gen Resources Server. It declares that image for the Environment Server's verifier group and uses the
-same image for direct verification.
+and set `CODE_GEN_SANDBOX_IMAGE` before starting the environment. Collection and
+`gym eval reverify` both use the Environment Server's verifier group. For reverify, supply
+the environment pairing along with the provider so it can lend a fresh group for each saved answer.
 The shipped Environment Server admits up to 8 episodes per worker (`max_concurrent_episodes`), so at most 8
 verifier groups per worker can grade at once. Excess episodes wait at admission for up to 6 hours. Size the
 limit for the CPUs and memory available to concurrent grades, including any other Environment Server workers.
-`num_processes` separately limits fresh sandboxes that a code_gen worker starts for direct verification.
 
 For a custom tool-free pairing, replace the Environment Server's `sandbox_provider` and `sandbox_config`
 with `verifier_sandbox`. Put the provider in `verifier_sandbox.provider` and the grader's CPU, memory, and
@@ -78,8 +77,7 @@ For a lent sandbox, a retry waits for the original grade or reuses its result un
 resources session. A late request for a closed or missing session is masked. Cancelling an HTTP request
 leaves the original grade running. `unit_tests_time_taken` includes borrowing and any wait on the original grade.
 
-**Migration from Ray:** the Ray execution backend and dependency have been removed. Existing
-`app.py` configurations must supply a sandbox provider and image; there is no local-worker fallback.
+**Migration from Ray:** the Ray execution backend and dependency have been removed. Configure the provider on the Environment Server and the verifier image on the Resources Server.
 `sandbox_app.py` remains a compatibility entrypoint for existing sandbox configurations and runs
 the same sandbox-only server. Other Gym environments that use Ray are unaffected.
 
@@ -110,8 +108,7 @@ Where each part runs:
    gym env start \
        --model-type openai_model \
        --config resources_servers/code_gen/configs/code_gen.yaml \
-       --config nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml \
-       ++code_gen.resources_servers.code_gen.sandbox_provider=sandbox
+       --config nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
    ```
 
    Or put the same settings in a config file passed after the server config:
@@ -126,22 +123,14 @@ Where each part runs:
      resources_servers:
        code_gen:
          entrypoint: app.py
-         sandbox_provider: sandbox
          sandbox_config:
            image: <registry>/code-gen-verifier@sha256:<digest>
    ```
 
    The server and parent Gym CLI do not require the `ray` extra.
 
-   Keys left out keep the server's defaults below.
-
-   `num_processes` then caps the sandboxes code_gen starts itself, so size it to what the provider
-   can run at once rather than to Ray CPUs. The default `sandbox_config` allows up to 1 CPU and 6 GiB of memory,
-   above the 4 GiB `RLIMIT_DATA`, so a memory-hungry candidate fails its test instead of getting the
-   whole sandbox killed. Unlike a Ray task's CPU, that CPU is a limit, not a reservation, and the
-   per-test time limits are wall-clock. The default `sandbox_config.provider_options.network_policy`
-   is an OpenSandbox option that denies all egress. Other providers need their own setting (Docker's
-   `network: none`), and Daytona, E2B and OpenShell reject the key, so remove it for them.
+   The default verifier group allows 1 CPU and 6 GiB of memory, leaving room for the runner
+   above the candidate's 4 GiB memory limit. The Environment Server enforces the group's network policy.
 
 A failure of the sandbox itself, not of the candidate, returns `mask_sample: true` with
 `failure_kind` set to `provider_unavailable` (the sandbox could not start) or `verifier_error` (the
