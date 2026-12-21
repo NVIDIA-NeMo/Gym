@@ -6,76 +6,107 @@
 import asyncio
 import json
 import math
-import os
 from collections.abc import Callable
+from contextlib import ExitStack
+from copy import deepcopy
 from pathlib import Path
 
 import yaml
 from gepa.optimize_anything import EngineConfig, GEPAConfig, ReflectionConfig, optimize_anything
 
-from nemo_gym.client import get_global_aiohttp_client, is_global_aiohttp_client_setup
+from nemo_gym.client import ModelServerClient, close_global_aiohttp_client
 from nemo_gym.config import BaseServerConfig
-from nemo_gym.data import PromptConfig, apply_prompt_to_row, load_prompt_config
-from nemo_gym.environment import TaskRunner
+from nemo_gym.core import FailureClass, classify_failure
+from nemo_gym.data import load_prompt_config
+from nemo_gym.environment import TaskRunner, plan_benchmark
 
 
-_RECIPE = Path(__file__).resolve().parent
+_PROMPT = Path(__file__).resolve().parents[2] / "benchmarks/house_style_dates/prompt.yaml"
+
+
+def place_candidate(candidate: str, row: dict[str, object]) -> dict[str, object]:
+    """Replace the system message of a planned task, preserving its identity and other inputs."""
+    placed = deepcopy(row)
+    messages = placed["task_input"]["responses_create_params"]["input"]
+    system = next(message for message in messages if message["role"] == "system")
+    system["content"] = candidate
+    return placed
 
 
 def optimize(
-    *, reflection_lm: str | Callable[[str], str], output_dir: Path, registry_server: BaseServerConfig
+    *, output_dir: Path, registry_server: BaseServerConfig, reflection_lm: Callable[[str], str] | None = None
 ) -> Path:
     """Run one GEPA proposal and save the selected prompt and search result.
 
-    Policy calls use the already running Gym deployment at ``registry_server``.
-    A callable reflector lets the same loop run without paid model calls in tests.
+    Policy and reflection calls use the running Gym deployment at ``registry_server``.
+    Tests can supply a callable reflector without making model calls.
     """
-    prompt = load_prompt_config(str(_RECIPE / "prompt.yaml"))
+    prompt = load_prompt_config(str(_PROMPT))
     if prompt.system is None:
         raise ValueError("prompt.yaml must contain a system prompt")
-    train = [json.loads(line) for line in (_RECIPE / "data/train.jsonl").read_text().splitlines()]
-    validation = [json.loads(line) for line in (_RECIPE / "data/validation.jsonl").read_text().splitlines()]
-    output_dir.mkdir(parents=True, exist_ok=False)
-    # Insert the candidate as a value so its braces stay literal.
-    template = PromptConfig(system="{_candidate}", user=prompt.user)
+    planned = plan_benchmark("house_style_dates/search")
+    train = [row for row in planned.rows if row["task_input"]["split"] == "train"]
+    validation = [row for row in planned.rows if row["task_input"]["split"] == "validation"]
+    runner_rows = deepcopy(train + validation)
+    task = TaskRunner(runner_rows, registry_server=registry_server)
+    rows_by_id = {row["task_id"]["task_id"]: row for row in runner_rows}
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     with asyncio.Runner() as loop:
 
         def evaluate(candidate: str, example: dict[str, object]) -> tuple[float, dict[str, object]]:
-            row = apply_prompt_to_row({**example, "_candidate": candidate}, template)
-            row.pop("_candidate")
-            row["task_id"] = example["id"]
-            row["agent_ref"] = {"name": "house_style_dates_simple_agent"}
-            task = TaskRunner([row], registry_server=registry_server)
-            outcome = loop.run(task.run_task(task.task_ids()[0]))
-            score = outcome.reward
-            if outcome.failure or outcome.masked or score is None or not math.isfinite(score):
-                raise RuntimeError(
-                    f"Task {example['id']} has no valid score: "
-                    f"score={score!r}, masked={outcome.masked}, failure={outcome.failure!r}"
-                )
-            return score, {
-                "input": example["date_text"],
-                "output": outcome.output,
-                "expected_answer": example["expected_answer"],
-            }
+            task_id = example["task_id"]["task_id"]
+            # TaskRunner retains these row mappings. Only sequential evaluations may replace their inputs;
+            # keep GEPA's examples unchanged so its evaluation cache remains keyed by the original task.
+            rows_by_id[task_id]["task_input"] = place_candidate(candidate, example)["task_input"]
+            for _ in range(3):
+                outcome = loop.run(task.run_task(task_id))
+                score = outcome.reward
+                feedback = {"input": outcome.prompt, "output": outcome.output, "reward": score}
+                if outcome.masked:
+                    continue
+                failure = outcome.failure
+                if failure is None and score is not None and math.isfinite(score):
+                    return score, feedback
+                if (
+                    failure is not None
+                    and classify_failure(
+                        failure_kind=failure.kind, stage=failure.stage, http_status=failure.http_status
+                    )
+                    is FailureClass.MODEL
+                ):
+                    return 0.0, {**feedback, "reward": 0.0, "error": failure.reason or failure.kind}
+            raise RuntimeError(
+                f"Task {task_id} has no valid score after 3 tries: "
+                f"score={score!r}, masked={outcome.masked}, failure={outcome.failure!r}"
+            )
 
         try:
-            result = optimize_anything(
-                seed_candidate=prompt.system,
-                evaluator=evaluate,
-                dataset=train,
-                valset=validation,
-                objective="Improve exact date-normalization accuracy; return only the date.",
-                config=GEPAConfig(
-                    # Reuse the event loop above by evaluating on this thread.
-                    engine=EngineConfig(parallel=False, max_candidate_proposals=1),
-                    reflection=ReflectionConfig(reflection_lm=reflection_lm),
-                ),
-            )
+            with ExitStack() as clients:
+                reflect = reflection_lm
+                if reflect is None:
+                    reflect = clients.enter_context(ModelServerClient("reflection_model", head_server=registry_server))
+                result = optimize_anything(
+                    seed_candidate=prompt.system,
+                    evaluator=evaluate,
+                    dataset=train,
+                    valset=validation,
+                    objective="Improve exact date-normalization accuracy; return only the date.",
+                    config=GEPAConfig(
+                        # Keep evaluations and reflection sequential: aiohttp pools rebind on loop changes.
+                        engine=EngineConfig(
+                            parallel=False,
+                            max_candidate_proposals=1,
+                            run_dir=str(output_dir),
+                            cache_evaluation=True,
+                        ),
+                        reflection=ReflectionConfig(reflection_lm=reflect),
+                    ),
+                )
         finally:
-            if is_global_aiohttp_client_setup():
-                loop.run(get_global_aiohttp_client().close())
+            # Close the reflector first: its client closes pools owned by its background loop.
+            # Any remaining pools belong to the evaluator's loop.
+            loop.run(close_global_aiohttp_client())
 
     best = result.best_candidate
     if not isinstance(best, str):
@@ -91,7 +122,6 @@ def optimize(
 if __name__ == "__main__":
     print(
         optimize(
-            reflection_lm=os.environ["GEPA_REFLECTION_MODEL"],
             output_dir=Path("results/gepa-house-style-dates/search"),
             registry_server=BaseServerConfig(host="127.0.0.1", port=11000),
         )

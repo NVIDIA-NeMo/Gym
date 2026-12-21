@@ -1,0 +1,58 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+environment_server_routes:
+  house_style_dates: house_style_dates_environment_server
+
+house_style_dates_resources_server:
+  resources_servers:
+    string_match:
+      entrypoint: app.py
+      domain: instruction_following
+      verified: false
+      description: Normalize dates with a hidden day-first convention and exact-match feedback.
+      datasets:
+      - name: train
+        type: train
+        taskset: house_style_dates
+        jsonl_fpath: benchmarks/house_style_dates/data/train.jsonl
+        license: Apache 2.0
+      - name: validation
+        type: validation
+        taskset: house_style_dates
+        jsonl_fpath: benchmarks/house_style_dates/data/validation.jsonl
+        license: Apache 2.0
+      - name: test
+        type: benchmark
+        taskset: house_style_dates
+        jsonl_fpath: benchmarks/house_style_dates/data/test.jsonl
+        prepare_script: benchmarks/house_style_dates/prepare.py
+        license: Apache 2.0
+      - name: example
+        type: example
+        taskset: house_style_dates
+        jsonl_fpath: benchmarks/house_style_dates/data/example.jsonl
+        license: Apache 2.0
+
+house_style_dates_simple_agent:
+  responses_api_agents:
+    simple_agent:
+      entrypoint: app.py
+      resources_server:
+        type: resources_servers
+        name: house_style_dates_resources_server
+      model_server:
+        type: responses_api_models
+        name: policy_model
+
+house_style_dates_environment_server:
+  environment_servers:
+    single_agent_turn:
+      entrypoint: app.py
+      cleanup_timeout_seconds: 180
+      resources_server:
+        type: resources_servers
+        name: house_style_dates_resources_server
+      agent_server:
+        type: responses_api_agents
+        name: house_style_dates_simple_agent
