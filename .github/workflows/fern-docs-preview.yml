@@ -47,11 +47,13 @@ jobs:
       pull-requests: read
     outputs:
       docs: ${{ steps.changed-files.outputs.docs_any_changed }}
+      inputs-valid: ${{ steps.inputs.outputs.valid }}
     env:
       PR_NUMBER: ${{ inputs.pr_number }}
       HEAD_SHA: ${{ inputs.sha }}
     steps:
       - name: Validate dispatch inputs
+        id: inputs
         run: |
           if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]{0,17}$ ]]; then
             echo "::error::Input pr_number must be a positive integer pull request number."
@@ -61,6 +63,7 @@ jobs:
             echo "::error::Input sha must be a full 40-character lowercase commit SHA."
             exit 1
           fi
+          echo "valid=true" | tee -a "$GITHUB_OUTPUT"
       - name: Checkout approved PR mirror
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -86,7 +89,6 @@ jobs:
             docs:
               - fern/**
               - .github/workflows/fern-docs-ci.yml
-              - .github/workflows/fern-docs-preview.yml
       - name: Report docs preview gate
         env:
           DOCS_CHANGED: ${{ steps.changed-files.outputs.docs_any_changed }}
@@ -195,3 +197,25 @@ jobs:
           else
             gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" -f body="$BODY"
           fi
+
+  # The run belongs to main, so report its result on the pull request commit,
+  # where the push-triggered run showed its checks.
+  report:
+    needs: [changed-files, preview]
+    if: always() && needs.changed-files.outputs.inputs-valid == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+    steps:
+      - name: Report the preview on the pull request commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ inputs.sha }}
+          CONTEXT: ${{ github.workflow }}
+          STATE: >-
+            ${{ contains(needs.*.result, 'cancelled') && 'error'
+            || contains(needs.*.result, 'failure') && 'failure' || 'success' }}
+        run: |
+          gh api --silent "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" \
+            -f state="$STATE" -f context="$CONTEXT" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
