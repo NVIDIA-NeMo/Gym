@@ -2923,3 +2923,109 @@ def test_preserve_thinking_blocks_creates_item_without_summary() -> None:
     reasoning = [o for o in converter.postprocess_assistant_message_dict(message) if o.type == "reasoning"]
     assert reasoning and reasoning[0].summary == []
     assert ChatCompletionsConverter.decode_thinking_blocks(reasoning[0].encrypted_content) == SIGNED_BLOCKS
+
+
+# ===========================================================================
+# drop_thinking_only_turns: a reply that held nothing but thinking is left out of the request
+# ===========================================================================
+
+CUT_OFF_BLOCKS = [
+    {"type": "thinking", "thinking": "Still weighing the options...", "signature": "EpcCCkgIBhABGAIiQ..."}
+]
+
+
+def _thinking_only_item(converter: ChatCompletionsConverter) -> dict:
+    # What the reply conversion gives for a reply cut off while the model was still thinking: one reasoning item.
+    output = converter.postprocess_assistant_message_dict(
+        {"role": "assistant", "content": None, "thinking_blocks": CUT_OFF_BLOCKS}
+    )
+    assert [o.type for o in output] == ["reasoning"]
+    return output[0].model_dump(exclude_none=True)
+
+
+def _first_turn(converter: ChatCompletionsConverter) -> list[dict]:
+    reply = converter.postprocess_assistant_message_dict(_assistant_with_thinking())
+    return [
+        {"role": "user", "content": "List /tmp."},
+        *(o.model_dump(exclude_none=True) for o in reply),
+        {"type": "function_call_output", "call_id": "toolu_1", "output": ".\n.hidden"},
+    ]
+
+
+def _chat_messages(converter: ChatCompletionsConverter, items: list[dict]) -> list[dict]:
+    params = converter.responses_to_chat_completion_create_params(NeMoGymResponseCreateParamsNonStreaming(input=items))
+    return params.model_dump(exclude_none=True)["messages"]
+
+
+def test_a_thinking_only_turn_is_sent_as_returned_when_the_option_is_off() -> None:
+    converter = ChatCompletionsConverter(return_token_id_information=False, preserve_thinking_blocks=True)
+    messages = _chat_messages(converter, [*_first_turn(converter), _thinking_only_item(converter)])
+    assert messages[-1]["role"] == "assistant"
+    assert messages[-1]["thinking_blocks"] == CUT_OFF_BLOCKS
+    assert not messages[-1].get("content") and not messages[-1].get("tool_calls")
+
+
+def test_drop_thinking_only_turns_leaves_out_the_turn_a_client_asks_again_after() -> None:
+    converter = ChatCompletionsConverter(
+        return_token_id_information=False, preserve_thinking_blocks=True, drop_thinking_only_turns=True
+    )
+    first_turn = _first_turn(converter)
+    messages = _chat_messages(converter, [*first_turn, _thinking_only_item(converter)])
+    # The request is the conversation as it was before the reply that held nothing but thinking.
+    assert messages == _chat_messages(converter, first_turn)
+    assert messages[-1]["role"] == "tool"
+    # The earlier turn keeps its own thinking.
+    assert next(m for m in messages if m["role"] == "assistant")["thinking_blocks"] == SIGNED_BLOCKS
+
+
+def test_drop_thinking_only_turns_leaves_the_turn_out_of_later_requests_too() -> None:
+    converter = ChatCompletionsConverter(
+        return_token_id_information=False, preserve_thinking_blocks=True, drop_thinking_only_turns=True
+    )
+    answer_blocks = [{"type": "thinking", "thinking": "Read the hidden file.", "signature": "Eo8DCkgIBhABGAIiQ..."}]
+    answer = converter.postprocess_assistant_message_dict(
+        {
+            "role": "assistant",
+            "content": "Reading it.",
+            "thinking_blocks": answer_blocks,
+            "tool_calls": [
+                {"id": "toolu_2", "type": "function", "function": {"name": "exec_command", "arguments": "{}"}}
+            ],
+        }
+    )
+    later = [
+        *(o.model_dump(exclude_none=True) for o in answer),
+        {"type": "function_call_output", "call_id": "toolu_2", "output": "secret"},
+    ]
+    first_turn = _first_turn(converter)
+    # The client keeps the thinking-only item in its history, directly before the reply to its second request.
+    messages = _chat_messages(converter, [*first_turn, _thinking_only_item(converter), *later])
+    assert messages == _chat_messages(converter, [*first_turn, *later])
+    second = [m for m in messages if m["role"] == "assistant"][1]
+    assert second["thinking_blocks"] == answer_blocks
+    assert second["content"] == "Reading it."
+    assert second["tool_calls"][0]["id"] == "toolu_2"
+
+
+def test_drop_thinking_only_turns_leaves_out_a_turn_followed_by_a_user_message() -> None:
+    converter = ChatCompletionsConverter(
+        return_token_id_information=False, preserve_thinking_blocks=True, drop_thinking_only_turns=True
+    )
+    nudge = {"role": "user", "content": "Go on."}
+    messages = _chat_messages(converter, [*_first_turn(converter), _thinking_only_item(converter), nudge])
+    assert [m["role"] for m in messages][-2:] == ["tool", "user"]
+    assert sum(1 for m in messages if m["role"] == "assistant") == 1
+
+
+def test_drop_thinking_only_turns_keeps_a_turn_with_thinking_and_text() -> None:
+    converter = ChatCompletionsConverter(
+        return_token_id_information=False, preserve_thinking_blocks=True, drop_thinking_only_turns=True
+    )
+    reply = converter.postprocess_assistant_message_dict(
+        {"role": "assistant", "content": "Done: two files.", "thinking_blocks": CUT_OFF_BLOCKS}
+    )
+    items = [*_first_turn(converter), *(o.model_dump(exclude_none=True) for o in reply)]
+    messages = _chat_messages(converter, [*items, {"role": "user", "content": "Thanks."}])
+    answer = [m for m in messages if m["role"] == "assistant"][1]
+    assert answer["thinking_blocks"] == CUT_OFF_BLOCKS
+    assert answer["content"] == "Done: two files."

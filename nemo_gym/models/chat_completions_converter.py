@@ -180,11 +180,29 @@ class ChatCompletionsConverterState:
     tool_calls_buffer: List[NeMoGymChatCompletionMessageToolCallParam] = field(default_factory=list)
     # Provider-signed thinking blocks replayed onto the next assistant message (preserve_thinking_blocks).
     thinking_blocks_buffer: List[Dict[str, Any]] = field(default_factory=list)
+    # Leave out an assistant turn that holds nothing but thinking blocks (drop_thinking_only_turns).
+    drop_thinking_only_turns: bool = False
     assistant_item_buffered: bool = False
 
     token_information: Optional[TokenIDLogProbMixin] = None
 
+    def holds_only_thinking(self) -> bool:
+        """Whether the buffered assistant turn so far is thinking blocks and nothing else."""
+        return bool(self.thinking_blocks_buffer) and not (
+            self.content_buffer or self.refusal_buffer or self.tool_calls_buffer
+        )
+
+    def drop_thinking_only_turn(self) -> None:
+        """Forget the buffered thinking blocks of a turn that held nothing else."""
+        logger.info(
+            "Left out an assistant turn that held nothing but thinking (%d block(s))", len(self.thinking_blocks_buffer)
+        )
+        self.thinking_blocks_buffer = []
+        self.assistant_item_buffered = False
+
     def flush_assistant(self) -> None:
+        if self.drop_thinking_only_turns and self.holds_only_thinking():
+            self.drop_thinking_only_turn()
         if not (self.assistant_item_buffered or self.content_buffer or self.refusal_buffer or self.tool_calls_buffer):
             self.token_information = None
             return
@@ -396,6 +414,14 @@ class ChatCompletionsConverter(BaseModel):
     # through the Responses side: they ride in the reasoning item's encrypted_content, which a Responses client
     # (Codex) returns verbatim, and go back on the next assistant message, so the model sees its own earlier thinking.
     preserve_thinking_blocks: bool = False
+    # With preserve_thinking_blocks: leave out of the Chat request an assistant turn that holds nothing but thinking
+    # blocks. A reply cut off at its output limit while the model was still thinking, or refused there, is such a
+    # turn, and a Responses client that asks again returns its reasoning item with nothing after it. A provider of
+    # signed thinking refuses the request it becomes: an assistant message may not end in a thinking block, and
+    # the conversation may not end in an assistant message. Left out, the request is the conversation as it was
+    # before that reply, so the model answers it again without that thinking, and later requests leave the turn
+    # out the same way. Off, such a turn is sent as the client returned it.
+    drop_thinking_only_turns: bool = False
     # How a Responses `custom` (free-form) tool crosses a Chat Completions
     # backend that admits function tools only (vLLM's chat schema).
     # "passthrough" keeps the historical behavior: the definition converts to a
@@ -518,7 +544,10 @@ class ChatCompletionsConverter(BaseModel):
                 "server that passes Responses through."
             )
 
-        state = ChatCompletionsConverterState(return_token_id_information=self.return_token_id_information)
+        state = ChatCompletionsConverterState(
+            return_token_id_information=self.return_token_id_information,
+            drop_thinking_only_turns=self.drop_thinking_only_turns,
+        )
 
         response_input = responses_create_params.pop("input")
         if isinstance(response_input, str):
@@ -1005,6 +1034,10 @@ class ChatCompletionsConverter(BaseModel):
         blocks = self.decode_thinking_blocks(m.get("encrypted_content")) if self.preserve_thinking_blocks else None
         if blocks is not None and not m.get("content"):
             # The signed blocks carry the thinking; the summary is their readable copy and is not replayed.
+            if state.drop_thinking_only_turns and state.holds_only_thinking():
+                # One reply gives one reasoning item with all its blocks (see the reply conversion), so blocks
+                # already buffered with nothing after them are an earlier reply that held nothing else.
+                state.drop_thinking_only_turn()
             state.assistant_item_buffered = True
             state.thinking_blocks_buffer.extend(blocks)
             return

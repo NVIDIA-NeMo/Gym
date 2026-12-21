@@ -832,6 +832,12 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     # A Chat Completions harness has no reasoning item to return: set preserve_reasoning_items with it, and the
     # blocks are kept on this host and put back on the assistant tool turn they came with.
     preserve_thinking_blocks: bool = False
+    # With preserve_thinking_blocks: leave out of the request an assistant turn that holds nothing but thinking
+    # blocks, such as a reply cut off at its output limit while the model was still thinking, which a Responses
+    # harness that asks again returns with nothing after it. The provider refuses the request such a turn becomes
+    # (an assistant message may not end in a thinking block). Left out, the harness's request is the conversation
+    # as it was before that reply and the model answers it again; the model does not see that reply's thinking.
+    drop_thinking_only_turns: bool = False
     preserve_reasoning_items: bool = Field(
         default=False,
         description=(
@@ -1178,6 +1184,11 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             raise ValueError(
                 "preserve_thinking_blocks requires use_completions_api=false: /v1/completions has no assistant "
                 "messages to carry the thinking blocks on"
+            )
+        if self.drop_thinking_only_turns and not self.preserve_thinking_blocks:
+            raise ValueError(
+                "drop_thinking_only_turns requires preserve_thinking_blocks=true: without it no assistant turn "
+                "carries thinking blocks"
             )
         if self.preserve_reasoning_items and self.use_completions_api:
             raise ValueError(
@@ -1586,6 +1597,7 @@ class VLLMModel(SimpleResponsesAPIModel):
             return_token_id_information=self.config.return_token_id_information,
             uses_reasoning_parser=self.config.uses_reasoning_parser,
             preserve_thinking_blocks=self.config.preserve_thinking_blocks,
+            drop_thinking_only_turns=self.config.drop_thinking_only_turns,
             custom_tool_strategy=self.config.custom_tool_strategy,
             inline_tool_output_images=self.config.inline_tool_output_images,
             tool_parameter_types=self.config.tool_parameter_types,
