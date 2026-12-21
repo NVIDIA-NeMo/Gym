@@ -543,6 +543,24 @@ def _check_task_skills_reached_the_agent(episode: GymEpisode, task_context: dict
         )
 
 
+def _check_cleanup_of_a_stopped_run(episode: GymEpisode) -> None:
+    """Refuse to grade a stopped run when the worker could not confirm that the agent's harness was closed.
+
+    A stopped run is graded on what the sandbox holds. NOOA's worker writes ``runtime["cleanup_unconfirmed"]``,
+    the failure as text, when closing the harness failed after a turn that had already failed or been stopped:
+    what the agent started may still be running in the sandbox and changing it, so the sandbox is not the state
+    the agent left. A completed run needs no check: the worker turns a failed close after a finished turn into
+    an error itself.
+    """
+    unconfirmed = (episode.runtime or {}).get("cleanup_unconfirmed")
+    if episode.stop_reason in _INCOMPLETE_STOP_REASONS and unconfirmed:
+        raise RuntimeError(
+            f"the run stopped ({episode.stop_reason}) and NOOA's worker could not confirm that the agent's "
+            f"harness was closed (runtime.cleanup_unconfirmed: {unconfirmed}): what the agent started may still "
+            "be running in the sandbox, so the run is not graded"
+        )
+
+
 # Where a Harbor environment server leaves the task's own tool declarations in the agent's sandbox.
 TASK_CONTEXT_FILE = "/tmp/.nemo-gym/task.json"
 
@@ -1019,6 +1037,8 @@ class NOOAAgent(SimpleResponsesAPIAgent):
                 _check_policy_receipt(receipt)
             # A checkpoint that was never replaced: the worker was killed without warning.
             episode = _settle_checkpoint(episode, timed_out=bool(session.cleanup["timed_out"]))
+            # Checked once the stop is settled, so a checkpoint that became a budget stop is covered too.
+            _check_cleanup_of_a_stopped_run(episode)
             if artifacts:
                 await self._collect_artifacts(state, artifacts)
             return episode

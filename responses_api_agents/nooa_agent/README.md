@@ -302,6 +302,9 @@ a normal episode of a task that ran without them. Such a run fails with a messag
   side (a 5xx answer or no answer; the model's code may have caught it and carried on), or a worker that ended
   without a final result (it was killed without
   warning; its last checkpoint keeps the records). A worker stopped at its time budget is `incomplete` and graded.
+  One stopped run is not graded: when the worker's result says that closing the agent's harness failed after
+  the stop (`runtime.cleanup_unconfirmed`, the failure as text), what the agent started may still be running in
+  the sandbox, so the run fails with a message that quotes the field.
 - **Closing:** a session's close stops the worker's process group.
 - **NOOA's own trace, for debugging:** a rollout's trace files are copied to
   `<artifacts_dir>/<rollout_id>/traces/` (OTLP JSONL, which `artifact_trace_jsonl: false` turns off; ATIF with

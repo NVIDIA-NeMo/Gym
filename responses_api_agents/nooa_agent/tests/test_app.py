@@ -1735,6 +1735,70 @@ def test_a_result_of_a_task_with_skills_needs_the_record_that_the_agent_bound_th
     assert state.episode is None and refused in state.failure
 
 
+CLOSE_FAILED = "RuntimeError: the shell did not stop"
+
+
+@pytest.mark.parametrize(
+    ("stop_reason", "timed_out", "runtime", "refused"),
+    [
+        # A stop that Gym grades, and a close the worker confirmed: graded as before.
+        ("timeout_exceeded", True, {}, None),
+        ("policy_budget_exceeded", False, {}, None),
+        # The same stops with a close that failed: what the agent started may still be running.
+        ("timeout_exceeded", True, {"cleanup_unconfirmed": CLOSE_FAILED}, "run stopped (timeout_exceeded)"),
+        (
+            "policy_budget_exceeded",
+            False,
+            {"cleanup_unconfirmed": CLOSE_FAILED},
+            "run stopped (policy_budget_exceeded)",
+        ),
+        ("loop_detected", False, {"cleanup_unconfirmed": CLOSE_FAILED}, "run stopped (loop_detected)"),
+        # A checkpoint of a worker killed at its budget is settled as a budget stop first, then checked.
+        ("checkpoint", True, {"cleanup_unconfirmed": CLOSE_FAILED}, "run stopped (timeout_exceeded)"),
+        # A finished run is not affected: the worker turns a failed close after a finished turn into an error.
+        ("completed", False, {"cleanup_unconfirmed": CLOSE_FAILED}, None),
+    ],
+)
+def test_a_stopped_run_is_graded_only_if_the_worker_confirmed_that_the_harness_was_closed(
+    worker, stop_reason, timed_out, runtime, refused
+):
+    """A stopped run is graded on the sandbox's state. When closing the harness failed after the stop, what
+    the agent started may still be running there, so the run fails and says why, quoting the worker's record."""
+    episode = _episode(stop_reason=stop_reason, calls=1)
+    episode.runtime.update(runtime)
+    worker.result = episode.to_json()
+    state = _sandboxed_state(_Session(_Sandbox(), timed_out=timed_out))
+    run = _agent()._execute(state, "task", _body(), "/ng-rollout/r-0/v1/responses")
+    if refused is None:
+        response = asyncio.run(run)
+        assert response.status == ("completed" if stop_reason == "completed" else "incomplete")
+        assert state.failure is None
+        assert agent_outcome_policy(response) is OutcomeAction.VERIFY
+        # The worker's record stays readable on the response of a run that is not refused.
+        assert response.metadata.get("harness_cleanup_unconfirmed") == runtime.get("cleanup_unconfirmed")
+        return
+    with pytest.raises(RuntimeError) as info:
+        asyncio.run(run)
+    message = str(info.value)
+    assert refused in message and f"runtime.cleanup_unconfirmed: {CLOSE_FAILED}" in message
+    assert "so the run is not graded" in message
+    # The activation failed: there is no episode to grade, and the close reports the reason as a gap.
+    assert state.episode is None and state.failure == f"RuntimeError: {message}"
+    assert _agent()._evidence(state).gaps[0].detail == state.failure
+
+
+def test_a_failed_run_with_an_unconfirmed_close_stays_a_failed_run_and_keeps_the_workers_record(worker):
+    """A run that failed is not graded anyway; the record of the close reaches the response's metadata."""
+    episode = _episode(stop_reason="error", calls=1, error="the agent raised")
+    episode.runtime["cleanup_unconfirmed"] = CLOSE_FAILED
+    worker.result = episode.to_json()
+    state = _sandboxed_state(_Session(_Sandbox()))
+    response = asyncio.run(_agent()._execute(state, "task", _body(), "/ng-rollout/r-0/v1/responses"))
+    assert response.status == "failed" and response.error.message == "the agent raised"
+    assert response.metadata["harness_cleanup_unconfirmed"] == CLOSE_FAILED
+    assert agent_outcome_policy(response) is not OutcomeAction.VERIFY
+
+
 def test_a_run_without_grants_sends_the_worker_no_tool_access_and_no_mcp_servers():
     state = NOOASession(request=_seed_request(), sandbox=_Sandbox(), workdir="/app")
     payload = _agent()._payload(state, "task", "http://model/v1", _body())
