@@ -266,6 +266,9 @@ One check is made here, on the result of a task that brought a skills folder. Th
 record of at least one skill it bound (`runtime.task_skill_bindings`). A NOOA from before this hand-over ignores
 the folder; that it accepted the payload is no evidence that the skills were delivered, and its result would be
 a normal episode of a task that ran without them. Such a run fails with a message that says what is missing.
+The check covers every result Gym may grade: a finished run, a stop at a limit, and a failed run whose last model
+request the endpoint refused. A run that failed for another reason is not graded and keeps the worker's own error,
+for example a skills folder that holds no `SKILL.md`.
 
 ## What Gym gets back
 

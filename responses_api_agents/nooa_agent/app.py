@@ -512,6 +512,19 @@ def _check_payload_version(episode: GymEpisode) -> None:
         )
 
 
+def _is_a_failure_gym_does_not_grade(episode: GymEpisode) -> bool:
+    """Whether the worker's result is a failure whose response states the outcome ``unknown``.
+
+    Such a run is never verified, and its ``error`` is the worker's own reason. A finished run, a stop at a
+    limit and a checkpoint are not failures. A failure whose last model request the endpoint refused is one
+    Gym may grade: its response names the upstream status, and the outcome policy verifies some of them.
+    """
+    if episode.stop_reason in ("completed", "checkpoint") or episode.stop_reason in _INCOMPLETE_STOP_REASONS:
+        return False
+    last_call = episode.model_calls[-1] if episode.model_calls else None
+    return last_call is None or (last_call.status_code or 0) < 400
+
+
 def _check_task_skills_reached_the_agent(episode: GymEpisode, task_context: dict[str, Any] | None) -> None:
     """Refuse a result of a task that brought skills unless the worker says the agent bound them.
 
@@ -521,8 +534,11 @@ def _check_task_skills_reached_the_agent(episode: GymEpisode, task_context: dict
     must hold at least one. A NOOA from before this hand-over reads the payload and ignores the task's skills
     folder: that it accepted the payload is no evidence that the skills were delivered, and its result would be
     a normal episode of a task that ran without them. Such a run fails here and says why.
+
+    A result that is a failure Gym does not grade is left alone: it carries the worker's own reason, for
+    example a skills folder it could not read, and that reason is the one to report.
     """
-    if not (task_context or {}).get("skills_dir"):
+    if not (task_context or {}).get("skills_dir") or _is_a_failure_gym_does_not_grade(episode):
         return
     runtime = episode.runtime or {}
     handed = str(runtime.get("task_information") or "").split(",")

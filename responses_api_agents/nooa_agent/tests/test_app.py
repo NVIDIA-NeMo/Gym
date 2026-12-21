@@ -1735,6 +1735,60 @@ def test_a_result_of_a_task_with_skills_needs_the_record_that_the_agent_bound_th
     assert state.episode is None and refused in state.failure
 
 
+NO_SKILL_FILE = "the task's skills_dir '/task/skills' holds no folder with a SKILL.md"
+
+
+@pytest.mark.parametrize(
+    ("calls", "runtime"),
+    [
+        # The worker could not read the skills folder: it never named the folder as handed to the agent.
+        (0, {"task_skill_error": NO_SKILL_FILE}),
+        # The folder was handed over and building the agent failed before a skill was bound.
+        (0, {"task_information": "skills_dir"}),
+        # The agent broke after model calls, in a result of a worker that reports nothing about skills.
+        (2, {}),
+    ],
+    ids=["unreadable-folder", "nothing-bound", "failed-after-model-calls"],
+)
+def test_a_failed_run_of_a_task_with_skills_keeps_the_workers_own_error(worker, calls, runtime):
+    """The worker's result is already a failure that is not graded, so the missing record of the skills must
+    not replace the reason the worker gave."""
+    episode = _episode(stop_reason="error", calls=calls, error=NO_SKILL_FILE)
+    episode.runtime.update(runtime)
+    worker.result = episode.to_json()
+    state = _sandboxed_state(_Session(_Sandbox()))
+    state.task_context = {"skills_dir": "/task/skills"}
+    response = asyncio.run(_agent()._execute(state, "task", _body(), "/ng-rollout/r-0/v1/responses"))
+    assert response.status == "failed" and response.error.message == NO_SKILL_FILE
+    assert state.failure is None and state.episode.error == NO_SKILL_FILE
+    assert agent_outcome_policy(response) is not OutcomeAction.VERIFY
+
+
+@pytest.mark.parametrize(
+    ("status_code", "action"),
+    [(400, OutcomeAction.VERIFY), (413, OutcomeAction.VERIFY), (422, OutcomeAction.VERIFY), (500, None)],
+)
+def test_a_run_that_ended_on_a_refused_model_request_still_needs_the_record_of_the_skills(worker, status_code, action):
+    """Gym grades a failed run whose last model request was refused as too large or invalid, so such a result
+    is held to the same rule as a finished one: with the record it is passed on, without it it is refused."""
+    state = _sandboxed_state(_Session(_Sandbox()))
+    state.task_context = {"skills_dir": "/task/skills"}
+    episode = _rejected(status_code, {"error": {"message": "the request is too large"}})
+    worker.result = episode.to_json()
+    with pytest.raises(RuntimeError, match="did not hand it to the agent"):
+        asyncio.run(_agent()._execute(state, "task", _body(), "/ng-rollout/r-0/v1/responses"))
+    assert state.episode is None
+
+    episode.runtime.update(task_information="skills_dir", task_skill_bindings=BOUND)
+    worker.result = episode.to_json()
+    state = _sandboxed_state(_Session(_Sandbox()))
+    state.task_context = {"skills_dir": "/task/skills"}
+    response = asyncio.run(_agent()._execute(state, "task", _body(), "/ng-rollout/r-0/v1/responses"))
+    assert response.status == "failed" and state.failure is None
+    if action is not None:
+        assert agent_outcome_policy(response) is action
+
+
 CLOSE_FAILED = "RuntimeError: the shell did not stop"
 
 
