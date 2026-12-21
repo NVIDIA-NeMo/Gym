@@ -206,9 +206,14 @@ def _nooa_settings(timeout: float) -> dict:
     # NOOA_CONFORMANCE_RUNTIME=staged the agent builds and installs NOOA's private runtime instead.
     if os.environ.get("NOOA_CONFORMANCE_RUNTIME") != "staged":
         overrides["runtime_python"] = sys.executable
-    # NOOA_CONFORMANCE_ARTIFACTS=<dir> also collects NOOA's own trace of each rollout there.
+    # NOOA_CONFORMANCE_ARTIFACTS=<dir> also collects NOOA's own trace of each rollout there. Without it the
+    # suite keeps none: the agent's default is a folder under the working directory, which a run from a
+    # checkout would leave behind. Session records go with the artifacts, so they are turned off as well.
     if os.environ.get("NOOA_CONFORMANCE_ARTIFACTS"):
         overrides["artifacts_dir"] = os.environ["NOOA_CONFORMANCE_ARTIFACTS"]
+    else:
+        overrides["artifacts_dir"] = None
+        overrides["artifact_sessions"] = False
     # The probes drive NOOA's plain shell agent unless the environment names Atom: the agent server's own
     # default (BenchAgent) is not what these scripted scenarios are written for.
     default_agent = {"harness_overrides": {"agent": "nooa_bench.gym:ShellAgent"}}

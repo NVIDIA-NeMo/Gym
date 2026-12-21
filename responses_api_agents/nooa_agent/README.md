@@ -418,7 +418,8 @@ NOOA_CONFORMANCE_AGENT=atom_tools  ...   # Atom with only the environment's HTTP
 Without `NOOA_CONFORMANCE_AGENT` the suite runs `nooa_bench.gym:ShellAgent`. NOOA's worker runs in the task
 sandbox, under Gym's supervisor. In the suite the sandbox is Gym's local provider, so the worker uses the host's
 Python by default; `NOOA_CONFORMANCE_RUNTIME=staged` makes the agent build and install NOOA's runtime instead.
-`NOOA_CONFORMANCE_ARTIFACTS=<dir>` collects NOOA's own trace of each rollout there.
+`NOOA_CONFORMANCE_ARTIFACTS=<dir>` collects NOOA's own trace of each rollout there; without it the suite
+keeps none.
 `NOOA_CONFORMANCE_MODE` chose between this and embedded mode, which was removed: the suite accepts
 `sandboxed` and refuses any other value.
 
