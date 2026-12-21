@@ -4,8 +4,9 @@
 # The agent's sandbox for the Nucleo benchmark: Nucleo, its three conda environments, the released weights and the
 # staged inputs of the 32 public targets, on an NVIDIA GPU of compute capability below 10 (A100, H100, H200, L4).
 #
-# Everything comes from pinned public sources at build time (no COPY): the Nucleo repository at one commit, the weights
-# and the evaluation inputs from Hugging Face, each checked against the release's own SHA256SUMS. Build it on Linux
+# Everything comes from pinned public sources at build time: the Nucleo repository at one commit, the weights and the
+# evaluation inputs from Hugging Face, each checked against the release's own SHA256SUMS. The one file taken from the
+# build context is strip_eval_templates.py, this benchmark's own script (see below). Build it on Linux
 # x86-64 (about 30 GB, a few hours): `gym dataset validate environments/nucleo ...` builds and pushes it to
 # `$NEMO_GYM_BUILD_REPOSITORY`; see README.md.
 #
@@ -87,6 +88,15 @@ RUN bash scripts/fetch_eval_data.sh --dest "${NUCLEO_DATA_ROOT}" \
     && python agentic/benchmark/stage_public.py --data-root "${NUCLEO_DATA_ROOT}" --out "${NUCLEO_AGENTIC_INPUTS}" \
     && find "${NUCLEO_DATA_ROOT}" -mindepth 1 -maxdepth 1 ! -name ccd_cache -exec rm -rf {} + \
     && mkdir -p "${NUCLEO_KERNEL_CACHE}" /workspace/predict
+
+# The staged inputs are the paper's, byte for byte, and one table holds structures of an answer: the MMseqs table of
+# 9M6CMONO lists 18 entries released after its cutoff, two of them of 9M6D, another evaluation target. This image gives
+# every target's folder to every agent, so the script blanks each template slot that names an evaluation target or was
+# released after its target's cutoff, then reads its output again and fails the build if one is left. It runs after
+# stage_public.py (which checks the inputs against the paper's), so those slots are the one way the staged inputs differ.
+COPY strip_eval_templates.py /tmp/strip_eval_templates.py
+RUN python /tmp/strip_eval_templates.py "${NUCLEO_AGENTIC_INPUTS}" \
+    && rm /tmp/strip_eval_templates.py
 
 # The file the workflow loads first (`set -a; . ./.env; set +a`): the same variables as the ENV above.
 RUN printenv | grep -E '^NUCLEO_(ROOT_DIR|DATA_ROOT|PREDICT_ROOT|AGENTIC_INPUTS|INFER_ENV|OPENMM_ENV|OST_ENV|OST|USALIGN|KERNEL_CACHE)=' | sort > .env

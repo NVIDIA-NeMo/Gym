@@ -51,8 +51,28 @@ def test_commit_pin_matches_the_task_table_and_is_not_repeated(instructions):
     assert PINNED_COMMIT not in labels and "${NUCLEO_COMMIT}" in labels
 
 
-def test_everything_comes_from_pinned_sources_not_from_the_build_context(instructions):
-    assert not [keyword for keyword, _ in instructions if keyword in ("COPY", "ADD")]
+def test_the_build_context_holds_one_script_of_ours_and_nothing_else_comes_from_it(instructions):
+    # Everything else comes from pinned public sources (Nucleo's commit, Hugging Face), each checked at build time.
+    taken = [argument for keyword, argument in instructions if keyword in ("COPY", "ADD")]
+    assert taken == ["strip_eval_templates.py /tmp/strip_eval_templates.py"]
+    # What the build context holds is what the image can take from it: the Dockerfile and that script.
+    context = {path.name for path in (NUCLEO_DIR / "environment").iterdir() if path.name != "__pycache__"}
+    assert context == {"Dockerfile", "strip_eval_templates.py"}
+
+
+def test_template_slots_that_are_an_answer_are_blanked_after_staging_and_the_build_fails_if_one_is_left(instructions):
+    position = {keyword + " " + argument.split()[0]: index for index, (keyword, argument) in enumerate(instructions)}
+    staging = instructions.index(("RUN", run_containing(instructions, "scripts/fetch_eval_data.sh")))
+    stripping = instructions.index(("RUN", run_containing(instructions, "python /tmp/strip_eval_templates.py")))
+    dot_env = instructions.index(("RUN", run_containing(instructions, "> .env")))
+    copy = position["COPY strip_eval_templates.py"]
+    # The inputs are staged and checked against the paper's first; the agent's `.env` is written last.
+    assert staging < copy < stripping < dot_env
+    run = instructions[stripping][1]
+    assert run.startswith('python /tmp/strip_eval_templates.py "${NUCLEO_AGENTIC_INPUTS}"')
+    # Nothing may turn its failure into success, and the script does not stay behind.
+    assert "||" not in run and ";" not in run
+    assert run.endswith("&& rm /tmp/strip_eval_templates.py")
 
 
 def test_no_entrypoint_or_command_stands_in_the_way_of_the_sandbox_keep_alive(instructions):
