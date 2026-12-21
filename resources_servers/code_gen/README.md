@@ -92,15 +92,21 @@ dict of constants; a number with `+` or `-`; or `set`, `frozenset`, `tuple`, `li
 constants, such as `float('inf')`. An assert's message is never evaluated.
 
 Any other test fails validation, for example a comparison of two calls, arithmetic on the candidate's value
-(`assert f() % 10 == 3`), `isclose` inside another expression (`assert math.isclose(f(), 1.0) == True`), a chained
-comparison, `and` or `or`, a loop or a function definition. A dataset row with one
-fails to load, and at verify time the sample is masked with `failure_kind: verifier_error` before any sandbox starts.
+(`assert f() % 10 == 3`), a chained comparison, `and` or `or`, a loop or a function definition. So does a test that
+uses `math.isclose` or the `math` module in any other way, since `math.isclose` could then be called in the sandbox
+with the expected value: `assert math.isclose(f(), 1.0) == True`,
+`near = functools.partial(math.isclose, abs_tol=0.1)` or `near = getattr(math, "isclose")`. The `math` module's
+public attributes, such as `math.pi`, stay usable. A star import from another module, such as `from numpy import *`,
+may rebind any of these names, and the server cannot tell which, so a test that uses one of them after it fails
+validation until the tests import it again by name. A dataset row with one fails to load, and at verify time the
+sample is masked with `failure_kind: verifier_error` before any sandbox starts.
 
 Only the assert's own comparison runs on the server. A comparison that the candidate's side makes itself runs in the
 candidate's process, where the candidate's code can replace it: write `assert f(x) == [1, 2]`, not
 `assert numpy.array_equal(f(x), [1, 2])` or `assert f(x).startswith("ab")`. Once the tests bind `isclose` or `math`
 to another module's, as `from numpy import isclose` does, a call through that name is such an ordinary call, with
-that module's tolerances. For the same reason a truthiness test or a
+that module's tolerances. The server follows only `import` statements and renames, so `math` loaded any other way,
+such as with `importlib.import_module("math")`, is an ordinary module too. For the same reason a truthiness test or a
 setup statement passes whenever the candidate's code returns a truthy value or does not raise.
 
 The tests' code is compiled before the candidate's memory baseline is measured, so test fixtures do not count

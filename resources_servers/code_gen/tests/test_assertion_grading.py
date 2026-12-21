@@ -3,6 +3,7 @@
 """Assertion tests are split on the server, run in the sandbox, and judged on the server as Python would."""
 
 import math
+import re
 import sys
 from collections import Counter, OrderedDict, namedtuple
 from decimal import Decimal
@@ -240,7 +241,18 @@ _NO_REPR = "import numpy as np\ndef f():\n    return np.array([0x110000], dtype=
         # Another module's isclose, with its own tolerances, is an ordinary call.
         ("def f():\n    return 4.5", ["from numpy import isclose", "assert isclose(f(), 4.50004)"], [True] * 2, None),
         ("def f():\n    return 4.5", ["import numpy as math", "assert math.isclose(f(), 4.50004)"], [True] * 2, None),
-        ("def f():\n    return 4.5", ["from numpy import *", "assert isclose(f(), 4.50004)"], [True] * 2, None),
+        # Importing isclose again after a star import from another module makes it math's again.
+        (
+            "def f():\n    return 4.5",
+            [
+                "from math import isclose as near",
+                "from numpy import *",
+                "from math import isclose as near",
+                "assert near(f(), 4.5)",
+            ],
+            [True] * 4,
+            None,
+        ),
     ],
 )
 async def test_honest_candidates_grade_as_before(tmp_path: Path, generation, tests, expected, message) -> None:
@@ -355,7 +367,30 @@ def test_the_expected_value_never_reaches_the_sandbox(test: str) -> None:
             ["import numpy as math", "assert math.isclose(f(), 1)"],
             AssertionCheck("eval", "math.isclose(f(), 1)", "truthy"),
         ),
-        (["from numpy import *", "assert isclose(f(), 1)"], AssertionCheck("eval", "isclose(f(), 1)", "truthy")),
+        # math's star import binds every public name in math, so `e` is math.e afterwards.
+        (
+            ["from math import isclose as e", "from math import *", "assert e(f(), 1)"],
+            AssertionCheck("eval", "e(f(), 1)", "truthy"),
+        ),
+        # An import after a star import from another module names math.isclose again.
+        (
+            [
+                "from math import isclose as near",
+                "from numpy import *",
+                "from math import isclose as near",
+                "assert not near(f(), 1.25)",
+            ],
+            AssertionCheck("eval", "(near, f())[1]", "isclose", expected=1.25, negated=True),
+        ),
+        (
+            ["from numpy import *", "import math", "assert math.isclose(f(), 1.25)"],
+            AssertionCheck("eval", "(math.isclose, f())[1]", "isclose", expected=1.25),
+        ),
+        # The math module's other attributes stay usable after a star import.
+        (
+            ["import math", "from numpy import *", "assert math.floor(f()) == 1"],
+            AssertionCheck("eval", "math.floor(f())", "compare", op="==", expected=1),
+        ),
         (
             ["import math as m", "m = Solution()", "assert m.isclose(f(), 1)"],
             AssertionCheck("eval", "m.isclose(f(), 1)", "truthy"),
@@ -366,9 +401,58 @@ def test_isclose_is_judged_on_the_server_under_the_names_the_tests_import(tests:
     assert AssertionTests(type="assertions", tests=tests).checks[-1] == check
 
 
-def test_an_imported_isclose_inside_an_expression_is_rejected() -> None:
-    with pytest.raises(ValidationError, match="Invalid assertion test at index 1: a comparison needs"):
-        AssertionTests(type="assertions", tests=["import math as m", "assert m.isclose(f(), 1.25) == True"])
+_ANY_OTHER_USE = "names math.isclose, which a test may only call as the whole condition of an assert or rename"
+_MODULE_USE = "names the math module, which a test may only use through a public attribute"
+_AFTER_STAR = "after a star import from another module"
+
+
+@pytest.mark.parametrize(
+    "tests, reason",
+    [
+        # Inside another expression, or handed to other code, its expected value would go to the sandbox.
+        (["import math as m", "assert m.isclose(f(), 1.25) == True"], f"`m.isclose` {_ANY_OTHER_USE}"),
+        (["from math import isclose", "assert f(isclose) == 1"], f"`isclose` {_ANY_OTHER_USE}"),
+        (
+            ["import math", "from functools import partial", "near = partial(math.isclose, abs_tol=0.01)"],
+            f"`math.isclose` {_ANY_OTHER_USE}",
+        ),
+        (["import math", "near = getattr(math, 'isclose')"], f"`math` {_MODULE_USE}"),
+        (["import math as m", "assert getattr(m, 'isclose')(f(), 4.5)"], f"`m` {_MODULE_USE}"),
+        (["import math", "near = vars(math)['isclose']"], f"`math` {_MODULE_USE}"),
+        (["import math", "near = math.__dict__['isclose']"], f"`math` {_MODULE_USE}"),
+        # Another module's star import may rebind any of its names, and the server cannot tell which.
+        (
+            ["from math import isclose as equal", "from numpy import *", "assert equal(f(), 4.500000001)"],
+            f"`equal` may no longer be math.isclose {_AFTER_STAR}",
+        ),
+        (
+            ["from math import isclose as allclose", "from numpy import *", "assert allclose(f(), 4.50004)"],
+            f"`allclose` may no longer be math.isclose {_AFTER_STAR}",
+        ),
+        (
+            ["from math import isclose", "from collections import *", "assert isclose(f(), 4.5)"],
+            f"`isclose` may no longer be math.isclose {_AFTER_STAR}",
+        ),
+        (
+            ["from numpy import *", "assert isclose(f(), 4.50004)"],
+            f"`isclose` may no longer be math.isclose {_AFTER_STAR}",
+        ),
+        (
+            ["import math", "from numpy import *", "assert math.isclose(f(), 4.5)"],
+            f"`math.isclose` may no longer be math.isclose {_AFTER_STAR}",
+        ),
+        (
+            ["from math import isclose as near", "from typing import *", "other = near"],
+            f"`near` may no longer be math.isclose {_AFTER_STAR}",
+        ),
+        (["import math", "from numpy import *", "m = math"], f"`math` may no longer be the math module {_AFTER_STAR}"),
+    ],
+)
+def test_isclose_reached_any_other_way_is_rejected(tests: list[str], reason: str) -> None:
+    with pytest.raises(
+        ValidationError, match=f"Invalid assertion test at index {len(tests) - 1}: {re.escape(reason)}"
+    ):
+        AssertionTests(type="assertions", tests=tests)
 
 
 @pytest.mark.parametrize(
@@ -390,11 +474,11 @@ def test_an_imported_isclose_inside_an_expression_is_rejected() -> None:
         ("assert f() is 0.0", "`is` and `is not`"),
         ("assert f() is not 1.0", "`is` and `is not`"),
         # isclose is judged on the server only as the whole assert, so its expected value stays there.
-        ("assert math.isclose(f(), 1.25) == True", "a comparison needs"),
-        ("assert math.isclose(f(), 1.25) is True", "`is` and `is not`"),
-        ("assert bool(math.isclose(f(), 1.25))", "is not a supported form"),
-        ("assert not bool(isclose(f(), 1.25))", "is not a supported form"),
-        ("ok = math.isclose(f(), 1.25)", "only asserts"),
+        ("assert math.isclose(f(), 1.25) == True", "which a test may only call"),
+        ("assert math.isclose(f(), 1.25) is True", "which a test may only call"),
+        ("assert bool(math.isclose(f(), 1.25))", "which a test may only call"),
+        ("assert not bool(isclose(f(), 1.25))", "which a test may only call"),
+        ("ok = math.isclose(f(), 1.25)", "which a test may only call"),
         ("assert math.isclose(f(), g())", "`isclose` needs"),
         ("assert math.isclose(f(), 1.0, rel_tol=tol)", "`isclose` needs"),
         ("assert f(lambda x: x) == 1", "a comparison needs"),
