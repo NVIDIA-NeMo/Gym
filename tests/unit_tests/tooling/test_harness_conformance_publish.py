@@ -307,6 +307,7 @@ TAG = "refs/tags/docs/v1.2.0"
 TAG_COMMIT = "a" * 40
 MAIN_HEAD = "b" * 40
 RELEASE_HEAD = "c" * 40
+OTHER_HEAD = "d" * 40
 API = "repos/NVIDIA-NeMo/Gym"
 FAKE_GH = """#!/usr/bin/env python3
 import json, os, sys
@@ -320,14 +321,17 @@ print(answer)
 """
 
 
-def tag_answers(*, main_status: str, release_status: str) -> dict[str, str]:
-    """Answer gh api like GitHub for a docs tag whose commit main and a release branch may contain."""
+def tag_answers(*, main_status: str, release_status: str, other_status: str = "diverged") -> dict[str, str]:
+    """Answer gh api like GitHub for a docs tag; protected branches main, r0.7.0 and three others may hold it."""
+    protected = ["main", "r0.7.0", "deploy-release/x", "fake-release/x", "v1-train-client"]
+    heads = {"main": MAIN_HEAD, "r0.7.0": RELEASE_HEAD}
     return {
         f"{API}/commits/{TAG}": TAG_COMMIT,
         f"{API}/branches/main": MAIN_HEAD,
         f"{API}/compare/{TAG_COMMIT}...{MAIN_HEAD}": main_status,
-        f"{API}/branches?protected=true&per_page=100": f"{MAIN_HEAD}\n{RELEASE_HEAD}",
+        f"{API}/branches?protected=true&per_page=100": "\n".join(f"{n} {heads.get(n, OTHER_HEAD)}" for n in protected),
         f"{API}/compare/{TAG_COMMIT}...{RELEASE_HEAD}": release_status,
+        f"{API}/compare/{TAG_COMMIT}...{OTHER_HEAD}": other_status,
     }
 
 
@@ -365,10 +369,13 @@ def test_tag_is_verified_before_the_publish_job_checks_out_its_code():
     root = Path(__file__).resolve().parents[3]
     steps = yaml.safe_load((root / ".github/workflows/publish-fern-docs.yml").read_text())["jobs"]["publish"]["steps"]
     names = [step.get("name") for step in steps]
-    verify = steps[names.index("Verify the docs tag commit is on a protected branch")]
+    verify = steps[names.index("Verify the docs tag commit is on main or a release branch")]
     assert verify["id"] == "tag" and verify["if"] == "inputs.tag != ''"
-    assert names.index("Verify the docs tag commit is on a protected branch") < names.index("Checkout repository")
+    assert names.index("Verify the docs tag commit is on main or a release branch") < names.index(
+        "Checkout repository"
+    )
     assert "inputs.tag" not in steps[names.index("Checkout repository")]["with"]["ref"]
+    assert verify["run"].count("select(.protected == true)") == 2
 
 
 @pytest.mark.parametrize(
@@ -382,9 +389,7 @@ def test_tag_is_verified_before_the_publish_job_checks_out_its_code():
         ("behind", "behind", False),
     ],
 )
-def test_tag_publishes_only_a_commit_on_main_or_another_protected_branch(
-    tmp_path, main_status, release_status, accepted
-):
+def test_tag_publishes_only_a_commit_on_main_or_a_release_branch(tmp_path, main_status, release_status, accepted):
     answers = tag_answers(main_status=main_status, release_status=release_status)
     result, output, calls = run_tag_step(tmp_path, TAG, answers)
 
@@ -393,7 +398,25 @@ def test_tag_publishes_only_a_commit_on_main_or_another_protected_branch(
     assert calls.splitlines()[0] == f"api {API}/commits/{TAG} --jq .sha"
     assert ("branches?protected=true" in calls) == (main_status not in ("identical", "ahead"))
     if not accepted:
-        assert "::error::The docs tag must point to a commit on main or another protected branch." in result.stdout
+        assert "::error::The docs tag must point to a commit on main or a release branch." in result.stdout
+
+
+def test_tag_on_a_protected_branch_that_is_not_main_or_a_release_branch_is_refused(tmp_path):
+    answers = tag_answers(main_status="diverged", release_status="diverged", other_status="ahead")
+    result, output, calls = run_tag_step(tmp_path, TAG, answers)
+
+    assert result.returncode != 0 and output == ""
+    assert "::error::The docs tag must point to a commit on main or a release branch." in result.stdout
+    assert OTHER_HEAD not in calls
+
+
+def test_tag_on_an_unprotected_main_is_refused(tmp_path):
+    answers = tag_answers(main_status="identical", release_status="diverged")
+    answers[f"{API}/branches/main"] = ""
+    result, output, calls = run_tag_step(tmp_path, TAG, answers)
+
+    assert result.returncode != 0 and output == ""
+    assert f"compare/{TAG_COMMIT}...{MAIN_HEAD}" not in calls
 
 
 def test_tag_that_resolves_to_no_commit_is_refused(tmp_path):

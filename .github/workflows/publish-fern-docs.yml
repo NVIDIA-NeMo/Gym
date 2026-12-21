@@ -68,8 +68,9 @@ jobs:
       id-token: write
     steps:
       # This job can mint an OIDC token for the shared Fern docs service, so it
-      # runs a tag's code only when that commit is on main or another protected branch.
-      - name: Verify the docs tag commit is on a protected branch
+      # runs a tag's code only when that commit is on main or a release branch.
+      # Release branches follow the rule in release.yaml: [rv][0-9].[0-9].[0-9].
+      - name: Verify the docs tag commit is on main or a release branch
         id: tag
         if: inputs.tag != ''
         env:
@@ -94,19 +95,21 @@ jobs:
             [[ "$status" == identical || "$status" == ahead ]]
           }
 
-          commit_on_protected_branch() {
-            local branch_sha
-            branch_sha=$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq .commit.sha 2>/dev/null || true)
+          commit_on_main_or_release_branch() {
+            local name branch_sha
+            branch_sha=$(gh api "repos/$GITHUB_REPOSITORY/branches/main" \
+              --jq 'select(.protected == true) | .commit.sha' 2>/dev/null || true)
             branch_contains_commit "$branch_sha" && return 0
-            while read -r branch_sha; do
+            while read -r name branch_sha; do
+              [[ "$name" =~ ^[rv][0-9]\.[0-9]\.[0-9]$ ]] || continue
               branch_contains_commit "$branch_sha" && return 0
             done < <(gh api --paginate "repos/$GITHUB_REPOSITORY/branches?protected=true&per_page=100" \
-              --jq '.[].commit.sha' 2>/dev/null || true)
+              --jq '.[] | select(.protected == true) | "\(.name) \(.commit.sha)"' 2>/dev/null || true)
             return 1
           }
 
-          if ! commit_on_protected_branch; then
-            echo "::error::The docs tag must point to a commit on main or another protected branch."
+          if ! commit_on_main_or_release_branch; then
+            echo "::error::The docs tag must point to a commit on main or a release branch."
             exit 1
           fi
           echo "sha=$commit" | tee -a "$GITHUB_OUTPUT"
