@@ -27,6 +27,7 @@ from nemo_gym.agents.utils.supervisor_client import (
     SUPERVISOR_SCRIPT,
     control_cwd,
     exec_timeout,
+    harness_kill_evidence,
     parse_cleanup_receipt,
     remove_session_directory,
     stop_and_confirm_cleanup,
@@ -503,6 +504,69 @@ def test_receipt_keeps_counted_foreign_signals():
     # A malformed receipt keeps a valid count; an invalid one is dropped.
     assert parse_cleanup_receipt(receipt | {"error": 1})["foreign_signals"] == 3
     assert "foreign_signals" not in parse_cleanup_receipt(receipt | {"error": 1, "foreign_signals": "3"})
+
+
+@pytest.mark.parametrize(
+    "receipt_missing, return_code, expected",
+    [
+        (True, None, "the process supervisor exited (137) without writing its cleanup receipt"),
+        (False, 128 + 9, "the Codex runner or Codex was killed by signal 9"),
+        (False, 128 + 15, "the Codex runner or Codex was killed by signal 15"),
+        (False, 1, None),
+        (False, 0, None),
+        (False, None, None),
+    ],
+)
+def test_harness_kill_evidence(receipt_missing, return_code, expected):
+    cleanup = (
+        None
+        if receipt_missing
+        else {"cleanup_confirmed": True, "return_code": return_code, "error": None, "timed_out": False}
+    )
+    evidence = harness_kill_evidence(
+        harness="Codex",
+        cleanup=cleanup,
+        cleanup_receipt_missing=receipt_missing,
+        launch_return_code=137 if receipt_missing else 0,
+    )
+    assert evidence == expected
+
+
+def test_harness_kill_evidence_names_the_harness():
+    cleanup = {"cleanup_confirmed": True, "return_code": 128 + 9, "error": None, "timed_out": False}
+    evidence = harness_kill_evidence(
+        harness="Claude Code", cleanup=cleanup, cleanup_receipt_missing=False, launch_return_code=0
+    )
+    assert evidence == "the Claude Code runner or Claude Code was killed by signal 9"
+
+
+@pytest.mark.parametrize(
+    ("missing", "launch_code", "return_code", "killed"),
+    [
+        (True, None, None, True),  # the launch's own status is unknown
+        (True, 137, None, True),
+        (True, 0, None, False),  # the launch shell exited normally: a launch failure, not a kill
+        (True, 2, None, False),
+        (True, 127, None, False),
+        (False, 0, 128 + 15, True),
+        (False, 0, 255, False),  # not a signal status
+        (False, 0, 128 + 65, False),
+    ],
+)
+def test_only_signal_statuses_count_as_a_kill(missing, launch_code, return_code, killed):
+    cleanup = {"cleanup_confirmed": True, "return_code": return_code, "error": None, "timed_out": False}
+    evidence = harness_kill_evidence(
+        harness="Codex", cleanup=cleanup, cleanup_receipt_missing=missing, launch_return_code=launch_code
+    )
+    assert (evidence is not None) is killed
+
+
+def test_deadline_is_never_a_harness_kill():
+    cleanup = {"cleanup_confirmed": True, "return_code": 128 + 15, "error": None, "timed_out": True}
+    assert (
+        harness_kill_evidence(harness="Codex", cleanup=cleanup, cleanup_receipt_missing=False, launch_return_code=0)
+        is None
+    )
 
 
 # Seen in a real run: the launch exec returned normally but its supervisor left no
