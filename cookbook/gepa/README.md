@@ -41,7 +41,6 @@
   baseline prompt, task wiring, and scoring contract.
 - [best_prompt.yaml](best_prompt.yaml): frozen reference prompt from a historical run.
 - [test_recipe.py](test_recipe.py): CPU checks of the optimizer and client integration.
-- [rollout-evidence.md](rollout-evidence.md): Terra/Sol and historical held-out results and their limitations.
 
 ## Run
 
@@ -174,18 +173,18 @@ If the registry address is nondefault, append
 See Gym's [comparison guide](https://github.com/NVIDIA-NeMo/Gym/blob/main/fern/versions/latest/pages/evaluation/compare-results.mdx)
 for interpreting the report and choosing repeat counts.
 
-With Terra as the policy and Sol as the reflector, one proposal improved validation
-from **12/48 to 48/48**. A separate held-out test comparison scored **12/48 (25%)**
-for the baseline and **48/48 (100%)** for the selected prompt: a **75 percentage point**
-gain, with zero failed, masked, unscored or missing outcomes. This run used 48 test
+With Terra as the policy and Sol as the reflector, one proposal improved held-out
+test accuracy from **12/48 (25%)** for the baseline to **48/48 (100%)** for the selected
+prompt: a **75 percentage point** gain.
+There were zero failed, masked, unscored or missing outcomes. This run used 48 test
 tasks and one repeat per prompt; the commands above request two repeats for a fresh
-comparison. See [rollout evidence](rollout-evidence.md) for settings, artifacts and
-limitations. A single run on this synthetic task does not establish general performance.
+comparison. GEPA reused three train-cache entries during validation; those validation
+tasks were checked separately and all passed. The held-out collections used fresh
+calls throughout. A single run on this synthetic task does not establish general performance.
 
 In a historical held-out comparison, the bundled [reference prompt](best_prompt.yaml)
 scored **95/96**, versus **29/96** for the baseline with GPT-4.1 mini (48 tasks,
-two repeats per prompt). See [rollout evidence](rollout-evidence.md) for the recorded
-commands, saved `gym eval compare` output, failure/mask audit, and provenance limits.
+two repeats per prompt).
 That comparison predates the updated recipe and does not validate its reflection/client
 integration. A fresh search may retain the baseline; results vary.
 
