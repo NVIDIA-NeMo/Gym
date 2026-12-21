@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+config_paths:
+- benchmarks/nemotron_3.5_super/build_container_configs/current_sota.yaml
+
+slurm:
+  account: nemotron_agents_dev
+  partition: batch
+  qos: interactive
+  container-mounts: /lustre:/lustre,${oc.env:PWD}:${oc.env:PWD}
+
+slurm_run:
+  account: nemotron_agents_dev
+  partition: batch
+  qos: short
+
+shared_run_warmup_env_vars:
+  # TODO @bxyu-nvidia
+  # UCX_NET_DEVICES: rdma_vf_rail0,rdma_vf_rail1,rdma_vf_rail2,rdma_vf_rail3
+
+  SEGMENT: 1
+  SBATCH_CPU_QOS: cpu
+  MOUNTS: /lustre:/lustre,${oc.env:PWD}:${oc.env:PWD},${oc.env:PWD}:/opt/Gym
+
+  # TODO @bxyu-nvidia
+  # LOCAL_RIPGREP_BINARY_PATH: TODO
+
+run:
+  env:
+    MODEL: ${oc.env:PWD}/results/Nemotron-3.5-Super-VL-120B-A12B-GA-candidate-MTP-boosted-20261001
