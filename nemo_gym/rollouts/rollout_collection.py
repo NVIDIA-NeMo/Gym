@@ -3150,6 +3150,19 @@ def _judge_failure_response(result: Any) -> Optional[Dict]:
     return None
 
 
+def _saved_reply(result: Mapping[str, Any]) -> Mapping[str, Any]:
+    """``result`` without the response that collection does not save as the rollout's own.
+
+    Collection saves the response of a failed reply as evidence under another key (``_failure_diagnostics``), and as
+    the rollout's response only when a judge failed (``_judge_failure_response``). The run timing table reads this
+    form, so it counts a rollout as timed out exactly when the run health summary does.
+    """
+    failed = result.get(NG_FAILURE_CLASS_KEY) is not None or result.get("type") == "failure"
+    if not failed or "response" not in result or _judge_failure_response(result) is not None:
+        return result
+    return {key: value for key, value in result.items() if key != "response"}
+
+
 def _failure_diagnostics(result: Any) -> Dict:
     """Preserve producer diagnostics outside the bounded canonical failure record."""
     if not isinstance(result, dict) or (result.get(NG_FAILURE_CLASS_KEY) is None and result.get("type") != "failure"):
@@ -6608,7 +6621,8 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                         # Classify the record collection saves, as the run health summary does.
                         episode = _materialized_taskset(row) is not None and _is_episode_response(result)
                         run_timing.record_result(
-                            _episode_record(result) if episode else result, time.monotonic() - started
+                            _saved_reply(_episode_record(result) if episode else result),
+                            time.monotonic() - started,
                         )
                     outcome = result
                     if typed_outcomes or validate_results:

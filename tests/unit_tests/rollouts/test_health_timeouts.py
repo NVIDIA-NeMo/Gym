@@ -230,6 +230,18 @@ class TestEvidence:
 
         assert (result["timed_out"], result["failed_without_signal"]) == (0, 1)
 
+    def test_a_judge_failure_that_keeps_the_response_is_read_for_an_agent_outcome(self) -> None:
+        """A judge failure keeps the agent's response to judge it again, so the time limit it states still counts."""
+        row = agent_outcome_row("agent_timeout", **{NG_FAILURE_CLASS_KEY: "judge_failed"})
+
+        result = section(row)
+
+        assert (result["timed_out"], result["by_evidence"]["agent_outcome"], result["failed_without_signal"]) == (
+            1,
+            1,
+            0,
+        )
+
     def test_a_completed_terminus_rollout_is_not_timed_out(self) -> None:
         row = {"response": {"metadata": {"terminus2_outcome": "completed"}}, "reward": 1.0}
 
