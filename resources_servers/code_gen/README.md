@@ -92,14 +92,17 @@ dict of constants; a number with `+` or `-`; or `set`, `frozenset`, `tuple`, `li
 constants, such as `float('inf')`. An assert's message is never evaluated.
 
 Any other test fails validation, for example a comparison of two calls, arithmetic on the candidate's value
-(`assert f() % 10 == 3`), a chained comparison, `and` or `or`, a loop or a function definition. So does a test that
-uses `math.isclose` or the `math` module in any other way, since `math.isclose` could then be called in the sandbox
-with the expected value: `assert math.isclose(f(), 1.0) == True`,
-`near = functools.partial(math.isclose, abs_tol=0.1)` or `near = getattr(math, "isclose")`. The `math` module's
-public attributes, such as `math.pi`, stay usable. A star import from another module, such as `from numpy import *`,
-may rebind any of these names, and the server cannot tell which, so a test that uses one of them after it fails
-validation until the tests import it again by name. A dataset row with one fails to load, and at verify time the
-sample is masked with `failure_kind: verifier_error` before any sandbox starts.
+(`assert f() % 10 == 3`), a chained comparison, `and` or `or`, a loop, a function definition, or a test nested too
+deeply for the server to split, such as a chain of hundreds of attributes. So does a test that uses `math.isclose`
+or the `math` module in any other way, since `math.isclose` could then be called in the sandbox with the expected
+value: `assert math.isclose(f(), 1.0) == True`, `near = functools.partial(math.isclose, abs_tol=0.1)` or
+`near = getattr(math, "isclose")`. The module and its functions lead back to it through `math.__dict__` and
+`math.sqrt.__self__`, so a test may use the module only through its public attributes, such as `math.pi`, may only
+call or rename a function from math, such as `math.sqrt`, or `sin` after `from math import sin`, and may import only
+public names from math. A star import from another module, such as `from numpy import *`, may rebind any name the
+tests gave `math.isclose` or the module, and the server cannot tell which, so a test that uses one of them after it
+fails validation until the tests import it again by name. A dataset row with one fails to load, and at verify time
+the sample is masked with `failure_kind: verifier_error` before any sandbox starts.
 
 Only the assert's own comparison runs on the server. A comparison that the candidate's side makes itself runs in the
 candidate's process, where the candidate's code can replace it: write `assert f(x) == [1, 2]`, not

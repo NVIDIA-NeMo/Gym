@@ -241,6 +241,8 @@ _NO_REPR = "import numpy as np\ndef f():\n    return np.array([0x110000], dtype=
         # Another module's isclose, with its own tolerances, is an ordinary call.
         ("def f():\n    return 4.5", ["from numpy import isclose", "assert isclose(f(), 4.50004)"], [True] * 2, None),
         ("def f():\n    return 4.5", ["import numpy as math", "assert math.isclose(f(), 4.50004)"], [True] * 2, None),
+        # An assert's message is never evaluated, however deep it is.
+        ("def f():\n    return 4.5", ["assert f() == 4.5, f()" + ".real" * 400], [True], None),
         # Importing isclose again after a star import from another module makes it math's again.
         (
             "def f():\n    return 4.5",
@@ -386,6 +388,23 @@ def test_the_expected_value_never_reaches_the_sandbox(test: str) -> None:
             ["from numpy import *", "import math", "assert math.isclose(f(), 1.25)"],
             AssertionCheck("eval", "(math.isclose, f())[1]", "isclose", expected=1.25),
         ),
+        # A function from math may be called or renamed, and a constant from math used anywhere.
+        (
+            ["from math import sin", "assert sin(f()) == 0"],
+            AssertionCheck("eval", "sin(f())", "compare", op="==", expected=0),
+        ),
+        (
+            ["import math", "s = math.sqrt", "assert s(f()) == 2"],
+            AssertionCheck("eval", "s(f())", "compare", op="==", expected=2),
+        ),
+        (
+            ["from math import pi", "assert f(pi) == 1"],
+            AssertionCheck("eval", "f(pi)", "compare", op="==", expected=1),
+        ),
+        (
+            ["from math import sin", "sin = Solution()", "assert sin.__dict__ == {}"],
+            AssertionCheck("eval", "sin.__dict__", "compare", op="==", expected={}),
+        ),
         # The math module's other attributes stay usable after a star import.
         (
             ["import math", "from numpy import *", "assert math.floor(f()) == 1"],
@@ -404,6 +423,7 @@ def test_isclose_is_judged_on_the_server_under_the_names_the_tests_import(tests:
 _ANY_OTHER_USE = "names math.isclose, which a test may only call as the whole condition of an assert or rename"
 _MODULE_USE = "names the math module, which a test may only use through a public attribute"
 _AFTER_STAR = "after a star import from another module"
+_FUNCTION_USE = "is a function from math, which a test may only call or rename"
 
 
 @pytest.mark.parametrize(
@@ -420,6 +440,14 @@ _AFTER_STAR = "after a star import from another module"
         (["import math as m", "assert getattr(m, 'isclose')(f(), 4.5)"], f"`m` {_MODULE_USE}"),
         (["import math", "near = vars(math)['isclose']"], f"`math` {_MODULE_USE}"),
         (["import math", "near = math.__dict__['isclose']"], f"`math` {_MODULE_USE}"),
+        # A function from math leads back to the module through its private attributes.
+        (["from math import __dict__ as funcs"], "a test may import only public names from math"),
+        (["import math", "near = math.sqrt.__self__.isclose"], f"`math.sqrt` {_FUNCTION_USE}"),
+        (["from math import sin", "assert not sin.__self__.isclose(f(), 4.5)"], f"`sin` {_FUNCTION_USE}"),
+        (["from math import sin", "near = getattr(sin, '__self__')"], f"`sin` {_FUNCTION_USE}"),
+        (["import math", "x = math.sqrt", "y = x.__self__"], f"`x` {_FUNCTION_USE}"),
+        (["from math import *", "y = floor.__self__"], f"`floor` {_FUNCTION_USE}"),
+        (["import math", "assert f(math.sqrt) == 1"], f"`math.sqrt` {_FUNCTION_USE}"),
         # Another module's star import may rebind any of its names, and the server cannot tell which.
         (
             ["from math import isclose as equal", "from numpy import *", "assert equal(f(), 4.500000001)"],
@@ -453,6 +481,30 @@ def test_isclose_reached_any_other_way_is_rejected(tests: list[str], reason: str
         ValidationError, match=f"Invalid assertion test at index {len(tests) - 1}: {re.escape(reason)}"
     ):
         AssertionTests(type="assertions", tests=tests)
+
+
+def test_an_assert_message_is_not_checked() -> None:
+    tests = ["assert f() == 4.5, f()" + ".real" * 400]
+    assert AssertionTests(type="assertions", tests=tests).checks == (
+        AssertionCheck("eval", "f()", "compare", op="==", expected=4.5),
+    )
+
+
+@pytest.mark.parametrize(
+    "test",
+    [
+        "assert f()" + ".real" * 400 + " == 4.5",
+        "assert " + "not " * 1000 + "math.isclose(f(), 4.5)",
+        # Python's parser gives up on these before the server sees them.
+        "assert f()" + ".real" * 10000 + " == 4.5",
+        "assert " + "not " * 10000 + "f()",
+    ],
+)
+def test_a_test_nested_too_deeply_fails_validation(test: str) -> None:
+    with pytest.raises(InvalidAssertionTests, match="nested too deeply"):
+        split_assertion_test(test)
+    with pytest.raises(ValidationError, match="Invalid assertion test at index 0: .*nested too deeply"):
+        TaskData.model_validate({"unit_tests": {"type": "assertions", "tests": [test]}})
 
 
 @pytest.mark.parametrize(

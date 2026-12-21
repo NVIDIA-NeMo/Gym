@@ -68,8 +68,10 @@ class AssertionCheck:
     negated: bool = False
 
 
-# The public names `from math import *` binds.
+# The public names `from math import *` binds, and those of them that are functions.
 _MATH_NAMES = frozenset(name for name in dir(math) if not name.startswith("_"))
+_MATH_FUNCTIONS = frozenset(name for name in _MATH_NAMES if callable(getattr(math, name)))
+_TOO_DEEP = "it is nested too deeply for the server to split"
 # Builtins an expected value may be built with, from constant arguments.
 _CONSTRUCTORS = {"set": set, "frozenset": frozenset, "tuple": tuple, "list": list, "sorted": sorted, "float": float}
 _COMPARISONS = {
@@ -256,27 +258,57 @@ def _split_condition(test: ast.expr, isclose_names: frozenset[str]) -> Assertion
 
 
 def _is_isclose(func: ast.expr, isclose_names: frozenset[str]) -> bool:
-    return isinstance(func, (ast.Name, ast.Attribute)) and ast.unparse(func) in isclose_names
+    return _dotted(func) in isclose_names
+
+
+def _dotted(node: ast.AST) -> str | None:
+    """``a.b.c`` for a name with attributes, else None. A loop, so a long chain cannot exhaust the stack."""
+    attributes = []
+    while isinstance(node, ast.Attribute):
+        attributes.append(node.attr)
+        node = node.value
+    return ".".join([node.id, *reversed(attributes)]) if isinstance(node, ast.Name) else None
+
+
+def _from_math(statement: ast.stmt) -> bool:
+    return isinstance(statement, ast.ImportFrom) and statement.module == "math" and statement.level == 0
 
 
 @dataclass(frozen=True)
-class IscloseNames:
-    """How the tests name ``math.isclose`` where a test runs; ``AssertionTests`` follows them from test to test.
+class MathNames:
+    """How the tests name the ``math`` module and what they take from it where a test runs; ``AssertionTests``
+    follows them from test to test.
 
     ``isclose`` are the names that are ``math.isclose``, such as ``near`` after ``from math import isclose as near``
-    and ``m.isclose`` after ``import math as m``. ``unresolved`` are names that were, until a star import from another
-    module, which may have rebound any of them: the server cannot tell which, so a test that uses one fails
-    validation.
+    and ``m.isclose`` after ``import math as m``, which makes ``m`` a name of the module. ``functions`` are the other
+    names of functions from math, such as ``sin`` after ``from math import sin``. ``unresolved`` are names that were
+    ``math.isclose`` or the module until a star import from another module, which may have rebound any of them: the
+    server cannot tell which, so a test that uses one fails validation.
     """
 
     isclose: frozenset[str] = frozenset({"isclose", "math.isclose"})
+    functions: frozenset[str] = frozenset()
     unresolved: frozenset[str] = frozenset()
+
+    def _is_function(self, name: str) -> bool:
+        module, _, attribute = name.rpartition(".")
+        return name in self.functions or (
+            attribute in _MATH_FUNCTIONS and f"{module}.isclose" in self.isclose | self.unresolved
+        )
 
     def check_uses(self, statement: ast.stmt) -> None:
         """Fail unless *statement* uses ``math.isclose`` only where the server sees the call: as the whole condition
         of an assert, which the server judges, or in a rename it follows (``near = math.isclose``, ``m = math``).
+
         Anywhere else, such as in ``functools.partial(math.isclose, ...)``, ``getattr(math, "isclose")`` or
-        ``math.isclose(...) == True``, it would be called in the sandbox, with its expected value."""
+        ``math.isclose(...) == True``, it would be called in the sandbox, with its expected value. The module and its
+        functions lead to it too, through ``math.__dict__`` or ``math.sqrt.__self__``, so the module may be used only
+        through its public attributes, and its functions only called.
+        """
+        if _from_math(statement) and any(alias.name.startswith("_") for alias in statement.names):
+            raise InvalidAssertionTests("a test may import only public names from math")
+        # An assert's message is never evaluated, so only its condition is checked.
+        nodes = list(ast.walk(statement.test if isinstance(statement, ast.Assert) else statement))
         direct: set[ast.AST] = set()
         if isinstance(statement, ast.Assert):
             condition = statement.test
@@ -290,16 +322,16 @@ class IscloseNames:
             and isinstance(statement.targets[0], ast.Name)
         ):
             direct.add(statement.value)
-        # ``math.pi`` and ``math.floor(x)`` never reach isclose; ``math.__dict__`` can.
+        called = {node.func for node in nodes if isinstance(node, ast.Call)}
         by_attribute = {
             node.value
-            for node in ast.walk(statement)
+            for node in nodes
             if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and not node.attr.startswith("_")
         }
-        for node in ast.walk(statement):
-            if not isinstance(node, (ast.Name, ast.Attribute)) or not isinstance(node.ctx, ast.Load):
+        for node in nodes:
+            name = _dotted(node)
+            if name is None or not isinstance(node.ctx, ast.Load):
                 continue
-            name = ast.unparse(node)
             bare = isinstance(node, ast.Name) and node not in by_attribute
             if name in self.unresolved:
                 raise InvalidAssertionTests(
@@ -311,26 +343,33 @@ class IscloseNames:
                     f"`{name}` may no longer be the math module after a star import from another module; import it "
                     "again"
                 )
-            if name in self.isclose and node not in direct:
-                raise InvalidAssertionTests(
-                    f"`{name}` names math.isclose, which a test may only call as the whole condition of an assert or "
-                    "rename"
-                )
-            if bare and f"{name}.isclose" in self.isclose and node not in direct:
+            if name in self.isclose:
+                if node not in direct:
+                    raise InvalidAssertionTests(
+                        f"`{name}` names math.isclose, which a test may only call as the whole condition of an "
+                        "assert or rename"
+                    )
+            elif bare and f"{name}.isclose" in self.isclose and node not in direct:
                 raise InvalidAssertionTests(
                     f"`{name}` names the math module, which a test may only use through a public attribute, such as "
                     f"`{name}.pi`, or rename"
                 )
+            elif self._is_function(name) and node not in called and node not in direct:
+                raise InvalidAssertionTests(f"`{name}` is a function from math, which a test may only call or rename")
 
-    def after(self, statement: ast.stmt) -> "IscloseNames":
+    def after(self, statement: ast.stmt) -> "MathNames":
         """The names once *statement*, a setup step, has run.
 
         An import or an assignment binds each of its names to ``math`` (so ``m.isclose`` is a name), to
-        ``math.isclose``, or to something else, which makes a call through that name an ordinary call.
+        ``math.isclose``, to another function from math, or to something else, which makes a call through that name
+        an ordinary call.
         """
-        from_math = isinstance(statement, ast.ImportFrom) and statement.module == "math" and statement.level == 0
+        from_math = _from_math(statement)
         if isinstance(statement, ast.ImportFrom) and statement.names[0].name == "*" and not from_math:
-            return IscloseNames(isclose=frozenset(), unresolved=self.isclose | self.unresolved | {"isclose"})
+            # Its names may or may not be functions from math, so those stay restricted to calls.
+            return dataclasses.replace(
+                self, isclose=frozenset(), unresolved=self.isclose | self.unresolved | {"isclose"}
+            )
         bound: dict[str, str | None] = {}
         if isinstance(statement, ast.Import):
             for alias in statement.names:
@@ -338,29 +377,39 @@ class IscloseNames:
                 bound[alias.asname or module] = "math" if module == "math" else None
         elif isinstance(statement, ast.ImportFrom):
             for alias in statement.names:
-                if alias.name == "*":
-                    # math's: another module's star import returned above.
-                    bound.update(dict.fromkeys(_MATH_NAMES))
-                    bound["isclose"] = "math.isclose"
-                else:
-                    bound[alias.asname or alias.name] = (
-                        "math.isclose" if from_math and alias.name == "isclose" else None
-                    )
+                # math's star import binds each public name; another module's returned above.
+                for name in _MATH_NAMES if alias.name == "*" else [alias.name]:
+                    meaning = None
+                    if from_math and name == "isclose":
+                        meaning = "math.isclose"
+                    elif from_math and name in _MATH_FUNCTIONS:
+                        meaning = "function"
+                    bound[name if alias.name == "*" else alias.asname or name] = meaning
         elif isinstance(statement, ast.Assign):
-            # ``near = math.isclose`` or ``m = math`` gives it another name; any other value takes the name away.
-            source = ast.unparse(statement.value)
+            # ``near = math.isclose``, ``m = math`` or ``s = math.sqrt`` gives it another name; any other value takes
+            # the name away.
+            source = _dotted(statement.value) or ""
             meaning = None
             if source in self.isclose:
                 meaning = "math.isclose"
             elif f"{source}.isclose" in self.isclose:
                 meaning = "math"
+            elif source and self._is_function(source):
+                meaning = "function"
             for target in _assigned_names(statement.targets[0]):
                 bound[target.id] = meaning if target is statement.targets[0] else None
-        isclose = {name for name in self.isclose if name.partition(".")[0] not in bound}
+
+        def kept(names: frozenset[str]) -> set[str]:
+            return {name for name in names if name.partition(".")[0] not in bound}
+
+        isclose = kept(self.isclose)
         isclose.update(f"{name}.isclose" for name, meaning in bound.items() if meaning == "math")
         isclose.update(name for name, meaning in bound.items() if meaning == "math.isclose")
-        unresolved = {name for name in self.unresolved if name.partition(".")[0] not in bound}
-        return IscloseNames(isclose=frozenset(isclose), unresolved=frozenset(unresolved))
+        functions = kept(self.functions)
+        functions.update(name for name, meaning in bound.items() if meaning == "function")
+        return MathNames(
+            isclose=frozenset(isclose), functions=frozenset(functions), unresolved=frozenset(kept(self.unresolved))
+        )
 
 
 def _assigned_names(target: ast.expr) -> list[ast.expr]:
@@ -369,25 +418,29 @@ def _assigned_names(target: ast.expr) -> list[ast.expr]:
     return [target]
 
 
-def split_assertion_test(source: str, *, isclose_names: IscloseNames = IscloseNames()) -> AssertionCheck:
+def split_assertion_test(source: str, *, math_names: MathNames = MathNames()) -> AssertionCheck:
     """Split one assertion test into code for the sandbox and what the server judges its value with.
 
     Raises ``InvalidAssertionTests`` unless the test is one statement of a supported form: an ``assert`` whose
     expected value is a constant written in it, a setup assignment, a call, or an import (see the README).
-    *isclose_names* say how the tests name ``math.isclose`` where the test runs (``IscloseNames``).
+    *math_names* say how the tests name the math module and what they take from it where the test runs
+    (``MathNames``).
     """
     try:
         module = ast.parse(source, mode="exec")
     except (SyntaxError, ValueError) as error:
         raise InvalidAssertionTests(f"does not parse: {error}") from error
+    except (RecursionError, MemoryError) as error:
+        # How Python's parser gives up on deeply nested code ("Parser stack overflowed").
+        raise InvalidAssertionTests(_TOO_DEEP) from error
     if len(module.body) != 1:
         raise InvalidAssertionTests("each test must be exactly one statement")
     (statement,) = module.body
     try:
-        isclose_names.check_uses(statement)
+        math_names.check_uses(statement)
         if isinstance(statement, ast.Assert):
             # The message is evaluated only when an assert fails; the server never runs task code.
-            return _split_condition(statement.test, isclose_names.isclose)
+            return _split_condition(statement.test, math_names.isclose)
         is_setup = (
             isinstance(statement, ast.Assign)
             and len(statement.targets) == 1
@@ -403,6 +456,8 @@ def split_assertion_test(source: str, *, isclose_names: IscloseNames = IscloseNa
             return AssertionCheck(step="exec", source=ast.unparse(statement), judge="ran")
     except InvalidAssertionTests:
         raise
+    except RecursionError as error:
+        raise InvalidAssertionTests(_TOO_DEEP) from error
     except (TypeError, ValueError, ArithmeticError) as error:
         # A constant that cannot be built, such as set([[1]]) or float("x").
         raise InvalidAssertionTests(f"its expected value cannot be built: {error!r}") from error
@@ -431,14 +486,14 @@ class AssertionTests(BaseModel):
     @model_validator(mode="after")
     def _split(self) -> "AssertionTests":
         checks = []
-        isclose_names = IscloseNames()
+        math_names = MathNames()
         for index, test in enumerate(self.tests):
             try:
-                check = split_assertion_test(test, isclose_names=isclose_names)
+                check = split_assertion_test(test, math_names=math_names)
             except InvalidAssertionTests as error:
                 raise InvalidAssertionTests(f"Invalid assertion test at index {index}: {error}") from error
             if check.step == "exec":
-                isclose_names = isclose_names.after(ast.parse(check.source).body[0])
+                math_names = math_names.after(ast.parse(check.source).body[0])
             checks.append(check)
         self._checks = tuple(checks)
         return self
