@@ -182,6 +182,17 @@ comparison. GEPA reused three train-cache entries during validation; those valid
 tasks were checked separately and all passed. The held-out collections used fresh
 calls throughout. A single run on this synthetic task does not establish general performance.
 
+The saved `gym eval compare` output for that one-repeat run was:
+
+```text
+Metric        Baseline  Candidate  Delta
+mean/reward   0.2500    1.0000     +0.7500 (+300.0%)
+Sample flips: 36 fail→pass, 0 pass→fail over 48 common tasks
+```
+
+Confidence intervals were unavailable with one repeat. Both collections had 48 healthy
+rollout verdicts, zero unhealthy and zero unobserved. Raw artifacts remain local.
+
 In a historical held-out comparison, the bundled [reference prompt](best_prompt.yaml)
 scored **95/96**, versus **29/96** for the baseline with GPT-4.1 mini (48 tasks,
 two repeats per prompt).
