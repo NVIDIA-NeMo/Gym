@@ -10,5 +10,5 @@ entry is [`environments/harbor/claweval_train/`](../../environments/harbor/clawe
 | `mcp_server.py` | Task-local `claweval-media` MCP server (`ReadMedia` for image/video/PDF with 64-frame/call, 160-frame/episode, and 1 GiB output budgets plus 1280px Q60 JPEG encoding, and `BrowserScreenshot`) |
 | `mcp_http.py` | Loopback Streamable HTTP transport for `claweval-media` (and optional `web_real` forwarding) |
 | `start_media_http.py` | Bounded readiness launcher invoked by each task's `setup.sh` |
-| `judge_claweval.py` | Verifier entrypoint run by `test.sh` inside the separate verifier sandbox (restores trusted fixtures, runs scrubbed snapshot commands, loads staged `grader.py`, supports `ZeroJudge` / `none` / configured judge, emits exit 75 on maskable outages) |
+| `judge_claweval.py` | Verifier entrypoint run by `test.sh` inside the separate verifier sandbox (restores trusted fixtures, runs scrubbed snapshot commands as its own user (or, with `CLAW_EVAL_SNAPSHOT_USER=nobody` in the task's verifier env and a root verifier, as `nobody`), loads staged `grader.py`, supports `ZeroJudge` / `none` / configured judge, emits exit 75 on maskable outages) |
 | `judge_transport.py` | Judge transport adapter preserving full model IDs on NVIDIA Inference Hub Gemini endpoints |

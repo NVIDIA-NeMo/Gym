@@ -597,6 +597,57 @@ def _modes(tests: Path) -> dict[str, int]:
     }
 
 
+@pytest.mark.parametrize("setting", [None, "", "verifier"])
+def test_snapshot_commands_run_as_the_verifiers_own_user_and_change_no_mode_or_owner(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, setting: str | None
+) -> None:
+    """Unless a task asks for ``nobody``, its commands run as the verifier's own user, as its checker was written
+    to run. Here the verifier is made to look like root, so the unprivileged user is on offer: it is not used, no
+    mode under the tests folder or on the logs folder changes while the command runs, nothing is handed to
+    another owner, the snapshot user is never probed, and so the sample cannot be masked for that user."""
+    jc, _ = _import_verifier(monkeypatch)
+    task, ws, tests, logs = _checker_task(jc, monkeypatch, tmp_path)
+    if setting is None:
+        monkeypatch.delenv("CLAW_EVAL_SNAPSHOT_USER", raising=False)
+    else:
+        monkeypatch.setenv("CLAW_EVAL_SNAPSHOT_USER", setting)
+    monkeypatch.setattr(jc, "_snapshot_unprivileged_identity", lambda: (os.getuid(), os.getgid()))
+
+    def forbidden(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("the verifier's own user needs no mode change, owner change or probe")
+
+    for name in ("_open_tests_for_snapshot", "_chown_workspace_for_snapshot", "_snapshot_user_probe"):
+        monkeypatch.setattr(jc, name, forbidden)
+    logs_mode = stat.S_IMODE(logs.stat().st_mode)
+    before = _modes(tests)
+    _checker_main(jc, monkeypatch, tmp_path, task)
+
+    jc.main()
+
+    report = json.loads((ws / ".grade_report.json").read_text(encoding="utf-8"))
+    assert report["valid"] is True and report["contract_from"] == str(tests / ".grade_contract.json")
+    assert report["uid"] == os.geteuid()
+    assert report["modes"] == before == {".": 0o700, ".grade_contract.json": 0o600, "grader_reference": 0o700}
+    assert report["logs_mode"] == logs_mode
+    assert _modes(tests) == before and stat.S_IMODE(logs.stat().st_mode) == logs_mode
+    assert not (logs / "mask.json").exists()
+    assert json.loads((logs / "reward.json").read_text(encoding="utf-8"))["completion"] == 1.0
+    assert json.loads((logs / jc.GRADE_META_NAME).read_text(encoding="utf-8"))["snapshot_exit_codes"] == [0]
+
+
+def test_an_unknown_snapshot_user_setting_stops_the_verifier_before_any_command(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    jc, _ = _import_verifier(monkeypatch)
+    task, ws, tests, logs = _checker_task(jc, monkeypatch, tmp_path)
+    monkeypatch.setenv("CLAW_EVAL_SNAPSHOT_USER", "root")
+
+    with pytest.raises(RuntimeError, match="CLAW_EVAL_SNAPSHOT_USER"):
+        jc.collect_snapshot(task)
+
+    assert not (ws / ".grade_report.json").exists()
+
+
 def test_a_checker_run_as_the_snapshot_user_can_read_the_tests_folder(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -609,6 +660,7 @@ def test_a_checker_run_as_the_snapshot_user_can_read_the_tests_folder(
     the modes the staged tree came with back in place afterwards."""
     jc, _ = _import_verifier(monkeypatch)
     task, ws, tests, logs = _checker_task(jc, monkeypatch, tmp_path)
+    monkeypatch.setenv("CLAW_EVAL_SNAPSHOT_USER", "nobody")
     monkeypatch.setattr(jc, "_snapshot_unprivileged_identity", lambda: (os.getuid(), os.getgid()))
     before = _modes(tests)
 
@@ -634,6 +686,7 @@ def test_a_checker_run_as_nobody_reads_the_tests_folder_and_cannot_write_it_or_t
         if stat.S_IMODE(parent.stat().st_mode) & 0o005 != 0o005:
             parent.chmod(stat.S_IMODE(parent.stat().st_mode) | 0o005)
     task, ws, tests, logs = _checker_task(jc, monkeypatch, tmp_path)
+    monkeypatch.setenv("CLAW_EVAL_SNAPSHOT_USER", "nobody")
     monkeypatch.setenv("PROBE_WRITES", "1")
 
     snap = jc.collect_snapshot(task)
@@ -670,6 +723,7 @@ def test_a_snapshot_user_that_cannot_do_a_checkers_work_masks_the_sample(
     runs. A task with no commands never asks the snapshot user for anything and is graded as before."""
     jc, _ = _import_verifier(monkeypatch)
     task, ws, tests, logs = _checker_task(jc, monkeypatch, tmp_path)
+    monkeypatch.setenv("CLAW_EVAL_SNAPSHOT_USER", "nobody")
     monkeypatch.setattr(jc, "_snapshot_unprivileged_identity", lambda: (os.getuid(), os.getgid()))
     _checker_main(jc, monkeypatch, tmp_path, task)
     ws.chmod(0o500)

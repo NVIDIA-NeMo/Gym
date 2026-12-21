@@ -61,6 +61,13 @@ JUDGE_MODE_NONE = "none"
 JUDGE_MODE_ZERO = "zero"
 JUDGE_ZEROED_KEY = "judge_zeroed"
 SNAPSHOT_EXIT_CODES_KEY = "snapshot_exit_codes"
+# `CLAW_EVAL_SNAPSHOT_USER` sets who runs a task's snapshot commands. Unset, empty or `verifier`: the verifier's
+# own user, and no file mode or owner is changed for them. `nobody`: when the verifier is root, the unprivileged
+# user `nobody`, with the verifier's logs closed to it and the tests folder read-only (see
+# `_isolated_snapshot_context`); when the verifier is not root, the same as `verifier`.
+SNAPSHOT_USER_ENV = "CLAW_EVAL_SNAPSHOT_USER"
+SNAPSHOT_USER_VERIFIER = "verifier"
+SNAPSHOT_USER_NOBODY = "nobody"
 
 sys.path.insert(0, str(TESTS))
 
@@ -225,6 +232,16 @@ def _strip_escaping_symlinks(workspace: Path = WORKSPACE) -> list[str]:
     return removed
 
 
+def _snapshot_user_mode() -> str:
+    """Who runs a task's snapshot commands (:data:`SNAPSHOT_USER_ENV`): the verifier's own user unless asked."""
+    mode = os.environ.get(SNAPSHOT_USER_ENV, "") or SNAPSHOT_USER_VERIFIER
+    if mode not in (SNAPSHOT_USER_VERIFIER, SNAPSHOT_USER_NOBODY):
+        raise RuntimeError(
+            f"{SNAPSHOT_USER_ENV} must be unset, empty, {SNAPSHOT_USER_VERIFIER!r} or {SNAPSHOT_USER_NOBODY!r}"
+        )
+    return mode
+
+
 def _snapshot_unprivileged_identity() -> tuple[int, int] | None:
     """Return ``(uid, gid)`` for ``nobody`` when running as root, else ``None``."""
     if os.geteuid() != 0:
@@ -341,16 +358,21 @@ def _snapshot_user_probe(identity: tuple[int, int], workspace: Path) -> int | No
 
 @contextmanager
 def _isolated_snapshot_context(workspace: Path, *, probe: bool = False) -> Iterator[tuple[int, int] | None]:
-    """Run snapshot commands as an unprivileged user that can read ``TESTS`` and cannot write it or reach
-    ``VERIFIER_LOGS``.
+    """Yield the identity a task's snapshot commands run as: None for the verifier's own user.
 
-    The reward files and the judge stay out of reach of whatever a checker executes from the agent's output:
-    ``VERIFIER_LOGS`` is root-only for the time of the commands and ``TESTS`` is not writable. ``TESTS`` stays
-    readable, because the checkers read it (:func:`_open_tests_for_snapshot`). With ``probe``, the snapshot user
-    is first asked to do what a checker needs (:data:`_SNAPSHOT_USER_PROBE`); when it cannot, the sample is
-    masked as :data:`SNAPSHOT_USER_MASK_CODE` instead of being graded on commands that could only fail.
+    By default (:data:`SNAPSHOT_USER_ENV` unset, empty or ``verifier``) the commands run as the verifier's own
+    user, as the task's checkers were written to run: nothing here changes a mode or an owner, asks the user
+    anything, or can mask the sample.
+
+    ``nobody`` runs them, when the verifier is root, as an unprivileged user that can read ``TESTS`` and cannot
+    write it or reach ``VERIFIER_LOGS``. The reward files and the judge then stay out of reach of whatever a
+    checker executes from the agent's output: ``VERIFIER_LOGS`` is root-only for the time of the commands and
+    ``TESTS`` is not writable. ``TESTS`` stays readable, because the checkers read it
+    (:func:`_open_tests_for_snapshot`). With ``probe``, the snapshot user is first asked to do what a checker
+    needs (:data:`_SNAPSHOT_USER_PROBE`); when it cannot, the sample is masked as
+    :data:`SNAPSHOT_USER_MASK_CODE` instead of being graded on commands that could only fail.
     """
-    identity = _snapshot_unprivileged_identity()
+    identity = _snapshot_unprivileged_identity() if _snapshot_user_mode() == SNAPSHOT_USER_NOBODY else None
     if identity is None:
         yield None
         return
