@@ -248,17 +248,20 @@ def test_workflow_renders_in_ci_and_publishes_from_trusted_helper():
     workflow = yaml.safe_load(text)
     events = workflow[True]
     assert "workflow_run" not in events and {"push", "workflow_dispatch"} <= set(events)
+    assert "tags" not in events["push"]
+    assert events["workflow_dispatch"]["inputs"]["tag"]["required"] is False
     assert events["workflow_call"]["inputs"]["periodic"] == {
         "description": "Publish from main with the calling CICD run's harness measurements",
         "type": "boolean",
         "default": False,
     }
-    assert events["workflow_call"]["secrets"] == {"DOCS_FERN_TOKEN": {"required": True}}
+    assert events["workflow_call"]["secrets"] == {"OIDC_EXCHANGE_URL": {"required": True}}
     job = workflow["jobs"]["publish"]
     assert "if" not in job
+    assert job["permissions"] == {"contents": "read", "actions": "read", "id-token": "write"}
     assert "concurrency" not in workflow and job["concurrency"]["cancel-in-progress"] is False
     checkout = next(s for s in job["steps"] if s.get("name") == "Checkout repository")
-    assert checkout["with"]["ref"] == "${{ inputs.periodic && 'main' || '' }}"
+    assert checkout["with"]["ref"] == "${{ inputs.tag || (inputs.periodic && 'main') || '' }}"
     helper = next(s for s in job["steps"] if s.get("name") == "Checkout current table publishing helper")
     assert helper["with"]["ref"] == "main" and helper["with"]["persist-credentials"] is False
     insert = next(s for s in job["steps"] if s.get("name") == "Insert rendered harness measurements")
@@ -277,9 +280,9 @@ def test_workflow_renders_in_ci_and_publishes_from_trusted_helper():
         "(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')"
     )
     assert final["uses"] == "$/.github/workflows/publish-fern-docs.yml"
-    assert final["permissions"] == {"contents": "read", "actions": "read"}
+    assert final["permissions"] == {"contents": "read", "actions": "read", "id-token": "write"}
     assert final["with"] == {"periodic": True}
-    assert final["secrets"] == {"DOCS_FERN_TOKEN": "${{ secrets.DOCS_FERN_TOKEN }}"}
+    assert final["secrets"] == {"OIDC_EXCHANGE_URL": "${{ secrets.OIDC_EXCHANGE_URL }}"}
     probes = yaml.safe_load((root / ".github/workflows/harness-conformance.yml").read_text())
     assert probes["permissions"] == {"contents": "read"}
     report = probes["jobs"]["report"]

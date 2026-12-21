@@ -575,7 +575,7 @@ def test_cicd_main_wires_preflight_cpu_and_gpu_workflows() -> None:
     assert "      send_notification:" in workflow
     assert "  contents: read\n" in workflow
     assert "  pull-requests: read\n" in workflow
-    assert workflow.count("id-token:") == 1
+    assert workflow.count("id-token:") == 2
     assert _cicd_main_jobs()["pre-flight"]["permissions"] == {
         "contents": "read",
         "pull-requests": "read",

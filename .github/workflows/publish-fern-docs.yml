@@ -18,8 +18,12 @@
 # To publish:  git tag docs/v1.2.0 && git push origin docs/v1.2.0
 # Or use the "Run workflow" button in the Actions tab.
 #
+# An organization automation dispatches this workflow on main with the input
+# `tag` when a docs/v* tag is pushed.
+#
 # Required configuration:
-# - Organization secret: DOCS_FERN_TOKEN (from `fern token` for the nvidia Fern org)
+# - Organization secret: OIDC_EXCHANGE_URL. The shared Fern docs service holds
+#   the Fern token and publishes for this workflow on main only.
 
 name: Publish Fern Docs
 
@@ -29,9 +33,12 @@ on:
       - main
     paths:
       - 'fern/**'
-    tags:
-      - 'docs/v*'
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Docs tag to publish (refs/tags/docs/v...); empty publishes the selected branch
+        required: false
+        type: string
   workflow_call:
     inputs:
       periodic:
@@ -39,7 +46,7 @@ on:
         type: boolean
         default: false
     secrets:
-      DOCS_FERN_TOKEN:
+      OIDC_EXCHANGE_URL:
         required: true
 
 permissions:
@@ -55,11 +62,25 @@ jobs:
       group: fern-publish
       cancel-in-progress: false
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
     steps:
+      - name: Validate dispatch inputs
+        if: inputs.tag != ''
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          if [[ ! "$TAG" =~ ^refs/tags/docs/v ]]; then
+            echo "::error::Input tag must be a docs tag ref (refs/tags/docs/v...)."
+            exit 1
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ inputs.periodic && 'main' || '' }}
+          ref: ${{ inputs.tag || (inputs.periodic && 'main') || '' }}
           persist-credentials: false
 
       - name: Setup Node.js
@@ -91,14 +112,22 @@ jobs:
           fi
           python3 -m scripts.harness_conformance.publish "${ARGS[@]}"
 
+      # Fern parses the library locally with Docker, which needs no Fern token.
       - name: Generate library reference
-        env:
-          FERN_TOKEN: ${{ secrets.DOCS_FERN_TOKEN }}
         working-directory: ./fern
         run: npm run generate:library
 
+      - name: Stage docs
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/fern-publish"
+          cp -R fern "$RUNNER_TEMP/fern-publish/fern"
+
+      # The shared Fern docs service publishes with the Fern CLI version it pins
+      # for this repository.
       - name: Publish Docs
-        env:
-          FERN_TOKEN: ${{ secrets.DOCS_FERN_TOKEN }}
-        working-directory: ./fern
-        run: npm run generate
+        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/fern-docs@30217dcbdce2bea88e205ab918cbc2b3d397b4c1 # main
+        with:
+          url: ${{ secrets.OIDC_EXCHANGE_URL }}
+          command: publish
+          directory: ${{ runner.temp }}/fern-publish
