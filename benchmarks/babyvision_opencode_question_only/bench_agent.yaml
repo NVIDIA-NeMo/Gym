@@ -27,7 +27,7 @@ babyvision_nooa_agent:
   responses_api_agents:
     nooa_agent:
       host: 127.0.0.1
-      # Atom under its benchmark policy, as in benchmarks/terminal_bench_2_1/atom.yaml.
+      # NOOA's BenchAgent, as in benchmarks/terminal_bench_2_1/nooa.yaml.
       agent: nooa_bench.gym:BenchAgentHarness
       agent_kwargs:
         # Stated, so that a run does not depend on a default: a snapshot of the live context blocks is

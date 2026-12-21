@@ -14,8 +14,9 @@
 # limitations under the License.
 #
 # Terminal-Bench 2.1 with Atom (nooa_atom.gym:AtomHarness) through the sandboxed NOOA adapter.
-# nooa.yaml routes the benchmark's taskset to the `experiment` environment, whose agent server is the
-# `agent` instance; this file swaps that instance's agent class, so the override must target `agent`.
+# nooa_single_agent_turn.yaml, included below, routes the benchmark's taskset to the `experiment` environment
+# server, whose agent server is the `agent` instance; this file swaps that instance's agent class, so the override
+# must target `agent`.
 config_paths:
   - benchmarks/terminal_bench_2_1/nooa_single_agent_turn.yaml
 
