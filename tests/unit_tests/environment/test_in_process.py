@@ -414,6 +414,8 @@ class TestFailureReportsThroughCollection:
         assert outcome.failure is not None
         assert outcome.failure.attribution == attribution
         assert outcome.failure.http_status == http_status
+        # The report is read beside the result; the result the caller gets back is the reply's own.
+        assert "_ng_failure_events" not in outcome.raw
 
 
 class TestEpisodeReplyFailureReports:
