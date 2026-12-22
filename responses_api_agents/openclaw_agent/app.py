@@ -787,6 +787,10 @@ _REPEATED_UNUSABLE_TOOL_CALL = re.compile(
     r"OpenClaw stopped this turn: the same [A-Za-z0-9_.-]{1,64} call failed 3 times "
     r"\((?:invalid arguments|unknown tool)\)\. Check the tool inputs or service, then use a changed request\."
 )
+# The error OpenClaw gives a model reply whose tool call it cannot use: the call names no tool it has or its
+# arguments are not valid JSON. OpenClaw rejects the call before any tool runs, asks the model again, and ends the
+# turn with this message when every reply is the same.
+_UNUSABLE_TOOL_CALL_REPLY = "Provider returned an incomplete or malformed tool call"
 # The error of a model request whose response stream opened and delivered no event before OpenClaw's first-event
 # timeout. The provider, API and model names and a hint follow the sentence.
 _FIRST_EVENT_TIMEOUT = re.compile(
@@ -1008,6 +1012,8 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             if native_result.get("errorCode") in {None, _REPEATED_TOOL_ERROR_CODE} and (
                 _REPEATED_UNUSABLE_TOOL_CALL.fullmatch(message)
             ):
+                return AgentOutcome(failure_kind=AGENT_INVALID_OUTPUT)
+            if message == _UNUSABLE_TOOL_CALL_REPLY:
                 return AgentOutcome(failure_kind=AGENT_INVALID_OUTPUT)
             if match:
                 return AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=int(match[1]))
@@ -1871,9 +1877,12 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         terminal_result = context_error if context_error is not None else last
         if context_error is not None:
             error = error or str(context_error.get("message") or "OpenClaw context overflow")
-        elif isinstance(envelope_error, dict) and self.classify_outcome(last).failure_kind == MODEL_CONTEXT_LIMIT:
-            # The CLI can recover from an overflow and fail later. Its final
-            # structured error wins when it reports a different cause.
+        elif isinstance(envelope_error, dict) and (
+            self.classify_outcome(last).failure_kind == MODEL_CONTEXT_LIMIT
+            or last.get("errorMessage") == _UNUSABLE_TOOL_CALL_REPLY
+        ):
+            # The CLI can recover from an overflow, or ask again after an unusable tool call, and fail later.
+            # Its final structured error wins when it reports a different cause.
             final_message = envelope_error.get("message")
             if isinstance(final_message, str) and final_message and final_message != last.get("errorMessage"):
                 terminal_result = envelope_error
@@ -1905,7 +1914,10 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         if result and result["return_code"] and not result["timed_out"] and not ended_at_output_limit:
             stderr = artifacts.get("stderr.log", "stderr unavailable")[-4000:]
             error = error or f"OpenClaw exited {result['return_code']}: {stderr}"
-        if error and self.classify_outcome(terminal_result).failure_kind == MODEL_CONTEXT_LIMIT:
+        if error and (
+            self.classify_outcome(terminal_result).failure_kind == MODEL_CONTEXT_LIMIT
+            or (terminal_result is last and last.get("errorMessage") == _UNUSABLE_TOOL_CALL_REPLY)
+        ):
             # An error payload in the CLI envelope is a diagnostic, not generated
             # assistant text. Only transcript content can survive this outcome.
             if output is fallback:

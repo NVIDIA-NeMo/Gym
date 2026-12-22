@@ -459,6 +459,7 @@ Sandbox sessions report these endings of OpenClaw 2026.11.5 with a cause:
 | A connection error, a terminated request, or a model idle timeout | `model_transport_error` |
 | A model response stream that opens and delivers no event before the first-event timeout | `model_transport_error` |
 | OpenClaw stops the turn because the model repeated a tool call with invalid arguments, or to a tool that does not exist | `agent_invalid_output` |
+| The model's reply holds a tool call OpenClaw cannot use (no such tool, or arguments that are not valid JSON), and asking again gives the same | `agent_invalid_output` |
 
 A turn stopped on a call that kept failing inside its tool stays `unknown`, because the failure can be the tool's.
 A run OpenClaw's reply watchdog stops ("Reply operation stalled") stays a runtime failure: the stop does not say

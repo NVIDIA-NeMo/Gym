@@ -764,6 +764,64 @@ def test_runtime_failures_cannot_become_successful_responses(setup, failure, sto
         assert invocation["conversation"][-1]["content"][0]["text"] == "Fixed"
 
 
+@pytest.mark.parametrize("earlier_work", [True, False])
+def test_a_reply_with_an_unusable_tool_call_is_graded_as_invalid_output(setup, earlier_work):
+    """OpenClaw 2026.11.5 asks again, then ends the turn: each reply is recorded as an error without content."""
+    from nemo_gym.agents import agent_outcome_policy
+    from nemo_gym.core import NeMoGymResponse
+
+    agent, sandbox = setup
+    message = "Provider returned an incomplete or malformed tool call"
+    transcript = [json.loads(line) for line in events(stop_reason="error").splitlines()]
+    transcript[2]["message"].update(errorMessage=message, content=[], usage={"input": 100, "output": 20})
+    sandbox.events = "\n".join(json.dumps(event) for event in (transcript if earlier_work else transcript[2:]))
+    sandbox.result["return_code"] = 1
+    sandbox.stdout = json.dumps(
+        {
+            "payloads": [{"text": "OpenClaw couldn't finish this reply.", "isError": True}],
+            "meta": {"error": {"kind": "incomplete_turn", "message": message}},
+        }
+    )
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        response = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["status"] == "failed"
+        assert body["error"]["message"] == message
+        assert json.loads(body["metadata"]["ng_agent_outcome"]) == {"failure_kind": "agent_invalid_output"}
+        # The default policy grades the work done so far instead of running the task again.
+        assert agent_outcome_policy(NeMoGymResponse.model_validate(body)).value == "verify"
+        # The CLI's diagnostic is not the model's answer.
+        assert "couldn't finish" not in json.dumps(body["output"])
+        assert bool(body["output"]) is earlier_work
+        assert client.post("/v1/agent_sessions/close", json=close_body(session_id)).status_code == 200
+
+
+def test_another_cli_error_after_an_unusable_tool_call_is_not_graded(setup):
+    from nemo_gym.agents import agent_outcome_policy
+    from nemo_gym.core import NeMoGymResponse
+
+    agent, sandbox = setup
+    transcript = [json.loads(line) for line in events(stop_reason="error").splitlines()]
+    transcript[2]["message"].update(
+        errorMessage="Provider returned an incomplete or malformed tool call",
+        content=[],
+        usage={"input": 100, "output": 20},
+    )
+    sandbox.events = "\n".join(json.dumps(event) for event in transcript)
+    sandbox.result["return_code"] = 1
+    sandbox.stdout = json.dumps({"ok": False, "error": {"type": "cli_error", "message": "Reply operation stalled"}})
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        response = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["error"]["message"] == "Reply operation stalled"
+        assert agent_outcome_policy(NeMoGymResponse.model_validate(body)).value == "retry"
+        client.post("/v1/agent_sessions/close", json=close_body(session_id))
+
+
 _REPLY_STALLED = json.dumps({"ok": False, "error": {"type": "cli_error", "message": "Reply operation stalled"}})
 
 
@@ -3373,6 +3431,15 @@ def _repeated_tool_failure(tool: str, reason: str) -> str:
             "unknown",
         ),
         ({"stopReason": "stop", "errorMessage": _repeated_tool_failure("write", "invalid arguments")}, "unknown"),
+        # A reply whose tool call OpenClaw cannot use, rejected before any tool runs.
+        (
+            {"stopReason": "error", "errorMessage": "Provider returned an incomplete or malformed tool call"},
+            "agent_invalid_output",
+        ),
+        (
+            {"stopReason": "error", "errorMessage": "Provider returned an incomplete or malformed tool call."},
+            "unknown",
+        ),
         # A model stream that opened and delivered nothing, as OpenClaw words it for its Chat Completions and
         # Responses transports, with and without the names and the hint that follow.
         (
