@@ -17,9 +17,13 @@ fi
 
 # Keep this list limited to runner and transport failures. Product assertions, dependency
 # conflicts, and other deterministic failures must remain visible rather than being retried.
-readonly retryable_pattern='(server certificate verification failed|x509: certificate signed by unknown authority|SSL certificate problem|Could not resolve host|Temporary failure in name resolution|Connection reset by peer|Connection timed out|TLS handshake timeout|No space left on device|Insufficient runner disk space|The (self-hosted |hosted )?runner lost communication|The runner has received a shutdown signal)'
+readonly retryable_pattern='(server certificate verification failed|x509: certificate signed by unknown authority|SSL certificate problem|Could not resolve host|Temporary failure in name resolution|Connection reset by peer|Connection timed out|Failed to connect to [^ ]+ port [0-9]+|TLS handshake timeout|No space left on device|Insufficient runner disk space|The (self-hosted |hosted )?runner lost communication|The runner has received a shutdown signal)'
 
-if LC_ALL=C grep -Eiq -- "${retryable_pattern}" "${failed_job_log}"; then
+# pytest prints test node IDs and the log records a test captured; either can quote one of these messages.
+readonly pytest_output_pattern='(\.py::[A-Za-z_]|(DEBUG|INFO|WARNING|ERROR|CRITICAL) +[^ ]+:[^ ]+\.py:[0-9]+ )'
+
+if LC_ALL=C grep -Ev -- "${pytest_output_pattern}" "${failed_job_log}" |
+    LC_ALL=C grep -Ei -- "${retryable_pattern}" > /dev/null; then
     echo "Retrying failed jobs after a recognized runner or transport failure."
     exit 0
 fi
