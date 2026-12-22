@@ -169,7 +169,8 @@ _ERROR_STATUS = re.compile(
 )
 # Claude Code 2.1.312's wordings of a request that got no complete response: "Request timed out" alone when its own
 # timeout for the request expired, else after "API Error: " a refused or lost connection, a timeout, a stream that
-# stalled, stopped or sent nothing, a failed name lookup or TLS handshake, or a proxy that refused the tunnel.
+# stalled, stopped, sent nothing, broke off or carried a malformed event, a retry without streaming whose response
+# held no message, a failed name lookup or TLS handshake, or a proxy that refused the tunnel.
 _NO_RESPONSE = re.compile(
     r"^Request timed out$|API Error: (?:Unable to connect to API|Connection (?:lost|closed before the response "
     r"finished|dropped|refused|to the API was lost)|No response from API|Request timed out|Stream idle timeout"
