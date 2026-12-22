@@ -41,7 +41,7 @@ export VLLM_MAMBA_EVICT_ON_DIRECT_DESCENDANT=1
 VLLM_COMMON_ARGS=(
     --trust-remote-code
     --disable-uvicorn-access-log
-    --gpu-memory-utilization 0.95
+    --gpu-memory-utilization 0.85
     --distributed-executor-backend mp
     --data-parallel-backend mp
     --enable-auto-tool-choice
