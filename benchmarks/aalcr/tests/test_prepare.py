@@ -73,6 +73,7 @@ END QUESTION
 """
     assert json.loads(output_fpath.read_text()) == {
         "responses_create_params": {"input": [{"role": "user", "content": prompt}]},
+        "task_id": "28",
         **ROW,
         "input_tokens_band": "80k-100k",
         "aa_lcr_version": module.BENCHMARK_VERSION,
