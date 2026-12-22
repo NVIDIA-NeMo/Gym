@@ -165,24 +165,20 @@ commands: the policy `nvidia/nemotron-3.5-lightning-30b-a3b` and the judge
 
 ## Question-bank training routes
 
-Use `question_bank_training.yaml` for a mixed dataset. Both verifiers compare the last boxed
-answer with the reference and share a model server named `judge_model`.
+For mixed question-bank training, use
+`--config resources_servers/stem_judge/configs/question_bank_training.yaml`
+with the policy connection flags and `--config judge.yaml` from [Running](#running).
+Both verifiers compare the last boxed answer with the reference. The preset already
+routes both to `judge_model`, so omit the `++` override.
 
 | Dataset `task_source` | Agent | How the answer is graded |
 | --- | --- | --- |
 | `question_bank_math` | `math_with_judge_simple_agent` | A supported Math-Verify match earns full credit. Other comparisons go to the judge. |
 | `question_bank_semantic` | `stem_judge_simple_agent` | Send the selected answer directly to the judge, including numeric answers. |
 
-Use the policy connection flags and a separate judge connection as in [Running](#running).
 Point `judge.yaml` at a reasoning-capable backend that supports JSON output and high
 reasoning effort. To reproduce the training request budget with the vLLM model
 server, set `refit_output_budget_to_window: false` in its judge connection.
-
-```bash
-gym env start --config resources_servers/stem_judge/configs/question_bank_training.yaml \
-  --model-type vllm_model --model "$POLICY_MODEL" --model-url "$POLICY_URL" \
-  --model-api-key "$POLICY_API_KEY" --config judge.yaml
-```
 
 The training preset requests temperature 1, high reasoning effort and up to 32,768
 output tokens on both routes. A judge can return correct, incorrect or unresolved.
