@@ -63,7 +63,7 @@ VLLM_COMMON_ARGS=(
     --enable-mamba-shared-prefix-checkpoint
     --prefix-match-unit 128
     --use-replayssm
-    --replayssm-buffer-len 16
+    --replayssm-buffer-len 8
     --quantization online
     --quantization-config '{"moe":"fp8_per_block"}'
     --moe-backend flashinfer_cutlass
@@ -109,7 +109,7 @@ VLLM_PREFILL_ARGS=(
         }
     }'
     --max-num-batched-tokens 4096
-    --max-num-seqs 256
+    --max-num-seqs 64
     --enable-prefill-batching-metrics
 )
 # @bxyu-nvidia: We set "enable_lookup": false for the Mooncake store connector because the prefill worker handles the prefix cache lookup and decode just needs to receive the transferred kv cache.
@@ -148,12 +148,10 @@ VLLM_DECODE_ARGS=(
         "cudagraph_mode": "FULL_DECODE_ONLY",
         "cudagraph_capture_sizes": [
             6, 12, 18, 24, 30, 36, 42, 48,
-            72, 96, 144, 192, 240, 288, 336, 384,
-            480, 576, 672, 768,
-            864, 960, 1056, 1152, 1248, 1344, 1440, 1536
+            72, 96, 144, 192, 240, 288, 336, 384
         ]
     }'
-    --max-cudagraph-capture-size 1536
-    --max-num-batched-tokens 1536
-    --max-num-seqs 256
+    --max-cudagraph-capture-size 384
+    --max-num-batched-tokens 384
+    --max-num-seqs 64
 )
