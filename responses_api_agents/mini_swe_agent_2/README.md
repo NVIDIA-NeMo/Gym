@@ -165,6 +165,7 @@ mini_swe_agent_2:
         type: responses_api_models
         name: policy_model
       concurrency: 64
+      ray_task_num_cpus: 0.25
       env: sandbox
       # Name of the sandbox to use; defined in a separate provider config (see
       # "Sandbox Provider Configuration" below).
@@ -199,6 +200,13 @@ mini_swe_agent_2:
 sandbox block in the merged config, the recommended decoupled form) or an inline
 single-key provider mapping (`{provider_name: {...}}`) when you prefer to keep
 everything in one file.
+
+`ray_task_num_cpus` sets the Ray CPU reservation per rollout task (default
+`0.25`, must be finite and `>= 0`). At the default, Ray caps concurrent rollouts
+at 4 per advertised cluster CPU even when `concurrency` is higher. Lower it
+(for example `0`) when rollouts spend their time waiting on remote sandboxes
+and inference; at startup the agent logs a warning if the Ray cluster's
+advertised CPUs would cap rollouts below `concurrency`.
 
 ### Sandbox Provider Configuration
 

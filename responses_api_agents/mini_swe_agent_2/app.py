@@ -14,6 +14,8 @@
 # limitations under the License.
 import hashlib
 import json
+import logging
+import math
 import os
 import sys
 import threading
@@ -30,7 +32,7 @@ import ray
 import yaml
 from fastapi import Body, FastAPI
 from minisweagent.config import builtin_config_dir, get_config_path
-from pydantic import ConfigDict
+from pydantic import ConfigDict, Field
 
 from nemo_gym.agents import (
     BaseResponsesAPIAgentConfig,
@@ -56,6 +58,8 @@ from nemo_gym.server_runtime import (
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 
 
+logger = logging.getLogger(__name__)
+
 OPENSANDBOX_PROVIDER_NAME = "opensandbox"
 OPENSANDBOX_API_KEY_ENV = "OPENSANDBOX_API_KEY"  # pragma: allowlist secret
 E2B_PROVIDER_NAME = "e2b"
@@ -77,6 +81,15 @@ class MiniSWEAgentConfig(BaseResponsesAPIAgentConfig):
     model_server: ModelServerRef
     env: Literal["sandbox"]
     concurrency: int
+    ray_task_num_cpus: float = Field(
+        default=0.25,
+        ge=0,
+        allow_inf_nan=False,
+        description=(
+            "Ray CPUs reserved per rollout task. The default (0.25) caps concurrent rollouts at 4 per "
+            "advertised Ray CPU; lower it (e.g. 0) when rollouts wait on remote sandboxes and inference."
+        ),
+    )
     # A sandbox name resolved from a separate provider config (e.g. "sandbox"),
     # or an inline single-key provider mapping ({provider_name: {...}}).
     sandbox_provider: Optional[str | dict[str, Any]] = None
@@ -692,6 +705,18 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
 
     def model_post_init(self, __context: Any) -> None:
         self.sem = Semaphore(self.config.concurrency)
+        if self.config.ray_task_num_cpus > 0 and ray.is_initialized():
+            cluster_cpus = float(ray.cluster_resources().get("CPU", 0.0))
+            if cluster_cpus < self.config.concurrency * self.config.ray_task_num_cpus:
+                max_ray_tasks = math.floor(cluster_cpus / self.config.ray_task_num_cpus)
+                logger.warning(
+                    "Ray cluster advertises %g CPU(s), so ray_task_num_cpus=%g caps concurrent rollouts at %d "
+                    "(below concurrency=%d). Lower ray_task_num_cpus (e.g. 0) or increase Ray cluster CPUs.",
+                    cluster_cpus,
+                    self.config.ray_task_num_cpus,
+                    max_ray_tasks,
+                    self.config.concurrency,
+                )
 
     def setup_webserver(self) -> FastAPI:
         app = FastAPI()
@@ -917,11 +942,11 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
                     eval_timeout=eval_timeout,
                     step_limit=step_limit,
                 )
-                runner = runner_ray_remote
+                ray_options: dict[str, Any] = {"num_cpus": self.config.ray_task_num_cpus}
                 runtime_env = _sandbox_runtime_env(resolved_sandbox_provider)
                 if runtime_env.get("env_vars"):
-                    runner = runner.options(runtime_env=runtime_env)
-                future = runner.remote(run_mini_swe_with_sandbox, params)
+                    ray_options["runtime_env"] = runtime_env
+                future = runner_ray_remote.options(**ray_options).remote(run_mini_swe_with_sandbox, params)
                 # Ray ObjectRefs are awaitable: park on the event loop instead
                 # of pinning a thread in asyncio's default executor (capped at
                 # min(32, cpu+4) workers). With the thread-blocking ray.get,
