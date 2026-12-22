@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import psutil
 import pytest
@@ -116,7 +117,8 @@ def test_launch_uses_local_endpoints_and_isolated_workspaces(harness, use_agent_
     if os.environ.get("HARNESS") == harness:
         import importlib
 
-        module = importlib.import_module(f"responses_api_agents.{harness}_agent.app")
+        entrypoint = Path(agent["entrypoint"])
+        module = importlib.import_module(f"responses_api_agents.{harness}_agent.{entrypoint.stem}")
         getattr(module, HARNESSES[harness].agent).model_fields["config"].annotation.model_validate(agent)
 
 
