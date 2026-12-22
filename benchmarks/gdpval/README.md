@@ -405,9 +405,10 @@ calibration decision.
 ## GDPval-AA v2.1
 
 `gdpval/aa_v2_1` (`aa_v2_1/config.yaml`) is GDPVal scored as an Elo against the models of Artificial Analysis's
-[GDPval-AA v2.1 leaderboard](https://artificialanalysis.ai/evaluations/gdpval-aa). Its runs record the taskset
-`gdpval/aa_v2_1`, so they are never mixed with `gdpval`'s rubric scores. It keeps `config.yaml`'s tasks, prompt,
-Stirrup agent and time limit, and sets:
+[GDPval-AA v2.1 leaderboard](https://artificialanalysis.ai/evaluations/gdpval-aa). Its Elo is Gym's estimate
+anchored to that leaderboard's ratings, not Artificial Analysis's own computation: their judge panel and Elo fitting
+have changed over time. Its runs record the taskset `gdpval/aa_v2_1`, so they are never mixed with `gdpval`'s
+rubric scores. It keeps `config.yaml`'s tasks, prompt, Stirrup agent, time limit and judge panel, and sets:
 
 - `reward_mode: comparison` against 17 `reference_models`, each with its leaderboard Elo as the anchor.
 - `strict_comparison_trials: true`: a row counts only when every matchup it asks for returned all
@@ -417,7 +418,7 @@ Stirrup agent and time limit, and sets:
 - Multi-stage Elo: 45 tasks against all references, then all 220 against the 4 closest, with `retry_inprocess` and
   a `partial_completion` policy on both stages (overall floors 0.9 and 0.95, per reference 0.5,
   `tolerate_unresolved: true`).
-- `judge_sampling_seed: 42`, and the default judge panel except that Claude uses `thinking: {type: enabled}`.
+- `judge_sampling_seed: 42`.
 
 The reference deliverables are not in the repository. Set `GDPVAL_REFS_ROOT` to a folder (or
 `s3://` prefix) with one subfolder per reference id in `aa_v2_1/config.yaml`, each laid out as in

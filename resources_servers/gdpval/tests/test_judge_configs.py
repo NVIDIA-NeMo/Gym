@@ -153,21 +153,14 @@ def test_aa_v2_1_changes_only_the_scoring_of_the_gdpval_config(judge_env, monkey
     assert [stage.partial_completion.min_success_fraction for stage in stages.stages] == [0.9, 0.95]
     assert all(stage.partial_completion.tolerate_unresolved for stage in stages.stages)
 
-    # The panel is config.yaml's, except that Claude thinks with `thinking: {type: enabled}`.
     own = config["gdpval_resources_server"]["resources_servers"]["gdpval"]
     canonical = base["gdpval_resources_server"]["resources_servers"]["gdpval"]
-    claude_overrides = {"extra_body": {"thinking": {"type": "enabled"}}}
-    expected_panel = [
-        {**member, "create_params_overrides": claude_overrides} if member["name"] == "claude-opus-4.8" else member
-        for member in canonical["judge_panel"]
-    ]
-    assert own["judge_panel"] == expected_panel
-    # Only the scoring differs from config.yaml: tasks, prompt, agent, sandbox, limits and endpoints carry over.
+    # Only the scoring differs from config.yaml: tasks, prompt, agent, sandbox, limits, the judge panel (Claude
+    # included, with adaptive thinking at high effort) and endpoints carry over.
     assert {key for key in own.keys() | canonical.keys() if own.get(key) != canonical.get(key)} == {
         "reward_mode",
         "strict_comparison_trials",
         "judge_sampling_seed",
-        "judge_panel",
         "reference_models",
     }
     shared = (base.keys() | config.keys()) - {"config_paths", "multistage", "gdpval_resources_server"}
