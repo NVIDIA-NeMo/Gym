@@ -79,9 +79,25 @@ baseline:
 candidate_experiments: 48
 ```
 
-The planner pays for the baseline once and for each candidate's planned passes 48 times. All candidates share the supplied candidate SD forecast and receive the same per-candidate allocation. `candidate_experiments` defaults to one. It counts distinct candidate checkpoints, not repeat observations. One candidate does not require equal baseline and candidate repeat counts.
+The planner pays for the baseline once and for each candidate's planned passes 48 times. All candidates share the supplied candidate SD forecast and receive the same per-candidate allocation. `candidate_experiments` defaults to one. For a single model it counts competing checkpoints. One candidate does not require equal baseline and candidate repeat counts.
 
 `repeat_cost` optionally supplies a positive cost for one complete pass in a cell, using common units across all cells and the same per-pass cost in both arms. It defaults to one, which minimizes new pass count. With measured GPU-hours per pass, the result is projected additional GPU-hours. Candidate experiment count affects cost, not the variance or marginal power of one candidate comparison. Shared-baseline comparisons do not provide a simultaneous all-candidates guarantee.
+
+### Screen checkpoints and confirm the selected one
+
+For two or more candidates, the report shows **Expected true delta used for power** beside **Worst-case expected bias (upward magnitude)**. The delta is the assumed true candidate-minus-baseline difference. The bias estimates how much the selected candidate's screening score exceeds its true score on average if you select the highest measured normalized score. The planner computes this magnitude assuming equal true candidate scores and independent normal measurement errors. Real differences can reduce the bias.
+
+If every candidate truly has the planned delta, the selected candidate's screening delta averages **the planned delta plus the displayed bias**. A shared baseline shifts all screening deltas by the same amount. The bias estimate uses the candidate SD forecast and planned candidate screening repeats in each cell. In a multi-model suite, **Planned checkpoints** counts candidate experiments, and **Screening passes per checkpoint** sums one experiment's passes across all included model × benchmark cells. For a worked example of the winner's curse, see [Select the best checkpoint](/main/evaluation/compare-results#select-the-best-checkpoint).
+
+When screening two or more candidates, set `confirmation` at the top level of the planning YAML to budget fresh repeats for the selected checkpoint.
+
+```yaml
+confirmation: true
+```
+
+Confirmation reuses every screening baseline repeat in each cell, whether collected earlier or during screening. Its power calculation includes the baseline's sampling uncertainty and uses the same margin, target power, and SD forecasts as screening. Only the selected checkpoint needs new repeats. Omitting `confirmation` budgets for screening alone and still reports the expected selection bias for two or more candidates.
+
+Plan to confirm whichever checkpoint wins, regardless of its screening gain. With independent runs, the shared baseline has no influence on which candidate scores highest. If you proceed only when the observed gain clears a threshold, a low baseline score makes confirmation more likely. In that design, budget fresh repeats on both sides with a separate one-candidate plan. Set `candidate_experiments: 1` and `baseline.mode: optimize`, and omit `confirmation` and any per-cell `existing_baseline_repeats`.
 
 ## Prepare one score from several metrics
 
@@ -109,6 +125,8 @@ Every listed model × benchmark entry receives weight `1 / N` in a plan with `N`
 ## Inspect the result
 
 The command writes `repeat_planning_report.md` and `repeat_planning_report.json`. The Markdown report shows benchmark score inputs, equal entry weights, baseline and per-candidate counts, additional work and cost, analytic power, and validation results. JSON retains full precision. Neither report includes worked arithmetic.
+
+In multi-checkpoint plans, the top-level `cells`, `allocation`, and `simulation` describe screening. The `expected_selection_bias_points` field gives the selection bias forecast for that stage. When enabled, `confirmation` contains its own allocation and simulation. The `totals` object combines the passes and cost across stages. Its `candidate_passes_per_experiment` field gives the passes for one screening checkpoint.
 
 The analytic power calculation uses forecast variances, Welch–Satterthwaite degrees of freedom, and a noncentral-t tail. Its numerical implementation shares the uncertainty calculation with NeMo Gym's existing Welch comparison. This prospective power is approximate: the actual future comparison recalculates variances and degrees of freedom from collected scores.
 

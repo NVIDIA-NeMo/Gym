@@ -49,10 +49,11 @@ from packaging.requirements import InvalidRequirement
 from pydantic import JsonValue, model_validator
 
 import nemo_gym
-from nemo_gym.agents.utils.sandbox_python import SandboxPythonRequirementsError, SandboxPythonRuntime
 from nemo_gym.client.server_client import SESSION_ID_KEY
 from nemo_gym.sandbox.api import AsyncSandboxSidecar
+from nemo_gym.sandbox.borrowing import BorrowedSandbox, borrow
 from nemo_gym.sandbox.providers.base import SandboxExecResult
+from nemo_gym.sandbox.python_runtime import SandboxPythonRequirementsError, SandboxPythonRuntime
 from nemo_gym.server_runtime.attempt_sandbox import ResourcesPrepareSandboxRequest, SandboxGroupSpec
 from nemo_gym.server_runtime.base_resources_server import (
     BaseResourcesServerConfig,
@@ -60,7 +61,6 @@ from nemo_gym.server_runtime.base_resources_server import (
     ResourcesSeedSessionRequest,
     SimpleResourcesServer,
 )
-from nemo_gym.server_runtime.sandbox_borrow import BorrowedSandbox, borrow
 from nemo_gym.server_runtime.tool_sidecar import (
     TOOL_SIDECAR_IMPORT_STATE_PATH,
     TOOL_STATE_IMPORTED_HEADER,

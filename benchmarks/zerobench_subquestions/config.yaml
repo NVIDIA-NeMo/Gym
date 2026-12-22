@@ -10,6 +10,7 @@ zerobench_subquestions_benchmark_resources_server:
       datasets:
       - name: zerobench_subquestions
         type: benchmark
+        taskset: zerobench_subquestions
         jsonl_fpath: benchmarks/zerobench_subquestions/data/zerobench_subquestions_benchmark.jsonl
         prepare_script: benchmarks/zerobench_subquestions/prepare.py
         prepare_dependencies:

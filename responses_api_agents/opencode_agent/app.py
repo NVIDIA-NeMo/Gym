@@ -71,6 +71,7 @@ from nemo_gym.agents import (
     check_restored,
     check_sandbox_access_env,
     exec_idempotent,
+    harness_kill_evidence,
     is_harness_termination_failure,
     observe_sandbox_oom,
     resolve_agent_timeout,
@@ -102,6 +103,7 @@ from nemo_gym.core import (
     NeMoGymResponseUsage,
     NgFailureEvent,
     UnsupportedContentError,
+    current_model_call_reasoning_effort,
     split_text_and_media,
 )
 from nemo_gym.models import chat_stream_error_status
@@ -666,6 +668,10 @@ class _ActivationDeadlineExpired(Exception):
     """The immutable activation window elapsed before process launch."""
 
 
+# An event loop with millisecond timers can raise a deadline's timeout about a millisecond before the deadline.
+_DEADLINE_SEEN_EARLY_SECONDS = 0.01
+
+
 def _dump_with_serialized_member(value: dict[str, Any], member: str, serialized: str) -> str:
     return (
         "{"
@@ -1156,6 +1162,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
     config: OpenCodeAgentConfig
     # Sandbox sessions run the CLI inside the task sandbox, which calls the model server from there.
     calls_model_from_sandbox: ClassVar[bool] = True
+    supports_row_reasoning_effort: ClassVar[bool] = True
     # A one-activation session in a sandbox the agent borrows pauses OpenCode in place at a checkpoint and resumes
     # its saved conversation after a crash. Sessions the agent cannot capture restart (``_seed_restarts``).
     checkpoint_mode: ClassVar[str] = "exported"
@@ -1173,6 +1180,11 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
     def _opencode2(self) -> bool:
         """Whether ``opencode_version`` selects OpenCode 2, whose interfaces the ``opencode2`` package covers."""
         return _is_opencode2(self.config.opencode_version)
+
+    def _check_row_reasoning_effort(self, effort: str | None) -> None:
+        super()._check_row_reasoning_effort(effort)
+        if effort is not None and self.config.model_server is None:
+            raise AgentSessionConflictError("OpenCode requires a Gym model_server for per-row reasoning_effort")
 
     async def _ensure_local_runtime(self) -> str | None:
         """Install the local runtime once; for OpenCode 2, return the pinned release binary to run."""
@@ -1259,6 +1271,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                     "limit": {"context": self.config.context_window, "output": self.config.max_output_tokens},
                 },
             )
+            effort = current_model_call_reasoning_effort()
+            if effort and not self._opencode2:
+                model.setdefault("options", {})["reasoningEffort"] = effort
             nemo["models"] = {self.config.model: model}
         if self._model_call_capture_enabled() and not self._opencode2:
             apply_observability_patch(config)
@@ -1405,6 +1420,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                         clock_domain=f"opencode-wall:{uuid4().hex}",
                         agent_instance=f"opencode-agent:{uuid4().hex}",
                         observation_schema_version="2.0",
+                        ended_at_time_limit=timed_out,
                     )
                 except Exception:
                     LOG.exception("failed to read OpenCode session artifact")
@@ -3037,12 +3053,17 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 task_id=state.request.task_id.task_id,
                 rollout_id=state.request.episode_id.capture_key,
             )
-            return self._make_session_response(
+            response = self._make_session_response(
                 state,
                 body,
                 timeout=timeout,
                 outcome=OpenCodeRunOutcome(status="incomplete", error_type="timeout"),
             )
+            # Only the activation's own deadline is the agent's time limit: a step that timed out before it keeps
+            # its cause and states no limit.
+            if monotonic() >= deadline - _DEADLINE_SEEN_EARLY_SECONDS:
+                response = self.report_outcome(response, {"timed_out": True})
+            return response
         except BaseException as error:
             failure = error
             raise
@@ -3578,7 +3599,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 "output": self.config.max_output_tokens,
             }
         # A task's own effort replaces the configured one for this session, as request sampling does.
-        reasoning_effort = self._task_reasoning_effort(body) or self.config.reasoning_effort
+        reasoning_effort = (
+            current_model_call_reasoning_effort() or self._task_reasoning_effort(body) or self.config.reasoning_effort
+        )
         if reasoning_effort:
             model["options"] = {"reasoningEffort": reasoning_effort}
         if state.declares_image_input:
@@ -3908,6 +3931,26 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             error, mcp_failed = mcp_unconfirmed, True
         if context_limit:
             outcome = OpenCodeRunOutcome(status="incomplete")
+        # Nobody stopped the harness, yet a harness process died (a tool command's signal, the OOM killer or a crash).
+        # Blame the agent only on positive evidence: stop signals that its tools sent the supervisor.
+        if failure is None and error:
+            harness_kill = harness_kill_evidence(
+                harness="OpenCode",
+                cleanup=result,
+                cleanup_receipt_missing=state.session.cleanup_receipt_missing,
+                launch_return_code=state.session.launch_return_code,
+            )
+            if harness_kill:
+                label = "agent_killed_harness" if (result or {}).get("foreign_signals") else "harness_killed"
+                error = f"{label}: {harness_kill}; {error}"
+                observations.gaps.append(ObservationGap(code=label, detail=harness_kill))
+        if foreign_signals := (result or {}).get("foreign_signals"):
+            observations.gaps.append(
+                ObservationGap(
+                    code="harness_signals_ignored",
+                    detail=f"stop signals from inside the sandbox, ignored: supervisor {foreign_signals}",
+                )
+            )
         graded_error = None
         # A failure OpenCode reported from the model endpoint is classified below, not graded here.
         if (

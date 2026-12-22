@@ -12,6 +12,7 @@ non_agentic_if_agent:
       skip_verification: true
       datasets:
         - name: non_agentic_if
+          taskset: non_agentic_if
           type: benchmark
           jsonl_fpath: benchmarks/non_agentic_if/data/prepared.jsonl
           prepare_script: benchmarks/non_agentic_if/prepare.py

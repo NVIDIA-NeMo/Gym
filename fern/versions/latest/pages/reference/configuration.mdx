@@ -367,6 +367,25 @@ Checkpointing is off unless the top-level `checkpoint` block sets `enabled: true
 See [Make a Resources Server Checkpointable](/main/environment-tutorials/checkpointable-resources-server) and
 [Make a Harness Checkpointable](/main/agent-server/checkpointable-harness).
 
+### Keys Gym Reads from a Server Block
+
+Gym reads some keys of a server's block itself, whether or not the server's own config class declares them:
+
+- in every block, the keys Gym validates there, such as `entrypoint`, `host` and `port`
+- in the block of a resources server or an agent server, `datasets` and the catalog metadata, such as `description`,
+  `value` and `verified`
+- in the block of an agent server, the bindings `resources_server` and `model_server`
+- in the block of a resources server, the pairing declarations `allowed_agents` and `allowed_model_types`, and
+  `grading_mode`, which an environment manifest mirrors
+
+`nemo_gym.config` exports the key names `allowed_agents` and `allowed_model_types` as `ALLOWED_AGENTS_KEY_NAME` and
+`ALLOWED_MODEL_TYPES_KEY_NAME`.
+
+The config class of a resources server, an agent server or a model server ignores a key that it does not declare,
+unless the class forbids extra keys, so a misspelled setting keeps its default. A class that forbids extra keys
+refuses the keys that Gym reads too, unless it declares them.
+The config class of an environment server forbids extra keys, so its block holds only the fields of that class.
+
 ### Model Server Fields
 
 ```yaml
@@ -506,7 +525,7 @@ Masking follows static config references to their source values, including share
 - **Routes it covers:**
   - Agent servers: `/run`, `/aggregate_metrics`, `/v1/agent_sessions` (with `/close` and `/capabilities`), and `/rollouts/{rollout_id}/stop`.
   - Resources servers: `/seed_session`, `/prepare_sandbox`, `/close_session`, `/verify`, `/aggregate_metrics`, `/reverify_mode`, the task state routes `/task_state` and `/task_state/release` on a server that serves them, and, on a server whose tools run in a tool sidecar, `/tool_sidecar/import_state`.
-  - Environment servers: `/run` and `/aggregate_metrics`.
+  - Environment servers: `/run` and `/aggregate_metrics`, and `/reverify` on `single_agent_turn` and `single_agent_turn_legacy`.
 
   A call without the token gets HTTP 401. Routes that code in a sandbox calls with a credential of its own stay open: tool routes (session cookie), `/mcp` (MCP session token), an Environment Server's tool routes (episode token), model inference, an agent's own routes and health checks. A server adds routes of its own through `run_token_routes()`. A server class whose routes code in a sandbox can reach can require the token in every run with `requires_run_token = True`.
 
@@ -637,7 +656,7 @@ builds:
 | `platform` | `linux/amd64` | Platform asked of the tool, and the one prepare records base and Compose images for, even when nothing is built. Set it to your sandboxes' platform: the server refuses a Compose task whose images were recorded for another. An image that comes out for another platform is refused, and so is an amd64 level above the baseline, such as `linux/amd64/v3`. |
 | `enabled` | `true` | `false` never builds: a task that needs a build runs only on an image an earlier prepare recorded that fits this run. Others are listed in `skipped.json`, and `gym eval run` then stops unless you pass `--skip-unloadable`. |
 | `force` | `false` | Also build the Dockerfile of a task that declares `docker_image`, and run the built image, as Harbor's `--force-build` does. |
-| `storage_root` | `/raid/scratch/<user>/nemo-gym-buildah` when `/raid/scratch` exists, else `nemo-gym-buildah` in the system temp folder | Absolute folder where buildah keeps its layers. Set it to node-local disk with enough room when `/raid/scratch` is missing or not yours to write. The other tools ignore it. |
+| `storage_root` | `/raid/scratch/<user>/nemo-gym-buildah` when `/raid/scratch` exists, else `nemo-gym-buildah` in the system temp folder | Absolute folder where buildah keeps its layers. Set it to node-local disk with enough room when `/raid/scratch` is missing or not yours to write. It applies only when the tool, named or detected, is buildah; podman and docker ignore it. Gym's own `containers.conf` and `registries.conf` go in its `nemo-gym-config` subfolder, so files of yours in the folder are left alone. |
 
 The hash is Harbor's hash of the task's `environment/` folder (of `tests/` for a separate verifier), so identical
 folders share one image. The tool pulls base images and pushes built ones with its own login

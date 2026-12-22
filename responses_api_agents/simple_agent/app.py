@@ -102,6 +102,7 @@ from nemo_gym.core import (
     with_saved_failure_report,
 )
 from nemo_gym.rollouts.health.timeouts import TimeoutEvent
+from nemo_gym.sandbox import borrow
 from nemo_gym.server_runtime import (
     CHECKPOINT_CLOSE_FOLLOWS_HEADER,
     END_ACTIVATION_HEADER,
@@ -120,7 +121,6 @@ from nemo_gym.server_runtime import (
     RestoredAgentSession,
     RolloutIdRequiredError,
     StepType,
-    borrow,
     is_retryable_dependency_status,
     require_rollout,
     seed_resources_session_id,
@@ -448,6 +448,7 @@ class SimpleAgent(SimpleResponsesAPIAgent):
     runs_loop_in_lent_sandbox: ClassVar[bool] = True
     # Harbor uses this declaration to advertise a model server reachable from the lent sandbox.
     calls_model_from_sandbox: ClassVar[bool] = True
+    supports_row_reasoning_effort: ClassVar[bool] = True
     # With checkpointing, each legacy /run's loop reply, by its session key.
     # An entry leaves with its /run, or with a retire.
     _legacy_replies: dict[str, _LegacyLoopReply] = PrivateAttr(default_factory=dict)

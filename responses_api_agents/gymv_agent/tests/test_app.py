@@ -428,6 +428,9 @@ class TestTokenCoveredOutputBoundary:
 
         assert [item.role for item in result.output] == ["assistant"]
         assert all(getattr(item, "content", None) != "Unseen trailing obs" for item in result.output)
+        close = agent.server_client.post.await_args_list[-1].kwargs
+        assert close["url_path"] == "/close"
+        assert close["json"]["horizon_terminated"] is True
 
     async def test_failed_next_model_call_omits_pending_observation(self) -> None:
         import aiohttp
@@ -494,6 +497,7 @@ class TestDoneIfNoBoxedAnswer:
             "/v1/responses",
             "/close",
         ]
+        assert agent.server_client.post.await_args_list[-1].kwargs["json"]["horizon_terminated"] is True
         assert [item.role for item in result.output] == [
             "assistant",
             "user",
