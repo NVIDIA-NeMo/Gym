@@ -15,8 +15,8 @@ prepare_script_args:
   source_dir: ${lvbench_source_dir}
   video_url_dir: ${lvbench_video_url_dir}
 
-# The judge: gpt-6.1-sol at max reasoning effort; override the endpoint, key and model together.
-judge_base_url: ${oc.env:JUDGE_BASE_URL,https://inference-api.nvidia.com/v1}
+# Set JUDGE_BASE_URL to the endpoint for the answer judge.
+judge_base_url: ${oc.env:JUDGE_BASE_URL,null}
 judge_api_key: ${oc.env:JUDGE_API_KEY,${oc.env:INFERENCE_API_KEY,dummy}}
 judge_model_name: ${oc.env:JUDGE_MODEL,openai/openai/gpt-6.1-sol}
 lvbench:

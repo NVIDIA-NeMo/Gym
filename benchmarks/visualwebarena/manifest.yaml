@@ -7,10 +7,31 @@ kind: benchmark
 integration_profile: custom-gym-agent-loop
 domain: agent
 description: VisualWebArena's maintained 908 visually grounded browser tasks on self-hosted sites, using WebAgent and the reference rules, semantic judge and image evaluator.
-modality: multimodal
+modality:
+- text
+- image
 licensing: Apache-2.0
 authors:
   - Jeff Peng
+maintainers:
+- JeffPengCoder
+capabilities:
+- tool_and_computer_use
+- tool_and_computer_use/browser_and_web_tasks
+- tool_and_computer_use/env_feedback_interpretation
+- tool_and_computer_use/multi_step_tool_use
+- multimodal_input_understanding
+- multimodal_input_understanding/scene_understanding
+- multimodal_input_understanding/cross_modal_understanding
+- planning_and_autonomy
+- planning_and_autonomy/long_horizon_execution
+domains:
+- retail_ecommerce
+- general
+primary_metric: mean/reward
+requirements:
+  gpu: false
+  network: allowlist
 reward:
   range: [0.0, 1.0]
   higher_is_better: true
@@ -25,6 +46,10 @@ datasets:
     jsonl_fpath: benchmarks/visualwebarena/data/visualwebarena.jsonl
     prepare_script: benchmarks/visualwebarena/prepare.py
     num_repeats: 1
-canonical_split: test
+canonical_split: full
 prompt_source: agent
+adopted_from:
+  source: https://github.com/jayl940712/webarena_benchmarks
+  ref: 6a2977939b157b0ab9de7799bb089c721f1ac115  # pragma: allowlist secret
+  reconciled: '2026-11-19'
 lifecycle: active

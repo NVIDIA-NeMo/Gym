@@ -45,9 +45,9 @@ vllm serve <model> --allowed-local-media-path <videomme_v1_video_url_dir> \
 
 ## Judge
 
-`judge_base_url`, `judge_api_key` and `judge_model_name` default to gpt-6.1-sol on the inference API at max reasoning
-effort (`JUDGE_BASE_URL`, `JUDGE_API_KEY` or `INFERENCE_API_KEY`, and `JUDGE_MODEL` override them). The judge sees
-the question text, its options and the final answer, never the video or the gold label.
+Set `JUDGE_BASE_URL` to your judge endpoint and `JUDGE_API_KEY` to its key (defaults to `INFERENCE_API_KEY`).
+The default judge is `openai/openai/gpt-6.1-sol` with max reasoning effort. Set `JUDGE_MODEL` to use another model.
+The judge sees the question text, its options and the final answer, never the video or the gold label.
 
 ## Running
 

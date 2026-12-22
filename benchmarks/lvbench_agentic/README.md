@@ -35,9 +35,9 @@ The dataset's terms are CC-BY-NC-SA-4.0 with research-only / non-commercial rest
 
 ## Judge
 
-`judge_base_url`, `judge_api_key` and `judge_model_name` default to gpt-6.1-sol on the inference API at max reasoning
-effort (`JUDGE_BASE_URL`, `JUDGE_API_KEY` or `INFERENCE_API_KEY`, and `JUDGE_MODEL` override them). The judge sees
-the question text, its options and the final answer, never the video or the gold label. Its server listens on
+Set `JUDGE_BASE_URL` to your judge endpoint and `JUDGE_API_KEY` to its key (defaults to `INFERENCE_API_KEY`).
+The default judge is `openai/openai/gpt-6.1-sol` with max reasoning effort. Set `JUDGE_MODEL` to use another model.
+The judge sees the question text, its options and the final answer, never the video or the gold label. Its server listens on
 127.0.0.1, out of the lent sandbox's reach.
 
 ## Running

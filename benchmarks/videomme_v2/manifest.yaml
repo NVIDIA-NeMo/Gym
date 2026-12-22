@@ -6,7 +6,9 @@ integration_profile: custom-gym-verifier
 domain: other
 description: Video-MME v2 single-turn video multiple-choice QA; each row sends the video as a file:// URL for the
   model server to sample frames, a judge model reads the chosen option and the official group rating scores it.
-modality: video
+modality:
+- text
+- video
 licensing: MIT
 authors:
 - Guo Chen

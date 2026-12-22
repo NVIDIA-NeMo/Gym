@@ -277,11 +277,13 @@ def test_native_config_reuses_prompt_agent_and_verifier():
     benchmark = BenchmarkConfig.from_config_path(module.BENCHMARK_DIR / "config.yaml")
     assert benchmark.agent_name == "indic_mbpp_simple_agent"
     manifest = load_manifest(module.BENCHMARK_DIR / "manifest.yaml")
-    assert manifest.canonical_split == "benchmark"
+    assert manifest.canonical_split == "test"
     assert manifest.resources_server == "scicodepile"
     assert manifest.agent_server == "simple_agent"
+    # The manifest's dataset leaves out the license and the taskset, which is the manifest's own name.
+    assert translated["datasets"][0]["taskset"] == manifest.name
     assert manifest.datasets[0].model_dump(exclude_none=True) == {
-        key: value for key, value in translated["datasets"][0].items() if key != "license"
+        key: value for key, value in translated["datasets"][0].items() if key not in ("license", "taskset")
     }
 
 

@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Stock Pi binding using the same prepared questions and document sandbox.
+config_paths:
+- benchmarks/officeqa_pro/config.yaml
+officeqa_pro_opencode_agent: null
+officeqa_pro_pi_agent:
+  responses_api_agents:
+    pi_agent:
+      entrypoint: app.py
+      model_server:
+        type: responses_api_models
+        name: policy_model
+      model: ${policy_model_name}
+      concurrency: 32
+      pi_version: 1.5.2
+      # Containerfile.pi lays the runtime out here: the model_only sandbox cannot download one.
+      sandbox_runtime_dir: /opt/cli/pi-runtime
+      context_window: 262144
+      max_output_tokens: 16384
+      timeout: 7200
+      # The questions carry no images; this sends the model the document pages Pi renders and reads.
+      image_input: true
+officeqa_pro_environment_server:
+  environment_servers:
+    single_agent_turn:
+      agent_server:
+        type: responses_api_agents
+        name: officeqa_pro_pi_agent

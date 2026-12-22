@@ -449,7 +449,7 @@ def test_video_benchmark_manifests_validate_cleanly(
 
 @pytest.mark.parametrize("benchmark_name", ["videomme_v1", "videomme_v2", "lvbench"])
 def test_single_turn_benchmark_configs_resolve_and_validate(tmp_path, monkeypatch, benchmark_name: str) -> None:
-    monkeypatch.delenv("JUDGE_BASE_URL", raising=False)
+    monkeypatch.setenv("JUDGE_BASE_URL", "https://judge.example.com/v1")
     monkeypatch.delenv("JUDGE_API_KEY", raising=False)
     monkeypatch.delenv("INFERENCE_API_KEY", raising=False)
     monkeypatch.delenv("JUDGE_MODEL", raising=False)
@@ -475,7 +475,7 @@ def test_single_turn_benchmark_configs_resolve_and_validate(tmp_path, monkeypatc
     resource.check_answer_judge("llm_extraction_v1")
 
     judge = merged["video_mcqa_answer_judge"]["responses_api_models"]["openai_model"]
-    assert judge["openai_base_url"] == "https://inference-api.nvidia.com/v1"
+    assert judge["openai_base_url"] == "https://judge.example.com/v1"
     assert judge["openai_model"] == "openai/openai/gpt-6.1-sol"
 
     agent_name = f"{benchmark_name}_single_turn"
@@ -496,7 +496,7 @@ def test_single_turn_benchmark_configs_resolve_and_validate(tmp_path, monkeypatc
 
 def test_lvbench_agentic_benchmark_config_resolves_and_validates(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("VIDEO_MCQA_SANDBOX_IMAGE", "registry.example/video-mcqa-sandbox:test")
-    monkeypatch.delenv("JUDGE_BASE_URL", raising=False)
+    monkeypatch.setenv("JUDGE_BASE_URL", "https://judge.example.com/v1")
     monkeypatch.delenv("JUDGE_API_KEY", raising=False)
     monkeypatch.delenv("INFERENCE_API_KEY", raising=False)
     monkeypatch.delenv("JUDGE_MODEL", raising=False)
@@ -525,7 +525,7 @@ def test_lvbench_agentic_benchmark_config_resolves_and_validates(tmp_path, monke
 
     judge = merged["video_mcqa_answer_judge"]["responses_api_models"]["openai_model"]
     assert judge["host"] == "127.0.0.1"
-    assert judge["openai_base_url"] == "https://inference-api.nvidia.com/v1"
+    assert judge["openai_base_url"] == "https://judge.example.com/v1"
     assert judge["openai_model"] == "openai/openai/gpt-6.1-sol"
 
     agent = OpenCodeAgentConfig(

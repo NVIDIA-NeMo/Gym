@@ -18,6 +18,7 @@ frontier_finance_resources_server:
       edgar_search_mode: ${oc.select:edgar_search_mode,live}
       local_edgar_index_path: ${oc.select:local_edgar_index_path,null}
       local_edgar_metadata_path: ${oc.select:local_edgar_metadata_path,null}
+      local_edgar_stage_dir: ${oc.select:local_edgar_stage_dir,null}
       sec_dump_path: ${oc.select:sec_dump_path,null}
       price_history_mode: ${oc.select:price_history_mode,live}
       local_pricing_dir: ${oc.select:local_pricing_dir,null}
@@ -98,6 +99,10 @@ frontier_finance_agent:
       abort_on_tool_error_types: [RetryExhaustedError]
       max_steps: 250
       truncate_on_overflow: true
+      # A vLLM policy shortens a reply the nearly full window has no room for instead of
+      # refusing the call, and its server marks the empty reply to a refused one; both are
+      # overflows too.
+      truncate_on_window_cut: true
       tool_call_timeout: 300
       resources_server:
         type: resources_servers
