@@ -25,6 +25,7 @@ import pytest
 import yaml
 from fastapi.testclient import TestClient
 from omegaconf import OmegaConf
+from ray import cloudpickle
 
 from nemo_gym.client import ServerClient
 from nemo_gym.config import (
@@ -754,6 +755,16 @@ class TestApp:
             ),
         }
         assert "django__django-123" in _run_mini_swe_v2(**string_params)
+
+        # app.py runs as __main__, so Ray pickles the runner by value and the worker
+        # only gets the module globals that cloudpickle finds in its code.
+        cloudpickle.register_pickle_by_value(mini_swe_app_module)
+        try:
+            worker_runner = cloudpickle.loads(cloudpickle.dumps(_run_mini_swe_v2))
+        finally:
+            cloudpickle.unregister_pickle_by_value(mini_swe_app_module)
+        assert "Any" not in worker_runner.__globals__
+        assert worker_runner(**golden_params)["django__django-123"]["exit_status"] == "Gold Patch Applied"
 
         with pytest.raises(ValueError, match="instance_dict"):
             _run_mini_swe_v2(**(params | {"instance_dict": None}))
