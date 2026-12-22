@@ -32,6 +32,7 @@ videomme_v2_single_turn:
       datasets:
       - name: videomme_v2
         type: benchmark
+        taskset: videomme_v2
         jsonl_fpath: benchmarks/videomme_v2/data/videomme_v2_benchmark.jsonl
         prepare_script: benchmarks/videomme_v2/prepare.py
         num_repeats: 1

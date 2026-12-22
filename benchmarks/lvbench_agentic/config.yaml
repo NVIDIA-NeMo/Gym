@@ -37,6 +37,7 @@ lvbench_agentic_opencode:
       datasets:
       - name: lvbench_agentic
         type: benchmark
+        taskset: lvbench_agentic
         jsonl_fpath: benchmarks/lvbench_agentic/data/lvbench_agentic_benchmark.jsonl
         prepare_script: benchmarks/lvbench_agentic/prepare.py
         num_repeats: 1

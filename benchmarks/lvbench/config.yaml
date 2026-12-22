@@ -32,6 +32,7 @@ lvbench_single_turn:
       datasets:
       - name: lvbench
         type: benchmark
+        taskset: lvbench
         jsonl_fpath: benchmarks/lvbench/data/lvbench_benchmark.jsonl
         prepare_script: benchmarks/lvbench/prepare.py
         num_repeats: 1
