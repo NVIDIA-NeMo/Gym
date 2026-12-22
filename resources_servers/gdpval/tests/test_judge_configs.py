@@ -4,11 +4,16 @@
 
 import logging
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 from omegaconf import OmegaConf
 
-from resources_servers.gdpval.app import GDPValResourcesServerConfig, JudgePanelMember
+from nemo_gym.client import ServerClient
+from resources_servers.gdpval.app import GDPValResourcesServer, GDPValResourcesServerConfig, JudgePanelMember
+from resources_servers.gdpval.multistage_orchestrator import parse_multistage_config
+from resources_servers.gdpval.tests.test_app import _verify_request
 from responses_api_models.openai_model.app import SimpleModelServerConfig
 
 
@@ -19,6 +24,7 @@ KIMI_SERVING = REPO / "responses_api_models/local_vllm_model/configs/moonshotai/
 MINIMAX_OVERLAY = REPO / "resources_servers/gdpval/configs/gdpval_minimax_selfhosted_judge.yaml"
 MULTISTAGE_OVERLAY = REPO / "resources_servers/gdpval/configs/gdpval_minimax_multistage_judge.yaml"
 STANDALONE = REPO / "resources_servers/gdpval/configs/gdpval.yaml"
+AA_V2_1 = REPO / "benchmarks/gdpval/aa_v2_1/config.yaml"
 
 
 def _resolved(*paths: Path) -> dict:
@@ -125,6 +131,97 @@ def test_multistage_overlay_switches_to_comparison_against_the_anchored_referenc
         assert reference.elo > 0
     proxy = config[gdpval.judge_model_server.name]["responses_api_models"]["openai_model"]
     assert proxy["openai_base_url"] == "http://judge.invalid:5000/v1"
+
+
+def test_aa_v2_1_changes_only_the_scoring_of_the_gdpval_config(judge_env, monkeypatch):
+    monkeypatch.setenv("GDPVAL_REFS_ROOT", "/refs")
+    base = _resolved(BENCHMARK)
+    config = _resolved(BENCHMARK, AA_V2_1)
+    gdpval = _gdpval_config(config)
+
+    assert gdpval.reward_mode == "comparison"
+    assert gdpval.num_comparison_trials == 4
+    assert gdpval.strict_comparison_trials is True
+    assert gdpval.judge_sampling_seed == 42
+    assert len(gdpval.reference_models) == 17
+    for name, reference in gdpval.reference_models.items():
+        assert reference.deliverables_dir == f"/refs/{name}"
+    stages = parse_multistage_config(config["multistage"])
+    assert stages.retry_inprocess is True
+    assert [(stage.num_tasks, stage.num_models) for stage in stages.stages] == [(45, None), (220, 4)]
+    # Coverage stays a matter of rows: a stage still accepts a run that left some rows out.
+    assert [stage.partial_completion.min_success_fraction for stage in stages.stages] == [0.9, 0.95]
+    assert all(stage.partial_completion.tolerate_unresolved for stage in stages.stages)
+
+    # The panel is config.yaml's, except that Claude thinks with `thinking: {type: enabled}`.
+    own = config["gdpval_resources_server"]["resources_servers"]["gdpval"]
+    canonical = base["gdpval_resources_server"]["resources_servers"]["gdpval"]
+    claude_overrides = {"extra_body": {"thinking": {"type": "enabled"}}}
+    expected_panel = [
+        {**member, "create_params_overrides": claude_overrides} if member["name"] == "claude-opus-4.8" else member
+        for member in canonical["judge_panel"]
+    ]
+    assert own["judge_panel"] == expected_panel
+    # Only the scoring differs from config.yaml: tasks, prompt, agent, sandbox, limits and endpoints carry over.
+    assert {key for key in own.keys() | canonical.keys() if own.get(key) != canonical.get(key)} == {
+        "reward_mode",
+        "strict_comparison_trials",
+        "judge_sampling_seed",
+        "judge_panel",
+        "reference_models",
+    }
+    shared = (base.keys() | config.keys()) - {"config_paths", "multistage", "gdpval_resources_server"}
+    assert {key for key in shared if config.get(key) != base.get(key)} == {"gdpval_stirrup_agent"}
+    agent = config["gdpval_stirrup_agent"]["responses_api_agents"]["stirrup_agent"]
+    canonical_agent = base["gdpval_stirrup_agent"]["responses_api_agents"]["stirrup_agent"]
+    (dataset,) = agent.pop("datasets")
+    (canonical_dataset,) = canonical_agent.pop("datasets")
+    assert agent == canonical_agent
+    # Its runs record this entry's taskset, never `gdpval`.
+    assert dataset == {**canonical_dataset, "taskset": "gdpval/aa_v2_1"}
+
+
+@pytest.mark.asyncio
+async def test_aa_v2_1_fails_a_comparison_with_fewer_valid_votes_than_its_trials(judge_env, monkeypatch, tmp_path):
+    references = tmp_path / "refs"
+    monkeypatch.setenv("GDPVAL_REFS_ROOT", str(references))
+    gdpval = _gdpval_config(_resolved(BENCHMARK, AA_V2_1))
+    submission = tmp_path / "eval" / "task_task-1" / "repeat_0"
+    for directory in (submission, references / "gpt55_high" / "task_task-1" / "repeat_0"):
+        directory.mkdir(parents=True)
+        (directory / "finish_params.json").write_text("{}")
+    # The four trials of the one matchup a multi-stage row asks for: one valid vote, for the eval model, and three
+    # verdicts the judges did not return in a usable form.
+    one_valid_vote = {
+        "winner": "[[B]]",
+        "win_count_a": 0,
+        "win_count_b": 1,
+        "tie_count": 0,
+        "task_count": 1,
+        "invalid_count": 3,
+    }
+
+    async def verify(config: GDPValResourcesServerConfig):
+        with (
+            # The host has LibreOffice, as the entry's Office rendering requires; these deliverables hold no Office file.
+            patch("resources_servers.gdpval.setup_libreoffice.ensure_libreoffice", return_value=True),
+            patch("resources_servers.gdpval.comparison.run_trials", return_value=one_valid_vote),
+            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+            patch("resources_servers.gdpval.comparison.build_file_section", return_value=[]),
+            patch("openai.OpenAI", return_value=MagicMock()),
+        ):
+            server = GDPValResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+            return await server.verify(
+                SimpleNamespace(session={}),
+                _verify_request(deliverables_dir=str(submission), reference_ids=["gpt55_high"]),
+            )
+
+    with pytest.raises(RuntimeError, match="strict comparison trial contract failed .* judged=1/4 invalid=3"):
+        await verify(gdpval)
+    # Without strict_comparison_trials, the same row is reported as a won comparison and enters the Elo fit on one
+    # vote of the four.
+    lenient = await verify(gdpval.model_copy(update={"strict_comparison_trials": False}))
+    assert (lenient.reward, lenient.judge_response["total_judged"]) == (1.0, 1)
 
 
 @pytest.mark.parametrize("legacy", [True, False])
