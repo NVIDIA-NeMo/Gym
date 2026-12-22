@@ -193,11 +193,17 @@ Keep Harbor package names in `org/name` form.
 use `[task].name` from `task.toml`. For example, the task in `fix-git/` has ID `terminal-bench/fix-git`.
 Each name must be unique within the taskset. If `task.toml` has no `[task]` table, the folder name is the ID.
 
-When converting, keep the previous ID as the folder name or template row's `task_id` where possible.
-For a task you author, use that same value after the slash in `org/name`. Keep upstream names intact.
-If the previous ID cannot be a folder name, explain why in the README and map the folder to the previous
-ID in `taskset.yaml`, for example `original_task_ids: {hello: "suite/hello"}`. Use the index to match
-previous IDs to the new results when comparing scores.
+**Preserve IDs during conversion.** Keep upstream Harbor names and use the previous ID as the folder
+name when possible. For [parameterized tasks](/main/data/task-folders/task-folder-patterns#parameterized-tasks),
+each `tasks.jsonl` row names one folder, so its `task_id` cannot contain `/`. To preserve `BigCodeBench/19`,
+set `name = "BigCodeBench/template"` under `[task]` in the template's `task.toml` and use `"task_id": "19"`
+in the row. NeMo Gym creates `19/` and sets the task name to `BigCodeBench/19`.
+
+If the previous ID cannot be a folder name, record the mapping in `taskset.yaml`, for example
+`original_task_ids: {"19": "BigCodeBench/19"}`. The index records `original_task_id` so you can match
+results across the conversion. Choose stable, unique folder names and document the rule in the README.
+Check for collisions before writing files. For example, replacing punctuation with `-` would map both
+`quiz:19` and `quiz/19` to `quiz-19`.
 
 For a dataset without a previous manifest, start from
 [Terminal-Bench 2.1](https://github.com/NVIDIA-NeMo/Gym/blob/main/environments/harbor/terminal_bench_2_1/taskset.yaml).
@@ -213,7 +219,13 @@ Pin a Harbor source in `dataset.toml` with a version or digest. For generated ta
 or SHA-256 in `source_revision` and the exact preparation command and dependencies in the README. Keep the
 entry usable from a fresh checkout.
 
-After pulling or generating **all** tasks, [generate and verify the index](/main/reference/task-folder-storage#taskset-versions).
+**Index the files you distribute.** If you distribute a template for NeMo Gym, index its directory.
+For standalone Harbor tasks, [export the template](/main/data/task-folders/harbor-tasks#publish-as-harbor-tasks)
+first. `gym dataset publish --harbor` writes local task folders and can rewrite verifier files, changing
+their checksums. Put `taskset.yaml` beside the exported folders and index that directory. If the checksums
+change after you publish a version, bump the taskset version.
+
+After preparing **all** tasks, [generate and verify the index](/main/reference/task-folder-storage#taskset-versions).
 Commit it beside `taskset.yaml` in the same pull request. Include the `--check` result for external tasks
 so reviewers know the files match. Compare scores on the same tasks before and after conversion, including
 an incorrect answer. Attach the comparison to the pull request and run the validation and smoke checks above.
