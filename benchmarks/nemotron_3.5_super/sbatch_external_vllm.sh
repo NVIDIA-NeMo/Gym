@@ -293,6 +293,8 @@ python3 - "$VLLM_MODE" "$VLLM_PD_DEPLOYMENT_MODE" "$VLLM_AGGREGATED_MULTINODE" \
 import json
 import sys
 
+# TODO: Remove this diagnostic after identifying the whitespace argument in inference metrics startup.
+print(f"[inference_metrics] argv={sys.argv!r}", file=sys.stderr, flush=True)
 mode, deployment, multinode = sys.argv[1:4]
 prefill_nodes, prefill_engines, decode_engines = map(int, sys.argv[4:7])
 mooncake, disk_offload, inventory_interval = map(int, sys.argv[7:10])
