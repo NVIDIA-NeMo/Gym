@@ -346,3 +346,18 @@ def test_an_extra_closing_brace_in_a_corrupt_last_row_is_ignored_like_any_incomp
     for swap in (WHOLE, PRUNED):
         collected = _collect(tmp_path, script=_script(swap))
         assert [row["_ng_task_index"] for row in collected["results"]] == [0]
+
+
+@pytest.mark.parametrize("chunk", [7, 4 << 20])
+def test_numeric_arrays_keep_nested_fields_and_reject_invalid_numbers(tmp_path: Path, chunk: int) -> None:
+    numbers = b"0, 1, 20000, -1.02e+03," * 300
+    trajectory = _trajectory("task", b"x" * 1500).replace(
+        b'"model_calls":', b'"payload":[' + numbers + b'[1,2],{"text":"3,4"}],"model_calls":'
+    )
+    _write_rows(tmp_path, [trajectory])
+    script = _script(PRUNED, ("CHUNK = 4 << 20", f"CHUNK = {chunk}"))
+    assert _collect(tmp_path, script=script) == _collect(tmp_path, script=_script(WHOLE))
+    invalid = tmp_path / "invalid"
+    _write_rows(invalid, [trajectory.replace(b"20000", b"2e+", 1)])
+    assert _run(invalid, script=script).returncode != 0
+    assert _run(invalid, script=_script(WHOLE)).returncode != 0
