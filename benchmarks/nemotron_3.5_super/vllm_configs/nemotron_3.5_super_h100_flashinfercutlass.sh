@@ -41,7 +41,7 @@ export VLLM_MAMBA_EVICT_ON_DIRECT_DESCENDANT=1
 VLLM_COMMON_ARGS=(
     --trust-remote-code
     --disable-uvicorn-access-log
-    --gpu-memory-utilization 0.85
+    --gpu-memory-utilization 0.95
     --distributed-executor-backend mp
     --data-parallel-backend mp
     --enable-auto-tool-choice
@@ -108,7 +108,7 @@ VLLM_PREFILL_ARGS=(
             ]
         }
     }'
-    --max-num-batched-tokens 8192
+    --max-num-batched-tokens 4096
     --max-num-seqs 256
     --enable-prefill-batching-metrics
 )
