@@ -465,7 +465,8 @@ async def test_close_during_a_running_turn_stops_the_harness_before_disconnectin
                 return response_stub(), HarnessOutcome(reason="cancelled"), extra
             raise AssertionError("the turn was not cancelled")
 
-    async def disconnect():
+    async def disconnect(*, timeout_s=None):
+        assert timeout_s is not None and timeout_s > 0
         events.append("disconnect")
 
     monkeypatch.setattr(module, "MiniSWEHarness", BlockedHarness)
@@ -509,7 +510,8 @@ async def test_close_does_not_wait_forever_for_a_harness_that_ignores_cancellati
                 return response_stub(), HarnessOutcome(reason="cancelled"), {}
             raise AssertionError("the turn was not cancelled")
 
-    async def disconnect():
+    async def disconnect(*, timeout_s=None):
+        assert timeout_s is not None and timeout_s > 0
         events.append("disconnect")
 
     monkeypatch.setattr(module, "MiniSWEHarness", StubbornHarness)
