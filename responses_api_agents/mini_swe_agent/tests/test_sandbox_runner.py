@@ -362,7 +362,7 @@ def test_collection_keeps_canonical_tokens_and_the_native_reply() -> None:
         "prompt_token_ids": [123] * 100_000,
         "generation_token_ids": [456],
         "generation_log_probs": [-0.5],
-        "routed_experts": [[1, 2]],
+        "routed_experts": [[[1, 2]]],
     }
     fields = {**tokens, "reasoning": "inspect files"}
     reply = {"role": "assistant", "provider_specific_fields": fields}
@@ -387,7 +387,12 @@ def test_collection_keeps_canonical_tokens_and_the_native_reply() -> None:
     collected = [sandbox_runner._collection_message(m, TOKEN_METADATA_FIELDS) for m in native["messages"]]
     assert "raw_output" not in collected[3]["extra"]
     assert len(native["messages"][3]["extra"]["raw_output"]) == 100_000
-    assert project({**native, "messages": collected}, []) == expected
+    actual = project({**native, "messages": collected}, [])
+    for projection in (expected, actual):
+        assert not projection.invalid_response
+        assert len(projection.responses) == 3
+        assert len(projection.tools) == 2
+    assert actual == expected
     assert collected[2]["output"][0]["prompt_token_ids"] == [123] * 100_000
 
 
