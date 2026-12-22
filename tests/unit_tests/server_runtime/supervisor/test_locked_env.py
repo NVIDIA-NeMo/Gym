@@ -202,7 +202,20 @@ def test_sync_failure_never_runs_parent_check_or_unlocked_fallback(tmp_path: Pat
     monkeypatch.setattr(_locked_env.subprocess, "run", run)
     with pytest.raises(_locked_env.subprocess.CalledProcessError):
         _locked_env.sync_environment(tmp_path, tmp_path / ".venv", "3.13", [], [])
-    assert run.call_count == 1
+    assert [call.args[0][:2] for call in run.call_args_list] == [["uv", "sync"], ["uv", "sync"]]
+
+
+def test_sync_retries_a_failed_locked_sync_once(tmp_path: Path, monkeypatch, capsys) -> None:
+    (tmp_path / "pyproject.toml").write_text('[project]\nname="sample"\nversion="0"\n')
+    (tmp_path / "uv.lock").touch()
+    run = Mock(side_effect=[_locked_env.subprocess.CalledProcessError(2, ["uv", "sync"]), Mock(), Mock()])
+    monkeypatch.setattr(_locked_env.subprocess, "run", run)
+    _locked_env.sync_environment(tmp_path, tmp_path / ".venv", "3.13", [], [])
+    first, second, check = run.call_args_list
+    assert first.args[0] == second.args[0]
+    assert first.args[0][:3] == ["uv", "sync", "--locked"]
+    assert check.args[0][-1] == "--check"
+    assert "retrying once" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("relative", ["resources_servers/sample", "benchmarks/indic/sample"])
@@ -314,7 +327,7 @@ def test_main_preserves_command_failure_without_prescribing_a_lock_update(tmp_pa
         ["locked-env", "--project", str(project), "--venv", str(venv), "--python", "3.13"],
     )
     error = _locked_env.subprocess.CalledProcessError(1, ["uv", "sync", "--locked"])
-    run = Mock(side_effect=[error] if failed_stage == "sync" else [Mock(), error])
+    run = Mock(side_effect=[error, error] if failed_stage == "sync" else [Mock(), error])
     monkeypatch.setattr(_locked_env.subprocess, "run", run)
 
     with pytest.raises(SystemExit) as result:
@@ -326,7 +339,7 @@ def test_main_preserves_command_failure_without_prescribing_a_lock_update(tmp_pa
     assert "dependency access, cache, build, or lock errors" in diagnostic
     assert "only an inherited parent mismatch permits compatibility resolution" in diagnostic
     assert "Update and commit" not in diagnostic
-    assert run.call_count == (1 if failed_stage == "sync" else 2)
+    assert run.call_count == 2
     assert (project / "uv.lock").read_text() == "unchanged lock"
 
 

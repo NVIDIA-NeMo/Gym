@@ -316,7 +316,12 @@ def sync_environment(
     if any(env.get(key) for key in INDEX_VARIABLES):
         _sync_from_mirror(command, project, venv, env)
     else:
-        subprocess.run(command, env=env, check=True)
+        try:
+            subprocess.run(command, env=env, check=True)
+        except subprocess.CalledProcessError:
+            # Servers set up in parallel share one uv cache, and uv can lose a cache write to another setup.
+            print("Locked sync failed; retrying once.", file=sys.stderr)
+            subprocess.run(command, env=env, check=True)
     try:
         subprocess.run(check, check=True)
     except subprocess.CalledProcessError as error:
