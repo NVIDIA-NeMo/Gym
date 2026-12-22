@@ -27,6 +27,7 @@ videoindex_single_turn:
       datasets:
       - name: videoindex_v1_1
         type: benchmark
+        taskset: videoindex_v1_1
         jsonl_fpath: benchmarks/videoindex_v1_1/data/videoindex_v1_1_benchmark.jsonl
         prepare_script: benchmarks/videoindex_v1_1/prepare.py
         num_repeats: 1

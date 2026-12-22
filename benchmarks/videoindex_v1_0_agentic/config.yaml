@@ -26,6 +26,7 @@ videoindex_agentic_opencode:
       datasets:
       - name: videoindex_v1_0_agentic
         type: benchmark
+        taskset: videoindex_v1_0_agentic
         jsonl_fpath: benchmarks/videoindex_v1_0_agentic/data/videoindex_v1_0_agentic_benchmark.jsonl
         prepare_script: benchmarks/videoindex_v1_0_agentic/prepare.py
         num_repeats: 1
