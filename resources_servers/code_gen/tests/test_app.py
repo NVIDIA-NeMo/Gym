@@ -614,6 +614,10 @@ class TestSandboxVerify:
         "tests, reason",
         [
             (["assert False", "assert answer =="], "does not parse"),
+            (["from math import fabs as abs", "assert abs(f() - 3) < 0.01"], "abs"),
+            (["from math import sqrt as float", "assert f() == float(9)"], "float"),
+            (["import math", "𝒊𝒇 = math.isclose"], "does not parse"),
+            (["assert True", "import math as 𝒊𝒇"], "does not parse"),
             # The expected value is not a constant the server can keep.
             (["assert answer == 42", "assert answer == expected"], "a comparison needs"),
             (["assert answer == 42", "for i in range(3):\n    assert answer == 42"], "only asserts"),

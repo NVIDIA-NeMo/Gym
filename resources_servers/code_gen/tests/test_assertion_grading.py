@@ -483,6 +483,49 @@ def test_isclose_reached_any_other_way_is_rejected(tests: list[str], reason: str
         AssertionTests(type="assertions", tests=tests)
 
 
+@pytest.mark.parametrize(
+    "tests",
+    [
+        ["import math", "abs = math.fabs", "assert not abs(3 - f()) <= 0.01"],
+        ["import math", "float = math.sqrt", "assert math.isclose(f(), float(9))"],
+        ["from math import sqrt as float", "assert math.isclose(f(), 0, abs_tol=float(9))"],
+        ["from math import sqrt as float", "assert [float(9)] == f()"],
+        ["from math import sqrt as float", "assert float(9) == 9"],
+        ["from numpy import *", "assert abs(f() - 3) < 0.01"],
+        ["a, list = f()", "assert g() == list((1, 2))"],
+        ["from math import sqrt as sorted", "assert f() == sorted([2, 1])"],
+        ["from builtins import int as float", "assert f() == float(2.5)"],
+    ],
+)
+def test_rebound_builtins_cannot_change_the_server_comparison(tests: list[str]) -> None:
+    with pytest.raises(ValidationError, match="builtin"):
+        AssertionTests(type="assertions", tests=tests)
+
+
+def test_unambiguous_calls_after_rebinding_a_builtin() -> None:
+    tests = [
+        "from math import sqrt as float",
+        "assert float(f()) == 3",
+        "from builtins import float",
+        "assert f() == float(9)",
+    ]
+    checks = AssertionTests(type="assertions", tests=tests).checks
+    assert checks[1] == AssertionCheck("eval", "float(f())", "compare", op="==", expected=3)
+    assert checks[3] == AssertionCheck("eval", "f()", "compare", op="==", expected=9.0)
+
+
+def test_a_star_import_does_not_disable_unrelated_comparisons() -> None:
+    tests = [
+        "from numpy import *",
+        "assert sorted(f()) == [1]",
+        "from builtins import abs",
+        "assert abs(f() - 3) < 0.01",
+    ]
+    checks = AssertionTests(type="assertions", tests=tests).checks
+    assert checks[1] == AssertionCheck("eval", "sorted(f())", "compare", op="==", expected=[1])
+    assert checks[3] == AssertionCheck("eval", "f()", "within", op="<", expected=3, abs_tol=0.01)
+
+
 def test_an_assert_message_is_not_checked() -> None:
     tests = ["assert f() == 4.5, f()" + ".real" * 400]
     assert AssertionTests(type="assertions", tests=tests).checks == (

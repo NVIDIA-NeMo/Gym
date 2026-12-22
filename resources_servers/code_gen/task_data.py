@@ -74,6 +74,7 @@ _MATH_FUNCTIONS = frozenset(name for name in _MATH_NAMES if callable(getattr(mat
 _TOO_DEEP = "it is nested too deeply for the server to split"
 # Builtins an expected value may be built with, from constant arguments.
 _CONSTRUCTORS = {"set": set, "frozenset": frozenset, "tuple": tuple, "list": list, "sorted": sorted, "float": float}
+_SERVER_BUILTINS = frozenset(_CONSTRUCTORS) | {"abs"}
 _COMPARISONS = {
     ast.Eq: "==",
     ast.NotEq: "!=",
@@ -108,49 +109,58 @@ def _is_number(value: object) -> bool:
     return type(value) in (int, float, complex)
 
 
-def _constant(node: ast.AST) -> Any:
+def _check_builtin(name: str, shadowed: frozenset[str]) -> None:
+    if name in shadowed:
+        raise InvalidAssertionTests(f"the tests may have replaced the builtin `{name}` needed for this comparison")
+
+
+def _constant(node: ast.AST, shadowed: frozenset[str]) -> Any:
     """The value of *node* if the server can build it without running task or candidate code: a literal, a number
     with ``+`` or ``-``, ``not``, a comparison of constants, or one of ``_CONSTRUCTORS`` applied to constants."""
     if isinstance(node, ast.Constant):
         return node.value
     if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
-        items = [_constant(item) for item in node.elts]
+        items = [_constant(item, shadowed) for item in node.elts]
         return {ast.List: list, ast.Tuple: tuple, ast.Set: set}[type(node)](items)
     if isinstance(node, ast.Dict) and None not in node.keys:
-        return {_constant(key): _constant(value) for key, value in zip(node.keys, node.values)}
+        return {_constant(key, shadowed): _constant(value, shadowed) for key, value in zip(node.keys, node.values)}
     if isinstance(node, ast.UnaryOp):
-        operand = _constant(node.operand)
+        operand = _constant(node.operand, shadowed)
         if isinstance(node.op, ast.Not):
             return not operand
         if isinstance(node.op, (ast.USub, ast.UAdd)) and _is_number(operand):
             return -operand if isinstance(node.op, ast.USub) else +operand
     if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub)):
-        left, right = _constant(node.left), _constant(node.right)
+        left, right = _constant(node.left, shadowed), _constant(node.right, shadowed)
         if _is_number(left) and _is_number(right):
             return left + right if isinstance(node.op, ast.Add) else left - right
     if isinstance(node, ast.Compare) and all(type(op) in _COMPARISONS for op in node.ops):
-        values = [_constant(node.left), *map(_constant, node.comparators)]
+        values = [_constant(item, shadowed) for item in (node.left, *node.comparators)]
         return all(
             COMPARISON_OPERATORS[_COMPARISONS[type(op)]](left, right)
             for op, left, right in zip(node.ops, values, values[1:])
         )
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _CONSTRUCTORS:
         if not node.keywords:
-            return _CONSTRUCTORS[node.func.id](*map(_constant, node.args))
+            # Resolve arguments first. A call such as sorted(f()) runs in the sandbox with its own bindings.
+            args = [_constant(arg, shadowed) for arg in node.args]
+            _check_builtin(node.func.id, shadowed)
+            return _CONSTRUCTORS[node.func.id](*args)
     raise _NotConstant
 
 
 def _is_constant(node: ast.AST) -> bool:
     try:
-        _constant(node)
+        # Only checks the shape of an argument. The sandbox resolves its names when it runs the call.
+        _constant(node, frozenset())
     except _NotConstant:
         return False
     return True
 
 
-def _constant_or_none(node: ast.AST) -> Any:
+def _constant_or_none(node: ast.AST, shadowed: frozenset[str]) -> Any:
     try:
-        return _constant(node)
+        return _constant(node, shadowed)
     except _NotConstant:
         return None
 
@@ -183,21 +193,26 @@ def _evaluate(node: ast.expr, judge: str, **fields: Any) -> AssertionCheck:
     return AssertionCheck(step="eval", source=ast.unparse(node), judge=judge, **fields)
 
 
-def _one_constant(first: ast.expr, second: ast.expr) -> tuple[ast.expr, Any, bool] | None:
+def _one_constant(first: ast.expr, second: ast.expr, shadowed: frozenset[str]) -> tuple[ast.expr, Any, bool] | None:
     """``(candidate side, expected value, whether the expected value came first)`` when one side is constant."""
-    if _is_candidate(first) and _is_constant(second):
-        return first, _constant(second), False
-    if _is_constant(first) and _is_candidate(second):
-        return second, _constant(first), True
+    for candidate, expected, expected_first in ((first, second, False), (second, first, True)):
+        if _is_candidate(candidate):
+            try:
+                return candidate, _constant(expected, shadowed), expected_first
+            except _NotConstant:
+                continue
     return None
 
 
-def _split_condition(test: ast.expr, isclose_names: frozenset[str]) -> AssertionCheck:
-    if _is_constant(test):
-        return AssertionCheck(step="none", source="", judge="constant", expected=bool(_constant(test)))
+def _split_condition(test: ast.expr, names: "MathNames") -> AssertionCheck:
+    shadowed = names.shadowed_builtins
+    try:
+        return AssertionCheck(step="none", source="", judge="constant", expected=bool(_constant(test, shadowed)))
+    except _NotConstant:
+        pass
     if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
         # The condition is split as it would be on its own, so its expected value stays here too.
-        inner = _split_condition(test.operand, isclose_names)
+        inner = _split_condition(test.operand, names)
         if inner.judge == "truthy" and not inner.negated:
             return dataclasses.replace(inner, judge="falsy")
         return dataclasses.replace(inner, negated=not inner.negated)
@@ -212,11 +227,12 @@ def _split_condition(test: ast.expr, isclose_names: frozenset[str]) -> Assertion
             and not left.keywords
             and isinstance(left.args[0], ast.BinOp)
             and isinstance(left.args[0].op, ast.Sub)
-            and _is_number(_constant_or_none(right))
+            and _is_number(_constant_or_none(right, shadowed))
         ):
-            sides = _one_constant(left.args[0].left, left.args[0].right)
+            _check_builtin("abs", shadowed)
+            sides = _one_constant(left.args[0].left, left.args[0].right, shadowed)
             if sides is not None:
-                return _evaluate(sides[0], "within", op=op, expected=sides[1], abs_tol=_constant(right))
+                return _evaluate(sides[0], "within", op=op, expected=sides[1], abs_tol=_constant(right, shadowed))
         if op in ("is", "is not"):
             for candidate, constant, expected_first in ((left, right, False), (right, left, True)):
                 # By identity: 1 and 0 equal True and False, but are not them.
@@ -230,15 +246,15 @@ def _split_condition(test: ast.expr, isclose_names: frozenset[str]) -> Assertion
             raise InvalidAssertionTests(
                 "`is` and `is not` must compare the candidate's value with True, False or None"
             )
-        sides = _one_constant(left, right)
+        sides = _one_constant(left, right, shadowed)
         if sides is not None:
             return _evaluate(sides[0], "compare", op=op, expected=sides[1], expected_first=sides[2])
         raise InvalidAssertionTests(
             "a comparison needs the candidate's expression on one side and a constant expected value on the other"
         )
-    if isinstance(test, ast.Call) and _is_isclose(test.func, isclose_names):
-        tolerances = {keyword.arg: _constant_or_none(keyword.value) for keyword in test.keywords}
-        sides = _one_constant(*test.args) if len(test.args) == 2 else None
+    if isinstance(test, ast.Call) and _is_isclose(test.func, names.isclose):
+        tolerances = {keyword.arg: _constant_or_none(keyword.value, shadowed) for keyword in test.keywords}
+        sides = _one_constant(*test.args, shadowed=shadowed) if len(test.args) == 2 else None
         if (
             sides is None
             or not set(tolerances) <= {"rel_tol", "abs_tol"}
@@ -283,12 +299,14 @@ class MathNames:
     and ``m.isclose`` after ``import math as m``, which makes ``m`` a name of the module. ``functions`` are the other
     names of functions from math, such as ``sin`` after ``from math import sin``. ``unresolved`` are names that were
     ``math.isclose`` or the module until a star import from another module, which may have rebound any of them: the
-    server cannot tell which, so a test that uses one fails validation.
+    server cannot tell which, so a test that uses one fails validation. ``shadowed_builtins`` tracks names the
+    server can no longer assume refer to the Python builtins used for constants and tolerance checks.
     """
 
     isclose: frozenset[str] = frozenset({"isclose", "math.isclose"})
     functions: frozenset[str] = frozenset()
     unresolved: frozenset[str] = frozenset()
+    shadowed_builtins: frozenset[str] = frozenset()
 
     def _is_function(self, name: str) -> bool:
         module, _, attribute = name.rpartition(".")
@@ -365,10 +383,16 @@ class MathNames:
         an ordinary call.
         """
         from_math = _from_math(statement)
+        from_builtins = (
+            isinstance(statement, ast.ImportFrom) and statement.module == "builtins" and not statement.level
+        )
         if isinstance(statement, ast.ImportFrom) and statement.names[0].name == "*" and not from_math:
             # Its names may or may not be functions from math, so those stay restricted to calls.
             return dataclasses.replace(
-                self, isclose=frozenset(), unresolved=self.isclose | self.unresolved | {"isclose"}
+                self,
+                isclose=frozenset(),
+                unresolved=self.isclose | self.unresolved | {"isclose"},
+                shadowed_builtins=frozenset() if from_builtins else _SERVER_BUILTINS,
             )
         bound: dict[str, str | None] = {}
         if isinstance(statement, ast.Import):
@@ -380,7 +404,9 @@ class MathNames:
                 # math's star import binds each public name; another module's returned above.
                 for name in _MATH_NAMES if alias.name == "*" else [alias.name]:
                     meaning = None
-                    if from_math and name == "isclose":
+                    if from_builtins and alias.asname in (None, name):
+                        meaning = "builtin"
+                    elif from_math and name == "isclose":
                         meaning = "math.isclose"
                     elif from_math and name in _MATH_FUNCTIONS:
                         meaning = "function"
@@ -407,8 +433,13 @@ class MathNames:
         isclose.update(name for name, meaning in bound.items() if meaning == "math.isclose")
         functions = kept(self.functions)
         functions.update(name for name, meaning in bound.items() if meaning == "function")
+        shadowed = kept(self.shadowed_builtins)
+        shadowed.update(name for name in _SERVER_BUILTINS & bound.keys() if bound[name] != "builtin")
         return MathNames(
-            isclose=frozenset(isclose), functions=frozenset(functions), unresolved=frozenset(kept(self.unresolved))
+            isclose=frozenset(isclose),
+            functions=frozenset(functions),
+            unresolved=frozenset(kept(self.unresolved)),
+            shadowed_builtins=frozenset(shadowed),
         )
 
 
@@ -416,6 +447,19 @@ def _assigned_names(target: ast.expr) -> list[ast.expr]:
     if isinstance(target, (ast.Tuple, ast.List)):
         return [name for item in target.elts for name in _assigned_names(item)]
     return [target]
+
+
+def _parse_statement(source: str) -> ast.stmt:
+    try:
+        module = ast.parse(source, mode="exec")
+    except (SyntaxError, ValueError) as error:
+        raise InvalidAssertionTests(f"does not parse: {error}") from error
+    except (RecursionError, MemoryError) as error:
+        # How Python's parser gives up on deeply nested code ("Parser stack overflowed").
+        raise InvalidAssertionTests(_TOO_DEEP) from error
+    if len(module.body) != 1:
+        raise InvalidAssertionTests("each test must be exactly one statement")
+    return module.body[0]
 
 
 def split_assertion_test(source: str, *, math_names: MathNames = MathNames()) -> AssertionCheck:
@@ -426,21 +470,12 @@ def split_assertion_test(source: str, *, math_names: MathNames = MathNames()) ->
     *math_names* say how the tests name the math module and what they take from it where the test runs
     (``MathNames``).
     """
-    try:
-        module = ast.parse(source, mode="exec")
-    except (SyntaxError, ValueError) as error:
-        raise InvalidAssertionTests(f"does not parse: {error}") from error
-    except (RecursionError, MemoryError) as error:
-        # How Python's parser gives up on deeply nested code ("Parser stack overflowed").
-        raise InvalidAssertionTests(_TOO_DEEP) from error
-    if len(module.body) != 1:
-        raise InvalidAssertionTests("each test must be exactly one statement")
-    (statement,) = module.body
+    statement = _parse_statement(source)
     try:
         math_names.check_uses(statement)
         if isinstance(statement, ast.Assert):
             # The message is evaluated only when an assert fails; the server never runs task code.
-            return _split_condition(statement.test, math_names.isclose)
+            return _split_condition(statement.test, math_names)
         is_setup = (
             isinstance(statement, ast.Assign)
             and len(statement.targets) == 1
@@ -456,7 +491,7 @@ def split_assertion_test(source: str, *, math_names: MathNames = MathNames()) ->
             return AssertionCheck(step="exec", source=ast.unparse(statement), judge="ran")
     except InvalidAssertionTests:
         raise
-    except RecursionError as error:
+    except (RecursionError, MemoryError) as error:
         raise InvalidAssertionTests(_TOO_DEEP) from error
     except (TypeError, ValueError, ArithmeticError) as error:
         # A constant that cannot be built, such as set([[1]]) or float("x").
@@ -490,10 +525,11 @@ class AssertionTests(BaseModel):
         for index, test in enumerate(self.tests):
             try:
                 check = split_assertion_test(test, math_names=math_names)
+                if check.step == "exec":
+                    # Unparsing can normalize a Unicode identifier to a keyword. Validate what the sandbox will run.
+                    math_names = math_names.after(_parse_statement(check.source))
             except InvalidAssertionTests as error:
                 raise InvalidAssertionTests(f"Invalid assertion test at index {index}: {error}") from error
-            if check.step == "exec":
-                math_names = math_names.after(ast.parse(check.source).body[0])
             checks.append(check)
         self._checks = tuple(checks)
         return self

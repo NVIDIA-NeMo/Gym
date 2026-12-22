@@ -91,6 +91,12 @@ expressions: `Solution().twoSum(nums, 9)`, `f(*args)`, `f()[1:]`. A constant is 
 dict of constants; a number with `+` or `-`; or `set`, `frozenset`, `tuple`, `list`, `sorted` or `float` applied to
 constants, such as `float('inf')`. An assert's message is never evaluated.
 
+The server relies on Python's built-in `abs` for tolerance checks and on the constructors above for constants.
+If a setup statement rebinds one of these names, a comparison that needs that built-in fails validation.
+For example, after `from math import fabs as abs`, the server cannot safely judge `assert abs(f() - 3) < 0.01`.
+A wildcard import from an unknown module can also replace these names. An explicit import such as
+`from builtins import abs` restores the built-in.
+
 Any other test fails validation, for example a comparison of two calls, arithmetic on the candidate's value
 (`assert f() % 10 == 3`), a chained comparison, `and` or `or`, a loop, a function definition, or a test nested too
 deeply for the server to split, such as a chain of hundreds of attributes. So does a test that uses `math.isclose`
