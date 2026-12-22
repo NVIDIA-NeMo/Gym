@@ -332,7 +332,8 @@ class StirrupAgentWrapperConfig(BaseResponsesAPIAgentConfig):
         default=False,
         description="Give the model the view_image tool, which shows it an image file in the working directory (by "
         "a relative path, or an absolute one inside it) or in a directory view_image_roots adds, with or without "
-        "code_exec. Stirrup sends the image in a user message after the tool's answer, as a PNG of at most one "
+        "code_exec. It needs the session's working directory: without one, the run stops before it starts. Stirrup "
+        "sends the image in a user message after the tool's answer, as a PNG of at most one "
         "megapixel, and the trajectory keeps it as an input_image part. For vision models; a text-only model refuses "
         "the image. Gym's ATIF converter takes text only, so where the transcript goes to ATIF (Harbor task folders, "
         "the reward-hacking judge) a run with an image is masked, not graded.",

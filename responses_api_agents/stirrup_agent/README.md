@@ -115,8 +115,8 @@ outside the sandbox.
 
 With `view_image: true` the model gets a `view_image` tool that shows it an image file in the sandbox. It is off by
 default and meant for vision models: a model server whose model takes no image input rejects the request that carries
-the image, and a rejected request ends the episode. The tool needs no shell, so it also works with
-`code_exec: false`:
+the image, and a rejected request ends the episode. It needs the session's working directory: without one, a run with
+`view_image: true` stops before it starts. The tool needs no shell, so it also works with `code_exec: false`:
 
 ```yaml
 stirrup_agent:

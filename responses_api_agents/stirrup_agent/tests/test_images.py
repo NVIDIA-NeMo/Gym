@@ -523,6 +523,35 @@ def test_a_view_ends_the_run_where_the_opened_file_cannot_be_checked(tmp_path, m
         _run(tmp_path, "Check it.", [_view("receipt.png"), FINISH])
 
 
+def test_a_run_without_a_working_directory_finishes_when_view_image_is_off(tmp_path):
+    """A session can have no working directory. A run without view_image that does not use the shell needs none, and
+    finishes as it always did."""
+    model = _ModelServer([FINISH])
+    try:
+        payload = {**_payload(model.base_url, tmp_path / "root", "Hello.", view_image=False), "workdir": None}
+        output = asyncio.run(run(payload, tmp_path, Observer()))
+    finally:
+        model.close()
+
+    assert output["observations"]["status"] == "completed"
+    assert output["stop_reason"] is None
+
+
+@pytest.mark.parametrize("workdir", [None, ""], ids=["none", "empty"])
+def test_view_image_without_a_working_directory_stops_the_run_before_it_starts(tmp_path, workdir):
+    """view_image reads files from the working directory, so a run with the tool and without one stops before the
+    first model call, with a message that says why, rather than at the tool's first call."""
+    model = _ModelServer([FINISH])
+    try:
+        payload = {**_payload(model.base_url, tmp_path / "root", "Hello."), "workdir": workdir}
+        with pytest.raises(ValueError, match="view_image needs the session's working directory"):
+            asyncio.run(run(payload, tmp_path, Observer()))
+    finally:
+        model.close()
+
+    assert model.requests == []
+
+
 @pytest.mark.parametrize("where", ["working-directory", "added-directory"])
 def test_a_fifo_is_refused_at_once_and_never_read(tmp_path, where):
     """A FIFO named like an image would hold a read until something writes to it, and the run with it. The call

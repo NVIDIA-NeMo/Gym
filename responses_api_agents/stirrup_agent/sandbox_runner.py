@@ -26,7 +26,7 @@ import traceback
 from enum import StrEnum
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, ClassVar, Iterable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, ClassVar
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -74,12 +74,12 @@ _REJECTION_STATUSES = frozenset({400, 413, 422})
 class LocalShell(CodeExecToolProvider):
     """Mimic original ``code_exec`` behavior from the Apptainer backend."""
 
-    def __init__(self, workdir: str, scratch: Path, *, image_roots: Iterable[str] = ()) -> None:
+    def __init__(self, workdir: str, scratch: Path, *, image_directories: ImageDirectories | None = None) -> None:
         super().__init__()
         self._workdir = workdir
         self._scratch = scratch
-        # Where view_image reads files.
-        self.image_directories = ImageDirectories(workdir, list(image_roots))
+        # Where view_image reads files; None when the run has no view_image tool.
+        self.image_directories = image_directories
         # How the last command ended, for its tool-call observation.
         self.last_exit_code: int | None = None
         self.last_timed_out = False
@@ -647,6 +647,13 @@ async def run(payload: dict[str, Any], scratch: Path, observer: Observer) -> dic
 
     _report_invalid_arguments()
     system_prompt, messages = messages_from_input(payload["input"], payload["instructions"])
+    # Only view_image reads the image directories. A session without a working directory has none for it to start
+    # from, so such a run stops here rather than at the first call.
+    images = None
+    if payload.get("view_image"):
+        if not payload["workdir"]:
+            raise ValueError("view_image needs the session's working directory")
+        images = ImageDirectories(payload["workdir"], payload.get("view_image_roots") or [])
     # Without tool access the request has no tools the resources server answers, so the client is never used.
     access = payload["tool_access"] or {"base_url": "", "cookies": {}, "headers": {}}
     web_settings = WebToolsSettings.model_validate(payload["web_tools"]) if payload.get("web_tools") else None
@@ -671,7 +678,7 @@ async def run(payload: dict[str, Any], scratch: Path, observer: Observer) -> dic
         web = WebTools(web_settings, web_http or http, web_settings.base_url) if web_settings is not None else None
         task_tools = [task_tool(spec, http, web=web, web_settings=web_settings) for spec in payload["tools"]]
         client = DynamicMaxTokensChatCompletionsClient(api_key="gym", **payload["client"])
-        shell = LocalShell(payload["workdir"], scratch, image_roots=payload.get("view_image_roots") or [])
+        shell = LocalShell(payload["workdir"], scratch, image_directories=images)
         observer.watch_model_calls(client)
         observer.watch_tool_calls(NeMoAgent)
         observer.shell = shell
@@ -681,7 +688,7 @@ async def run(payload: dict[str, Any], scratch: Path, observer: Observer) -> dic
             max_turns=payload["max_turns"],
             tools=[
                 *([shell] if payload["code_exec"] else []),
-                *([WorkspaceImages(shell)] if payload.get("view_image") else []),
+                *([WorkspaceImages(shell)] if images is not None else []),
                 TaskTools([tool for tool in task_tools if tool.name not in (finish_names or [])]),
             ],
             finish_tool=[tool for tool in task_tools if tool.name in finish_names] if finish_names else None,
