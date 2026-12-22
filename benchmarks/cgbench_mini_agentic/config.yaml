@@ -27,6 +27,7 @@ cgbench_agentic_opencode:
       datasets:
       - name: cgbench_mini_agentic
         type: benchmark
+        taskset: cgbench_mini_agentic
         jsonl_fpath: benchmarks/cgbench_mini_agentic/data/cgbench_mini_agentic_benchmark.jsonl
         prepare_script: benchmarks/cgbench_mini_agentic/prepare.py
         num_repeats: 1

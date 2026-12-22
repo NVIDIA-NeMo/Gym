@@ -27,6 +27,7 @@ cgbench_single_turn:
       datasets:
       - name: cgbench
         type: benchmark
+        taskset: cgbench
         jsonl_fpath: benchmarks/cgbench/data/cgbench_benchmark.jsonl
         prepare_script: benchmarks/cgbench/prepare.py
         num_repeats: 1
