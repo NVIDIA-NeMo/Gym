@@ -457,6 +457,8 @@ Claude Code's own timeout for the request (`API_TIMEOUT_MS`) expired, or else `A
 `Connection refused`, `Connection to the API was lost`, `No response from API`, `Request timed out`,
 `Stream idle timeout`, `Stream ended without receiving any events`,
 `The response stalled before a response was produced`, `The response stopped arriving`,
+`Server error mid-response`, `Part of the response never arrived`, `The response stream was malformed`,
+`Your computer went to sleep`, `API returned an empty or malformed response`,
 `Can't reach the API server`, `No internet route` or `Couldn't connect through your proxy`. The turn is then `failed`
 with `model_transport_error`,
 as a turn that ended for an API error without a status. Where the agent reads neither a status nor one of these

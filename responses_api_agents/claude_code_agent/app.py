@@ -174,7 +174,9 @@ _NO_RESPONSE = re.compile(
     r"^Request timed out$|API Error: (?:Unable to connect to API|Connection (?:lost|closed before the response "
     r"finished|dropped|refused|to the API was lost)|No response from API|Request timed out|Stream idle timeout"
     r"|Stream ended without receiving any events|The response stalled before a response was produced"
-    r"|The response stopped arriving|Can't reach the API server|No internet route|Couldn't connect through your proxy)"
+    r"|The response stopped arriving|Server error mid-response|Part of the response never arrived"
+    r"|The response stream was malformed|Your computer went to sleep|API returned an empty or malformed response"
+    r"|Can't reach the API server|No internet route|Couldn't connect through your proxy)"
 )
 
 
