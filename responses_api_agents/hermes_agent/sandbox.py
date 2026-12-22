@@ -15,9 +15,9 @@ from shlex import quote
 
 from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
-from nemo_gym.agents import AgentSessionState, SandboxCommand, SandboxPlatform, SandboxPythonRuntime, SandboxSession
+from nemo_gym.agents import AgentSessionState, SandboxCommand, SandboxSession
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
-from nemo_gym.sandbox import read_text, upload_text
+from nemo_gym.sandbox import SandboxPlatform, SandboxPythonRuntime, read_text, upload_text
 from nemo_gym.trajectory import AgentObservationBundle
 from responses_api_agents.hermes_agent.runtime import (
     HERMES_MIN_GLIBC_MINOR,
@@ -202,6 +202,10 @@ class HermesSandboxSession(AgentSessionState):
 
     async def stage_activation(self, payload: dict[str, JsonValue]) -> SandboxCommand:
         """Stage this activation's input and describe its harness process."""
+        if payload.get("gzip_requests_enabled"):
+            await self.session.sandbox.upload(
+                Path(__file__).with_name("request_gzip.py"), f"{_SANDBOX_RUNTIME_DIR}/request_gzip.py"
+            )
         await self.upload_json("input.json", {**payload, "stop_request_path": self.session.stop_request_path})
         return SandboxCommand(
             argv=[

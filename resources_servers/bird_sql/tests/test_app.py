@@ -17,10 +17,13 @@ import pytest
 from nemo_gym.client import ServerClient
 from nemo_gym.core import (
     VERIFIER_ERROR,
+    NeMoGymEasyInputMessage,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
+    NeMoGymResponseFunctionToolCall,
     NeMoGymResponseOutputMessage,
     NeMoGymResponseOutputText,
+    NeMoGymResponseReasoningItem,
     RequestFailureLog,
 )
 from nemo_gym.server_runtime import verifier_observability
@@ -150,9 +153,19 @@ class TestExtractSqlFromResponse:
         text = "Let me think...\n```sql\nSELECT * FROM t\n```"
         assert extract_sql_from_response(text) == "SELECT * FROM t"
 
-    def test_last_codeblock_wins(self):
-        text = "```sql\nSELECT 1\n```\nthen\n```sql\nSELECT 2\n```"
-        assert extract_sql_from_response(text) == "SELECT 2"
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "```sql\nSELECT 1\n```\nthen\n```sQl\nSELECT 2\n```",
+            "```sql SELECT 1```\n``` SQL SELECT 2",
+            "```sql 123```\n```sql SELECT 2```",
+            "```sql\n```\n```sql SELECT 2```",
+            "```sql\nSELECT 1\n```\n" * 5_000,
+        ],
+        ids=["mixed-case", "unfinished-repeat", "numeric-first", "empty-first", "loop"],
+    )
+    def test_rejects_multiple_sql_blocks(self, text: str) -> None:
+        assert extract_sql_from_response(text) is None
 
     def test_inline_block_comment_not_stripped(self):
         # SQLite's parser ignores comments natively, so we no longer strip them
@@ -194,13 +207,8 @@ class TestExtractSqlFromResponse:
         assert extract_sql_from_response("```SQLite\nSELECT 1\n```") is None
         assert extract_sql_from_response("```sqlalchemy\nSELECT 1\n```") is None
 
-    def test_unfinished_block_preserves_previous_complete_block(self):
-        text = "```sql SELECT 1```\n```sql SELECT 2"
-        assert extract_sql_from_response(text) == "SELECT 1"
-
-    def test_letter_requirement_preserves_cross_fence_matching(self):
-        text = "```sql 123```\n```sql SELECT 2```"
-        assert extract_sql_from_response(text) == "123```\n```sql SELECT 2"
+    def test_letter_must_be_inside_sql_fence(self) -> None:
+        assert extract_sql_from_response("```sql 123```\nSome prose\n```text\nexample\n```") is None
 
     @pytest.mark.parametrize("content", ["SELECT x " * 100_000, "1 " * 500_000], ids=["letters", "digits"])
     def test_long_unterminated_response(self, content):
@@ -279,6 +287,32 @@ class TestExecuteSqlite:
 
     def test_timeout_does_not_affect_fast_or_failing_queries(self, tiny_db):
         assert execute_sqlite(tiny_db, "SELECT x FROM t ORDER BY x", timeout_s=30) == [(1,), (2,), (3,)]
+
+    def test_reads_but_does_not_write(self, tiny_db, tmp_path):
+        untouched = tiny_db.read_bytes()
+        assert execute_sqlite(tiny_db, "SELECT x FROM t ORDER BY x") == [(1,), (2,), (3,)]
+        assert execute_sqlite(tiny_db, "DELETE FROM t") is None
+        assert execute_sqlite(tiny_db, "CREATE TABLE u (y INTEGER)") is None
+        assert tiny_db.read_bytes() == untouched
+        # Nor does it reach another file.
+        assert execute_sqlite(tiny_db, f"VACUUM INTO '{tmp_path / 'copy.sqlite'}'") is None
+        assert execute_sqlite(tiny_db, f"ATTACH DATABASE '{tmp_path / 'new.sqlite'}' AS other") is None
+        assert sorted(p.name for p in tmp_path.iterdir()) == [tiny_db.parent.name]
+        assert sorted(p.name for p in tiny_db.parent.iterdir()) == [tiny_db.name]
+        # A file that does not exist is an error, not a new empty database.
+        assert execute_sqlite(tmp_path / "missing.sqlite", "SELECT 1") is None
+        assert not (tmp_path / "missing.sqlite").exists()
+
+    @pytest.mark.parametrize("sql", ["BEGIN", "SAVEPOINT a", "PRAGMA cache_size = 10", "CREATE TEMP TABLE u (y)"])
+    def test_a_statement_without_a_result_set_is_an_error_not_an_empty_result(self, tiny_db, sql):
+        assert execute_sqlite(tiny_db, sql) is None
+        assert execute_sqlite(tiny_db, "SELECT x FROM t WHERE x > 99") == []  # a query without rows still is one
+
+    def test_takes_a_path_with_characters_special_in_a_uri(self, tiny_db, tmp_path):
+        odd = tmp_path / "a b?c#d%20" / "db.sqlite"
+        odd.parent.mkdir()
+        odd.write_bytes(tiny_db.read_bytes())
+        assert execute_sqlite(odd, "SELECT count(*) FROM t") == [(3,)]
         assert execute_sqlite(tiny_db, "SELEC BROKEN", timeout_s=30) is None
 
 
@@ -641,11 +675,119 @@ async def test_verify_broken_model_sql_against_real_database_stays_a_scored_zero
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "pred_sql",
+    ["DROP TABLE t", "DELETE FROM t", "UPDATE t SET x = 0", "CREATE TABLE u AS SELECT x FROM t", "BEGIN", "VACUUM"],
+)
+async def test_verify_model_sql_that_writes_scores_zero_and_changes_nothing(server_with_mocked_dbs, tiny_db, pred_sql):
+    # The gold returns no rows, and so would a statement that writes if it ran: it must fail instead.
+    untouched = tiny_db.read_bytes()
+    body = _make_verify_request(f"```sql\n{pred_sql}\n```", gt_sql="SELECT x FROM t WHERE x > 99")
+    resp = await server_with_mocked_dbs.verify(body)
+    _assert_scored(resp, 0.0, FailureCode.EXECUTION_ERROR)
+    assert tiny_db.read_bytes() == untouched
+
+
+@pytest.mark.asyncio
 async def test_verify_correct_answer_against_real_database_scores_one(server_with_mocked_dbs, tiny_db):
     body = _make_verify_request("```sql\nSELECT x FROM t ORDER BY x DESC\n```", gt_sql="SELECT x FROM t")
     resp = await server_with_mocked_dbs.verify(body)
     _assert_scored(resp, 1.0, FailureCode.NONE)
     assert resp.execution_match is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("split_messages", [False, True])
+async def test_verify_counts_all_final_answer_parts(server_with_mocked_dbs, tiny_db, split_messages: bool) -> None:
+    body = _make_verify_request("```sql\nSELECT 2\n```\n")
+    second = _make_response("```sql\nSELECT 1\n```").output[0]
+    if split_messages:
+        body.response.output.append(second)
+    else:
+        body.response.output[0].content.extend(second.content)
+    resp = await server_with_mocked_dbs.verify(body)
+    _assert_scored(resp, 0.0, FailureCode.MULTIPLE_SQL_BLOCKS)
+    assert resp.model_output == body.response.output_text
+    assert resp.had_codeblock and not resp.execution_match
+    assert resp.extracted_sql is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("final_parts", [1, 2])
+async def test_explicit_final_answer_excludes_drafts_but_keeps_all_final_parts(
+    server_with_mocked_dbs, tiny_db, final_parts: int
+) -> None:
+    body = _make_verify_request("```sql SELECT 2```\n```sql SELECT 3```\n")
+    for _ in range(final_parts):
+        message = _make_response("```sql SELECT 1```\n").output[0]
+        message.phase = "final_answer"
+        body.response.output.append(message)
+
+    resp = await server_with_mocked_dbs.verify(body)
+    if final_parts == 1:
+        _assert_scored(resp, 1.0, FailureCode.NONE)
+    else:
+        _assert_scored(resp, 0.0, FailureCode.MULTIPLE_SQL_BLOCKS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("copies", [1, 2])
+async def test_multiple_leading_think_blocks(server_with_mocked_dbs, tiny_db, copies: int) -> None:
+    draft = "<think>Plan</think><think>\n```sql SELECT 2```\n</think>\n"
+    resp = await server_with_mocked_dbs.verify(_make_verify_request(draft + "```sql SELECT 1```\n" * copies))
+    if copies == 1:
+        _assert_scored(resp, 1.0, FailureCode.NONE)
+    else:
+        _assert_scored(resp, 0.0, FailureCode.MULTIPLE_SQL_BLOCKS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("final", ["", "\r\n```sql SELECT 1```"])
+async def test_standalone_thinking_end_at_eof_or_crlf(server_with_mocked_dbs, tiny_db, final: str) -> None:
+    body = _make_verify_request(f"Draft:\r\n```sql SELECT 1```\r\n  </think>{final}")
+    resp = await server_with_mocked_dbs.verify(body)
+    if final:
+        _assert_scored(resp, 1.0, FailureCode.NONE)
+    else:
+        _assert_scored(resp, 0.0, FailureCode.NO_SQL_EXTRACTED)
+        assert resp.extracted_sql is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", ["implicit", "explicit", "structured"])
+async def test_thinking_boundary_in_saved_responses(server_with_mocked_dbs, tiny_db, boundary: str) -> None:
+    body = _make_verify_request("Draft:\n```sql SELECT 2```\n</think>\n```sql SELECT 1```")
+    if boundary == "explicit":
+        body.response.output[0].phase = "final_answer"
+    elif boundary == "structured":
+        body.response.output.insert(0, NeMoGymResponseReasoningItem(id="r", summary=[]))
+
+    resp = await server_with_mocked_dbs.verify(body)
+    if boundary == "implicit":
+        _assert_scored(resp, 1.0, FailureCode.NONE)
+    else:
+        _assert_scored(resp, 0.0, FailureCode.MULTIPLE_SQL_BLOCKS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("final", ["```sql SELECT 1```", "No answer"])
+async def test_verify_uses_only_final_harness_turn(server_with_mocked_dbs, tiny_db, final: str) -> None:
+    draft = "```sql SELECT 2```"
+    body = _make_verify_request(f"<think>{draft}</think>\n{final}")
+    commentary = _make_response(draft).output[0]
+    commentary.phase = "commentary"
+    body.response.output[:0] = [
+        NeMoGymEasyInputMessage(role="user", content="Example query: " + draft),
+        _make_response(draft).output[0],
+        NeMoGymResponseFunctionToolCall(name="run_query", arguments="{}", call_id="call"),
+        commentary,
+        NeMoGymResponseReasoningItem(id="r", summary=[{"type": "summary_text", "text": draft}]),
+    ]
+    resp = await server_with_mocked_dbs.verify(body)
+    if final == "No answer":
+        _assert_scored(resp, 0.0, FailureCode.NO_SQL_EXTRACTED)
+    else:
+        _assert_scored(resp, 1.0, FailureCode.NONE)
 
 
 @pytest.mark.asyncio
@@ -728,14 +870,15 @@ class TestComputeMetrics:
             [r(0.0, failure_reason="gold_execution_error"), r(0.0, failure_reason="execution_error")],
             [
                 r(0.0, extracted=None, failure_reason="no_sql_extracted"),
-                r(0.0, extracted=None, failure_reason="no_sql_extracted"),
+                r(0.0, extracted=None, failure_reason="multiple_sql_blocks"),
             ],
         ]
         metrics = server_with_mocked_dbs.compute_metrics(tasks)
 
         expected_counts = {
             "rollouts": 8,
-            "no_sql": 2,
+            "no_sql": 1,
+            "multiple_sql_blocks": 1,
             "gold-sql-timeout": 1,
             "pred-sql-timeout": 1,
             "sql-timeout": 2,
@@ -746,7 +889,8 @@ class TestComputeMetrics:
         }
         assert {k: metrics[f"{k}_count"] for k in expected_counts} == expected_counts
         assert metrics["pass@1[avg-of-2]/accuracy"] == pytest.approx(100 * 1 / 8)
-        assert metrics["pass@1[avg-of-2]/no_sql"] == pytest.approx(100 * 2 / 8)
+        assert metrics["pass@1[avg-of-2]/no_sql"] == pytest.approx(100 * 1 / 8)
+        assert metrics["pass@1[avg-of-2]/multiple_sql_blocks"] == pytest.approx(100 * 1 / 8)
         assert metrics["pass@1[avg-of-2]/unclean"] == pytest.approx(100 * 6 / 8)
         assert metrics["pass@1[avg-of-2]/sql-timeout"] == pytest.approx(100 * 2 / 8)
 

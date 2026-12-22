@@ -18,9 +18,10 @@ import re
 import shlex
 from pathlib import Path
 
+from nemo_gym.artifacts.run_files import EXPORTS_DIRNAME
 from nemo_gym.core.failure_kinds import DRIVER_INSTALL_FAILED
 from nemo_gym.eval.recovery.markers import DRIVER_FAILURE_ENV
-from nemo_gym.orchestration.jobs import EVAL_EXIT_FILENAME, EXPORTS_DIRNAME
+from nemo_gym.orchestration.jobs import EVAL_EXIT_FILENAME
 
 
 _RAY_PRELUDE = """\
@@ -254,8 +255,10 @@ EXPORT_STEP_MODULE = "nemo_gym.orchestration.export_step"
 EVAL_SUCCEEDED_MARKER_ENV = "GYM_EVAL_SUCCEEDED_MARKER"
 
 
-def render_export_tail(bench_dir: Path, exports: list[tuple[str, list[str]]]) -> str:
-    """Render the part of the driver script that runs `gym eval run`, then each export of its rollouts.
+def render_export_tail(
+    bench_dir: Path, exports: list[tuple[str, list[str]]], reverify_steps: list[tuple[str, str, str]] = ()
+) -> str:
+    """Render the part of the driver script that runs `gym eval run`, then its reverify steps and exports.
 
     `exports` pairs an exporter name with its shell-quoted override arguments for `EXPORT_STEP_MODULE`. The run is a child, not
     `exec`'d, so the script can go on to the exports; TERM, which is what the driver gets at the time limit, is
@@ -263,6 +266,11 @@ def render_export_tail(bench_dir: Path, exports: list[tuple[str, list[str]]]) ->
     `<bench_dir>/eval.exit` and is the script's exit code: the exports are reported in their own result files
     and cannot change it. They run only after a successful run, so a partial run is never exported, and an
     export that already succeeded is not repeated (the export step decides that from its result file).
+
+    `reverify_steps` holds (step name, shell-quoted output path, `gym eval reverify` command) for each reverify
+    step. They run after a successful run and before the exports, so an export sees their output. A step whose
+    output exists resumes it, so a requeued job judges only what is left; a failed step is reported and does not
+    change the exit code.
     """
     bench = shlex.quote(str(bench_dir))
     lines = [
@@ -280,6 +288,11 @@ def render_export_tail(bench_dir: Path, exports: list[tuple[str, list[str]]]) ->
         f'echo "$gym_run_rc" > {bench}/{EVAL_EXIT_FILENAME} || true',
         'if [ "$gym_run_rc" -eq 0 ]; then',
         f'    [ -z "${{{EVAL_SUCCEEDED_MARKER_ENV}:-}}" ] || : > "${EVAL_SUCCEEDED_MARKER_ENV}" || true',
+        *(
+            f"    if [ -e {output} ]; then {command} --resume; else {command}; fi"
+            f' || echo "Reverify step {name} failed; the run itself is unchanged." >&2'
+            for name, output, command in reverify_steps
+        ),
         *(
             f"    python3 -m {EXPORT_STEP_MODULE} {shlex.quote(name)} {' '.join(args)} || true"
             for name, args in exports
@@ -316,7 +329,7 @@ _UV_VERSION_CHECK = (
     '[ -n "$_gym_uv_req" ] && '
     '[ "$(printf \'%s\\n%s\\n\' "$_gym_uv_req" "$_gym_uv_have" | sort -V | head -n 1)" != "$_gym_uv_req" ]; }; '
     "if _gym_uv_old; then "
-    'curl -LsSf https://astral.sh/uv/install.sh | env UV_UNMANAGED_INSTALL="$GYM_SRC/uv-bin" sh || true; hash -r; '
+    'curl -LsSf https://astral.sh/uv/0.13.8/install.sh | env UV_UNMANAGED_INSTALL="$GYM_SRC/uv-bin" sh || true; hash -r; '
     "if _gym_uv_old; then "
     'echo "gym: uv $_gym_uv_have is older than the $_gym_uv_req this Gym checkout requires '
     "(required-version in pyproject.toml); update it with 'uv self update'\" >&2; exit 1; fi; fi"
@@ -392,7 +405,7 @@ def render_driver_entrypoint(
                 # receipt pointing at a directory this read deletes, and leaves PATH files alone.
                 'if _gym_uv="$(command -v uv)" && "$_gym_uv" --version >/dev/null 2>&1 '
                 '&& cp "$_gym_uv" "$GYM_SRC/uv-bin/uv" && "$GYM_SRC/uv-bin/uv" --version >/dev/null 2>&1; then :; '
-                "else curl -LsSf https://astral.sh/uv/install.sh | "
+                "else curl -LsSf https://astral.sh/uv/0.13.8/install.sh | "
                 'env UV_UNMANAGED_INSTALL="$GYM_SRC/uv-bin" sh; fi',
                 # The cache and managed Pythons stay on this host's local disk, reused by its later readers: a
                 # rename there leaves a running uv's open files intact, where a network home does not. A shared
@@ -411,7 +424,7 @@ def render_driver_entrypoint(
             ]
         else:
             uv_setup = [
-                "curl -LsSf https://astral.sh/uv/install.sh | sh",
+                "curl -LsSf https://astral.sh/uv/0.13.8/install.sh | sh",
                 # Not `source "$HOME/.local/bin/env"`: the installer skips writing that file when
                 # the directory is already on PATH, and the file only does this export anyway.
                 'export PATH="$HOME/.local/bin:$PATH"',

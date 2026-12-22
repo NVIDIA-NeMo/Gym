@@ -248,14 +248,11 @@ image"), and set `OPENSANDBOX_DOMAIN` and `OPENSANDBOX_API_KEY`. The config's li
 
 Compaction is off, so an episode that fills the context ends with a context-limit error and scores 0.
 
-Our training rows for this config are on NVIDIA's DSS: `postOmni_RL_video-openqa-agentic@v0.1` holds 1,877 training
-rows and 17 validation rows, and `postOmni_RL_video-openqa-agentic_media@v0.1` holds their 1,103 videos. A row's
-`video_binding.source` names its video relative to the media dataset (`references/<sha256>.<ext>`): point the rows at
-your copy, and list its `references/` folder in `video_qa_rubric_agentic_video_roots`. We grade them with GPT-6.1-Sol
-at `reasoning_effort: max`. Each upload is one request that the provider's `connection.request_timeout_s` (300 s in
-`opensandbox.yaml`) bounds (video_mcqa's README, "Seeding"). The largest of these videos, 2.33 GiB, took 239 s to
-upload with no other upload running, and the episodes of a group upload the same video at once, so the example
-above raises the limit to 900 s.
+If `video_binding.source` is relative to your media directory (for example, `references/<sha256>.<ext>`),
+resolve it against your local copy and include the resulting `references/` directory in
+`video_qa_rubric_agentic_video_roots`. Each upload is a single request subject to `connection.request_timeout_s`
+(300 s in `opensandbox.yaml`). Concurrent episodes can upload the same video at once, so the example raises the
+request timeout to 900 s. Size this limit for the largest video at your expected concurrency.
 
 ## Example data and rollouts
 

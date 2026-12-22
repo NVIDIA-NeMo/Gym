@@ -30,11 +30,8 @@ def test_readme_collation_produces_rows_routable_by_the_documented_runtime(tmp_p
             )
         )
 
-    configs = [
-        c
-        for c in GlobalConfigDictParser().filter_for_server_instance_configs(config_for("gym dataset collate"))
-        if c.datasets
-    ]
+    collate = config_for("gym dataset collate")
+    configs = [c for c in GlobalConfigDictParser().filter_for_server_instance_configs(collate) if c.datasets]
     for instance in configs:
         for dataset in instance.datasets:
             original = repo / dataset.jsonl_fpath
@@ -42,7 +39,11 @@ def test_readme_collation_produces_rows_routable_by_the_documented_runtime(tmp_p
             shutil.copyfile(original, target)
             dataset.jsonl_fpath = target
     paths = TrainDataProcessor()._collate_samples_single_type(
-        "example", configs, output_dir=tmp_path / "prepared", task_data_validation="error"
+        "example",
+        configs,
+        output_dir=tmp_path / "prepared",
+        task_data_validation="error",
+        routed_tasksets=collate.environment_server_routes.keys(),
     )
     rows = [json.loads(line) for path in paths for line in path.read_text().splitlines()]
     assert len(rows) == 5

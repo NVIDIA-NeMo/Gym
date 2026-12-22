@@ -47,9 +47,13 @@ gdpval_opencode_agent:
         tools:
           webfetch: false
           websearch: false
+        permission:
+          # OpenCode's headless run denies paths that would prompt for permission.
+          external_directory: allow
       datasets:
         - name: gdpval
           type: benchmark
+          taskset: gdpval
           jsonl_fpath: benchmarks/gdpval/data/gdpval_benchmark_harness_neutral.jsonl
           prompt_config: benchmarks/gdpval/prompts/harness-neutral.yaml
           prepare_script: benchmarks/gdpval/prepare_harness_neutral.py

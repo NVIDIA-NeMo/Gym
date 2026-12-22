@@ -2,12 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """The committed verifier cases hold against the original graders through the bridge."""
 
+import shutil
+
 import pytest
 
 from nemo_gym.verification import exercise_verifier_fixture
 from resources_servers.aga_visual_tasks.verifier_fixture import VERIFIER_FIXTURE
 
 
+@pytest.mark.skipif(not shutil.which("docker"), reason="symbolic grading requires Docker")
 @pytest.mark.asyncio
 async def test_committed_cases_cover_each_original_grader() -> None:
     results = await exercise_verifier_fixture(VERIFIER_FIXTURE, reward_range=(0.0, 1.0), determinism="stochastic")

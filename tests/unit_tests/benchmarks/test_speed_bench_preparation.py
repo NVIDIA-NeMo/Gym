@@ -139,7 +139,7 @@ def test_every_split_resolves_and_manifest_matches(tmp_path, splits, model_type)
         assert agent.resources_server.name == f"speed_bench_{split}_resources_server"
         env = config[f"speed_bench_{split}_simple_environment_server"].environment_servers.legacy_agent
         assert env.agent_server.name == f"speed_bench_{split}_simple_agent"
-        manifest = load_manifest(ROOT / f"benchmarks/speed-bench/config_{split}/manifest.yaml")
+        manifest = load_manifest(ROOT / f"benchmarks/speed-bench/{split}/manifest.yaml")
         assert _manifest_dataset(dataset) == manifest.datasets[0]
         assert "prepare_script_args:" not in dump_manifest(manifest)
         roundtrip = tmp_path / "manifest.yaml"
@@ -154,7 +154,7 @@ def test_every_split_resolves_and_manifest_matches(tmp_path, splits, model_type)
 @pytest.mark.parametrize("splits", [(split,) for split in SPLITS] + [SPLITS, ("throughput_32k", "throughput_1k")])
 @pytest.mark.parametrize("arguments", [{}, {"dataset_repo": "other/repo", "dataset_revision": "pinned"}])
 def test_selected_wrappers_receive_global_source_arguments(monkeypatch, tmp_path, splits, arguments):
-    monkeypatch.setattr("nemo_gym.environment.benchmark_preparation._install_prepare_dependencies", lambda _: None)
+    monkeypatch.setattr("nemo_gym.environment.benchmark_preparation._install_prepare_dependencies", lambda *_: None)
     downloads = []
 
     def load(repo, name, **kwargs):

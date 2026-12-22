@@ -83,6 +83,7 @@ browsecomp_benchmark_agent:
       datasets:
       - name: browsecomp
         type: benchmark
+        taskset: browsecomp
         jsonl_fpath: benchmarks/browsecomp/data/browsecomp_benchmark.jsonl
         prompt_config: null
         prepare_script: benchmarks/browsecomp/prepare.py

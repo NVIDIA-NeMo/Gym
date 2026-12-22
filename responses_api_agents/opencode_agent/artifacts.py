@@ -113,8 +113,13 @@ def _parse_opencode_session(
     agent_instance: str | None = None,
     clock_domain: str | None = None,
     observation_schema_version: Literal["1.0", "2.0"] = "1.0",
+    ended_at_time_limit: bool = False,
 ) -> AgentObservationBundle:
-    """Read persisted sessions; opt into v2 for qualified timings and stable attempt IDs."""
+    """Read persisted sessions; opt into v2 for qualified timings and stable attempt IDs.
+
+    ``ended_at_time_limit`` says OpenCode was ended at the agent's time limit, or as at it (a rollout stop or an
+    expired checkpoint pause of a sandbox session), so the step that cut is not a gap.
+    """
     if observation_schema_version not in {"1.0", "2.0"}:
         raise ValueError("observation_schema_version must be 1.0 or 2.0")
     qualified = observation_schema_version == "2.0"
@@ -537,6 +542,7 @@ def _parse_opencode_session(
             model_ref=model_ref,
             gym_reasoning=model_ref is not None,
             normalized_call_ids=normalized_ids,
+            ended_at_time_limit=ended_at_time_limit,
         )
 
     return AgentObservationBundle(
@@ -545,6 +551,24 @@ def _parse_opencode_session(
         records=[*invocations, *tools, *compactions],
         gaps=gaps,
     )
+
+
+def last_assistant_message(db_path: Path) -> dict[str, Any]:
+    """The saved info of the root session's last assistant message, or ``{}`` without one.
+
+    It holds the error, finish reason and completion time OpenCode recorded for the run's last model step.
+    """
+    if not db_path.is_file():
+        return {}
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        rows = con.execute(
+            "select data from message where session_id in (select id from session where parent_id is null) "
+            "order by time_created desc, id desc"
+        ).fetchall()
+    finally:
+        con.close()
+    return next((info for (data,) in rows if (info := _load_json(data)).get("role") == "assistant"), {})
 
 
 def parse_opencode_session(

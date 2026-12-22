@@ -13,7 +13,15 @@ continuation receives only each new user message. The simulator cannot end an
 episode: the environment stops on the interaction budget, 15 resumes, or four
 consecutive no-ops.
 
-At the interaction deadline, the environment cancels its HTTP wait and closes the
+An activation that would run into the interaction deadline gets a time limit that
+ends `activation_reply_reserve_seconds` (60 by default) before it, or half of the
+remaining budget when less than twice the reserve is left. The candidate stops
+itself at that limit and returns its own reply, with its output, usage and the agent
+outcome that names its time limit. The episode then stops on the interaction budget
+without another simulator call.
+
+A candidate that does not reply in time is stopped by the environment: at the
+interaction deadline, the environment cancels its HTTP wait and closes the
 candidate session before grading. Confirmed native close evidence represents an
 interrupted final activation explicitly; unavailable output and usage remain
 unknown. Cleanup time never grants another execution budget. Per-turn execution
@@ -36,7 +44,8 @@ Differences and hardlinks involving such a subtree fail before replacement.
 The candidate writes a SHA-256 checked archive to its private shared mount. The
 trusted helper seals a separate copy, and the fresh judge mounts that copy read-only.
 Only the small manifest and restore receipt pass through the environment host;
-archive bytes stay on shared storage until episode cleanup. The filesystem boundary
+archive bytes stay on shared storage until episode cleanup unless refusal acceptance
+requires a durable host copy. The filesystem boundary
 is the initial task roots; system directories and live processes come from the
 pinned image, and harness runtime and credential directories are excluded.
 Repository diffs are retained for simulator context and judge evidence; they are
@@ -47,7 +56,11 @@ to the grading sandbox. The judge runs once, closes, and then its verdict is rea
 A valid verdict is read even after a failed native outcome; the original outcome
 and transport error remain separate evidence. Missing or invalid verdicts remain
 unmeasured, masked results with independent cleanup receipts. Infrastructure failures are never
-converted into candidate zeroes. The environment parses task memory declarations
+converted into candidate zeroes. With `accept_judge_refusals`, a structured judge
+refusal without a verdict is accepted only after retaining a checksum-verified
+submission archive and pinned task metadata. It remains a masked zero and is
+reported as an explicit evaluation exclusion, settled without automatic retries.
+Other judge errors and all candidate/capture/cleanup checks retain their behavior. The environment parses task memory declarations
 explicitly and retains the declared resource limit.
 
 Correctness uses the frozen rubric weights and a 0.85 pass threshold. User

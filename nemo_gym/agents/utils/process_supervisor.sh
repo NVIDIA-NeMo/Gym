@@ -13,7 +13,9 @@
 # a CLI started in its own session or a service a tool daemonized during the stop. /proc is scanned
 # when the stop begins and on every polling round until nothing reached still runs.
 #
-# Not reached: processes that had already left the harness when the stop began (detached
+# With --subreaper-python the Linux supervisor adopts orphaned descendants, including detached services,
+# and cleans them up before its receipt on both natural and forced exits.
+# Otherwise not reached: processes that had already left the harness when the stop began (detached
 # services), which are left for the sandbox owner, and a process that leaves the harness between two
 # scans after dropping the marker from its environment. The receipt confirms that no reached
 # process can still run; it is not a sandbox-empty check. Its "stopped" field says the stop file,
@@ -59,17 +61,23 @@
 # spends snapshotted and not running is not counted. A pause that stops the harness also ends when the
 # harness is gone.
 #
+# --abandon IDENTITY ends a launch for good after a restore of such a snapshot, when nothing of it may run
+# again: it sends KILL, never CONT, to the supervisor IDENTITY names, the shell that started it, every
+# process carrying its marker and their descendants, and writes a stopped, abandoned receipt unless the
+# supervisor wrote one.
+#
 # usage: process_supervisor.sh --timeout SECONDS --cleanup-timeout SECONDS --receipt PATH --stop-file PATH
 #        [--expire-file PATH]
 #        [--pause-file PATH --paused PATH --continue-file PATH --continued PATH [--max-pause SECONDS]
 #         [--pause-mode stop|hold]]
 #        -- COMMAND...
+#        process_supervisor.sh --abandon IDENTITY --receipt PATH [--cleanup-timeout SECONDS]
 
 # An inherited BASH_ENV or SHELLOPTS must not turn an expected failure into a missing receipt.
 set +o errexit +o nounset +o pipefail
 
 usage() {
-    echo "usage: process_supervisor.sh --timeout S --cleanup-timeout S --receipt PATH --stop-file PATH [--expire-file PATH] [--pause-file PATH --paused PATH --continue-file PATH --continued PATH [--max-pause S] [--pause-mode stop|hold]] -- COMMAND..." >&2
+    echo "usage: process_supervisor.sh --timeout S --cleanup-timeout S --receipt PATH --stop-file PATH [--expire-file PATH] [--subreaper-python PATH] [--pause-file PATH --paused PATH --continue-file PATH --continued PATH [--max-pause S] [--pause-mode stop|hold]] -- COMMAND..." >&2
     exit 2
 }
 
@@ -158,11 +166,13 @@ scan() {
         leader=${group[pid]}
         if [[ -n ${kept[pid]} || $pid == "$$" ]]; then
             continue
+        elif ((subreaper_active)) && [[ ${parent[pid]} == "$$" ]]; then
+            inside[pid]=1
         elif [[ -n ${tracked[pid]} && ${tracked[pid]} == "${start[pid]}" ]]; then
             inside[pid]=1
         elif [[ -n ${groups[leader]+set} && ${start[leader]-${groups[leader]}} == "${groups[leader]}" ]]; then
             inside[pid]=1
-        elif ((preserving)) && marked "$pid" "${start[pid]}"; then
+        elif ((preserving && !subreaper_active)) && marked "$pid" "${start[pid]}"; then
             inside[pid]=1
         fi
     done
@@ -174,7 +184,7 @@ scan() {
             inside[pid]=1 changed=1
         done
     done
-    if ((!preserving)); then
+    if ((!preserving && !subreaper_active)); then
         for pid in "${!parent[@]}"; do
             [[ -z ${inside[pid]} && $pid != "$$" ]] && marked "$pid" "${start[pid]}" && preserved[pid]=${start[pid]}
         done
@@ -239,6 +249,8 @@ pause_mode=stop
 # Named in every acknowledgement once the supervisor has claimed the launch; empty until then, whatever the
 # environment holds under this name.
 identity=
+# The command line of a shell running this script, for --abandon to tell the shell that started a supervisor.
+SUPERVISOR_NAME=process_supervisor.sh
 
 write_receipt() {
     local foreign=
@@ -398,9 +410,93 @@ serve_pause() {
     return 0
 }
 
+# Abandon the launch of the supervisor whose identity is $1 (PID.START), after a restore of a snapshot that
+# kept its processes (see the header). Kills, and never continues, the supervisor, the shell that started it
+# outside its own group, every process carrying its marker, and their descendants, until none runs or the
+# cleanup timeout passes. A process reached once stays reached, by PID and start time: one that outlives its
+# parent is reparented, out of the tree a later scan walks. Writes a stopped, abandoned receipt unless the
+# supervisor wrote one; succeeds when nothing it reached still runs.
+abandon() {
+    local supervisor=${1%%.*} entry pid shell= word limit changed confirmed=true error=null
+    local -a parent=() doomed=() start=() reached=()
+    [[ $1 == *.* && $supervisor =~ ^[0-9]+$ && ${1#*.} =~ ^[0-9]+$ ]] || { echo "--abandon needs PID.START" >&2; return 2; }
+    started=${1#*.} marker=NEMO_GYM_SUPERVISOR=$1
+    # The shell that started the supervisor in a new process group waits for it and passes on its status.
+    if stat_fields "$supervisor" && [[ ${fields[19]} == "$started" ]]; then
+        while IFS= read -r -d '' word; do
+            [[ $word == *"/$SUPERVISOR_NAME" || $word == "$SUPERVISOR_NAME" ]] && shell=${fields[1]}
+        done 2>/dev/null <"/proc/${fields[1]}/cmdline"
+    fi
+    # The shell is reached by PID and start time, like every other process, so a later holder of its PID is not.
+    [[ $shell ]] && stat_fields "$shell" && reached[shell]=${fields[19]}
+    now
+    limit=$((NOW + ${cleanup:-1000}))
+    while :; do
+        parent=() doomed=() start=()
+        for entry in /proc/[0-9]*; do
+            pid=${entry#/proc/}
+            [[ $pid != "$$" ]] && stat_fields "$pid" || continue
+            [[ ${fields[0]} == [ZX] ]] && continue
+            parent[pid]=${fields[1]} start[pid]=${fields[19]}
+            if [[ ($pid == "$supervisor" && ${fields[19]} == "$started") || ${reached[pid]-} == "${fields[19]}" ]] ||
+                marked "$pid" "${fields[19]}"; then
+                doomed[pid]=1
+            fi
+        done
+        changed=1
+        while ((changed)); do
+            changed=0
+            for pid in "${!parent[@]}"; do
+                [[ -z ${doomed[pid]} && -n ${doomed[parent[pid]]} ]] || continue
+                doomed[pid]=1 changed=1
+            done
+        done
+        ((${#doomed[@]})) || break
+        for pid in "${!doomed[@]}"; do
+            reached[pid]=${start[pid]}
+            # A process that exited since the scan can have handed its PID on: signal only the process it reached.
+            stat_fields "$pid" && [[ ${fields[19]} == "${start[pid]}" ]] && kill -KILL "$pid" 2>/dev/null
+        done
+        now
+        if ((NOW >= limit)); then
+            confirmed=false error='"An abandoned process did not exit"'
+            break
+        fi
+        sleep 0.05
+    done
+    if [[ ! -e $receipt ]]; then
+        printf '{"cleanup_confirmed": %s, "return_code": null, "error": %s, "timed_out": false, "stopped": true, "abandoned": true}' \
+            "$confirmed" "$error" >"$receipt.tmp" && mv -f "$receipt.tmp" "$receipt"
+    fi
+    [[ $confirmed == true ]]
+}
+
 # Tests source the functions above without running the supervisor.
 [[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
 
+if [[ ${1-} == --abandon ]]; then
+    (($# >= 2)) || usage
+    abandon_identity=$2
+    shift 2
+    while (($#)); do
+        (($# >= 2)) || usage
+        case $1 in
+        --receipt) receipt=$2 ;;
+        --cleanup-timeout) cleanup=$(centiseconds "$2") || { echo "--cleanup-timeout must be finite and positive" >&2; exit 2; } ;;
+        *) echo "unexpected argument: $1" >&2; exit 2 ;;
+        esac
+        shift 2
+    done
+    [[ -n ${receipt-} ]] || usage
+    abandon "$abandon_identity"
+    exit
+fi
+
+subreaper_active=0
+if [[ ${1-} == --subreaper-active ]]; then
+    subreaper_active=1
+    shift
+fi
 arguments=("$@")
 while (($#)) && [[ $1 != -- ]]; do
     (($# >= 2)) || usage
@@ -408,6 +504,7 @@ while (($#)) && [[ $1 != -- ]]; do
     --timeout) timeout=$(centiseconds "$2") || { echo "--timeout must be finite and positive" >&2; exit 2; } ;;
     --cleanup-timeout) cleanup=$(centiseconds "$2") || { echo "--cleanup-timeout must be finite and positive" >&2; exit 2; } ;;
     --receipt) receipt=$2 ;;
+    --subreaper-python) subreaper_python=$2 ;;
     --stop-file) stop_file=$2 ;;
     --expire-file) expire_file=$2 ;;
     --pause-file) pause_file=$2 ;;
@@ -452,6 +549,19 @@ if [[ ${NEMO_GYM_SUPERVISOR-} != detached ]] && stat_fields $$ && [[ ${fields[2]
     done
     wait "$supervisor"
     exit
+fi
+
+# Linux reparents orphaned grandchildren to their nearest subreaper, even if they started their own
+# process group. Set it on this detached supervisor itself (the setting survives exec, not fork).
+if [[ -n ${subreaper_python-} ]] && ((!subreaper_active)); then
+    exec "$subreaper_python" -I -c '
+import ctypes, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+    err = ctypes.get_errno()
+    raise OSError(err, os.strerror(err))
+os.execv(sys.argv[1], [sys.argv[1], sys.argv[2], "--subreaper-active", *sys.argv[3:]])
+' "$BASH" "$0" "${arguments[@]}"
 fi
 
 return_code=null timed_out=false stopping=0 preserving=0 forced=0 foreign_signals=0 requested_stop=false
@@ -552,7 +662,7 @@ return_code=$?
 now
 deadline=$((NOW + cleanup))
 while :; do
-    if ((forced)); then
+    if ((forced || subreaper_active)); then
         scan || break
     else
         reached_alive || break

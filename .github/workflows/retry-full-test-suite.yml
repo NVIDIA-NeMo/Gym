@@ -3,35 +3,74 @@
 
 name: Retry full test suite infrastructure failures
 
-on:
-  workflow_run:
-    workflows: ["Full test suite"]
-    types: [completed]
+run-name: "Retry full test suite run ${{ inputs.run_id }}"
 
-permissions:
-  actions: write
-  contents: read
+# An organization automation dispatches this workflow when a "Full test suite"
+# run completes. The run ID is a hint: the first step re-reads the run and stops
+# unless it is a failed first attempt of the full test suite on the default
+# branch of this repository.
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: ID of the completed Full test suite run
+        required: true
+        type: string
+
+permissions: {}
 
 concurrency:
-  group: retry-full-test-suite-${{ github.event.workflow_run.id }}
+  group: retry-full-test-suite-${{ inputs.run_id }}
   cancel-in-progress: false
 
 jobs:
-  retry-failed-jobs:
-    name: Retry failed jobs
-    if: >-
-      github.event.workflow_run.conclusion == 'failure' &&
-      github.event.workflow_run.run_attempt == 1 &&
-      github.event.workflow_run.head_repository.full_name == github.repository &&
-      github.event.workflow_run.head_branch == github.event.repository.default_branch
+  classify-failed-jobs:
+    name: Classify failed jobs
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      head_sha: ${{ steps.run.outputs.head_sha }}
+      retryable: ${{ steps.classify.outputs.retryable }}
+      failed_job_ids: ${{ steps.classify.outputs.failed_job_ids }}
     env:
       GH_TOKEN: ${{ github.token }}
-      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       REPOSITORY: ${{ github.repository }}
-      RUN_ID: ${{ github.event.workflow_run.id }}
+      RUN_ID: ${{ inputs.run_id }}
     steps:
-      - name: Classify failure and retry failed jobs
+      - name: Read the run
+        id: run
+        run: |
+          set -euo pipefail
+          if [[ ! "${RUN_ID}" =~ ^[1-9][0-9]{0,17}$ ]]; then
+            echo "::error::Input run_id must be a positive integer workflow run ID."
+            exit 1
+          fi
+
+          head_sha=$(
+            gh api "repos/${REPOSITORY}/actions/runs/${RUN_ID}" |
+              jq -r --arg branch "${DEFAULT_BRANCH}" --arg repository "${REPOSITORY}" '
+                select(.name == "Full test suite" and .path == ".github/workflows/full-test-suite.yml" and
+                  .run_attempt == 1 and .status == "completed" and .conclusion == "failure" and
+                  .head_branch == $branch and .head_repository.full_name == $repository) | .head_sha'
+          )
+          if [[ -z "${head_sha}" ]]; then
+            echo "Run ${RUN_ID} is not a failed first attempt of Full test suite on ${DEFAULT_BRANCH}; not retrying."
+            exit 0
+          fi
+          if [[ ! "${head_sha}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Run ${RUN_ID} has no valid head commit SHA."
+            exit 1
+          fi
+          echo "head_sha=${head_sha}" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Classify failed jobs
+        id: classify
+        if: steps.run.outputs.head_sha != ''
+        env:
+          HEAD_SHA: ${{ steps.run.outputs.head_sha }}
         run: |
           set -euo pipefail
           gh api \
@@ -55,9 +94,61 @@ jobs:
             fi
           done
 
-          if [[ "${retryable}" != true ]]; then
+          {
+            echo "failed_job_ids=$(printf '%s\n' "${failed_job_ids[@]}" | sort -n | paste -sd ' ' -)"
+            echo "retryable=${retryable}"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  # Only this job can start a retry, and it runs no repository code.
+  retry-failed-jobs:
+    name: Retry failed jobs
+    needs: [classify-failed-jobs]
+    if: >-
+      !cancelled() &&
+      needs.classify-failed-jobs.outputs.head_sha != ''
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CLASSIFY_RESULT: ${{ needs.classify-failed-jobs.result }}
+      CLASSIFIED_JOB_IDS: ${{ needs.classify-failed-jobs.outputs.failed_job_ids }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      HEAD_SHA: ${{ needs.classify-failed-jobs.outputs.head_sha }}
+      REPOSITORY: ${{ github.repository }}
+      RETRYABLE: ${{ needs.classify-failed-jobs.outputs.retryable }}
+      RUN_ID: ${{ inputs.run_id }}
+    steps:
+      - name: Retry failed jobs
+        run: |
+          set -euo pipefail
+          if [[ "${CLASSIFY_RESULT}" != success ]]; then
+            echo "Failed jobs could not be classified; not retrying the run."
+            exit 1
+          fi
+          if [[ "${RETRYABLE}" != true ]]; then
             echo "At least one failed job was deterministic; not retrying the run."
             exit 0
+          fi
+
+          run_state=$(gh api "repos/${REPOSITORY}/actions/runs/${RUN_ID}" \
+            --jq '[.name, .path, .run_attempt, .status, .conclusion, .head_branch, .head_sha, .head_repository.full_name] | @tsv')
+          expected=$(printf '%s\t' "Full test suite" ".github/workflows/full-test-suite.yml" 1 completed failure \
+            "${DEFAULT_BRANCH}" "${HEAD_SHA}" "${REPOSITORY}")
+          if [[ "${run_state}" != "${expected%$'\t'}" ]]; then
+            echo "Run ${RUN_ID} is no longer a failed first attempt of Full test suite on ${DEFAULT_BRANCH}; not retrying."
+            exit 0
+          fi
+
+          failed_job_ids=$(
+            gh api --paginate \
+              "repos/${REPOSITORY}/actions/runs/${RUN_ID}/attempts/1/jobs?per_page=100" \
+              --jq '.jobs[] | select(.conclusion == "failure" and .name != "Server suite") | .id' |
+              sort -n | paste -sd ' ' -
+          )
+          if [[ -z "${failed_job_ids}" || "${failed_job_ids}" != "${CLASSIFIED_JOB_IDS}" ]]; then
+            echo "::error::The failed jobs differ from the jobs the classifier marked retryable."
+            exit 1
           fi
 
           gh api --method POST "repos/${REPOSITORY}/actions/runs/${RUN_ID}/rerun-failed-jobs"

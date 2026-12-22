@@ -80,7 +80,8 @@ The task sandbox runs on OpenSandbox:
   do not share one by accident
 
 The agent runs inside the sandbox and calls the model and resources servers from there, so pass
-`++use_absolute_ip=true` when the servers' default addresses are not reachable from the sandbox.
+`++use_absolute_ip=true` when the servers' default addresses are not reachable from the sandbox. With a model sidecar
+(see `resources_servers/gdpval/README.md`) it calls only the resources server.
 
 By default deliverables are graded by a **panel** of judges (GPT-5.5, Gemini 3.1
 Pro Preview, Claude Opus 4.8), one sampled per call. See
@@ -553,7 +554,7 @@ Replace `opencode` with `openclaw` for OpenClaw.
 
 - The rows, the task tools and the deliverables directory work as for Pi, and these are not AA v2 scores either.
   Each harness installs its pinned runtime in the task sandbox at the start of each episode (OpenCode 1.17.11,
-  OpenClaw 2026.6.11 on Node.js 22).
+  OpenClaw 2026.11.5 on Node.js 24.22.3).
 - The model sees the task tools as `gdpval_resources_server_<tool>` in OpenCode and
   `gdpval_resources_server__<tool>` in OpenClaw. Their built-in web tools are off, and the task's `web_search` and
   `fetch_web_page` are provided instead; the sandbox still has egress, so shell commands can reach the web too.
@@ -580,11 +581,11 @@ Replace `opencode` with `openclaw` for OpenClaw.
 `benchmarks/gdpval/nooa.yaml` runs [NOOA](../../responses_api_agents/nooa_agent/README.md) in the task sandbox the
 resources server lends it. Follow the [NOOA GDPval tutorial](../../fern/versions/latest/pages/evaluation-tutorials/nooa-gdpval.mdx)
 to configure the policy model, prepare the data, and run the benchmark.
-NOOA calls the task tools as methods in its Python cell, such as `await self.finish(reason=..., paths=[...])`, through
+NOOA calls the task tools as methods in its Python cell, such as `await self.task_tools.finish(reason=..., paths=[...])`, through
 the resources server's HTTP routes.
 
 - NOOA's own task instruction ends a run with `return_result(TaskResult(...))`, which submits no files. The rows
-  therefore use `prompts/nooa.yaml`: `prompts/harness-neutral.yaml` plus one sentence that names `self.finish` and says
+  therefore use `prompts/nooa.yaml`: `prompts/harness-neutral.yaml` plus one sentence that names `self.task_tools.finish` and says
   to call it before `return_result`. A run that ends with `return_result` alone is judged as an empty submission.
 - As for the other harnesses, the prompt and the harness differ from the certified Stirrup setup, so these are not
   AA v2 scores.
@@ -618,6 +619,8 @@ gym eval run \
 - OpenHands reports a run that reaches its `timeout` as `stop_reason: timeout`, so GDPVal's `agent_timeout` rule
   (which requires `wall_time`) does not apply, as for Codex. A timed-out run that reaches verification without
   submitting is judged as an empty submission, and so is a run that reaches `max_iterations` (250 here).
+- OpenHands stops each task-tool call after 300 seconds, its own fixed limit, so a slower `web_search` or
+  `fetch_web_page` returns a tool error at 300 s; `mcp_tool_timeout_seconds` (300) can only lower it.
 - Change a harness setting with `++gdpval_openhands_agent.responses_api_agents.openhands_agent.<key>=<value>`.
 
 ## Multi-judge panel
@@ -878,7 +881,7 @@ gym eval run \
     --split benchmark \
     --output results/gdpval_minimax_judge.jsonl \
     ++gdpval_resources_server.resources_servers.gdpval.reward_mode=comparison \
-    ++gdpval_resources_server.resources_servers.gdpval.reference_models...=...
+    ++gdpval_resources_server.resources_servers.gdpval.reference_deliverables_dir=/path/to/reference/output
 ```
 
 The overlay repoints the benchmark's existing `gdpval_judge_model` proxy at your
@@ -898,8 +901,9 @@ Notes:
   [Judge input options](#judge-input-options)). Lower the DPI or these caps if
   you hit `finish_reason: length`.
 - **Idle proxies**: the benchmark's three panel proxies still start (no GPU).
-  Drop them with `~gdpval_gpt55_judge_model ~gdpval_gemini31_judge_model
-  ~gdpval_claude48_judge_model` for a fully clean run.
+  For a fully clean run, set them to null with `++gdpval_gpt55_judge_model=null
+  ++gdpval_gemini31_judge_model=null ++gdpval_claude48_judge_model=null`. A `~name`
+  deletion fails here: command-line overrides apply before the `--config` files load.
 - **Video**: MiniMax-M3 reads video natively, so video deliverables are passed as
   native `video_url` media blocks (not filename stubs) via
   `judge_handles_video: true`.
@@ -920,15 +924,29 @@ Kimi-K2.6 vLLM engine with its vision tower as the single judge
 copy of the weights instead of `moonshotai/Kimi-K2.6`.
 
 ```bash
-gym eval run --benchmark gdpval --model-type vllm_model \
+gym eval run --model-type vllm_model \
+    --config benchmarks/gdpval/config.yaml \
     --config resources_servers/gdpval/configs/gdpval_kimi_local_judge.yaml \
     --split benchmark --output results/gdpval_kimi_judge.jsonl \
     ++gdpval_resources_server.resources_servers.gdpval.reward_mode=comparison \
-    ++gdpval_resources_server.resources_servers.gdpval.reference_models...=...
+    ++gdpval_resources_server.resources_servers.gdpval.reference_deliverables_dir=/path/to/reference/output
 ```
 
+With `KIMI_CHECKPOINT_PATH` set, the model server sends that path as the request's `model`, so add it to the
+engine's served model names as well, or vLLM answers 404 to every judge request:
+
+```bash
+    "++gdpval_judge_model_local.responses_api_models.local_vllm_model.vllm_serve_kwargs.served_model_name=[moonshotai/Kimi-K2.6,$KIMI_CHECKPOINT_PATH]"
+```
+
+Pass the benchmark config with `--config` before the overlay, as above, not with `--benchmark gdpval`. `gym eval run`
+loads `--config` files before `--benchmark` files, so with `--benchmark gdpval` the benchmark's `judge_panel`,
+`judge_model_server` and `judge_pdf_max_pages` replace the overlay's: the frontier panel grades, and the Kimi engine
+starts but is not used. The same holds for the other judge overlays in `resources_servers/gdpval/configs/`.
+
 The same page-cap notes apply as for MiniMax-M3. The benchmark's four OpenAI
-judge proxies start idle; drop them with `~<name>` if you want a clean run.
+judge proxies start idle; for a clean run, set them to null as above, plus
+`++gdpval_judge_model=null`.
 
 ## Aggregate metrics
 

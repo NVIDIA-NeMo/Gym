@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 if [[ -f "$STUB_DIR/squeue_timeout" ]]; then
     echo "slurm_load_jobs error: Socket timed out on send/recv operation" >&2; exit 1
 fi

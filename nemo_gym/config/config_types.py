@@ -540,6 +540,8 @@ class Domain(str, Enum):
     - `translation`           — machine translation quality (e.g. WMT).
     - `asr`                   — speech recognition and speech transcription (e.g. LibriSpeech, the Open ASR leaderboard,
       meeting transcription).
+    - `audio_understanding`   — audio question answering and reasoning over speech, sound and music (e.g. MMAU-Pro,
+      AIR-Bench, VoiceBench).
     - `e2e`                   — end-to-end pipelines spanning multiple capabilities at once.
     - `rlhf`                  — preference / reward-model / LLM-as-judge evaluations.
     - `other`                 — catch-all when no specific domain above applies.
@@ -555,6 +557,7 @@ class Domain(str, Enum):
     GAMES = "games"
     TRANSLATION = "translation"
     ASR = "asr"
+    AUDIO_UNDERSTANDING = "audio_understanding"
     E2E = "e2e"
     RLHF = "rlhf"
     OTHER = "other"
@@ -571,7 +574,11 @@ class DatasetConfig(BaseModel):
     taskset: Optional[str] = Field(
         default=None,
         min_length=1,
-        description="Taskset identifier used to materialize and route this dataset's tasks to an Environment Server.",
+        description=(
+            "Names this dataset's tasks; every result records it in `_ng_taskset`. When `environment_server_routes` "
+            "lists it, the dataset's rows become episode requests for that Environment Server, which also carry it in "
+            "`task_id.taskset`; otherwise they stay flat rows and route as before."
+        ),
     )
 
     num_repeats: int = Field(default=1, ge=1)
@@ -674,7 +681,11 @@ class BenchmarkDatasetConfig(BaseModel):
     taskset: Optional[str] = Field(
         default=None,
         min_length=1,
-        description="Taskset identifier used to materialize and route this dataset's tasks to an Environment Server.",
+        description=(
+            "Names this dataset's tasks; every result records it in `_ng_taskset`. When `environment_server_routes` "
+            "lists it, the dataset's rows become episode requests for that Environment Server, which also carry it in "
+            "`task_id.taskset`; otherwise they stay flat rows and route as before."
+        ),
     )
     prompt_config: Optional[Path] = None
     num_repeats: int = Field(default=1, ge=1)
@@ -697,8 +708,8 @@ class BenchmarkDatasetConfig(BaseModel):
             "Only needed when the config is ambiguous: the dataset is declared on a resources "
             "server that several agents reference. The pin must name one of those agents — rows "
             "are dispatched along the agent -> resources server edge, so any other value is a "
-            "config error. Unambiguous configs resolve without it. A dataset that declares `taskset` "
-            "routes to an Environment Server, not an agent, and cannot set it."
+            "config error. Unambiguous configs resolve without it. A dataset whose taskset "
+            "`environment_server_routes` lists routes to that Environment Server, not an agent, and cannot set it."
         ),
     )
 

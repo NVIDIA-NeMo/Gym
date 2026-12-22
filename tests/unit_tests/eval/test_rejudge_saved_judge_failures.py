@@ -3,6 +3,7 @@
 """The in-place re-judgment of a run's saved judge failures at the end of its collection."""
 
 import time
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -12,15 +13,23 @@ import pytest
 from nemo_gym import rollout_reverification
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.eval.rollout_reverification import (
+    OutputPaths,
     RolloutReverificationConfig,
+    _prepare_payloads,
     bind_judge_failures,
     due_judge_failures,
     rejudge_saved_judge_failures,
     settle_rejudgments,
 )
-from nemo_gym.rollouts.rollout_records import logical_rollout_id, materialized_path_for
+from nemo_gym.rollouts.rollout_records import (
+    is_rejudgment_failure_of,
+    is_rejudgment_of,
+    logical_rollout_id,
+    materialized_path_for,
+)
 from nemo_gym.rollouts.rollout_recovery import RunManifest, manifest_path_for
 from nemo_gym.rollouts.rollout_store import RolloutStore
+from tests.unit_tests.artifacts.test_rollout_rows import DATA_URL, REFERENCE, request_with
 from tests.unit_tests.rollouts.test_rollout_store import snapshot
 
 
@@ -28,7 +37,12 @@ ANSWER = {"object": "response", "id": "resp_saved", "status": "completed", "outp
 
 
 def _run(
-    tmp_path: Path, *, judge_failures: int, rollouts: int = 3, evidence: dict | None = None
+    tmp_path: Path,
+    *,
+    judge_failures: int,
+    rollouts: int = 3,
+    evidence: dict | None = None,
+    failure_fields: dict | Callable[[int], dict] | None = None,
 ) -> tuple[Path, list[dict]]:
     """A managed run of ``rollouts`` rollouts: the first ``judge_failures`` failed to judge, the others scored 1.0."""
     rows = [{"_ng_task_index": i, "_ng_rollout_index": 0, "agent_ref": {"name": "agent"}} for i in range(rollouts)]
@@ -54,6 +68,7 @@ def _run(
                         "response": ANSWER,
                     }
                     | (evidence or {})
+                    | (failure_fields(index) if callable(failure_fields) else failure_fields or {})
                 )
                 store.record_outcome(failure)
                 failures.append(failure)
@@ -150,6 +165,60 @@ def test_a_rejudgment_that_fails_again_spends_a_failure_attempt(tmp_path, classe
     assert RolloutStore.read(output)._state.failure_count(identity) == spent + 1
 
 
+def test_a_rejudgment_that_fails_again_is_saved_once_without_inline_media(tmp_path):
+    media = {"ng_agent_observations": {"records": [{"conversation": [{"content": [{"image_url": DATA_URL}]}]}]}}
+    output, _ = _run(tmp_path, judge_failures=1, evidence=media)
+    # The judge failure as the run saved it, which is what a re-judging pass binds.
+    [failure] = RolloutStore.read(output).failures()
+    assert failure["ng_agent_observations"]["records"][0]["conversation"][0]["content"][0]["image_url"] == REFERENCE
+    identity = logical_rollout_id(failure)
+    with RolloutStore.open_for_rejudgment(output) as store:
+        pending = store.admit_rejudgment(failure)
+        # The verifier's reply echoes the task's request, image included.
+        again = failure | {
+            "_ng_failure_id": "judge-0-again",
+            "responses_create_params": request_with(DATA_URL),
+            "_ng_rejudged_failure_id": failure["_ng_failure_id"],
+            "_ng_rejudge_operation_id": pending.operation_id,
+            "_ng_rejudge_admitted_at": pending.admitted_at,
+        }
+        assert store.record_rejudgment(failure, again)
+        # A pass that runs again after an interruption finds the settlement already saved.
+        assert store.record_rejudgment(failure, again) is False
+        store.close_rejudgment(identity, pending.operation_id)
+
+    [settled] = RolloutStore.read(output).failures()
+    assert settled["_ng_failure_id"] == "judge-0-again"
+    assert settled["responses_create_params"] == request_with(REFERENCE)
+
+
+def test_a_judge_failure_is_judged_again_with_its_full_input(tmp_path):
+    # A judge that reads the task's image gets it from the materialized inputs, not from the shortened failure row.
+    rows = [{"_ng_task_index": 0, "_ng_rollout_index": 0, "responses_create_params": request_with(DATA_URL)}]
+    source = tmp_path / "source.jsonl"
+    source.write_bytes(orjson.dumps(rows[0]) + b"\n")
+    output = tmp_path / "rollouts.jsonl"
+    with RolloutStore.start_or_resume(
+        output, lambda: (rows, RunManifest.create(source, rows, {}, {})), resume=False
+    ) as store:
+        [row] = store.pending()
+        store.record_dispatch(row)
+        store.record_outcome(row | {"_ng_failure_class": "judge_failed", "_ng_failure_id": "j-0", "response": ANSWER})
+    [failure] = RolloutStore.read(output).failures()
+    assert failure["responses_create_params"] == request_with(REFERENCE)
+
+    [payload] = _prepare_payloads(
+        materialized_path_for(output),
+        output,
+        OutputPaths(output=tmp_path / "out.jsonl", failures=tmp_path / "out_failures.jsonl"),
+        resume_from_cache=False,
+        selected_rollouts=[failure],
+    )
+
+    assert payload["responses_create_params"] == request_with(DATA_URL)
+    assert payload["response"] == ANSWER
+
+
 @pytest.mark.parametrize("classes", JUDGE_CLASSES)
 def test_a_spent_judge_failure_is_refused_whichever_class_names_it(tmp_path, monkeypatch, classes):
     """The budget check is the binding's other single-field comparison, which neither case above reaches."""
@@ -192,6 +261,151 @@ def test_a_spent_judge_failure_is_left_out_of_the_binding_only_when_asked(tmp_pa
             judge_failed_only=True,
             skip_spent_judge_failures=True,
         )
+
+
+_UNPARSEABLE_JUDGE_FAILURE = {"_ng_failure_class": "judge_unparseable", "_ng_failure_legacy_class": "judge_failed"}
+
+
+def test_the_binding_takes_the_judge_failures_the_ordinary_selection_takes(tmp_path):
+    # A judge failure whose canonical class is judge_unparseable keeps judge_failed as its retained classification.
+    output, failures = _run(tmp_path, judge_failures=4, rollouts=6, failure_fields=_UNPARSEABLE_JUDGE_FAILURE)
+    expected = sorted(logical_rollout_id(failure) for failure in failures)
+    assert due_judge_failures(output) == expected  # the ordinary selection takes all four
+    assert sorted(bind_judge_failures(output)["failures"]) == expected  # and so does the binding
+
+
+def test_a_spent_judge_failure_with_a_retained_classification_is_still_spent(tmp_path, monkeypatch):
+    monkeypatch.setenv("NEMO_GYM_MAX_ROLLOUT_ATTEMPTS", "1")
+    output, _ = _run(tmp_path, judge_failures=1, failure_fields=_UNPARSEABLE_JUDGE_FAILURE)
+    assert due_judge_failures(output) == []
+    with pytest.raises(ConfigError, match="has spent its 1 saved failure attempts"):
+        bind_judge_failures(output)
+    assert bind_judge_failures(output, skip_spent=True)["failures"] == {}
+
+
+async def test_a_pass_settles_judge_failures_of_both_classes_in_one_batch(tmp_path, monkeypatch):
+    output, failures = _run(
+        tmp_path, judge_failures=2, failure_fields=lambda index: _UNPARSEABLE_JUDGE_FAILURE if index == 1 else {}
+    )
+
+    async def reply(task, json):
+        return json | {"reward": 1.0}
+
+    posted = _verifier(monkeypatch, reply)
+
+    assert await rejudge_saved_judge_failures({"output_jsonl_fpath": str(output)}, output) == 2
+
+    assert sorted(posted) == [0, 1]
+    scored, failed, pending = _state(output)  # reopened from disk: both grades were saved
+    assert all(scored[logical_rollout_id(failure)] == 1.0 for failure in failures)
+    assert pending == {}
+    assert due_judge_failures(output) == []
+    assert await rejudge_saved_judge_failures({"output_jsonl_fpath": str(output)}, output) == 0
+    assert sorted(posted) == [0, 1]  # a second pass makes no verifier call
+
+
+async def test_a_repeat_judge_failure_with_a_retained_classification_is_saved_and_counted(tmp_path, monkeypatch):
+    monkeypatch.setenv("NEMO_GYM_MAX_ROLLOUT_ATTEMPTS", "2")
+    output, (failure,) = _run(tmp_path, judge_failures=1, rollouts=1, failure_fields=_UNPARSEABLE_JUDGE_FAILURE)
+
+    async def reply(task, json):
+        # The judge fails again: the same saved answer, a fresh failure, the canonical class and the retained one.
+        event = {"event_id": "judge-again", "boundary": "resources_server", "failure_kind": "judge_failed"}
+        return json | {
+            "_ng_failure_events": {"judge-again": event},
+            "_ng_failure_id": "judge-again",
+            "_ng_failure_class": "judge_unparseable",
+            "_ng_failure_legacy_class": "judge_failed",
+            "failure_kind": "judge_failed",
+            "mask_sample": True,
+            "reward": 0.0,
+        }
+
+    posted = _verifier(monkeypatch, reply)
+
+    assert await rejudge_saved_judge_failures({"output_jsonl_fpath": str(output)}, output) == 0
+    assert posted == [0]
+    store = RolloutStore.read(output, import_legacy=False)  # reopened from disk
+    (saved,) = store.failures()
+    assert saved["_ng_failure_id"] == "judge-again"  # the new failure persisted, it was not withdrawn
+    assert saved["_ng_rejudged_failure_id"] == failure["_ng_failure_id"]
+    assert len(store.failures()) == 1 and store.manifest.pending_rejudge == {}
+    assert due_judge_failures(output) == []  # both attempts are spent
+    assert await rejudge_saved_judge_failures({"output_jsonl_fpath": str(output)}, output) == 0
+    assert posted == [0]  # a second pass makes no verifier call
+
+
+@pytest.mark.parametrize("fields", [{}, _UNPARSEABLE_JUDGE_FAILURE], ids=["judge_failed", "judge_unparseable"])
+def test_a_judge_failure_of_either_class_binds_its_rejudgment_and_a_repeat_failure(tmp_path, fields):
+    _, (first, *_) = _run(tmp_path, judge_failures=1, failure_fields=fields)
+    run = {"_ng_run_id": "run-1", "_ng_attempt_index": 0}
+    failure = first | run
+    scored = {k: v for k, v in failure.items() if not k.startswith("_ng_failure")} | {
+        "failure_kind": None,
+        "mask_sample": False,
+        "reward": 1.0,
+        "_ng_rejudged_failure_id": failure["_ng_failure_id"],
+    }
+    again = failure | {"_ng_failure_id": "judge-again", "_ng_rejudged_failure_id": failure["_ng_failure_id"]}
+    assert is_rejudgment_of(failure, scored)
+    assert is_rejudgment_failure_of(failure, again)
+    classless = {k: v for k, v in failure.items() if not k.startswith("_ng_failure")}
+    assert not is_rejudgment_failure_of(classless, again)  # a classless saved result is not a judge failure
+
+
+# A saved answer with usage, as the response schema of the collecting run wrote it.
+USAGE_ANSWER = ANSWER | {
+    "usage": {"input_tokens": 3, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 2}
+}
+
+
+def _reparsed(answer: dict) -> dict:
+    """``answer`` as a newer response schema parses it again: two fields the saved answer lacks, with no value."""
+    details = answer["usage"]["input_tokens_details"] | {"cache_write_tokens": None}
+    return answer | {"prompt_cache_options": None, "usage": answer["usage"] | {"input_tokens_details": details}}
+
+
+def test_a_rejudgment_binds_its_saved_answer_when_the_schema_adds_or_drops_empty_fields(tmp_path):
+    _, (first, *_) = _run(tmp_path, judge_failures=1, failure_fields={"response": USAGE_ANSWER | {"user": None}})
+    failure = first | {"_ng_run_id": "run-1", "_ng_attempt_index": 0}
+    scored = {k: v for k, v in failure.items() if not k.startswith("_ng_failure")} | {
+        "failure_kind": None,
+        "mask_sample": False,
+        "reward": 1.0,
+        "_ng_rejudged_failure_id": failure["_ng_failure_id"],
+    }
+    again = failure | {"_ng_failure_id": "judge-again", "_ng_rejudged_failure_id": failure["_ng_failure_id"]}
+    saved = failure["response"]
+    # Fields added with no value, and an empty field dropped, leave the saved answer as it was.
+    for same in (_reparsed(saved), {k: v for k, v in saved.items() if k != "user"}):
+        assert is_rejudgment_of(failure, scored | {"response": same})
+        assert is_rejudgment_failure_of(failure, again | {"response": same})
+    # A field added with a value, a changed value or a dropped value is another answer.
+    for other in (
+        _reparsed(saved) | {"prompt_cache_options": {"key": "k"}},
+        saved | {"id": "resp_other"},
+        {k: v for k, v in saved.items() if k != "usage"},
+        saved | {"output": [{"type": "message"}]},
+    ):
+        assert not is_rejudgment_of(failure, scored | {"response": other})
+        assert not is_rejudgment_failure_of(failure, again | {"response": other})
+
+
+async def test_a_grade_returned_with_a_newer_response_schema_settles_the_judge_failure(tmp_path, monkeypatch):
+    output, [failure] = _run(tmp_path, judge_failures=1, failure_fields={"response": USAGE_ANSWER})
+
+    async def reply(task, json):
+        # The resources server parses the saved answer with its own response schema and returns it with the grade.
+        return json | {"response": _reparsed(json["response"]), "reward": 1.0}
+
+    posted = _verifier(monkeypatch, reply)
+
+    assert await rejudge_saved_judge_failures({"output_jsonl_fpath": str(output)}, output) == 1
+
+    assert posted == [failure["_ng_task_index"]]
+    scored, failed, pending = _state(output)
+    assert scored[logical_rollout_id(failure)] == 1.0 and failed == [] and pending == {}
+    assert due_judge_failures(output) == []
 
 
 async def test_a_run_without_due_judge_failures_judges_nothing(tmp_path, monkeypatch):
@@ -801,3 +1015,141 @@ def test_judge_only_binding_refuses_a_saved_run_without_a_failure_cap(tmp_path):
         bind_judge_failures(output)
 
     assert snapshot(output) == before
+
+
+def _referenced_judge_failure(tmp_path: Path, root: str) -> tuple[Path, dict, dict[str, str]]:
+    """A run whose only rollout failed to judge, saved with ``row_media: reference`` under ``root``.
+
+    The policy call and the agent's tool output hold one screenshot, the failed judge call another. Returns the run's
+    rollouts file, the saved failure row and the images.
+    """
+    from nemo_gym.trajectory.row_media import capture_media_location, reference_row_media, rollouts_media_location
+    from nemo_gym.utils.path_utils import resolved_config_path_for
+    from tests.helpers.single_agent_turn import _agent_response
+
+    images = {name: "data:image/png;base64," + text * 3000 for name, text in (("screen", "QUFB"), ("judge", "QkJC"))}
+    rows = [
+        {
+            "_ng_task_index": 0,
+            "_ng_rollout_index": 0,
+            "agent_ref": {"name": "agent"},
+            "responses_create_params": {"input": "Solve the task"},
+        }
+    ]
+    source = tmp_path / "source.jsonl"
+    source.write_bytes(orjson.dumps(rows[0]) + b"\n")
+    prepare = Mock(
+        side_effect=lambda: (rows, RunManifest.create(source, rows, {}, {"agent": {"responses_api_agents": {}}}))
+    )
+    output = tmp_path / "rollouts.jsonl"
+    location = rollouts_media_location(output, "0-0")
+    if root == "model_call_capture_dir":
+        # The collector saves the run's config beside the rows; it names the capture dir their media is in.
+        resolved_config_path_for(output).write_text(f"model_call_capture_dir: {tmp_path / 'captures'}\n")
+        location = capture_media_location(tmp_path / "captures", "0-0")
+
+    def call(call_id: str, url: str) -> dict:
+        content = [{"type": "input_image", "image_url": url, "detail": "auto"}]
+        return {"model_call_id": call_id, "request": {"input": [{"role": "user", "content": content}]}}
+
+    screenshot = [{"type": "input_image", "image_url": images["screen"], "detail": "auto"}]
+    tool_output = {"type": "function_call_output", "call_id": "view-1", "output": screenshot}
+    with RolloutStore.start_or_resume(output, prepare, resume=False) as store:
+        (row,) = store.pending()
+        store.record_dispatch(row)
+        failure = row | {
+            "_ng_failure_class": "judge_failed",
+            "_ng_failure_id": "judge-0",
+            "failure_kind": "judge_failed",
+            "mask_sample": True,
+            "reward": 0.0,
+            "response": _agent_response().model_dump(mode="json"),
+            "ng_agent_observations": {
+                "source": "agent",
+                "records": [{"kind": "agent_invocation", "invocation_id": "root", "conversation": [tool_output]}],
+            },
+            "ng_trajectory": {
+                "task_id": "t",
+                "rollout_id": "0-0",
+                # The judge's call comes first, so the policy call's index changes when it is dropped.
+                "model_calls": [call("judge-1", images["judge"]), call("policy-1", images["screen"])],
+                "verifier_invocations": [
+                    {
+                        "invocation_id": "old-verifier",
+                        "status": "failed",
+                        "failure_kind": "judge_failure",
+                        "model_calls": [{"model_call_id": "judge-1"}],
+                    }
+                ],
+            },
+        }
+        assert reference_row_media(failure, location).references == 3
+        store.record_outcome(failure)
+    return output, failure, images
+
+
+@pytest.mark.parametrize("root", ["rollouts_dir", "model_call_capture_dir"])
+async def test_a_rejudgment_forwards_referenced_images_and_its_settled_row_restores_them(tmp_path, monkeypatch, root):
+    """``forward_agent_evidence`` sends the verifier the images a ``row_media: reference`` row keeps as blobs, not
+    its null placeholders, and the selected row that settles the judge failure restores every image it holds."""
+    from pydantic import Field
+
+    from nemo_gym.server_runtime.base_resources_server import BaseVerifyRequest, BaseVerifyResponse
+    from nemo_gym.trajectory.row_media import NG_ROW_MEDIA_KEY, restore_row_media, row_media_dirs
+    from nemo_gym.trajectory.trajectory_record import AgentObservationBundle, TrajectoryRecord
+    from nemo_gym.utils.path_utils import failures_path_for
+
+    class EvidenceVerifyRequest(BaseVerifyRequest):
+        """A /verify that grades from the agent evidence it is forwarded, and echoes it back."""
+
+        ng_trajectory: TrajectoryRecord | None = Field(default=None, exclude_if=lambda value: value is None)
+        ng_agent_observations: AgentObservationBundle | None = Field(
+            default=None, exclude_if=lambda value: value is None
+        )
+
+    class EvidenceVerifyResponse(EvidenceVerifyRequest, BaseVerifyResponse):
+        pass
+
+    output, failure, images = _referenced_judge_failure(tmp_path, root)
+    saved_failure = orjson.dumps(failure)
+    seen: list[tuple[str | None, list[str | None]]] = []
+
+    async def reply(task, json):
+        received = EvidenceVerifyRequest.model_validate(json).model_dump(mode="json")
+        [invocation] = received["ng_agent_observations"]["records"]
+        calls = received["ng_trajectory"]["model_calls"]
+        seen.append(
+            (
+                invocation["conversation"][0]["output"][0]["image_url"],
+                [call["request"]["input"][0]["content"][0]["image_url"] for call in calls],
+            )
+        )
+        graded = received | {
+            "reward": 1.0,
+            "ng_verifier_invocations": [{"invocation_id": "new-verifier", "status": "completed"}],
+        }
+        return json | EvidenceVerifyResponse.model_validate(graded).model_dump(mode="json")
+
+    _verifier(monkeypatch, reply)
+    run_config = {"output_jsonl_fpath": str(output), "forward_agent_evidence": True}
+    assert await rejudge_saved_judge_failures(run_config, output) == 1
+
+    # The verifier graded what the agent saw.
+    assert seen == [(images["screen"], [images["judge"], images["screen"]])]
+    # The judge failure the settlement is bound to stays as it was saved, its media still referenced.
+    assert failures_path_for(output).read_bytes() == saved_failure + b"\n"
+    (settled,) = RolloutStore.read(output, import_legacy=False).selected("success")
+    assert settled["reward"] == 1.0
+    capture_dirs, rollouts_dir = row_media_dirs(output)
+    restored = restore_row_media(settled, capture_dirs=capture_dirs, rollouts_dir=rollouts_dir)
+    assert NG_ROW_MEDIA_KEY not in restored
+    [policy] = restored["ng_trajectory"]["model_calls"]  # the failed judge's call is dropped
+    assert policy["request"]["input"][0]["content"][0]["image_url"] == images["screen"]
+    [invocation] = restored["ng_agent_observations"]["records"]
+    assert invocation["conversation"][0]["output"][0]["image_url"] == images["screen"]
+    # The trajectory, rebuilt from the saved failure, keeps its policy image by reference; the verifier's echo of the
+    # observations replaced them, so they are inline.
+    assert [path[0] for path, _ in settled[NG_ROW_MEDIA_KEY]["blobs"]] == ["ng_trajectory"]
+    # Settled once: a later pass has nothing left to judge.
+    assert await rejudge_saved_judge_failures(run_config, output) == 0
+    assert len(seen) == 1

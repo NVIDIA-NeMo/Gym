@@ -30,6 +30,8 @@ The local index is written first, because it cannot fail the submit: a failure t
 
 A machine that loses its index (a recycled pod, a cleared cache) no longer finds the submission: `gym eval resubmit` fails with `No submission '<id>' in this machine's job index`. Where the run directory is mounted, add `--run-dir <run directory>`. The entry is rebuilt from the run's `gym-job.json` only when that record names the submission, the directory is named after it and is the record's `run_dir`, and every benchmark's job directory lies inside it. Each restore appends a line (source, SHA-256, user, host) to `index-restores.jsonl` in the index directory. An entry that exists is left as it is.
 
+A copy of a run directory keeps the submission id. When the index already has the submission in another run directory, `--run-dir` refuses the command and changes nothing, so a command never acts on a directory it was not given. A copy is not a run of its own: its saved job script still names the original directory as its working directory and in its container mounts, so a resubmit of the copy would run in the original. If the indexed entry is stale, for example one restored from a copy, remove it from the index (`$XDG_CACHE_HOME/nemo-gym/jobs`, by default `~/.cache/nemo-gym/jobs`) and run the command again with the run's own directory.
+
 ## Manifest fields
 
 `gym-job.json` is a `SubmissionRecord`:
