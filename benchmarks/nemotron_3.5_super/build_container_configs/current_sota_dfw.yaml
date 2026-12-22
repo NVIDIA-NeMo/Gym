@@ -36,8 +36,6 @@ shared_run_warmup_env_vars:
   SBATCH_CPU_QOS: normal
   MOUNTS: /lustre:/lustre,${oc.env:PWD}:${oc.env:PWD},${oc.env:PWD}:/opt/Gym
 
-  MOONCAKE_SSD_PATH: /raid/scratch
-
   LOCAL_RIPGREP_BINARY_PATH: /lustre/fsw/portfolios/nemotron/projects/nemotron_agents_dev/users/bxyu/pipeline/results/rg
 
 warmup:
