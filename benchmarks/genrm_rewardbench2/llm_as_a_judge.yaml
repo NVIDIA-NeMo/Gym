@@ -10,6 +10,7 @@ genrm_rewardbench2_benchmark_agent:
       datasets:
         - name: genrm_rewardbench2_llm_as_a_judge
           type: benchmark
+          taskset: genrm_rewardbench2
           jsonl_fpath: benchmarks/genrm_rewardbench2/data/rewardbench2_llm_as_a_judge_validation.jsonl
           prepare_script: benchmarks/genrm_rewardbench2/prepare_llm_as_a_judge.py
           prompt_config: null

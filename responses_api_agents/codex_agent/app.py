@@ -32,7 +32,7 @@ from typing import Any, ClassVar, Literal, Mapping, Optional
 from uuid import uuid4
 
 from fastapi import HTTPException, Request
-from pydantic import ConfigDict, Field, PrivateAttr, model_validator
+from pydantic import ConfigDict, Field, JsonValue, PrivateAttr, model_validator
 
 from nemo_gym.agents import (
     AGENT_TIMEOUT_METADATA_KEY,
@@ -52,6 +52,7 @@ from nemo_gym.agents import (
     SandboxSession,
     SimpleResponsesAPIAgent,
     check_sandbox_access_env,
+    harness_kill_evidence,
     resolve_agent_timeout,
     restrict_sandbox_network,
     stage_skills,
@@ -81,6 +82,7 @@ from nemo_gym.core import (
     NeMoGymResponseReasoningItem,
     NeMoGymResponseUsage,
     UnsupportedContentError,
+    current_model_call_reasoning_effort,
     split_text_and_media,
 )
 from nemo_gym.models.token_capture import CONTEXT_LENGTH_EXCEEDED_ERROR_CODE
@@ -103,7 +105,7 @@ from responses_api_agents.codex_agent.observability import (
     parse_codex_usage,
     read_codex_observations,
 )
-from responses_api_agents.codex_agent.sandbox import LAUNCHER_FILE, CodexSandboxSession, harness_kill_evidence
+from responses_api_agents.codex_agent.sandbox import LAUNCHER_FILE, CodexSandboxSession
 from responses_api_agents.codex_agent.setup_codex import ensure_codex
 from responses_api_agents.codex_agent.tool_host import (
     codex_config_overrides,
@@ -112,7 +114,7 @@ from responses_api_agents.codex_agent.tool_host import (
     tool_host_paths,
     tool_host_setup_command,
 )
-from responses_api_agents.codex_agent.transport import rate_limit_proxy
+from responses_api_agents.codex_agent.transport import rate_limit_proxy, served_terminal_response_id
 
 
 LOG = logging.getLogger(__name__)
@@ -867,6 +869,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
     config: CodexAgentConfig
     # Sandbox sessions run the CLI inside the task sandbox, which calls the model server from there.
     calls_model_from_sandbox: ClassVar[bool] = True
+    supports_row_reasoning_effort: ClassVar[bool] = True
     sem: Semaphore = None
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -1404,6 +1407,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
         )
         if failure is None and error:
             harness_kill = harness_kill_evidence(
+                harness="Codex",
                 cleanup=cleanup,
                 cleanup_receipt_missing=state.session.cleanup_receipt_missing,
                 launch_return_code=state.session.launch_return_code,
@@ -1664,8 +1668,14 @@ class CodexAgent(SimpleResponsesAPIAgent):
             raise failure
         if error and not reported_model_error:
             raise HTTPException(502, f"Codex execution failed: {error}")
+        # Under capture, name the response by the root thread's last served call, so terminal attribution can match it.
+        terminal_response_id = (
+            served_terminal_response_id(state.model_attempts or [], invocation_id)
+            if self._token_id_capture_enabled()
+            else None
+        )
         response = NeMoGymResponse(
-            id=f"resp_{uuid4().hex}",
+            id=terminal_response_id or f"resp_{uuid4().hex}",
             created_at=int(time()),
             model=self._effective_model(),
             object="response",
@@ -1853,6 +1863,9 @@ class CodexAgent(SimpleResponsesAPIAgent):
             config["developer_instructions"] = developer_instructions
         if self.config.extra_config:
             config = _deep_merge(config, deepcopy(self.config.extra_config))
+        row_effort = current_model_call_reasoning_effort()
+        if row_effort:
+            config["model_reasoning_effort"] = row_effort
         if mcp_servers:
             config["mcp_servers"] = {**config.get("mcp_servers", {}), **mcp_servers}
         return config
@@ -1907,12 +1920,13 @@ class CodexAgent(SimpleResponsesAPIAgent):
         rollout_id: Optional[str] = None,
         *,
         timeout: float | None = None,
+        model_attempts: list[dict[str, JsonValue]] | None = None,
     ) -> tuple[str, str, Optional[AgentObservationBundle], bool]:
         """Run ``codex exec --json`` and return (stdout, model_name, observations, timed_out).
 
         When ``rollout_id`` is set and a model server is configured, the per-rollout capture prefix
         is applied to the provider base_url so the CLI's streaming /v1/responses calls correlate to
-        this rollout.
+        this rollout, and ``model_attempts`` receives the forwarder's record of each model call.
         """
         timeout = self.config.timeout if timeout is None else timeout
         await self._ensure_local_runtime()
@@ -1934,7 +1948,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
         try:
             if rollout_id is not None and self.config.model_server is not None:
                 config["model_providers"]["gym"]["base_url"] = await stack.enter_async_context(
-                    rate_limit_proxy(base_url, rollout_id)
+                    rate_limit_proxy(base_url, rollout_id, attempts=model_attempts)
                 )
             # Inside the try so a bad skills_path (raising in stage_skills) still cleans up the
             # partially-created home in the finally rather than leaking it per failing request.
@@ -2091,6 +2105,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
         system_prompt = "\n\n".join(system_parts) if system_parts else None
         timeout = resolve_agent_timeout(body.metadata, ceiling=self.config.timeout)
 
+        model_attempts: list[dict[str, JsonValue]] = []
         stdout, model_name, observations, timed_out = await self._run_codex(
             user_message,
             system_prompt=system_prompt,
@@ -2098,6 +2113,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
             skills_path=skills_path,
             rollout_id=rollout_id,
             timeout=timeout,
+            model_attempts=model_attempts,
         )
         output_items, usage = parse_exec_jsonl(stdout)
 
@@ -2121,9 +2137,15 @@ class CodexAgent(SimpleResponsesAPIAgent):
 
         input_tokens = usage.get("input_tokens", 0)
         output_tokens = usage.get("output_tokens", 0)
+        # Under capture, name the response by the root thread's last served call, so terminal attribution can match it.
+        terminal_response_id = (
+            served_terminal_response_id(model_attempts, rollout_id)
+            if rollout_id is not None and self._token_id_capture_enabled()
+            else None
+        )
 
         response = NeMoGymResponse(
-            id=f"resp_{uuid4().hex}",
+            id=terminal_response_id or f"resp_{uuid4().hex}",
             created_at=int(time()),
             model=model_name,
             object="response",

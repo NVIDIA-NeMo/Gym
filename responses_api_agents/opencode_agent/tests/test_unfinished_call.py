@@ -163,7 +163,8 @@ def test_by_default_a_call_cut_off_mid_response_stays_in_the_reply(setup, tmp_pa
     assert "token_usage_detail_unavailable" in gap_codes(receipt["agent_observations"])
     trajectory = receipt["trajectory"]
     assert [turn["source_message_id"] for turn in trajectory["turns"]] == ["message-1", "message-2", "message-3"]
-    assert "turns_unavailable" in gap_codes(trajectory)
+    # The step the time limit cut is not reported as unreadable: the limit explains why it has no finish.
+    assert "turns_unavailable" not in gap_codes(trajectory)
     assert tool_records(receipt)["tool-3"]["status"] == "incomplete"
 
 
@@ -194,8 +195,9 @@ def test_a_timeout_after_the_last_response_keeps_completed_calls(setup, tmp_path
     trajectory = receipt["trajectory"]
     turns = [turn["source_message_id"] for turn in trajectory["turns"]]
     assert turns == [f"message-{index}" for index in range(1, calls + 1)]
-    # A call still running its tools has no finish reason yet, so its turn is reported unreadable either way.
-    assert ("turns_unavailable" in gap_codes(trajectory)) is (last is not None)
+    # A call still running its tools has no finish reason yet. The time limit cut that step, so its turn is not
+    # reported as unreadable, with the exclusion or without it.
+    assert "turns_unavailable" not in gap_codes(trajectory)
     assert set(tool_records(receipt)) == set(expected)
     invocation = root_invocation(receipt)
     assert (invocation["status"], invocation["error_type"]) == ("incomplete", "timeout")

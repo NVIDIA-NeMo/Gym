@@ -13,6 +13,7 @@ in22_gen_agent:
       datasets:
         - name: in22_gen
           type: benchmark
+          taskset: indic/in22
           jsonl_fpath: benchmarks/indic/in22/data/in22_gen_benchmark.jsonl
           prepare_script: benchmarks/indic/in22/prepare.py
           prompt_config: benchmarks/indic/in22/prompts/default.yaml

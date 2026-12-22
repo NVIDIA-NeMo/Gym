@@ -240,7 +240,7 @@ unless you override it):
 ```bash
 gym env start \
     --model-type vllm_model \
-    --benchmark finance_sec_search/config_no_web_search \
+    --benchmark finance_sec_search/no_web_search \
     +use_cache=true \
     +cache_dir=/shared/cache/finance_sec_search
 ```
@@ -328,7 +328,7 @@ public benchmark lives in `benchmarks/finance_sec_search/`. It downloads the
 
 ```bash
 # Prepare via Gym CLI (recommended — used by gym env start with benchmark configs):
-gym eval prepare --benchmark finance_sec_search/config_no_web_search
+gym eval prepare --benchmark finance_sec_search/no_web_search
 
 # Or run the script directly:
 python benchmarks/finance_sec_search/prepare.py            # without web_search

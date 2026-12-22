@@ -31,6 +31,7 @@ PolyMath additions are at the metric-aggregation layer:
 
 ```bash
 gym env start \
+    --config nemo_gym/sandbox/providers/docker/configs/docker.yaml \
     --model-type vllm_model \
     --resources-server polymath
 ```

@@ -314,6 +314,54 @@ class TestApp:
         assert res.reward == approx(0.0)
         assert len(res.judge_evaluations) == 1
 
+    @mark.parametrize(
+        ("strict", "texts", "message_fields", "response_fields", "expected_reward"),
+        [
+            (False, ["[[A!=B]] then [[A=B]]"], {}, {}, 1.0),
+            (True, ["[[A!=B]] then [[A=B]]"], {}, {}, None),
+            (True, ["[[A=B]] then [[A!=B]]"], {}, {}, None),
+            (True, ["[[A=B]]"], {}, {"status": "in_progress"}, None),
+            (True, ["[[A=B]] then [[A=B]]"], {}, {}, 1.0),
+            (True, ["[[A!=B]]"], {}, {}, 0.0),
+            (False, ["[[A!=B]]", "[[A=B]]"], {}, {}, 1.0),
+            (True, ["[[A!=B]]", "[[A=B]]"], {}, {}, None),
+            (True, ["[[A=B]]", "[[A!=B]]"], {}, {}, None),
+            (True, ["[[A=", "B]]"], {"phase": "final_answer"}, {}, 1.0),
+            (True, ["[[A=B]]"], {"status": "incomplete"}, {"status": "completed"}, None),
+            (True, ["[[A=B]]"], {"phase": "commentary"}, {}, None),
+            (True, ["[[A=B]]"], {}, {"error": {"code": "server_error", "message": "failed"}}, None),
+        ],
+    )
+    async def test_mask_unresolved_judgments(
+        self, config, strict, texts, message_fields, response_fields, expected_reward
+    ):
+        config.mask_unresolved_judgments = strict
+        server_mock = MagicMock(spec=ServerClient)
+        message = self._msg(texts[0])
+        message.content = [self._msg(text).content[0] for text in texts]
+        data = json.loads(self._create_response("judge", message))
+        data["output"][-1].update(message_fields)
+        data.update(response_fields)
+        server_mock.post = AsyncMock(return_value=MagicMock(read=AsyncMock(return_value=json.dumps(data))))
+        server = LLMJudgeResourcesServer(config=config, server_client=server_mock)
+        policy = NeMoGymResponse.model_validate_json(self._create_response("policy", self._msg("A short proof.")))
+        req = LLMJudgeVerifyRequest(
+            responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
+            response=policy,
+            expected_answer="Reference proof.",
+        )
+        result = await judge_failsafe(server.verify)(req)
+        if expected_reward is None:
+            row = json.loads(result.body)
+            assert (row["reward"], row["mask_sample"], row["failure_kind"]) == (0.0, True, JUDGE_UNPARSEABLE)
+            assert row["response"] == policy.model_dump(mode="json")
+        else:
+            assert (result.reward, result.mask_sample) == (expected_reward, False)
+            if strict:
+                metrics = server.compute_metrics([[result.model_dump(mode="json")]])
+                assert "judgement_parsing_issue_rate/no_verdict" not in metrics
+        server_mock.post.assert_awaited_once()
+
     @mark.parametrize("case", ["no label", "cut with a label", "swap pass cut"])
     async def test_a_judge_reply_without_a_usable_verdict_masks_the_row(
         self, config: LLMJudgeResourcesServerConfig, case: str
@@ -364,11 +412,13 @@ class TestApp:
         assert row["_ng_failure_class"] == "judge_failed"
         assert row["response"] == req.response.model_dump(mode="json")
 
+    @mark.parametrize("strict", [False, True])
     @mark.parametrize("reason", ["max_output_tokens", "content_filter"])
     async def test_zero_token_judge_stop_uses_its_reason(
-        self, config: LLMJudgeResourcesServerConfig, reason: str
+        self, config: LLMJudgeResourcesServerConfig, reason: str, strict: bool
     ) -> None:
         # vllm_model answers a prompt longer than the judge's window with an empty reply cut before any output token.
+        config.mask_unresolved_judgments = strict
         refused = json.loads(self._create_response("f", self._msg(""))) | {
             "status": "incomplete",
             "incomplete_details": {"reason": reason},

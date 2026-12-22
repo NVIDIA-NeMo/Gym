@@ -91,6 +91,35 @@ def split_gym_reasoning(text: str) -> tuple[str | None, str]:
     return match.group(1), text[match.end() :].lstrip()
 
 
+def _steps_cut_by_time_limit(message_rows: list[Row], session_ids: set[str]) -> set[str]:
+    """Return the assistant message that was still open in each session when the time limit ended OpenCode.
+
+    The time limit ends OpenCode inside a step, so the last assistant message of a session can lack its step-finish
+    part, or every part. A sandbox session's rollout stop and expired checkpoint pause end OpenCode the same way and
+    count as the time limit here. Only a message that records a valid start time and no completion, finish reason or error
+    is such a step; an earlier unfinished message, or one whose own record is missing or says it ended, is still
+    missing evidence. So is a message that ``untranslatedContent`` marks: the OpenCode 2 store held content for it
+    that the translation did not carry over.
+    """
+    last = {}
+    for row in message_rows:
+        message = _object(row["data"])
+        if row["session_id"] in session_ids and message and message.get("role") == "assistant":
+            last[row["session_id"]] = (row["id"], message)
+    cut = set()
+    for message_id, message in last.values():
+        opencode_time = message.get("time") if isinstance(message.get("time"), dict) else {}
+        if (
+            _timestamp(opencode_time.get("created")) is not None
+            and opencode_time.get("completed") is None
+            and message.get("finish") is None
+            and not message.get("error")
+            and not message.get("untranslatedContent")
+        ):
+            cut.add(message_id)
+    return cut
+
+
 def append_opencode_turns(
     trajectory: TrajectoryRecord,
     session_ids: set[str],
@@ -100,6 +129,7 @@ def append_opencode_turns(
     model_ref: ModelServerRef | None = None,
     gym_reasoning: bool = False,
     normalized_call_ids: dict[str, str] | None = None,
+    ended_at_time_limit: bool = False,
 ) -> None:
     """Membership comes only from persisted IDs; row order numbers turns within a session.
 
@@ -109,10 +139,12 @@ def append_opencode_turns(
     step_count counts persisted step-finish events cumulatively within the session.
     With ``gym_reasoning``, the reasoning block a Gym Model Server reply's text
     starts with becomes the turn's reasoning rather than answer text.
+    With ``ended_at_time_limit``, the step that the time limit cut in each session is not reported as unavailable.
     """
     messages = {row["id"]: row for row in message_rows}
     parts = defaultdict(list)
     unavailable = set()
+    cut_by_time_limit = _steps_cut_by_time_limit(message_rows, session_ids) if ended_at_time_limit else set()
     for row in part_rows:
         message = messages.get(row["message_id"])
         if message is None or row["session_id"] not in (None, message["session_id"]):
@@ -149,8 +181,10 @@ def append_opencode_turns(
             synthetic_parent = any(part.get("type") == "subtask" for _, part in parent_parts) or (
                 bool(parent_parts) and all(part.get("synthetic") is True for _, part in parent_parts)
             )
-            # A pre-stream error or missing provider steps does not establish an empty response.
-            if not synthetic_parent:
+            # A pre-stream error or missing provider steps does not establish an empty response. A step that the time
+            # limit cut before its stream started has no part at all; parts without a step marker stay unexplained.
+            cut_before_stream = message_id in cut_by_time_limit and not message_parts
+            if not synthetic_parent and not cut_before_stream:
                 unavailable.add(message_id)
             continue
         turn_counts[session_id] += 1
@@ -162,6 +196,7 @@ def append_opencode_turns(
         if timestamp is None:
             unavailable.add(message_id)
             continue
+        cut_step = message_id in cut_by_time_limit and "step-finish" not in types
         answer, reasoning, text_parts = [], [], []
         for part_id, part in message_parts:
             kind = part.get("type")
@@ -171,6 +206,11 @@ def append_opencode_turns(
             if kind in ("text", "reasoning") and part.get("synthetic") is not True and part.get("ignored") is not True:
                 if not isinstance(part.get("text"), str):
                     unavailable.add(message_id)
+                    continue
+                part_time = part.get("time") if isinstance(part.get("time"), dict) else {}
+                if cut_step and not part["text"] and part_time.get("end") is None:
+                    # OpenCode saves a part with empty text when its stream starts. The time limit cut this one
+                    # before any of its content was saved, so it holds nothing the model wrote.
                     continue
                 if kind == "text":
                     reply_reasoning, text = (
@@ -199,7 +239,8 @@ def append_opencode_turns(
             elif kind not in {"step-start", "step-finish", "snapshot", "patch", "retry", "text", "reasoning"}:
                 unavailable.add(message_id)
         if "step-finish" not in types:
-            unavailable.add(message_id)
+            if not cut_step:
+                unavailable.add(message_id)
             if not answer and not reasoning and not text_parts:
                 continue
         # Match the invocation's Responses shape: native text-part identity belongs to

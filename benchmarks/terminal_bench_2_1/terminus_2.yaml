@@ -6,5 +6,13 @@ harbor_target: terminal_bench_2_1
 config_paths:
 - responses_api_agents/terminus_2_agent/configs/terminus_2_agent.yaml
 
+terminus_2_agent:
+  responses_api_agents:
+    terminus_2_agent:
+      # Answer a sandbox that the provider kills at its memory limit during the agent's turn with a failed
+      # response, which the Harbor environment server scores 0 (provider_oom_killed, count_as_zero) instead
+      # of retrying it: the task's memory limit is part of the benchmark.
+      report_agent_sandbox_oom: true
+
 # Eight rollouts per task, as on the resources-server path; `--num-repeats` replaces it.
 num_repeats: 8

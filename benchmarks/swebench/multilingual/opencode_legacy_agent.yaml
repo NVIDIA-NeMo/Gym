@@ -19,6 +19,7 @@ swebench_multilingual_opencode_sandboxed_agent:
       datasets:
         - name: swebench_multilingual
           type: benchmark
+          taskset: swebench/multilingual
           jsonl_fpath: benchmarks/swebench/data/swebench_multilingual_benchmark.jsonl
           prepare_script: benchmarks/swebench/multilingual/prepare.py
           num_repeats: 3
