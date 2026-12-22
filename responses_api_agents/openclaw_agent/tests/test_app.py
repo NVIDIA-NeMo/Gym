@@ -28,15 +28,21 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import psutil
 import pytest
 import yaml
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
+    ModelCallSampling,
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseFunctionToolCall,
     NeMoGymResponseOutputMessage,
+    encode_model_sampling,
+    model_sampling_context,
 )
 from nemo_gym.trajectory import AgentInvocation, ObservationGap
 from responses_api_agents.openclaw_agent.app import (
@@ -113,6 +119,28 @@ class TestSanity:
     def test_semaphore_initialized(self) -> None:
         agent = _make_agent(concurrency=4)
         assert agent.sem._value == 4
+
+
+@pytest.mark.parametrize("version", ["2026.7.1", "latest"])
+def test_local_run_rejects_unsupported_compaction_before_seed(monkeypatch: pytest.MonkeyPatch, version: str) -> None:
+    agent = _make_agent(openclaw_version="2026.11.5", compaction_enabled=False)
+    monkeypatch.setenv("OPENCLAW_VERSION", version)
+    with TestClient(agent.setup_webserver()) as client:
+        response = client.post(
+            "/run", json={"responses_create_params": {"input": "task"}, "_ng_task_index": 1, "_ng_rollout_index": 2}
+        )
+    assert response.status_code == 422
+    assert "OpenClaw" in response.json()["detail"]
+    agent.server_client.post.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_local_compaction_checks_installer_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    agent = _make_agent(openclaw_version="2026.11.5", compaction_enabled=True)
+    monkeypatch.setenv("OPENCLAW_VERSION", "2026.6.11")
+    with pytest.raises(HTTPException, match="2026.8.1") as error:
+        await agent._run_openclaw("task", None)
+    assert error.value.status_code == 422
 
 
 @pytest.mark.asyncio
@@ -371,10 +399,40 @@ class TestParseOpenclawSession:
 
 
 class TestBuildOpenclawConfig:
+    @pytest.mark.parametrize(("enabled", "expected"), [(None, False), (True, True)])
+    def test_local_compaction_enabled_precedence(self, enabled, expected) -> None:
+        local = {"agents": {"defaults": {"compaction": {"enabled": False, "mode": "default"}}}}
+        agent = _make_agent(openclaw_version="2026.11.5", openclaw_config=local, compaction_enabled=enabled)
+        cfg = agent._build_openclaw_config({})
+        assert cfg["agents"]["defaults"]["compaction"] == {"enabled": expected, "mode": "default"}
+
+    def test_compaction_mode_still_works_on_2026_6_11(self) -> None:
+        cfg = _make_agent(openclaw_version="2026.6.11", compaction_mode="safeguard")._build_openclaw_config({})
+        assert cfg["agents"]["defaults"]["compaction"] == {"mode": "safeguard"}
+
+    def test_invalid_compaction_enabled_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="compaction_enabled"):
+            _config(openclaw_version="2026.11.5", compaction_enabled="no")
+
     def test_headless_message_tool_denied(self) -> None:
         agent = _make_agent()
         cfg = agent._build_openclaw_config({})
         assert "message" in cfg["tools"]["deny"]
+
+    def test_a_forced_solver_max_preserves_the_native_summary_effort(self):
+        agent = _make_agent(
+            model_server=ModelServerRef(type="responses_api_models", name="policy"),
+            openclaw_config={"agents": {"defaults": {"compaction": {"thinkingLevel": "medium"}}}},
+        )
+        sampling = encode_model_sampling(ModelCallSampling(reasoning_effort="max"))
+        with (
+            model_sampling_context(sampling),
+            patch.object(agent, "_resolve_model_base_url", return_value="http://model/v1"),
+        ):
+            config = agent._build_openclaw_config({})
+        model = config["models"]["providers"]["nemo"]["models"][0]
+        assert model["thinkingLevelMap"]["max"] == "max"
+        assert config["agents"]["defaults"]["compaction"]["thinkingLevel"] == "medium"
 
     def test_preserves_setup_config(self) -> None:
         agent = _make_agent()
@@ -1090,6 +1148,8 @@ def _sqlite_era_transcript(
             "message": {
                 "role": "assistant",
                 "responseId": "resp-2",
+                "api": "openai-completions",
+                "stopReason": "stop",
                 "usage": usage(reasoning[1]),
                 "content": [{"type": "text", "text": answer}],
             },
@@ -1120,7 +1180,14 @@ class _SQLiteHostRun:
         self.export_call: tuple[list[str], dict] | None = None
 
     def stub(
-        self, *, agent_result, export_result=(0, "", ""), exported_id=None, reasoning=(None, None), also_exported=()
+        self,
+        *,
+        agent_result,
+        export_result=(0, "", ""),
+        exported_id=None,
+        reasoning=(None, None),
+        also_exported=(),
+        transcript: str | None = None,
     ):
         """Fake the CLI and the exporter. A failing export first writes a tool-call prefix of the transcript; each
         session in ``also_exported`` is written later, with a newer mtime, and answers with its own id."""
@@ -1134,9 +1201,9 @@ class _SQLiteHostRun:
                 session_id = exported_id or self.agent_cmd[self.agent_cmd.index("--session-id") + 1]
                 sessions = Path(cmd[4]) / "main" / "sessions"
                 sessions.mkdir(parents=True)
-                transcript = _sqlite_era_transcript(session_id, reasoning)
+                session_text = transcript if transcript is not None else _sqlite_era_transcript(session_id, reasoning)
                 root = sessions / f"{session_id}.jsonl"
-                root.write_text("\n".join(transcript.splitlines()[:3]) if failed else transcript)
+                root.write_text("\n".join(session_text.splitlines()[:3]) if failed else session_text)
                 index = {"agent:main:main": {"sessionId": session_id, "sessionFile": root.name}}
                 for offset, other_id in enumerate(also_exported, 1):
                     other = sessions / f"{other_id}.jsonl"
@@ -1193,6 +1260,98 @@ def test_sqlite_history_is_exported_and_read_by_session_id(tmp_path: Path, repor
     assert not run.work_dir.exists()
 
 
+def test_local_output_preserves_structured_reasoning_from_exported_session(tmp_path: Path) -> None:
+    messages = [
+        {"role": "system", "content": "instructions"},
+        {"role": "developer", "content": "use the available tools"},
+        {"role": "user", "content": "solve"},
+        {"role": "assistant", "reasoning_content": "check first", "content": None},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "read the file"},
+                {"type": "toolCall", "id": "call-1", "name": "read", "arguments": {}},
+            ],
+        },
+        {"role": "toolResult", "toolCallId": "call-1", "content": [{"type": "text", "text": "42"}]},
+        {
+            "role": "assistant",
+            "content": [{"type": "reasoning", "text": "use the result"}, {"type": "text", "text": "42"}],
+        },
+    ]
+    transcript = "\n".join(json.dumps({"type": "message", "message": message}) for message in messages)
+    run = _SQLiteHostRun(tmp_path)
+    with run.stub(agent_result=(0, _envelope([{"text": "fallback"}]), ""), transcript=transcript):
+        output, _, _ = run.run()
+
+    assert [item.type for item in output] == [
+        "reasoning",
+        "reasoning",
+        "function_call",
+        "function_call_output",
+        "reasoning",
+        "message",
+    ]
+    assert [item.summary[0].text for item in output if item.type == "reasoning"] == [
+        "check first",
+        "read the file",
+        "use the result",
+    ]
+    assert output[2].call_id == output[3].call_id == "call-1"
+    assert output[3].output == output[5].content[0].text == "42"
+
+
+@pytest.mark.parametrize("user_content", ["question", [{"type": "image", "mimeType": "image/png"}]])
+def test_local_output_ignores_input_before_assigning_message_ids(tmp_path: Path, user_content) -> None:
+    messages = [
+        {"role": "user", "content": user_content},
+        {"role": "assistant", "content": [{"type": "text", "text": "answer"}]},
+    ]
+    transcript = "\n".join(json.dumps({"type": "message", "message": message}) for message in messages)
+    run = _SQLiteHostRun(tmp_path)
+    with run.stub(agent_result=(0, _envelope([]), ""), transcript=transcript):
+        output, _, _ = run.run()
+
+    [answer] = output
+    assert answer.id == "msg-0"
+    assert answer.content[0].text == "answer"
+
+
+@pytest.mark.parametrize("envelope_answer", ["answer from the envelope", None])
+def test_local_reasoning_only_transcript_keeps_any_envelope_answer(tmp_path: Path, envelope_answer) -> None:
+    transcript = json.dumps(
+        {"type": "message", "message": {"role": "assistant", "content": [{"type": "thinking", "thinking": "work"}]}}
+    )
+    run = _SQLiteHostRun(tmp_path)
+    with run.stub(agent_result=(0, _envelope([], final_text=envelope_answer), ""), transcript=transcript):
+        output, _, _ = run.run()
+
+    assert [item.type for item in output] == (["reasoning", "message"] if envelope_answer else ["reasoning"])
+    assert output[0].summary[0].text == "work"
+    if envelope_answer:
+        assert output[1].content[0].text == envelope_answer
+
+
+@pytest.mark.parametrize("exit_code", [0, 1, None])
+def test_local_sqlite_terminal_id_requires_successful_run(tmp_path: Path, exit_code):
+    run = _SQLiteHostRun(tmp_path)
+    terminal_ids = []
+    cli_result = (exit_code, "", "") if exit_code is not None else TimeoutError("openclaw timed out")
+    with run.stub(agent_result=cli_result):
+        output, _, _ = run.run(terminal_id_collector=terminal_ids.append)
+    assert output[-1].content[0].text == "42"
+    assert terminal_ids == (["resp-2"] if exit_code == 0 else [])
+
+
+def test_local_session_discovered_by_mtime_cannot_supply_terminal_id(tmp_path: Path):
+    run = _SQLiteHostRun(tmp_path, extra_args=["--session-key", "agent:main:main"])
+    terminal_ids = []
+    with run.stub(agent_result=(0, "", ""), exported_id="root", also_exported=["child"]):
+        output, _, _ = run.run(terminal_id_collector=terminal_ids.append)
+    assert output[-1].content[0].text == "child"
+    assert not terminal_ids
+
+
 def test_timed_out_run_reads_partial_sqlite_history_by_forced_session_id(tmp_path: Path) -> None:
     run = _SQLiteHostRun(tmp_path)
     with run.stub(agent_result=TimeoutError("openclaw timed out")):
@@ -1225,6 +1384,56 @@ def test_failed_sqlite_export_keeps_the_envelope_answer(tmp_path: Path, export_r
     assert response.usage.input_tokens == 3 and response.usage.output_tokens == 2
     assert "OpenClaw transcript export failed" in caplog.text
     assert not run.work_dir.exists()
+
+
+@pytest.mark.parametrize("version", ["2026.6.11", "2026.9.5-beta.1", "latest"])
+def test_local_max_checks_the_installer_override_before_seeding(monkeypatch, version):
+    agent = _make_agent(openclaw_version="2026.11.5")
+    monkeypatch.setenv("OPENCLAW_VERSION", version)
+    with TestClient(agent.setup_webserver()) as client:
+        response = client.post(
+            "/run",
+            json={
+                "responses_create_params": {"input": "task"},
+                "_ng_task_index": 1,
+                "_ng_rollout_index": 2,
+                "_ng_model_sampling": {"reasoning_effort": "max"},
+            },
+        )
+    assert response.status_code == 422
+    assert "max" in response.json()["detail"]
+    agent.server_client.post.assert_not_called()
+
+
+@pytest.mark.parametrize("override", [{"command": "/other/openclaw"}, {"env": {"PATH": "/other"}}])
+def test_max_checks_the_actual_launcher_before_onboarding(tmp_path, override, monkeypatch):
+    monkeypatch.delenv("OPENCLAW_VERSION", raising=False)
+    run = _SQLiteHostRun(tmp_path, openclaw_version="2026.11.5", **override)
+    execute = AsyncMock(return_value=(0, "OpenClaw 2026.9.4 (3a9d69d)", ""))
+    with (
+        model_sampling_context(encode_model_sampling(ModelCallSampling(reasoning_effort="max"))),
+        patch.object(run.agent, "_run_exec", execute),
+        pytest.raises(HTTPException, match="2026.9.4") as error,
+    ):
+        run.run()
+    assert error.value.status_code == 422
+    execute.assert_awaited_once()
+    assert execute.await_args.args[0] == [*run.agent.config.command_parts, "--version"]
+
+
+@pytest.mark.parametrize("effort", ["low", "none", "max", None])
+@pytest.mark.parametrize("flag", [["--thinking", "medium"], ["--thinking=medium"]])
+def test_host_solver_effort_respects_positional_separator(tmp_path, effort, flag):
+    extra_args = [*flag, "--", "--thinking", "low"]
+    run = _SQLiteHostRun(tmp_path, openclaw_version="2026.11.5", thinking="high", extra_args=extra_args)
+    sampling = encode_model_sampling(ModelCallSampling(reasoning_effort=effort)) if effort else None
+    with model_sampling_context(sampling), run.stub(agent_result=(0, '{"payloads":[{"text":"42"}]}', "")):
+        run.run()
+    options = run.agent_cmd[: run.agent_cmd.index("--")]
+    expected = ["--thinking", "off" if effort == "none" else effort] if effort else flag
+    assert options[-len(expected) :] == expected
+    assert run.agent_cmd[run.agent_cmd.index("--") :] == ["--", "--thinking", "low"]
+    assert run.agent.config.extra_args == extra_args
 
 
 @pytest.mark.parametrize(

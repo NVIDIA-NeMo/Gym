@@ -76,6 +76,7 @@ from nemo_gym.core import (
     NeMoGymSummary,
     NgFailureEvent,
     encode_model_sampling,
+    model_sampling_context,
     rollout_context,
 )
 from nemo_gym.models import (
@@ -127,6 +128,7 @@ from responses_api_models.vllm_model.app import (
     _transport_images,
     _transport_log_context,
     apply_sampling_overrides,
+    fold_nonleading_system_messages,
     merge_chat_extra_body,
 )
 
@@ -185,6 +187,61 @@ def test_preprocess_chat_completion_create_params_strips_strict(monkeypatch: Mon
     }
     body_dict = server._preprocess_chat_completion_create_params(MagicMock(), body_dict)
     assert "strict" not in body_dict["tools"][0]["function"]
+
+
+@mark.parametrize("route", ["/v1/chat/completions", "/v1/responses"])
+def test_tool_subvideo_and_screenshot_reach_chat_engine(monkeypatch: MonkeyPatch, route: str) -> None:
+    server = TestApp()._setup_server(monkeypatch)
+    engine = MagicMock(spec=NeMoGymAsyncOpenAI)
+    engine.create_chat_completion = AsyncMock(return_value=TestApp._served_completion("done"))
+    server._clients = [engine]
+    original = "file:///videos/original.mp4"
+    clip = "data:video/mp4;base64,Y2xpcA=="
+    frame = "data:image/jpeg;base64,ZnJhbWU="
+    tool_message = {
+        "role": "tool",
+        "tool_call_id": "cut-1",
+        "content": [
+            {"type": "video_url", "video_url": {"url": clip}},
+            {"type": "image_url", "image_url": {"url": frame, "detail": "high"}},
+        ],
+    }
+    if route == "/v1/responses":
+        body = {
+            "input": [
+                {"role": "user", "content": [{"type": "input_video", "video_url": original}]},
+                {"type": "function_call", "call_id": "cut-1", "name": "cut", "arguments": "{}"},
+                {
+                    "type": "function_call_output",
+                    "call_id": "cut-1",
+                    "output": [
+                        {"type": "input_video", "video_url": clip},
+                        {"type": "input_image", "image_url": frame, "detail": "high"},
+                    ],
+                },
+            ]
+        }
+    else:
+        body = {
+            "messages": [
+                {"role": "user", "content": [{"type": "video_url", "video_url": {"url": original}}]},
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {"type": "function", "id": "cut-1", "function": {"name": "cut", "arguments": "{}"}}
+                    ],
+                },
+                tool_message,
+            ]
+        }
+    response = TestClient(server.setup_webserver()).post(route, json=body)
+    assert response.status_code == 200, response.text
+    engine.create_chat_completion.assert_awaited_once()
+    messages = engine.create_chat_completion.await_args.kwargs["messages"]
+    assert [m["role"] for m in messages] == ["user", "assistant", "tool"]
+    assert messages[0]["content"] == [{"type": "video_url", "video_url": {"url": original}}]
+    assert messages[1]["tool_calls"][0]["id"] == "cut-1"
+    assert messages[2] == tool_message
 
 
 def test_transport_io_writer_keeps_full_payload(monkeypatch: MonkeyPatch, tmp_path) -> None:
@@ -5015,6 +5072,65 @@ class TestChatCompletionsConverter:
         assert captured_kwargs["reasoning_effort"] == "medium"
         assert captured_kwargs["chat_template_kwargs"] == {"reasoning_effort": "none", "enable_thinking": True}
 
+    @mark.parametrize(
+        ("enabled", "request_fields", "expected_kwargs"),
+        [
+            # The request's effort joins the configured template arguments, over a configured effort.
+            (True, {"reasoning_effort": "max"}, {"enable_thinking": True, "reasoning_effort": "max"}),
+            # A row's metadata.chat_template_kwargs still wins over the request's effort.
+            (
+                True,
+                {
+                    "reasoning_effort": "max",
+                    "metadata": {"chat_template_kwargs": json.dumps({"reasoning_effort": "medium"})},
+                },
+                {"enable_thinking": True, "reasoning_effort": "medium"},
+            ),
+            (True, {}, {"enable_thinking": True, "reasoning_effort": "high"}),
+            (False, {"reasoning_effort": "max"}, {"enable_thinking": True, "reasoning_effort": "high"}),
+        ],
+    )
+    def test_reasoning_effort_to_chat_template_kwargs(
+        self, enabled: bool, request_fields: dict, expected_kwargs: dict
+    ) -> None:
+        client, captured_kwargs = self._chat_client_capturing_upstream(
+            chat_template_kwargs={"enable_thinking": True, "reasoning_effort": "high"},
+            reasoning_effort_to_chat_template_kwargs=enabled,
+        )
+
+        response = client.post(
+            "/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": "hi"}], **request_fields},
+        )
+
+        assert response.status_code == 200, response.text
+        assert captured_kwargs["chat_template_kwargs"] == expected_kwargs
+        # The top-level field is kept for engines that read it.
+        assert captured_kwargs.get("reasoning_effort") == request_fields.get("reasoning_effort")
+
+    @mark.parametrize(
+        ("fields", "message"),
+        [
+            ({"is_responses_native": True}, "requires is_responses_native=false"),
+            ({"use_completions_api": True}, "requires use_completions_api=false"),
+        ],
+    )
+    def test_reasoning_effort_to_chat_template_kwargs_needs_the_chat_conversion(self, fields, message) -> None:
+        with raises(ValueError, match=message):
+            VLLMModelConfig(
+                host="0.0.0.0",
+                port=8081,
+                base_url="http://localhost:8000/v1",
+                api_key="dummy_key",  # pragma: allowlist secret
+                model="dummy_model",
+                entrypoint="",
+                name="",
+                return_token_id_information=False,
+                uses_reasoning_parser=False,
+                reasoning_effort_to_chat_template_kwargs=True,
+                **fields,
+            )
+
     def test_provider_reasoning_extensions_forwarded_unchanged(self):
         """``thinking`` / ``output_config`` pass ingress and reach vLLM as sent on the chat path."""
         client, captured_kwargs = self._chat_client_capturing_upstream()
@@ -7928,7 +8044,7 @@ class TestSamplingOverrides:
 
 
 def _sampling_model_server(
-    tmp_path, *, sampling_overrides=None, required: bool = True, policy_checkpoint: bool = False
+    tmp_path, *, sampling_overrides=None, required: bool = True, policy_checkpoint: bool = False, **config
 ) -> VLLMModel:
     global_config = {
         "observability_enabled": True,
@@ -7951,6 +8067,7 @@ def _sampling_model_server(
             uses_reasoning_parser=False,
             sampling_overrides=sampling_overrides,
             checkpoint={"policy": policy_checkpoint},
+            **config,
         ),
         server_client=MagicMock(spec=ServerClient, global_config_dict=global_config),
     )
@@ -7980,6 +8097,242 @@ _SAMPLING_BODIES = {
     # Claude Code's endpoint: Gym serves Anthropic Messages through its own Responses path.
     "messages": ({"messages": [{"role": "user", "content": "task"}], "max_tokens": 1024}, "max_tokens"),
 }
+
+
+@mark.parametrize(
+    ("dialect", "mode", "expected_status"),
+    [
+        ("chat/completions", {"is_responses_native": True}, 200),
+        ("responses", {"is_responses_native": True}, 409),
+        ("messages", {"is_responses_native": True}, 409),
+        ("chat/completions", {"use_completions_api": True, "render_chat_template": False}, 409),
+    ],
+)
+def test_effort_support_follows_the_serving_route(tmp_path, dialect, mode, expected_status):
+    server = _sampling_model_server(tmp_path, **mode)
+    provider = _sampling_provider()
+    server._clients = [provider]
+    client = TestClient(server.setup_webserver())
+    segment = encode_model_sampling(ModelCallSampling(reasoning_effort="max"))
+    response = client.post(f"/ng-sampling/{segment}/v1/{dialect}", json=_SAMPLING_BODIES[dialect][0])
+    assert response.status_code == expected_status, response.text
+    if expected_status == 200:
+        assert provider.create_chat_completion.await_args.kwargs["chat_template_kwargs"]["reasoning_effort"] == "max"
+    else:
+        assert f"/v1/{dialect}" in response.json()["detail"]
+        assert not provider.mock_calls
+
+
+@mark.parametrize("configured", [None, {"enable_thinking": True}])
+@mark.parametrize("overrides", [{}, {"reasoning_effort": None}])
+def test_row_effort_does_not_change_other_template_settings(tmp_path, configured, overrides):
+    server = _sampling_model_server(
+        tmp_path,
+        chat_template_kwargs=configured,
+        extra_body={"chat_template_kwargs": {"truncate_history_thinking": True}},
+    )
+    provider = _sampling_provider()
+    server._clients = [provider]
+    client = TestClient(server.setup_webserver())
+    local, tokenizer = _make_chat_template_model(chat_template_kwargs=configured)
+    local.config.extra_body = deepcopy(server.config.extra_body)
+    body = {
+        "messages": [{"role": "user", "content": "task"}],
+        "metadata": {"chat_template_kwargs": json.dumps(overrides)},
+    }
+    for effort in (None, "high"):
+        segment = encode_model_sampling(ModelCallSampling(reasoning_effort=effort))
+        response = client.post(f"/ng-sampling/{segment}/v1/chat/completions", json=body)
+        assert response.status_code == 200, response.text
+        added = {"reasoning_effort": effort} if effort else {}
+        expected = (configured or {}) | overrides or {"truncate_history_thinking": True}
+        assert provider.create_chat_completion.await_args.kwargs["chat_template_kwargs"] == expected | added
+        with model_sampling_context(segment):
+            local._render_messages_via_chat_template(body)
+        assert "truncate_history_thinking" not in tokenizer.last_call
+        assert tokenizer.last_call.get("enable_thinking") == (configured or {}).get("enable_thinking")
+        assert tokenizer.last_call.get("reasoning_effort") == effort
+
+
+@mark.parametrize("helper_effort", [None, "medium"])
+def test_row_preserves_extra_body_template_settings(tmp_path, helper_effort):
+    defaults = {"truncate_history_thinking": True, "reasoning_effort": "high"}
+    server = _sampling_model_server(tmp_path, extra_body={"chat_template_kwargs": defaults})
+    provider = _sampling_provider()
+    server._clients = [provider]
+    client = TestClient(server.setup_webserver())
+    segment = encode_model_sampling(ModelCallSampling(reasoning_effort="max"))
+    call_kwargs = {"keep_tool_details": True, "reasoning_effort": helper_effort}
+    body = _SAMPLING_BODIES["chat/completions"][0] | {
+        "metadata": {"extra_body": json.dumps({"chat_template_kwargs": call_kwargs})}
+    }
+    response = client.post(f"/ng-sampling/{segment}/v1/chat/completions", json=body)
+    assert response.status_code == 200, response.text
+    assert provider.create_chat_completion.await_args.kwargs["chat_template_kwargs"] == {
+        "reasoning_effort": helper_effort or "max",
+        "keep_tool_details": True,
+    }
+    assert server.config.extra_body["chat_template_kwargs"] == {
+        "truncate_history_thinking": True,
+        "reasoning_effort": "high",
+    }
+
+
+@mark.parametrize("direct, nested", [("none", "high"), ("high", "none")])
+@mark.parametrize("via_extra_body", [False, True])
+def test_helper_can_disable_thinking_during_local_rendering(tmp_path, direct, nested, via_extra_body):
+    model, tokenizer = _make_chat_template_model()
+    body = {
+        "messages": [{"role": "user", "content": "summarize"}],
+        "reasoning_effort": direct,
+        "metadata": {"chat_template_kwargs": json.dumps({"reasoning_effort": nested})},
+    }
+    if via_extra_body:
+        body["metadata"]["extra_body"] = json.dumps({"reasoning_effort": body.pop("reasoning_effort")})
+    with model_sampling_context(encode_model_sampling(ModelCallSampling(reasoning_effort="max"))):
+        model._render_messages_via_chat_template(body)
+    assert tokenizer.last_call["enable_thinking"] is False
+    assert "reasoning_effort" not in tokenizer.last_call
+    server = _sampling_model_server(tmp_path)
+    provider = _sampling_provider()
+    server._clients = [provider]
+    client = TestClient(server.setup_webserver())
+    segment = encode_model_sampling(ModelCallSampling(reasoning_effort="max"))
+    response = client.post(f"/ng-sampling/{segment}/v1/chat/completions", json=body)
+    assert response.status_code == 200
+    sent = provider.create_chat_completion.await_args.kwargs
+    assert "reasoning_effort" not in sent
+    assert "reasoning_effort" not in sent["chat_template_kwargs"]
+    assert sent["chat_template_kwargs"]["enable_thinking"] is False
+
+
+def test_row_preserves_defaults_when_the_tokenizer_renders_locally():
+    model, tokenizer = _make_chat_template_model(chat_template_kwargs={"tool_use_mode": "tool_calls"})
+    model.config.extra_body = {"chat_template_kwargs": {"truncate_history_thinking": True}, "seed": 42}
+    body = {
+        "messages": [{"role": "user", "content": "task"}],
+        "metadata": {"extra_body": json.dumps({"chat_template_kwargs": {"reasoning_effort": "medium"}})},
+    }
+    with model_sampling_context(encode_model_sampling(ModelCallSampling(reasoning_effort="max"))):
+        prompt = model._render_messages_via_chat_template(body)
+        completion = model._build_completion_body_from_chat_body(body, prompt)
+    assert "truncate_history_thinking" not in tokenizer.last_call
+    assert tokenizer.last_call["tool_use_mode"] == "tool_calls"
+    assert tokenizer.last_call["reasoning_effort"] == "medium"
+    assert "chat_template_kwargs" not in completion
+    assert completion["seed"] == 42
+
+
+@mark.parametrize(
+    ("dialect", "caller", "row_effort", "expected"),
+    [
+        ("chat/completions", {}, "max", "max"),
+        ("responses", {}, "max", "max"),
+        ("messages", {}, "max", "max"),
+        ("responses", {"reasoning": {"effort": "medium"}}, "max", "medium"),
+        ("responses", {"reasoning": {"effort": "max"}}, "medium", "max"),
+        ("chat/completions", {"reasoning_effort": "max"}, "medium", "max"),
+        ("messages", {"output_config": {"effort": "medium"}}, "max", "medium"),
+        ("messages", {"output_config": {"effort": "max"}}, "medium", "max"),
+        ("chat/completions", {"metadata": {"chat_template_kwargs": '{"reasoning_effort":"medium"}'}}, "max", "medium"),
+        ("chat/completions", {"metadata": {"chat_template_kwargs": '{"reasoning_effort":null}'}}, "max", "max"),
+    ],
+)
+def test_trained_calls_render_the_row_effort_and_keep_a_helpers_explicit_effort(
+    tmp_path, dialect, caller, row_effort, expected
+):
+    server = _sampling_model_server(tmp_path)
+    server.config.chat_template_kwargs = {"reasoning_effort": "high", "keep": True}
+    provider = _sampling_provider()
+    server._clients = [provider]
+    session = TestClient(server.setup_webserver())
+    segment = encode_model_sampling(ModelCallSampling(reasoning_effort=row_effort, max_output_tokens=73))
+    path = f"/ng-rollout/solver/ng-sampling/{segment}/v1/{dialect}"
+    body, cap_name = _SAMPLING_BODIES[dialect]
+
+    for limit in (100, 11):
+        response = session.post(path, json={**body, **caller, cap_name: limit})
+        assert response.status_code == 200, response.text
+        sent = provider.create_chat_completion.await_args.kwargs
+        assert sent["chat_template_kwargs"] == {"reasoning_effort": expected, "keep": True}
+        assert sent.get("max_completion_tokens", sent.get("max_tokens")) == min(limit, 73)
+
+
+@mark.parametrize("dialect", list(_SAMPLING_BODIES))
+@mark.parametrize("effort", ["low", "none"])
+def test_explicit_low_and_disabled_row_effort(tmp_path, dialect, effort):
+    server = _sampling_model_server(
+        tmp_path, chat_template_kwargs={"enable_thinking": True, "reasoning_effort": "high"}
+    )
+    provider = _sampling_provider()
+    server._clients = [provider]
+    segment = encode_model_sampling(ModelCallSampling(reasoning_effort=effort))
+    response = TestClient(server.setup_webserver()).post(
+        f"/ng-sampling/{segment}/v1/{dialect}", json=_SAMPLING_BODIES[dialect][0]
+    )
+    assert response.status_code == 200, response.text
+    sent = provider.create_chat_completion.await_args.kwargs
+    expected = {"enable_thinking": False} if effort == "none" else {"enable_thinking": True, "reasoning_effort": "low"}
+    assert sent["chat_template_kwargs"] == expected
+    assert "reasoning_effort" not in sent
+
+
+def test_tool_result_gets_another_turn_with_the_same_effort_and_cap(tmp_path):
+    server = _sampling_model_server(tmp_path)
+    provider = _sampling_provider()
+    server._clients = [provider]
+    session = TestClient(server.setup_webserver())
+    segment = encode_model_sampling(ModelCallSampling(reasoning_effort="medium", max_output_tokens=128))
+    path = f"/ng-rollout/solver/ng-sampling/{segment}/v1/chat/completions"
+    messages = [{"role": "user", "content": "Calculate 6 * 7 with the tool."}]
+    tool_call = {"id": "c1", "type": "function", "function": {"name": "calc", "arguments": '{"a":6,"b":7}'}}
+    response = deepcopy(provider.create_chat_completion.return_value)
+    response["choices"][0].update(
+        finish_reason="tool_calls", message={"role": "assistant", "content": None, "tool_calls": [tool_call]}
+    )
+    provider.create_chat_completion.side_effect = [response, provider.create_chat_completion.return_value]
+    first = session.post(path, json={"messages": messages, "max_tokens": 256})
+    assert first.status_code == 200, first.text
+    messages += [first.json()["choices"][0]["message"], {"role": "tool", "tool_call_id": "c1", "content": "42"}]
+    second = session.post(path, json={"messages": messages, "max_tokens": 256})
+    assert second.status_code == 200, second.text
+    for call in provider.create_chat_completion.await_args_list:
+        assert call.kwargs["chat_template_kwargs"]["reasoning_effort"] == "medium"
+        assert call.kwargs["max_completion_tokens"] == 128
+    assert provider.create_chat_completion.await_count == 2
+
+
+@mark.parametrize("sampling", [ModelCallSampling(reasoning_effort="max"), ModelCallSampling(), None])
+def test_anthropic_helper_can_disable_thinking_on_a_trained_solver_url(tmp_path, sampling):
+    server = _sampling_model_server(tmp_path)
+    server.config.chat_template_kwargs = {"reasoning_effort": "high", "other": 1}
+    provider = _sampling_provider()
+    server._clients = [provider]
+    response = TestClient(server.setup_webserver()).post(
+        f"/ng-rollout/summary/ng-sampling/{encode_model_sampling(sampling)}/v1/messages",
+        json={**_SAMPLING_BODIES["messages"][0], "thinking": {"type": "disabled"}},
+    )
+    assert response.status_code == 200, response.text
+    sent = provider.create_chat_completion.await_args.kwargs
+    expected = {"enable_thinking": False} if sampling and sampling.reasoning_effort else {"reasoning_effort": "high"}
+    assert sent["chat_template_kwargs"] == {"other": 1, **expected}
+    assert "reasoning_effort" not in sent
+
+
+def test_trained_solver_can_request_no_reasoning_on_a_recovery(tmp_path):
+    server = _sampling_model_server(tmp_path)
+    server.config.translate_none_reasoning_effort = True
+    provider = _sampling_provider()
+    server._clients = [provider]
+    segment = encode_model_sampling(ModelCallSampling(reasoning_effort="max"))
+    response = TestClient(server.setup_webserver()).post(
+        f"/ng-rollout/rescue/ng-sampling/{segment}/v1/chat/completions",
+        json={**_SAMPLING_BODIES["chat/completions"][0], "reasoning_effort": "none"},
+    )
+    assert response.status_code == 200, response.text
+    sent = provider.create_chat_completion.await_args.kwargs
+    assert sent["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "reasoning_effort" not in sent
 
 
 @mark.parametrize("dialect", list(_SAMPLING_BODIES))
@@ -8496,7 +8849,12 @@ class TestPrefixSupply:
 
     @staticmethod
     def _server(
-        monkeypatch: MonkeyPatch, *, enabled: bool, match_chat_tool_reasoning: bool = False, **config_overrides: Any
+        monkeypatch: MonkeyPatch,
+        *,
+        enabled: bool,
+        match_chat_tool_reasoning: bool = False,
+        match_hermes_parallel_tool_ids: bool = False,
+        **config_overrides: Any,
     ) -> VLLMModel:
         config = VLLMModelConfig(
             host="0.0.0.0",
@@ -8509,6 +8867,7 @@ class TestPrefixSupply:
             return_token_id_information=enabled,
             uses_reasoning_parser=match_chat_tool_reasoning,
             match_chat_tool_reasoning=match_chat_tool_reasoning,
+            match_hermes_parallel_tool_ids=match_hermes_parallel_tool_ids,
             supply_prefix_token_ids=enabled,
             **config_overrides,
         )
@@ -8578,6 +8937,28 @@ class TestPrefixSupply:
                 match_chat_tool_reasoning=True,
                 sampling_overrides={"messages": [{"role": "user", "content": "Replacement"}]},
             )
+
+    @mark.parametrize(
+        ("mode", "expected"),
+        [("fingerprint", True), ("source_history", False)],
+    )
+    def test_hermes_parallel_tool_ids_require_fingerprint_parent_resolution(
+        self, monkeypatch, tmp_path, mode, expected
+    ):
+        server = self._server(
+            monkeypatch, enabled=False, match_chat_tool_reasoning=True, match_hermes_parallel_tool_ids=True
+        )
+        context = self._armed("hermes-ids", tmp_path)
+        context.parent_resolution_mode = mode
+        body = NeMoGymChatCompletionCreateParamsNonStreaming(
+            messages=[{"role": "user", "content": "Use tools"}],
+        )
+        token = set_token_sink(context)
+        try:
+            server._validate_capture_request(body)
+            assert context.match_hermes_parallel_tool_ids is expected
+        finally:
+            reset_token_sink(token)
 
     def test_rejects_completions_api_prefix_supply(self) -> None:
         with raises(ValueError, match="not supported with use_completions_api=true"):
@@ -9306,6 +9687,78 @@ class TestPreserveEnvelopeIdFollowsCaptureContext:
             reset_token_sink(token)
 
 
+class TestFoldNonleadingSystemMessages:
+    @staticmethod
+    def _model(**overrides: Any) -> VLLMModel:
+        config = VLLMModelConfig(
+            host="0.0.0.0",
+            port=8080,
+            entrypoint="",
+            name="vllm_model",
+            base_url="http://localhost:9999/v1",
+            api_key="dummy_key",  # pragma: allowlist secret
+            model="dummy-model",
+            return_token_id_information=False,
+            uses_reasoning_parser=False,
+            **overrides,
+        )
+        return VLLMModel(config=config, server_client=MagicMock(spec=ServerClient))
+
+    @staticmethod
+    def _messages() -> list[dict[str, Any]]:
+        # The Responses conversion merges `instructions` and the leading system/developer messages into one system
+        # message; a harness adds the later ones after a tool turn.
+        return [
+            {"role": "system", "content": "You are a coding agent."},
+            {"role": "user", "content": "Fix the bug."},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "Bash", "arguments": "{}"}}],
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+            {"role": "developer", "content": "Prefer small diffs."},
+            {"role": "system", "content": "Background task finished."},
+        ]
+
+    def test_leading_system_block_kept_later_system_becomes_user(self) -> None:
+        messages = fold_nonleading_system_messages(self._messages())
+
+        assert [m["role"] for m in messages] == ["system", "user", "assistant", "tool", "user", "user"]
+        assert messages[-1]["content"] == "Background task finished."  # only the role changes
+
+    def test_without_leading_system_every_system_message_is_folded(self) -> None:
+        messages = [{"role": "user", "content": "hi"}, {"role": "system", "content": "note"}]
+        assert [m["role"] for m in fold_nonleading_system_messages(messages)] == ["user", "user"]
+
+    def test_leading_system_and_developer_messages_are_kept(self) -> None:
+        # A Chat Completions request is not converted, so it can reach the fold with several leading messages.
+        messages = [
+            {"role": "system", "content": "You are a coding agent."},
+            {"role": "developer", "content": "Prefer small diffs."},
+            {"role": "user", "content": "Fix the bug."},
+        ]
+        assert [m["role"] for m in fold_nonleading_system_messages(messages)] == ["system", "developer", "user"]
+
+    def test_preprocess_applies_fold_only_when_enabled(self) -> None:
+        default = self._model()._preprocess_chat_completion_create_params(MagicMock(), {"messages": self._messages()})
+        assert [m["role"] for m in default["messages"]][-1] == "system"
+
+        folded = self._model(fold_nonleading_system_messages=True)._preprocess_chat_completion_create_params(
+            MagicMock(), {"messages": self._messages()}
+        )
+        assert [m["role"] for m in folded["messages"]] == ["system", "user", "assistant", "tool", "user", "user"]
+
+    def test_fold_runs_after_developer_to_system_replacement(self) -> None:
+        model = self._model(fold_nonleading_system_messages=True, replace_developer_role_with_system=True)
+        result = model._preprocess_chat_completion_create_params(MagicMock(), {"messages": self._messages()})
+        assert [m["role"] for m in result["messages"]] == ["system", "user", "assistant", "tool", "user", "user"]
+
+    def test_responses_native_rejects_fold(self) -> None:
+        with raises(ValueError, match="fold_nonleading_system_messages applies to the Chat Completions conversion"):
+            self._model(fold_nonleading_system_messages=True, is_responses_native=True)
+
+
 def _control_url_config(**overrides: Any) -> VLLMModelConfig:
     return VLLMModelConfig(
         **{
@@ -9997,14 +10450,19 @@ class TestCodexRequests:
 
     @mark.parametrize(
         ("settings", "role"),
-        [({}, "developer"), ({"replace_developer_role_with_system": True}, "system")],
-        ids=["default", "developer-as-system"],
+        [
+            ({}, "developer"),
+            ({"replace_developer_role_with_system": True}, "system"),
+            ({"replace_developer_role_with_system": True, "fold_nonleading_system_messages": True}, "user"),
+        ],
+        ids=["default", "developer-as-system", "folded"],
     )
     def test_subagent_request_ends_with_its_task(self, settings: dict[str, bool], role: str) -> None:
         """A spawned agent's first request holds its parent's conversation, which Codex passes on by default.
 
         Codex's developer messages follow that conversation. They reach the engine with the developer role, or
-        as system messages when that role is replaced.
+        as system messages when that role is replaced. ``fold_nonleading_system_messages`` sends them as user
+        messages, so the request holds one system message, at its start.
         """
         server, client = self._server(**self.CODEX_FIELDS, **settings)
         inherited = [self.USER, self.SPAWN_CALL, {**self.SPAWN_OUTPUT, "output": "aborted"}]
@@ -11134,6 +11592,62 @@ def test_messages_repetition_capture_does_not_invent_a_bound_response(tmp_path: 
     digest = _health_for_messages_call(tmp_path, call, bound=False)
     assert digest.responses is None
     assert "model_call_runaway_generation" in digest.unobserved
+
+
+@mark.parametrize("forwarded", [True, False])
+def test_messages_request_forwards_the_effort_of_output_config_when_configured(forwarded: bool) -> None:
+    server, client = TestCodexRequests._server(forward_anthropic_reasoning_effort=forwarded)
+    client.create_chat_completion = AsyncMock(
+        return_value=TestCodexRequests._completion({"role": "assistant", "content": "ok"})
+    )
+    body = {
+        "model": "m",
+        "max_tokens": 8,
+        "messages": [{"role": "user", "content": "hi"}],
+        "output_config": {"effort": "xhigh"},
+    }
+
+    response = TestClient(server.setup_webserver()).post("/v1/messages", json=body)
+
+    assert response.status_code == 200
+    assert client.create_chat_completion.await_args.kwargs.get("reasoning_effort") == ("xhigh" if forwarded else None)
+
+
+def test_forwarding_the_effort_of_a_messages_request_is_refused_when_completions_serve_it() -> None:
+    # /v1/completions has no reasoning_effort, so the forwarded effort would be dropped silently.
+    with raises(ValueError, match="forward_anthropic_reasoning_effort is not supported: .*/v1/completions"):
+        TestCodexRequests._server(forward_anthropic_reasoning_effort=True, use_completions_api=True)
+
+
+def test_native_responses_route_forwards_the_effort_of_a_messages_request_with_use_completions_api() -> None:
+    # is_responses_native serves a Messages request from /v1/responses, which use_completions_api does not change.
+    server, client = TestCodexRequests._server(
+        forward_anthropic_reasoning_effort=True, is_responses_native=True, use_completions_api=True
+    )
+    client.create_response = AsyncMock(
+        return_value={
+            "id": "resp_1",
+            "object": "response",
+            "created_at": FIXED_TIME,
+            "model": "served-model",
+            "output": [],
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+        }
+    )
+    body = {
+        "model": "m",
+        "max_tokens": 8,
+        "messages": [{"role": "user", "content": "hi"}],
+        "output_config": {"effort": "xhigh"},
+    }
+
+    response = TestClient(server.setup_webserver()).post("/v1/messages", json=body)
+
+    assert response.status_code == 200
+    assert client.create_response.await_args.kwargs["reasoning"] == {"effort": "xhigh"}
+    client.create_completion.assert_not_called()
 
 
 @mark.parametrize(

@@ -598,3 +598,19 @@ async def test_cleanup_cannot_discard_a_new_cancellation_suppressed_by_its_hook(
     assert record.close_response is None
     assert agent._session_records[seed.agent_session_id] is record
     agent._close_agent_session_state.assert_awaited_once()
+
+
+async def test_an_unconfirmed_close_is_final_and_releases_the_session(agent):
+    seed = _seed()
+    await agent.seed_agent_session(SimpleNamespace(session={}), seed)
+    unconfirmed = AgentCloseSessionResponse(agent_session_id=seed.agent_session_id, cleanup_confirmed=False)
+    agent._close_agent_session_state.side_effect = [unconfirmed]
+    request = SimpleNamespace(session={})
+
+    first = await agent.close_agent_session(request, _close(seed))
+
+    # A final negative receipt is on the response. The agent does not hold the session for a retry.
+    assert first.cleanup_confirmed is False
+    assert agent._session_records[seed.agent_session_id].state is None
+    assert await agent.close_agent_session(request, _close(seed)) == first
+    agent._close_agent_session_state.assert_awaited_once()

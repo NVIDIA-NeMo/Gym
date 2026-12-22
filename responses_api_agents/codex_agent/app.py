@@ -32,7 +32,7 @@ from typing import Any, ClassVar, Literal, Mapping, Optional
 from uuid import uuid4
 
 from fastapi import HTTPException, Request
-from pydantic import ConfigDict, Field, PrivateAttr, field_validator, model_validator
+from pydantic import ConfigDict, Field, JsonValue, PrivateAttr, model_validator
 
 from nemo_gym.agents import (
     AGENT_TIMEOUT_METADATA_KEY,
@@ -47,9 +47,12 @@ from nemo_gym.agents import (
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     Body,
+    SandboxLogsDir,
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
+    check_sandbox_access_env,
+    harness_kill_evidence,
     resolve_agent_timeout,
     restrict_sandbox_network,
     stage_skills,
@@ -63,6 +66,7 @@ from nemo_gym.config import (
     get_global_config_dict,
 )
 from nemo_gym.core import (
+    MODEL_CONTEXT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
     MediaFile,
@@ -78,8 +82,10 @@ from nemo_gym.core import (
     NeMoGymResponseReasoningItem,
     NeMoGymResponseUsage,
     UnsupportedContentError,
+    current_model_call_reasoning_effort,
     split_text_and_media,
 )
+from nemo_gym.models.token_capture import CONTEXT_LENGTH_EXCEEDED_ERROR_CODE
 from nemo_gym.sandbox import (
     AsyncSandbox,
     DirectSandboxConnection,
@@ -99,7 +105,7 @@ from responses_api_agents.codex_agent.observability import (
     parse_codex_usage,
     read_codex_observations,
 )
-from responses_api_agents.codex_agent.sandbox import LAUNCHER_FILE, CodexSandboxSession, harness_kill_evidence
+from responses_api_agents.codex_agent.sandbox import LAUNCHER_FILE, CodexSandboxSession
 from responses_api_agents.codex_agent.setup_codex import ensure_codex
 from responses_api_agents.codex_agent.tool_host import (
     codex_config_overrides,
@@ -108,13 +114,18 @@ from responses_api_agents.codex_agent.tool_host import (
     tool_host_paths,
     tool_host_setup_command,
 )
-from responses_api_agents.codex_agent.transport import rate_limit_proxy
+from responses_api_agents.codex_agent.transport import rate_limit_proxy, served_terminal_response_id
 
 
 LOG = logging.getLogger(__name__)
 _SANDBOX_SESSION_KEY = "nemo_gym_codex_sandbox_session"
+# The variable the Gym provider reads its placeholder key from in sandbox sessions. Codex's shell tools inherit
+# Codex's environment, so a Gym name, unlike OPENAI_API_KEY, leaves a task's own OPENAI_API_KEY to its commands.
+# The provider keeps a key variable: without one, Codex 0.144.4 sends CODEX_API_KEY from the inherited environment.
+MODEL_API_KEY_ENV = "NEMO_GYM_CODEX_API_KEY"
 _MODEL_CALL_JOIN_GAP = "model_call_join_key_unavailable"
 _PROVIDER_ERROR = "provider_error"
+_CONTEXT_LIMIT = "context_limit"
 # Codex's final error when a model response ends at its output-token limit (the output cap), a gradable outcome.
 # Codex 0.144.4 and 0.154.0 retry such a response as a stream disconnect and report the first text; Codex 0.163.0
 # does not retry it and reports the second. An error is the output cap only if it equals one of them in full, so
@@ -122,6 +133,12 @@ _PROVIDER_ERROR = "provider_error"
 _OUTPUT_LIMIT_ERRORS = (
     "stream disconnected before completion: Incomplete response returned, reason: max_output_tokens",
     "Incomplete response returned, reason: max_output_tokens",
+)
+# Codex's final error for a model request that does not fit the model's context window. Codex 0.144.4 and 0.172.0
+# report it when the model server refuses the request with the error code `context_length_exceeded` in a
+# `response.failed` event. Codex 0.172.0 also reports it when that code arrives with the HTTP status 400.
+_CONTEXT_LIMIT_ERROR = (
+    "Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying."
 )
 # Characters of Codex stderr kept in the error of an activation that never started a turn.
 _STDERR_TAIL_CHARS = 2000
@@ -221,6 +238,19 @@ def _terminal_model_error(
     ):
         return None
     return message
+
+
+def _error_body_code(message: str) -> object:
+    """Return ``error.code`` of an error body in OpenAI's form that Codex reports as its final error, else None.
+
+    Codex 0.144.4 reports the body of a model request refused with the HTTP status 400 as its final error.
+    """
+    try:
+        body = json.loads(message)
+    except (ValueError, RecursionError):
+        return None
+    error = body.get("error") if isinstance(body, dict) else None
+    return error.get("code") if isinstance(error, dict) else None
 
 
 def _sandbox_prepare_command(workdir: str, directory: str, runtime: str) -> str:
@@ -654,6 +684,7 @@ class CodexAgentConfig(BaseResponsesAPIAgentConfig):
     model: Optional[str] = None
     model_context_window: Optional[int] = Field(default=None, gt=0, strict=True)
     model_auto_compact_token_limit: Optional[int] = Field(default=None, gt=0, strict=True)
+    tool_output_token_limit: int | None = Field(default=None, gt=0, strict=True)
     openai_api_key: str = ""  # pragma: allowlist secret
     openai_base_url: Optional[str] = None
     sandbox_mode: Literal["read-only", "workspace-write", "danger-full-access"] = "danger-full-access"
@@ -668,8 +699,9 @@ class CodexAgentConfig(BaseResponsesAPIAgentConfig):
     # Sandbox sessions start Codex with only PATH, LANG, LC_ALL, HOME and the XDG directories
     # from the sandbox. Set true to give Codex (and so its shell tools) the sandbox's full
     # environment, as a harness launched directly in the task container sees it, keeping only
-    # CODEX_HOME private. Use only when the sandbox environment is the task's own (remote
-    # providers), not a local provider that inherits the agent host's environment.
+    # CODEX_HOME and the Gym provider key (MODEL_API_KEY_ENV) private. Use only when the
+    # sandbox environment is the task's own (remote providers), not a local provider that inherits
+    # the agent host's environment.
     inherit_sandbox_environment: bool = False
     # Sandbox sessions: return a failed run (nonzero or signalled exit, failed turn, missing
     # turn.completed) as a `failed` response so Resources still grades it, as Harbor grades after
@@ -719,8 +751,8 @@ class CodexAgentConfig(BaseResponsesAPIAgentConfig):
     # Sandbox sessions, which run without --ephemeral: copy Codex's session rollouts (CODEX_HOME/sessions, with
     # per-call token counts and timestamps) into <sandbox_logs_dir>/sessions after Codex stops, before the session
     # directory is removed. Point it at a directory the resources server collects, such as /logs/agent for
-    # Harbor-format tasks.
-    sandbox_logs_dir: Optional[str] = None
+    # Harbor-format tasks. The sandbox image must provide timeout(1), which ends the copy at its limit.
+    sandbox_logs_dir: SandboxLogsDir | None = None
     # Per-call timeout Codex applies to Gym MCP tools (`tool_timeout_sec`); None leaves the CLI default.
     mcp_tool_timeout_seconds: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
     sandbox_provider: str | None = None
@@ -754,16 +786,6 @@ class CodexAgentConfig(BaseResponsesAPIAgentConfig):
     # Agent-host path of the bwrap binary uploaded for that namespace. None: the bwrap sandbox
     # provider's own bwrap_path.
     tool_pid_namespace_bwrap_path: Optional[str] = None
-
-    @field_validator("sandbox_logs_dir")
-    @classmethod
-    def _absolute_logs_dir(cls, value: Optional[str]) -> Optional[str]:
-        if value is None:
-            return None
-        path = PurePosixPath(value)
-        if not path.is_absolute() or ".." in path.parts or path == PurePosixPath("/"):
-            raise ValueError("sandbox_logs_dir must be an absolute sandbox directory other than /")
-        return str(path)
 
     @model_validator(mode="after")
     def validate_context_budget(self) -> "CodexAgentConfig":
@@ -816,11 +838,18 @@ class CodexAgent(SimpleResponsesAPIAgent):
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
         """Read Codex 0.144.4's turn.failed error; tested on that pinned version.
 
-        Prefer the sandbox forwarder's retained status and body-read failures. Without them, errors
-        remain unknown; a provider's arbitrary error.code is not an HTTP status.
+        A model request above the context window is ``model_context_limit``. Codex 0.144.4 and 0.172.0 state it with
+        their own message (``_CONTEXT_LIMIT_ERROR``). For a refusal with the HTTP status 400, Codex 0.144.4 reports
+        the refusal's body instead, whose error code names it. This check runs before the forwarder's record is read.
+
+        For every other error, prefer the sandbox forwarder's retained status and body-read failures.
+        Without them, errors remain unknown; a provider's arbitrary error.code is not an HTTP status.
         """
         if native_result.get("type") != "turn.failed":
             return AgentOutcome(failure_kind="unknown")
+        message = str((native_result.get("error") or {}).get("message") or "")
+        if message == _CONTEXT_LIMIT_ERROR or _error_body_code(message) == CONTEXT_LENGTH_EXCEEDED_ERROR_CODE:
+            return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
         if "upstream_attempt" in native_result:
             attempt = native_result["upstream_attempt"]
             if "transport_error" in attempt:
@@ -830,7 +859,6 @@ class CodexAgent(SimpleResponsesAPIAgent):
                 return AgentOutcome(failure_kind=MODEL_TRANSPORT_ERROR)
             if type(status) is int and 400 <= status <= 599:
                 return AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=status)
-        message = str((native_result.get("error") or {}).get("message") or "")
         match = re.search(r"\bunexpected status ([45]\d{2})\b", message)
         if match:
             return AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=int(match[1]))
@@ -841,6 +869,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
     config: CodexAgentConfig
     # Sandbox sessions run the CLI inside the task sandbox, which calls the model server from there.
     calls_model_from_sandbox: ClassVar[bool] = True
+    supports_row_reasoning_effort: ClassVar[bool] = True
     sem: Semaphore = None
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -889,16 +918,9 @@ class CodexAgent(SimpleResponsesAPIAgent):
                 raise AgentSeedRejectedError(
                     "Codex network_access applies only to a sandbox it creates, not a borrowed one"
                 )
-            # CODEX_* and OPENAI_* variables could redirect Codex's configuration or model calls, and Gym sets
-            # NEMO_GYM_* variables for the harness itself. The refusal lists names only: a value can be a credential.
-            reserved = sorted(
-                name for name in body.sandbox_access.env if name.startswith(("CODEX_", "OPENAI_", "NEMO_GYM_"))
-            )
-            if reserved:
-                raise AgentSeedRejectedError(
-                    "Codex does not accept SandboxAccess.env variables named CODEX_*, OPENAI_* or NEMO_GYM_*: "
-                    + ", ".join(reserved)
-                )
+            # CODEX_* variables configure Codex itself, and so do some OPENAI_* ones: with OPENAI_FEDERATION_RULE_ID,
+            # Codex 0.154.0 and later sign in with workload identity and exit before any model call.
+            check_sandbox_access_env(body.sandbox_access, harness="Codex", reserved_prefixes=("CODEX_", "OPENAI_"))
             workdir = body.sandbox_access.workdir
             provider_ref = body.sandbox_access.connection.provider_config_ref
         if not isinstance(workdir, str) or not workdir.startswith("/") or ".." in PurePosixPath(workdir).parts:
@@ -1217,6 +1239,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
         base_url = self._resolve_call_base_url(invocation_id)
         config = self._build_config(base_url, developer_instructions=system, mcp_servers=mcp_servers or None)
         config["model_providers"]["gym"]["http_headers"] = {"x-session-id": invocation_id}
+        config["model_providers"]["gym"]["env_key"] = MODEL_API_KEY_ENV
         timeout = resolve_agent_timeout(body.metadata, ceiling=self.config.timeout)
         if self.config.tool_pid_namespace:
             config = _deep_merge(config, codex_config_overrides())
@@ -1240,11 +1263,11 @@ class CodexAgent(SimpleResponsesAPIAgent):
             "prompt": prompt,
             "cwd": state.session.workdir,
             "env": {
-                # SandboxAccess.env; the seed refuses one that holds a CODEX_*, OPENAI_* or NEMO_GYM_* variable.
+                # SandboxAccess.env, which the seed has checked with check_sandbox_access_env.
                 **(access.env if access else {}),
                 "CODEX_HOME": f"{state.session.session_dir}/home/.codex",
                 # Gym receives the calls; never copy the direct OpenAI credential into this path.
-                "OPENAI_API_KEY": "gym",  # pragma: allowlist secret
+                MODEL_API_KEY_ENV: "gym",  # pragma: allowlist secret
             },
             "inherit_env": self.config.inherit_sandbox_environment,
             "raise_oom_score_adj": self.config.raise_oom_score_adj,
@@ -1352,18 +1375,26 @@ class CodexAgent(SimpleResponsesAPIAgent):
             and (output_limited or (cleanup["timed_out"] and not errors))
         )
         terminal_error = None if output_limited else _terminal_model_error(events, cleanup, failure, errors)
-        reported_model_error = terminal_error is not None
-        if not ((successful_exit and not errors) or gradable_limit or reported_model_error):
+        # What classify_outcome reads: Codex's turn.failed event and the forwarder's record of the last model request.
+        terminal = next((event for _, event in reversed(events) if event.get("type") == "turn.failed"), {})
+        if state.model_attempts:
+            terminal = {**terminal, "upstream_attempt": state.model_attempts[-1]}
+        outcome = self.classify_outcome(terminal) if terminal_error is not None else None
+        # A model request above the context window ends the turn at a limit of the model, like the output cap.
+        context_limited = outcome is not None and outcome.failure_kind == MODEL_CONTEXT_LIMIT
+        model_limited = output_limited or context_limited
+        reported_model_error = terminal_error is not None and not context_limited
+        if not ((successful_exit and not errors) or gradable_limit or terminal_error is not None):
             errors = [*deprecation_warnings, *startup_warnings, *compaction_warnings, *errors]
             deprecation_warnings = []
             startup_warnings = []
             compaction_warnings = []
-        if errors and not output_limited:
+        if errors and not model_limited:
             error = error or "; ".join(errors)
-        if cleanup and cleanup["return_code"] not in (None, 0) and not cleanup["timed_out"] and not output_limited:
+        if cleanup and cleanup["return_code"] not in (None, 0) and not cleanup["timed_out"] and not model_limited:
             error = error or f"Codex exited with code {cleanup['return_code']}"
         completed = any(event.get("type") == "turn.completed" for _, event in events)
-        if cleanup and not completed and not cleanup["timed_out"] and not output_limited:
+        if cleanup and not completed and not cleanup["timed_out"] and not model_limited:
             error = error or "Codex ended without turn.completed"
         # Nobody stopped the harness, yet a harness process died: often a tool command signalled it
         # (pkill -f python, kill -9 -1, ...), but also the OOM killer or a crash. Label it so summaries can
@@ -1376,6 +1407,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
         )
         if failure is None and error:
             harness_kill = harness_kill_evidence(
+                harness="Codex",
                 cleanup=cleanup,
                 cleanup_receipt_missing=state.session.cleanup_receipt_missing,
                 launch_return_code=state.session.launch_return_code,
@@ -1385,7 +1417,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
         foreign_signals = {
             name: count for name, count in (("supervisor", (cleanup or {}).get("foreign_signals", 0)),) if count
         }
-        status = "failed" if error else "incomplete" if cleanup["timed_out"] or output_limited else "completed"
+        status = "failed" if error else "incomplete" if cleanup["timed_out"] or model_limited else "completed"
         # A reported provider failure keeps its classified outcome, so the Environment Server decides it. A run
         # that never started a turn did no work to grade, and its stderr explains the failure (see below).
         gradable = bool(
@@ -1404,7 +1436,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
             # therefore have calls missing from both the CLI total and the session-file total, so its usage is unknown.
             response_usage = None
         # A failed run that may be scored can have done model work after the CLI's last usage total.
-        if (reported_model_error or gradable) and not completed:
+        if (terminal_error is not None or gradable) and not completed:
             native_usage = parse_codex_usage(state.native_transcript)
             if native_usage is not None:
                 response_usage = native_usage
@@ -1488,7 +1520,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
         if not events:
             gaps.append(ObservationGap(code="agent_transcript_unavailable"))
         invocation_status = "incomplete" if failure else status
-        invocation_error = _PROVIDER_ERROR if reported_model_error else None
+        invocation_error = _PROVIDER_ERROR if reported_model_error else _CONTEXT_LIMIT if context_limited else None
         if state.native_transcript is not None:
             state.observations = parse_codex_observations(
                 state.native_transcript,
@@ -1524,6 +1556,8 @@ class CodexAgent(SimpleResponsesAPIAgent):
                 if image_count < len(media):
                     error = f"Codex attached {image_count} of {len(media)} prompt images"
                     invocation.status = "failed"
+                    # The invocation failed on the missing image, so it names no limit of the model.
+                    invocation.error_type = None
         else:
             gaps.append(ObservationGap(code="compaction_observations_unavailable"))
             gaps.append(ObservationGap(code=_MODEL_CALL_JOIN_GAP, detail="CLI events omit model response IDs"))
@@ -1634,11 +1668,14 @@ class CodexAgent(SimpleResponsesAPIAgent):
             raise failure
         if error and not reported_model_error:
             raise HTTPException(502, f"Codex execution failed: {error}")
-        terminal = next((event for _, event in reversed(events) if event.get("type") == "turn.failed"), {})
-        if state.model_attempts:
-            terminal = {**terminal, "upstream_attempt": state.model_attempts[-1]}
+        # Under capture, name the response by the root thread's last served call, so terminal attribution can match it.
+        terminal_response_id = (
+            served_terminal_response_id(state.model_attempts or [], invocation_id)
+            if self._token_id_capture_enabled()
+            else None
+        )
         response = NeMoGymResponse(
-            id=f"resp_{uuid4().hex}",
+            id=terminal_response_id or f"resp_{uuid4().hex}",
             created_at=int(time()),
             model=self._effective_model(),
             object="response",
@@ -1646,9 +1683,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
             status=status,
             incomplete_details={"reason": "max_output_tokens"} if output_limited else None,
             error={
-                "code": "rate_limit_exceeded"
-                if self.classify_outcome(terminal).status_code == 429
-                else "server_error",
+                "code": "rate_limit_exceeded" if outcome.status_code == 429 else "server_error",
                 "message": terminal_error,
             }
             if reported_model_error
@@ -1670,6 +1705,8 @@ class CodexAgent(SimpleResponsesAPIAgent):
         if graded_error:
             # Unclassified, so the Environment Server's outcome policy verifies it, as the setting asks.
             return response
+        if context_limited:
+            return self.report_context_limit(response)
         return self.report_outcome(response, terminal)
 
     async def _startup_stderr_tail(self, state: CodexSandboxSession) -> str:
@@ -1794,7 +1831,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
                     "base_url": base_url,
                     # A custom provider reads its API key only from the env var named here; the
                     # agent sets it on the codex subprocess from `openai_api_key` (see _run_codex),
-                    # so no `codex login` is ever needed.
+                    # so no `codex login` is ever needed. Sandbox sessions name MODEL_API_KEY_ENV.
                     "env_key": "OPENAI_API_KEY",
                     "wire_api": "responses",
                     "stream_idle_timeout_ms": self.config.stream_idle_timeout_ms or self.config.timeout * 1000,
@@ -1809,7 +1846,12 @@ class CodexAgent(SimpleResponsesAPIAgent):
         model = self._effective_model()
         if model:
             config["model"] = model
-        for name in ("model_context_window", "model_auto_compact_token_limit", "model_catalog_json"):
+        for name in (
+            "model_context_window",
+            "model_auto_compact_token_limit",
+            "tool_output_token_limit",
+            "model_catalog_json",
+        ):
             value = getattr(self.config, name)
             if value is not None:
                 config[name] = value
@@ -1821,6 +1863,9 @@ class CodexAgent(SimpleResponsesAPIAgent):
             config["developer_instructions"] = developer_instructions
         if self.config.extra_config:
             config = _deep_merge(config, deepcopy(self.config.extra_config))
+        row_effort = current_model_call_reasoning_effort()
+        if row_effort:
+            config["model_reasoning_effort"] = row_effort
         if mcp_servers:
             config["mcp_servers"] = {**config.get("mcp_servers", {}), **mcp_servers}
         return config
@@ -1875,12 +1920,13 @@ class CodexAgent(SimpleResponsesAPIAgent):
         rollout_id: Optional[str] = None,
         *,
         timeout: float | None = None,
+        model_attempts: list[dict[str, JsonValue]] | None = None,
     ) -> tuple[str, str, Optional[AgentObservationBundle], bool]:
         """Run ``codex exec --json`` and return (stdout, model_name, observations, timed_out).
 
         When ``rollout_id`` is set and a model server is configured, the per-rollout capture prefix
         is applied to the provider base_url so the CLI's streaming /v1/responses calls correlate to
-        this rollout.
+        this rollout, and ``model_attempts`` receives the forwarder's record of each model call.
         """
         timeout = self.config.timeout if timeout is None else timeout
         await self._ensure_local_runtime()
@@ -1902,7 +1948,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
         try:
             if rollout_id is not None and self.config.model_server is not None:
                 config["model_providers"]["gym"]["base_url"] = await stack.enter_async_context(
-                    rate_limit_proxy(base_url, rollout_id)
+                    rate_limit_proxy(base_url, rollout_id, attempts=model_attempts)
                 )
             # Inside the try so a bad skills_path (raising in stage_skills) still cleans up the
             # partially-created home in the finally rather than leaking it per failing request.
@@ -2059,6 +2105,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
         system_prompt = "\n\n".join(system_parts) if system_parts else None
         timeout = resolve_agent_timeout(body.metadata, ceiling=self.config.timeout)
 
+        model_attempts: list[dict[str, JsonValue]] = []
         stdout, model_name, observations, timed_out = await self._run_codex(
             user_message,
             system_prompt=system_prompt,
@@ -2066,6 +2113,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
             skills_path=skills_path,
             rollout_id=rollout_id,
             timeout=timeout,
+            model_attempts=model_attempts,
         )
         output_items, usage = parse_exec_jsonl(stdout)
 
@@ -2089,9 +2137,15 @@ class CodexAgent(SimpleResponsesAPIAgent):
 
         input_tokens = usage.get("input_tokens", 0)
         output_tokens = usage.get("output_tokens", 0)
+        # Under capture, name the response by the root thread's last served call, so terminal attribution can match it.
+        terminal_response_id = (
+            served_terminal_response_id(model_attempts, rollout_id)
+            if rollout_id is not None and self._token_id_capture_enabled()
+            else None
+        )
 
         response = NeMoGymResponse(
-            id=f"resp_{uuid4().hex}",
+            id=terminal_response_id or f"resp_{uuid4().hex}",
             created_at=int(time()),
             model=model_name,
             object="response",

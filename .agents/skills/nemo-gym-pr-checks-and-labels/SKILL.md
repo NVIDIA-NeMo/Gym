@@ -1,6 +1,6 @@
 ---
 name: nemo-gym-pr-checks-and-labels
-description: Inspect and prepare NVIDIA-NeMo/Gym pull requests by reviewing relevant file history, selecting repository-specific local and CI checks, diagnosing missing or failed checks, and choosing current type, area, and state labels. Use for PR readiness, check selection, CI handoff, PR labeling, or when CI did not start on a PR (`/ok to test <full-sha>`, unverified commits, external contributors, copy-pr-bot, missing `pull-request/<n>` mirror). Do not use for general code review or issue-triage sweeps.
+description: Inspect and prepare NVIDIA-NeMo/Gym pull requests by reviewing relevant file history, selecting repository-specific local and CI checks, diagnosing missing or failed checks, and choosing current type, area, and state labels. Use for PR readiness, check selection, CI handoff, PR labeling, or when CI did not start on a PR (`/ci <full-sha>`, unverified commits, external contributors, copy-pr-bot, missing `pull-request/<n>` mirror). Do not use for general code review or issue-triage sweeps.
 ---
 
 # NeMo Gym PR Checks and Labels
@@ -149,18 +149,24 @@ Distinguish three states:
 3. **Missing:** verify the path classification, draft state, head SHA, and trust
    gate before assuming CI is broken.
 
-The main Gym pipeline runs from `pull-request/<number>`. An unverified or
-external head commit may need a maintainer to comment `/ok to test <full-sha>`,
-where `<full-sha>` is the full 40-character head SHA from `git rev-parse HEAD`
-(or `gh pr view <n> --json headRefOid`), not an abbreviation. That comment authorizes repository CI to execute contributor code, so never post
-it merely because a check is missing; do so only when the user explicitly asks
-and has the needed maintainer authority.
+The main Gym pipeline runs from `pull-request/<number>`. For a non-docs PR,
+request CI by commenting `/ci <full-sha>`, where `<full-sha>` is the full
+40-character head SHA from `git rev-parse HEAD` (or
+`gh pr view <n> --json headRefOid`). Autobot handles the mirror's trust gate
+and releases the protected `public-ci` environment for that head. A new head
+needs a new `/ci` command. The requester needs repository write access; an
+external contributor must ask a maintainer. Never post the command merely
+because a check is missing; do so only when the user explicitly requests CI.
 
-When CI starts on the approved mirror, GitHub runs `suggest-reviewers.yml`
-from `main`. The workflow checks the mirror against the PR head. For revisions
-that delegate reviewer requests to the protected workflow, the default branch requests reviewers from
-the `# suggest:` lines in `.github/CODEOWNERS` (advisory, drafts skipped). If a
-PR has no suggested reviewers, check the `/ok to test` gate first.
+New PRs start in draft. Before marking one ready, post `/review <full-sha>`
+in its conversation and address the findings. `/review-approve <full-sha>`
+also counts. The draft gate requires only a prior review command; bot
+approval and a review of the current head are not required.
+
+When copy-pr-bot mirrors the PR, the organization's CI automation requests
+reviewers from the `# suggest:` lines in `.github/CODEOWNERS` (advisory,
+drafts skipped). For missing CI, check the mirror head and the pending
+`public-ci` environment before assuming the workflow is broken.
 
 Check DCO separately. Every commit must contain a `Signed-off-by` trailer;
 cryptographic signing is optional.
@@ -219,7 +225,7 @@ Treat other labels as orthogonal and conservative:
 - Preserve release, cherry-pick, QA, runner, and partner labels unless the user
   asked for that workflow and the repository evidence supports the change.
 - Leave `sla:*` labels to `scripts/pr_sla_tracker.py` and its workflow.
-- Do not add `Run CICD` as a substitute for the `/ok to test` trust gate.
+- Do not add `Run CICD` as a substitute for `/ci <full-sha>`.
 
 ## Mutation Boundary
 

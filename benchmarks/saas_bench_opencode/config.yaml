@@ -45,6 +45,7 @@ saas_bench_agent:
       datasets:
       - name: saas_bench_opencode
         type: benchmark
+        taskset: saas_bench_opencode
         jsonl_fpath: benchmarks/saas_bench_opencode/data/saas_bench_opencode_benchmark.jsonl
         license: CC-BY-4.0
         prompt_config: null

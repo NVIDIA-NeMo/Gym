@@ -24,6 +24,7 @@ swe_together:
       setup_timeout_seconds: 1800
       interaction_timeout_seconds: 4800
       activation_timeout_seconds: 1800
+      activation_reply_reserve_seconds: 60
       grading_timeout_seconds: 1800
       cleanup_timeout_seconds: 300
       protocol_profile: reference
