@@ -619,3 +619,9 @@ def test_configured_bounds_reach_the_client(configured_server) -> None:
 def test_a_bound_of_zero_is_rejected(configured_server, field: str) -> None:
     with pytest.raises(ValueError):
         configured_server(**{field: 0})
+
+
+def test_forwarding_the_effort_of_a_messages_request_is_refused(configured_server) -> None:
+    # /v1/completions has no reasoning_effort, so the forwarded effort would be dropped silently.
+    with pytest.raises(ValueError, match="forward_anthropic_reasoning_effort is not supported: .*/v1/completions"):
+        configured_server(forward_anthropic_reasoning_effort=True)

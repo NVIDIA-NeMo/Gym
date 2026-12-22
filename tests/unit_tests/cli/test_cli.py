@@ -12,7 +12,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import errno
 import json
+import logging
 import os
 import shlex
 import signal
@@ -68,6 +70,7 @@ from nemo_gym.environment.scaffold import ScaffoldError
 from nemo_gym.server_runtime.supervisor.server_supervisor import (
     _FORCE_KILL_REAP_TIMEOUT_SEC,
     _GRACEFUL_SHUTDOWN_TIMEOUT_SEC,
+    ServerStartFailedError,
     ServerSupervisor,
     _resolve_server_dir,
 )
@@ -765,6 +768,27 @@ class TestServerSupervisorH2PingSidecar:
         supervisor.wait_for_dry_run_spinup = MagicMock()
         supervisor.start(MagicMock())
         start.assert_not_called()
+
+
+class TestServerSupervisorFreshPortRetry:
+    def test_default_start_moves_to_a_fresh_port_after_a_port_clash(self) -> None:
+        supervisor = ServerSupervisor()
+        starts: list[int] = []
+
+        def start(_config) -> None:
+            starts.append(1)
+            if len(starts) == 1:
+                supervisor._head_server = MagicMock()
+                supervisor._head_server_thread = MagicMock()
+                raise ServerStartFailedError("in use", server_name="head_server", errno=errno.EADDRINUSE)
+
+        supervisor._start = start
+        supervisor._move_to_a_fresh_port = MagicMock(return_value=True)
+
+        supervisor.start(MagicMock())
+
+        assert len(starts) == 2
+        supervisor._move_to_a_fresh_port.assert_called_once()
 
 
 class TestServerSupervisorRayStartup:
@@ -1734,7 +1758,7 @@ class TestListEnvironments:
         manifest_path=Path("environments/alpha/manifest.yaml"),
         version="1.2.3",
         integration_profile="custom-gym-verifier",
-        modality="text",
+        modality=("text", "image"),
         licensing="Apache-2.0",
         lifecycle="active",
         resources_server="alpha",
@@ -1799,7 +1823,7 @@ class TestListEnvironments:
                 "description": "Alpha env",
                 "version": "1.2.3",
                 "integration_profile": "custom-gym-verifier",
-                "modality": "text",
+                "modality": ["text", "image"],
                 "licensing": "Apache-2.0",
                 "lifecycle": "active",
                 "path": str(tmp_path.resolve() / "environments/alpha"),
@@ -2086,6 +2110,17 @@ class TestListEnvironments:
         assert "beta" in out
         assert "alpha" not in out
 
+    def test_modality_filter_keeps_entries_that_list_the_input(self, monkeypatch: MonkeyPatch, capsys) -> None:
+        text_only = replace(self._ALPHA, name="gamma", modality=("text",))
+        self._mock_catalog(monkeypatch, overrides={"modality": "image"}, entries=(self._ALPHA, self._BETA, text_only))
+
+        list_environments()
+
+        out = capsys.readouterr().out
+        assert "alpha" in out
+        assert "beta" not in out
+        assert "gamma" not in out
+
     def test_filter_reports_entries_missing_metadata(self, monkeypatch: MonkeyPatch, capsys) -> None:
         self._mock_catalog(monkeypatch, overrides={"modality": "text"})
 
@@ -2142,6 +2177,21 @@ class TestListEnvironments:
         assert "datasets: train, example" in out
         assert "gym env start --environment alpha --model-type vllm_model" in out
 
+    def test_inspect_follows_a_renamed_catalog_name_with_a_warning(
+        self, monkeypatch: MonkeyPatch, capsys, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from nemo_gym.environment.catalog_renames import RENAMED_CATALOG_NAMES
+
+        self._mock_inspect_alpha(monkeypatch)
+        self._mock_catalog(monkeypatch, overrides={"component_name": "alpha/old"}, entries=(self._ALPHA,))
+        monkeypatch.setitem(RENAMED_CATALOG_NAMES, "alpha/old", "alpha")
+
+        with caplog.at_level(logging.WARNING):
+            list_environments()
+
+        assert "gym env start --environment alpha --model-type vllm_model" in capsys.readouterr().out
+        assert "Catalog name `alpha/old` is deprecated: it was renamed to `alpha`" in caplog.text
+
     @pytest.mark.parametrize("view", ["list", "search", "inspect"])
     @pytest.mark.parametrize("json_output", [False, True])
     def test_omits_absent_status_annotation(
@@ -2196,7 +2246,7 @@ class TestListEnvironments:
                 "manifest": str(self._ALPHA.manifest_path.resolve()),
                 "version": "1.2.3",
                 "profile": "custom-gym-verifier",
-                "modality": "text",
+                "modality": "text, image",
                 "licensing": "Apache-2.0",
                 "lifecycle": "active",
                 "resources servers": "alpha",

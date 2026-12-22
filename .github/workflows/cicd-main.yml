@@ -41,7 +41,7 @@ permissions:
 
 jobs:
   ephemeral-runner-routing:
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_ephemeral_runner_routing.yml@4fe957d4ea5816af1d67fae130bbab4b434c10b3 # v1.9.2
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_ephemeral_runner_routing.yml@60ab30e64eef6e68648a3c6c31c7521ac686420b
     with:
       lane: ${{ vars.NEMO_CI_EPHEMERAL_LANE }}
       legacy_label: ${{ vars.NON_NVIDIA_RUNNER_PREFIX }}
@@ -50,9 +50,12 @@ jobs:
 
   pre-flight:
     needs: [ephemeral-runner-routing]
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml@037094bcc9138c72bc125418e6e3653f9e1c4160 # v1.11.0
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml@8f1d0be4ca56756c0e8990fe0adce8e32bb5dba8
     with:
-      workflow_ref: 037094bcc9138c72bc125418e6e3653f9e1c4160 # pragma: allowlist secret
       default_runner_prefix: ${{ vars.DEFAULT_RUNNER_PREFIX }}
       non_nvidia_runner_prefix: ${{ needs.ephemeral-runner-routing.outputs.runner_label_base }}
       default_test_data_path: ${{ vars.DEFAULT_TEST_DATA_PATH }}
@@ -61,7 +64,7 @@ jobs:
       non_nvidia_registry: ${{ vars.NON_NVIDIA_CONTAINER_REGISTRY }}
       sso_users_filename: ${{ vars.SSO_USERS_FILENAME }}
     secrets:
-      NVIDIA_MANAGEMENT_ORG_PAT: ${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}
+      OIDC_EXCHANGE_URL: ${{ secrets.OIDC_EXCHANGE_URL }}
 
   classify_changes:
     name: Classify changes
@@ -113,10 +116,11 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - name: Checkout repository
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           ref: ${{ steps.revision.outputs.sha }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Classify changes
         id: changes
@@ -125,18 +129,28 @@ jobs:
           base-ref: ${{ needs.pre-flight.outputs.base_ref }}
           head-sha: ${{ steps.revision.outputs.sha }}
 
+  cicd-wait-for-ci-command:
+    name: Wait for /ci command
+    needs: [pre-flight, classify_changes]
+    runs-on: ubuntu-latest
+    permissions: {}
+    environment: ${{ startsWith(github.ref, 'refs/heads/pull-request/') && needs.classify_changes.outputs.docs_only != 'true' && 'public-ci' || '' }}
+    steps:
+      - name: CI command gate passed
+        run: echo "Passed CI command gate"
+
   component_locks:
     name: Component locks
-    needs: [pre-flight, classify_changes]
-    uses: ./.github/workflows/component-locks.yml
+    needs: [pre-flight, classify_changes, cicd-wait-for-ci-command]
+    uses: $/.github/workflows/component-locks.yml
     with:
       checkout-ref: ${{ needs.classify_changes.outputs.sha }}
 
   unit_tests:
     name: Unit tests
-    needs: [pre-flight, classify_changes]
+    needs: [pre-flight, classify_changes, cicd-wait-for-ci-command]
     if: needs.classify_changes.outputs.docs_only != 'true'
-    uses: ./.github/workflows/unit-tests.yml
+    uses: $/.github/workflows/unit-tests.yml
     with:
       checkout-ref: ${{ needs.classify_changes.outputs.sha }}
       base-ref: ${{ needs.pre-flight.outputs.base_ref }}
@@ -144,8 +158,8 @@ jobs:
   # Conformance is published separately as an optional check.
   harness_conformance:
     name: Harness conformance (non-blocking)
-    needs: [pre-flight, classify_changes]
-    uses: ./.github/workflows/harness-conformance.yml
+    needs: [pre-flight, classify_changes, cicd-wait-for-ci-command]
+    uses: $/.github/workflows/harness-conformance.yml
     permissions:
       contents: read
       actions: read
@@ -160,9 +174,9 @@ jobs:
   # a manual dispatch of this workflow checks every component.
   environment_server_compliance:
     name: Environment Server compliance (non-blocking)
-    needs: [pre-flight, classify_changes]
+    needs: [pre-flight, classify_changes, cicd-wait-for-ci-command]
     if: github.event_name != 'schedule'
-    uses: ./.github/workflows/environment-server-compliance.yml
+    uses: $/.github/workflows/environment-server-compliance.yml
     permissions:
       contents: read
       actions: read
@@ -173,7 +187,7 @@ jobs:
 
   container_build:
     name: Build Gym container
-    needs: [pre-flight, classify_changes, unit_tests]
+    needs: [pre-flight, classify_changes, cicd-wait-for-ci-command, unit_tests]
     # Nightly only: this job runs on the internal nemo-ci-aws-gpu-x2 runner
     # pool, which is shared with NeMo-RL's H100 CI traffic and was queuing
     # indefinitely on every PR push. Run it on the nightly schedule, or
@@ -189,17 +203,21 @@ jobs:
         needs.classify_changes.outputs.is_nightly == 'true' &&
         needs.pre-flight.result == 'success' &&
         needs.classify_changes.result == 'success' &&
+        needs.cicd-wait-for-ci-command.result == 'success' &&
         (needs.unit_tests.result == 'success' || needs.unit_tests.result == 'skipped')
       }}
     runs-on: ${{ startsWith(needs.pre-flight.outputs.runner_prefix, 'ephe-v2-') && format('{0}-a{1}', needs.pre-flight.outputs.runner_prefix, github.run_attempt) || needs.pre-flight.outputs.runner_prefix }}
     environment: ${{ contains(needs.pre-flight.outputs.registry, 'azure') && 'nemo-ci' || '' }}
+    permissions:
+      contents: read
     outputs:
       image: ${{ steps.image.outputs.image }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           ref: ${{ needs.classify_changes.outputs.sha }}
+          persist-credentials: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
@@ -248,6 +266,18 @@ jobs:
             ${{ needs.pre-flight.outputs.registry }}/gym:${{ steps.image.outputs.cache-key }}
             ${{ steps.image.outputs.image }}
 
+      - name: Smoke test checkout import precedence as the runtime user
+        env:
+          IMAGE: ${{ steps.image.outputs.image }}
+        run: |
+          docker run --rm --user 65532:65532 --workdir /tmp \
+            --env HOME=/home/nemo-runtime \
+            --env XDG_CACHE_HOME=/opt/nemo-gym/cache/xdg \
+            --entrypoint bash "$IMAGE" -euc '
+              gym --help >/dev/null
+              python /opt/nemo-gym/docker/check_import_precedence.py
+            '
+
   gpu_e2e_tests:
     name: ${{ matrix.name }}
     needs: [pre-flight, classify_changes, unit_tests, container_build]
@@ -276,14 +306,17 @@ jobs:
             artifact_name: gpu-e2e-qwen-vllm
     runs-on: ${{ startsWith(needs.pre-flight.outputs.runner_prefix, 'ephe-v2-') && format('{0}-a{1}', needs.pre-flight.outputs.runner_prefix, github.run_attempt) || needs.pre-flight.outputs.runner_prefix }}
     timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           ref: ${{ needs.classify_changes.outputs.sha }}
+          persist-credentials: false
 
       - name: Run ${{ matrix.name }}
-        uses: ./.github/actions/test-template
+        uses: $/.github/actions/test-template
         with:
           script: ${{ matrix.script }}
           test-type: ${{ matrix.test_type }}
@@ -304,11 +337,11 @@ jobs:
 
   provider_e2e_tests:
     name: ${{ matrix.provider }}-e2e
-    needs: [classify_changes, unit_tests]
+    needs: [classify_changes, cicd-wait-for-ci-command, unit_tests]
     # Nightly only: exercises a live external inference provider (Fireworks).
     # Run nightly, or on-demand via workflow_dispatch, instead of on every PR
-    # push. Only needs [classify_changes, unit_tests] (no pre-flight/
-    # container_build dependency), so only those two are checked here.
+    # push. Checks classification, the CI command gate, and unit tests
+    # without depending on pre-flight or the container build.
     # TEMPORARILY DISABLED: this live Fireworks smoke test is currently failing.
     # Remove the leading `false &&` once the provider is healthy again.
     if: >-
@@ -317,6 +350,7 @@ jobs:
         false &&
         needs.classify_changes.outputs.is_nightly == 'true' &&
         needs.classify_changes.result == 'success' &&
+        needs.cicd-wait-for-ci-command.result == 'success' &&
         (needs.unit_tests.result == 'success' || needs.unit_tests.result == 'skipped')
       }}
     timeout-minutes: 20
@@ -327,13 +361,15 @@ jobs:
           - provider: fireworks
             config: responses_api_models/inference_provider/configs/fireworks.yaml
             model: accounts/fireworks/models/gpt-oss-20b
-            model_api_key_secret_name: FIREWORKS
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           ref: ${{ needs.classify_changes.outputs.sha }}
+          persist-credentials: false
 
       - name: Install uv
         run: |
@@ -350,7 +386,7 @@ jobs:
           E2E_DIR: ${{ runner.temp }}/nemo-gym-${{ matrix.provider }}-e2e
           E2E_MODEL: ${{ matrix.model }}
           E2E_PROVIDER_CONFIG: ${{ matrix.config }}
-          MODEL_API_KEY: ${{ secrets[matrix.model_api_key_secret_name] }}
+          MODEL_API_KEY: ${{ secrets.FIREWORKS }}
         run: bash tests/e2e/run_inference_provider_e2e.sh
 
       - name: Upload provider E2E artifacts
@@ -363,7 +399,7 @@ jobs:
           retention-days: 7
 
   Nemo_CICD_Test:
-    needs: [pre-flight, classify_changes, component_locks, unit_tests, container_build, gpu_e2e_tests, provider_e2e_tests]
+    needs: [pre-flight, classify_changes, cicd-wait-for-ci-command, component_locks, unit_tests, container_build, gpu_e2e_tests, provider_e2e_tests]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
     steps:
@@ -372,6 +408,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           IS_NIGHTLY: ${{ needs.classify_changes.outputs.is_nightly }}
+          CI_COMMAND_RESULT: ${{ needs.cicd-wait-for-ci-command.result }}
           CLASSIFY_RESULT: ${{ needs.classify_changes.result }}
           DOCS_ONLY: ${{ needs.classify_changes.outputs.docs_only }}
           PREFLIGHT_RESULT: ${{ needs.pre-flight.result }}
@@ -383,6 +420,7 @@ jobs:
         run: |
           echo "Event: $EVENT_NAME"
           echo "Pre-flight: $PREFLIGHT_RESULT"
+          echo "CI command gate: $CI_COMMAND_RESULT"
           echo "Classify changes: $CLASSIFY_RESULT"
           echo "Docs only: $DOCS_ONLY"
           echo "Component locks: $COMPONENT_LOCKS_RESULT"
@@ -398,6 +436,11 @@ jobs:
 
           if [[ "$CLASSIFY_RESULT" != "success" ]]; then
             echo "Change classification did not succeed."
+            exit 1
+          fi
+
+          if [[ "$CI_COMMAND_RESULT" != "success" ]]; then
+            echo "CI command gate did not succeed."
             exit 1
           fi
 
@@ -451,7 +494,7 @@ jobs:
   notify-failure:
     name: Notify test failure
     runs-on: ubuntu-latest
-    needs: [ephemeral-runner-routing, pre-flight, classify_changes, component_locks, unit_tests, container_build, gpu_e2e_tests, provider_e2e_tests, Nemo_CICD_Test]
+    needs: [ephemeral-runner-routing, pre-flight, classify_changes, cicd-wait-for-ci-command, component_locks, unit_tests, container_build, gpu_e2e_tests, provider_e2e_tests, Nemo_CICD_Test]
     environment: main
     permissions: {}
     # Use the event directly: setup outputs are empty when setup fails.
@@ -476,10 +519,27 @@ jobs:
           fi
       - name: Notify Gym alerts channel
         if: steps.ref_check.outputs.allowed == 'true'
-        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/notify-ci-failure@631c404d00a9e60afc591cd071d35d2e18f82fc6
+        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/notify-ci-failure@60ab30e64eef6e68648a3c6c31c7521ac686420b
         with:
           needs-json: ${{ toJSON(needs) }}
           webhook: ${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}
+
+  # A red P0 report is a valid measurement. PR/mirror runs never publish docs.
+  publish_docs:
+    name: Publish docs
+    needs: [ephemeral-runner-routing, pre-flight, classify_changes, cicd-wait-for-ci-command, component_locks, unit_tests, harness_conformance, environment_server_compliance, container_build, gpu_e2e_tests, provider_e2e_tests, Nemo_CICD_Test, notify-failure, merge-queue-notification]
+    if: >-
+      always() && !cancelled() &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    uses: $/.github/workflows/publish-fern-docs.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      periodic: true
+    secrets:
+      DOCS_FERN_TOKEN: ${{ secrets.DOCS_FERN_TOKEN }}
 
   merge-queue-notification:
     name: Merge queue notification

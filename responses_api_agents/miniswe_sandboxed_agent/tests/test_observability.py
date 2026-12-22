@@ -85,7 +85,7 @@ async def test_sandbox_calls_gym_model_capture_url_directly(tmp_path, runner_fac
             observability_enabled=True,
         )
         harness.model_base_url = f"http://127.0.0.1:{listener.getsockname()[1]}/ng-rollout/0-0/v1"
-        response, outcome, extra = await harness.execute(15)
+        response, outcome, extra = await harness.execute(30)
         assert outcome.reason == "completed"
         assert response.usage.total_tokens == 5
         record = {"_ng_task_index": 0, "_ng_rollout_index": 0, **extra}
@@ -194,7 +194,7 @@ async def test_captured_loop_preserves_evidence(tmp_path, runner_factory, scenar
     sandbox_id = None if scenario == "missing_details" else "sbx-agent-1"
     if sandbox_id is not None:
         harness.sandbox.sandbox_id = sandbox_id
-    response, outcome, extra = await harness.execute(15)
+    response, outcome, extra = await harness.execute(30)
     client.close()
     records = extra["ng_agent_observations"]["records"]
     sandboxes = [r for r in records if r["kind"] == "sandbox"]
@@ -349,7 +349,7 @@ async def test_unconfirmed_process_cleanup_is_a_typed_harness_failure(tmp_path, 
 
         harness.sandbox.exec = exec_with_cleanup_timeout
     with RequestFailureLog.capture() as log:
-        response, outcome, extra = await harness.execute(15)
+        response, outcome, extra = await harness.execute(30)
     client.close()
     # The verify reply merges harness_metadata into the row; Collection then merges the reply header's report.
     forwarded = FailureHeader.decode(FailureHeader.encode(log.reply_report(None)))

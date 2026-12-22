@@ -77,11 +77,62 @@ sandbox_row_option_keys: [volumes]
 
 `sandbox_uploads` maps a sandbox path to a file on the agent server host, which must resolve under `sandbox_upload_roots` (empty roots refuse all; relative paths resolve from the agent server's directory). On OpenSandbox each upload must finish within `request_timeout_s`, so raise it for large files. Row `sandbox_provider_options` override `sandbox_config.provider_options` at creation only, only for top-level keys the operator lists in `sandbox_row_option_keys` (default empty: any row option is rejected; `network_policy` is also rejected when `network_access` is restricted), and are rejected for a sandbox supplied by the resources server. A listed key gives every row that provider option as is, for example host mounts through Docker `volumes` or `run_args`. A row value replaces the configured value of the same key; lists are not merged. With `network_access: model_only` or `model_and_tools`, a configured deny-default `network_policy` keeps its egress and gets the model/tool hosts appended; with the default `inherit` it is applied as written, so it must allow the model host itself. `opencode_provider_id` and `opencode_model_id` default to `nemo_gym` and `dummy_model`; `opencode_config` overrides must use `provider.<opencode_provider_id>.models.<opencode_model_id>`.
 
+## Run controls
+
+Options for long, unattended runs, used by the relay preset of [NL2RepoBench](../../benchmarks/nl2repobench/README.md)
+(`benchmarks/nl2repobench/opencode_sandboxed_agent.yaml`). All of them are off by default, and with none set the command
+line and behavior are unchanged.
+
+```yaml
+opencode_sandboxed_agent:
+  responses_api_agents:
+    opencode_sandboxed_agent:
+      sandbox_timeout: 21600          # one time budget, seconds, for the first run and every resume
+      idle_nudge:                     # continue a session that stops without a tool call
+        text: "Continue until the task is complete."
+        max_nudges: 3
+        stop_on_text: "TASK_COMPLETE"   # the model's explicit "done"
+        finish_instruction: "When you are finished, reply TASK_COMPLETE."
+      stuck_detector: true            # end a run that loops
+      opencode_data_home_in_tmp: true # images whose user has no writable home
+      opencode_unset_proxy_env: true  # drop HTTP(S)_PROXY / ALL_PROXY before OpenCode starts
+      require_opencode_runtime: true  # offline runs: refuse to start without a configured OpenCode runtime
+      preinstalled_opencode: true     # (or remote_opencode_install_script_path + remote_opencode_binary_path)
+```
+
+- **`idle_nudge`.** After a run exits cleanly with time left and its last assistant turn made no tool call, the same
+  session is continued with `text`, up to `max_nudges` times. `stop_on_text` ends it only when the reply ends with that
+  text (trailing punctuation allowed), so a mention in the middle of a reply is not "done". The step cap
+  (`agent.build.steps`) and `sandbox_timeout` are one budget across the first run and all resumes; a resume needs at least
+  a minute left. Each resume is checked on its own output: it must print the completion marker and, when plugins are
+  enabled, their receipts, or the row fails ungraded. A typed provider failure in the idle check or the resume is
+  reported (ungraded, retried) and is not graded as a short clean run. `finish_instruction` is appended to the first
+  prompt so the model knows how to finish from the first turn.
+- **`stuck_detector`.** An OpenCode plugin adapted from OpenHands 0.56's `StuckDetector`
+  ([source](https://github.com/OpenHands/OpenHands/blob/0.56.0/openhands/controller/stuck.py), commit
+  `81f73ee91d4b4fb645b48ca99f1e559c6e058118`, MIT license). It ends a run whose root session loops; a looping subagent
+  (`task`) session is left alone. The monologue scenario is checked between runs, before a nudge. The row's
+  `opencode_stuck` names the scenario. It differs from OpenHands in one scenario: ten compactions in a row (OpenHands
+  fires when any two of its last ten condensations are back to back), so this port fires less often. A run is refused
+  (ungraded `opencode.plugin`) if the plugin's `[stuck_detector] loaded` line is missing, because OpenCode swallows plugin
+  load failures.
+- **`opencode_data_home_in_tmp`.** For task images whose user has no writable home: OpenCode's data, state, cache and
+  config directories go under `/tmp`, for the run, every resume and every session command.
+- **`opencode_unset_proxy_env`.** Task images can carry a builder's proxy settings that OpenCode would honor; this drops
+  them before OpenCode starts, so enable it only for benchmarks whose agent commands have no internet anyway.
+- **`require_opencode_runtime`.** Refuses to start when no OpenCode runtime is configured, instead of failing at the
+  installer's download after the sandbox is seeded.
+- **`report_agent_sandbox_oom`.** Runs setup and OpenCode as two commands, each with its own `sandbox_timeout` budget.
+  When the provider reports the whole sandbox killed at its memory limit during the second command, the run returns a
+  `failed` response of the failure kind `provider_oom_killed`, and `/run` passes it to the verifier without an OpenCode
+  export. The response has the fields of
+  [Report a sandbox killed at its memory limit](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#report-a-sandbox-killed-at-its-memory-limit).
+
 ## Offline scientific evaluation with OpenCode or Pi
 
 The plain-named HLE and APEX Shortlist presets (`hle/opencode`, `hle/opencode_search`, `hle/pi`, `hle/pi_search`,
 `apex_shortlist/opencode`, `apex_shortlist/pi`) run `opencode_agent` and `pi_agent` sessions instead; this section
-describes their `*_legacy_agent` presets, and the benchmark READMEs list what differs.
+describes the HLE `*_legacy_agent` presets, and the benchmark READMEs list what differs.
 
 The dedicated `opencode_sandboxed_agent` and `pi_sandboxed_agent` run their native
 CLIs inside a provider-managed sandbox. Gym stays on the host: it provisions the
@@ -89,8 +140,7 @@ sandbox, routes model requests, seeds authenticated MCP tools, collects transcri
 and calls the existing verifier. No Gym installation is needed inside the sandbox.
 
 For benchmark selection, prompts, and repeat counts, see the
-[HLE](../../benchmarks/hle/README.md#sandboxed-agents) and
-[APEX Shortlist](../../benchmarks/apex_shortlist/README.md#sandboxed-agents) instructions.
+[HLE](../../benchmarks/hle/README.md#sandboxed-agents) instructions.
 
 Set `OPENCODE_SANDBOX_IMAGE` or `PI_SANDBOX_IMAGE` to your validated image digest,
 plus `OPENSANDBOX_DOMAIN` and `OPENSANDBOX_API_KEY` for your assigned sandbox API.
@@ -173,7 +223,7 @@ answers, and makes Pi's zero-score behavior independent of observation collectio
 Both adapters label provider-reported timeouts as `timeout`, including exit code
 124 when no provider error type is supplied.
 The adapter verifies an empty output to obtain the resource's native score fields,
-so failed attempts remain in metrics such as APEX symbolic pass@1. The verifier
+so failed attempts remain in metrics such as HLE accuracy. The verifier
 must score empty output as an unmasked zero; incompatible verifiers fail the
 request. The returned result and generation receipt retain the original output
 for inspection. This replaces the previous zero-reward shortcut, which omitted
@@ -219,7 +269,7 @@ docker build --platform linux/amd64 -t gym-opencode-hle-reference:local \
   responses_api_agents/opencode_sandboxed_agent/hle_reference_image
 ```
 
-Pi adds Node 22.23.2 and Pi 0.85.1 in a small layer:
+Pi adds Node 22.23.2 and Pi 1.5.2 in a small layer:
 
 ```bash
 docker build --platform linux/amd64 \

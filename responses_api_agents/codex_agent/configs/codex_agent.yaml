@@ -11,6 +11,7 @@ codex_agent:
       model: ${policy_model_name}
       model_context_window: null  # set to the actual custom endpoint context window
       model_auto_compact_token_limit: null  # null -> CLI default; at most 90% of an explicit context window
+      tool_output_token_limit: null  # token budget per tool result in Codex history
       openai_api_key: ""
       openai_base_url: null  # null -> https://api.openai.com/v1 (must include /v1; Codex appends /responses)
       sandbox_mode: danger-full-access  # read-only | workspace-write | danger-full-access
@@ -30,6 +31,8 @@ codex_agent:
       features:  # config.toml [features]; null leaves a feature at the CLI default
         multi_agent: false
         code_mode: false
+      model_catalog_json: null  # config.toml model_catalog_json: absolute path of a model catalog file where Codex runs
+      agents_enabled: null  # config.toml [agents] enabled; refused with codex_version 0.144.4 or older (see README)
       tool_pid_namespace: false  # task-sandbox sessions only: tool commands in a nested pid namespace (README)
       failure_artifacts_dir: null  # agent-host dir that keeps a failed activation's session logs (README)
       tool_pid_namespace_bwrap_path: null  # null -> the bwrap sandbox provider's bwrap_path

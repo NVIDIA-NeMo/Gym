@@ -1,16 +1,5 @@
-# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 
 """OpenShell sandbox provider: sandboxes managed by an OpenShell gateway (github.com/NVIDIA/OpenShell).
 
@@ -48,6 +37,7 @@ from nemo_gym.sandbox.providers.base import (
     SandboxCreateVerificationError,
     SandboxExecResult,
     SandboxHandle,
+    SandboxProviderOptionTypeError,
     SandboxSpec,
     SandboxStatus,
 )
@@ -356,20 +346,24 @@ class OpenShellProviderOptions:
         if isinstance(providers, str):
             providers = [providers]
         if not isinstance(providers, (list, tuple)):
-            raise TypeError(f"provider_options['providers'] must be a string or list, got {type(providers).__name__}")
+            raise SandboxProviderOptionTypeError(
+                f"provider_options['providers'] must be a string or list, got {type(providers).__name__}"
+            )
         policy = options.get("policy")
         if policy is not None and not isinstance(policy, (str, Mapping)):
-            raise TypeError(
+            raise SandboxProviderOptionTypeError(
                 f"provider_options['policy'] must be a policy YAML path or a mapping, got {type(policy).__name__}"
             )
         template_resources = options.get("template_resources") or {}
         if not isinstance(template_resources, Mapping):
-            raise TypeError(
+            raise SandboxProviderOptionTypeError(
                 f"provider_options['template_resources'] must be a mapping, got {type(template_resources).__name__}"
             )
         driver_config = options.get("driver_config") or {}
         if not isinstance(driver_config, Mapping):
-            raise TypeError(f"provider_options['driver_config'] must be a mapping, got {type(driver_config).__name__}")
+            raise SandboxProviderOptionTypeError(
+                f"provider_options['driver_config'] must be a mapping, got {type(driver_config).__name__}"
+            )
         return cls(
             providers=[str(p) for p in providers],
             policy=policy,

@@ -99,7 +99,7 @@ import anyio
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 
 from nemo_gym._moved_paths import moved_names_getattr
-from nemo_gym.config.config_types import BaseRunServerInstanceConfig
+from nemo_gym.config.config_types import BaseRunServerInstanceConfig, ConfigError
 from nemo_gym.config.global_config import SERVER_TYPE_KEYS, get_first_server_config_dict, get_global_config_dict
 from nemo_gym.sandbox.access import DirectSandboxConnection, SandboxAccess
 from nemo_gym.sandbox.api import STOP_TIMEOUT_S, AsyncSandbox
@@ -116,12 +116,14 @@ from nemo_gym.sandbox.providers.base import (
     ConnectableProvider,
     NetworkRule,
     SandboxProvider,
+    SandboxProviderOptionTypeError,
     SandboxSnapshotInUseError,
     SandboxSnapshotNotFoundError,
     SandboxSpec,
     SupportsSandboxNetworkRules,
     SupportsSandboxSnapshot,
     provider_capabilities,
+    sandbox_request_rejected,
 )
 from nemo_gym.sandbox.providers.registry import create_provider
 from nemo_gym.server_runtime._checkpoint.settings import checkpoint_settings
@@ -183,8 +185,9 @@ class SandboxCheckpointState(BaseModel):
     a restore can stop it; it is never restored in place. ``snapshot_ready_ts`` is the Unix time the snapshot became
     ready. ``version`` is the version of this record's format; a restore refuses one it does not know.
 
-    ``spec`` is written as the fork needs it, which includes the sandbox environment (``env``) in plain text: a
-    checkpoint directory holds whatever the sandboxes were started with.
+    ``spec`` is written as the fork needs it, which includes the sandbox environment (``env``) and each sidecar's
+    ``env`` and ``provider_options`` (registry credentials too) in plain text: a checkpoint directory holds whatever
+    the sandboxes were started with.
 
     ``keeps_processes`` says the provider's snapshot kept the sandbox's running processes as well as its files, so
     the fork starts with them running (``"processes"`` in the provider's ``capabilities.snapshot_keeps``). States
@@ -261,7 +264,8 @@ def spec_to_json(spec: SandboxSpec) -> dict[str, JsonValue]:
     """Serialize a spec for a checkpoint record, leaving out what a fork never reads.
 
     Files were uploaded at creation and the snapshot has them; the snapshot also replaces the image, so the image and
-    its registry credentials (``provider_options["image_auth"]``) are dropped too.
+    its registry credentials (``provider_options["image_auth"]``) are dropped too. Sidecars are kept whole, their
+    ``image_auth`` included: the snapshot is of the sandbox alone, and a fork starts each sidecar from its image again.
     """
     data = dataclasses.asdict(spec)
     data["image"] = None
@@ -458,6 +462,18 @@ async def _start_to_the_end(sandbox: AsyncSandbox, *, settle_s: float, snapshot_
         raise
 
 
+def provider_reference(config: BaseRunServerInstanceConfig, field: str) -> str | Mapping[str, Any] | None:
+    """Read a sandbox provider reference from a declared field, including a nested config block."""
+    value: Any = config
+    for name in field.split("."):
+        if value is None:
+            return None
+        if not isinstance(value, BaseModel) or name not in type(value).model_fields:
+            raise ValueError(f"{config.name} has no config field {field!r} naming a sandbox provider")
+        value = getattr(value, name)
+    return value
+
+
 def check_network_rule(
     provider: object, rule: NetworkRule, *, provider_config: Mapping[str, Any] | None = None
 ) -> None:
@@ -489,6 +505,19 @@ def check_lending(provider: object) -> None:
         raise ValueError(
             f"sandbox provider {_name_of(provider)!r} cannot lend a sandbox: no other process can connect to one"
         )
+
+
+def is_sandbox_config_error(error: BaseException) -> bool:
+    """Whether a sandbox failed to start on its configuration, a missing dependency or the provider's typed refusal of
+    the request, which every retry repeats.
+
+    The Environment Server fails an attempt on such an error for good, whether the sandbox is the agent's or a
+    verifier's. Any other failure to start one, such as an unreachable provider, may pass on a retry.
+    """
+    return (
+        isinstance(error, (ConfigError, ValueError, ImportError, SandboxProviderOptionTypeError))
+        or sandbox_request_rejected(error) is not None
+    )
 
 
 def check_provider(
@@ -766,9 +795,7 @@ class OwnedSandboxes:
                 is relative.
             OSError: If ``checkpoint.state_dir`` cannot be written.
         """
-        if provider_field not in type(config).model_fields:
-            raise ValueError(f"{config.name} has no config field {provider_field!r} naming a sandbox provider")
-        reference = getattr(config, provider_field, None)
+        reference = provider_reference(config, provider_field)
         if reference is None:
             raise ValueError(f"{config.name} sets no {provider_field}, so it cannot own sandboxes on it")
         # Everything that can refuse the config runs before the provider exists, so a refusal leaks no provider.

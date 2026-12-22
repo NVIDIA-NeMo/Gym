@@ -109,6 +109,35 @@ async def test_checkpoint_wakes_long_sleep_without_affecting_other_sandboxes(
 
 
 @pytest.mark.asyncio
+async def test_checkpoint_wakes_the_commands_of_the_sandboxs_sidecars(monkeypatch: pytest.MonkeyPatch) -> None:
+    sleeps: asyncio.Queue[float] = asyncio.Queue()
+
+    async def sleep(delay: float) -> None:
+        sleeps.put_nowait(delay)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    provider = make_provider(monkeypatch)
+    service = Commands()
+    main_handle = handle("main", Commands())
+    # A sidecar is a sandbox of its own, whose service runs as long as the rollout.
+    provider._sidecars["main"] = {"gym-model": handle("main-gym-model", service)}
+    task = asyncio.create_task(provider.sidecar_exec(main_handle, "gym-model", ["serve"], timeout_s=300))
+    try:
+        assert await asyncio.wait_for(sleeps.get(), 1) == 30
+        # Stopping the service with the sandbox: its end is seen without waiting out the backed-off poll.
+        with provider.checkpoint_exec_polling(main_handle):
+            service.finished = True
+            result = await asyncio.wait_for(task, 1)
+        assert result.return_code == 0
+        assert provider._command_polls == {}
+        assert provider._checkpoint_poll_scopes == {}
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_checkpoint_wakes_every_command_in_the_same_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
     sleeps: asyncio.Queue[float] = asyncio.Queue()
 

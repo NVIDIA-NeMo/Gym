@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -24,6 +25,7 @@ from nemo_gym.agents.base_responses_api_agent import (
 from nemo_gym.client.server_client import ServerClient
 from nemo_gym.config.config_types import BaseServerConfig
 from nemo_gym.core.episode_types import EpisodeId
+from nemo_gym.core.run_session_secrets import RUN_SESSION_SECRET_ENV_PREFIX
 from nemo_gym.server_runtime._checkpoint.agent import (
     AgentSessionParticipant,
     AgentSessionRecord,
@@ -40,6 +42,7 @@ from nemo_gym.server_runtime._checkpoint.control import (
 from nemo_gym.server_runtime._checkpoint.errors import AdmissionClosedError, ControlError, StaleAttemptError
 from nemo_gym.server_runtime._checkpoint.participant_workers import COORDINATOR_SOCKET_ENV
 from nemo_gym.server_runtime.base_resources_server import BaseRunRequest, BaseVerifyResponse
+from tests.helpers.event_loop_clock import run_on_clock_ahead_loop
 from tests.unit_tests.server_runtime.test_checkpoint_resources import SEED
 
 
@@ -433,6 +436,31 @@ async def test_status_reports_an_agents_checkpoint_mode() -> None:
     assert statuses["exported"]["kind"] == statuses["restart_only"]["kind"] == "agent"
     assert statuses["exported"]["mode"] == exported.checkpoint_mode == "exported"
     assert statuses["restart_only"]["mode"] == "restart_only"
+
+
+async def test_an_agent_that_signs_with_the_run_secret_takes_part_as_restart_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A restart replaces the run's secret, so the cookie a restored session arrives with would not decode."""
+
+    class RunSecretAgent(_SandboxAgent):
+        signs_sessions_with_run_secret = True
+
+    # The agent's secret starts unset, and monkeypatch removes the one the agent makes.
+    monkeypatch.setenv(RUN_SESSION_SECRET_ENV_PREFIX + hashlib.sha256(b"agent").hexdigest()[:16].upper(), "")
+    client = MagicMock(spec=ServerClient)
+    client.global_config_dict = {"checkpoint": {"enabled": True, "control_auth_token": "t"}}
+    agent = RunSecretAgent(
+        config=BaseResponsesAPIAgentConfig(host="", port=0, entrypoint="", name="agent"), server_client=client
+    )
+    app = agent.setup_webserver()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://agent", headers={"Authorization": "Bearer t"}
+    ) as http:
+        status = (await http.get("/ng-control/v1/checkpoint/status")).json()
+
+    assert status["mode"] == "restart_only"
+    assert agent.checkpoint_participant is None and agent._restart_only is not None
 
 
 async def test_an_agent_without_session_hooks_says_on_its_seed_reply_that_the_episode_restarts() -> None:
@@ -1600,11 +1628,27 @@ async def test_a_slot_is_given_back_after_the_work_and_its_wait_ends_at_the_dead
         assert not slot.locked()
         await slot.acquire()
         with pytest.raises(TimeoutError):
-            async with running.slot(slot, deadline=asyncio.get_running_loop().time() + 0.05):
+            async with running.slot(slot, deadline=time.monotonic() + 0.05):
                 pass
         slot.release()
 
     assert not slot.locked()
+
+
+def test_a_slot_wait_holds_its_monotonic_deadline_on_an_event_loop_clock_ahead_of_monotonic() -> None:
+    async def main() -> bool:
+        participant = AgentSessionParticipant(Hooks())
+        episode_id = EpisodeId(rollout_id="r")
+        participant.open_session("s", episode_id)
+        slot = asyncio.Semaphore(1)
+        await slot.acquire()
+        asyncio.get_running_loop().call_later(0.05, slot.release)
+        async with participant.activation("s", episode_id) as running:
+            async with running.slot(slot, deadline=time.monotonic() + 120):
+                held = slot.locked()
+        return held and not slot.locked()
+
+    assert run_on_clock_ahead_loop(main())
 
 
 @pytest.mark.parametrize("wait", ["queued", "awaiting_model"])

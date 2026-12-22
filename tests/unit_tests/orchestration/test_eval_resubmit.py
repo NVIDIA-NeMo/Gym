@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
@@ -32,7 +33,7 @@ from nemo_gym.orchestration.executors.base import BaseExecutor, UnsupportedOpera
 from nemo_gym.orchestration.executors.capabilities import Resubmittable
 from nemo_gym.orchestration.executors.connection import LocalConnection
 from nemo_gym.orchestration.executors.kubernetes import KubernetesExecutor
-from nemo_gym.orchestration.executors.otel import render_collector_config
+from nemo_gym.orchestration.executors.otel import COLLECTOR_PORTS_MARKER, render_collector_config
 from nemo_gym.orchestration.executors.slurm import SlurmExecutor
 from nemo_gym.orchestration.executors.slurm.resume_script import RETRY_FILE_NAME, render_resume_prologue
 from nemo_gym.orchestration.executors.slurm.script import COLLECTOR_LOCAL_DIR_MARKER, build_sbatch_script
@@ -376,12 +377,36 @@ def test_an_existing_index_entry_is_kept_and_not_journaled(tmp_path: Path, capsy
 
     assert restore_index_entry(job_dir.parent.name, job_dir.parent).gym_job_id == job_dir.parent.name
     assert capsys.readouterr().err == ""
-    # A stale entry that names another run directory is kept too, and the unused directory is named.
-    elsewhere = tmp_path / "copy" / job_dir.parent.name
-    elsewhere.mkdir(parents=True)
-    restore_index_entry(job_dir.parent.name, elsewhere)
-    assert f"{elsewhere} was not used" in capsys.readouterr().err
 
+    assert index.read_text() == before and not (local_index_dir() / INDEX_RESTORE_JOURNAL_NAME).exists()
+
+
+def test_a_copy_of_an_indexed_run_is_refused_and_nothing_is_queued(
+    tmp_path: Path, slurm_bin: Path, capsys: pytest.CaptureFixture
+) -> None:
+    job_dir = _staged_run(tmp_path)
+    gym_job_id = job_dir.parent.name
+    index = local_index_dir() / f"{gym_job_id}.json"
+    before = index.read_text()
+    # A copy keeps the submission id; its record is pointed at the copy, as an operator copying a run does.
+    copy = tmp_path / "copy" / gym_job_id
+    shutil.copytree(job_dir.parent, copy)
+    payload = json.loads((copy / MANIFEST_NAME).read_text())
+    payload["run_dir"] = str(copy)
+    for job in payload["benchmarks"]:
+        job["job_dir"] = str(copy / job["benchmark"])
+    (copy / MANIFEST_NAME).write_text(json.dumps(payload))
+
+    with pytest.raises(
+        ValueError, match=re.escape(f"has submission {gym_job_id!r} in {job_dir.parent}, not in {copy}")
+    ):
+        restore_index_entry(gym_job_id, copy)
+    with pytest.raises(SystemExit) as refused:
+        _eval_resubmit(argparse.Namespace(gym_job_id=gym_job_id, benchmark="gsm8k", run_dir=copy), [])
+
+    assert refused.value.code == 1 and "nothing was done" in capsys.readouterr().err
+    # Neither the indexed run nor the copy was queued, and the index is as it was.
+    assert not (slurm_bin / "cwd").exists()
     assert index.read_text() == before and not (local_index_dir() / INDEX_RESTORE_JOURNAL_NAME).exists()
 
 
@@ -998,6 +1023,9 @@ def test_resubmit_points_the_collector_files_where_the_queued_job_sh_expects_the
         exporters = yaml.safe_load(collector_path.read_text())["exporters"]
         return {exporter["path"] for name, exporter in exporters.items() if name.startswith("file/")}
 
+    def http_endpoint() -> str:
+        return yaml.safe_load(collector_path.read_text())["receivers"]["otlp"]["protocols"]["http"]["endpoint"]
+
     # A job.sh from before the node-local copy never moves files into the job dir, so its collector writes there.
     assert resubmit(*_handle(job_dir)).job_id == "4242"
     assert file_paths() == {str(job_dir / "otel" / f"{signal}.jsonl") for signal in ("metrics", "traces", "logs")}
@@ -1005,6 +1033,13 @@ def test_resubmit_points_the_collector_files_where_the_queued_job_sh_expects_the
     (job_dir / "job.sh").write_text(_JOB_SH + f"sh -c '{COLLECTOR_LOCAL_DIR_MARKER}\"$dir\"' &\n")
     assert resubmit(*_handle(job_dir)).job_id == "4242"
     assert file_paths() == {f"${{env:GYM_OTEL_LOCAL_DIR}}/{signal}.jsonl" for signal in ("metrics", "traces", "logs")}
+    # That job.sh still sends to the fixed collector ports; one that picks its own ports gets them in the config.
+    assert http_endpoint() == "0.0.0.0:4318"
+    (job_dir / "job.sh").write_text(
+        _JOB_SH + f"{COLLECTOR_PORTS_MARKER}$GYM_OTEL_PORT_BASE\nsh -c '{COLLECTOR_LOCAL_DIR_MARKER}\"$dir\"' &\n"
+    )
+    assert resubmit(*_handle(job_dir)).job_id == "4242"
+    assert http_endpoint() == "0.0.0.0:${env:GYM_OTEL_HTTP_PORT}"
 
 
 def test_resubmit_without_auth_updates_the_collector_and_can_restore_remote_export(

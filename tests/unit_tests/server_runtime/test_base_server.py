@@ -54,6 +54,7 @@ from nemo_gym.config.global_config import (
     NEMO_GYM_CONFIG_PATH_ENV_VAR_NAME,
     scoped_global_config_dict,
 )
+from nemo_gym.core.run_token import RUN_TOKEN_ENV
 from nemo_gym.server_runtime.base_resources_server import (
     BaseResourcesServerConfig,
     BaseVerifyRequest,
@@ -1539,6 +1540,16 @@ class TestRunWebserverProxyKwargs:
 
         TestSimpleServer.run_webserver()
         return captured
+
+    def test_a_run_that_requires_its_token_sets_up_the_check_before_serving(self, monkeypatch: MonkeyPatch) -> None:
+        monkeypatch.delenv(RUN_TOKEN_ENV, raising=False)
+        with raises(RuntimeError, match="my_server requires the run's token, but its process has none"):
+            self._capture_uvicorn_kwargs(monkeypatch, {"require_run_token": True}, num_workers=None)
+
+        monkeypatch.setenv(RUN_TOKEN_ENV, "the-token")
+        assert self._capture_uvicorn_kwargs(monkeypatch, {"require_run_token": True}, num_workers=None)
+        monkeypatch.delenv(RUN_TOKEN_ENV)
+        assert self._capture_uvicorn_kwargs(monkeypatch, {}, num_workers=None)
 
     @mark.parametrize("bearer", [False, True])
     def test_multi_worker_main_initializes_the_secret_before_uvicorn_starts(
