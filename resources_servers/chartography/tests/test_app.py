@@ -25,10 +25,16 @@ import pytest
 from pydantic import ValidationError
 from pytest import fixture, raises
 
+from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, AgentOutcome
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
+    AGENT_RUN_ERROR,
     MODEL_CONTEXT_LIMIT,
+    MODEL_REQUEST_ERROR,
+    PROVIDER_OOM_KILLED,
+    PROVIDER_UNAVAILABLE,
+    SESSION_LOST,
     NeMoGymChatCompletion,
     NeMoGymChatCompletionCreateParamsNonStreaming,
     NeMoGymChatCompletionMessage,
@@ -333,6 +339,100 @@ class TestVerify:
         )
         assert result.mask_sample and result.reward == 0.0 and mock.await_count == 0
         assert result.failure_kind == "chartography:invalid_reference"
+
+
+def _failed(request: ChartographyVerifyRequest, outcome: str | None) -> ChartographyVerifyRequest:
+    """``request`` with a failed response that carries ``outcome`` as its agent outcome (None: no outcome)."""
+    request.response.status = "failed"
+    if outcome is not None:
+        request.response.metadata = {AGENT_OUTCOME_METADATA_KEY: outcome}
+    return request
+
+
+class TestFailedRuns:
+    """A run the infrastructure cut short is masked; a run that failed through the model scores 0."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("kind", [PROVIDER_UNAVAILABLE, SESSION_LOST])
+    async def test_infrastructure_failure_is_masked(self, config: ChartographyConfig, kind: str) -> None:
+        server = ChartographyResourcesServer(
+            config=config.model_copy(update={"score_unfinished_as_zero": True}),
+            server_client=MagicMock(spec=ServerClient),
+        )
+        mock = _mock_judge(server, _judge_content(1))
+        outcome = AgentOutcome(failure_kind=kind).model_dump_json(exclude_none=True)
+        result = await server.verify(
+            verify_http_request(), _failed(_request([_assistant_msg("Head: 34.8 m")]), outcome)
+        )
+        assert (result.mask_sample, result.reward, result.failure_kind) == (True, 0.0, kind)
+        assert mock.await_count == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("outcome", ['{"failure_kind": "unknown"}', "not json"])
+    async def test_undetermined_failure_is_masked_as_an_agent_run_error(
+        self, server: ChartographyResourcesServer, outcome: str
+    ) -> None:
+        mock = _mock_judge(server, _judge_content(1))
+        result = await server.verify(
+            verify_http_request(), _failed(_request([_assistant_msg("Head: 34.8 m")]), outcome)
+        )
+        assert (result.mask_sample, result.failure_kind) == (True, AGENT_RUN_ERROR)
+        assert mock.await_count == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [429, 503])
+    async def test_a_model_request_another_attempt_could_pass_is_masked(
+        self, config: ChartographyConfig, status: int
+    ) -> None:
+        """An upstream rate limit or outage, which the live route retries, is masked when such a response is graded
+        directly (a regrade of a saved response, say)."""
+        server = ChartographyResourcesServer(
+            config=config.model_copy(update={"score_unfinished_as_zero": True}),
+            server_client=MagicMock(spec=ServerClient),
+        )
+        mock = _mock_judge(server, _judge_content(1))
+        outcome = AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=status).model_dump_json(exclude_none=True)
+        result = await server.verify(
+            verify_http_request(), _failed(_request([_assistant_msg("Head: 34.8 m")]), outcome)
+        )
+        assert (result.mask_sample, result.reward, result.failure_kind) == (True, 0.0, MODEL_REQUEST_ERROR)
+        assert mock.await_count == 0
+
+    @pytest.mark.asyncio
+    async def test_model_failure_scores_zero_when_unfinished_runs_score_zero(self, config: ChartographyConfig) -> None:
+        server = ChartographyResourcesServer(
+            config=config.model_copy(update={"score_unfinished_as_zero": True}),
+            server_client=MagicMock(spec=ServerClient),
+        )
+        mock = _mock_judge(server, _judge_content(1))
+        outcome = AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=400).model_dump_json(exclude_none=True)
+        result = await server.verify(
+            verify_http_request(), _failed(_request([_assistant_msg("Head: 34.8 m")]), outcome)
+        )
+        assert (result.mask_sample, result.reward, result.failure_kind) == (False, 0.0, None)
+        assert mock.await_count == 0
+
+    @pytest.mark.asyncio
+    async def test_a_memory_kill_while_the_agent_ran_scores_zero(self, config: ChartographyConfig) -> None:
+        """The agent's own commands filled the sandbox, so the kill is the model's failure, as at Gym's agent stage."""
+        server = ChartographyResourcesServer(
+            config=config.model_copy(update={"score_unfinished_as_zero": True}),
+            server_client=MagicMock(spec=ServerClient),
+        )
+        mock = _mock_judge(server, _judge_content(1))
+        outcome = AgentOutcome(failure_kind=PROVIDER_OOM_KILLED).model_dump_json(exclude_none=True)
+        result = await server.verify(
+            verify_http_request(), _failed(_request([_assistant_msg("Head: 34.8 m")]), outcome)
+        )
+        assert (result.mask_sample, result.reward, result.failure_kind) == (False, 0.0, None)
+        assert mock.await_count == 0
+
+    @pytest.mark.asyncio
+    async def test_failed_run_without_an_outcome_is_graded(self, server: ChartographyResourcesServer) -> None:
+        mock = _mock_judge(server, _judge_content(1))
+        result = await server.verify(verify_http_request(), _failed(_request([_assistant_msg("Head: 34.8 m")]), None))
+        assert (result.mask_sample, result.reward) == (False, 1.0)
+        assert mock.await_count == 1
 
 
 class TestGradingRecord:

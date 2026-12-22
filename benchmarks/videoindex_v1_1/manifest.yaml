@@ -7,7 +7,9 @@ domain: other
 description: Video-Index v1.1 single-turn video multiple-choice QA (144 questions in the latest cleaned release, 2-10
   options) across four capability groups (perception, temporal, spatial_physical, reasoning_knowledge), scored by the
   official rule (videoindex_rule_v1) or an optional judge model (llm_extraction_v1).
-modality: video
+modality:
+- text
+- video
 licensing: unknown
 authors:
 - Guo Chen

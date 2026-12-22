@@ -1,16 +1,5 @@
-# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Unit tests for anyterminal_agent.
 
 Modeled on anyswe_agent's tests: these exercise pure logic (no real Apptainer/Docker) —
@@ -742,6 +731,17 @@ def _sandbox_result(return_code: int = 0, error_type: str | None = None) -> Simp
 
 
 class TestRunAgentEnv:
+    @pytest.mark.parametrize("runtime_source", ["auto", "baked"])
+    def test_hermes_fork_pin_reaches_the_task_process(self, tmp_path: Path, runtime_source: str) -> None:
+        sha = "f" * 40
+        cfg = _make_instance_config(
+            tmp_path,
+            agent_runtime_source=runtime_source,
+            agent_kwargs={"hermes_version": sha, "hermes_repo": "https://github.com/team/fork.git"},
+        )
+        env = RunTerminalAgent(config=cfg)._agent_env(cfg)
+        assert env["HERMES_SPEC"] == f"git+https://github.com/team/fork.git@{sha}"
+
     def test_model_url_included_when_set(self, tmp_path: Path) -> None:
         cfg = _make_instance_config(tmp_path, model_server_url="http://model:8000")
         env = RunTerminalAgent(config=cfg)._agent_env(cfg)

@@ -16,6 +16,7 @@ visgym_maze_smoke_agent:
       datasets:
         - name: visgym_maze_smoke
           type: benchmark
+          taskset: visgym_maze_smoke
           jsonl_fpath: benchmarks/visgym_maze_smoke/data/visgym_maze_smoke_benchmark.jsonl
           prepare_script: benchmarks/visgym_maze_smoke/prepare.py
           num_repeats: 1

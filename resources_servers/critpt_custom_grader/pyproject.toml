@@ -37,6 +37,7 @@ override-dependencies = [
     "pillow==12.3.0",
 ]
 exclude-dependencies = [
+    "orjson",
     "fasttext-wheel",
     "alembic",
     "blinker",

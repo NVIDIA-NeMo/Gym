@@ -103,6 +103,8 @@ def test_the_agent_s_reported_kind_names_a_harness_error():
     assert (result.failure_kind, result.failure_reason) == ("agent_invalid_output", "OpenCode output parse failed")
     malformed = response(status="failed", metadata={AGENT_OUTCOME_METADATA_KEY: "{"})
     assert verdict(response=malformed, execution="error").failure_kind == "agent_run_error"
+    unknown = response(status="failed", metadata={AGENT_OUTCOME_METADATA_KEY: '{"failure_kind":"unknown"}'})
+    assert verdict(response=unknown, execution="error").failure_kind == "agent_run_error"
 
 
 @pytest.mark.parametrize("evidence", [COMPLETE, INCOMPLETE])

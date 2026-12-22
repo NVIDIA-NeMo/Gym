@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -196,4 +197,9 @@ def container_config(manifests: List["SweepManifest"]) -> Dict:
         # them bakes no venv for it, and a server with no baked venv installs at runtime and hangs
         # the lane behind connection retries rather than failing.
         overlay.update(manifest.gym_env_start.overlay())
+    if "nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml" in seen:
+        # Prefetch resolves the config before it installs the venvs. The build never connects to OpenSandbox.
+        sandbox = deepcopy(overlay.get("sandbox", {}))
+        sandbox.setdefault("opensandbox", {}).setdefault("connection", {})["api_key"] = "build-only"
+        overlay["sandbox"] = sandbox
     return {"config_paths": list(seen), **overlay, **CONTAINER_PLACEHOLDERS}

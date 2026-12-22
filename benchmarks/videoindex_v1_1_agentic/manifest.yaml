@@ -6,7 +6,9 @@ integration_profile: custom-gym-agent-loop
 domain: other
 description: Video-Index v1.1 agentic video multiple-choice QA (144 questions in the latest cleaned release, 2-10
   options) answered by OpenCode in a shared video_mcqa sandbox with frame-sampling tools across four capability groups.
-modality: video
+modality:
+- text
+- video
 licensing: unknown
 authors:
 - Guo Chen

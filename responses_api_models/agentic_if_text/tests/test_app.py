@@ -4,6 +4,7 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
+from pydantic import ValidationError
 
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from resources_servers.agentic_if_realworld.benchmark.core import Dataset
@@ -12,7 +13,7 @@ from responses_api_models.agentic_if_text import app
 
 
 @pytest.mark.parametrize("reported", [None, {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}])
-@pytest.mark.parametrize("reasoning_effort", [None, "max"])
+@pytest.mark.parametrize("reasoning_effort", [None, "medium", "high", "max"])
 def test_adapter_preserves_usage_and_does_not_invent_missing_counts(tmp_path, monkeypatch, reported, reasoning_effort):
     create(tmp_path / "data")
     dataset = Dataset(tmp_path / "data", synthetic=True)
@@ -35,8 +36,13 @@ def test_adapter_preserves_usage_and_does_not_invent_missing_counts(tmp_path, mo
 
     monkeypatch.setattr(app, "wire_call", generate)
     monkeypatch.setenv("SYNTHETIC", "synthetic")
+    # The real config: an effort it does not accept fails here, before any request.
     model = app.TextModel.model_construct(
-        config=SimpleNamespace(
+        config=app.TextModelConfig(
+            host="",
+            port=0,
+            name="policy_model",
+            entrypoint="app.py",
             model="synthetic-policy",
             endpoint="http://synthetic.invalid",
             api_key_env="SYNTHETIC",
@@ -51,7 +57,7 @@ def test_adapter_preserves_usage_and_does_not_invent_missing_counts(tmp_path, mo
     if reasoning_effort is None:
         assert "chat_template_kwargs" not in requests[0]
     else:
-        assert requests[0]["chat_template_kwargs"] == {"reasoning_effort": "max"}
+        assert requests[0]["chat_template_kwargs"] == {"reasoning_effort": reasoning_effort}
     assert requests[0]["temperature"] == 0.7 and "top_p" not in requests[0]
     if reported is None:
         assert result.usage is None
@@ -62,6 +68,20 @@ def test_adapter_preserves_usage_and_does_not_invent_missing_counts(tmp_path, mo
     with pytest.raises(ValueError, match="additional prompt"):
         asyncio.run(model.responses(body))
     assert len(requests) == 1
+
+
+def test_config_refuses_an_effort_the_benchmark_does_not_run(tmp_path):
+    with pytest.raises(ValidationError, match="reasoning_effort"):
+        app.TextModelConfig(
+            host="",
+            port=0,
+            name="policy_model",
+            entrypoint="app.py",
+            model="synthetic-policy",
+            endpoint="http://synthetic.invalid",
+            receipt_dir=str(tmp_path / "receipts"),
+            reasoning_effort="low",
+        )
 
 
 def test_adapter_refuses_to_start_without_its_key(tmp_path, monkeypatch):
@@ -76,3 +96,18 @@ def test_adapter_refuses_to_start_without_its_key(tmp_path, monkeypatch):
     model = app.TextModel.model_construct(config=config)
     with pytest.raises(ValueError, match="SYNTHETIC_MISSING_KEY is not set"):
         model.setup_webserver()
+
+
+def test_forwarding_the_effort_of_a_messages_request_is_refused(tmp_path):
+    # The adapter builds each request from its own settings, so the forwarded effort would be dropped silently.
+    with pytest.raises(ValueError, match="forward_anthropic_reasoning_effort is not supported"):
+        app.TextModelConfig(
+            host="",
+            port=0,
+            name="policy_model",
+            entrypoint="app.py",
+            endpoint="http://synthetic.invalid",
+            model="synthetic-policy",
+            receipt_dir=str(tmp_path / "receipts"),
+            forward_anthropic_reasoning_effort=True,
+        )

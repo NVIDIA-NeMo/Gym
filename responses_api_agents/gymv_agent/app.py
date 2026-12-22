@@ -219,11 +219,13 @@ class GymVAgentRunRequest(BaseRunRequest):
 class GymVAgent(SimpleResponsesAPIAgent):
     config: GymVAgentConfig
 
-    async def _close_session(self, env_id: str, *, discard_reward: bool) -> None:
+    async def _close_session(self, env_id: str, *, discard_reward: bool, horizon_terminated: bool = False) -> None:
         """Best-effort idempotent close with bounded transport and native-close retries."""
         payload: dict[str, Any] = {"env_id": env_id}
         if discard_reward:
             payload["discard_reward"] = True
+        elif horizon_terminated:
+            payload["horizon_terminated"] = True
 
         async def close_with_retries() -> None:
             last_failure = "unknown failure"
@@ -476,6 +478,7 @@ class GymVAgent(SimpleResponsesAPIAgent):
 
         step = 0
         loop_completed = False
+        horizon_terminated = False
         context_rejected = False
         try:
             context_client = visual_context_client(
@@ -486,6 +489,8 @@ class GymVAgent(SimpleResponsesAPIAgent):
             )
             while True:
                 if effective_max_steps is not None and step >= effective_max_steps:
+                    # The last model call can be a move or a recovery turn.
+                    horizon_terminated = True
                     break
                 step += 1
 
@@ -594,6 +599,7 @@ class GymVAgent(SimpleResponsesAPIAgent):
             await self._close_session(
                 env_id,
                 discard_reward=not loop_completed or model_response is None,
+                horizon_terminated=horizon_terminated,
             )
 
         if model_response is None:

@@ -1,8 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
+from unittest.mock import MagicMock
+
+from nemo_gym.client import ServerClient
 from resources_servers.sav_tracks.app import (
+    SavTracksResourcesServer,
+    SavTracksResourcesServerConfig,
     SavTracksRunRequest,
+    SavTracksVerifyRequest,
     _extract_answer_json,
     _parse_tracks,
     _point_in_rle,
@@ -164,6 +171,105 @@ def test_pt_visible_entry_with_location_and_false_flag_is_invalid():
     entries, format_ok = parse("pt", '{"tracks":[{"point":1,"frame":1,"xy":[400,400],"visible":false}]}')
     assert not format_ok
     assert entries[0].error is not None
+
+
+def test_invisibility_claim_with_location_is_scored_as_the_claim_when_the_location_is_ignored():
+    # Frame 1 is visible and answered inside the mask; frame 2 is invisible and claimed so, but with a location.
+    body = make_body(
+        "pt",
+        [
+            {
+                "id": 1,
+                "targets": [
+                    {"frame": 1, "visible": True, "mask": SQUARE_MASK},
+                    {"frame": 2, "visible": False},
+                ],
+            }
+        ],
+    )
+    answer = (
+        '{"tracks":[{"point":1,"frame":1,"xy":[450,450],"visible":true},'
+        '{"point":1,"frame":2,"xy":[450,450],"visible":false}]}'
+    )
+    _, entries, format_ok = _parse_tracks(answer, "pt", ignore_location_on_invisibility_claim=True)
+    assert format_ok and entries[1].visible is False and entries[1].xy is None
+    result = _score_tracks(body, entries, absence_score=1.0)
+    assert result["reward"] == 1.0 and result["invalid_entry_count"] == 0
+
+    # The same claim on a GT-visible frame is a false invisibility claim: that frame scores 0, the other still counts.
+    visible_twice = make_body(
+        "pt",
+        [
+            {
+                "id": 1,
+                "targets": [
+                    {"frame": 1, "visible": True, "mask": SQUARE_MASK},
+                    {"frame": 2, "visible": True, "mask": SQUARE_MASK},
+                ],
+            }
+        ],
+    )
+    assert _score_tracks(visible_twice, entries, absence_score=1.0)["reward"] == 0.5
+
+    box_answer = '{"tracks":[{"box":1,"frame":1,"bbox":[100,100,300,300],"visible":false}]}'
+    _, box_entries, box_ok = _parse_tracks(box_answer, "box", ignore_location_on_invisibility_claim=True)
+    assert box_ok and box_entries[0].visible is False and box_entries[0].bbox is None
+    assert not _parse_tracks(box_answer, "box")[2]
+
+
+def _verify(answer_text, body_fields, **config_fields):
+    config = SavTracksResourcesServerConfig(host="0.0.0.0", port=8080, entrypoint="", name="", **config_fields)
+    server = SavTracksResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    request = SavTracksVerifyRequest.model_validate(
+        {
+            "responses_create_params": {"input": "unused"},
+            "response": {
+                "id": "resp",
+                "created_at": 0,
+                "model": "m",
+                "object": "response",
+                "output": [
+                    {
+                        "id": "msg",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": answer_text, "annotations": []}],
+                    }
+                ],
+                "parallel_tool_calls": False,
+                "tool_choice": "none",
+                "tools": [],
+            },
+            **body_fields,
+        }
+    )
+    return asyncio.run(server.verify(request))
+
+
+def test_the_server_rejects_or_ignores_the_location_of_an_invisibility_claim_as_configured():
+    body_fields = {
+        "task": "pt",
+        "objects": [
+            {
+                "id": 1,
+                "targets": [
+                    {"frame": 1, "visible": True, "mask": SQUARE_MASK},
+                    {"frame": 2, "visible": False},
+                ],
+            }
+        ],
+    }
+    answer = (
+        '<answer>{"tracks":[{"point":1,"frame":1,"xy":[450,450],"visible":true},'
+        '{"point":1,"frame":2,"xy":[450,450],"visible":false}]}</answer>'
+    )
+
+    rejected = _verify(answer, body_fields)
+    assert (rejected.reward, rejected.format_ok, rejected.invalid_entry_count) == (0.0, False, 1)
+
+    ignored = _verify(answer, body_fields, ignore_location_on_invisibility_claim=True)
+    assert (ignored.reward, ignored.format_ok, ignored.invalid_entry_count) == (1.0, True, 0)
 
 
 def test_pt_missing_entry_scores_zero_not_absence():

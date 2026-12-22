@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# ShellBench with Codex, run through the Harbor environment server on the 20 public task folders of
+# environments/harbor/shellbench (`python -m benchmarks.shellbench.prepare` writes them). The server
+# starts each task's container, lends the sandbox to codex_agent and grades the episode with the
+# task's own tests/test.sh. `--agent-type` runs another harness on the same tasks. See README.md.
+harbor_target: shellbench
+config_paths:
+- responses_api_agents/codex_agent/configs/codex_agent.yaml
+
+codex_agent:
+  responses_api_agents:
+    codex_agent:
+      verify_after_agent_error: true
+      inherit_sandbox_environment: true
+      timeout: 1800
+
+# e9e3a3-denver-reimbursement-correction's agent drives a browser through the task's `computer` MCP server
+# (streamable HTTP on its computer-mcp sidecar). The server grants it to the agent's session; with `required`, an
+# agent that cannot connect fails its seed instead of running without the browser.
+harbor_environment_server:
+  environment_servers:
+    harbor:
+      task_mcp_grants: required
+
+num_repeats: 3

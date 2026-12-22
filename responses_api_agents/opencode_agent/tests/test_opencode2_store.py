@@ -10,6 +10,8 @@ import json
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from nemo_gym.core import MODEL_CONTEXT_LIMIT, MODEL_REQUEST_ERROR, MODEL_TRANSPORT_ERROR
 from nemo_gym.trajectory import ContextCompactionObservation, ToolCallObservation, TrajectoryRecord
 from responses_api_agents.opencode_agent.app import OpenCodeAgent
@@ -87,7 +89,7 @@ def store(path, messages, *, sessions=((ROOT, None),), parts=()):
     return path
 
 
-def conversation(tmp_path, messages, **kwargs):
+def conversation(tmp_path, messages, *, ended_at_time_limit=False, **kwargs):
     """Translate, export and parse a store as a sandbox session's capture does."""
     translate_store(store(tmp_path / "opencode.db", messages, **kwargs), tmp_path / "sessions.db")
     snapshot(tmp_path / "sessions.db", tmp_path, harness_session_id=None, previous_message_ids=[])
@@ -99,6 +101,7 @@ def conversation(tmp_path, messages, **kwargs):
         require_terminal_finish=True,
         observation_schema_version="2.0",
         clock_domain="test",
+        ended_at_time_limit=ended_at_time_limit,
     )
     return json.loads((tmp_path / "export.json").read_text()), bundle, trajectory
 
@@ -191,6 +194,24 @@ def test_provider_errors_keep_their_status_and_classification(tmp_path):
             }
         ),
         "msg_400": failed({"type": "provider.invalid-request", "message": "bad tool schema", "status": 400}),
+        # What OpenCode 2.3.2 stored after a model server reported a model request that failed with HTTP 400 and with
+        # HTTP 500 inside its reply: the reply has the status 200, and the message starts with the status of the failed
+        # request.
+        "msg_reply_400": failed(
+            {
+                "type": "provider.invalid-request",
+                "message": 'HTTP 400: {"error": {"message": "tool call arguments are no valid JSON", "type": "Error", '
+                '"code": 400}}',
+                "status": 200,
+            }
+        ),
+        "msg_reply_500": failed(
+            {
+                "type": "provider.internal",
+                "message": 'HTTP 500: {"error": {"message": "Internal Server Error", "type": "Error", "code": 500}}',
+                "status": 200,
+            }
+        ),
     }
     infos = {}
     for key, value in cases.items():
@@ -211,6 +232,9 @@ def test_provider_errors_keep_their_status_and_classification(tmp_path):
     assert outcomes["msg_net"].failure_kind == MODEL_TRANSPORT_ERROR
     assert outcomes["msg_ctx"].failure_kind == MODEL_CONTEXT_LIMIT
     assert (outcomes["msg_400"].failure_kind, outcomes["msg_400"].status_code) == (MODEL_REQUEST_ERROR, 400)
+    for status in (400, 500):
+        outcome = outcomes[f"msg_reply_{status}"]
+        assert (outcome.failure_kind, outcome.status_code) == (MODEL_REQUEST_ERROR, status)
 
 
 def test_a_failed_or_aborted_tool_records_the_json_the_model_read(tmp_path):
@@ -409,6 +433,48 @@ def test_records_it_cannot_translate_are_reported_not_dropped_silently(tmp_path:
     with sqlite3.connect(tmp_path / "sessions.db") as con:
         (parts,) = con.execute("select group_concat(data, '|') from part where message_id = 'msg_a1'").fetchone()
     assert "kept" in parts and "hologram" not in parts
+
+
+@pytest.mark.parametrize(
+    "content,part_rows,gaps",
+    [
+        ([], (), []),
+        ([], (("msg_a2", 0, "{not json"),), ["turns_unavailable"]),
+        ([{"type": "hologram"}], (), ["turns_unavailable"]),
+        (["not an object"], (), ["turns_unavailable"]),
+        # A text or reasoning item without a string text is lost content; an empty string is a stream that started.
+        ([{"type": "text", "text": 4}], (), ["turns_unavailable"]),
+        ([{"type": "reasoning"}], (), ["turns_unavailable"]),
+        ([], (("msg_a2", 0, '{"type": "text", "text": 4}'),), ["turns_unavailable"]),
+        ([], (("msg_a2", 0, '{"type": "reasoning"}'),), ["turns_unavailable"]),
+        ([{"type": "text", "text": ""}], (), []),
+        ([], (("msg_a2", 0, '{"type": "text", "text": ""}'),), []),
+    ],
+    ids=[
+        "no-content",
+        "unreadable-part-row",
+        "unknown-content-type",
+        "malformed-content-item",
+        "text-not-a-string",
+        "reasoning-without-text",
+        "part-row-text-not-a-string",
+        "part-row-reasoning-without-text",
+        "empty-text",
+        "part-row-empty-text",
+    ],
+)
+def test_a_time_limit_excuses_a_cut_reply_only_when_none_of_its_content_was_lost(
+    tmp_path: Path, content, part_rows, gaps
+):
+    cut = {"time": {"created": 5}, "agent": "build", "model": MODEL, "content": content}
+    messages = [
+        (ROOT, "msg_user", *user("go", 1)),
+        (ROOT, "msg_a1", *assistant(2, [{"type": "text", "text": "known"}])),
+        (ROOT, "msg_a2", "assistant", cut),
+    ]
+    _, _, trajectory = conversation(tmp_path, messages, parts=part_rows, ended_at_time_limit=True)
+    assert [turn.source_message_id for turn in trajectory.turns] == ["msg_a1"]
+    assert [gap.code for gap in trajectory.gaps] == gaps
 
 
 def test_a_run_of_the_known_shapes_translates_completely(tmp_path: Path):
