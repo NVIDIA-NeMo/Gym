@@ -27,6 +27,7 @@ shared_run_warmup_env_vars:
   # Mooncake requires bare device names in our launcher.
   MOONCAKE_DEVICE_NAMES: mlx5_0,mlx5_1,mlx5_2,mlx5_4,mlx5_5,mlx5_6,mlx5_7,mlx5_8
   MC_TE_FILTERS: ${shared_run_warmup_env_vars.MOONCAKE_DEVICE_NAMES}
+  WITH_NVIDIA_PEERMEM: 1
 
   # Detect support instead of requiring multi-node NVLink.
   NCCL_MNNVL_ENABLE: "2"
