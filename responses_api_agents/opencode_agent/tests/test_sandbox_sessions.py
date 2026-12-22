@@ -1437,6 +1437,18 @@ def test_compaction_reserved_reaches_opencode(setup):
     assert config["provider"]["nemo_gym"]["models"]["dummy_model"]["limit"]["input"] == 32000
 
 
+def test_compaction_prune_false_reaches_opencode(setup):
+    """compaction.prune=false is accepted so earlier tool outputs stay intact in session history."""
+    agent, sandbox = setup
+    agent.config.opencode_config = {"compaction": {"auto": False, "prune": False}}
+    with TestClient(agent.setup_webserver()) as client:
+        client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).raise_for_status()
+        result = client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "task"})
+        assert result.status_code == 200, result.text
+        config = json.loads(sandbox.params()["env"]["OPENCODE_CONFIG_CONTENT"])
+    assert config["compaction"] == {"auto": False, "prune": False}
+
+
 _ANALYST = {
     "mode": "subagent",
     "steps": 10,
@@ -1613,8 +1625,8 @@ def test_either_marker_identifies_a_compaction_summary(setup, marker):
     ("opencode_config", "detail"),
     [
         ({"provider": {"other": {}}}, "unsupported: ['provider']"),
-        ({"compaction": {"auto": False, "prune": True}}, "compaction supports only auto and reserved"),
-        ({"compaction": {"reserved": 8000, "prune": False}}, "compaction supports only auto and reserved"),
+        ({"compaction": {"auto": False, "prune": True}}, "compaction.prune must be false"),
+        ({"compaction": {"reserved": 8000, "prune": "false"}}, "compaction.prune must be false"),
         ({"compaction": {"auto": "false"}}, "compaction.auto must be true or false"),
         ({"compaction": None}, "compaction supports only auto and reserved"),
         ({"compaction": {"reserved": 0}}, "compaction.reserved must be a positive integer"),

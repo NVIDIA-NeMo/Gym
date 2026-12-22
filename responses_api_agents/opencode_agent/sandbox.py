@@ -47,7 +47,14 @@ from responses_api_agents.opencode_agent.runtime import (
     TASK_ENVIRONMENT_PLUGIN_FILE,
     TASK_ENVIRONMENT_PLUGIN_SOURCE,
 )
-from responses_api_agents.opencode_agent.snapshot import NoRootSessionError, snapshot, stored_sessions
+from responses_api_agents.opencode_agent.snapshot import (
+    NoRootSessionError,
+    snapshot,
+    stored_message_ids,
+    stored_sessions,
+)
+from responses_api_agents.opencode_agent.turn_limit import refused_call_id
+from responses_api_agents.opencode_agent.unfinished_call import unfinished_call_id
 
 
 LOG = logging.getLogger(__name__)
@@ -245,6 +252,11 @@ class OpenCodeSandboxSession(AgentSessionState):
     opencode2: bool = False
     # Whether the OpenCode 2 plugin records model-call labels, which it does with model-call capture on.
     model_call_labels: bool = False
+    # The session's policy turn limit (``max_policy_turns``), which ``turn_limit.mjs`` enforces; ``None`` without one.
+    max_policy_turns: int | None = None
+    # Whether a model call whose response OpenCode was still receiving when the time limit stopped it is left out of
+    # the trajectory (``exclude_unfinished_call_on_timeout``).
+    exclude_unfinished_call_on_timeout: bool = False
     _export_gaps: list[ObservationGap] = field(default_factory=list, init=False, repr=False)
     # Gaps of the latest capture's store translation, added to that capture's observations.
     _capture_gaps: list[ObservationGap] = field(default_factory=list, init=False, repr=False)
@@ -909,6 +921,22 @@ class OpenCodeSandboxSession(AgentSessionState):
             database = directory / "observations.db"
             if not database.is_file():
                 raise FileNotFoundError(f"OpenCode observations were not captured: {database}")
+            message_ids = set(export.get("activation_message_ids", [])) if scoped else None
+            if self.max_policy_turns is not None:
+                # The call the turn limit refused never reached the model: it is no turn of the trajectory.
+                refused = await asyncio.to_thread(refused_call_id, database)
+                if refused is not None:
+                    if message_ids is None:
+                        message_ids = set(await asyncio.to_thread(stored_message_ids, database))
+                    message_ids.discard(refused)
+            if self.exclude_unfinished_call_on_timeout and (self.session.cleanup or {}).get("timed_out"):
+                # A call whose response never reached OpenCode whole before the time limit stopped it is no turn of
+                # the trajectory.
+                unfinished = await asyncio.to_thread(unfinished_call_id, database)
+                if unfinished is not None:
+                    if message_ids is None:
+                        message_ids = set(await asyncio.to_thread(stored_message_ids, database))
+                    message_ids.discard(unfinished)
             observations = await asyncio.to_thread(
                 parse_opencode_observations,
                 database,
@@ -919,7 +947,7 @@ class OpenCodeSandboxSession(AgentSessionState):
                 model_ref=self.model_ref,
                 clock_domain=self.tool_clock_domain,
                 agent_instance=self.agent_instance,
-                message_ids=set(export.get("activation_message_ids", [])) if scoped else None,
+                message_ids=message_ids,
                 # The supervisor ended OpenCode at its time limit, or as at it: a rollout stop and an expired
                 # checkpoint pause end OpenCode inside a step in the same way, whatever the reply then states.
                 ended_at_time_limit=self.session.cleanup is not None and self.session.cleanup["timed_out"],
