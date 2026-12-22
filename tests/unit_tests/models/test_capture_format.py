@@ -917,3 +917,24 @@ def test_retry_reusing_a_call_id_cannot_extend_the_superseded_prompt(tmp_path):
     _write(store, "r", exchanges)
     assert store.read("r") == exchanges
     assert "prompt_token_delta" not in _stored_lines(store, "r")[-1][CAPTURE_FORMAT_KEY]
+
+
+@pytest.mark.parametrize("other_length", [128, 512])
+def test_two_writers_can_extend_different_prompts_with_the_same_call_id(tmp_path: Path, other_length: int) -> None:
+    first, second = (CaptureStore(tmp_path, capture_format="delta") for _ in range(2))
+    original = [1000] * 512
+    replacement = [2000] * other_length
+    expected = []
+    for writer, call_id, tokens in (
+        (first, "same", original),
+        (second, "same", replacement),
+        (first, "first", original + [42]),
+        (second, "second", replacement + [43]),
+    ):
+        expected += _write(writer, "r", [_with_tokens(_responses_exchange(call_id, []), tokens)])
+
+    assert first.read("r") == expected
+    for lines in (first.iter_available("r", payloads=False), first.iter_openings("r")):
+        assert [line["response"] for _, line in lines] == [e["response"] for e in expected]
+    first.copy_full("r", tmp_path / "copy.capture.jsonl")
+    assert _stored_lines(first, "copy") == expected

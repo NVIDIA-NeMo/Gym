@@ -120,9 +120,9 @@ class _StoredPrompt:
     shared: int
     suffix: list[int]
 
-    def prefix(self, length: int) -> list[int]:
+    def prefix(self, length: int) -> list[int] | None:
         if not 0 < length <= self.shared + len(self.suffix):
-            raise ValueError("prompt shared_prefix does not fit the base")
+            return None
         parts = []
         node = self
         while length:
@@ -139,7 +139,7 @@ class PromptReader:
     """Rebuild prompts in file order. No row or capture depends on another file."""
 
     def __init__(self) -> None:
-        self._bases: dict[str, _StoredPrompt] = {}
+        self._bases: dict[str, list[_StoredPrompt]] = {}
 
     def decode(self, payload: object, *, call_id: object, spec: dict) -> object:
         """Reject missing or corrupt evidence instead of returning a truncated training prompt."""
@@ -150,13 +150,21 @@ class PromptReader:
             if not isinstance(delta, dict) or not path or ids is not None:
                 raise ValueError("invalid prompt token delta")
             base_id = delta.get("base_model_call_id")
-            base = self._bases.get(base_id) if isinstance(base_id, str) else None
+            bases = self._bases.get(base_id) if isinstance(base_id, str) else None
             shared, suffix = delta.get("shared_prefix"), delta.get("suffix")
-            if base is None or type(shared) is not int or not _valid(suffix):
+            if not bases or type(shared) is not int or not _valid(suffix):
                 raise ValueError("missing prompt base or invalid prompt token delta")
-            ids = base.prefix(shared) + suffix
-            if _digest(ids).hex() != delta.get("digest"):
-                raise ValueError("prompt token digest mismatch")
+            # Independent writers can reuse a call ID and later extend either prompt.
+            # The digest identifies the full result even when the most recent base differs.
+            for base in reversed(bases):
+                prefix = base.prefix(shared)
+                if prefix is None:
+                    continue
+                ids = prefix + suffix
+                if _digest(ids).hex() == delta.get("digest"):
+                    break
+            else:
+                raise ValueError("prompt token digest mismatch or invalid shared_prefix")
             payload = _replace(payload, path, ids)
             stored = _StoredPrompt(base, shared, suffix)
         elif _valid(ids):
@@ -165,7 +173,7 @@ class PromptReader:
             if stored is None:
                 self._bases.pop(call_id, None)
             else:
-                self._bases[call_id] = stored
+                self._bases.setdefault(call_id, []).append(stored)
         return payload
 
 

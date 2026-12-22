@@ -239,7 +239,7 @@ class DeltaCaptureWriter:
                         rollout_id,
                         _RECENT_ROLLOUTS,
                     )
-            # A retry can reuse a call ID. Readers resolve that ID to its latest line.
+            # A retry can reuse a call ID. Request history resolves that ID to its latest line.
             for previous in recent:
                 if previous.model_call_id == model_call_id:
                     recent.remove(previous)
