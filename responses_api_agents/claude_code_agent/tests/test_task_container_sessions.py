@@ -506,10 +506,9 @@ NO_RESPONSE_ERRORS = [
     "API Error: Stream idle timeout - no chunks received",
     "API Error: Stream idle timeout - partial response received",
     "API Error: Stream ended without receiving any events",
+    # A stream cut short after at least one finished block. The ending says whether part of the answer was shown.
     "API Error: The response stalled before a response was produced. Try again.",
     "API Error: The response stopped arriving. The response above may be incomplete.",
-    # A stream cut short after at least one finished block: one ending when part of the answer was shown, and one
-    # when none of it was.
     "API Error: Server error mid-response. The response above may be incomplete.",
     "API Error: Part of the response never arrived. The response above may be incomplete.",
     "API Error: Part of the response never arrived and no response was produced. Try again.",
@@ -517,8 +516,8 @@ NO_RESPONSE_ERRORS = [
     "API Error: The response stream was malformed and no response was produced. Try again.",
     "API Error: Your computer went to sleep mid-response. The response above may be incomplete.",
     "API Error: Your computer went to sleep before a response was produced. Try again.",
-    # The retry without streaming got the status 200 and a body that is no message. Claude Code cuts the error to 300
-    # characters in the text of the event.
+    # The retry without streaming got the status 200 and a body that is not a message. Claude Code cuts the error to
+    # 300 characters in the text of the event.
     "API Error: API returned an empty or malformed response (HTTP 200) \u2014 check for a proxy or gateway "
     "intercepting the request. Response: content-type event-stream, empty body, 0 bytes, request-id req_fake, "
     "intermediary headers x-request-id. This was the non-streaming retry of streaming request req_fake\u2026",
