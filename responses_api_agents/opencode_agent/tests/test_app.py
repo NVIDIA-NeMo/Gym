@@ -40,6 +40,7 @@ from nemo_gym.core import (
 from nemo_gym.models.token_capture import ParentResolutionStatus, TokenEntry, resolve_terminal, stamp_lineage
 from nemo_gym.models.token_capture.consumer import _assemble
 from nemo_gym.models.token_capture.delivery import MASK_SAMPLE_KEY
+from nemo_gym.rollouts.trajectory_builder import _build_trajectory_record
 from nemo_gym.trajectory import (
     AgentInvocation,
     AgentObservationBundle,
@@ -58,7 +59,7 @@ from responses_api_agents.opencode_agent.app import (
 )
 from responses_api_agents.opencode_agent.artifacts import parse_opencode_export
 from responses_api_agents.opencode_agent.legacy_app import OpenCodeLegacyAgent
-from responses_api_agents.opencode_agent.observability import split_gym_reasoning
+from responses_api_agents.opencode_agent.observability import scope_opencode_trajectory, split_gym_reasoning
 from responses_api_agents.opencode_agent.runtime import OBSERVABILITY_PATCH
 
 
@@ -995,6 +996,20 @@ class TestRolloutObservability:
         [turn] = TrajectoryRecord.model_validate(result.ng_trajectory).turns
         assert (turn.task_id, turn.rollout_id, turn.answer[0]["content"][0]["text"]) == ("1", "1-2", "done")
         assert not turn.model_calls
+
+
+def test_a_trajectory_names_the_task_id_collation_recorded() -> None:
+    """A row of a taskset names its task in the `_ng_task_id` collation recorded, here not its `_ng_task_index`. The
+    trajectory names the task as the collector's record of the row does, so the collector keeps it as produced."""
+    row = _LEGACY_RUN_BODY.model_dump(mode="json") | {"_ng_task_id": {"taskset": "puzzles", "task_id": "2"}}
+    produced = scope_opencode_trajectory(
+        TrajectoryRecord(task_id="unscoped", rollout_id="1-2"), OpenCodeAgentRunRequest.model_validate(row), "1-2"
+    )
+
+    record = _build_trajectory_record(row, {"ng_trajectory": produced.model_dump(mode="json")})
+
+    assert produced.task_id == record.task_id == "2"
+    assert "producer_trajectory_identity_mismatch" not in {gap.code for gap in record.gaps}
 
 
 # Last assistant messages OpenCode saves when a run ends on a provider failure after its own retries, or on a

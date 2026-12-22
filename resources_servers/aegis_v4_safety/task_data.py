@@ -18,6 +18,11 @@ class TaskData(BaseModel):
         ),
         json_schema_extra={"consumed_by": ["prompt"]},
     )
+    task_id: str | None = Field(
+        default=None,
+        description="Names the task in its taskset: the built-in benchmark's sample_id.",
+        json_schema_extra={"consumed_by": ["provenance"]},
+    )
     sample_id: Optional[Union[str, int]] = Field(
         default=None,
         description="Stable source identifier echoed into rollout results.",

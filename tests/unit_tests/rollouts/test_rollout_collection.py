@@ -15102,8 +15102,8 @@ class TestEnvironmentServerRouting:
     def test_every_record_of_a_taskset_names_its_task_as_an_episode_result_does(self) -> None:
         """A record of a dataset that declares a taskset names its task in ``_ng_task_id``: ``{taskset, task_id}``.
 
-        A flat row's ID is its own ``task_id``, ``problem_id`` or ``instance_id``, else its task index, the rule
-        collation gives an episode request. An episode result keeps the ID its Environment Server answered for; a
+        A flat row's ID is the one collation recorded on it in ``_ng_task_id``; a row collated before collation
+        recorded one falls back to its own ``task_id``, ``problem_id`` or ``instance_id``, else its task index. An episode result keeps the ID its Environment Server answered for; a
         failure that got no reply takes the episode request's. A row of a dataset without a taskset gets none.
         """
         completed = nemo_gym.rollouts.rollout_collection._CompletedRollout
@@ -15114,6 +15114,10 @@ class TestEnvironmentServerRouting:
         cases = {
             "flat with its own ID": ({TASKSET_STAMP_KEY_NAME: "aime24", "problem_id": "p-7"} | identity, {}),
             "flat without one": ({TASKSET_STAMP_KEY_NAME: "aime24"} | identity, {}),
+            "flat with the ID collation recorded": (
+                {TASKSET_STAMP_KEY_NAME: "aime24", task_id: {"taskset": "aime24", "task_id": "5"}} | identity,
+                {},
+            ),
             "episode result": (self._materialized_row() | identity, {task_id: answered}),
             "episode failure without a reply": (
                 self._materialized_row() | identity,
@@ -15129,6 +15133,7 @@ class TestEnvironmentServerRouting:
         assert records == {
             "flat with its own ID": {"taskset": "aime24", "task_id": "p-7"},
             "flat without one": {"taskset": "aime24", "task_id": "3"},
+            "flat with the ID collation recorded": {"taskset": "aime24", "task_id": "5"},
             "episode result": answered,
             "episode failure without a reply": {"taskset": "swe_pro", "task_id": "instance"},
             "no taskset": None,

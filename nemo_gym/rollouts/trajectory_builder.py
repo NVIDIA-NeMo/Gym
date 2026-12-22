@@ -32,7 +32,7 @@ from nemo_gym.core.episode_context import maybe_rollout_id_from_run_body
 from nemo_gym.core.episode_types import TaskId, is_materialized_task_row
 from nemo_gym.core.failure_records import FailureEvent
 from nemo_gym.core.failure_transport import FailureReportRow
-from nemo_gym.data.task_materialization import TASK_ID_FIELDS
+from nemo_gym.data.task_materialization import flat_row_task_id
 from nemo_gym.trajectory.tool_timing import normalize_tool_calls, tool_snapshot_advances, tool_snapshot_output
 from nemo_gym.trajectory.trajectory_format import project_result_v1, project_trajectory_v1, validate_failure_events
 from nemo_gym.trajectory.trajectory_record import (
@@ -80,9 +80,8 @@ def _trajectory_identity(row: dict[str, Any]) -> tuple[str, str]:
     if is_materialized_task_row(row):
         task_id = TaskId.model_validate(row["task_id"]).task_id
     else:
-        task_id = next((str(row[key]) for key in TASK_ID_FIELDS if row.get(key) is not None), None)
-        if task_id is None:
-            task_id = str(row[TASK_INDEX_KEY_NAME])
+        # The ID collation recorded on the row, as rollout collection records it, so both name one task.
+        task_id = flat_row_task_id(row)
     rollout_id = maybe_rollout_id_from_run_body(row) or f"{row[TASK_INDEX_KEY_NAME]}-{row[ROLLOUT_INDEX_KEY_NAME]}"
     return task_id, rollout_id
 

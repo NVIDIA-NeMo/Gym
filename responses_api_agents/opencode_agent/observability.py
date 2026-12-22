@@ -11,6 +11,7 @@ from sqlite3 import Row
 from typing import Any, NamedTuple
 
 from nemo_gym.config import ModelServerRef
+from nemo_gym.data import flat_row_task_id
 from nemo_gym.trajectory import (
     AgentInvocation,
     AgentObservationBundle,
@@ -280,15 +281,11 @@ def append_opencode_turns(
 
 
 def scope_opencode_trajectory(trajectory: TrajectoryRecord, body: Any, rollout_id: str) -> TrajectoryRecord:
-    extra = body.model_extra or {}
-    task_id = next(
-        (
-            str(extra[key])
-            for key in ("task_id", "problem_id", "instance_id", "_ng_task_index")
-            if extra.get(key) is not None
-        ),
-        "unknown",
-    )
+    # The task ID collation recorded on the row, the one rollout collection records.
+    try:
+        task_id = flat_row_task_id(body.model_extra or {})
+    except ValueError:
+        task_id = "unknown"
     return trajectory.model_copy(
         update={
             "task_id": task_id,
