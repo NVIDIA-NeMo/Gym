@@ -1336,6 +1336,8 @@ The report contains a table of point-estimate metrics (the change, plus each sid
 
 See [Compare Results](/main/evaluation/compare-results) for the evaluation workflow and interpretation of the confidence interval.
 
+The sample-flips table matches tasks by task ID when both runs' aggregate metrics record one (`_ng_task_id`) for every scored task, and by task index when a run records none; a task renamed between the runs is matched by its content digest (`_ng_digest`). The command also checks that each task it pairs is one task on both sides, from the task IDs and content digests each run's aggregate metrics record for the tasks the compared agents' metrics score. It warns when one task ID has more than one digest across the two sides, as when a task changed between the runs or a pooled side mixes runs of different dataset versions, and when both sides ran tasks that match none on the other side; it notes pairs whose task IDs differ with one digest (renamed tasks). The **Warnings** and **Notes** sections of `compare_report.md` and the `warnings` and `notes` fields of `compare_report.json` count them and name up to three. It never refuses the comparison for them, and it skips tasks without a digest on either side.
+
 | Option | Description |
 | --- | --- |
 | `--baseline PATH` | Baseline rollout path, or a quoted list such as `'[b1.jsonl,b2.jsonl]'` to pool independent baseline runs. Paths identify the associated aggregate metrics. An existing literal baseline with a bracketed name takes precedence. |

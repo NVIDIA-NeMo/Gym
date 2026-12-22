@@ -78,6 +78,9 @@ from nemo_gym.config.global_config import (
     ROLLOUT_ID_KEY_NAME,
     ROLLOUT_INDEX_KEY_NAME,
     SKIP_TOKEN_CAPTURE_KEY_NAME,
+    TASK_DIGEST_KEY_NAME,
+    TASK_DIGESTS_KEY_NAME,
+    TASK_ID_STAMP_KEY_NAME,
     TASK_INDEX_KEY_NAME,
     TASK_SOURCE_KEY_NAME,
     TASKSET_STAMP_KEY_NAME,
@@ -1908,6 +1911,62 @@ class TestRolloutCollection:
             for entry in orjson.loads((tmp_path / "rollouts_aggregate_metrics.json").read_bytes())
         }
         assert alpha["aggregate"] == run_aggregate["alpha"]
+
+    async def test_the_aggregate_records_the_tasks_its_metrics_score(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_global_config: MagicMock
+    ) -> None:
+        """The run's aggregate records the task ID and digest of each scored task by task index, a failure counted as
+        zero included, so a comparison checks the tasks the metrics score."""
+        monkeypatch.setenv("NEMO_GYM_MAX_ROLLOUT_ATTEMPTS", "1")
+        input_fpath = tmp_path / "input.jsonl"
+        input_fpath.write_text(
+            "".join(
+                json.dumps(
+                    {
+                        AGENT_REF_KEY_NAME: {"name": "alpha"},
+                        TASK_SOURCE_KEY_NAME: "alpha_source",
+                        "responses_create_params": {"input": [{"role": "user", "content": task}]},
+                        TASKSET_STAMP_KEY_NAME: "math",
+                        TASK_ID_STAMP_KEY_NAME: {"taskset": "math", "task_id": task},
+                        TASK_DIGEST_KEY_NAME: digest * 64,
+                    }
+                )
+                + "\n"
+                for task, digest in (("q0", "a"), ("q1", "b"))
+            )
+        )
+        config = RolloutCollectionConfig(
+            input_jsonl_fpath=str(input_fpath),
+            output_jsonl_fpath=str(tmp_path / "rollouts.jsonl"),
+            disable_health_check=True,
+            route_failures_to_sidecar=True,
+            count_failure_classes_as_zero=[AGENT_RUN_ERROR_FAILURE_CLASS],
+        )
+
+        async def post(server_name: str, url_path: str, json, **kwargs) -> FakeResponse:
+            if url_path == "/aggregate_metrics":
+                return FakeResponse(
+                    200, compute_aggregate_metrics([dict(r) for r in json.verify_responses]).model_dump()
+                )
+            # The second task fails for good, and the run counts its failure as zero.
+            if "q1" in orjson.dumps(json, default=lambda value: value.model_dump()).decode():
+                return FakeResponse(500)
+            return FakeResponse(200, {"response": {}, "reward": 1.0})
+
+        install_fake_server_client(monkeypatch, AsyncMock(side_effect=post), agent_names=("alpha",))
+
+        await RolloutCollectionHelper().run_from_config(config)
+
+        [entry] = orjson.loads((tmp_path / "rollouts_aggregate_metrics.json").read_bytes())
+        assert entry["key_metrics"]["mean/reward"] == 0.5
+        assert entry[TASK_DIGESTS_KEY_NAME] == [
+            {
+                TASK_INDEX_KEY_NAME: index,
+                TASK_ID_STAMP_KEY_NAME: {"taskset": "math", "task_id": task},
+                TASK_DIGEST_KEY_NAME: digest * 64,
+            }
+            for index, task, digest in ((0, "q0", "a"), (1, "q1", "b"))
+        ]
 
     async def test_a_retryable_failure_keeps_its_agent_pending_until_a_resume_settles_it(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_global_config: MagicMock
@@ -14505,21 +14564,31 @@ class TestEnvironmentServerRouting:
         with pytest.raises(ValueError, match=r"reserved for rollout collection: \['ng_perf'\]"):
             nemo_gym.rollouts.rollout_collection._episode_record(reply)
 
+    @pytest.mark.parametrize(
+        "direct_keys",
+        [
+            pytest.param(frozenset(), id="nested"),
+            pytest.param(frozenset({NG_DIGEST_KEY, NG_DATASET_DIGEST_KEY}), id="direct"),
+            pytest.param(frozenset({NG_DIGEST_KEY}), id="mixed"),
+        ],
+    )
     async def test_task_data_provenance_copies_only_the_digest_keys(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, direct_keys: frozenset[str]
     ) -> None:
-        """A dataset's task_data may not steer the collector: only the two digests reach the record.
+        """A dataset's task fields may not steer the collector: only the two digests reach the record.
 
-        task_data is dataset-controlled (a hub dataset is untrusted) and the collector reads ``_ng_*``
+        The task fields are dataset-controlled (a hub dataset is untrusted) and the collector reads ``_ng_*``
         keys a success record does not carry, so copying every ``_ng_*`` key would let a row send a
         reward=1.0 result to the failures file (``_ng_failure_class``), write it nowhere
-        (``_ng_no_persist``) or relabel its type (``_ng_result_type``).
+        (``_ng_no_persist``) or relabel its type (``_ng_result_type``). The task digest the task fields record is the
+        one the request was checked against, whether in task_data or beside it in task_input, so a digest stamped
+        beside the row's task_id does not replace it.
         """
         from nemo_gym.data.tasks.harbor.digest import DATASET_DIGEST_KEY, DIGEST_KEY
 
         assert PROVENANCE_KEYS == (DIGEST_KEY, DATASET_DIGEST_KEY)
         monkeypatch.setattr(nemo_gym.rollouts.rollout_collection, "get_global_config_dict", lambda: {})
-        task_data = {
+        task_fields = {
             NG_DIGEST_KEY: "a" * 64,
             NG_DATASET_DIGEST_KEY: "b" * 64,
             NG_NO_PERSIST_KEY: True,
@@ -14527,9 +14596,14 @@ class TestEnvironmentServerRouting:
             NG_RESULT_TYPE_KEY: "spoof",
             "_ng_other": "ignored",
         }
+        task_data = {key: value for key, value in task_fields.items() if key not in direct_keys}
         row = {
             "task_id": {"taskset": "swe_pro", "task_id": "a"},
-            "task_input": {"responses_create_params": {"input": [{"role": "user", "content": "go"}]}},
+            "task_input": {
+                "responses_create_params": {"input": [{"role": "user", "content": "go"}]},
+                **{key: task_fields[key] for key in direct_keys},
+            },
+            NG_DIGEST_KEY: "c" * 64,
         }
         row["task_input"]["task_data"] = task_data
         input_fpath = tmp_path / "input.jsonl"
@@ -15033,12 +15107,13 @@ class TestEnvironmentServerRouting:
         """Both the result and the failures-file row of a flat row whose dataset declares a taskset name its task.
 
         The task is named as an episode result names it, ``{taskset, task_id}``: the row's own ID, else its task index.
-        An ``_ng_task_id`` the agent echoes is dropped with the other collector keys and cannot replace it.
+        Beside it, each carries the digest of the task's content collation recorded on the row. An ``_ng_task_id`` or
+        ``_ng_digest`` the agent echoes is dropped with the other collector keys and cannot replace them.
         """
         input_jsonl_fpath = tmp_path / "input.jsonl"
         rows = [
-            {"responses_create_params": {"input": "solve 1"}, "problem_id": "p-1"},
-            {"responses_create_params": {"input": "solve 2"}},
+            {"responses_create_params": {"input": "solve 1"}, "problem_id": "p-1", TASK_DIGEST_KEY_NAME: "a" * 64},
+            {"responses_create_params": {"input": "solve 2"}, TASK_DIGEST_KEY_NAME: "b" * 64},
         ]
         input_jsonl_fpath.write_bytes(
             b"".join(
@@ -15048,7 +15123,10 @@ class TestEnvironmentServerRouting:
             )
         )
         output_jsonl_fpath = tmp_path / "output.jsonl"
-        echoed = {nemo_gym.rollouts.rollout_collection.NG_TASK_ID_KEY: {"taskset": "echoed", "task_id": "echoed"}}
+        echoed = {
+            nemo_gym.rollouts.rollout_collection.NG_TASK_ID_KEY: {"taskset": "echoed", "task_id": "echoed"},
+            TASK_DIGEST_KEY_NAME: "echoed",
+        }
 
         async def post(server_name: str, url_path: str, json, **kwargs):
             if url_path == "/run":
@@ -15075,9 +15153,11 @@ class TestEnvironmentServerRouting:
         task_id = nemo_gym.rollouts.rollout_collection.NG_TASK_ID_KEY
         [record] = [orjson.loads(line) for line in output_jsonl_fpath.read_bytes().splitlines()]
         assert record[task_id] == {"taskset": "aime24", "task_id": "p-1"}
+        assert record[TASK_DIGEST_KEY_NAME] == "a" * 64
         failures = [orjson.loads(line) for line in _failures_path_for(output_jsonl_fpath).read_bytes().splitlines()]
         assert failures and all(failure[NG_FAILURE_CLASS_KEY] is not None for failure in failures)
         assert [failure[task_id] for failure in failures] == [{"taskset": "aime24", "task_id": "1"}] * len(failures)
+        assert [failure[TASK_DIGEST_KEY_NAME] for failure in failures] == ["b" * 64] * len(failures)
 
     def test_every_record_names_its_taskset_under_one_key(self) -> None:
         """An episode request's record copies `task_id.taskset`; a row with no taskset gets no name."""

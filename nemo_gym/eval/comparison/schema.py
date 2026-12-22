@@ -320,7 +320,15 @@ class MetricRow(BaseModel):
     candidates: List[Optional[CandidateMetricValue]] = Field(default_factory=list)
 
 
+class FlipTaskId(BaseModel):
+    """The task ID (`_ng_task_id`) of a flip's task in the baseline, when the runs' tasks were matched by task ID."""
+
+    taskset: str
+    task_id: str
+
+
 class TaskFlip(BaseModel):
+    # The baseline's task index, whichever way the tasks were matched.
     task_index: int
     baseline_score: float
     candidate_score: float
@@ -329,6 +337,8 @@ class TaskFlip(BaseModel):
     # Per-repeat rewards from `rollout_infos`, purely illustrative -- counts never depend on them.
     baseline_rewards: Optional[List[float]] = None
     candidate_rewards: Optional[List[float]] = None
+    # Set when the tasks were matched by task ID.
+    task_id: Optional[FlipTaskId] = None
 
 
 class FlipSummary(BaseModel):
@@ -336,6 +346,9 @@ class FlipSummary(BaseModel):
     candidate_index: int
     mode: Literal["binary", "continuous", "unavailable"]
     reason: Optional[str] = None
+    # How the runs' tasks were matched: by task ID when both runs record one for every scored task, else by task
+    # index. None when the flips are unavailable.
+    matched_by: Optional[Literal["task_id", "task_index"]] = None
     field: str = "reward"
     common_task_count: int = 0
     baseline_only_task_count: int = 0
@@ -502,6 +515,10 @@ class ComparisonResult(BaseModel):
     comparisons: List[AgentComparison] = Field(default_factory=list)
     skipped_agents: Dict[str, List[str]] = Field(default_factory=dict)
     warnings: List[str] = Field(default_factory=list)
+    notes: list[str] = Field(
+        default_factory=list,
+        description="Run-level observations that are not warnings, such as a check that could not run.",
+    )
     selection: CheckpointSelection | None = Field(default=None, exclude_if=lambda value: value is None)
     selection_unavailable_reason: str | None = Field(default=None, exclude_if=lambda value: value is None)
     confirmation: CheckpointConfirmation | None = Field(default=None, exclude_if=lambda value: value is None)
