@@ -1882,7 +1882,27 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             last.get("stopReason") == "aborted" and not (result and result["timed_out"])
         ):
             error = error or last.get("errorMessage") or f"OpenClaw model call {last['stopReason']}"
-        if result and result["return_code"] and not result["timed_out"]:
+        # OpenClaw 2026.11.5 exits 1 after a last reply that was cut at its output-token limit and holds only
+        # reasoning. Its envelope reports the turn as incomplete, or, when the reply took longer than the session
+        # watchdog allows without progress, "Reply operation stalled". The cut reply is in the transcript, so this is
+        # the output limit's ending and not a CLI failure. A stall without such a reply, another CLI error, and an
+        # exit without the CLI's envelope still raise.
+        ended_at_output_limit = bool(
+            result
+            and result["return_code"] == 1
+            and not result["timed_out"]
+            and not result["error"]
+            and last.get("stopReason") == "length"
+            and isinstance(envelope_error, dict)
+            and (
+                envelope_error.get("kind") == "incomplete_turn"
+                or str(envelope_error.get("message") or "").startswith("Reply operation stalled")
+            )
+        )
+        if ended_at_output_limit and output is fallback:
+            # The envelope holds the CLI's diagnostic, not generated assistant text.
+            output = []
+        if result and result["return_code"] and not result["timed_out"] and not ended_at_output_limit:
             stderr = artifacts.get("stderr.log", "stderr unavailable")[-4000:]
             error = error or f"OpenClaw exited {result['return_code']}: {stderr}"
         if error and self.classify_outcome(terminal_result).failure_kind == MODEL_CONTEXT_LIMIT:
@@ -1924,7 +1944,18 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         context_limited = (context_error is not None or reported_model_error) and (
             self.classify_outcome(terminal_result).failure_kind == MODEL_CONTEXT_LIMIT
         )
-        if context_limited:
+        # The whole-run deadline ended a run whose last model call had failed at the context window. The deadline is
+        # the ending, as for any other run it cuts: the response is incomplete and names the time limit.
+        deadline_after_context_limit = bool(
+            result
+            and result["timed_out"]
+            and not result["error"]
+            and (
+                self.classify_outcome({**terminal_result, "timed_out": False}).failure_kind == MODEL_CONTEXT_LIMIT
+                or (isinstance(envelope_error, dict) and envelope_error.get("kind") == "context_overflow")
+            )
+        )
+        if context_limited or deadline_after_context_limit:
             error = None
         incomplete = context_limited or bool(result and result["timed_out"]) or last.get("stopReason") == "length"
         if not incomplete and not error and last.get("stopReason") != "stop":

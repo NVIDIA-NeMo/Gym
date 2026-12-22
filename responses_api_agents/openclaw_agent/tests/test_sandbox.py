@@ -764,6 +764,69 @@ def test_runtime_failures_cannot_become_successful_responses(setup, failure, sto
         assert invocation["conversation"][-1]["content"][0]["text"] == "Fixed"
 
 
+_REPLY_STALLED = json.dumps({"ok": False, "error": {"type": "cli_error", "message": "Reply operation stalled"}})
+
+
+def _transcript_ending_in(stop_reason: str, content: list[dict]) -> str:
+    transcript = [json.loads(line) for line in events(stop_reason=stop_reason).splitlines()]
+    transcript[2]["message"]["content"] = content
+    transcript[2]["message"]["usage"] = {"input": 100, "output": 1000}
+    return "\n".join(json.dumps(event) for event in transcript)
+
+
+_INCOMPLETE_TURN = json.dumps(
+    {
+        "payloads": [
+            {"text": "The model reached its output token limit before generating an answer.", "isError": True}
+        ],
+        "meta": {"error": {"kind": "incomplete_turn", "message": "The model reached its output token limit."}},
+    }
+)
+
+
+@pytest.mark.parametrize("stdout", [_REPLY_STALLED, _INCOMPLETE_TURN])
+def test_a_reasoning_only_reply_cut_at_the_output_limit_is_graded_when_the_cli_exits_1(setup, stdout):
+    """OpenClaw 2026.11.5 reports an incomplete turn or, after a long reply, "Reply operation stalled"."""
+    agent, sandbox = setup
+    sandbox.result["return_code"] = 1
+    sandbox.stdout = stdout
+    sandbox.events = _transcript_ending_in("length", [{"type": "thinking", "thinking": "thinking " * 50}])
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        response = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert (body["status"], body["error"]) == ("incomplete", None)
+        assert json.loads(body["metadata"]["ng_agent_outcome"]) == {"failure_kind": "model_output_limit"}
+        # The CLI's diagnostic is not the model's answer.
+        assert "Reply operation stalled" not in json.dumps(body["output"])
+        assert "output token limit" not in json.dumps(body["output"])
+        closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
+        assert closed.json()["agent_observations"]["records"][0]["status"] == "incomplete"
+
+
+@pytest.mark.parametrize(
+    ("stop_reason", "stdout"),
+    [
+        ("toolUse", _REPLY_STALLED),
+        ("stop", _REPLY_STALLED),
+        # Another CLI error after a cut reply is not the watchdog's stop.
+        ("length", json.dumps({"ok": False, "error": {"type": "cli_error", "message": "worker failed"}})),
+    ],
+)
+def test_a_stall_without_a_reply_cut_at_the_output_limit_still_fails(setup, stop_reason, stdout):
+    agent, sandbox = setup
+    sandbox.result["return_code"] = 1
+    sandbox.stdout = stdout
+    sandbox.events = _transcript_ending_in(stop_reason, [{"type": "text", "text": "Working"}])
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        response = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
+        assert response.status_code == 502
+        assert "exited 1" in response.json()["detail"]
+        client.post("/v1/agent_sessions/close", json=close_body(session_id))
+
+
 async def test_local_and_sandbox_prompts_include_the_same_instructions(setup):
     agent, _ = setup
     agent.config.system_prompt = "configured system"
@@ -3220,6 +3283,43 @@ def test_supervisor_timeout_is_not_a_model_transport_error(setup):
         # The whole-run deadline is the run's time limit, whatever the last model call's abort message says.
         assert json.loads(response.json()["metadata"]["ng_agent_outcome"]) == {"failure_kind": "agent_timeout"}
         assert client.post("/v1/agent_sessions/close", json=close_body(session_id)).status_code == 200
+
+
+@pytest.mark.parametrize("stdout", ["", json.dumps({"meta": {"error": {"kind": "context_overflow", "message": "x"}}})])
+def test_supervisor_timeout_after_a_context_window_error_is_the_time_limit(setup, stdout):
+    """The whole-run deadline cut a run whose last model call failed at the context window: graded as a time limit."""
+    agent, sandbox = setup
+    sandbox.result.update(timed_out=True, return_code=143)
+    sandbox.stdout = stdout
+    transcript = [json.loads(line) for line in events(stop_reason="error").splitlines()]
+    transcript[2]["message"]["errorMessage"] = (
+        "Context window exceeded: estimated input 16100 tokens leaves only 0 output tokens within the "
+        "16000-token context"
+        if not stdout
+        else "400 maximum context length exceeded"
+    )
+    sandbox.events = "\n".join(json.dumps(event) for event in transcript)
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        response = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert (body["status"], body["error"]) == ("incomplete", None)
+        assert json.loads(body["metadata"]["ng_agent_outcome"]) == {"failure_kind": "agent_timeout"}
+        assert client.post("/v1/agent_sessions/close", json=close_body(session_id)).status_code == 200
+
+
+def test_supervisor_timeout_after_another_model_error_stays_failed(setup):
+    agent, sandbox = setup
+    sandbox.result.update(timed_out=True, return_code=143)
+    transcript = [json.loads(line) for line in events(stop_reason="error").splitlines()]
+    transcript[2]["message"]["errorMessage"] = "500 controlled model failure"
+    sandbox.events = "\n".join(json.dumps(event) for event in transcript)
+    with TestClient(agent.setup_webserver(), raise_server_exceptions=False) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        response = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
+        assert response.status_code >= 500
+        client.post("/v1/agent_sessions/close", json=close_body(session_id))
 
 
 def _repeated_tool_failure(tool: str, reason: str) -> str:

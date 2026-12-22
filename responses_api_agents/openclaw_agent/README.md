@@ -442,7 +442,14 @@ A run that the model's context window ended returns an `incomplete` response wit
 `ng_agent_outcome`, no error, and its partial output and usage. This covers a CLI precheck or provider refusal
 reported as `context_overflow`, and a last model call that failed with "Context window exceeded". The Environment
 Server verifies the partial work, as for a time limit, without retrying the episode. Cleanup failures still fail
-the activation.
+the activation. When the whole-run deadline cuts a run whose last model call had failed at the context window, the
+response is `incomplete` with `agent_timeout`: the deadline is the ending.
+
+A reply cut at its output-token limit ends the run as `incomplete` with `model_output_limit`. OpenClaw 2026.11.5
+exits 1 after such a reply when it holds only reasoning: it reports an incomplete turn or, when the reply took
+longer than its session watchdog allows without progress (6 minutes), "Reply operation stalled". The cut reply is
+in the transcript, so the adapter returns the same `incomplete` response and the Environment Server verifies the
+work done so far. A stall whose last recorded reply was not cut at the limit still fails the activation.
 
 Sandbox sessions report these endings of OpenClaw 2026.11.5 with a cause:
 
@@ -455,7 +462,8 @@ Sandbox sessions report these endings of OpenClaw 2026.11.5 with a cause:
 
 A turn stopped on a call that kept failing inside its tool stays `unknown`, because the failure can be the tool's.
 A run OpenClaw's reply watchdog stops ("Reply operation stalled") stays a runtime failure: the stop does not say
-whether the model or a tool made no progress.
+whether the model or a tool made no progress. The one exception is the stop after a last reply cut at its
+output-token limit, described above.
 
 Usage sums observed assistant model calls, including cache reads/writes and failed final calls.
 Transcript rewrites retaining the same response ID and message count once; synthetic CLI summary
