@@ -1,0 +1,46 @@
+name: memory_deletion
+version: 0.1.0
+experimental: true
+kind: environment
+integration_profile: custom-gym-verifier
+domain: agent
+description: Honor revocation and reject resurrection from a stale import.
+modality:
+- text
+licensing: Apache-2.0
+authors:
+- Ishan Trivedi
+maintainers:
+- Auro-rium
+capabilities:
+- reasoning
+- context_management
+- instruction_and_format_following
+domains:
+- general
+requirements:
+  gpu: false
+  network: no-network
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: unknown
+resources_server: memory_preference_update
+agent_server: simple_agent
+datasets:
+- name: train
+  type: train
+  jsonl_fpath: environments/memory_deletion/data/train.jsonl
+  num_repeats: 1
+- name: validation
+  type: validation
+  jsonl_fpath: environments/memory_deletion/data/validation.jsonl
+  num_repeats: 1
+- name: example
+  type: example
+  jsonl_fpath: environments/memory_deletion/data/example.jsonl
+  num_repeats: 1
+model_server: policy_model
+lifecycle: active
