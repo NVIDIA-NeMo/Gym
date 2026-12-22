@@ -259,10 +259,37 @@ def test_settings_route_every_model_through_the_rollout():
     ]
     # Qwen Code applies only the selected route's generationConfig.
     assert [route["generationConfig"] for route in settings["modelProviders"]["openai"]] == [
-        {"x": 1, "samplingParams": {"temperature": 0.0, "top_p": 0.9}}
+        {"x": 1, "streamIdleTimeoutMs": 0, "samplingParams": {"temperature": 0.0, "top_p": 0.9}}
     ] * 2
     assert settings["experimental"]["cron"] is False
     assert settings["ui"] == {"theme": "x"}
+
+
+@pytest.mark.parametrize(
+    ("user_settings", "expected"),
+    [
+        ({}, 0),
+        ({"model": {"generationConfig": {"streamIdleTimeoutMs": 0}}}, 0),
+        ({"model": {"generationConfig": {"streamIdleTimeoutMs": 5000}}}, 5000),
+    ],
+)
+def test_settings_default_and_preserve_stream_idle_timeout(user_settings, expected):
+    server = agent(
+        subagent_model="worker",
+        subagent_model_server={"type": "responses_api_models", "name": "worker_model"},
+        settings=user_settings,
+    )
+
+    def endpoint(*, model_server, rollout_id):
+        return SimpleNamespace(base_url=f"http://{model_server.name}/ng-rollout/{rollout_id}/v1")
+
+    with patch.object(QwenCodeAgent, "model_endpoint", side_effect=endpoint):
+        settings = server.qwen_settings(MagicMock(request=seed()), body())
+    assert [route["generationConfig"]["streamIdleTimeoutMs"] for route in settings["modelProviders"]["openai"]] == [
+        expected
+    ] * 2
+    if not user_settings:
+        assert "generationConfig" not in settings["model"]
 
 
 def test_token_id_capture_refuses_a_subagent_server():
@@ -563,6 +590,33 @@ async def test_failed_runs_report_an_outcome(tmp_path, mode, outcome):
 async def test_qwen_limit_stops_are_graded_as_incomplete(tmp_path, mode):
     response, _, _, _, _ = await activate(tmp_path, mode)
     assert response.status == "incomplete" and AGENT_OUTCOME_METADATA_KEY not in response.metadata
+
+
+@pytest.mark.asyncio
+async def test_failed_idle_stream_response_reports_error_message():
+    idle_message = (
+        "[API Error: No stream activity for 240000ms after 0 chunks (stream lifetime: 240009.3ms). "
+        "For provider-backed models, increase modelProviders[providerId][].generationConfig.streamIdleTimeoutMs]"
+    )
+    stdout = json.dumps(
+        {
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": True,
+            "error": {"message": idle_message},
+        }
+    )
+    sandbox = MagicMock(
+        execute=AsyncMock(return_value=SimpleNamespace(stdout=stdout, stderr="", sessions=None)),
+        cleanup={"cleanup_confirmed": True, "error": None, "return_code": 1, "timed_out": False},
+        closing=False,
+    )
+    state = QwenSession(request=seed(), provider_name="local", sandbox_id="task", session=sandbox)
+    server = agent()
+    response = await server._activate(state, body())
+    assert response.status == "failed"
+    assert response.error is not None and response.error.message == idle_message
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": "unknown"}
 
 
 @pytest.mark.asyncio
