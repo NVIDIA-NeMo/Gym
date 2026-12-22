@@ -21,7 +21,9 @@ from pathlib import Path
 
 import pytest
 
+from nemo_gym.core import TOKEN_METADATA_FIELDS
 from responses_api_agents.mini_swe_agent import sandbox_runner
+from responses_api_agents.mini_swe_agent.tests.test_trajectory import native_trajectory
 from responses_api_agents.mini_swe_agent.trajectory import project
 
 
@@ -313,6 +315,8 @@ def stage_run(tmp_path: Path, model: ScriptedModel, *, command_timeout: int = 30
     shutil.copy(RUNNER, session_dir / "sandbox_runner.py")
     staged = payload(
         session_dir,
+        collection_path=str(session_dir / "observations.json"),
+        token_metadata_fields=sorted(TOKEN_METADATA_FIELDS),
         config={
             "agent": {"step_limit": 5, "cost_limit": 0},
             "environment": {"cwd": str(workdir), "timeout": command_timeout},
@@ -351,6 +355,63 @@ def launch(session_dir: Path, workdir: Path, home: Path) -> subprocess.Popen:
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
+
+
+def test_collection_keeps_canonical_tokens_and_the_native_reply() -> None:
+    tokens = {
+        "prompt_token_ids": [123] * 100_000,
+        "generation_token_ids": [456],
+        "generation_log_probs": [-0.5],
+        "routed_experts": [[1, 2]],
+    }
+    fields = {**tokens, "reasoning": "inspect files"}
+    reply = {"role": "assistant", "provider_specific_fields": fields}
+    response = {"choices": [{"message": reply}], "usage": {"total_tokens": 100001}}
+    message = {"role": "user", "extra": {"timestamp": 42, "response": response}}
+    compact = sandbox_runner._collection_message(message, TOKEN_METADATA_FIELDS)
+    assert len(json.dumps(compact)) < 500
+    assert compact["extra"]["response"]["choices"][0]["message"]["provider_specific_fields"] == {
+        "reasoning": "inspect files"
+    }
+    assert compact["extra"]["response"]["usage"] == response["usage"]
+    assert compact["extra"]["timestamp"] == 42
+    assert message["extra"]["response"]["choices"][0]["message"]["provider_specific_fields"] == {
+        **tokens,
+        "reasoning": "inspect files",
+    }
+
+    native = native_trajectory()
+    native["messages"][2]["output"][0].update(tokens)
+    native["messages"][3]["extra"]["raw_output"] = "x" * 100_000
+    expected = project(native, [])
+    collected = [sandbox_runner._collection_message(m, TOKEN_METADATA_FIELDS) for m in native["messages"]]
+    assert "raw_output" not in collected[3]["extra"]
+    assert len(native["messages"][3]["extra"]["raw_output"]) == 100_000
+    assert project({**native, "messages": collected}, []) == expected
+    assert collected[2]["output"][0]["prompt_token_ids"] == [123] * 100_000
+
+
+@needs_runtime
+def test_real_mini_swe_collects_the_last_observation_before_a_hard_stop(tmp_path, scripted_model) -> None:
+    model = scripted_model(["head -c 1000000 /dev/zero | tr '\\000' x", "kill -9 $PPID"])
+    session_dir, workdir, home = stage_run(tmp_path, model)
+    process = launch(session_dir, workdir, home)
+    log, _ = process.communicate(timeout=120)
+    assert process.returncode == -signal.SIGKILL, log.decode()
+    assert not (session_dir / "output.json").exists()
+    full = session_dir / "trajectory.json"
+    snapshot = session_dir / "observations.json"
+    assert snapshot.stat().st_size < full.stat().st_size / 10
+    native = json.loads(full.read_text())
+    assert (
+        len(next(m for m in native["messages"] if m.get("type") == "function_call_output")["extra"]["raw_output"])
+        == 1_000_000
+    )
+    collected = project(json.loads(snapshot.read_text()), [])
+    assert collected == project(native, [])
+    assert len(collected.responses) == 2
+    assert collected.tools[0].duration_ms is not None
+    assert collected.tools[1].status == "incomplete"
 
 
 @needs_runtime

@@ -77,6 +77,7 @@ from nemo_gym.core import (
     MODEL_CONTEXT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
+    TOKEN_METADATA_FIELDS,
     FailureBoundary,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
@@ -601,6 +602,8 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
                 },
             },
             "trajectory_path": f"{directory}/trajectory.json",
+            "collection_path": f"{directory}/observations.json",
+            "token_metadata_fields": sorted(TOKEN_METADATA_FIELDS),
             "mcp": (
                 {"servers": [server["name"] for server in state.mcp_servers], "required": state.required_mcp_servers}
                 if state.mcp_servers

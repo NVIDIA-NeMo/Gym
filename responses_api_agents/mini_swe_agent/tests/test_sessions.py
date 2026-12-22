@@ -28,7 +28,7 @@ from nemo_gym.agents import (
 )
 from nemo_gym.agents.utils.model_sidecar import ModelSidecar, ModelSidecarError
 from nemo_gym.client import ServerClient
-from nemo_gym.core import EpisodeId, NeMoGymResponseCreateParamsNonStreaming, TaskId
+from nemo_gym.core import TOKEN_METADATA_FIELDS, EpisodeId, NeMoGymResponseCreateParamsNonStreaming, TaskId
 from nemo_gym.data.tasks.harbor import HarborMCPServer
 from nemo_gym.server_runtime import DirectHTTPToolAccess, MCPStreamableHTTPConnection, MCPToolAccess
 from responses_api_agents.mini_swe_agent import app as app_module
@@ -585,6 +585,8 @@ def test_the_payload_routes_every_model_call_through_the_rollout_and_forwards_sa
     payload = agent._activation_payload(state, params, timeout=60)
 
     assert payload["task"] == "You are helpful.\n\nWhat's the weather?"
+    assert payload["collection_path"] == f"{state.session.session_dir}/observations.json"
+    assert payload["token_metadata_fields"] == sorted(TOKEN_METADATA_FIELDS)
     assert payload["skills_dir"] == "/skills"
     assert payload["mcp"] == {"servers": ["task_tools"], "required": ["task_tools"]}
     assert payload["config"]["agent"] == {"step_limit": 500, "cost_limit": 0}
