@@ -374,6 +374,25 @@ class TestFailureReportsThroughCollection:
                 {},
                 FailureClass.MODEL,
                 None,
+            ),  # The same evidence on an episode that failed: the reply is a 200 whose body names the failure, which
+            # collection turns into a failure record.
+            (
+                {"_ng_failure_class": "environment_server_failed", "_ng_failure_kind": "model_request_error"},
+                _forwarded_report(kind="model_request_error", selected=True, http_status=503),
+                FailureClass.EVALUATION,
+                503,
+            ),
+            (
+                {"_ng_failure_class": "environment_server_failed", "_ng_failure_kind": "agent_timeout"},
+                _forwarded_report(kind="provider_unavailable", selected=False),
+                FailureClass.EVALUATION,
+                None,
+            ),
+            (
+                {"_ng_failure_class": "environment_server_failed", "_ng_failure_kind": "agent_timeout"},
+                {},
+                FailureClass.MODEL,
+                None,
             ),
         ],
     )

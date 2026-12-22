@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Optional
 
 from nemo_gym.core.failure_kinds import FailureClass, FailureStage, classify_failure
+from nemo_gym.core.failure_records import FailureReport
+from nemo_gym.core.failure_transport import FailureReportRow
 from nemo_gym.rollouts.rollout_outcomes import RolloutFailureRecord
 from nemo_gym.rollouts.rollout_recovery import (
     applied_failure_class,
@@ -103,20 +105,26 @@ def _raw(result: Mapping[str, Any] | RolloutFailureRecord) -> dict[str, Any]:
     return result.model_dump(mode="json") if isinstance(result, RolloutFailureRecord) else dict(result)
 
 
-def _outcome(result: Mapping[str, Any] | RolloutFailureRecord) -> RolloutOutcome:
+def _outcome(
+    result: Mapping[str, Any] | RolloutFailureRecord, *, failure_report: FailureReport | None = None
+) -> RolloutOutcome:
+    """The typed outcome of `result`, with the failure report collection kept beside it, as `gym eval` saves both."""
     if isinstance(result, RolloutFailureRecord):
-        return RolloutOutcome(reward=None, failure=_failure_of_record(result), raw=_raw(result))
+        return RolloutOutcome(
+            reward=None, failure=_failure_of_record(result, failure_report=failure_report), raw=_raw(result)
+        )
     kind, reason = result.get("failure_kind"), result.get("failure_reason")
     failure = None
     if kind:
+        evidence = _with_report(result, failure_report)
         failure = TaskFailure(
             kind=str(kind),
             source="environment",
             delivery="delivered",
-            stage=failure_stage(result),
+            stage=failure_stage(evidence),
             reason=None if reason is None else str(reason),
-            http_status=failure_evidence(result)[1],
-            attribution=_result_attribution(result),
+            http_status=failure_evidence(evidence)[1],
+            attribution=_result_attribution(evidence),
         )
     prompt = (result.get("responses_create_params") or {}).get("input")
     output = (result.get("response") or {}).get("output")
@@ -141,14 +149,31 @@ def _result_attribution(result: Mapping[str, Any]) -> FailureClass:
     return classify_failure(failure_kind=kind, stage=failure_stage(result), http_status=http_status)
 
 
-def _failure_of_record(record: RolloutFailureRecord) -> TaskFailure:
+def _with_report(row: Mapping[str, Any], failure_report: FailureReport | None) -> Mapping[str, Any]:
+    """`row` with `failure_report` merged in as `gym eval` saves it; `row` itself when there is none."""
+    if failure_report is None or (not failure_report.events and failure_report.failure_id is None):
+        return row
+    return FailureReportRow.merged_into(dict(row), failure_report)
+
+
+def _failure_of_record(record: RolloutFailureRecord, *, failure_report: FailureReport | None = None) -> TaskFailure:
+    # The fields of the failures-sidecar row `gym eval` saves for this record, which recovery classifies.
+    evidence = _with_report(
+        {
+            "failure_kind": record.sidecar_failure_class,
+            "_ng_failure_http_status": record.http_status,
+            "_ng_failure_record": record.model_dump(mode="json"),
+        },
+        failure_report,
+    )
     return TaskFailure(
         kind=record.sidecar_failure_class,
         source=record.source,
         delivery=record.delivery,
-        stage=record.failure.stage,
+        stage=failure_stage(evidence),
         terminal=record.failure.terminal,
         reason=record.failure.failure_reason,
-        http_status=record.http_status,
+        http_status=failure_evidence(evidence)[1],
         exception_type=record.exception_type,
+        attribution=_result_attribution(evidence),
     )
