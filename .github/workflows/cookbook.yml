@@ -35,6 +35,8 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
+          # The repository is public, so the fetch of main below needs no token.
+          persist-credentials: false
 
       # Scheduled and manual runs always validate. A PR runs when its branch differs from main in a recipe or the
       # code recipes run on.
@@ -74,8 +76,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
+      # Later steps run pull-request code (setup, recipe tests, gym servers), so no token stays on disk.
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Cache uv dependencies
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
