@@ -46,13 +46,13 @@
 - Check the task with its reference solution. The oracle plays `solution/` through the verifier and needs no model:
 
 ```bash
-gym dataset validate cookbook/tasks/hello_world --sandbox docker
+gym dataset validate cookbook/create-tasks/hello_world --sandbox docker
 ```
 
 - Run an agent on it:
 
 ```bash
-gym eval run cookbook/tasks/hello_world --agent opencode_agent --sandbox docker \
+gym eval run cookbook/create-tasks/hello_world --agent opencode_agent --sandbox docker \
   --model-type openai_model --model gpt-6.1-sol --model-url https://api.openai.com/v1 \
   --model-api-key "$OPENAI_API_KEY"
 ```
@@ -76,7 +76,7 @@ gym eval run cookbook/tasks/hello_world --agent opencode_agent --sandbox docker 
 - Add the tools your task needs to `environment/Dockerfile`.
 - Rerun `gym dataset validate` on your copy after each change; every task should still read `oracle solved` and `1.0`.
 - Next, pick the goal that fits. Each links to its section of the [cookbook index](../../README.md):
-  - Build more tasks and verifiers: [Dataset](../dataset/README.md), [MCP Tool](../mcp_tool/README.md), [Python Verifier](../python_verifier/README.md), [Shared Verifier](../shared_verifier/README.md), [Parameterized Tasks](../parameterized_tasks/README.md).
+  - Create more tasks and verifiers: [Dataset](../dataset/README.md), [MCP Tool](../mcp_tool/README.md), [Python Verifier](../python_verifier/README.md), [Shared Verifier](../shared_verifier/README.md), [Parameterized Tasks](../parameterized_tasks/README.md).
   - [Run an evaluation](../../README.md#run-an-evaluation) of an agent or model on existing tasks.
   - [Analyze failures and compare results](../../README.md#analyze-failures-and-compare-results), such as why an agent failed a task or how two versions of your agent differ.
   - [Optimize an agent](../../README.md#optimize-an-agent) without training.

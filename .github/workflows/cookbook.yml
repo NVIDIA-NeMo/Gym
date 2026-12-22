@@ -52,10 +52,14 @@ jobs:
             nemo_gym/data/tasks
             nemo_gym/verifiers
             nemo_gym/sandbox
+            nemo_gym/cli
+            nemo_gym/environment
             environment_servers/harbor
             responses_api_agents/harbor_oracle_agent
             tests/unit_tests/test_cookbook.py
             .github/workflows/cookbook.yml
+            pyproject.toml
+            uv.lock
           )
           if git diff --quiet "$base" HEAD -- "${paths[@]}"; then
             echo "relevant=false" >> "$GITHUB_OUTPUT"
@@ -108,6 +112,18 @@ jobs:
           if (( ${#failed[@]} )); then
             printf '::error::Recipe solutions did not all score 1: %s\n' "${failed[*]}"
             exit 1
+          fi
+
+      # A recipe that is not a task folder or dataset ships a test_recipe.py, which the recipe contract requires.
+      - name: Run recipe tests
+        run: |
+          source .venv/bin/activate
+          shopt -s nullglob
+          tests=(cookbook/*/*/test_recipe.py)
+          if (( ${#tests[@]} )); then
+            pytest "${tests[@]}"
+          else
+            echo "No recipe has a test_recipe.py."
           fi
 
       - name: Upload validation results

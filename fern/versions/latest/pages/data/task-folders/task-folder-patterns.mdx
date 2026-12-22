@@ -5,7 +5,7 @@ position: 7
 ---
 
 A task folder describes one task. These patterns cover what a dataset needs once it grows past a few hand-written
-folders. Each has a committed example under `environments/` to copy.
+folders. Each has a committed example under `cookbook/create-tasks/` to copy.
 
 | Pattern | Use it when | Example |
 | --- | --- | --- |
@@ -14,11 +14,11 @@ folders. Each has a committed example under `environments/` to copy.
 | [A task with its own MCP tool](#a-task-with-its-own-mcp-tool) | The agent needs a tool that only this task provides. | `mcp_tool` |
 | [Shared verifier code](#shared-verifier-code) | Several tasks check their results the same way. | `shared_verifier` |
 
-For a dataset of independent hand-written tasks, start from `cookbook/tasks/dataset`. Every example ships a
+For a dataset of independent hand-written tasks, start from `cookbook/create-tasks/dataset`. Every example ships a
 reference solution, so you can check it end to end:
 
 ```bash
-gym dataset validate cookbook/tasks/parameterized_tasks --sandbox docker
+gym dataset validate cookbook/create-tasks/parameterized_tasks --sandbox docker
 ```
 
 ## Parameterized tasks
@@ -106,7 +106,7 @@ it to the model.
 
 ## A task with its own MCP tool
 
-A task can declare tool servers with the Model Context Protocol (MCP). `cookbook/tasks/mcp_tool` ships a stdio
+A task can declare tool servers with the Model Context Protocol (MCP). `cookbook/create-tasks/mcp_tool` ships a stdio
 server in its image and declares it in `task.toml`:
 
 ```toml
@@ -156,7 +156,7 @@ Keep scoring logic in one place in one of three ways.
 **Gym's verifier helpers.** `nemo_gym.verifiers` (`final_text`, `exact_match`, `numeric_match`) and
 `nemo_gym.verifiers.files` (`read_text`, `file_exists`, `text_file_equals`) are copied into the sandbox with every
 Python verifier, so the task image needs no Gym package, only `python3` or `python` 3.8 or newer.
-`cookbook/tasks/shared_verifier` uses them both ways. One task reuses a complete verifier with its own settings:
+`cookbook/create-tasks/shared_verifier` uses them both ways. One task reuses a complete verifier with its own settings:
 
 ```python
 # exact-greeting/tests/verifier.py

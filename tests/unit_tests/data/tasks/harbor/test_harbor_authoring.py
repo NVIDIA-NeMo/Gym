@@ -56,7 +56,7 @@ from tests.unit_tests.data.tasks.harbor.test_harbor_tasks import HELLO_TOML, wri
 
 
 REPO = Path(__file__).resolve().parents[5]
-EXAMPLES = REPO / "cookbook" / "tasks"
+EXAMPLES = REPO / "cookbook" / "create-tasks"
 
 ANSWER_VERIFIER = """
 from pathlib import Path

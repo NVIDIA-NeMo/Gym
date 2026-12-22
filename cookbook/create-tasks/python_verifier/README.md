@@ -27,13 +27,13 @@
 - Check the tasks with their reference solutions. The oracle plays each `solution/` through the verifier and needs no model:
 
 ```bash
-gym dataset validate cookbook/tasks/python_verifier --sandbox docker
+gym dataset validate cookbook/create-tasks/python_verifier --sandbox docker
 ```
 
 - Run an agent on them:
 
 ```bash
-gym eval run cookbook/tasks/python_verifier --agent opencode_agent --sandbox docker \
+gym eval run cookbook/create-tasks/python_verifier --agent opencode_agent --sandbox docker \
   --model-type openai_model --model gpt-6.1-sol --model-url https://api.openai.com/v1 \
   --model-api-key "$OPENAI_API_KEY"
 ```
