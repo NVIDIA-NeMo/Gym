@@ -79,6 +79,7 @@ VLLM_PREFILL_ARGS=(
     --speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${NUM_SPECULATIVE_TOKENS},\"num_speculative_tokens_per_batch_size\":[[1,1024,0]]}"
     --data-parallel-size 8
     --data-parallel-size-local 8
+    --enable-expert-parallel
     --compilation-config '{"mode":3,"cudagraph_mode":"NONE"}'
     --kv-transfer-config '{
         "kv_connector": "MultiConnector",
