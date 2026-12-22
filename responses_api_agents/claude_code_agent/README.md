@@ -397,8 +397,9 @@ If a harness process dies anyway and nobody stopped it, the observations of an a
 returned `failed`, or that ended without Claude Code's `result` event, hold the gap `harness_killed`:
 the supervisor left no receipt and the launch shell ended by a signal or its status is unknown, or the
 runner exited with 128+N, N up to 64 (it or Claude Code ended by signal N; 137 is also an OOM kill).
-The gap is `agent_killed_harness` only with positive evidence that tools signalled the supervisor
-(ignored stop signals).
+The gap is `agent_killed_harness` only with positive evidence that tools signalled the supervisor:
+at some point in the turn, the supervisor ignored a stop signal. It does not say that such a signal ended Claude Code:
+another kill, such as an OOM kill (137), may have done that.
 
 A sandbox activation that Claude Code ends because a model request failed is returned `failed` with the cause in
 `metadata.ng_agent_outcome`. The Environment Server's `agent_outcome_policy` acts on that cause. The cause is

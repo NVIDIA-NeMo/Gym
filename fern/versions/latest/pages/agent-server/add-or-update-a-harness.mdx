@@ -1018,9 +1018,8 @@ Seven adapters without rollout stops keep their session as `state.session`, decl
 setting acts for them without code of their own: `browsecomp_agent`, `claude_code_agent`,
 `copilot_agent`, `hermes_agent`, `kilocode_agent`, `openclaw_agent` and `pool_agent`.
 
-`nooa_agent` in `sandboxed` execution mode also keeps its session as `state.session` and declares
-`calls_model_from_sandbox`, so the method finds its session. In `embedded` mode it holds no
-`SandboxSession`.
+`nooa_agent` also keeps its session as `state.session` and declares
+`calls_model_from_sandbox`, so the method finds its session.
 
 The method finds no session for two adapters that hold a `SandboxSession`, so the setting does
 nothing for them. `legal_agent_bench_native` calls the model from the Agent Server, runs only its

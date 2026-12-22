@@ -569,6 +569,22 @@ def test_deadline_is_never_a_harness_kill():
     )
 
 
+@pytest.mark.parametrize(("stopped", "killed"), [(True, False), (False, True)])
+def test_the_supervisors_own_stop_is_never_a_harness_kill(stopped, killed):
+    # The supervisor's stop request ends the harness with its own TERM: 143, the status of a kill.
+    cleanup = {
+        "cleanup_confirmed": True,
+        "return_code": 128 + 15,
+        "error": None,
+        "timed_out": False,
+        "stopped": stopped,
+    }
+    evidence = harness_kill_evidence(
+        harness="Codex", cleanup=cleanup, cleanup_receipt_missing=False, launch_return_code=0
+    )
+    assert (evidence is not None) is killed
+
+
 # Seen in a real run: the launch exec returned normally but its supervisor left no
 # cleanup.json.
 

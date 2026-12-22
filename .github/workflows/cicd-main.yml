@@ -536,10 +536,11 @@ jobs:
     permissions:
       contents: read
       actions: read
+      id-token: write
     with:
       periodic: true
     secrets:
-      DOCS_FERN_TOKEN: ${{ secrets.DOCS_FERN_TOKEN }}
+      OIDC_EXCHANGE_URL: ${{ secrets.OIDC_EXCHANGE_URL }}
 
   merge-queue-notification:
     name: Merge queue notification

@@ -101,8 +101,9 @@ logger = logging.getLogger(__name__)
 # 1.0: First versioned suite, including agent outcome counts.
 # 1.1: Count scored Harbor verifier timeouts.
 # 1.2: Not used.
-# 1.3: Count a rollout as timed out when its agent outcome names the agent's time limit.
-HEALTH_CHECK_VERSION = "1.3"
+# 1.3: Count DeepSWE verifier test deadlines.
+# 1.4: Count a rollout as timed out when its agent outcome names the agent's time limit.
+HEALTH_CHECK_VERSION = "1.4"
 
 _PROCESS_POOL_CHUNKS_PER_WORKER = 4
 _PROCESS_POOL_MAX_CHUNKSIZE = 128
