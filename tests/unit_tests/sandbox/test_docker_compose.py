@@ -187,12 +187,15 @@ class ShellProvider(Provider):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("delay_health_poll", [False, True], ids=["immediate", "delayed"])
 async def test_health_and_completed_dependency_gate_real_processes(tmp_path, monkeypatch, delay_health_poll):
-    import shlex
-
-    ready = shlex.quote(str(tmp_path / "ready"))
-    seeded = shlex.quote(str(tmp_path / "seeded"))
+    ready_path = tmp_path / "ready"
+    allow_ready = tmp_path / "allow-ready"
+    ready = shlex.quote(str(ready_path))
+    seeded_path = tmp_path / "seeded"
+    seeded = shlex.quote(str(seeded_path))
     result = tmp_path / "result"
     release = tmp_path / "release"
+    if delay_health_poll:
+        allow_ready.touch()
     document = {
         "services": {
             "app": {
@@ -208,27 +211,49 @@ async def test_health_and_completed_dependency_gate_real_processes(tmp_path, mon
             },
             "db": {
                 "image": "image",
-                # Stay alive until the test releases us, even if a loaded runner delays the health poll.
+                # Wait for the test to release readiness (after an unhealthy probe in the immediate case),
+                # then stay alive until released so runner stalls cannot cause premature failure or exit.
                 "command": [
                     "sh",
                     "-c",
-                    f"sleep .1; touch {ready}; while test ! -f {shlex.quote(str(release))}; do sleep .01; done",
+                    (
+                        f"while test ! -f {shlex.quote(str(allow_ready))}; do sleep .01; done; "
+                        f"touch {ready}; "
+                        f"while test ! -f {shlex.quote(str(release))}; do sleep .01; done"
+                    ),
                 ],
                 "healthcheck": {
-                    "test": ["CMD", "test", "-f", str(tmp_path / "ready")],
+                    "test": ["CMD", "test", "-f", str(ready_path)],
                     "interval": "20ms",
-                    "retries": 30,
+                    "retries": 500,
                 },
             },
         }
     }
-    provider = ShellProvider()
+
+    health_cmd = shlex.join(["test", "-f", str(ready_path)])
+
+    class GatedHealthProvider(ShellProvider):
+        def __init__(self):
+            super().__init__()
+            self.failed_health_probes = 0
+
+        async def exec(self, handle, command, **kwargs):
+            outcome = await super().exec(handle, command, **kwargs)
+            if not delay_health_poll and command == health_cmd and outcome.return_code != 0:
+                self.failed_health_probes += 1
+                assert not seeded_path.exists()
+                if self.failed_health_probes == 1:
+                    allow_ready.touch()
+            return outcome
+
+    provider = GatedHealthProvider()
     group = make_compose(provider, document, default_command=["false"], poll_interval_s=0.01, timeout_s=30)
     wait = group._wait
 
     async def wait_after_scheduling_delay(name, condition):
         if delay_health_poll and name == "db" and condition == "service_healthy":
-            while not (tmp_path / "ready").exists():
+            while not ready_path.exists():
                 await asyncio.sleep(0.01)
             # Exercise a poll after the fixture's former one-second service lifetime.
             await asyncio.sleep(1.2)
@@ -240,6 +265,8 @@ async def test_health_and_completed_dependency_gate_real_processes(tmp_path, mon
         assert result.read_text() == "compose"
         release.touch()
         await group._wait("db", "service_completed_successfully")
+    if not delay_health_poll:
+        assert provider.failed_health_probes >= 1
     assert provider.closed == ["3", "2", "1"]
 
 
