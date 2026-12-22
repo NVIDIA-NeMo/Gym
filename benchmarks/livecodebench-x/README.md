@@ -64,9 +64,12 @@ python benchmarks/livecodebench-x/prepare.py --prompt_language en
 ## Quickstart
 
 ```bash
+# Grading runs in code_gen's verifier sandbox: build its image as the code_gen README describes.
+export CODE_GEN_SANDBOX_IMAGE=<registry>/code-gen-verifier:<tag>
 gym env start \
     --benchmark livecodebench-x \
-    --model-type vllm_model
+    --model-type vllm_model \
+    --config nemo_gym/sandbox/providers/docker/configs/docker.yaml
 ```
 
 Then in another shell:

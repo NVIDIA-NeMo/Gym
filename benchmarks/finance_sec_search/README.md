@@ -53,13 +53,13 @@ export TAVILY_API_KEY=...
 Without web search:
 
 ```bash
-gym eval prepare --benchmark finance_sec_search/config_no_web_search
+gym eval prepare --benchmark finance_sec_search/no_web_search
 ```
 
 With the web-search tool included:
 
 ```bash
-gym eval prepare --benchmark finance_sec_search/config_web_search
+gym eval prepare --benchmark finance_sec_search/web_search
 ```
 
 Downloads `public.csv` from the Vals AI GitHub repo and writes benchmark
@@ -80,7 +80,7 @@ down. It resolves the agent and the data file from the benchmark config:
 
 ```bash
 gym eval run \
-  --benchmark finance_sec_search/config_no_web_search \
+  --benchmark finance_sec_search/no_web_search \
   --split benchmark \
   --model-type openai_model \
   --output results/finance_sec_search/rollouts.jsonl
@@ -91,7 +91,7 @@ To reuse one server across several runs, start it in one terminal:
 ```bash
 gym env start \
   --model-type openai_model \
-  --benchmark finance_sec_search/config_no_web_search
+  --benchmark finance_sec_search/no_web_search
 ```
 
 and collect against it from another, naming the agent and input explicitly:
@@ -105,7 +105,7 @@ gym eval run --no-serve \
 ```
 
 Use `--limit 1` for a quick end-to-end check. For the web-search variant, use
-`finance_sec_search/config_web_search`, agent
+`finance_sec_search/web_search`, agent
 `finance_sec_search_web_search_benchmark_agent`, and
 `data/finance_sec_search_benchmark_web_search.jsonl`.
 
@@ -129,7 +129,7 @@ python resources_servers/finance_sec_search/scripts/prefetch_sec_metadata.py \
 ```bash
 gym env start \
   --model-type vllm_model \
-  --benchmark finance_sec_search/config_no_web_search \
+  --benchmark finance_sec_search/no_web_search \
   +use_cache=true \
   +cache_dir=/shared/cache/finance_sec_search
 ```

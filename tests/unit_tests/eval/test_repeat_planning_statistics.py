@@ -44,6 +44,16 @@ def test_prospective_welch_uses_same_uncertainty_as_gym_and_hand_arithmetic() ->
     assert result.power == pytest.approx(nct.sf(result.critical_value, 5290 / 441, 0.25 / sqrt(23 / 6)))
 
 
+def test_planned_candidate_standard_error_uses_only_weighted_candidate_variance() -> None:
+    cells = [PlanningCell("m", "stable", 100.0, 0.0), PlanningCell("m", "variable", 0.0, 9.0)]
+    result = power_for_counts(
+        cells, [3, 5], [2, 4], parameters=PlanningParameters(candidate_experiments=3), weights=[0.25, 0.75]
+    )
+    # Only the second cell contributes to the candidate SE: weight 3/4, one-pass SD 3, four repeats.
+    assert result.candidate_standard_error == 0.75 * 3 / 2
+    assert result.standard_error**2 == pytest.approx((0.25**2 * 100 / 3) + result.candidate_standard_error**2)
+
+
 def test_nct_power_matches_independent_normal_chi_square_integral() -> None:
     # Four scores per arm, variance four: mean-difference variance two and df six.
     result = power_for_counts([PlanningCell("m", "b", 4.0, 4.0)], [4], [4], parameters=PlanningParameters())

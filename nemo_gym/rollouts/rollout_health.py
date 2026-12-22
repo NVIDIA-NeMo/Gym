@@ -31,6 +31,7 @@ from nemo_gym.artifacts.run_files import (
     QUALITY_SUMMARY_SOURCES_KEY,
     ROLLOUT_VERDICTS_FILENAME,
 )
+from nemo_gym.core.failure_kinds import AGENT_LIMIT, AGENT_TIMEOUT, MODEL_CONTEXT_LIMIT, MODEL_OUTPUT_LIMIT
 from nemo_gym.rollouts.health.checks import (
     _INCOMPLETE_MODEL_CALL_GAPS,
     _LENGTH_LIMIT_FINISH_REASONS,
@@ -40,9 +41,11 @@ from nemo_gym.rollouts.health.checks import (
     CHECK_REGISTRY,
     REFERENCED_CONVERSATION_HEADS,
     PayloadUnavailable,
+    _agent_outcome_kind,
     _bind_policy_call_views,
     _canonical_trajectory,
     _ended_on_failed_call,
+    _is_budget_exhausted,
     _is_failed,
     _is_failed_attempt,
     _is_length_refusal,
@@ -82,6 +85,7 @@ from nemo_gym.rollouts.health.types import (
 from nemo_gym.rollouts.rollout_records import RUN_ID_KEY, resolve_rollout_path
 from nemo_gym.rollouts.rollout_recovery import is_answered_agent_deadline, manifest_path_for
 from nemo_gym.rollouts.rollout_store import RolloutStore, logical_rollout_id
+from nemo_gym.utils.gym_commit import installed_gym_commit
 from nemo_gym.utils.path_utils import (
     aggregation_sources_path_for,
     failures_path_for,
@@ -93,12 +97,20 @@ from nemo_gym.utils.path_utils import (
 logger = logging.getLogger(__name__)
 
 
+# Bump the minor version for fixes and additions, the major for incompatible changes to health results.
+# 1.0: First versioned suite, including agent outcome counts.
+# 1.1: Count scored Harbor verifier timeouts.
+# 1.2: Not used.
+# 1.3: Count DeepSWE verifier test deadlines.
+HEALTH_CHECK_VERSION = "1.3"
+
 _PROCESS_POOL_CHUNKS_PER_WORKER = 4
 _PROCESS_POOL_MAX_CHUNKSIZE = 128
 
 
 __all__ = [
     "CHECK_REGISTRY",
+    "HEALTH_CHECK_VERSION",
     "CheckInput",
     "CheckScope",
     "CheckSpec",
@@ -302,18 +314,24 @@ def _evaluate_record(
             if not has_required_bindings:
                 unobserved.append(spec.id)
                 continue
-        if spec.id == "rollout_token_count_mismatch" and (
-            not turn_call_scope_complete
-            or not bindings.complete
-            or not bindings.matched_calls
-            or not _transcript_tokens(record)[2]
-            or any(
-                not _is_failed_attempt(call) and (call.get("tokens_in") is None or call.get("tokens_out") is None)
-                for call in bindings.matched_calls
-            )
-        ):
-            unobserved.append(spec.id)
-            continue
+        if spec.id == "rollout_token_count_mismatch":
+            _, _, states_usage_total = _transcript_tokens(record)
+            if not states_usage_total and _agent_outcome_kind(record) in _LIMIT_OUTCOME_KINDS:
+                # A limit can end a run inside a step whose usage was never stored, so the agent states no usage
+                # total. The check has no total to compare, and the rollout is not left unobserved for it.
+                continue
+            if (
+                not turn_call_scope_complete
+                or not bindings.complete
+                or not bindings.matched_calls
+                or not states_usage_total
+                or any(
+                    not _is_failed_attempt(call) and (call.get("tokens_in") is None or call.get("tokens_out") is None)
+                    for call in bindings.matched_calls
+                )
+            ):
+                unobserved.append(spec.id)
+                continue
         if spec.id == "model_call_runaway_generation" and any(
             not _is_length_refusal(call)
             and call.get("finish_reason") in _LENGTH_LIMIT_FINISH_REASONS
@@ -353,7 +371,7 @@ def _evaluate_record(
     transcript_prompt, transcript_completion, _ = _transcript_tokens(record)
     # Counted only where `rollout_ended_on_failed_model_call` could judge: a model whose conversations cannot be
     # compared leaves that check unobserved, and the count leaves it out (`_ended_on_failed_call`).
-    ended_on_error = model_calls_observed and _ended_on_failed_call(calls)
+    ended_on_error = model_calls_observed and _ended_on_failed_call(record, calls)
 
     return RolloutDigest(
         task_index=task_index,
@@ -384,6 +402,7 @@ def _evaluate_record(
         errors_by_status=dict(errors_by_status),
         ended_on_error=ended_on_error,
         context_window_exceeded=_context_window_exceeded(record),
+        agent_outcome_kind=_agent_outcome_kind(record),
         verification_skipped=(
             record.get("verification_skipped") if isinstance(record.get("verification_skipped"), bool) else None
         ),
@@ -599,9 +618,9 @@ def _response_population(scope_complete: bool, bindings: Any) -> dict[str, list[
 
     Selected means bound to an agent turn of a complete call scope. A bound call that failed is a trial matter and
     is left out. Every other bound call must carry an explicit 2xx/3xx status, a raw response and a call id, or the
-    population is unknown. A fault is judged from the raw output itself: a length-limited finish that is not a
-    length refusal (truncated), an explicit provider repetition stop, or an output with nothing usable
-    (`_response_has_usable_output`: empty, reasoning only or malformed). Token counts alone are never a fault.
+    population is unknown. Explicit provider repetition is a fault even with retained output. Otherwise empty,
+    reasoning-only or malformed output is a fault unless the successful response exhausted its generation budget.
+    Budget exhaustion alone is a model outcome; token counts alone are never a fault.
     """
     if not scope_complete or not bindings.complete:
         return None
@@ -609,26 +628,41 @@ def _response_population(scope_complete: bool, bindings: Any) -> dict[str, list[
     faulted: list[str] = []
     for call in bindings.matched_calls:
         status = call.get("status_code")
-        # The SSE capture marks a stream that stopped on its output budget as failed; the model still answered.
-        length_incomplete = (
-            type(status) is int
-            and 200 <= status < 400
-            and isinstance(call.get("response"), dict)
-            and call.get("response_status") == "incomplete"
-            and call.get("error_category") == "incomplete"
-            and call.get("finish_reason") in _LENGTH_LIMIT_FINISH_REASONS
-            and not _is_length_refusal(call)
-        )
-        if _is_failed(call) and not length_incomplete:
+        if _is_failed(call):
             continue
         identity = str(call.get("model_call_id") or call.get("response_id") or "")
         if type(status) is not int or not 200 <= status < 400 or call.get("response") is None or not identity:
             return None
         selected.append(identity)
-        truncated = call.get("finish_reason") in _LENGTH_LIMIT_FINISH_REASONS and not _is_length_refusal(call)
-        if truncated or _is_repetition_stop(call) or not _response_has_usable_output(call["response"]):
+        if _is_repetition_stop(call) or (
+            not _is_budget_exhausted(call) and not _response_has_usable_output(call["response"])
+        ):
             faulted.append(identity)
     return {"selected": sorted(selected), "faulted": sorted(faulted)}
+
+
+# The agent outcomes that name the limit which ended a run: the run's time limit, the harness's own cap on steps, a
+# model reply that stopped at its output-token limit, and a full context window. Each is the model's own result: the
+# shared failure classification, which recovery applies, puts every one of them in the `model` class.
+_LIMIT_OUTCOME_KINDS = (AGENT_TIMEOUT, AGENT_LIMIT, MODEL_OUTPUT_LIMIT, MODEL_CONTEXT_LIMIT)
+
+
+def _agent_outcome_stats(digests: list[RolloutDigest]) -> dict[str, Any]:
+    """``run.stats.agent_outcomes``: the rollouts by the failure kind in their agent outcome.
+
+    The agent outcome is the only evidence read: the response's status never counts. Each reported rollout is
+    counted once, under its kind. ``ended_on_limit`` holds the rollouts a limit ended: their total, and one count
+    for each kind that names a limit, zero included, so the section itself says which kinds the total is made of.
+    ``other_failure_kinds`` holds every other kind that a rollout reported.
+    """
+    by_kind = Counter(digest.agent_outcome_kind for digest in digests if digest.agent_outcome_kind is not None)
+    limits = {kind: by_kind[kind] for kind in sorted(_LIMIT_OUTCOME_KINDS)}
+    return {
+        "rollouts": len(digests),
+        "reported": by_kind.total(),
+        "ended_on_limit": {"total": sum(limits.values()), **limits},
+        "other_failure_kinds": {kind: count for kind, count in sorted(by_kind.items()) if kind not in limits},
+    }
 
 
 def _reduce(digests: list[RolloutDigest], ignored_checks: frozenset[str]) -> dict[str, Any]:
@@ -718,6 +752,7 @@ def _reduce(digests: list[RolloutDigest], ignored_checks: frozenset[str]) -> dic
                     # and any tokens the server spent on them are counted nowhere else.
                     "usage_unknown": sum(digest.model_call_errors_usage_unknown for digest in digests),
                 },
+                "agent_outcomes": _agent_outcome_stats(digests),
                 # Counted by call id across the whole run, so a response selected twice is a duplicate, never two.
                 "responses": {
                     "rollouts": len(digests),
@@ -1251,11 +1286,13 @@ def run_health_checks(
                     for key in (
                         "status_code",
                         "response_status",
+                        "finish_reason",
                         "error_category",
                         "failure_report",
                         "model_operations",
                     )
                 }
+                | {"has_response": isinstance(call.get("response"), dict)}
                 for call in _normalized_trajectory_calls(trajectory)
             )
             for invocation in trajectory.get("invocations") or []:
@@ -1297,6 +1334,13 @@ def run_health_checks(
     summary["run"]["issues"][_RUN_FAILURES_CHECK] = len(run_findings)
     summary["run"]["findings"] = [finding.model_dump(mode="json", exclude={"subject"}) for finding in run_findings]
     summary["run"]["provenance"] = run_provenance(paths[0])
+    try:
+        commit = installed_gym_commit()
+    except (OSError, ValueError) as error:
+        # A Git or install metadata error must not discard the completed checks.
+        logger.warning("Health check commit unavailable (%s).", type(error).__name__)
+        commit = None
+    summary["run"]["provenance"]["health_check"] = {"version": HEALTH_CHECK_VERSION, "gym_commit": commit}
     if source_digests == _health_artifact_digests(paths):
         summary["run"]["provenance"]["rollout_artifact_digests"] = source_digests
     report_dir = output_dir or paths[0].parent

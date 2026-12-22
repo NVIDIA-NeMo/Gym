@@ -41,6 +41,7 @@ override-dependencies = [
     "cryptography>=45,<51",
 ]
 exclude-dependencies = [
+    "orjson",
     "fasttext-wheel",
     "alembic",
     "blinker",

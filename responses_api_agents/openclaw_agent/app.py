@@ -28,13 +28,13 @@ from asyncio import Semaphore
 from collections.abc import Mapping
 from pathlib import Path
 from time import time
-from typing import Any, Callable, ClassVar, Optional
+from typing import Any, Callable, ClassVar, Literal, Optional
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 import psutil
 from fastapi import HTTPException, Request
-from pydantic import ConfigDict, Field, PrivateAttr, ValidationError, model_validator
+from pydantic import ConfigDict, Field, PrivateAttr, StrictBool, ValidationError, model_validator
 
 from nemo_gym.agents import (
     AGENT_OUTCOME_METADATA_KEY,
@@ -65,7 +65,9 @@ from nemo_gym.core import (
     AGENT_INVALID_OUTPUT,
     AGENT_ROUTE_FAILED,
     AGENT_RUNTIME_UNSUPPORTED,
+    AGENT_TIMEOUT,
     MODEL_CONTEXT_LIMIT,
+    MODEL_OUTPUT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
     FailureHeader,
@@ -84,6 +86,7 @@ from nemo_gym.core import (
     NeMoGymSummary,
     NgFailureEvent,
     UnsupportedContentError,
+    current_model_call_reasoning_effort,
     failure_report_for,
     observe_failure,
     split_text_and_media,
@@ -117,10 +120,16 @@ from responses_api_agents.openclaw_agent.observability import (
     build_openclaw_observation_tree,
     build_openclaw_observations,
     discover_openclaw_session_tree,
+    has_conversation_branches,
     parse_openclaw_session_events,
     reconcile_openclaw_calls,
 )
-from responses_api_agents.openclaw_agent.sandbox import _SANDBOX_PATH_CHECK, OpenClawSandboxSession
+from responses_api_agents.openclaw_agent.sandbox import (
+    _SANDBOX_PATH_CHECK,
+    PROVIDER_REPLAY_READY,
+    PROVIDER_REPLAY_RECEIPT,
+    OpenClawSandboxSession,
+)
 from responses_api_agents.openclaw_agent.sandbox_runtime import (
     EXEC_TOOL_UNAVAILABLE,
     ExecToolUnavailableError,
@@ -131,6 +140,8 @@ from responses_api_agents.openclaw_agent.setup_openclaw import (
     DEFAULT_NODE_VERSION,
     ensure_openclaw,
     node_satisfies_range,
+    parse_openclaw_version_output,
+    resolve_openclaw_version,
 )
 from responses_api_agents.openclaw_agent.task_context import (
     read_task_context,
@@ -272,6 +283,69 @@ def _model_call_messages(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
         # model call nor evidence that the underlying call succeeded.
         and event["message"].get("api") != "cli"
     ]
+
+
+def _retained_model_response_id(
+    events: list[dict[str, Any]], output: list[Any], *, session_id: str, include_reasoning: bool
+) -> str | None:
+    """Identify the retained terminal model reply without attributing rewritten or synthetic output."""
+    if any(event.get("type") == "session" and event.get("id") not in (None, session_id) for event in events):
+        return None
+    messages = [event for event in events if event.get("type") == "message" and isinstance(event.get("message"), dict)]
+    last_native_index = next(
+        (i for i in reversed(range(len(messages))) if messages[i]["message"].get("api") != "cli"), None
+    )
+    if last_native_index is None or has_conversation_branches(events):
+        return None
+    last_event = messages[last_native_index]
+    last = last_event["message"]
+    response_id = last.get("responseId")
+    if (
+        last.get("role") != "assistant"
+        or last.get("api") != "openai-completions"
+        or last.get("stopReason") != "stop"
+        or not isinstance(response_id, str)
+        or not response_id.strip()
+        or any(
+            event["message"] != last
+            for event in messages
+            if event["message"].get("api") != "cli" and event["message"].get("responseId") == response_id
+        )
+    ):
+        return None
+    expected = parse_openclaw_session_items([last_event], include_input=include_reasoning)
+    if (
+        not expected
+        or len(expected) > len(output)
+        or not any(getattr(item, "type", None) == "message" for item in expected)
+        or any(getattr(item, "type", None) not in {"message", "reasoning"} for item in expected)
+    ):
+        return None
+
+    def content(items: list[Any]) -> list[dict[str, Any]] | None:
+        normalized = []
+        for item in items:
+            if isinstance(item, dict):
+                normalized.append({name: value for name, value in item.items() if name != "id" and value is not None})
+            elif callable(getattr(item, "model_dump", None)):
+                normalized.append(item.model_dump(mode="json", exclude={"id"}, exclude_none=True))
+            else:
+                return None
+        return normalized
+
+    # Some CLI versions append a text-only mirror after the provider's reasoning and answer.
+    # It must reproduce the native answer before it can count as part of the retained suffix.
+    mirrors = messages[last_native_index + 1 :]
+    for event in mirrors:
+        mirror = parse_openclaw_session_items([event], include_input=include_reasoning)
+        if event["message"].get("api") != "cli" or event["message"].get("stopReason") != "stop":
+            return None
+        if content(mirror) != content(expected[-1:]):
+            return None
+        expected.extend(mirror)
+    if len(expected) > len(output) or content(expected) != content(output[-len(expected) :]):
+        return None
+    return response_id
 
 
 def _reasoning_tokens(usage_messages: list[dict[str, Any]]) -> int | None:
@@ -524,7 +598,8 @@ fi
     # Create the directories that activation uploads into as the sandbox user: an upload creates missing parents
     # as root on Docker, and OpenClaw must still create its SQLite store and sessions beside the uploaded files.
     state = directory + "/home/.openclaw"
-    return bootstrap + f"{check_paths} && mkdir -p {shlex.join([state + '/media', state + '/agents/main/agent'])}"
+    owned = shlex.join([state + "/media", state + "/agents/main/agent", directory + "/provider_plugin"])
+    return bootstrap + f"{check_paths} && mkdir -p {owned}"
 
 
 # One ``openclaw mcp probe`` per MCP grant: CLI startup, connection and tool listing.
@@ -717,6 +792,11 @@ _SESSION_SELECTOR_ARGS = frozenset({"--session-id", "--session-key", "--to", "-t
 _SESSION_ID_PATTERN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]*")
 
 
+def _solver_thinking() -> str | None:
+    effort = current_model_call_reasoning_effort()
+    return "off" if effort == "none" else effort
+
+
 def _explicit_session_id(args: list[str]) -> Optional[str]:
     """The session id that ``extra_args`` pass with ``--session-id``, when they pass exactly one usable id."""
     ids = [value for flag, value in zip(args, args[1:]) if flag == "--session-id"]
@@ -764,6 +844,8 @@ class OpenClawAgentConfig(BaseResponsesAPIAgentConfig):
     model_timeout_seconds: int = Field(default=600, gt=0)
     extra_args: list[str] = []
     openclaw_config: dict[str, Any] = Field(default_factory=dict)
+    compaction_mode: Literal["default", "safeguard"] | None = None
+    compaction_enabled: StrictBool | None = None
     context_window: Optional[int] = None
     max_output_tokens: Optional[int] = None
     model_compat: dict[str, Any] = Field(
@@ -847,6 +929,10 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
 
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
         """Read pinned assistant errors or the CLI's typed context-overflow envelope; tested on 2026.11.5."""
+        if native_result.get("timed_out"):
+            return AgentOutcome(failure_kind=AGENT_TIMEOUT)
+        if native_result.get("stopReason") == "length":
+            return AgentOutcome(failure_kind=MODEL_OUTPUT_LIMIT)
         context_overflow = native_result.get("kind") == "context_overflow"
         message = str(native_result.get("message" if context_overflow else "errorMessage") or "")
         match = re.match(r"^(?:HTTP )?([45]\d{2})(?::|\s|$)", message)
@@ -875,6 +961,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
     config: OpenClawAgentConfig
     # Sandbox sessions run the CLI inside the task sandbox, which calls the model server from there.
     calls_model_from_sandbox: ClassVar[bool] = True
+    supports_row_reasoning_effort: ClassVar[bool] = True
     sem: Semaphore = None
     sigterm_events: set = Field(default_factory=set)
     sigterm_handler_installed: bool = False
@@ -884,6 +971,19 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
     _HEADLESS_TOOL_DENY: ClassVar[tuple[str, ...]] = ("message",)
 
     _local_setup_task: asyncio.Task[None] | None = PrivateAttr(default=None)
+
+    def _check_compaction_version(self, *, local: bool) -> None:
+        if self.config.compaction_enabled is None:
+            return
+        version = self.config.openclaw_version
+        if local:
+            try:
+                version = resolve_openclaw_version(version)
+            except ValueError as error:
+                raise HTTPException(422, "compaction_enabled requires an exact OpenClaw version") from error
+        # Older releases support compaction.mode but reject compaction.enabled.
+        if tuple(map(int, version.split("-")[0].split("."))) < (2026, 8, 1):
+            raise HTTPException(422, "compaction_enabled requires OpenClaw 2026.8.1 or later")
 
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> OpenClawSandboxSession:
         """Install a pinned runtime in the borrowed or agent-owned session sandbox."""
@@ -924,6 +1024,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             raise HTTPException(
                 422, "OpenClaw sandbox execution requires an exact openclaw_version, for example 2026.11.5"
             )
+        self._check_compaction_version(local=False)
         if self.config.openclaw_config or self.config.node_bin_dir:
             raise HTTPException(
                 422, "OpenClaw sandbox execution does not support openclaw_config or node_bin_dir overrides"
@@ -1084,6 +1185,10 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                         f"bash {directory}/{installer} {runtime} {self.config.openclaw_version}\n"
                         f"stderr={(installed.stderr or '')[-16000:]}; stdout={(installed.stdout or '')[-16000:]}"
                     )
+            for name in ("index.mjs", "openclaw.plugin.json"):
+                await sandbox.upload(
+                    Path(__file__).with_name("provider_plugin") / name, f"{directory}/provider_plugin/{name}"
+                )
             await sandbox.upload(HARNESS_RUNNER_SCRIPT, f"{directory}/{HARNESS_RUNNER_FILE}")
             if not owns_sandbox:
                 # A borrowed sandbox is a task's: read what the task itself declares for its agent.
@@ -1124,8 +1229,28 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         system = "\n\n".join(part for part in (self.config.system_prompt, body.instructions, input_system) if part)
         return prompt, system
 
+    def _check_max_effort(self, *, local: bool) -> None:
+        if current_model_call_reasoning_effort() != "max":
+            return
+        version = self.config.openclaw_version
+        if local:
+            try:
+                version = resolve_openclaw_version(version)
+            except ValueError as error:
+                raise HTTPException(
+                    422, "Set OPENCLAW_VERSION or openclaw_version to an exact release for max"
+                ) from error
+        # Older CLIs can accept --thinking max but send a lower effort on custom Chat Completions routes.
+        core, _, suffix = version.partition("-")
+        release = tuple(map(int, core.split(".")))
+        if release < (2026, 9, 5) or (release == (2026, 9, 5) and suffix and not suffix.isdecimal()):
+            raise HTTPException(
+                422, f"A row requesting max reasoning effort requires OpenClaw 2026.9.5 or later, got {version}"
+            )
+
     def _sandbox_input(self, body: NeMoGymResponseCreateParamsNonStreaming) -> tuple[str, str, list[MediaFile]]:
         """Validate and normalize input before consuming the session's activation."""
+        self._check_max_effort(local=False)
         if body.model is not None and body.model != self.config.model:
             raise HTTPException(422, "OpenClaw sandbox execution model must match the configured model")
         extras = set(body.model_extra or {})
@@ -1179,14 +1304,19 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         # workspace bootstrap files and unrelated provider/channel state.
         session_config = self._build_openclaw_config({}, state.request.episode_id.capture_key)
         session_id = state.session.session_dir.rsplit("/", 1)[-1]
+        provider = session_config["models"]["providers"]["nemo"]
+        model = provider["models"][0]
         if media or self.config.image_input:
-            session_config["models"]["providers"]["nemo"]["models"][0]["input"] = ["text", "image"]
+            model["input"] = ["text", "image"]
         # Capture rejected attempts too: they have no responseId in the transcript.
-        session_config["models"]["providers"]["nemo"]["headers"] = {"x-session-id": session_id}
+        provider["headers"] = {"x-session-id": session_id}
+        # Collect reasoning the model emits even when the CLI requested no thinking effort.
+        model["compat"].setdefault("requiresReasoningContentOnAssistantMessages", True)
         session_config.update(
             {
                 "agents": {
                     "defaults": {
+                        **session_config.get("agents", {}).get("defaults", {}),
                         "workspace": state.session.workdir,
                         "skipBootstrap": True,
                         "skills": [],
@@ -1202,7 +1332,12 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                     # Keep MCP grant tools directly callable (see _build_openclaw_config).
                     "toolSearch": False,
                 },
-                "plugins": {"enabled": False},
+                "plugins": {
+                    "enabled": True,
+                    "allow": ["nemo-gym"],
+                    "load": {"paths": [f"{state.session.session_dir}/provider_plugin"]},
+                    "entries": {"nemo-gym": {"enabled": True}},
+                },
             }
         )
         if tuple(map(int, self.config.openclaw_version.split("-")[0].split("."))) < _MEMORY_SEARCH_MOVED_IN:
@@ -1234,7 +1369,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             "--session-id",
             session_id,
             "--thinking",
-            self.config.thinking,
+            _solver_thinking() or self.config.thinking,
             "--model",
             self._effective_model(),
             "--message-file",
@@ -1252,6 +1387,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             "env": {
                 "OPENCLAW_STATE_DIR": f"{state.session.session_dir}/home/.openclaw",
                 "OPENCLAW_CONFIG_PATH": f"{state.session.session_dir}/home/.openclaw/openclaw.json",
+                "NEMO_GYM_OPENCLAW_REPLAY_RECEIPT": f"{state.session.session_dir}/{PROVIDER_REPLAY_RECEIPT}",
                 "OPENCLAW_TELEMETRY": "0",
                 "CLAWHUB_DISABLE_TELEMETRY": "1",
                 "OPENCLAW_EXEC_SHELL_SNAPSHOT": "0",
@@ -1324,6 +1460,43 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         ]
         if state.observations is not None:
             state.observations.gaps.extend(mcp_gaps)
+        artifacts = state.session.artifacts or {}
+        policy_receipt = artifacts.get(PROVIDER_REPLAY_RECEIPT)
+        if policy_receipt != PROVIDER_REPLAY_READY:
+            transcript = artifacts.get(f"home/.openclaw/agents/main/sessions/{session_id}.jsonl", "")
+            model_or_tool_activity = any(
+                isinstance(event.get("message"), dict) and event["message"].get("role") in {"assistant", "toolResult"}
+                for event in parse_openclaw_session_events(transcript)
+            )
+            # Startup counts toward the task budget. A supervisor timeout before
+            # any model/tool activity needs no replay policy and remains gradable.
+            startup_timeout = (
+                policy_receipt is None
+                and (state.session.cleanup or {}).get("timed_out")
+                and response.status == "incomplete"
+                and not response.output
+                and response.usage.total_tokens == 0
+                and not model_or_tool_activity
+            )
+            if not startup_timeout:
+                for record in state.observations.records:
+                    if record.kind == "agent_invocation":
+                        record.status = "failed"
+                # The receipt is the harness's own evidence that it replays model turns under the policy the adapter
+                # configured. A run that ended without it contradicts that configuration: a harness failure, not a
+                # sandbox fault, unconfirmed termination or a model outcome. Like any agent 5xx, it is ungraded and
+                # retryable. Keep the worker's own failure, such as a startup crash, in the reason.
+                cause = f": {response.error.message}" if response.error is not None else ""
+                raise NgFailureEvent(
+                    boundary="harness",
+                    failure_kind=AGENT_ROUTE_FAILED,
+                    operation="openclaw.replay_policy",
+                    stage="agent",
+                    failure_reason=(
+                        "OpenClaw did not activate the Gym provider replay policy; tool-call identity is unconfirmed"
+                        + cause
+                    )[:2000],
+                )
         if response.error is not None and AGENT_OUTCOME_METADATA_KEY not in (response.metadata or {}):
             # Runtime and cleanup failures must not become gradable model outcomes.
             raise HTTPException(502, response.error.message)
@@ -1509,6 +1682,9 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
     ) -> NeMoGymResponse:
         gaps = []
         artifacts = state.session.artifacts or {}
+        # Record this on interrupted activations too, before close releases the sandbox.
+        if artifacts.get(PROVIDER_REPLAY_RECEIPT) != PROVIDER_REPLAY_READY:
+            gaps.append(ObservationGap(code="provider_replay_policy_unconfirmed"))
         stdout = artifacts.get("stdout.log", "")
         if "stdout.log" not in artifacts:
             gaps.append(ObservationGap(code="agent_stdout_unavailable"))
@@ -1614,7 +1790,11 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         envelope_error = _envelope_error(envelope)
         context_error = (
             envelope_error
-            if isinstance(envelope_error, dict) and envelope_error.get("kind") == "context_overflow"
+            if isinstance(envelope_error, dict)
+            and envelope_error.get("kind") == "context_overflow"
+            and result
+            and not result["error"]
+            and not result["timed_out"]
             else None
         )
         terminal_result = context_error if context_error is not None else last
@@ -1644,7 +1824,12 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             error = "OpenClaw produced no terminal assistant result"
         status = "failed" if error else "incomplete" if incomplete else "completed"
         response = NeMoGymResponse(
-            id=f"resp_{uuid4().hex}",
+            id=(
+                _retained_model_response_id(events, output, session_id=session_id, include_reasoning=True)
+                if status == "completed"
+                else None
+            )
+            or f"resp_{uuid4().hex}",
             created_at=int(time()),
             model=self.config.model,
             object="response",
@@ -1708,6 +1893,8 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             except Exception:
                 LOG.warning("Could not reconcile OpenClaw captured calls", exc_info=True)
                 state.observations.gaps.append(ObservationGap(code="model_call_reconciliation_failed"))
+        if context_error:
+            return self.report_outcome(response, context_error)
         if (
             result
             and (
@@ -1723,8 +1910,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             and not result["timed_out"]
             and not result["error"]
             and (
-                context_error is not None
-                or last.get("stopReason") == "error"
+                last.get("stopReason") == "error"
                 or (
                     last.get("stopReason") == "aborted"
                     and self.classify_outcome(last).failure_kind == MODEL_TRANSPORT_ERROR
@@ -1739,6 +1925,9 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             # An idle watchdog abort is a model failure; the supervisor's whole-run
             # deadline and unrelated aborts must not be classified as transport errors.
             return self.report_outcome(response, terminal_result)
+        if status == "incomplete":
+            # The limit that ended the run: the whole-run deadline, or a reply that stopped at its output-token limit.
+            return self.report_outcome(response, {**last, "timed_out": bool(result and result["timed_out"])})
         return response
 
     def model_post_init(self, __context: Any) -> None:
@@ -1767,6 +1956,14 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         # tool_search/tool_describe/dispatch_action. Keep the tool list 2026.6.11 exposed; 2026.6.11 accepts the key.
         cfg.setdefault("tools", {})["toolSearch"] = False
         self._deep_merge(cfg, copy.deepcopy(self.config.openclaw_config))
+        if self.config.compaction_mode is not None:
+            cfg.setdefault("agents", {}).setdefault("defaults", {}).setdefault("compaction", {})["mode"] = (
+                self.config.compaction_mode
+            )
+        if self.config.compaction_enabled is not None:
+            cfg.setdefault("agents", {}).setdefault("defaults", {}).setdefault("compaction", {})["enabled"] = (
+                self.config.compaction_enabled
+            )
         if self.config.model_server:
             providers = cfg.setdefault("models", {}).setdefault("providers", {})
             nemo = providers.setdefault("nemo", {})
@@ -1779,6 +1976,10 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                 # Gym returns usage in the final SSE chunk for custom provider URLs.
                 "compat": {"supportsUsageInStreaming": True, **self.config.model_compat},
             }
+            if current_model_call_reasoning_effort() == "max":
+                # OpenClaw otherwise downgrades max to high on custom Chat Completions models.
+                model_entry["thinkingLevelMap"] = {"max": "max"}
+                model_entry["compat"]["supportsReasoningEffort"] = True
             if self.config.context_window is not None:
                 model_entry["contextWindow"] = self.config.context_window
             if self.config.max_output_tokens is not None:
@@ -1961,13 +2162,16 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             Callable[[str, list[dict[str, Any]], OpenClawSessionTree, list[ObservationGap]], None]
         ] = None,
         *,
+        terminal_id_collector: Optional[Callable[[str], None]] = None,
         timeout: float | None = None,
     ) -> tuple[list[Any], dict[str, int], str]:
         """setup and run agent. returns (output_items, usage, model_name)."""
         timeout = self.config.timeout if timeout is None else timeout
+        self._check_max_effort(local=True)
         # Local callers still get automatic installation. Sandbox sessions never
         # enter this path, so their host does not need OpenClaw, Node, or npm.
         if self._local_setup_task is None:
+            self._check_compaction_version(local=True)
             self._local_setup_task = asyncio.create_task(
                 asyncio.to_thread(ensure_openclaw, self.config.openclaw_version, node_bin_dir=self.config.node_bin_dir)
             )
@@ -1988,6 +2192,25 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         env = self._env(home)
 
         try:
+            # The installer probes openclaw on its own PATH. A custom launcher can select another release.
+            if current_model_call_reasoning_effort() == "max" and (
+                self.config.command_parts != ["openclaw"] or self.config.env.get("PATH")
+            ):
+                try:
+                    code, stdout, _ = await self._run_exec(
+                        [*self.config.command_parts, "--version"], cwd=str(work_dir), env=env, timeout=120
+                    )
+                except (OSError, TimeoutError) as error:
+                    raise HTTPException(
+                        422, "Could not verify the OpenClaw launcher version for max effort"
+                    ) from error
+                version = parse_openclaw_version_output(stdout) if code == 0 else None
+                expected = resolve_openclaw_version(self.config.openclaw_version)
+                if version != expected:
+                    raise HTTPException(
+                        422,
+                        f"OpenClaw max effort requires the configured release {expected}, launcher reported {version}",
+                    )
             code, _, stderr = await self._run_exec(
                 [*self.config.command_parts, "onboard", "--non-interactive", "--accept-risk", "--skip-health"],
                 cwd=str(work_dir),
@@ -2006,6 +2229,12 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             # A known session id lets the SQLite export find a stopped run's history without an envelope.
             local_session_id = _explicit_session_id(self.config.extra_args) or uuid4().hex
             selects_session = any(arg.split("=", 1)[0] in _SESSION_SELECTOR_ARGS for arg in self.config.extra_args)
+            row_effort = _solver_thinking()
+            extra_args = list(self.config.extra_args)
+            if row_effort is not None:
+                # The last option before the positional separator sets the solver's effort.
+                end = extra_args.index("--") if "--" in extra_args else len(extra_args)
+                extra_args[end:end] = ["--thinking", row_effort]
             cmd = [
                 *self.config.command_parts,
                 "agent",
@@ -2014,13 +2243,12 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                 "--agent",
                 self.config.openclaw_agent_id,
                 *([] if selects_session else ["--session-id", local_session_id]),
-                "--thinking",
-                self.config.thinking,
+                *(["--thinking", self.config.thinking] if row_effort is None else []),
                 "--model",
                 self._effective_model(),
                 "--message",
                 prompt,
-                *self.config.extra_args,
+                *extra_args,
             ]
             # Run OpenClaw, salvaging a partial transcript if the run is cut short. It can be cut
             # short two ways: our own self.config.timeout (raises TimeoutError), or an outer
@@ -2063,6 +2291,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             output_items: list[Any] = []
             state_dir = home / ".openclaw"
             agents_root = state_dir / "agents"
+            known_root = True
             if (agents_root / self.config.openclaw_agent_id / "agent/openclaw-agent.sqlite").is_file():
                 agents_root = work_dir / f"transcripts-{uuid4().hex}"
                 # After a SIGTERM the response must still be written before the SIGKILL.
@@ -2076,9 +2305,13 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                     local_session_id = reported_id
                 session_path = sessions / f"{local_session_id}.jsonl"
                 if selects_session and not session_path.is_file():
+                    known_root = False
                     session_path = self._find_partial_session(sessions)
             else:
-                session_path = self._session_file(envelope) or self._find_partial_session(home)
+                session_path = self._session_file(envelope)
+                if session_path is None:
+                    known_root = False
+                    session_path = self._find_partial_session(home)
             if session_path and session_path.is_file():
                 session_events = parse_openclaw_session_events(session_path.read_text(errors="replace"))
                 output_items = _local_session_output_items(session_events)
@@ -2086,6 +2319,18 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                     # The envelope total counts a call without a reasoning count as zero; use per-call counts.
                     usage_messages, _ = _unique_usage_messages(_model_call_messages(session_events))
                     usage["reasoning_tokens"] = _reasoning_tokens(usage_messages)
+                if (
+                    terminal_id_collector
+                    and known_root
+                    and code == 0
+                    and not sigterm_hit.is_set()
+                    and _envelope_error(envelope or {}) is None
+                ):
+                    terminal_id = _retained_model_response_id(
+                        session_events, output_items, session_id=session_path.stem, include_reasoning=False
+                    )
+                    if terminal_id is not None:
+                        terminal_id_collector(terminal_id)
                 if observation_collector is not None:
                     try:
                         openclaw_session_id = next(
@@ -2133,13 +2378,14 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             raise HTTPException(422, "OpenClaw prompt images require an agent session")
         user_message, system_prompt = self._prompt_input(body)
         timeout = resolve_agent_timeout(body.metadata, ceiling=self.config.timeout)
-
+        terminal_ids: list[str] = []
         try:
             output_items, usage, model_name = await self._run_openclaw(
                 user_message,
                 system_prompt,
                 rollout_id=rollout_id,
                 observation_collector=observation_collector,
+                terminal_id_collector=terminal_ids.append,
                 timeout=timeout,
             )
         except TimeoutError:
@@ -2165,7 +2411,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         cached_tokens = usage.get("cached_tokens")
 
         return NeMoGymResponse(
-            id=f"resp_{uuid4().hex}",
+            id=terminal_ids[0] if terminal_ids else f"resp_{uuid4().hex}",
             created_at=int(time()),
             model=model_name,
             object="response",
@@ -2318,6 +2564,8 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             raise HTTPException(
                 422, "Direct OpenClaw /run requires resources_server; use EnvironmentServer /run for sandbox sessions"
             )
+        self._check_max_effort(local=True)
+        self._check_compaction_version(local=True)
         async with self.sem:
             cookies = request.cookies
 

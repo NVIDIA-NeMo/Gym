@@ -253,10 +253,17 @@ async def test_create_sandbox_scales_phase_limits_from_task_toml(
     monkeypatch.setattr(app_module, "resolve_provider_metadata", lambda *_: {})
     monkeypatch.setattr(app_module, "AsyncSandbox", MagicMock(return_value=sandbox))
 
+    sidecar = {"name": "gym-model", "image": "example/gym:sidecar", "ports": [19001]}
+    server.config.sandbox_config["sidecars"] = [sidecar]
     created = await server._create_sandbox(server._task_store.get("example-task"), phase=phase)
 
     assert created is sandbox
     spec = sandbox.start_with_setup.await_args.args[0]
+    assert len(spec.sidecars) == (1 if phase == "agent" else 0)
+    if phase == "agent":
+        assert spec.sidecars[0].name == sidecar["name"]
+        assert spec.sidecars[0].image == sidecar["image"]
+        assert spec.sidecars[0].ports == (19001,)
     assert spec.resources == expected_resources
     assert spec.image == UPSTREAM_IMAGE
 
@@ -1911,7 +1918,7 @@ async def test_a_failed_ripgrep_staging_cannot_start_a_session(
 def test_a_missing_ripgrep_refuses_to_start_the_server(task_assets: Path, tmp_path: Path) -> None:
     config = _config(task_assets, golden=False)
     config.agent_ripgrep_path = tmp_path / "rg"
-    with pytest.raises(ValueError, match=re.escape("run `gym eval prepare --benchmark deepswe/opencode`")):
+    with pytest.raises(ValueError, match=re.escape("run `gym eval prepare --benchmark deepswe`")):
         DeepSWEResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
 
 
@@ -2176,11 +2183,11 @@ def test_each_harness_recipe_binds_its_own_deepswe_instances(harness: str, agent
     assert environment["resources_server"]["name"] == resources_name
     assert environment["agent_server"]["name"] == agent_name
     # deepswe/opencode keeps the dataset on its resources server and routes the rows by taskset. A preset on
-    # single_agent_turn_legacy binds the same dataset to its agent, which routes the rows to its Environment Server.
+    # single_agent_turn_legacy binds the same dataset, taskset included, to its agent. It has no route for the
+    # taskset, so the taskset only names the tasks and the rows go to the agent's Environment Server as flat rows.
     opencode_datasets = opencode["deepswe_opencode_resources_server"]["resources_servers"]["deepswe"]["datasets"]
-    assert agent["datasets"] == [
-        {key: value for key, value in dataset.items() if key != "taskset"} for dataset in opencode_datasets
-    ]
+    assert agent["datasets"] == opencode_datasets
+    assert "environment_server_routes" not in recipe
     # One runtime, staged at the fixed path the harness runs it from.
     assert resources["agent_runtime_path"] == f'${{oc.env:DEEPSWE_{harness.upper()}_RUNTIME,""}}'
     assert agent["sandbox_runtime_dir"] == app_module.AGENT_RUNTIME
@@ -2193,8 +2200,17 @@ def test_every_harness_preset_is_allowed_and_shares_the_one_deepswe_manifest() -
     config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     allowed = config["deepswe_resources_server"]["resources_servers"]["deepswe"]["allowed_agents"]
 
-    assert {f"{path.stem}_agent" for path in _DEEPSWE_BENCHMARKS.glob("*.yaml")} <= set(allowed)
-    assert [path.parent.name for path in _DEEPSWE_BENCHMARKS.glob("*/manifest.yaml")] == ["opencode"]
+    presets = [path for path in _DEEPSWE_BENCHMARKS.glob("*.yaml") if path.name != "manifest.yaml"]
+    assert {f"{path.stem}_agent" for path in presets} <= set(allowed)
+    # The one manifest sits at the benchmark folder (catalog name `deepswe`) and points at `opencode.yaml`.
+    manifests = [
+        path.relative_to(_DEEPSWE_BENCHMARKS).as_posix() for path in _DEEPSWE_BENCHMARKS.rglob("manifest.yaml")
+    ]
+    assert manifests == ["manifest.yaml"]
+    assert (
+        yaml.safe_load((_DEEPSWE_BENCHMARKS / "manifest.yaml").read_text(encoding="utf-8"))["config_path"]
+        == "opencode.yaml"
+    )
 
 
 @pytest.mark.parametrize(

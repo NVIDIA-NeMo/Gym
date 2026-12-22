@@ -286,6 +286,16 @@ class TestApp:
         config = create_test_config(model_name="")
         MiniSWEAgent(config=config, server_client=MagicMock(spec=ServerClient))
 
+    @pytest.mark.parametrize("endpoint", [None, "http://proxy/v1"])
+    def test_rejects_row_effort_before_routing_to_a_worker(self, endpoint: str | None) -> None:
+        server = MiniSWEAgent(config=create_test_config(), server_client=MagicMock(spec=ServerClient))
+        row = create_run_request().model_dump(mode="json")
+        row.update(policy_base_url=endpoint, _ng_model_sampling={"reasoning_effort": "medium"})
+        with TestClient(server.setup_webserver()) as client:
+            response = client.post("/run", json=row)
+        assert response.status_code == 409, response.text
+        assert "reasoning_effort" in response.json()["detail"]
+
     def test_committed_smoke_data_has_valid_rows(self) -> None:
         data_path = Path(__file__).resolve().parents[1] / "data" / "example.jsonl"
         rows = data_path.read_text(encoding="utf-8").splitlines()

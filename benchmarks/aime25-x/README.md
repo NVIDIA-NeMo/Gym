@@ -37,6 +37,7 @@ python benchmarks/aime25-x/prepare.py --prompt_language en
 
 ```bash
 gym env start \
+    --config nemo_gym/sandbox/providers/docker/configs/docker.yaml \
     --benchmark aime25-x \
     --model-type vllm_model
 ```

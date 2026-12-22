@@ -29,6 +29,7 @@ config_paths:
 - resources_servers/equivalence_llm_judge/configs/equivalence_llm_judge.yaml
 - resources_servers/abstention/configs/abstention.yaml
 - resources_servers/inverse_if/configs/inverse_if.yaml
+- nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
 math_judge_model: &id001
   responses_api_models:
     openai_model:
@@ -85,6 +86,10 @@ inverse_if:
       judge_model_server:
         type: responses_api_models
         name: nl2bash_judge_model
+sandbox:
+  opensandbox:
+    connection:
+      api_key: build-only
 policy_base_url: dummy
 policy_api_key: dummy
 policy_model_name: dummy

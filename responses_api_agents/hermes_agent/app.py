@@ -54,7 +54,9 @@ from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_confi
 from nemo_gym.core import (
     AGENT_INVALID_OUTPUT,
     AGENT_LIMIT,
+    AGENT_TIMEOUT,
     MODEL_CONTEXT_LIMIT,
+    MODEL_OUTPUT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
     MediaFile,
@@ -71,6 +73,7 @@ from nemo_gym.core import (
     NeMoGymResponseUsage,
     NeMoGymSummary,
     UnsupportedContentError,
+    current_model_call_reasoning_effort,
 )
 from nemo_gym.models import ChatCompletionsConverter
 from nemo_gym.sandbox import (
@@ -433,7 +436,18 @@ class HermesAgent(SimpleResponsesAPIAgent):
         error = str(native_result.get("error") or "")
         if _is_context_overflow(native_result):
             return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
+        # The time limit comes before the output-token limit, as in the other adapters: a run stopped at its
+        # deadline names the deadline, whatever its last reply looked like.
+        if native_result.get("stop_reason") == "wall_time":
+            return AgentOutcome(failure_kind=AGENT_TIMEOUT)
+        if (
+            native_result.get("failure_reason") == _OUTPUT_TRUNCATED_REASON
+            or error == _TRUNCATION_ERROR
+            or (bool(native_result.get("partial")) and error in _OUTPUT_LIMIT_ERRORS)
+        ):
+            return AgentOutcome(failure_kind=MODEL_OUTPUT_LIMIT)
         if _is_limit_result(native_result):
+            # The step limit, or a request the endpoint refused as too large.
             return AgentOutcome(failure_kind=AGENT_LIMIT)
         if native_result.get("failed"):
             match = _HTTP_STATUS.search(error)
@@ -449,6 +463,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
     config: HermesAgentConfig
     # The harness runs inside the task sandbox and calls the model server from there.
     calls_model_from_sandbox: ClassVar[bool] = True
+    supports_row_reasoning_effort: ClassVar[bool] = True
     sem: Semaphore = None
     # Set of agents currently running run_conversation, plus a flag tracking whether the single
     # shared SIGTERM dispatcher has been installed on the event loop. See _ensure_sigterm_handler.
@@ -873,7 +888,9 @@ class HermesAgent(SimpleResponsesAPIAgent):
             retain_provider_failure=True,
         )
         response = self.report_outcome(response, result)
-        if self.classify_outcome(result).failure_kind == MODEL_CONTEXT_LIMIT:
+        # A run that its context window or its time limit ended is incomplete, not failed, also when Hermes
+        # recorded an error while it was stopping: the work it kept is graded. ``hermes_error`` keeps the text.
+        if self.classify_outcome(result).failure_kind in (MODEL_CONTEXT_LIMIT, AGENT_TIMEOUT):
             response = response.model_copy(update={"status": "incomplete", "error": None})
         # Verifiers see Gym's MCP naming; the model's own names stay in the captured model calls.
         server_names = [access.name for access in mcp_accesses]
@@ -972,6 +989,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
                 part for part in (self.config.system_prompt, body.instructions, input_system) if part
             )
             or None,
+            "reasoning_effort": current_model_call_reasoning_effort(),
             "temperature": body.temperature if body.temperature is not None else self.config.temperature,
             "max_tokens": self.config.max_tokens,
         }

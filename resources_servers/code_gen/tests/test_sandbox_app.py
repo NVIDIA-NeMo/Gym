@@ -7,8 +7,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
-from app import CompCodingResourcesServer, CompCodingResourcesServerConfig
-from pydantic import ValidationError
+from app import CompCodingResourcesServerConfig
 from sandbox_app import CompCodingSandboxResourcesServer
 
 from nemo_gym.client import ServerClient
@@ -39,27 +38,6 @@ assert 'ray' not in sys.modules
     )
 
 
-@pytest.mark.parametrize("server_type", [CompCodingResourcesServer, CompCodingSandboxResourcesServer])
-def test_sandbox_entrypoint_requires_provider(server_type):
-    kwargs = dict(
-        host="127.0.0.1",
-        port=8080,
-        name="code_gen",
-        entrypoint="app.py",
-        num_processes=1,
-        unit_test_timeout_secs=10,
-        debug=False,
-        sandbox_config={"image": "code-gen-verifier:test"},
-    )
-    with pytest.raises(ValidationError, match="sandbox_provider"):
-        CompCodingResourcesServerConfig(**kwargs)
-    with pytest.raises(ValidationError, match="sandbox_provider"):
-        CompCodingResourcesServerConfig(**kwargs, sandbox_provider=None)
-    config = CompCodingResourcesServerConfig(**kwargs, sandbox_provider="sandbox")
-    server = server_type(config=config, server_client=MagicMock(spec=ServerClient))
-    assert server.ray_enabled is False
-
-
 @pytest.mark.asyncio
 async def test_code_gen_advertises_stateless_reverification():
     config = CompCodingResourcesServerConfig(
@@ -67,10 +45,8 @@ async def test_code_gen_advertises_stateless_reverification():
         port=8080,
         name="code_gen",
         entrypoint="sandbox_app.py",
-        num_processes=1,
         unit_test_timeout_secs=10,
         debug=False,
-        sandbox_provider="sandbox",
         sandbox_config={"image": "code-gen-verifier:test"},
     )
     server = CompCodingSandboxResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))

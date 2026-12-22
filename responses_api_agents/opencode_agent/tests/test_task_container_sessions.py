@@ -8,15 +8,24 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 
-from nemo_gym.agents import AgentOutcome, AgentSeedSessionRequest, OutcomeAction, agent_outcome_policy
-from nemo_gym.core import NeMoGymResponse
+from nemo_gym.agents import (
+    AgentCloseSessionRequest,
+    AgentOutcome,
+    AgentSeedSessionRequest,
+    OutcomeAction,
+    agent_outcome_policy,
+)
+from nemo_gym.agents.utils.supervisor_client import CLEANUP_RECEIPT_FILE, LAUNCH_CLAIM_FILE
+from nemo_gym.core import ModelCallSampling, NeMoGymResponse, encode_model_sampling, model_sampling_context
 from nemo_gym.sandbox import SandboxStatus
+from responses_api_agents.opencode_agent.app import _CACHED_DATE_PLUGIN as CACHED_DATE_PLUGIN
 from responses_api_agents.opencode_agent.app import _REMAINING_CONTEXT_PLUGIN as REMAINING_CONTEXT_PLUGIN
 from responses_api_agents.opencode_agent.app import (
     OpenCodeAgent,
@@ -26,6 +35,7 @@ from responses_api_agents.opencode_agent.app import (
 )
 from responses_api_agents.opencode_agent.tests.test_sandbox_runner import stage
 from responses_api_agents.opencode_agent.tests.test_sandbox_sessions import (  # noqa: F401
+    activate,
     capture_observations,
     close_body,
     read_params,
@@ -103,6 +113,16 @@ def _effort_request(kwargs):
     return {"input": "Fix the code", "metadata": {"chat_template_kwargs": json.dumps(kwargs)}}
 
 
+@pytest.mark.parametrize("effort", ["low", "none", "max"])
+def test_row_effort_overrides_the_opencode_1_solver_default(setup, effort):
+    agent, sandbox = setup
+    configure_task_container(agent, reasoning_effort="high")
+    sampling = encode_model_sampling(ModelCallSampling(reasoning_effort=effort))
+    with model_sampling_context(sampling):
+        assert _model_options(agent, sandbox, {"input": "Fix the code"}) == {"reasoningEffort": effort}
+    assert agent.config.reasoning_effort == "high"
+
+
 def test_a_task_s_reasoning_effort_overrides_the_configured_one(setup):
     agent, sandbox = setup
     configure_task_container(agent, reasoning_effort="high")
@@ -160,6 +180,15 @@ def test_default_request_settings_keep_the_declared_limits(setup):
     assert not any(path.endswith(REMAINING_CONTEXT_PLUGIN) for path in sandbox.files)
 
 
+def test_null_interleaved_reasoning_field_sets_no_replay_field(setup):
+    agent, sandbox = setup
+    configure_task_container(agent, interleaved_reasoning_field=None)
+    response, payload, _ = run_session(agent, sandbox)
+    assert response.status_code == 200, response.text
+    config = json.loads(payload["env"]["OPENCODE_CONFIG_CONTENT"])
+    assert "interleaved" not in config["provider"]["nemo_gym"]["models"]["deepseek-flash"]
+
+
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node is required to execute the OpenCode plugin")
 def test_remaining_context_plugin_drops_max_tokens_for_the_session_provider_only():
     script = """
@@ -180,6 +209,39 @@ for (const [providerID, kept] of [['nemo_gym', false], ['other', true]]) {
         timeout=30,
     )
     assert completed.returncode == 0, completed.stderr
+
+
+def test_cache_prompt_date_stages_and_registers_the_plugin(setup):
+    agent, sandbox = setup
+    agent.config.cache_prompt_date = True
+    response, payload, _ = run_session(agent, sandbox)
+    assert response.status_code == 200, response.text
+    config = json.loads(payload["env"]["OPENCODE_CONFIG_CONTENT"])
+    # Staged once in the session root, which every activation shares, and loaded from there.
+    plugin = f"{sandbox.directory}/{CACHED_DATE_PLUGIN}"
+    assert Path(plugin).as_uri() in config["plugin"]
+    assert sandbox.files[plugin] == (PACKAGE / CACHED_DATE_PLUGIN).read_text()
+
+
+def test_prompt_date_is_not_cached_by_default(setup):
+    agent, sandbox = setup
+    assert agent.config.cache_prompt_date is False
+    response, payload, _ = run_session(agent, sandbox)
+    assert response.status_code == 200, response.text
+    config = json.loads(payload["env"]["OPENCODE_CONFIG_CONTENT"])
+    assert not any(CACHED_DATE_PLUGIN in plugin for plugin in config["plugin"])
+    assert not any(path.endswith(CACHED_DATE_PLUGIN) for path in sandbox.files)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node is required to execute the OpenCode plugin")
+def test_cached_date_plugin_hooks():
+    completed = subprocess.run(
+        [shutil.which("node"), "--test", str(Path(__file__).with_name("test_cached_date.mjs"))],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
 
 
 def test_root_workdir_runs_when_allowed(setup):
@@ -387,6 +449,146 @@ def test_failed_run_is_graded_only_while_its_sandbox_runs(setup, tmp_path, case,
         assert invocation["status"] == expected
     probes = [call for call in sandbox.exec.await_args_list if call.args[0] == "true"]
     assert len(probes) == int(case in ("killed", "rejected", "timeout", "reply_refusal"))
+
+
+@pytest.mark.parametrize("verify", [False, True])
+@pytest.mark.parametrize(
+    "receipt,label,detail",
+    [
+        # Its tools signalled the supervisor, which ignored the signals, and OpenCode died by a signal.
+        (
+            {"return_code": 128 + 15, "foreign_signals": 3},
+            "agent_killed_harness",
+            "the OpenCode runner or OpenCode was killed by signal 15",
+        ),
+        # A signal status alone does not say who sent it: 137 is also an OOM kill.
+        ({"return_code": 128 + 9}, "harness_killed", "the OpenCode runner or OpenCode was killed by signal 9"),
+    ],
+)
+def test_a_harness_killed_while_nobody_stopped_it_is_labelled(setup, tmp_path, verify, receipt, label, detail):
+    agent, sandbox = setup
+    agent.config.verify_after_agent_error = verify
+    sandbox.status = AsyncMock(return_value=SandboxStatus.RUNNING)
+    sandbox.events = failed_export(sandbox, None)
+    sandbox.result.update(receipt)
+    capture_observations(sandbox, tmp_path)
+    response, _, closed = run_session(agent, sandbox)
+    # The label starts the error text, which a graded run repeats.
+    error = f"{label}: {detail}; OpenCode exited with code {receipt['return_code']}"
+    if verify:
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "failed"
+        assert response.json()["metadata"]["graded_agent_error"] == f"exit {receipt['return_code']}: {error}"
+    else:
+        assert response.status_code == 502
+        assert response.json()["detail"].startswith(error)
+    gaps = {gap["code"]: gap["detail"] for gap in closed["agent_observations"]["gaps"]}
+    assert gaps[label] == detail
+    assert not ({"agent_killed_harness", "harness_killed"} - {label}) & gaps.keys()
+    signals = receipt.get("foreign_signals")
+    assert gaps.get("harness_signals_ignored") == (
+        f"stop signals from inside the sandbox, ignored: supervisor {signals}" if signals else None
+    )
+
+
+def supervisor_left_no_receipt(sandbox):
+    """End the launch as a SIGKILL of the whole harness does, such as a tool command's ``kill -9 -1``.
+
+    The supervisor dies before it writes its receipt, and the launch shell exits with 137. The launch claim names the
+    launch and the provider proves that no sandboxed process remains, so cleanup is confirmed without a receipt.
+    """
+    create, run_exec = sandbox.create, sandbox.run_exec
+
+    async def killed(**kwargs):
+        await create(**kwargs)
+        del sandbox.files[f"{sandbox.directory}/{CLEANUP_RECEIPT_FILE}"]
+        return SimpleNamespace(error_type=None, return_code=137, stdout="", stderr="")
+
+    async def exec_with_claim(command, **kwargs):
+        if command.startswith("readlink ") and LAUNCH_CLAIM_FILE in command:
+            return SimpleNamespace(return_code=0, stdout="launch\n", stderr="", error_type=None)
+        return await run_exec(command, **kwargs)
+
+    sandbox.launch.side_effect = killed
+    sandbox.exec.side_effect = exec_with_claim
+    sandbox.exec_processes_terminated = AsyncMock(return_value=True)
+
+
+def test_a_failed_run_whose_supervisor_left_no_receipt_is_labelled(setup, tmp_path):
+    agent, sandbox = setup
+    # OpenCode saved no assistant result before the harness was killed.
+    sandbox.events = json.dumps({"messages": json.loads(sandbox.events)["messages"][:1]})
+    supervisor_left_no_receipt(sandbox)
+    capture_observations(sandbox, tmp_path)
+    response, _, closed = run_session(agent, sandbox)
+    detail = "the process supervisor exited (137) without writing its cleanup receipt"
+    assert response.status_code == 502
+    assert response.json()["detail"].startswith(f"harness_killed: {detail}; OpenCode produced no assistant result")
+    gaps = {gap["code"]: gap["detail"] for gap in closed["agent_observations"]["gaps"]}
+    assert gaps["harness_killed"] == detail
+    # A missing receipt holds no count of ignored stop signals.
+    assert not {"agent_killed_harness", "harness_signals_ignored"} & gaps.keys()
+
+
+def test_a_completed_run_is_not_labelled_a_kill(setup, tmp_path):
+    agent, sandbox = setup
+    # The supervisor died after OpenCode saved its answer: only a run with an error is labelled.
+    supervisor_left_no_receipt(sandbox)
+    capture_observations(sandbox, tmp_path)
+    response, _, closed = run_session(agent, sandbox)
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "completed"
+    gaps = {gap["code"] for gap in closed["agent_observations"]["gaps"]}
+    assert not {"agent_killed_harness", "harness_killed"} & gaps
+
+
+@pytest.mark.parametrize("case", ["stopped", "timed_out", "activation_failed"])
+async def test_a_stopped_timed_out_or_failed_activation_is_not_labelled_a_kill(setup, tmp_path, case):
+    agent, sandbox = setup
+    # Each receipt shows a signal status and ignored stop signals, as a kill by the agent's tools would.
+    sandbox.result.update(return_code=128 + 15, foreign_signals=2, timed_out=case == "timed_out")
+    if case == "timed_out":
+        # OpenCode saved no assistant result before its time limit, so the run has an error to label.
+        sandbox.events = json.dumps({"messages": json.loads(sandbox.events)["messages"][:1]})
+    capture_observations(sandbox, tmp_path)
+    if case == "stopped":
+        sandbox.blocked = True
+
+        async def stop_requested():
+            # Close's stop request, which the supervisor serves by ending OpenCode with TERM.
+            sandbox.result["stopped"] = True
+            sandbox.exited.set()
+            await asyncio.sleep(0)
+
+        sandbox.request_stop.side_effect = stop_requested
+    elif case == "activation_failed":
+        create = sandbox.create
+
+        async def connection_lost(**kwargs):
+            # OpenCode ran and the supervisor wrote its receipt, but the provider reported the launch's exec as failed.
+            await create(**kwargs)
+            return SimpleNamespace(error_type="disconnected", return_code=None, stdout="", stderr="connection lost")
+
+        sandbox.launch.side_effect = connection_lost
+    request, session_id, task = await activate(agent, sandbox)
+    close = AgentCloseSessionRequest(**close_body(session_id))
+    if case == "stopped":
+        closed = await agent.close_agent_session(request, close)
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    elif case == "timed_out":
+        with pytest.raises(HTTPException) as raised:
+            await asyncio.wait_for(task, 10)
+        # The error text is the run's own, without a label.
+        assert raised.value.detail.startswith("OpenCode produced no assistant result")
+        closed = await agent.close_agent_session(request, close)
+    else:
+        with pytest.raises(RuntimeError, match="connection lost"):
+            await asyncio.wait_for(task, 10)
+        closed = await agent.close_agent_session(request, close)
+    gaps = {gap.code: gap.detail for gap in closed.agent_observations.gaps}
+    assert not {"agent_killed_harness", "harness_killed"} & gaps.keys()
+    assert gaps["harness_signals_ignored"] == "stop signals from inside the sandbox, ignored: supervisor 2"
 
 
 @pytest.mark.parametrize(
