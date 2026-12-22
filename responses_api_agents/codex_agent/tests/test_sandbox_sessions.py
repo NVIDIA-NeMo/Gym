@@ -67,6 +67,7 @@ from nemo_gym.sandbox import (
 from nemo_gym.trajectory import NG_AGENT_SANDBOX_OBSERVATION_KEY, SandboxObservation
 from responses_api_agents.codex_agent.app import (
     _SANDBOX_SESSION_KEY,
+    MODEL_API_KEY_ENV,
     CodexAgent,
     CodexAgentConfig,
     _model_endpoint_error,
@@ -1919,7 +1920,7 @@ def test_instructions_and_text_parts_reach_codex_without_other_provider_credenti
         config = tomllib.loads(sandbox.files[f"{sandbox.directory}/home/.codex/config.toml"])
         assert config["developer_instructions"] == "config instruction\n\nrequest instruction\n\ninput instruction"
         assert payload["prompt"] == "task"
-        assert payload["env"]["OPENAI_API_KEY"] == "gym"
+        assert payload["env"][MODEL_API_KEY_ENV] == "gym"
         assert "must-not-copy" not in json.dumps(sandbox.files)
         closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
         conversation = closed.json()["agent_observations"]["records"][0]["conversation"]
@@ -3773,13 +3774,19 @@ def test_sandbox_environment_inheritance_is_opt_in(setup, inherit) -> None:
         result = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "Fix multiply"})
         assert result.status_code == 200, result.text
         payload = json.loads(sandbox.files[f"{sandbox.directory}/input.json"])
+        config = tomllib.loads(sandbox.files[f"{sandbox.directory}/home/.codex/config.toml"])
         assert client.post("/v1/agent_sessions/close", json=close_body(session_id)).status_code == 200
     assert payload["inherit_env"] is inherit
-    # HOME and the XDG directories come from the sandbox either way; only CODEX_HOME is private.
+    # HOME and the XDG directories come from the sandbox either way; only CODEX_HOME and the provider key are
+    # private. No OPENAI_* variable is set, so a task's own OPENAI_API_KEY reaches Codex's shell commands.
     assert payload["env"] == {
         "CODEX_HOME": f"{sandbox.directory}/home/.codex",
-        "OPENAI_API_KEY": "gym",  # pragma: allowlist secret
+        MODEL_API_KEY_ENV: "gym",  # pragma: allowlist secret
     }
+    # The Gym provider reads its key from that variable and keeps the Gym model server's address.
+    assert config["model_provider"] == "gym"
+    assert config["model_providers"]["gym"]["env_key"] == MODEL_API_KEY_ENV
+    assert config["model_providers"]["gym"]["base_url"].startswith("http://model.example:9000/")
 
 
 def test_sandbox_access_env_reaches_codex(setup) -> None:
@@ -3797,7 +3804,7 @@ def test_sandbox_access_env_reaches_codex(setup) -> None:
     assert payload["env"] == {
         **env,
         "CODEX_HOME": f"{sandbox.directory}/home/.codex",
-        "OPENAI_API_KEY": "gym",  # pragma: allowlist secret
+        MODEL_API_KEY_ENV: "gym",  # pragma: allowlist secret
     }
 
 
@@ -4316,6 +4323,61 @@ async def test_failed_native_snapshot_preserves_collected_cli_events(setup):
         assert any(gap.code == "model_call_join_key_unavailable" for gap in state.observations.gaps)
     finally:
         await state.close(1)
+
+
+@pytest.mark.parametrize(
+    ("capture", "served", "oversized", "expected"),
+    [
+        (True, True, False, "resp_turn_2"),
+        (False, True, False, None),
+        (True, False, False, None),
+        (True, True, True, None),
+    ],
+    ids=["capture", "capture-off", "no-served-response", "unread-final-event"],
+)
+async def test_capture_names_the_response_by_the_root_threads_last_served_call(
+    setup, capture, served, oversized, expected
+):
+    agent, sandbox = setup
+    state = await agent._seed_agent_session_state(seed())
+    root = seed().episode_id.capture_key
+
+    def attempt(response_id, *, invocation=root, kind="turn"):
+        record = {"status": 200, "invocation_id": invocation, "request_kind": kind}
+        if served:
+            record["served_response"] = {"response_id": response_id, "status": "completed"}
+        return record
+
+    # A turn call, the compaction summary, the turn call after the summary, then a child thread's call.
+    attempts = [
+        attempt("resp_turn_1"),
+        attempt("resp_summary", kind="compaction"),
+        attempt("resp_turn_2"),
+        attempt("resp_child", invocation=f"{root}.child-thread"),
+    ]
+    if oversized:
+        # An event of the last turn's stream was too large to read, so the turn's record names no response.
+        attempts[2] = {"status": 200, "invocation_id": root, "request_kind": "turn", "served_event_oversized": True}
+    original_publish = sandbox.publish
+
+    def publish():
+        original_publish()
+        sandbox.files[f"{sandbox.directory}/model_attempts.jsonl"] = "".join(json.dumps(a) + "\n" for a in attempts)
+
+    sandbox.publish = publish
+    try:
+        with patch.object(agent, "_token_id_capture_enabled", return_value=capture):
+            response = await agent._sandbox_response(
+                state, NeMoGymResponseCreateParamsNonStreaming(input="task"), prompt="task", system=""
+            )
+    finally:
+        await state.close(1)
+    assert response.output[-1].content[0].text == "Fixed"
+    if expected is not None:
+        assert response.id == expected
+    else:
+        assert response.id.startswith("resp_")
+        assert response.id not in {"resp_turn_1", "resp_summary", "resp_turn_2", "resp_child"}
 
 
 @pytest.mark.parametrize("transport_error", ["timed out", "IncompleteRead(0 bytes read, 20 more expected)", None])

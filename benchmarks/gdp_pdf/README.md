@@ -85,4 +85,5 @@ a similar caveat about their own reimplementation not being interchangeable with
 OCR or rendering; it does not need the single-turn preparation environment.
 OpenCode can inspect pages and run Python in a sandbox. Follow the
 [OpenCode setup and evaluation recipe](../../resources_servers/gdp_pdf/README.md#gdppdf-with-opencode).
-These scores use a different protocol from the single-turn scores above.
+These scores use a different protocol from the single-turn scores above, so the run is its own catalog entry and
+taskset, `gdp_pdf/raw_pdf` (`--benchmark gdp_pdf/raw_pdf`), and its results never pool with `gdp_pdf`'s.

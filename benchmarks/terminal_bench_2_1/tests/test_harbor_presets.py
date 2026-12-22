@@ -24,12 +24,36 @@ ROOT = BENCHMARK_DIR.parents[1]
 
 @pytest.mark.parametrize(
     ("preset", "harness"),
-    [("terminus_2", "terminus_2_agent"), ("opencode", "opencode_agent")],
+    [
+        ("terminus_2", "terminus_2_agent"),
+        ("opencode", "opencode_agent"),
+        ("nooa", "nooa_agent"),
+        ("atom", "nooa_agent"),
+    ],
 )
 def test_preset_runs_the_entry_with_its_harness(preset: str, harness: str) -> None:
     benchmark = harbor_benchmark(BENCHMARK_DIR / f"{preset}.yaml")
     assert benchmark.target == "terminal_bench_2_1"
     assert (benchmark.agent.instance_name, benchmark.agent.impl_name) == (harness, harness)
+
+
+@pytest.mark.parametrize(
+    ("preset", "harness"),
+    [
+        ("terminus_2", "terminus_2_agent"),
+        ("opencode", "opencode_agent"),
+        ("openclaw", "openclaw_agent"),
+        ("nooa", "nooa_agent"),
+        ("atom", "nooa_agent"),
+    ],
+)
+def test_preset_reports_a_sandbox_oom_kill_for_the_environment_to_score(preset: str, harness: str) -> None:
+    """The harness answers a sandbox killed at its memory limit with a failed reply, which the Harbor environment
+    server scores 0 instead of retrying; without the setting the harness raises the kill and the row is retried."""
+    _, configs = GlobalConfigDictParser().load_extra_config_paths([str(BENCHMARK_DIR / f"{preset}.yaml")])
+    merged = OmegaConf.merge(*configs)
+    assert merged[harness]["responses_api_agents"][harness]["report_agent_sandbox_oom"] is True
+    assert harbor_benchmark(BENCHMARK_DIR / f"{preset}.yaml").agent.instance_name == harness
 
 
 @pytest.mark.parametrize("harness", ["terminus_2_agent", "opencode_agent"])
@@ -79,6 +103,8 @@ def test_preset_keeps_eight_repeats_over_the_entrys_default(tmp_path: Path, pres
     [
         "benchmarks/terminal_bench_2_1/terminus_2_legacy_agent.yaml",
         "benchmarks/terminal_bench_2_1/opencode_legacy_agent.yaml",
+        "benchmarks/terminal_bench_2_1/nooa_single_agent_turn.yaml",
+        "benchmarks/terminal_bench_2_1/atom_single_agent_turn.yaml",
         "benchmarks/terminal_bench_2_1/inkling_small.yaml",
         "benchmarks/nemotron_3.5_super/eval_container_config.yaml",
         "benchmarks/nemotron_3.5_super/eval_container_config_with_staged.yaml",
@@ -87,3 +113,23 @@ def test_preset_keeps_eight_repeats_over_the_entrys_default(tmp_path: Path, pres
 def test_relay_recipes_still_compose_their_own_servers(config: str) -> None:
     """These include no Harbor-backed preset, so `--benchmark`/`--config` keep composing the resources server."""
     assert harbor_benchmark(ROOT / config) is None
+
+
+@pytest.mark.parametrize(
+    ("preset", "agent_class"),
+    [("nooa", "nooa_bench.gym:BenchAgentHarness"), ("atom", "nooa_atom.gym:AtomHarness")],
+)
+def test_the_nooa_presets_differ_only_in_the_agent_class_and_its_own_settings(preset: str, agent_class: str) -> None:
+    """Both run in the sandbox the Harbor environment server lends, with the task's own time limit as the budget
+    (the agent's `timeout` is only the ceiling), and both state their live-context policy."""
+    _, configs = GlobalConfigDictParser().load_extra_config_paths([str(BENCHMARK_DIR / f"{preset}.yaml")])
+    merged = OmegaConf.merge(*configs)
+    agent = merged["nooa_agent"]["responses_api_agents"]["nooa_agent"]
+    assert agent["agent"] == agent_class and agent["execution_mode"] == "sandboxed"
+    assert OmegaConf.to_container(agent["agent_kwargs"]["render_config"]) == {
+        "live_context": {"kind": "append", "every_n_turns": 5}
+    }
+    # The longest task allows its agent 12,000 s; the ceiling must not cut a task's own limit.
+    assert agent["timeout"] >= 12000
+    assert merged.get("nooa_environment_server") is None
+    assert merged["num_repeats"] == 8

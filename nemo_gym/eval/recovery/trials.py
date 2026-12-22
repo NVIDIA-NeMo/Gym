@@ -69,6 +69,7 @@ from nemo_gym.eval.recovery.grading import (
 from nemo_gym.eval.recovery.policy import (
     _policy_evidence,
 )
+from nemo_gym.rollouts.health.checks import _is_failed
 from nemo_gym.rollouts.rollout_recovery import applied_failure_class as _applied_class
 from nemo_gym.rollouts.rollout_recovery import failure_stage as _policy_stage
 
@@ -229,7 +230,8 @@ def _observed_trial_operations(
     every failed attempt must join the same completed, result-bound grading dependency. A policy request retried
     inside one completed operation is recovered the same way (``policy_recovery`` receives its counts): each failed
     attempt is an event of that operation and of the row, and the answer is the final attempt's. So is a policy
-    request refused for length and answered after an output-budget refit in the same call (``_refitted_refusal``).
+    request refused for length and answered after an output-budget refit in the same call (``_refitted_refusal``),
+    though it is not counted in ``policy_recovery``.
     """
     classification = decision_classification(decision, classification)
     decision = _health_view(decision)
@@ -729,8 +731,7 @@ def _observed_trial_operations(
             populations[2].update(op_ids)
             populations[4].update(attempt_ids)
             recovered_events.update(refitted[1])
-            recovered_policy["policy_recovered_attempts"] += 1
-            recovered_policy["policy_recovered_operations"] += 1
+            # Not a retry in one operation: the run's counters never count a refit (``output_budget_refits`` does).
             return True
         if len(operations) != 1:
             return False
@@ -1270,10 +1271,11 @@ def _refitted_refusal(call: Any) -> tuple[str, dict[str, dict]] | None:
 
     A model server may answer a request the engine refused for length (HTTP 400) by lowering its output budget to fit
     and sending it again under the same model call (``output_budget_refit``), counting the prompt with one more
-    operation first when the refusal does not state it. The refusal is recovered only when the call records exactly
-    that: its first operation failed once with its only event, an HTTP 400 request error, every later operation
-    completed in one attempt, the call answered, and the refit lowered the budget below both the requested budget and
-    the window. Returns the refused operation's id and its event, keyed by event id.
+    operation first when the refusal does not state it and once after the answer when its token IDs lack the prompt's.
+    The refusal is recovered only when the call records exactly that: its first operation failed once with its only
+    event, an HTTP 400 request error, every later operation completed in one attempt, the call answered, and the refit
+    lowered the budget below both the requested budget and the window. Returns the refused operation's id and its
+    event, keyed by event id.
     """
     meta = call.get("response_metadata") if isinstance(call, dict) else None
     refit = meta.get("output_budget_refit") if isinstance(meta, dict) else None
@@ -1286,10 +1288,17 @@ def _refitted_refusal(call: Any) -> tuple[str, dict[str, dict]] | None:
         any(type(number) is not int for number in numbers)
         or not 0 < numbers[2] < min(numbers[:2])
         or meta.get("status_code") != 200
-        or meta.get("response_status") != "completed"
+        or not (
+            meta.get("response_status") == "completed"
+            or (
+                meta.get("dialect") == "chat"
+                and meta.get("response_status") is None
+                and meta.get("finish_reason") == "stop"
+            )
+        )
         or meta.get("error_category") is not None
         or not isinstance(operations, list)
-        or len(operations) not in (2, 3)
+        or len(operations) not in (2, 3, 4)
         or not all(isinstance(operation, dict) for operation in operations)
         or not isinstance(events, dict)
         or len(events) != 1
@@ -2025,11 +2034,12 @@ def _observed_incomplete_answer(row: Mapping[str, Any]) -> bool:
     )
 
 
-def _row_recovered_attempts(row: Mapping[str, Any]) -> list[tuple[str, dict[str, dict]]]:
+def _row_recovered_attempts(row: Mapping[str, Any], *, refits: bool = True) -> list[tuple[str, dict[str, dict]]]:
     """The row's recovered model attempts, by the completed operation that recovered them (``recovered_attempt_joins``).
 
     Each entry is an operation id and its failure events, keyed by event id, from one answered call of the row. For a
-    policy call recovered by an output-budget refit (``_refitted_refusal``), it is the refused operation and its event.
+    policy call recovered by an output-budget refit (``_refitted_refusal``), it is the refused operation and its event;
+    ``refits=False`` leaves those out.
     """
 
     def nonempty(value: Any) -> bool:
@@ -2054,7 +2064,8 @@ def _row_recovered_attempts(row: Mapping[str, Any]) -> list[tuple[str, dict[str,
                 for key, event in owned.items()
             ):
                 seen.add(op_id)
-                found.append((op_id, owned))
+                if refits:
+                    found.append((op_id, owned))
             continue
         meta = call.get("response_metadata") if isinstance(call, dict) else None
         report = meta.get("failure_report") if isinstance(meta, dict) else None
@@ -2068,8 +2079,7 @@ def _row_recovered_attempts(row: Mapping[str, Any]) -> list[tuple[str, dict[str,
             or not isinstance(operations, list)
             or type(status) is not int
             or not 200 <= status < 400
-            or meta.get("error_category")
-            or meta.get("response_status") in ("failed", "error", "cancelled")
+            or _is_failed(meta | {"has_response": call.get("has_response")})
         ):
             continue
         for operation in operations:
@@ -2195,7 +2205,8 @@ def recovered_attempt_joins(decision: RecoveryDecision, collected: CollectedEvid
     for row in (collected.results or []) if collected is not None else []:
         if _identity(row) not in scored:
             continue
-        for op_id, owned in _row_recovered_attempts(row):
+        # The run's counters never count a refit, so none stands in for a recovered attempt they count.
+        for op_id, owned in _row_recovered_attempts(row, refits=False):
             ids = {event["attempt_id"] for event in owned.values()}
             if op_id in operations_seen or events_seen & set(owned) or attempts_seen & ids:
                 continue

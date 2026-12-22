@@ -274,12 +274,19 @@ For a full BIRD dev run, see `benchmarks/birdbench/README.md`.
 
 ## Verification flow
 
-1. Extract SQL from the model output (last ` ```sql ... ``` ` code block, with
-   comments stripped and whitespace collapsed).
+1. Require exactly one complete ` ```sql ... ``` ` block in the final answer.
+   Agents may try multiple queries in reasoning, commentary and tool calls.
+   The first `final_answer` marker excludes any preceding drafts. Without a
+   marker, the verifier checks assistant output after the last tool turn.
+   For unlabelled responses with no separate reasoning item, a standalone
+   `</think>` line can end reasoning started by the chat template.
+   A second SQL opener in the final answer, even an unfinished repeat,
+   gets an unmasked `0.0` with `multiple_sql_blocks`
+   and skips execution. The verifier preserves SQL comments and newlines.
 2. Execute the predicted SQL against the per-`db_id` SQLite database.
 3. Execute the ground-truth SQL against the same database.
 4. Compare result sets via unordered set equality.
-5. Return reward `1.0` on match, `0.0` otherwise (no SQL block, a result
+5. Return reward `1.0` on match, `0.0` otherwise (missing or repeated SQL blocks, a result
    mismatch, or a predicted query that fails or times out).
 
 When the verifier itself cannot measure the answer (the database file is missing

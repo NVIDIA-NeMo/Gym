@@ -234,6 +234,29 @@ test("a finish call from a reply cut at the output limit is not run", async (t) 
   assert.equal((await b.tools[0].execute("c", { query: "x" })).content[0].text, "one:x");
 });
 
+test("the finish tool honors the smaller of the rollout and request caps", async (t) => {
+  const f = await fixture(t);
+  process.env.NEMO_GYM_PI_MCP_CONFIG = serversFile(t, { tavily: { ...f.config, terminal_tools: ["web_search"] } });
+  process.env.NEMO_GYM_PI_ROLLOUT_CAP = "128";
+  t.after(() => {
+    delete process.env.NEMO_GYM_PI_MCP_CONFIG;
+    delete process.env.NEMO_GYM_PI_ROLLOUT_CAP;
+  });
+  const handlers = {};
+  const a = { ...agent(), on: (name, handler) => { handlers[name] = handler; } };
+  extension(a);
+  await handlers.session_start();
+  for (const [payload, output] of [[{}, 128], [{ max_tokens: 256 }, 128], [{ max_completion_tokens: 64 }, 64]]) {
+    handlers.before_provider_request({ payload });
+    handlers.message_end({ message: { role: "assistant", stopReason: "toolUse", usage: { output } } });
+    await assert.rejects(a.tools[0].execute("a", { query: "x" }), /output limit/);
+  }
+  assert.equal(f.calls.filter((c) => c.body.method === "tools/call").length, 0);
+  handlers.before_provider_request({ payload: {} });
+  handlers.message_end({ message: { role: "assistant", stopReason: "toolUse", usage: { output: 127 } } });
+  assert.equal((await a.tools[0].execute("b", { query: "x" })).terminate, true);
+});
+
 test("a failed terminal tool call does not end the run", async (t) => {
   const f = await fixture(t, (body, _req, res) => {
     if (body.method !== "tools/call") return false;

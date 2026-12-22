@@ -49,10 +49,11 @@ from packaging.requirements import InvalidRequirement
 from pydantic import JsonValue, model_validator
 
 import nemo_gym
-from nemo_gym.agents.utils.sandbox_python import SandboxPythonRequirementsError, SandboxPythonRuntime
 from nemo_gym.client.server_client import SESSION_ID_KEY
 from nemo_gym.sandbox.api import AsyncSandboxSidecar
+from nemo_gym.sandbox.borrowing import BorrowedSandbox, borrow
 from nemo_gym.sandbox.providers.base import SandboxExecResult
+from nemo_gym.sandbox.python_runtime import SandboxPythonRequirementsError, SandboxPythonRuntime
 from nemo_gym.server_runtime.attempt_sandbox import ResourcesPrepareSandboxRequest, SandboxGroupSpec
 from nemo_gym.server_runtime.base_resources_server import (
     BaseResourcesServerConfig,
@@ -60,7 +61,6 @@ from nemo_gym.server_runtime.base_resources_server import (
     ResourcesSeedSessionRequest,
     SimpleResourcesServer,
 )
-from nemo_gym.server_runtime.sandbox_borrow import BorrowedSandbox, borrow
 from nemo_gym.server_runtime.tool_sidecar import (
     TOOL_SIDECAR_IMPORT_STATE_PATH,
     TOOL_STATE_IMPORTED_HEADER,
@@ -329,6 +329,11 @@ class ToolSidecarResources:
             if type(self).export_tool_state is not ToolSidecarResources.export_tool_state:
                 _guard_route(app, "/verify", self._graded_after_collecting)
             _guard_route(app, "/close_session", _forget_collected_on_close)
+
+    def run_token_routes(self) -> frozenset[str]:
+        """The routes only the run's own servers call (``SimpleServer.run_token_routes``), with the state import: only
+        the Environment Server copies a session's tool state back."""
+        return super().run_token_routes() | {TOOL_SIDECAR_IMPORT_STATE_PATH}  # type: ignore[misc]
 
     async def import_tool_sidecar_state(
         self, request: Request, body: ToolSidecarImportStateRequest

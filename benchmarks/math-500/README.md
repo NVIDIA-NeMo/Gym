@@ -19,6 +19,7 @@ gym eval prepare --benchmark math-500
 
 # Running servers
 gym env start \
+    --config nemo_gym/sandbox/providers/docker/configs/docker.yaml \
     --model-type vllm_model \
     --benchmark math-500
 
