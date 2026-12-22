@@ -1,0 +1,34 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Local overlay for a workstation with an NVIDIA GPU and the NVIDIA container runtime: every ComputeEval task
+# declares `gpus = 1` (agent and separate verifier), so the server routes all of them to the `sandbox_gpu` Docker
+# block. Pass it after `--sandbox docker`:
+#
+#   gym dataset validate compute_eval --sandbox docker --config environments/harbor/compute_eval/docker_gpu.yaml
+#
+# A harness that calls the model server from inside the sandbox also needs `default_host` set to an address the
+# container can reach, such as the docker0 bridge address (`++default_host=172.17.0.1`).
+sandbox_gpu:
+  docker:
+    create:
+      keepalive_shell: /bin/sh
+      keepalive_cmd: "while :; do sleep 2147483647; done"
+      start_timeout_s: 600
+      use_init: true
+      apply_resource_limits: true
+      publish_host: 127.0.0.1
+    exec:
+      default_timeout_s: 600
+      concurrency: 32
+    probe:
+      command: printf docker-sandbox-ready
+      expected_stdout: docker-sandbox-ready
+      timeout_s: 30
+      deadline_s: 60
+      stable_count: 1
+
+harbor_environment_server:
+  environment_servers:
+    harbor:
+      gpu_sandbox_provider: sandbox_gpu

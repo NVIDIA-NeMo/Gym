@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Pass after harbor_sandbox.yaml for a run that a later job on another node must resume (`gym eval submit` with a
+# resumable chain). The sandbox network rule then points straight at the policy model server's host. Gym's resume
+# check reads a direct reference to a server's host as "where it runs", so the node's address stays out of the
+# saved run identity. harbor_sandbox.yaml's own lookup resolves to the address, and the resume is refused.
+#
+# The reference sits in the rule itself: Gym reads top-level values before it gives the servers their hosts.
+# It names one model server type, `vllm_model`. For another type, copy this rule with that type's name.
+harbor_environment_server:
+  environment_servers:
+    harbor:
+      sandbox_provider_options:
+        network_policy:
+          egress:
+            - {action: allow, target: "${policy_model.responses_api_models.vllm_model.host}"}
