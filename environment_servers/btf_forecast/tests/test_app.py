@@ -7,15 +7,17 @@ from typing import Any
 
 import orjson
 import pytest
+from aiohttp import ClientConnectionError
 from omegaconf import OmegaConf
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from environment_servers.btf_forecast.app import (
-    INJECTED_MESSAGES_METADATA_KEY,
+    CUT_OFF_CALL,
     TURNS_METADATA_KEY,
     BtfForecastEnvironmentServer,
     BtfForecastEnvironmentServerConfig,
 )
+from nemo_gym.agents import AGENT_ACTIVATION_HEADER, AGENT_EPISODE_STEP_LIMIT_HEADER
 from nemo_gym.client import ServerClient
 from nemo_gym.config import BaseServerConfig
 from tests.helpers.single_agent_turn import _request
@@ -23,6 +25,7 @@ from tests.helpers.single_agent_turn import _request
 
 NUDGE = "Use one of the tools: search, read_page, or submit_forecast."
 LAST_TURN = "This is your last turn. Call submit_forecast now."
+END_RESEARCH = "/episode/end_research"
 USAGE = {
     "input_tokens": 10,
     "output_tokens": 4,
@@ -30,6 +33,7 @@ USAGE = {
     "input_tokens_details": {"cached_tokens": 0},
     "output_tokens_details": {"reasoning_tokens": 1},
 }
+SESSION_LOST_BODY = {"detail": {"failure_kind": "session_lost", "message": "btf3_open has no session"}}
 
 
 class _Cookie:
@@ -39,10 +43,11 @@ class _Cookie:
 
 class _Response:
     ok = True
-    status = 200
 
-    def __init__(self, body: dict, cookies: dict[str, str] | None = None) -> None:
+    def __init__(self, body: dict, cookies: dict[str, str] | None = None, status: int = 200) -> None:
         self.body = orjson.dumps(body)
+        self.status = status
+        self.ok = status < 400
         self.headers: dict[str, str] = {}
         self.cookies = {name: _Cookie(value) for name, value in (cookies or {}).items()}
 
@@ -50,7 +55,7 @@ class _Response:
         return self.body
 
 
-def _reply(output: list[dict[str, Any]]) -> dict[str, Any]:
+def _reply(output: list[dict[str, Any]], **fields: Any) -> dict[str, Any]:
     return {
         "id": "response",
         "created_at": 0,
@@ -62,20 +67,25 @@ def _reply(output: list[dict[str, Any]]) -> dict[str, Any]:
         "usage": USAGE,
         "status": "completed",
         "output": output,
+        **fields,
+    }
+
+
+def _call(step: int, name: str, arguments: str) -> dict[str, Any]:
+    return {
+        "type": "function_call",
+        "id": f"fc{step}",
+        "call_id": f"call{step}",
+        "name": name,
+        "arguments": arguments,
+        "status": "completed",
     }
 
 
 def _search(step: int) -> dict[str, Any]:
     return _reply(
         [
-            {
-                "type": "function_call",
-                "id": f"fc{step}",
-                "call_id": f"call{step}",
-                "name": "search",
-                "arguments": '{"query": "q"}',
-                "status": "completed",
-            },
+            _call(step, "search", '{"query": "q"}'),
             {"type": "function_call_output", "call_id": f"call{step}", "output": "[]"},
         ]
     )
@@ -84,14 +94,7 @@ def _search(step: int) -> dict[str, Any]:
 def _submit(step: int) -> dict[str, Any]:
     return _reply(
         [
-            {
-                "type": "function_call",
-                "id": f"fc{step}",
-                "call_id": f"call{step}",
-                "name": "submit_forecast",
-                "arguments": '{"probability": 0.4, "rationale": "r"}',
-                "status": "completed",
-            },
+            _call(step, "submit_forecast", '{"probability": 0.4, "rationale": "r"}'),
             {"type": "function_call_output", "call_id": f"call{step}", "output": "forecast recorded"},
         ]
     )
@@ -111,8 +114,17 @@ def _prose(step: int) -> dict[str, Any]:
     )
 
 
+def _cut_off(step: int, arguments: str) -> dict[str, Any]:
+    """A reply the model server cut off: its tool call was never run, so it has no output."""
+    return _reply(
+        [_call(step, "search", arguments)], status="incomplete", incomplete_details={"reason": "max_output_tokens"}
+    )
+
+
 class _Client(ServerClient):
-    """The agent replies with ``steps`` in order; the task has ended once a reply holds an accepted forecast."""
+    """The agent replies with ``steps`` in order; the task has ended once a reply holds an accepted forecast. The task
+    state read after activation ``task_state_fails_at`` loses its connection, and ``/episode/end_research`` answers
+    ``end_research_reply``."""
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -120,6 +132,8 @@ class _Client(ServerClient):
     steps: list[dict]
     activations: int = 0
     ended: bool = False
+    task_state_fails_at: int | None = None
+    end_research_reply: Any = None
 
     async def post(self, server_name: str, url_path: str, **kwargs) -> _Response:
         body = kwargs.get("json")
@@ -135,8 +149,8 @@ class _Client(ServerClient):
             self.activations += 1
             self.ended |= any(item.get("output") == "forecast recorded" for item in reply["output"])
             return _Response(reply)
-        if url_path == "/end_research":
-            return _Response({"research_ended": True})
+        if url_path == END_RESEARCH:
+            return self.end_research_reply or _Response({"research_ended": True})
         if url_path == "/v1/agent_sessions/close":
             return _Response({"agent_session_id": body["agent_session_id"]})
         if url_path == "/verify":
@@ -148,13 +162,18 @@ class _Client(ServerClient):
     async def get(self, server_name: str, url_path: str, **kwargs) -> _Response:
         self.calls.append(("GET", url_path, kwargs))
         assert url_path == "/task_state"
+        if self.task_state_fails_at is not None and self.activations >= self.task_state_fails_at:
+            raise ClientConnectionError("resources connection dropped")
         return _Response({"task_ended": self.ended})
 
     def _resolve_base_url(self, server_name: str) -> str:
         return f"http://{server_name}:8000"
 
+    def activation_calls(self) -> list[dict]:
+        return [kwargs for _, path, kwargs in self.calls if path.endswith("/v1/responses")]
+
     def inputs(self) -> list[list[dict]]:
-        return [kwargs["json"]["input"] for _, path, kwargs in self.calls if path.endswith("/v1/responses")]
+        return [call["json"]["input"] for call in self.activation_calls()]
 
     def paths(self) -> list[str]:
         return [f"{method} {path.rsplit('/v1/', 1)[-1] if '/v1/' in path else path}" for method, path, _ in self.calls]
@@ -184,11 +203,24 @@ def _config(**overrides: Any) -> BtfForecastEnvironmentServerConfig:
 
 
 def _server(
-    steps: list[dict], *, token_capture: dict | None = None, **config: Any
+    steps: list[dict],
+    *,
+    token_capture: dict | None = None,
+    agent: dict | None = None,
+    policy: dict | None = None,
+    **config: Any,
 ) -> tuple[BtfForecastEnvironmentServer, _Client]:
+    agent_config = {
+        "host": "agent",
+        "port": 8001,
+        "entrypoint": "app.py",
+        "model_server": {"type": "responses_api_models", "name": "policy"},
+        **(agent or {}),
+    }
     global_config = {
         "resources": {"resources_servers": {"btf3_open": {"host": "resources", "port": 8000}}},
-        "agent": {"responses_api_agents": {"simple_agent": {"host": "agent", "port": 8001, "entrypoint": "app.py"}}},
+        "agent": {"responses_api_agents": {"simple_agent": agent_config}},
+        "policy": {"responses_api_models": {"vllm_model": {"host": "policy", "port": 8003, **(policy or {})}}},
     }
     if token_capture is not None:
         global_config["token_id_capture"] = token_capture
@@ -216,16 +248,28 @@ async def test_a_turn_without_a_tool_call_is_nudged_and_the_episode_goes_on() ->
     assert client.inputs()[2][-1]["content"] == NUDGE
     response = client.verified_response()
     assert response["metadata"][TURNS_METADATA_KEY] == "3"
-    assert json.loads(response["metadata"][INJECTED_MESSAGES_METADATA_KEY]) == [
-        {"after_output_items": 3, "content": NUDGE}
+    # The output is the conversation after the row's input, the nudge included where the model saw it.
+    assert [(item["type"], item.get("role")) for item in response["output"]] == [
+        ("function_call", None),
+        ("function_call_output", None),
+        ("message", "assistant"),
+        ("message", "user"),
+        ("function_call", None),
+        ("function_call_output", None),
     ]
-    # The nudge is not one of the agent's outputs.
-    assert [item["type"] for item in response["output"]] == [
-        "function_call",
-        "function_call_output",
-        "message",
-        "function_call",
-        "function_call_output",
+    assert response["output"][3]["content"] == NUDGE
+    # Summed over the turns, as the agent's own loop sums its model calls.
+    assert (response["usage"]["input_tokens"], response["usage"]["output_tokens"]) == (30, 12)
+
+
+async def test_each_turn_is_one_activation_whose_step_limit_the_agent_never_reaches() -> None:
+    server, client = _server([_search(1), _submit(2)])
+
+    await server.run_request(_request())
+
+    # One past the 5 turns allowed, so the agent records no turn limit of its own: this server records it.
+    assert [call["headers"] for call in client.activation_calls()] == [
+        {AGENT_ACTIVATION_HEADER: str(turn), AGENT_EPISODE_STEP_LIMIT_HEADER: "6"} for turn in (1, 2)
     ]
 
 
@@ -235,7 +279,7 @@ async def test_the_episode_ends_at_the_first_accepted_forecast() -> None:
     await server.run_request(_request())
 
     assert client.activations == 2
-    assert "POST /end_research" not in client.paths()
+    assert f"POST {END_RESEARCH}" not in client.paths()
     assert "ng_termination_reason" not in client.verified_response()["metadata"]
 
 
@@ -248,11 +292,19 @@ async def test_the_last_turn_ends_research_and_leaves_final_attempts() -> None:
     paths = client.paths()
     # Research ends, and the model is told to submit, before the third (last) turn, not before.
     third = [i for i, path in enumerate(paths) if path == "POST responses"][2]
-    assert paths[third - 1] == "POST /end_research"
-    assert paths.count("POST /end_research") == 1
+    assert paths[third - 1] == f"POST {END_RESEARCH}"
+    assert paths.count(f"POST {END_RESEARCH}") == 1
     assert _user_messages(client.inputs()[1]) == ["task"]
     assert _user_messages(client.inputs()[2]) == ["task", LAST_TURN]
     assert "ng_termination_reason" not in client.verified_response()["metadata"]
+
+
+async def test_a_prose_turn_just_before_the_last_is_nudged_then_told_it_is_the_last() -> None:
+    server, client = _server([_search(1), _prose(2), _submit(3)])
+
+    await server.run_request(_request())
+
+    assert _user_messages(client.inputs()[2]) == ["task", NUDGE, LAST_TURN]
 
 
 async def test_a_turn_without_a_tool_call_on_the_final_turns_is_told_again_to_submit() -> None:
@@ -274,6 +326,49 @@ async def test_no_forecast_within_the_turns_is_recorded_as_the_limit() -> None:
     assert response["metadata"][TURNS_METADATA_KEY] == "5"
 
 
+async def test_a_cut_off_reply_s_tool_call_gets_an_output_before_the_next_turn() -> None:
+    server, client = _server(
+        [_cut_off(1, '{"query": "wid'), _cut_off(2, '{"query": "widget"}'), _submit(3)],
+        max_turns=5,
+        max_episode_steps=7,
+    )
+
+    await server.run_request(_request())
+
+    assert client.activations == 3
+    answers = [item for item in client.inputs()[2] if item.get("type") == "function_call_output"]
+    assert [item["call_id"] for item in answers] == ["call1", "call2"]
+    # Cut-off arguments get upstream's message for arguments that are not JSON; whole ones say the call never ran.
+    assert json.loads(answers[0]["output"])["error"].startswith("arguments are not valid JSON:")
+    assert json.loads(answers[1]["output"]) == {"error": CUT_OFF_CALL}
+
+
+async def test_a_failed_task_state_read_after_the_last_turn_does_not_fail_the_episode() -> None:
+    server, client = _server([_search(n) for n in range(1, 6)])
+    client.task_state_fails_at = 5
+
+    await server.run_request(_request())
+
+    assert client.activations == 5
+    assert client.verified_response()["metadata"]["ng_termination_reason"] == "max_episode_steps"
+
+
+async def test_a_session_lost_at_end_research_leaves_the_episode_to_verification() -> None:
+    server, client = _server([_search(n) for n in range(1, 6)])
+    client.end_research_reply = _Response(SESSION_LOST_BODY, status=404)
+
+    await server.run_request(_request())
+
+    # The episode goes on; its next tool calls are answered 404 by the Resources Server, which masks it at /verify.
+    assert client.activations == 5
+    assert "POST /verify" in client.paths()
+
+
+def test_an_interrupted_episode_starts_over() -> None:
+    server, _ = _server([])
+    assert server.checkpoint_mode_in_effect() == "restart_only"
+
+
 def test_the_step_limit_must_be_the_turns_plus_the_final_attempts() -> None:
     with pytest.raises(ValidationError, match="max_turns \\+ final_attempts"):
         _config(max_episode_steps=30)
@@ -281,6 +376,18 @@ def test_the_step_limit_must_be_the_turns_plus_the_final_attempts() -> None:
         _config(end_on_task_state=False)
 
 
-def test_the_server_refuses_to_start_under_token_capture() -> None:
+@pytest.mark.parametrize(
+    "setting",
+    [
+        {"token_capture": {"enabled": True, "all_agents": True, "dir": "/tmp/btf-capture"}},
+        {"token_capture": {"enabled": True, "dir": "/tmp/btf-capture"}, "agent": {"token_id_capture": True}},
+        {"policy": {"return_token_id_information": True}},
+    ],
+)
+def test_the_server_refuses_to_start_when_the_run_would_record_tokens_for_training(setting: dict) -> None:
     with pytest.raises(ValueError, match="evaluation-only"):
-        _server([], token_capture={"enabled": True, "all_agents": True})
+        _server([], **setting)
+
+
+def test_the_server_starts_when_nothing_records_tokens() -> None:
+    _server([], token_capture={"enabled": False, "all_agents": True}, policy={"return_token_id_information": False})

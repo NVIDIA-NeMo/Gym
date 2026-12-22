@@ -11,8 +11,9 @@ import pytest
 from futuresearch_btf import Release, schemas
 
 from benchmarks.btf3_open import prepare
+from nemo_gym import PARENT_DIR
 
-from .made_up_release import QUESTION_ID
+from .made_up_release import MADE_UP_CANARY, QUESTION_ID
 
 
 @pytest.fixture
@@ -44,8 +45,13 @@ def test_rows_carry_upstreams_prompt_and_tools_and_no_answer(release: Path, made
         "resolution": 1.0,
         "present_date": "2030-05-01 00:00:00",
         "closed_book": closed_book,
+        "release_index": 0,
         "release_questions": 2,
+        "questions_revision": prepare.QUESTIONS_REVISION,
+        "corpus_revision": None if closed_book else prepare.CORPUS_REVISION,
+        "canary": MADE_UP_CANARY,
     }
+    assert [row["verifier_metadata"]["release_index"] for row in rows] == [0, 1]
     # The resolution's explanation never reaches the model.
     assert "Made up." not in json.dumps(row["responses_create_params"])
 
@@ -55,25 +61,23 @@ def test_a_release_that_does_not_match_the_pin_is_refused(release: Path) -> None
         prepare.rows(release, closed_book=True)
 
 
-def test_a_corpus_that_still_holds_a_removed_page_is_refused(release: Path, tmp_path: Path) -> None:
-    corpus = tmp_path / "corpus"
-    corpus.mkdir()
-    (corpus / "pages.parquet").write_bytes((release / "corpus" / "pages.parquet").read_bytes())
-
-    pd.DataFrame({"doc_id": ["99999999-dddd-4ddd-8ddd-999999999999"]}).to_csv(corpus / "removals.csv", index=False)
-    prepare.check_removals(corpus)
-
-    pd.DataFrame({"doc_id": ["11111111-aaaa-4aaa-8aaa-111111111111"]}).to_csv(corpus / "removals.csv", index=False)
+def test_a_corpus_that_still_holds_a_removed_page_is_refused(release: Path) -> None:
+    pages = release / "corpus" / "pages.parquet"
+    prepare.check_removals(pages, pd.DataFrame(columns=["doc_id", "revision", "date", "category"]))
+    prepare.check_removals(pages, pd.DataFrame({"doc_id": ["99999999-dddd-4ddd-8ddd-999999999999"]}))
     with pytest.raises(ValueError, match="still holds 1 removed page"):
-        prepare.check_removals(corpus)
-
-    pd.DataFrame({"url": ["https://example.gov/x"]}).to_csv(corpus / "removals.csv", index=False)
+        prepare.check_removals(pages, pd.DataFrame({"doc_id": ["11111111-aaaa-4aaa-8aaa-111111111111"]}))
     with pytest.raises(ValueError, match="no doc_id column"):
-        prepare.check_removals(corpus)
+        prepare.check_removals(pages, pd.DataFrame({"url": ["https://example.gov/x"]}))
 
 
-def test_the_release_folder_can_be_shared(monkeypatch, tmp_path: Path) -> None:
-    monkeypatch.delenv(prepare.RELEASE_DIR_ENV, raising=False)
-    assert prepare.release_dir() == prepare.DATA_DIR / "release"
-    monkeypatch.setenv(prepare.RELEASE_DIR_ENV, str(tmp_path))
-    assert prepare.release_dir() == tmp_path
+def test_a_release_without_its_canary_is_refused(tmp_path: Path) -> None:
+    (tmp_path / "README.md").write_text("# No canary here\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="no canary line"):
+        prepare.canary(tmp_path)
+
+
+def test_the_release_folder_is_under_the_repository_root_unless_absolute(tmp_path: Path) -> None:
+    # The Resources Server resolves release_dir the same way, so one config value moves both.
+    assert prepare.resolve_release_dir(prepare.RELEASE_DIR) == PARENT_DIR / "benchmarks/btf3_open/data/release"
+    assert prepare.resolve_release_dir(str(tmp_path)) == tmp_path

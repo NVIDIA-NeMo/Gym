@@ -4,11 +4,12 @@
 
 The tools are upstream's own: each call runs through `futuresearch_btf.Release.call_tool` for the episode's question,
 so `search` and `read_page` see only the pages captured in that question's window, and the model gets exactly the text
-the reference agent would show it. A row in the closed-book entry is offered `submit_forecast` alone.
+the reference agent would show it. A row in the closed-book entry is offered `submit_forecast` alone, and a call of
+any other tool name gets upstream's "unknown tool" refusal.
 
 The episode is run by the `btf_forecast` Environment Server, which follows the reference agent's turn rule. Before the
-last turn it posts `/end_research`, after which the research tools answer with the reference agent's refusal. Once a
-forecast is accepted, `GET /task_state` reports that the task has ended.
+last turn it posts `/episode/end_research`, after which the research tools answer with the reference agent's refusal.
+Once a forecast is accepted, `GET /task_state` reports that the task has ended.
 
 Evaluation only: BTF-3 open's licence forbids using its questions, resolutions or run files to train a model.
 """
@@ -18,7 +19,7 @@ import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 from fastapi import Body, FastAPI, Request, Response
 from futuresearch_btf import Release
@@ -27,15 +28,17 @@ from pydantic import BaseModel, ConfigDict, PrivateAttr
 
 from nemo_gym import PARENT_DIR
 from nemo_gym.client import SESSION_ID_KEY
-from nemo_gym.config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME
-from nemo_gym.core import ENVIRONMENT_SERVER_FAILED
+from nemo_gym.config import ROLLOUT_INDEX_KEY_NAME
+from nemo_gym.core import ENVIRONMENT_SERVER_FAILED, SESSION_LOST
 from nemo_gym.server_runtime import (
     RESOURCES_TASK_STATE_PATH,
+    TOOL_CALL_ID_HEADER,
     TOOL_ERROR_HEADER,
     BaseResourcesServerConfig,
     BaseSeedSessionRequest,
     BaseVerifyRequest,
     BaseVerifyResponse,
+    ResourcesSeedRejectedError,
     ResourcesSessionLostError,
     ResourcesTaskState,
     ReverifyMode,
@@ -46,11 +49,13 @@ from nemo_gym.server_runtime import (
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from nemo_gym.verification import VerifierFixture
 from resources_servers.btf3_open.scoring import (
-    average_repeats,
+    ACCEPTED_FORECAST,
+    RolloutRecord,
     brier,
     count_calls,
     first_accepted_forecast,
     summarize,
+    tool_calls,
 )
 
 
@@ -58,19 +63,33 @@ LOGGER = logging.getLogger(__name__)
 
 TOOLSET = 3
 RESEARCH_TOOLS = ("search", "read_page")
-END_RESEARCH_PATH = "/end_research"
+# Two path segments, so no tool name a model calls can reach it: only the Environment Server posts here.
+END_RESEARCH_PATH = "/episode/end_research"
 FORECAST_ALREADY_RECORDED = "A forecast has already been recorded for this question."
 # The response metadata key under which the btf_forecast Environment Server records the episode's model turns.
 TURNS_METADATA_KEY = "btf_turns"
+# Tool outputs refused before the call reached the tools, which the reference agent does not count as searches or
+# reads: its own refusals, and arguments that are not JSON (simple_agent's message, or btf_forecast's for a call a
+# cut-off reply made, which repeats upstream's).
+REFUSED_BEFORE_TOOLS = (
+    json.dumps({"error": OUT_OF_BUDGET}),
+    json.dumps({"error": FORECAST_ALREADY_RECORDED}),
+)
+REFUSED_ARGUMENT_PREFIXES = ('{"error": "Invalid tool call arguments', '{"error": "arguments are not valid JSON')
+# Tool outputs that say the server could not serve the call, so the episode is masked rather than scored.
+SERVER_FAULT_KINDS = (ENVIRONMENT_SERVER_FAILED, SESSION_LOST)
+# Where `hf download` records the commit each file came from (the first line of the file).
+QUESTIONS_REVISION_FILE = Path(".cache/huggingface/download/questions.parquet.metadata")
+CORPUS_REVISION_FILE = Path("corpus/.cache/huggingface/download/pages.parquet.metadata")
 
 KEY_METRICS = (
     "brier",
     "brier/ci95_low",
     "brier/ci95_high",
-    "brier/failed_as_0.25",
-    "scored",
-    "failed",
-    "missing",
+    "brier/no_forecast_as_0.25",
+    "forecast/accepted_total",
+    "forecast/none_total",
+    "forecast/missing_total",
     "searches_per_question",
     "reads_per_question",
     "turns_per_question",
@@ -80,20 +99,31 @@ KEY_METRICS = (
 class Btf3OpenResourcesServerConfig(BaseResourcesServerConfig):
     REVERIFY_MODE: ClassVar[ReverifyMode] = ReverifyMode.STATELESS
 
-    # The downloaded release: questions.parquet, and for research also corpus/ with its built index. Unset, every tool
-    # call is refused as an infrastructure failure, which masks the row (verifier fixtures need no release).
+    # The downloaded release, relative to the repository root unless absolute: questions.parquet, and for research also
+    # corpus/ with its built index. Unset, every tool call is an infrastructure failure, which masks the row (verifier
+    # fixtures need no release).
     release_dir: str | None = None
     # Open the corpus index at startup. Preparation builds it; a missing index is built here, which takes minutes.
     research: bool = False
 
 
 class Btf3OpenMetadata(BaseModel):
+    """What a prepared row tells the server about its question. The model never sees it."""
+
     question_id: str
     resolution: float
     present_date: str
     closed_book: bool
+    # The question's position in the release, the order upstream's bootstrap resamples in.
+    release_index: int
     # Questions in the release, so the metrics can count the ones missing from a run.
     release_questions: int
+    # The dataset revisions the row was prepared from. A seed whose release on disk holds another revision is refused.
+    questions_revision: str | None = None
+    corpus_revision: str | None = None
+    # The release's canary line, which its licence asks every shared copy to keep. Read from the release, never stored
+    # in this repository.
+    canary: str | None = None
 
 
 class Btf3OpenSeedRequest(BaseSeedSessionRequest):
@@ -109,9 +139,13 @@ class Btf3OpenVerifyRequest(BaseVerifyRequest):
 
 
 class Btf3OpenVerifyResponse(BaseVerifyResponse):
+    """The verify response, with the question's forecast and the research the episode did."""
+
     model_config = ConfigDict(extra="allow")
 
-    status: str
+    # accepted: the tool accepted a forecast, which is scored. none: the model gave no accepted forecast (reward 0,
+    # unmasked). masked: the server could not serve a tool call, so the episode is not scored.
+    forecast_status: Literal["accepted", "none", "masked"]
     probability: float | None
     brier: float | None
     searches: int
@@ -119,84 +153,88 @@ class Btf3OpenVerifyResponse(BaseVerifyResponse):
     turns: int | None
 
 
-def tool_faults(output: list[Any]) -> list[str]:
-    """The errors of tool calls the server could not serve (a corpus or index fault), as their outputs report them."""
+def _ran(text: str | None) -> bool:
+    """Whether a tool call reached the tools, as the reference agent counts searches and reads."""
+    return text is not None and text not in REFUSED_BEFORE_TOOLS and not text.startswith(REFUSED_ARGUMENT_PREFIXES)
+
+
+def tool_faults(output: list[Any]) -> list[tuple[str, str]]:
+    """The tool calls the server could not serve, as their outputs report them: a corpus or index fault
+    (`environment_server_failed` in the output), or a session the server no longer holds (its 404 body)."""
     faults = []
-    for item in output:
-        if getattr(item, "type", None) != "function_call_output" or not isinstance(item.output, str):
-            continue
+    for _, text in tool_calls(output):
         try:
-            payload = json.loads(item.output)
+            payload = json.loads(text) if text else None
         except json.JSONDecodeError:
             continue
-        if isinstance(payload, dict) and payload.get("failure_kind") == ENVIRONMENT_SERVER_FAILED:
-            faults.append(str(payload.get("error")))
+        if not isinstance(payload, dict):
+            continue
+        detail = payload.get("detail") if isinstance(payload.get("detail"), dict) else {}
+        kind = payload.get("failure_kind") or detail.get("failure_kind")
+        if kind in SERVER_FAULT_KINDS:
+            faults.append((kind, str(payload.get("error") or detail.get("message"))))
     return faults
 
 
 def score_response(body: Btf3OpenVerifyRequest) -> dict[str, Any]:
     """Score the episode's first accepted forecast. An episode without one is the model's failure: reward 0, unmasked."""
     output = body.response.output
+    metadata = body.verifier_metadata
     probability = first_accepted_forecast(output)
-    score = None if probability is None else brier(probability, body.verifier_metadata.resolution)
+    score = None if probability is None else brier(probability, metadata.resolution)
     turns = (body.response.metadata or {}).get(TURNS_METADATA_KEY)
+    research = not metadata.closed_book
     return {
         "reward": 0.0 if score is None else 1.0 - score,
-        "status": "failed" if score is None else "scored",
+        "forecast_status": "none" if score is None else "accepted",
         "probability": probability,
         "brier": score,
-        "searches": count_calls(output, "search"),
-        "reads": count_calls(output, "read_page"),
+        "searches": count_calls(output, "search", ran=_ran) if research else 0,
+        "reads": count_calls(output, "read_page", ran=_ran) if research else 0,
         "turns": int(turns) if turns is not None else None,
     }
 
 
 def run_metrics(rollouts: list[dict[str, Any]]) -> dict[str, Any]:
-    """Upstream's scorer summary, with each question's repeats averaged and each repeat's own mean."""
+    """Upstream's scorer summary over a run's verified rollouts (see `scoring.summarize`)."""
     if not rollouts:
         return {}
-    expected = rollouts[0]["verifier_metadata"]["release_questions"]
-    # In the release's order (the rows' task index), as upstream's scorer resamples them: the bootstrap's draws
-    # depend on the order, and a resumed run collects rollouts out of it.
-    rollouts = sorted(rollouts, key=lambda rollout: rollout.get(TASK_INDEX_KEY_NAME, 0))
     records = [
-        {
-            "question_id": rollout["verifier_metadata"]["question_id"],
-            "brier": rollout.get("brier"),
-            "searches": rollout.get("searches", 0),
-            "reads": rollout.get("reads", 0),
-            "repeat": rollout.get(ROLLOUT_INDEX_KEY_NAME, 0),
-        }
+        RolloutRecord(
+            question_id=rollout["verifier_metadata"]["question_id"],
+            release_index=rollout["verifier_metadata"]["release_index"],
+            repeat=rollout.get(ROLLOUT_INDEX_KEY_NAME, 0),
+            brier=rollout.get("brier"),
+            searches=rollout.get("searches", 0),
+            reads=rollout.get("reads", 0),
+            turns=rollout.get("turns"),
+        )
         for rollout in rollouts
     ]
-    metrics = summarize(average_repeats(records), expected_questions=expected)
-    turns = [rollout["turns"] for rollout in rollouts if rollout.get("turns") is not None]
-    if turns:
-        metrics["turns_per_question"] = sum(turns) / len(turns)
-    repeats = sorted({record["repeat"] for record in records})
-    if len(repeats) > 1:
-        for repeat in repeats:
-            one_pass = [record for record in records if record["repeat"] == repeat]
-            metrics[f"brier/repeat_{repeat}"] = summarize(one_pass, expected_questions=expected)["brier"]
-    return metrics
+    return summarize(records, release_questions=rollouts[0]["verifier_metadata"]["release_questions"])
+
+
+def _masked(body: Btf3OpenVerifyRequest, failure: dict[str, Any]) -> "Btf3OpenVerifyResponse":
+    return Btf3OpenVerifyResponse(
+        **(body.model_dump() | failure),
+        forecast_status="masked",
+        probability=None,
+        brier=None,
+        searches=0,
+        reads=0,
+        turns=None,
+    )
 
 
 class Btf3OpenVerifier:
     async def verify(self, body: Btf3OpenVerifyRequest) -> Btf3OpenVerifyResponse:
-        """Score the reply, or mask it when a tool call in it could not be served."""
+        """Score the reply, or mask it when the server could not serve a tool call in it."""
         faults = tool_faults(body.response.output)
         if faults:
-            failure = lost_session_verification(
-                f"{len(faults)} tool call(s) could not be served: {faults[0]}", failure_kind=ENVIRONMENT_SERVER_FAILED
-            )
-            return Btf3OpenVerifyResponse(
-                **(body.model_dump() | failure),
-                status="masked",
-                probability=None,
-                brier=None,
-                searches=0,
-                reads=0,
-                turns=None,
+            kind, reason = faults[0]
+            return _masked(
+                body,
+                dict(lost_session_verification(f"{len(faults)} tool call(s) not served: {reason}", failure_kind=kind)),
             )
         return observe_programmatic_grading(
             lambda: Btf3OpenVerifyResponse(**body.model_dump(), **score_response(body))
@@ -209,6 +247,9 @@ class _QuestionSession:
     closed_book: bool
     research_ended: bool = False
     forecast_accepted: bool = False
+    # The tool call that the forecast was accepted for, so a resend of that call after a dropped connection gets the
+    # same answer.
+    accepted_call_id: str | None = None
 
 
 def _tool_reply(text: str, *, is_error: bool) -> Response:
@@ -218,24 +259,32 @@ def _tool_reply(text: str, *, is_error: bool) -> Response:
     )
 
 
+def _first_line(path: Path) -> str | None:
+    return path.read_text().splitlines()[0].strip() if path.exists() else None
+
+
 class Btf3OpenResourcesServer(Btf3OpenVerifier, SimpleResourcesServer):
     config: Btf3OpenResourcesServerConfig
     seed_request_model: ClassVar[type[BaseSeedSessionRequest]] = Btf3OpenSeedRequest
-    # Keyed by the session cookie's SESSION_ID_KEY, which a typed seed binds to its resources_session_id.
+    # Keyed by the session cookie's SESSION_ID_KEY, which an episode seed binds to its resources_session_id.
     _sessions: dict[str, _QuestionSession] = PrivateAttr(default_factory=dict)
     _release: Release | None = PrivateAttr(default=None)
+    _revisions: dict[str, str | None] = PrivateAttr(default_factory=dict)
 
     def model_post_init(self, context: Any) -> None:
         super().model_post_init(context)
         if self.config.release_dir is None:
             return
-        # A relative path is under the repository root, as the benchmark config writes it.
         release_dir = PARENT_DIR / self.config.release_dir
         if not (release_dir / "questions.parquet").exists():
             raise ValueError(
                 f"{release_dir} has no questions.parquet: run `gym eval prepare --benchmark btf3_open` "
                 "(or btf3_open/closed_book) first"
             )
+        self._revisions = {
+            "questions": _first_line(release_dir / QUESTIONS_REVISION_FILE),
+            "corpus": _first_line(release_dir / CORPUS_REVISION_FILE),
+        }
         self._release = Release(release_dir)
         if self.config.research:
             LOGGER.info(
@@ -250,10 +299,11 @@ class Btf3OpenResourcesServer(Btf3OpenVerifier, SimpleResourcesServer):
         app.post("/submit_forecast")(self.submit_forecast)
         app.post(END_RESEARCH_PATH)(self.end_research)
         app.get(RESOURCES_TASK_STATE_PATH)(self.task_state)
+        # Registered last, so every route above wins: a call of any other tool name gets upstream's refusal.
+        app.post("/{tool_name}")(self.other_tool)
         return app
 
     def run_token_routes(self) -> frozenset[str]:
-        # Only the Environment Server ends the research phase; the model's tool calls cannot reach it.
         return super().run_token_routes() | {END_RESEARCH_PATH}
 
     def has_session_state(self, session_id: str) -> bool:
@@ -261,6 +311,13 @@ class Btf3OpenResourcesServer(Btf3OpenVerifier, SimpleResourcesServer):
 
     async def initialize_session_state(self, session_id: str, body: BaseSeedSessionRequest) -> None:
         metadata = Btf3OpenSeedRequest.model_validate(body.model_dump()).verifier_metadata
+        for dataset, prepared in (("questions", metadata.questions_revision), ("corpus", metadata.corpus_revision)):
+            on_disk = self._revisions.get(dataset)
+            if prepared and on_disk and prepared != on_disk:
+                raise ResourcesSeedRejectedError(
+                    f"The row was prepared from {dataset} revision {prepared}, but the release holds {on_disk}: "
+                    "prepare the benchmark again"
+                )
         self._sessions[session_id] = _QuestionSession(
             question_id=metadata.question_id, closed_book=metadata.closed_book
         )
@@ -277,7 +334,11 @@ class Btf3OpenResourcesServer(Btf3OpenVerifier, SimpleResourcesServer):
 
     async def _call(self, request: Request, name: str, body: Any) -> Response:
         session = self._session(request)
+        call_id = request.headers.get(TOOL_CALL_ID_HEADER)
         if session.forecast_accepted:
+            if name == "submit_forecast" and call_id is not None and call_id == session.accepted_call_id:
+                # A resend of the accepted call, after its answer was lost in transit.
+                return _tool_reply(ACCEPTED_FORECAST, is_error=False)
             return _tool_reply(json.dumps({"error": FORECAST_ALREADY_RECORDED}), is_error=True)
         if session.research_ended and name in RESEARCH_TOOLS and not session.closed_book:
             # The reference agent's refusal on its last turns, before the call reaches the tools.
@@ -302,6 +363,7 @@ class Btf3OpenResourcesServer(Btf3OpenVerifier, SimpleResourcesServer):
             return _tool_reply(json.dumps(fault), is_error=True)
         if result.forecast is not None:
             session.forecast_accepted = True
+            session.accepted_call_id = call_id
         return _tool_reply(result.text, is_error=result.is_error)
 
     async def search(self, request: Request, body: Any = Body(default=None)) -> Response:
@@ -316,6 +378,10 @@ class Btf3OpenResourcesServer(Btf3OpenVerifier, SimpleResourcesServer):
         """Submit the forecast."""
         return await self._call(request, "submit_forecast", body)
 
+    async def other_tool(self, tool_name: str, request: Request, body: Any = Body(default=None)) -> Response:
+        """A call of a tool this benchmark does not offer, answered with upstream's refusal."""
+        return await self._call(request, tool_name, body)
+
     async def end_research(self, request: Request) -> dict[str, bool]:
         """Refuse the research tools from now on: the episode has reached the reference agent's last turn."""
         self._session(request).research_ended = True
@@ -329,18 +395,11 @@ class Btf3OpenResourcesServer(Btf3OpenVerifier, SimpleResourcesServer):
         session_id = request.session.get(SESSION_ID_KEY)
         if session_id is None:
             return await Btf3OpenVerifier.verify(self, body)
+        # The request holds the reply and everything that scores it, so an unseeded call (a re-verification) is scored
+        # from it. A session lost during the episode shows in the reply: its tool calls were answered 404, which masks it.
         async with self.verifying(session_id, allow_missing=True) as verification:
             if verification.is_lost:
-                return Btf3OpenVerifyResponse(
-                    **(body.model_dump() | lost_session_verification(f"btf3_open session {session_id} is closed")),
-                    status="masked",
-                    probability=None,
-                    brier=None,
-                    searches=0,
-                    reads=0,
-                    turns=None,
-                )
-            # The request holds the reply and everything that scores it.
+                return _masked(body, dict(lost_session_verification(f"btf3_open session {session_id} is closed")))
             verification.retain(None)
             return await Btf3OpenVerifier.verify(self, body)
 

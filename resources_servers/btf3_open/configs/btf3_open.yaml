@@ -15,4 +15,4 @@ btf3_open_resources_server:
         type: example
         jsonl_fpath: resources_servers/btf3_open/data/example.jsonl
         num_repeats: 1
-        license: Apache-2.0
+        license: Apache 2.0

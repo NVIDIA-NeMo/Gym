@@ -5,17 +5,19 @@ import json
 import numpy as np
 import pytest
 
-from nemo_gym.config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME
+from nemo_gym.config import ROLLOUT_INDEX_KEY_NAME
 from nemo_gym.core import NeMoGymResponse
 
-from ..app import run_metrics
+from ..app import REFUSED_BEFORE_TOOLS, _ran, run_metrics
 from ..scoring import (
     ACCEPTED_FORECAST,
-    average_repeats,
+    RolloutRecord,
     bootstrap_interval,
     brier,
+    count_calls,
     first_accepted_forecast,
     summarize,
+    tool_calls,
 )
 
 
@@ -23,28 +25,29 @@ from ..scoring import (
 YES, NO = 67, 149
 
 
-def _output(*items: tuple[str, dict, str]) -> list:
-    """Response output items for (tool name, arguments, tool output) calls, in order."""
-    output = []
-    for n, (name, arguments, text) in enumerate(items):
-        output.append(
-            {
-                "type": "function_call",
-                "id": f"fc{n}",
-                "call_id": f"call{n}",
-                "name": name,
-                "arguments": json.dumps(arguments),
-                "status": "completed",
-            }
-        )
-        output.append({"type": "function_call_output", "call_id": f"call{n}", "output": text})
+def _call(call_id: str, name: str, arguments: dict) -> dict:
+    return {
+        "type": "function_call",
+        "id": f"fc-{call_id}-{name}",
+        "call_id": call_id,
+        "name": name,
+        "arguments": json.dumps(arguments),
+        "status": "completed",
+    }
+
+
+def _result(call_id: str, text: str) -> dict:
+    return {"type": "function_call_output", "call_id": call_id, "output": text}
+
+
+def _response_output(items: list[dict]) -> list:
     response = NeMoGymResponse.model_validate(
         {
             "id": "r",
             "created_at": 0,
             "model": "m",
             "object": "response",
-            "output": output,
+            "output": items,
             "parallel_tool_calls": True,
             "tool_choice": "auto",
             "tools": [],
@@ -53,12 +56,31 @@ def _output(*items: tuple[str, dict, str]) -> list:
     return response.output
 
 
-def _records(probability: float) -> list[dict]:
+def _output(*calls: tuple[str, dict, str | None]) -> list:
+    """Output items for (tool name, arguments, tool output) calls in order; an output of None leaves the call unanswered."""
+    items = []
+    for n, (name, arguments, text) in enumerate(calls):
+        items.append(_call(f"call{n}", name, arguments))
+        if text is not None:
+            items.append(_result(f"call{n}", text))
+    return _response_output(items)
+
+
+def _record(release_index: int, score: float | None, *, repeat: int = 0, searches: int = 0) -> RolloutRecord:
+    return RolloutRecord(
+        question_id=f"q{release_index}",
+        release_index=release_index,
+        repeat=repeat,
+        brier=score,
+        searches=searches,
+        reads=0,
+        turns=None,
+    )
+
+
+def _always(probability: float) -> list[RolloutRecord]:
     resolutions = [1.0] * YES + [0.0] * NO
-    return [
-        {"question_id": f"q{i}", "brier": brier(probability, y), "searches": 0, "reads": 0}
-        for i, y in enumerate(resolutions)
-    ]
+    return [_record(i, brier(probability, y)) for i, y in enumerate(resolutions)]
 
 
 def test_brier_is_the_squared_error() -> None:
@@ -68,29 +90,42 @@ def test_brier_is_the_squared_error() -> None:
 
 
 def test_always_half_scores_a_quarter_and_always_31_percent_scores_the_leaderboards_0_214() -> None:
-    assert summarize(_records(0.5), expected_questions=216)["brier"] == pytest.approx(0.25)
+    assert summarize(_always(0.5), release_questions=216)["brier"] == pytest.approx(0.25)
     # The BTF-3 open leaderboard's "always forecast 31%" row: 0.214.
-    assert round(summarize(_records(0.31), expected_questions=216)["brier"], 3) == 0.214
+    assert round(summarize(_always(0.31), release_questions=216)["brier"], 3) == 0.214
 
 
 def test_questions_without_a_forecast_count_as_a_quarter_in_the_second_mean() -> None:
-    records = [
-        {"question_id": "a", "brier": 0.0, "searches": 2, "reads": 1},
-        {"question_id": "b", "brier": None, "searches": 4, "reads": 3},
-    ]
-    metrics = summarize(records, expected_questions=4)
-    assert (metrics["scored"], metrics["failed"], metrics["missing"]) == (1, 1, 2)
+    metrics = summarize([_record(0, 0.0, searches=2), _record(1, None, searches=4)], release_questions=4)
+    counts = (metrics["forecast/accepted_total"], metrics["forecast/none_total"], metrics["forecast/missing_total"])
+    assert counts == (1, 1, 2)
     assert metrics["brier"] == 0.0
-    assert metrics["brier/failed_as_0.25"] == pytest.approx(0.75 / 4)
-    assert (metrics["searches_per_question"], metrics["reads_per_question"]) == (3.0, 2.0)
+    assert metrics["brier/no_forecast_as_0.25"] == pytest.approx(0.75 / 4)
+    assert metrics["searches_per_question"] == 3.0
 
 
-def test_the_interval_is_the_leaderboards_bootstrap() -> None:
+def test_with_repeats_a_repeat_without_a_forecast_still_counts_a_quarter() -> None:
+    # Question 0: one repeat at 0.1, one without a forecast. Question 1: both repeats at 0.3. Question 2: never run.
+    records = [_record(0, 0.1), _record(0, None, repeat=1), _record(1, 0.3), _record(1, 0.3, repeat=1)]
+    metrics = summarize(records, release_questions=3)
+    counts = (metrics["forecast/accepted_total"], metrics["forecast/none_total"], metrics["forecast/missing_total"])
+    assert counts == (3, 1, 2)
+    assert metrics["brier"] == pytest.approx((0.1 + 0.3) / 2)
+    assert metrics["brier/no_forecast_as_0.25"] == pytest.approx(((0.1 + 0.25) / 2 + 0.3 + 0.25) / 3)
+    assert (metrics["brier/repeat_0"], metrics["brier/repeat_1"]) == pytest.approx((0.2, 0.3))
+
+
+def test_the_interval_is_the_leaderboards_bootstrap_in_release_order() -> None:
     scores = np.random.default_rng(7).random(216) ** 2
     # INTEGRATING.md section 7, as the leaderboard computes it.
     idx = np.random.default_rng(0).integers(0, len(scores), (5000, len(scores)))
     expected = np.percentile(scores[idx].mean(1), [2.5, 97.5])
     assert bootstrap_interval(scores.tolist()) == pytest.approx(tuple(expected))
+    # Records collected out of order, as a resumed run collects them, resample in the release's order.
+    records = [_record(i, float(score)) for i, score in enumerate(scores)]
+    shuffled = [records[i] for i in np.random.default_rng(5).permutation(216)]
+    metrics = summarize(shuffled, release_questions=216)
+    assert (metrics["brier/ci95_low"], metrics["brier/ci95_high"]) == pytest.approx(tuple(expected))
 
 
 def test_the_first_accepted_forecast_counts() -> None:
@@ -111,9 +146,39 @@ def test_no_accepted_forecast_is_none() -> None:
     assert first_accepted_forecast(_output(("search", {"query": "q"}, ACCEPTED_FORECAST))) is None
 
 
-def test_repeats_are_averaged_per_question_and_reported_one_by_one() -> None:
-    def rollout(question_id: str, score: float | None, repeat: int) -> dict:
-        metadata = {"question_id": question_id, "release_questions": 2}
+def test_a_reused_call_id_pairs_each_call_with_its_own_output() -> None:
+    # A provider that reuses an id within a turn: the outputs come in the calls' order.
+    output = _response_output(
+        [
+            _call("same", "submit_forecast", {"probability": 0.2}),
+            _call("same", "search", {"query": "q"}),
+            _result("same", ACCEPTED_FORECAST),
+            _result("same", "[]"),
+        ]
+    )
+    assert [(call.name, text) for call, text in tool_calls(output)] == [
+        ("submit_forecast", ACCEPTED_FORECAST),
+        ("search", "[]"),
+    ]
+    assert first_accepted_forecast(output) == 0.2
+
+
+def test_searches_count_only_calls_that_reached_the_tools() -> None:
+    output = _output(
+        ("search", {"query": "a"}, "[]"),
+        ("search", {"query": ""}, json.dumps({"error": "`query` (a string of search words) is required"})),
+        ("search", {"query": "b"}, REFUSED_BEFORE_TOOLS[0]),
+        ("search", {"query": "c"}, '{"error": "Invalid tool call arguments: JSONDecodeError(...)"}'),
+        ("search", {"query": "d"}, None),
+    )
+    # Upstream counts the first two (the tools answered them), not a budget refusal, arguments that are not JSON, or a
+    # call that was never answered.
+    assert count_calls(output, "search", ran=_ran) == 2
+
+
+def test_run_metrics_reads_the_release_position_and_repeat_from_each_rollout() -> None:
+    def rollout(release_index: int, score: float | None, repeat: int) -> dict:
+        metadata = {"question_id": f"q{release_index}", "release_index": release_index, "release_questions": 2}
         return {
             "verifier_metadata": metadata,
             "brier": score,
@@ -123,29 +188,6 @@ def test_repeats_are_averaged_per_question_and_reported_one_by_one() -> None:
             ROLLOUT_INDEX_KEY_NAME: repeat,
         }
 
-    rollouts = [rollout("a", 0.1, 0), rollout("a", 0.3, 1), rollout("b", None, 0), rollout("b", 0.5, 1)]
-    averaged = average_repeats([{**r, "question_id": r["verifier_metadata"]["question_id"]} for r in rollouts])
-    assert {r["question_id"]: r["brier"] for r in averaged} == pytest.approx({"a": 0.2, "b": 0.5})
-    metrics = run_metrics(rollouts)
-    assert metrics["brier"] == pytest.approx(0.35)
-    assert (metrics["brier/repeat_0"], metrics["brier/repeat_1"]) == pytest.approx((0.1, 0.4))
+    metrics = run_metrics([rollout(0, 0.1, 0), rollout(0, 0.3, 1), rollout(1, None, 0), rollout(1, 0.5, 1)])
+    assert metrics["brier"] == pytest.approx((0.2 + 0.5) / 2)
     assert metrics["turns_per_question"] == 3
-
-
-def test_the_interval_does_not_depend_on_the_order_rollouts_were_collected_in() -> None:
-    scores = (np.random.default_rng(3).random(216) ** 2).tolist()
-    rollouts = [
-        {
-            "verifier_metadata": {"question_id": f"q{i}", "release_questions": 216},
-            "brier": score,
-            "searches": 0,
-            "reads": 0,
-            TASK_INDEX_KEY_NAME: i,
-        }
-        for i, score in enumerate(scores)
-    ]
-    shuffled = [rollouts[i] for i in np.random.default_rng(5).permutation(216)]
-    # Upstream resamples in the release's order, which the task index gives.
-    assert (run_metrics(shuffled)["brier/ci95_low"], run_metrics(shuffled)["brier/ci95_high"]) == pytest.approx(
-        bootstrap_interval(scores)
-    )

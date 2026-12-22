@@ -58,6 +58,7 @@ if TYPE_CHECKING:
         synthesize_responses_sse,
     )
     from nemo_gym.models.streaming import is_keepalive_chunk
+    from nemo_gym.models.token_capture.config import token_capture_enabled_for_agent
     from nemo_gym.models.token_capture.external_capture import (
         DYNAMO_GYM_EXTRAS_ANNOTATION_PREFIX,
         DYNAMO_SESSION_ID_HEADER,
@@ -116,6 +117,7 @@ _PUBLIC_API = {
     "start_model_execution": "model_call_capture",
     "synthesize_chat_completion_sse": "chat_streaming",
     "synthesize_responses_sse": "responses_streaming",
+    "token_capture_enabled_for_agent": "token_capture.config",
     "validate_framework_context_options": "token_capture.external_capture",
 }
 __getattr__, __dir__ = lazy_exports(__name__, _PUBLIC_API)

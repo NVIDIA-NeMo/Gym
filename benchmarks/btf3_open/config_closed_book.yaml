@@ -1,5 +1,9 @@
 # BTF-3 open closed-book: the reference agent's no-research baseline, with submit_forecast as the only tool.
 # Evaluation only: the licence forbids training on the questions. See README.md.
+prepare_script_args:
+  # The downloaded release, relative to the repository root; the Resources Server reads the same folder.
+  release_dir: benchmarks/btf3_open/data/release
+
 config_paths:
 - resources_servers/btf3_open/configs/btf3_open.yaml
 
@@ -16,7 +20,7 @@ btf3_open_agent:
 btf3_open_resources_server:
   resources_servers:
     btf3_open:
-      release_dir: ${oc.env:BTF3_OPEN_RELEASE_DIR,benchmarks/btf3_open/data/release}
+      release_dir: ${prepare_script_args.release_dir}
       research: false
       datasets:
       - name: btf3_open_closed_book
@@ -43,8 +47,10 @@ btf3_open_environment_server:
       # The agent calls the tool routes directly, with the episode's session cookie.
       resources_tool_transports: [direct_http]
       end_on_task_state: true
-      # futuresearch-btf 0.5.4's reference agent (futuresearch_btf.agent.run_question): 30 turns, then two more to
-      # submit. resources_servers/btf3_open/tests/test_tools.py checks these against the installed package.
+      # The turn rule's numbers and messages are those of futuresearch-btf 0.5.4's reference agent (futuresearch_btf.agent:
+      # max_turns, FINAL_ATTEMPTS, NUDGE_CLOSED_BOOK, LAST_TURN), https://github.com/futuresearch/futuresearch-btf/blob/
+      # fa11d7043d083c4e000f4a67c9f5a830eadf6b48/futuresearch_btf/agent.py, Apache-2.0, Copyright FutureSearch.
+      # resources_servers/btf3_open/tests/test_tools.py checks them against the installed package.
       max_turns: 30
       final_attempts: 2
       max_episode_steps: 32

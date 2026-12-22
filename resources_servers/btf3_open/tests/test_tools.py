@@ -15,8 +15,13 @@ from futuresearch_btf import Release
 from futuresearch_btf.agent import FINAL_ATTEMPTS, LAST_TURN, NUDGE, NUDGE_CLOSED_BOOK, OUT_OF_BUDGET, run_question
 
 from nemo_gym.client import ServerClient
-from nemo_gym.core import ENVIRONMENT_SERVER_FAILED, EpisodeId, NeMoGymResponse, TaskId
-from nemo_gym.server_runtime import TOOL_ERROR_HEADER, ResourcesSeedSessionRequest, check_resources_session_contract
+from nemo_gym.core import ENVIRONMENT_SERVER_FAILED, SESSION_LOST, EpisodeId, NeMoGymResponse, TaskId
+from nemo_gym.server_runtime import (
+    TOOL_CALL_ID_HEADER,
+    TOOL_ERROR_HEADER,
+    ResourcesSeedSessionRequest,
+    check_resources_session_contract,
+)
 
 from ..app import (
     END_RESEARCH_PATH,
@@ -41,13 +46,17 @@ def _server(release: Path | None, **config) -> Btf3OpenResourcesServer:
     )
 
 
-def _seed(session_id: str = "session", *, closed_book: bool = False) -> ResourcesSeedSessionRequest:
+def _seed(
+    session_id: str = "session", *, closed_book: bool = False, questions_revision: str | None = None
+) -> ResourcesSeedSessionRequest:
     metadata = {
         "question_id": QUESTION_ID,
         "resolution": 1.0,
         "present_date": "2030-05-01 00:00:00",
         "closed_book": closed_book,
+        "release_index": 0,
         "release_questions": 2,
+        "questions_revision": questions_revision,
     }
     return ResourcesSeedSessionRequest(
         resources_session_id=session_id,
@@ -121,12 +130,40 @@ def test_the_task_ends_at_the_first_accepted_forecast(release: Path) -> None:
 
 
 def test_end_research_is_not_a_tool_route() -> None:
+    # Two path segments: a tool call posts to /<tool name>, so no tool name reaches it.
+    assert END_RESEARCH_PATH == "/episode/end_research"
     assert END_RESEARCH_PATH in _server(None).run_token_routes()
 
 
 def test_a_tool_call_without_a_session_is_a_lost_session(release: Path) -> None:
     response = TestClient(_server(release).setup_webserver()).post("/search", json={"query": "q"})
     assert response.status_code == 404
+
+
+def _verify_request(tool_output: str) -> Btf3OpenVerifyRequest:
+    """A verify request whose one tool call was answered with `tool_output`."""
+    response = NeMoGymResponse.model_validate(
+        {
+            "id": "r",
+            "created_at": 0,
+            "model": "m",
+            "object": "response",
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+            "output": [
+                {"type": "function_call", "call_id": "c1", "name": "search", "arguments": "{}", "id": "f1"},
+                {"type": "function_call_output", "call_id": "c1", "output": tool_output},
+            ],
+        }
+    )
+    return Btf3OpenVerifyRequest.model_validate(
+        {
+            "responses_create_params": {"input": [{"role": "user", "content": "q"}]},
+            "verifier_metadata": _seed().task_data["verifier_metadata"],
+            "response": response.model_dump(),
+        }
+    )
 
 
 async def test_a_tool_fault_masks_the_episode(release: Path) -> None:
@@ -136,30 +173,54 @@ async def test_a_tool_fault_masks_the_episode(release: Path) -> None:
         raise OSError("pages.parquet is unreadable")
 
     server._release.call_tool = broken
-    output = json.loads(_seeded(server).post("/search", json={"query": "widget"}).text)
-    assert output["failure_kind"] == ENVIRONMENT_SERVER_FAILED
+    output = _seeded(server).post("/search", json={"query": "widget"}).text
+    assert json.loads(output)["failure_kind"] == ENVIRONMENT_SERVER_FAILED
 
-    request = {
-        "responses_create_params": {"input": [{"role": "user", "content": "q"}]},
-        "verifier_metadata": _seed().task_data["verifier_metadata"],
-        "response": NeMoGymResponse.model_validate(
-            {
-                "id": "r",
-                "created_at": 0,
-                "model": "m",
-                "object": "response",
-                "parallel_tool_calls": True,
-                "tool_choice": "auto",
-                "tools": [],
-                "output": [
-                    {"type": "function_call", "call_id": "c1", "name": "search", "arguments": "{}", "id": "f1"},
-                    {"type": "function_call_output", "call_id": "c1", "output": json.dumps(output)},
-                ],
-            }
-        ).model_dump(),
-    }
-    result = await Btf3OpenVerifier().verify(Btf3OpenVerifyRequest.model_validate(request))
+    result = await Btf3OpenVerifier().verify(_verify_request(output))
     assert result.mask_sample and result.failure_kind == ENVIRONMENT_SERVER_FAILED
+    assert result.forecast_status == "masked"
+
+
+async def test_a_session_lost_mid_episode_masks_the_episode(release: Path) -> None:
+    # A Resources Server that restarted holds no session: the episode's next tool call is answered 404, and the agent
+    # passes that body to the model as the call's output.
+    lost = TestClient(_server(release).setup_webserver()).post("/search", json={"query": "widget"})
+    assert lost.status_code == 404
+
+    result = await Btf3OpenVerifier().verify(_verify_request(lost.text))
+    assert result.mask_sample and result.failure_kind == SESSION_LOST
+
+
+def test_a_resent_accepted_forecast_gets_the_same_answer(release: Path) -> None:
+    client = _seeded(_server(release))
+    forecast = {"probability": 0.6, "rationale": "r"}
+    first = client.post("/submit_forecast", json=forecast, headers={TOOL_CALL_ID_HEADER: "call-7"})
+    assert first.text == "forecast recorded"
+    # The agent resends a call whose answer was lost in transit, under the same call id.
+    resent = client.post("/submit_forecast", json=forecast, headers={TOOL_CALL_ID_HEADER: "call-7"})
+    assert (resent.text, resent.headers[TOOL_ERROR_HEADER]) == ("forecast recorded", "false")
+    another = client.post("/submit_forecast", json=forecast, headers={TOOL_CALL_ID_HEADER: "call-8"})
+    assert json.loads(another.text) == {"error": FORECAST_ALREADY_RECORDED}
+
+
+def test_a_tool_the_benchmark_does_not_offer_gets_upstreams_refusal(release: Path) -> None:
+    client = _seeded(_server(release))
+    for name in ("web_search", "get_question", "end_research"):
+        reply = client.post(f"/{name}", json={"query": "widget"})
+        assert reply.text == Release(release).call_tool(QUESTION_ID, name, {"query": "widget"}, toolset=3).text
+        assert reply.headers[TOOL_ERROR_HEADER] == "true"
+    # A model calling a tool named end_research does not end its research.
+    assert client.post("/search", json={"query": "widget"}).text.startswith("[")
+
+
+def test_a_row_prepared_from_another_revision_is_refused(release: Path) -> None:
+    server = _server(release)
+    server._revisions = {"questions": "a" * 40, "corpus": None}
+    client = TestClient(server.setup_webserver())
+    refused = client.post("/seed_session", json=_seed(questions_revision="b" * 40).model_dump(mode="json"))
+    assert refused.status_code == 422 and "prepare the benchmark again" in refused.text
+    accepted = client.post("/seed_session", json=_seed("other", questions_revision="a" * 40).model_dump(mode="json"))
+    assert accepted.status_code == 200, accepted.text
 
 
 def test_the_server_follows_the_session_contract(release: Path) -> None:
