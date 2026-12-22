@@ -196,7 +196,12 @@ def test_gitlab_adapter_selects_cpu_short_partition() -> None:
         "Insufficient runner disk space: 1024 KiB available; 10485760 KiB required",
         "The hosted runner lost communication with the server",
         "fatal: unable to access 'https://github.com/o/r/': Failed to connect to github.com port 443 after 9 ms",
-        "tests/test_app.py::test_passes PASSED\nerror: RPC failed; curl 56 Recv failure: Connection reset by peer",
+        pytest.param("E   OSError: [Errno 28] No space left on device", id="traceback-line"),
+        pytest.param(
+            "tests/test_app.py::test_passes PASSED\nerror: RPC failed; curl 56 Recv failure: Connection reset by peer",
+            id="after-a-pytest-line",
+        ),
+        pytest.param("binary \x00 output\nfatal: Could not resolve host: github.com", id="after-a-nul-byte"),
     ],
 )
 def test_full_suite_failure_classifier_accepts_infrastructure_failures(tmp_path: Path, failure: str) -> None:
@@ -215,8 +220,15 @@ def test_full_suite_failure_classifier_accepts_infrastructure_failures(tmp_path:
         "FAILED tests/unit_tests/cli/test_cli.py::test_command - AssertionError",
         "No matching distribution found for deterministic-package==1.2.3",
         "ruff check failed: unused import",
-        "tests/test_app.py::test_limit_is_not_graded[No space left on device] PASSED [ 41%]",
-        "WARNING  resources_servers.example.app:app.py:205 attempt 1/3 failed: Connection reset by peer",
+        "curl: (7) Failed to connect to localhost port 8000 after 0 ms: Connection refused",
+        pytest.param(
+            "tests/test_app.py::test_limit_is_not_graded[No space left on device] PASSED [ 41%]", id="pytest-node-id"
+        ),
+        pytest.param("____ test_limit_is_not_graded[No space left on device] ____", id="pytest-failure-header"),
+        pytest.param(
+            "WARNING  resources_servers.example.app:app.py:205 attempt 1/3 failed: Connection reset by peer",
+            id="captured-log-record",
+        ),
     ],
 )
 def test_full_suite_failure_classifier_rejects_deterministic_failures(tmp_path: Path, failure: str) -> None:
