@@ -1704,7 +1704,7 @@ async def rejudge_saved_judge_failures(run_config: Dict[str, Any], output: Path)
             "disable_aggregation": True,
         }
     )
-    await RolloutReverificationHelper().run_from_config(config, return_results=False)
+    await RolloutReverificationHelper(retain_results_in_memory=False).run_from_config(config)
     return _settled_count(output) - settled_before
 
 
@@ -1953,20 +1953,20 @@ def read_settle_receipt(path: Path) -> Dict[str, Any]:
 
 
 class RolloutReverificationHelper(BaseModel):
+    # Recovery callers consume settlement counts, while direct callers expect the sorted successes.
+    retain_results_in_memory: bool = True
     # What the last ``settle_into_source`` pass did, in the counts ``write_settle_receipt`` records; None before a
     # pass settled, or when the pass does not settle into its source.
     settlement: Optional[Dict[str, Any]] = None
 
-    async def run_from_config(self, config: RolloutReverificationConfig, *, return_results: bool = True) -> List[Dict]:
+    async def run_from_config(self, config: RolloutReverificationConfig) -> List[Dict]:
         """Run reverification and return the sorted successes, or an empty list if no results were requested."""
         # With settle_into_source the source run lock is held from binding through judging to settlement, so a second
         # re-judgment of the same run is refused (non-blocking flock) instead of judging against the same budget.
         with ExitStack() as settle_lock:
-            return await self._run_from_config(config, settle_lock, return_results=return_results)
+            return await self._run_from_config(config, settle_lock)
 
-    async def _run_from_config(
-        self, config: RolloutReverificationConfig, settle_lock: ExitStack, *, return_results: bool
-    ) -> List[Dict]:
+    async def _run_from_config(self, config: RolloutReverificationConfig, settle_lock: ExitStack) -> List[Dict]:
         scored_count = 0
         # A separate output may reuse selected source answers. Updating a managed
         # run in place still needs the history-aware recovery follow-up.
@@ -2265,10 +2265,11 @@ class RolloutReverificationHelper(BaseModel):
             results_file.close()
             failures_file.close()
 
-        # Automatic recovery settles only judged_results. The seeded successes can be much larger than
+        # Recovery settles only judged_results. The seeded successes can be much larger than
         # memory. Use the counts from seeding and writing when no consumer needs the full output.
         upload = config.upload_rollouts and get_exporters()
-        if return_results or not config.judge_failed_only or not config.disable_aggregation or upload:
+        aggregate = config.settle_receipt_fpath is None and not config.disable_aggregation
+        if self.retain_results_in_memory or not config.judge_failed_only or aggregate or upload:
             results, agg_rows = _load_reverified_results(output_fpaths.output, identity_sources)
             scored_count = len(results)
         else:
@@ -2328,4 +2329,4 @@ class RolloutReverificationHelper(BaseModel):
                 "withdrawn": len(settle_binding["withdrawn_operations"]),
             }
 
-        return results if return_results else []
+        return results if self.retain_results_in_memory else []
