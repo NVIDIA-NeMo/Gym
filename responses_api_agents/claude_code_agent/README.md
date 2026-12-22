@@ -103,14 +103,14 @@ claude_code_agent:
         name: my_verifier
       concurrency: 32
       model: claude-sonnet-4-6
-      anthropic_api_key: ${anthropic_api_key}
+      anthropic_api_key: ${oc.select:anthropic_api_key,""}
       anthropic_base_url: null
       max_turns: 30
       timeout: 300
       system_prompt: null
       allowed_tools: null
       disallowed_tools: null
-      claude_code_version: null
+      claude_code_version: "2.1.312"
       thinking: null
       max_thinking_tokens: null
       fold_thinking: null
@@ -121,14 +121,14 @@ claude_code_agent:
 
 - `concurrency`: max simultaneous `run()` calls
 - `model`: model name. Full names like `Qwen/Qwen3-4B-Instruct-2507` are kept as-is for local endpoints; the provider prefix is stripped only when `anthropic_base_url` is not set
-- `anthropic_api_key`: Anthropic API key, or any non-empty string for local endpoints
+- `anthropic_api_key`: unused with `model_server`. Otherwise the Anthropic API key, or the token your `anthropic_base_url` endpoint requires (leave empty for an endpoint without auth). Read from the top-level `anthropic_api_key` when set, otherwise empty. With neither `model_server` nor `anthropic_base_url` the CLI calls the Anthropic API directly, so an empty key is refused at seed and on `/run`
 - `anthropic_base_url`: if set, used as `ANTHROPIC_BASE_URL`. Leave null for the real Anthropic API
 - `max_turns`: passed to `--max-turns`. Set to `null` to omit the flag entirely (unlimited turns)
 - `timeout`: per-request wall-clock seconds. On timeout the CLI is killed and the transcript streamed so far is returned
 - `system_prompt`: appended to Claude Code's built-in system prompt via `--append-system-prompt`. The data's system message (if any) is also appended after this.
 - `allowed_tools`: passed to `--allowedTools` (e.g. `"Bash,Read"`)
 - `disallowed_tools`: passed to `--disallowedTools`
-- `claude_code_version`: npm version to pin on auto-install (null means latest)
+- `claude_code_version`: Claude Code version. Sandbox sessions require it and download this exact native release; the shipped config pins the tested version, 2.1.312. Locally it pins the npm auto-install, which runs only when no `claude` is on PATH (`null` installs the latest)
 - `thinking`: passed to `--thinking` (`disabled`, `adaptive`, or `enabled`)
 - `max_thinking_tokens`: passed to `--max-thinking-tokens` to cap thinking token usage
 - `fold_thinking`: whether thinking is folded into the assistant message text as `<think>...</think>`. `null` (default) folds it unless training-token capture is on. `false` returns the capture-style transcript without capture: thinking as separate `reasoning` items, so the final message holds only the answer (useful when a judge grades the final message). `true` is rejected under capture
@@ -270,7 +270,7 @@ new session. Unseeded requests retain the existing local behavior.
 For an agent-owned sandbox, add these fields to the agent config:
 
 ```yaml
-claude_code_version: "2.1.108"
+claude_code_version: "2.1.312"
 sandbox_provider: sandbox  # top-level provider config, shared with other harnesses
 sandbox_config:
   image: ubuntu:24.04
@@ -356,13 +356,14 @@ through the same command builder used locally. This fallback is sandbox-only:
 local `/run` uses only its explicit `skills_ref`, and unseeded `/v1/responses` does
 not pick up configured skills. The collector's
 run-level skills option remains unsupported for materialized task rows.
-`SandboxAccess.env` is forwarded to Claude Code, except `ANTHROPIC_*`,
-`CLAUDE_CODE_*` and `NEMO_GYM_*` variables, the variables that the agent sets
-itself, and `PWD`, which stays the task workdir. A forwarded entry replaces a
-variable of the same name of the sandbox. The seed is rejected with HTTP 422,
-before the agent connects to the sandbox, when an entry without one of the three
-prefixes has a name that is not a shell variable name or a value that holds a
-NUL character. Client settings belong in `extra_env`.
+`SandboxAccess.env` is forwarded to Claude Code, except the variables that the
+agent sets itself and `PWD`, which stays the task workdir. A forwarded entry
+replaces a variable of the same name of the sandbox. The seed is rejected with
+HTTP 422, before the agent connects to the sandbox, when an entry's name begins
+with `ANTHROPIC_`, `CLAUDE_CODE_` or `NEMO_GYM_` or is not a shell variable
+name, or when its value holds a NUL character: see
+[Check the environment variables of a borrowed sandbox](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#check-the-environment-variables-of-a-borrowed-sandbox).
+Client settings belong in `extra_env`.
 
 Sandbox requests accept one user text prompt (a string or a single user message),
 optionally preceded by one system message. Assistant/developer messages, multiple
@@ -389,9 +390,22 @@ harness execution; setup and close use the limits above. The close response's
 sandbox was stopped. A false value can accompany successful borrowed-connection
 release; the owner must destroy that sandbox and leave the activation ungraded.
 
+The supervisor counts a SIGTERM, SIGINT or SIGHUP as a stop only once `stop.request` exists.
+It ignores such a signal that arrives earlier and counts it in its cleanup receipt.
+The agent server reports the count in a `harness_signals_ignored` observation gap.
+If a harness process dies anyway and nobody stopped it, the observations of an activation that is
+returned `failed`, or that ended without Claude Code's `result` event, hold the gap `harness_killed`:
+the supervisor left no receipt and the launch shell ended by a signal or its status is unknown, or the
+runner exited with 128+N, N up to 64 (it or Claude Code ended by signal N; 137 is also an OOM kill).
+The gap is `agent_killed_harness` only with positive evidence that tools signalled the supervisor:
+at some point in the turn, the supervisor ignored a stop signal. It does not say that such a signal ended Claude Code:
+another kill, such as an OOM kill (137), may have done that.
+
 A sandbox activation that Claude Code ends because a model request failed is returned `failed` with the cause in
 `metadata.ng_agent_outcome`. The Environment Server's `agent_outcome_policy` acts on that cause. The cause is
-`model_request_error` with the HTTP status that the `result` event of Claude Code states in `api_error_status`. A
+`model_request_error` with the HTTP status that the `result` event of Claude Code states in `api_error_status`. The
+text of an event with the terminal reason `blocking_limit` can carry the status of a failed request for the summary of
+a compaction instead, as the paragraph on the model's context window below describes. A
 request that got no HTTP response, such as a refused connection, ends the turn for an API error without a status, and
 the cause is `model_transport_error`. Claude Code 2.1.312 does not wait after the status 400, 413 or 422, and the turn
 ends within a second. After 413 it sends no further request. After 400 or 422 it sends the request again without a
@@ -406,15 +420,49 @@ A turn that Claude Code ended because the model's replies stopped at the per-cal
 request. Its `result` event states `api_error: "max_output_tokens"` and no status, although every request got a
 response. Claude Code 2.1.312 wrote that event after four replies with the stop reason `max_tokens`: the first
 reply and three that answered its request to resume. The activation is returned `incomplete` with
-`incomplete_details.reason` `max_output_tokens`. It states no cause, and the Environment Server verifies it.
+`incomplete_details.reason` `max_output_tokens` and the cause `model_output_limit` in `metadata.ng_agent_outcome`,
+and the Environment Server verifies it.
 
-A turn that ended on a request above the model's context window is returned `incomplete`, without an error, with the
+An activation that ended on a limit of the agent's is returned `incomplete` with that limit as its cause, and the
+Environment Server verifies it: `agent_timeout` when `timeout` stopped Claude Code, and `agent_limit` when Claude
+Code ended the turn at `max_turns`. A run that `POST /rollouts/{rollout_id}/stop` ended states no cause.
+
+A turn that ended at the model's context window is returned `incomplete`, without an error, with the
 cause `model_context_limit` in `metadata.ng_agent_outcome`. `SimpleResponsesAPIAgent.report_context_limit` writes that
 cause: see
 [Report a cause; let the environment decide](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#report-a-cause-let-the-environment-decide).
 The Environment Server verifies an `incomplete` response,
-whatever its `agent_outcome_policy` holds. The agent recognizes two `result` events of Claude Code 2.1.312. In one,
-Claude Code names the overflow itself with the terminal reason `prompt_too_long`. In the other, vLLM refused the
+whatever its `agent_outcome_policy` holds. The agent recognizes four `result` events of Claude Code 2.1.312. In the
+first, Claude Code names the overflow of a refused request itself with the terminal reason `prompt_too_long`. In the
+second, Claude Code ended the turn itself, with the terminal reason `blocking_limit` and
+the text `Prompt is too long`. Its count of the conversation's tokens had reached the context window less 3,000
+tokens and the smaller of the per-call output cap and 20,000 tokens, which is 23,000 tokens when the output cap is at
+least 20,000. The count is the tokens that the last answered model call reported for its request and its response, and
+Claude Code's estimate of the messages after that call. In the runs that showed this event,
+`CLAUDE_CODE_MAX_CONTEXT_TOKENS` and `CLAUDE_CODE_AUTO_COMPACT_WINDOW` in `extra_env` set the window to 98,304 tokens.
+With `DISABLE_AUTO_COMPACT=1` Claude Code ended the turn at that count without a model request. With automatic
+compaction on, it asked the model for the summary of a compaction, and it wrote the event after the endpoint had
+refused that request with the status 400. The text of that event goes on with `· automatic compaction failed:` and the
+error of that request. The event states no HTTP status in `api_error_status`, so the agent reads the status from that
+error. It reads the status in three wordings of Claude Code 2.1.312. The first is `API Error:` and then the status, as
+in `API Error: 400` and then the engine's message. The second is `API Error: Request rejected (429)`, and the third is
+`API Error: Repeated 529 Overloaded errors`. Claude Code can put a hint before `API Error`, such as
+`Please run /login ·` or `Failed to authenticate.` before the error of a request refused with the status 401 or 403.
+The agent reads only a status from 400 to 599. It classifies the error by the rules for the fourth event below. So
+when the engine refused that request with the status 400 for the context window, the agent reports
+`model_context_limit`. Every other error with a status that the agent reads, such as 503, 429 or a 400 for a refused
+parameter, leaves the turn `failed` with `model_request_error` and that status. When that request got no complete
+response, the error is one of Claude Code 2.1.312's wordings for such a request: `Request timed out` alone when
+Claude Code's own timeout for the request (`API_TIMEOUT_MS`) expired, or else `API Error:` and then
+`Unable to connect to API`, `Connection lost`, `Connection closed before the response finished`, `Connection dropped`,
+`Connection refused`, `Connection to the API was lost`, `No response from API`, `Request timed out`,
+`Can't reach the API server`, `No internet route` or `Couldn't connect through your proxy`. The turn is then `failed`
+with `model_transport_error`,
+as a turn that ended for an API error without a status. Where the agent reads neither a status nor one of these
+wordings, it reports `model_context_limit`.
+In the third, Claude Code ended the turn itself with automatic compaction on: the
+terminal reason is `rapid_refill_breaker`, `api_error` is `autocompact_thrashing`, and the text says that the context
+refilled to the limit within 3 turns of the previous compaction, 3 times in a row. In the fourth, vLLM refused the
 request with the status 400 and a message that names the maximum context length or the maximum model length, such as
 `This model's maximum context length is 32768 tokens.` Claude Code states that refusal like a refused parameter: the
 text of its `result` event is `API Error: 400` and then the engine's message, which the agent reads. A message that
@@ -462,8 +510,9 @@ container runs it, for benchmarks that grade such a harness.
   claude-code agent pipes it, instead of as an argument. It then never appears on a command line that an
   agent's `pkill -f <word from its task>` could match.
 - `reasoning_effort`: passed to `--effort` (`low`, `medium`, `high`, `xhigh` or `max`), as Harbor passes
-  its reasoning effort. Claude Code states the effort in each model request. A Gym model server passes it on
-  to its backend only with `forward_anthropic_reasoning_effort: true`, and drops it otherwise.
+  its reasoning effort. Gym forwards an explicit request effort when `forward_anthropic_reasoning_effort`
+  is true or the call carries a training row effort. A row effort of `"none"` selects `--thinking disabled`
+  and omits `--effort`.
 - `max_output_tokens`: the per-call output cap, as `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (null keeps the CLI's
   default).
 - `extra_env`: further client environment, e.g. `{API_TIMEOUT_MS: "3600000", CLAUDE_CODE_AUTO_COMPACT_WINDOW:

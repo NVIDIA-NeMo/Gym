@@ -132,7 +132,7 @@ opencode_sandboxed_agent:
 
 The plain-named HLE and APEX Shortlist presets (`hle/opencode`, `hle/opencode_search`, `hle/pi`, `hle/pi_search`,
 `apex_shortlist/opencode`, `apex_shortlist/pi`) run `opencode_agent` and `pi_agent` sessions instead; this section
-describes their `*_legacy_agent` presets, and the benchmark READMEs list what differs.
+describes the HLE `*_legacy_agent` presets, and the benchmark READMEs list what differs.
 
 The dedicated `opencode_sandboxed_agent` and `pi_sandboxed_agent` run their native
 CLIs inside a provider-managed sandbox. Gym stays on the host: it provisions the
@@ -140,8 +140,7 @@ sandbox, routes model requests, seeds authenticated MCP tools, collects transcri
 and calls the existing verifier. No Gym installation is needed inside the sandbox.
 
 For benchmark selection, prompts, and repeat counts, see the
-[HLE](../../benchmarks/hle/README.md#sandboxed-agents) and
-[APEX Shortlist](../../benchmarks/apex_shortlist/README.md#sandboxed-agents) instructions.
+[HLE](../../benchmarks/hle/README.md#sandboxed-agents) instructions.
 
 Set `OPENCODE_SANDBOX_IMAGE` or `PI_SANDBOX_IMAGE` to your validated image digest,
 plus `OPENSANDBOX_DOMAIN` and `OPENSANDBOX_API_KEY` for your assigned sandbox API.
@@ -224,7 +223,7 @@ answers, and makes Pi's zero-score behavior independent of observation collectio
 Both adapters label provider-reported timeouts as `timeout`, including exit code
 124 when no provider error type is supplied.
 The adapter verifies an empty output to obtain the resource's native score fields,
-so failed attempts remain in metrics such as APEX symbolic pass@1. The verifier
+so failed attempts remain in metrics such as HLE accuracy. The verifier
 must score empty output as an unmasked zero; incompatible verifiers fail the
 request. The returned result and generation receipt retain the original output
 for inspection. This replaces the previous zero-reward shortcut, which omitted

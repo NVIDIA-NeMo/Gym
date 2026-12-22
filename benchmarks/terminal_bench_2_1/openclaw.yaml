@@ -14,6 +14,10 @@ openclaw_agent:
       # OpenClaw 2026.11.5's exec tool needs glibc 2.33, which the qemu-alpine-ssh and qemu-startup images (glibc
       # 2.31) lack, so session setup would refuse those two tasks. 2026.6.11 runs on all 89 task images.
       openclaw_version: 2026.6.11
+      # Answer a sandbox that the provider kills at its memory limit during the agent's turn with a failed
+      # response, which the Harbor environment server scores 0 (provider_oom_killed, count_as_zero) instead
+      # of retrying it: the task's memory limit is part of the benchmark.
+      report_agent_sandbox_oom: true
 
 # Eight rollouts per task, as on the resources-server path; `--num-repeats` replaces it.
 num_repeats: 8

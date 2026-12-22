@@ -13,7 +13,7 @@ Stirrup runs only in agent sessions, seeded by an environment server with these 
   version, built on the agent's host, to a directory outside the working directory, and stages `sandbox_runner.py`
   with the modules it imports. The sandbox needs no network access or Python of its own.
 - At most one `direct_http` tool access: the resources server's routes and the session cookies. A request with `tools`
-  needs it.
+  needs it, unless its only tools are the web tools the runner answers itself (see [Web tools](#web-tools)).
 
 The sandbox must be x86_64 or aarch64 Linux with glibc 2.28 or newer, `bash`, and `tar` with gzip. musl images, such as
 Alpine, and older glibc are not supported: `imageio-ffmpeg` publishes no musllinux wheel, and the Pillow version in
@@ -27,11 +27,14 @@ supervisor. The runner builds Stirrup's messages from `responses_create_params.i
 
 - `code_exec` (unless the config sets `code_exec: false`), which runs each command in a fresh shell in the working
   directory (`cd <workdir> && ( timeout -k 10 300 bash -c ... )`), so files persist and shell state does not;
+- `view_image` (only when the config sets `view_image: true`), which shows the model an image file in the sandbox.
+  See [Viewing images](#viewing-images);
 - the request's `tools`, each posted to `{base_url}/{name}` with the session cookies. A 400 or 422 answer goes back to
   the model; any other error fails the episode. The tools named in `finish_tool_names` end the episode.
 
-The model server is reached directly from the sandbox, so its address must be reachable from there. The trajectory
-comes back as the response's output items; verification belongs to the resources server.
+The model server is reached directly from the sandbox, so its address must be reachable from there, unless a
+[model server sidecar](#model-server-sidecar) serves the model inside the sandbox. The trajectory comes back as the
+response's output items; verification belongs to the resources server.
 
 If the model server rejects a request as invalid (HTTP 400, 413 or 422, such as a context overflow), the episode ends
 there. The response carries the turns completed so far, with `status: failed`, an `error` and
@@ -61,11 +64,86 @@ it writes anything (during the seed, before the activation or while the runner s
 | `temperature` | `0.6` | Sampling temperature when the request sets none. |
 | `finish_tool_names` | `null` | Request tools that end the episode when they succeed; `null` uses Stirrup's own finish tool. |
 | `code_exec` | `true` | Whether the model gets the `code_exec` shell tool. Off when the request's tools are the only tools the task allows (EnterpriseOps-Gym). |
+| `view_image` | `false` | Whether the model gets the `view_image` tool, for vision models. It does not need `code_exec`. See [Viewing images](#viewing-images). |
 | `sandbox_install_timeout_seconds` | `900` | Bound on building, uploading and installing the runtime at seed. |
 | `sandbox_runner_timeout_seconds` | `12600` | Bound on one episode; a request's `metadata.agent_timeout_sec` (as Harbor task rows carry) can shorten it, never extend it, and the response metadata records the applied `agent_timeout_sec`. At the limit the response carries the turns completed so far, with `status: incomplete` and `metadata.stop_reason: wall_time`. |
 | `session_close_timeout_seconds` | `30` | Bound on each cleanup phase at close. |
+| `model_sidecar` | `null` | Serve the policy model from a sidecar of the task sandbox; see [Model server sidecar](#model-server-sidecar). |
+| `web_tools` | `null` | Answer the request's web search and page fetch tools in the runner over Exa's API shapes; see [Web tools](#web-tools). |
 | `completion_token_buffer` | `1000` | Safety margin (in tokens) reserved when sizing `max_completion_tokens` per call. |
 | `image_token_estimate` | `1536` | Prompt tokens counted per image when sizing `max_completion_tokens`; the base64 bytes are not counted. |
+
+### Model server sidecar
+
+With `model_sidecar` set, the policy model's Gym server runs in a sidecar container of the task sandbox and the runner
+calls the model there. A sandbox the agent starts declares the sidecar itself. A lent sandbox must declare it already,
+as the GDPVal resources server does with `sandbox_config.sidecars` (see `resources_servers/gdpval/README.md`).
+`max_lifetime_s` must cover `sandbox_runner_timeout_seconds` and `session_close_timeout_seconds`.
+[Sandboxes](../../fern/versions/latest/pages/infrastructure/sandbox/index.mdx#model-server-sidecar) has the
+requirements and what a stop that fails reports.
+
+### Web tools
+
+With `web_tools` set, the runner answers the request's `web_search` and `fetch_web_page` tools itself (the names are
+`search_tool` and `fetch_tool`), so they need no route to the resources server. It sends Exa's `/search` and
+`/contents` request shapes to `base_url`, and the replies keep the shape of the GDPVal resources server's tools.
+`web_tools` takes no API key and the runner sends none, so no search key reaches the sandbox: `base_url` must be an
+endpoint that adds the key itself, such as a search proxy the sandbox can reach. A `base_url` that is a path, such as
+`/exa`, is a route of the resources server behind the session's tool access, called with its cookies.
+
+The model reads `search_description` and `fetch_description` for these two tools, which name no provider, instead of the
+description in the request. Names and parameters stay as the request has them.
+
+Search sends `numResults` (5), `type` (`auto`), highlights and `exclude_domains`. Page fetch asks for at most
+`max_characters` of text. `exclude_domains`, `blocked_patterns` and `blocked_url_substrings` refuse a query or URL, and
+search drops the results that match. `exclusions_fpath` adds the rules of an exclusion file in the format of
+`benchmarks/hle/search_exclusions.json`. The agent server reads it at startup from its own directory, so a relative path
+starts at `responses_api_agents/stirrup_agent`:
+
+```yaml
+web_tools:
+  base_url: http://search-proxy:8000
+  exclusions_fpath: ../../resources_servers/gdpval/search_exclusions.json
+```
+
+These rules are a guard in the runner, not the enforcement point. With `code_exec` the model's shell can call
+`base_url` itself and bypass them, so an evaluation that must keep pages out enforces the exclusions at the endpoint,
+outside the sandbox.
+
+## Viewing images
+
+With `view_image: true` the model gets a `view_image` tool that shows it an image file in the sandbox. It is off by
+default and meant for vision models: a model server whose model takes no image input rejects the request that carries
+the image, and a rejected request ends the episode. The tool needs no shell, so it also works with
+`code_exec: false`:
+
+```yaml
+stirrup_agent:
+  responses_api_agents:
+    stirrup_agent:
+      view_image: true
+      code_exec: false  # optional: only the request's tools and view_image
+```
+
+- The model names the file by its path in the working directory (`charts/q3.png`) or by an absolute path inside it.
+  A path that resolves outside the working directory (an absolute path elsewhere, `..`, a symbolic link out of it) is
+  refused with the same answer whether the file exists or not. PNG, JPEG, GIF, WebP, BMP and TIFF files can be viewed.
+- The tool answers in text (`Viewing image at path: <path>`), and Stirrup sends the image in a user message right
+  after that answer, re-encoded as a PNG of at most one megapixel. `image_token_estimate` counts it toward the
+  completion budget.
+- The file is read, checked and encoded in a worker thread, once: every later model request and the response reuse
+  that PNG. A file over 32 MiB, a FIFO or a device is refused before it is read.
+- A file that cannot be shown (outside the working directory, missing, a directory or another special file, too large,
+  unreadable, not an image, or an image whose data does not decode) is a failed call with a one-sentence answer, and no
+  image reaches the model. The episode goes on.
+- The response's output items keep each image the model was sent, viewed or in the task's input, as an `input_image`
+  part with the data URL of the PNG the model got.
+
+Gym's ATIF converter (`nemo_gym/trajectory/atif_export.py`) takes text content only, so a run with an image in its
+transcript is not graded where the transcript goes to ATIF: the `harbor` environment server masks the turn as
+`harbor:trajectory_export_failed` instead of running the task's verifier, the `reward_hacking_judge` resources server
+masks its verdict, and `gym eval export atif` fails on the rollout. Use `view_image` where a resources server grades
+the response or the sandbox's state, not on Harbor task folders.
 
 ## Dynamic `max_completion_tokens` sizing
 
@@ -112,6 +190,7 @@ These are constructor arguments of `DynamicMaxTokensChatCompletionsClient`
 | `context_overflow_recovery` (client) | `False` | When `True`, a request the model server rejects with HTTP 400 or 413 and the error code `context_length_exceeded` does not end the episode while a completed turn can still be dropped: Stirrup drops the latest one and sends the request again. See [Context overflow recovery](#context-overflow-recovery) for the model server settings it needs and what bounds repeated recovery. |
 | `min_compaction_summary_words` (agent) | `1` | Minimum word count for a context-compaction summary, counted after a leading `<think>` block is stripped. The agent makes up to 3 summary attempts (the last one without tools) and never replaces the history with an unusable summary: when every attempt is unusable, the episode ends as a failed response on the turns so far, classified `agent_invalid_output`, so it is graded as the model's result and not retried. |
 | `context_summarization_cutoff` (agent) | `0.7` | Fraction of the context window, above 0 and at most 1, at which Stirrup replaces the history with a summary. `None` never summarizes, so an episode that reaches the context limit ends there. See [Keeping the recorded history](#keeping-the-recorded-history). |
+| `strip_unparsed_tool_blocks` (client) | `True` | When `True`, a tool-call block the provider's parser left in an assistant turn's text is removed from the history sent back to the model. |
 
 Thinking control (`enable_thinking`, and the thinking-off turn of
 `truncation_recovery`) is sent as `extra_body.chat_template_kwargs`. It only
@@ -157,8 +236,9 @@ change that history, so the next call matches no recorded call. To keep the hist
 defaults. Long episodes then end at the context limit.
 
 Two rewrites stay. An assistant turn with no parsed tool call goes back to the model without its `<tool_call>` and
-`<function=` text. Reasoning that the model server returns in its own field, not inline as `<think>`, is not sent
-back. The call after such a turn does not continue it.
+`<function=` text; `strip_unparsed_tool_blocks: false` sends it back as the model wrote it. Reasoning that the model
+server returns in its own field, not inline as `<think>`, is not sent back. The call after such a turn does not
+continue it.
 
 ## Licensing
 

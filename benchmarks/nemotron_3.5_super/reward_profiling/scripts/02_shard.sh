@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # 02 - Deal a materialized sweep into N sibling sweep directories, one per Slurm job.
 #
 # Only needed to go past one job's node ceiling (~16: --segment needs a topology-contiguous

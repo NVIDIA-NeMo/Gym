@@ -923,8 +923,8 @@ def _finish(jobs: dict[int, subprocess.Popen]) -> dict[int, str]:
 
 @_NEEDS_SHELL_TOOLS
 def test_two_jobs_whose_ids_pick_the_same_ports_each_start_a_collector_of_their_own(tmp_path):
-    # Job ids 426 apart pick the same first slot, and both collectors start before either binds. The one that loses
-    # the bind exits, and its job starts its collector again on other ports before any of its steps sends to them.
+    # Job ids 426 apart pick the same first slot, and both collectors start before either binds. At least one job
+    # must retry, but both may retry before each owns all three ports. Each must recover before sending telemetry.
     bin_dir = _fake_slurm_tools(tmp_path)
     barrier = tmp_path / "bind"
     jobs = {
@@ -948,7 +948,7 @@ def test_two_jobs_whose_ids_pick_the_same_ports_each_start_a_collector_of_their_
         assert output.endswith(f"Gym telemetry collector of Slurm job {job_id}")
         health_ports.add(health)
     assert len(health_ports) == 2
-    assert sum("otel_collector exited on ports" in output for output in outputs.values()) == 1
+    assert any("otel_collector exited on ports" in output for output in outputs.values())
 
 
 @_NEEDS_SHELL_TOOLS

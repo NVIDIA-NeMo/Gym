@@ -80,7 +80,10 @@ such rollouts anyway; `account_errors` in the verify response still lists them.
 An evaluation script reads the accounts too. Several rollouts graded at once on one Google account can exceed its
 per-minute read quota, and the upstream retry (3 tries, 5 s apart) ends inside that window, so the script fails
 without having checked anything. A failed evaluation whose reason contains one of `evaluation_rate_limit_markers`
-is masked as `evaluation_rate_limited`. Lower `max_active_sandboxes`, or the number of runs on the account set,
+runs again after each wait in `evaluation_rate_limit_backoff_s` (15, 30, 60, 60, 60 and 60 s by default, which
+outlasts a per-minute quota window). The first rerun that is not rate limited gives the score; if the last one is
+rate limited too, the rollout is masked as `evaluation_rate_limited`. The task container and the account lock
+stay held during the waits. Lower `max_active_sandboxes`, or the number of runs on the account set,
 when these appear.
 
 The aggregate metrics are `toolathlon_verified/pass_rate`, `scored_rollouts`, `ran_out_of_steps` and
@@ -118,6 +121,12 @@ other and are scored as model failures.
 The account lock does not limit the request rate of an account. GitHub's secondary rate limit counts all content
 creation by one account, across tasks and runs; reduce the number of concurrent runs when rows masked as
 `github_rate_limited` or `preprocess_failed` appear.
+
+**Task container size.** A task container runs the task's MCP servers, and for some tasks a browser, so it needs
+several GB of memory. `sandbox_config.resources` sets `cpu`, `memory_mib` and `disk_gib` for every task container,
+for example `{cpu: 4, memory_mib: 8192}`. It is unset by default, which leaves the size to the sandbox provider. Set
+it on a provider whose default is smaller: OpenSandbox gives a sandbox 1 CPU and 2048 MiB, and a task container
+that exceeds its memory limit is killed, which ends the rollout with a verifier error.
 
 **Notion sign-in.** The Notion tasks' preprocess signs in through `.mcp-auth` in the account set. Its refresh
 token changes on every use, so a copy would go stale and would invalidate the account set's own. The folder is

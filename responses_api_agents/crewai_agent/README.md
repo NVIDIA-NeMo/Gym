@@ -141,7 +141,7 @@ crew's calls in flight, kills a running shell command, and writes its report bef
 
 The runtime is a pinned standalone CPython with CrewAI, `aiohttp` and `mcp` installed at this server's versions,
 built by the Agent Server for the sandbox's architecture and C library with
-[`SandboxPythonRuntime`](../../nemo_gym/agents/utils/sandbox_python.py) and cached under `sandbox_python` in Gym's
+[`SandboxPythonRuntime`](../../nemo_gym/sandbox/python_runtime.py) and cached under `sandbox_python` in Gym's
 `cache_dir`. Building needs `uv` on the Agent Server and a wheel of every dependency for the sandbox's platform. The
 sandbox needs no Python, network or `uv` of its own. The runtime lives in `/tmp/nemo-gym-crewai-runtime-<key>`,
 outside the task directory and `HOME`, and a later session in the same sandbox reuses it. Each new sandbox receives
@@ -183,7 +183,9 @@ it.
 
 Seeds the adapter cannot serve answer 422: a required grant other than `mcp`, no lent sandbox and no
 `sandbox_provider`, a sandbox connection other than `direct`, a relative `workdir` (lent or in `sandbox_config`), a
-`SandboxAccess.user` override, and a loopback model URL for a remote sandbox provider.
+`SandboxAccess.user` override, a loopback model URL for a remote sandbox provider, and a `SandboxAccess.env` entry
+whose name begins with `NEMO_GYM_` or is not a shell variable name, or whose value holds a NUL character (see
+[Check the environment variables of a borrowed sandbox](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#check-the-environment-variables-of-a-borrowed-sandbox)).
 Activations that ask for tools the grants cannot provide answer 422: tool names that collide (with `shell` or with each
 other) after CrewAI sanitizes them, and request tools that no grant serves. A required MCP grant that does not list its
 tools fails the activation with 503 before the first model call, which the Environment Server retries; an optional one

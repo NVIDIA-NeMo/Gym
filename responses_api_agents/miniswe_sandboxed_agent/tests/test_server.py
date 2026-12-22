@@ -1349,7 +1349,7 @@ async def test_real_harness_cleanup_failure_reaches_verify_and_recovery(
         return await execute_command(command, **kwargs)
 
     real.sandbox.exec = exec_with_cleanup_timeout
-    produced = await real.execute(15)
+    produced = await real.execute(30)
     model_client.close()
     response, outcome, _ = produced
     assert outcome.reason == ("nonzero_exit" if final == "limits_exceeded" else "infrastructure_error")

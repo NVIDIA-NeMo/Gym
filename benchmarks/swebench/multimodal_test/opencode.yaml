@@ -13,12 +13,15 @@ config_paths:
 
 environment_routing_mode: taskset
 environment_server_routes:
-  "swebench:multimodal_test": swebench_multimodal_test_opencode_single_agent_turn
+  "swebench/multimodal_test": swebench_multimodal_test_opencode_single_agent_turn
 
 swebench_multimodal_test_opencode_agent_resources_server:
   _inherit_from: swebench_resources_server
   resources_servers:
     swebench:
+      # Some test suites download files while they run (p5.js, react-pdf, Chart.js, Carbon), as the upstream harness
+      # allows; the agent's sandbox stays on the provider's rule.
+      verification_network_mode: public
       allowed_agents: [opencode_agent]
       num_workers: 1
       evaluation_spec_source: row
@@ -29,7 +32,7 @@ swebench_multimodal_test_opencode_agent_resources_server:
       datasets:
         - name: swebench_multimodal_test
           type: benchmark
-          taskset: "swebench:multimodal_test"
+          taskset: "swebench/multimodal_test"
           jsonl_fpath: benchmarks/swebench/data/swebench_multimodal_test_benchmark.jsonl
           prepare_script: benchmarks/swebench/multimodal_test/prepare.py
           num_repeats: 3

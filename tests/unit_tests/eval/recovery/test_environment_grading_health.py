@@ -205,6 +205,7 @@ class _ObservedDependencies(_Client):
                 from resources_servers.math_tool_rewards.app import (
                     ToolRewardServer as MathServer,
                 )
+                from resources_servers.math_with_judge.tests.sandbox_fixtures import TEST_VERIFIER_ACCESS
 
                 server = MathServer(
                     config=MathConfig(
@@ -246,7 +247,11 @@ class _ObservedDependencies(_Client):
                     f"/ng-rollout/{current_rollout_id()}/verify",
                     json=kwargs["json"]
                     | (
-                        {"expected_answer": "3", "question": "Solve the task"}
+                        {
+                            "expected_answer": "3",
+                            "question": "Solve the task",
+                            "ng_sandbox_access": TEST_VERIFIER_ACCESS.model_dump(mode="json"),
+                        }
                         if self.verifier == "math_tool_rewards"
                         else {"expected_answer": "A" if self.reward else "B", "extraction_mode": "full_response"}
                     ),

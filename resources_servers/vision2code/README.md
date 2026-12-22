@@ -54,8 +54,8 @@ uv sync --locked --project resources_servers/vision2code
 source resources_servers/vision2code/.venv/bin/activate
 ```
 
-The worker needs Enroot. Build the renderer image on a Docker host and place the resulting
-`.sqsh` on the worker:
+The default renderer needs Enroot on the worker. Build the renderer image on a Docker
+host and place the resulting `.sqsh` on the worker:
 
 ```bash
 docker build -t vision2code-render:1 resources_servers/vision2code/container
@@ -66,6 +66,26 @@ The [container](container/) pins Python, rendering libraries, and fonts. Rebuild
 `.sqsh` when these change. [Enroot configuration](enroot/) gives each attempt a read-only
 rootfs, private `/workspace`, and network/PID isolation. References and host credentials
 are not mounted. The worker or scheduler must provide CPU/memory limits.
+
+To render off the worker, the worker needs neither Enroot nor the `.sqsh` file. Add
+[the OpenSandbox provider config](../../nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml)
+to `config_paths`, set `sandbox_provider: sandbox`, and set `sandbox_image` to the same
+image pushed to a registry that the sandbox service can pull (`linux/amd64` for most
+deployments). Each attempt then gets its own remote sandbox with a deny-all egress policy
+and the limits in `sandbox_resources`. It takes `cpu`, `memory_mib`, `disk_gib`, `gpu` and
+`gpu_type`, with `cpu: 1` and `memory_mib: 4096` by default, and it refuses unknown names.
+The program runs as `nobody` in a `/workspace` it owns. A root process then copies the
+output into a private directory, in one read, before it is checked and downloaded. This copy
+holds only while the program cannot get root. On some deployments, the sandbox's command
+service runs a command as root for any process in the sandbox that asks. There, the program
+can replace the copy before the download. The host still checks the downloaded image, so the
+program can only swap in another valid image. Other providers are refused, because they cannot
+give the program the same isolation.
+
+For an inline OpenSandbox configuration, set `operations.background_exec: true` under
+`opensandbox`. Without it, a timeout returns like a failed program, so the score stays zero
+but the revision feedback can tell the model that its code failed. The supplied OpenSandbox
+configuration already sets it.
 
 Programs receive `OUTPUT_PATH`, `TARGET_WIDTH`, and `TARGET_HEIGHT`. For Matplotlib,
 [launcher.py](launcher.py) redirects saves to the output path at target size and 100 DPI,
@@ -267,7 +287,9 @@ setups, not an isolated test of pass count. [Recorded settings and score provena
 ## Failures and artifacts
 
 Code errors, execution timeouts, and missing/invalid images receive zero reward. Infrastructure,
-reference-image, and judge failures are masked and excluded from scored aggregates.
+reference-image, and judge failures are masked and excluded from scored aggregates. On
+OpenSandbox, a program that runs out of memory is a code error only when the provider confirms
+the kill. Otherwise the render is an infrastructure failure, so it is retried and then masked.
 Each attempt saves the Python code, reference, generated image, execution diagnostics,
 judge output, and result in its own artifact directory.
 
