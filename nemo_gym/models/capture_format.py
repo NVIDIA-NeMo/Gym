@@ -25,7 +25,9 @@ stored once per rollout under ``blobs/<rollout_id>/<sha256>`` next to the captur
 of each one it replaced and leaves ``null`` there. All of this sits under one ``capture_format`` key, which a
 ``full`` line never has, so no value inside an exchange can be mistaken for a reference.
 
-Readers rebuild the full exchange. Consecutive calls share the item objects of their common prefix, and each
+Version 3 adds a prompt token delta against an earlier response, independently of request history.
+Only lines that can serve as prompt bases or extend them use this version. Readers rebuild the full exchange.
+Consecutive calls share the item objects of their common prefix, and each
 blob is read once, so a fully read rollout holds about its unique content rather than every copy of it.
 """
 
@@ -41,6 +43,7 @@ from typing import Any, Literal
 
 import orjson
 
+from nemo_gym.trajectory.prompt_tokens import DELTA, Prompt, PromptReader
 from nemo_gym.utils.data_url_blobs import (  # noqa: F401  (BLOB_DIR_NAME, BLOB_MIN_CHARS: this module's interface)
     BLOB_DIR_NAME,
     BLOB_MIN_CHARS,
@@ -59,6 +62,7 @@ CaptureFormat = Literal["full", "delta"]
 CAPTURE_FORMAT_KEY = "capture_format"
 # Starts at 2: captures written by this format before it was upstreamed already carry it, and stay readable.
 DELTA_FORMAT_VERSION = 2
+_PROMPT_VERSION = 3
 # The request fields that hold a conversation's history, by dialect: Responses, then Chat and Messages.
 HISTORY_KEYS = ("input", "messages")
 
@@ -114,7 +118,8 @@ class _WrittenCall:
 
     model_call_id: str
     offset: int
-    history_key: str
+    history_key: str | None
+    prompt_blocks: tuple[bytes, ...]
     item_digests: bytes
     value_digests: dict[str, bytes]
 
@@ -124,6 +129,7 @@ class PreparedExchange:
     """Digests of one exchange's request, computed before the file lock is taken."""
 
     exchange: dict[str, Any]
+    prompt: Prompt | None = None
     history_key: str | None = None
     item_digests: bytes = b""
     value_digests: dict[str, bytes] = field(default_factory=dict)
@@ -147,7 +153,7 @@ class DeltaCaptureWriter:
 
     def prepare(self, exchange: dict[str, Any]) -> PreparedExchange:
         """Hash the request's history items and large fields; the costly part, done outside the file lock."""
-        prepared = PreparedExchange(exchange=exchange)
+        prepared = PreparedExchange(exchange=exchange, prompt=Prompt.from_payload(exchange.get("response")))
         request = exchange.get("request")
         key = history_key(request)
         if key is None:
@@ -179,6 +185,18 @@ class DeltaCaptureWriter:
             spec.update(base_model_call_id=base.model_call_id, history_key=key, shared_prefix=shared)
             if inherited:
                 spec["inherited_keys"] = inherited
+        if prepared.prompt is not None:
+            with self._lock:
+                recent = list(self._recent.get(rollout_id, ()))
+            bases = (
+                (call.model_call_id, call.prompt_blocks)
+                for call in reversed(recent)
+                if call.prompt_blocks and _line_starts_with_call(fd, call)
+            )
+            line["response"], delta = prepared.prompt.encode(exchange["response"], bases)
+            spec["version"] = _PROMPT_VERSION
+            if delta:
+                spec[DELTA] = delta
         blobs: list[list[Any]] = []
         line = extract_data_urls(line, [], blobs)
         if blobs:
@@ -193,12 +211,17 @@ class DeltaCaptureWriter:
     def remember(self, rollout_id: str, prepared: PreparedExchange, offset: int) -> None:
         """Record a line that is now durable at ``offset`` as a candidate base for later calls."""
         model_call_id = prepared.exchange.get("model_call_id")
-        if prepared.history_key is None or not isinstance(model_call_id, str) or not model_call_id:
+        if (
+            (prepared.history_key is None and prepared.prompt is None)
+            or not isinstance(model_call_id, str)
+            or not model_call_id
+        ):
             return
         written = _WrittenCall(
             model_call_id=model_call_id,
             offset=offset,
             history_key=prepared.history_key,
+            prompt_blocks=prepared.prompt.blocks if prepared.prompt else (),
             item_digests=prepared.item_digests,
             value_digests=prepared.value_digests,
         )
@@ -216,6 +239,11 @@ class DeltaCaptureWriter:
                         rollout_id,
                         _RECENT_ROLLOUTS,
                     )
+            # A retry can reuse a call ID. Readers resolve that ID to its latest line.
+            for previous in recent:
+                if previous.model_call_id == model_call_id:
+                    recent.remove(previous)
+                    break
             recent.append(written)
             self._recent[rollout_id] = recent
             while len(self._recent) > _RECENT_ROLLOUTS:
@@ -255,16 +283,37 @@ def _line_starts_with_call(fd: int, call: _WrittenCall) -> bool:
     return head.startswith(b"{") and orjson.dumps(call.model_call_id) in head
 
 
+def _validate_format(spec: object) -> None:
+    if isinstance(spec, dict):
+        if spec.get("version") == DELTA_FORMAT_VERSION and DELTA not in spec:
+            return
+        if spec.get("version") == _PROMPT_VERSION:
+            return
+    raise CaptureDecodeError(f"unsupported capture format {spec!r}")
+
+
+def _restore_prompt(reader: PromptReader, line: dict, spec: dict) -> None:
+    if spec["version"] == DELTA_FORMAT_VERSION:
+        return
+    try:
+        if DELTA not in spec and Prompt.from_payload(line.get("response")) is None:
+            raise ValueError("missing prompt token base")
+        line["response"] = reader.decode(line.get("response"), call_id=line.get("model_call_id"), spec=spec)
+    except ValueError as exc:
+        raise CaptureDecodeError(str(exc)) from exc
+
+
 class CaptureReader:
     """Rebuilds the exchanges of one rollout's capture file, line by line in file order.
 
     With ``payloads`` the reader returns full exchanges. It keeps each delta line's rebuilt request so later lines
     can extend it, shares the prefix items of a full-format line with the earlier call it continues, and reads each
     blob once. Without ``payloads`` it returns metadata views: the request keeps only its small fields (no history,
-    tools or instructions) and ``request_raw`` is dropped, so nothing grows with the conversation.
+    tools or instructions) and ``request_raw`` is dropped. Prompt bases retain only their new token suffixes.
     """
 
     def __init__(self, blob_dir: Path, *, payloads: bool = True) -> None:
+        self._prompts = PromptReader()
         self._blob_dir = blob_dir
         self._payloads = payloads
         self._requests: dict[str, dict[str, Any]] = {}
@@ -276,8 +325,7 @@ class CaptureReader:
         if CAPTURE_FORMAT_KEY not in line:
             return self._full_line(line)
         spec = line.pop(CAPTURE_FORMAT_KEY)
-        if not isinstance(spec, dict) or spec.get("version") != DELTA_FORMAT_VERSION:
-            raise CaptureDecodeError(f"unsupported capture format {spec!r}")
+        _validate_format(spec)
         request = line.get("request")
         base_id = spec.get("base_model_call_id")
         inherited = spec.get("inherited_keys") or []
@@ -300,6 +348,7 @@ class CaptureReader:
                 continue
             _set_path(line, path, self._blob(digest))
         if not self._payloads:
+            _restore_prompt(self._prompts, line, spec)
             return _metadata_view(line, drop={key, *inherited})
         if base_id is not None:
             base = self._requests.get(base_id) if isinstance(base_id, str) else None
@@ -316,6 +365,7 @@ class CaptureReader:
                 if name not in base:
                     raise CaptureDecodeError(f"inherited field {name!r} is not on the base call")
                 request[name] = base[name]
+        _restore_prompt(self._prompts, line, spec)
         model_call_id = line.get("model_call_id")
         if isinstance(request, dict) and isinstance(model_call_id, str):
             # A copy, so a caller replacing a field of the returned request cannot change what later lines extend.
@@ -470,14 +520,14 @@ class CaptureOpeningReader:
 
     Each returned exchange's request is ``{OPENING_KEY: key}`` and ``request_raw`` is dropped. A delta line takes the
     parts of its opening it does not hold from the earlier call it extends. No blob is read: an image in an opening
-    counts by the digest its blob is named by. The reader keeps a few keys per call, so its memory grows with the
-    number of calls, not with what their requests hold. A line raises ``CaptureDecodeError`` when its opening cannot
-    be rebuilt. Treat the exchanges as read-only.
+    counts by the digest its blob is named by. The reader keeps opening keys and prompt token suffixes. A line
+    raises ``CaptureDecodeError`` when its opening or prompt cannot be rebuilt. Treat the exchanges as read-only.
     """
 
     def __init__(self) -> None:
         # Per call: for each opening field it has, ("value", key) for instructions, system and a history that is not
         # a list, or ("list", key of the first item, length) for a history list. Keys are None for empty fields.
+        self._prompts = PromptReader()
         self._fields: dict[str, dict[str, tuple[Any, ...]]] = {}
 
     def decode(self, line: dict[str, Any]) -> dict[str, Any]:
@@ -488,8 +538,7 @@ class CaptureOpeningReader:
         base: dict[str, tuple[Any, ...]] | None = None
         key, shared, inherited = None, 0, []
         if spec is not None:
-            if not isinstance(spec, dict) or spec.get("version") != DELTA_FORMAT_VERSION:
-                raise CaptureDecodeError(f"unsupported capture format {spec!r}")
+            _validate_format(spec)
             inherited = spec.get("inherited_keys") or []
             if not isinstance(inherited, list) or not all(isinstance(name, str) for name in inherited):
                 raise CaptureDecodeError("inherited_keys must be a list of field names")
@@ -519,6 +568,7 @@ class CaptureOpeningReader:
                 if _in_opening(path, request, extended=key if shared else None):
                     # The image counts by the digest its blob is named by, as ``opening_key`` counts it inline.
                     _set_path(line, path, f"sha256:{digest}")
+            _restore_prompt(self._prompts, line, spec)
         if not isinstance(request, dict):
             line["request"] = None
             return line
