@@ -461,7 +461,10 @@ Claude Code's own timeout for the request (`API_TIMEOUT_MS`) expired, or else `A
 `Your computer went to sleep`, `API returned an empty or malformed response`,
 `Can't reach the API server`, `No internet route` or `Couldn't connect through your proxy`. The turn is then `failed`
 with `model_transport_error`,
-as a turn that ended for an API error without a status. Where the agent reads neither a status nor one of these
+as a turn that ended for an API error without a status. A status stated in the same text wins over these wordings.
+`API returned an empty or malformed response (HTTP 200)` can also come from a proxy or gateway that always answers
+that way; the turn is then retried only up to the attempt caps, as after a 503, so a run that used up its retries on
+it points at the endpoint, not at the model. Where the agent reads neither a status nor one of these
 wordings, it reports `model_context_limit`.
 In the third, Claude Code ended the turn itself with automatic compaction on: the
 terminal reason is `rapid_refill_breaker`, `api_error` is `autocompact_thrashing`, and the text says that the context

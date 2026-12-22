@@ -463,6 +463,13 @@ GATEWAY_HINT = " If it persists, check your inference gateway (model.example)."
             OutcomeAction.VERIFY,
         ),
         (f"API Error: 400 {OUTPUT_BUDGET_ABOVE_WINDOW[0]}", 400, "server_error", OutcomeAction.VERIFY),
+        # A stated status wins over a wording of a request without a complete response in the same text.
+        (
+            "API Error: Stream idle timeout - partial response received \u00b7 API Error: 503 Service Unavailable",
+            503,
+            "server_error",
+            OutcomeAction.RETRY,
+        ),
     ],
     ids=[
         "503",
@@ -472,6 +479,7 @@ GATEWAY_HINT = " If it persists, check your inference gateway (model.example)."
         "403 after a hint",
         "the output-token parameter",
         "an output budget above the whole window",
+        "a status beside a wording without a response",
     ],
 )
 async def test_compaction_that_failed_for_another_reason_is_a_failed_model_request(
