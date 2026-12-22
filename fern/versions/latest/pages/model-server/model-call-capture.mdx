@@ -551,6 +551,10 @@ carries the three required token fields and the same values for every token-meta
 has. If any value differs, the copy keeps its entire group; matching item IDs alone are not enough.
 A copy loses its whole group, including a null `routed_experts` placeholder, or none of it. Item ids
 stay, so a copy still joins to its canonical item.
+For calls whose tokens are absent from `response.output`, look up the turn's single
+`model_calls[0].model_call_id` in `ng_trajectory.model_calls` and read that call's `response`.
+NeMo Gym removes complete token groups from the turn's answer or reasoning only when that field
+matches the linked response's projection exactly. Missing or ambiguous links leave the turn intact.
 A raw response string that could not be parsed keeps whatever it contains.
 
 Harnesses built on litellm keep each answer's token metadata in its chat message's `provider_specific_fields` and

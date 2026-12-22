@@ -116,6 +116,8 @@ def _turn_content(request: Any, response: Any) -> tuple[Any, Any, Any, int]:
     choices = response.get("choices") if isinstance(response, dict) else None
     if isinstance(choices, list) and choices and isinstance(choices[0], dict):
         message = choices[0].get("message") or {}
+        if not isinstance(message, dict) or not isinstance(message.get("tool_calls") or [], list):
+            return question, None, None, 0
         reasoning = message.get("reasoning_content") or message.get("reasoning")
         answer = {key: value for key, value in message.items() if key not in ("reasoning_content", "reasoning")}
         return question, answer, reasoning, len(message.get("tool_calls") or [])
