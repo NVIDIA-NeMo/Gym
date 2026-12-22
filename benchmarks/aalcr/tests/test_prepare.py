@@ -7,9 +7,11 @@ from unittest.mock import MagicMock, patch
 from zipfile import ZipFile
 
 import pytest
+from omegaconf import OmegaConf
 
 from benchmarks.aalcr import prepare as v1_0
 from benchmarks.aalcr import prepare_v1_1 as v1_1
+from nemo_gym.data.dataset_preparation import TrainDataProcessor, TrainDataProcessorConfig
 
 
 ROW = {
@@ -32,7 +34,7 @@ def _documents_zip() -> bytes:
 
 
 @pytest.mark.parametrize("module", [v1_0, v1_1], ids=["v1.0", "v1.1"])
-def test_prepare_pins_dataset_and_records_provenance(module, tmp_path) -> None:
+def test_prepare_and_strictly_collate_current_and_historical_rows(module, tmp_path) -> None:
     output_fpath = tmp_path / module.OUTPUT_FPATH.name
     response = MagicMock(content=_documents_zip())
 
@@ -71,7 +73,8 @@ What percentage?
 
 END QUESTION
 """
-    assert json.loads(output_fpath.read_text()) == {
+    prepared_row = json.loads(output_fpath.read_text())
+    assert prepared_row == {
         "responses_create_params": {"input": [{"role": "user", "content": prompt}]},
         "task_id": "28",
         **ROW,
@@ -80,6 +83,25 @@ END QUESTION
         "aa_lcr_dataset_revision": module.DATASET_REVISION,
         "aa_lcr_judge_protocol": module.JUDGE_PROTOCOL,
     }
+
+    # Older prepared rows have the same schema except for the task ID.
+    historical_row = prepared_row.copy()
+    del historical_row["task_id"]
+    with output_fpath.open("a") as rows:
+        rows.write(json.dumps(historical_row) + "\n")
+
+    config_name = "config.yaml" if module is v1_0 else "config_v1_1.yaml"
+    config = OmegaConf.load(v1_0.BENCHMARK_DIR / config_name)
+    processor = TrainDataProcessor()
+    settings = TrainDataProcessorConfig(output_dirpath=str(tmp_path), mode="train_preparation")
+    instances = processor.load_and_validate_server_instance_configs(settings, config)
+    dataset = instances[0].datasets[0]
+    dataset.jsonl_fpath = str(output_fpath)
+    dataset.num_repeats = 1
+    paths = processor._collate_samples_single_type(
+        "benchmark", instances, output_dir=tmp_path / "collated", task_data_validation="error"
+    )
+    assert sum(len(path.read_text().splitlines()) for path in paths) == 2
 
 
 @pytest.mark.parametrize("module", [v1_0, v1_1], ids=["v1.0", "v1.1"])
