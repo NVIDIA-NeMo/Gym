@@ -9,6 +9,7 @@ slurm:
   partition: interactive
   qos: normal
   container-mounts: /lustre:/lustre,${oc.env:PWD}:${oc.env:PWD}
+  gpus-per-node: "8"
 
 slurm_run:
   account: nemotron_agents_dev
@@ -30,6 +31,8 @@ shared_run_warmup_env_vars:
   SBATCH_CPU_PARTITION: cpu_short
   SBATCH_CPU_QOS: normal
   MOUNTS: /lustre:/lustre,${oc.env:PWD}:${oc.env:PWD},${oc.env:PWD}:/opt/Gym
+
+  MOONCAKE_SSD_PATH: /raid/scratch
 
   LOCAL_RIPGREP_BINARY_PATH: /lustre/fsw/portfolios/nemotron/projects/nemotron_agents_dev/users/bxyu/pipeline/results/rg
 
