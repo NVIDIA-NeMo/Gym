@@ -19,11 +19,14 @@ import { pathToFileURL } from "node:url";
 const GATEWAY_START_TIMEOUT_MS = 180_000;
 const GATEWAY_STOP_TIMEOUT_MS = 10_000;
 const POLL_MS = 500;
-// Consecutive polls that must find only background commands running before the turn ends without a `ready` answer,
-// which, unlike `ready`, does not close admission.
-const SETTLED_POLLS = 2;
-// Consecutive `gateway.suspend.prepare` requests that fail before the wait gives up. A status the Gateway answers
-// with, `busy` included, starts the count again.
+// For a turn that waits for sub-agents: how long after an answer that shows no agent work, `ready` or only background
+// commands running, the Gateway is asked again. The turn ends when that second answer shows no agent work either. One
+// such answer is not the end of the turn: when a sub-agent reaches its run timeout, OpenClaw 2026.11.5 can give up its
+// wait for the sub-agent first, look at it again 5 s later and only then tell the session that started it. In between
+// the Gateway has no active work.
+const SETTLE_MS = 8_000;
+// Consecutive polls with a failed `gateway.suspend.prepare` or `gateway.suspend.resume` request before the wait gives
+// up. A poll the Gateway answers, `busy` included, starts the count again.
 const MAX_POLL_FAILURES = 10;
 
 const [launcher, ...agentArgs] = process.argv.slice(2);
@@ -114,35 +117,60 @@ const onlyBackgroundCommandsRun = (prepared) =>
   Array.isArray(prepared.writeCustody) &&
   prepared.writeCustody.every((write) => write?.count === 0);
 
-async function waitUntilGatewayIdle(call) {
+// Whether the turn the command ran started sub-agents or yielded to wait for one, as `openclaw agent --json` of
+// OpenClaw 2026.11.5 prints it. Their results reach the root session as later turns, so only such a turn can still
+// expect one when the Gateway reports no active work.
+function waitsForSubAgents(printed) {
+  try {
+    const result = JSON.parse(printed).result;
+    return result?.meta?.yielded === true || result?.acceptedSessionSpawns?.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+async function waitUntilGatewayIdle(call, confirmIdle) {
   // One request id: a repeated prepare answers for the same suspension instead of opening another.
   const requestId = `nemo-gym-${randomUUID()}`;
-  let settledPolls = 0;
+  // True when the answer before this one, one settle time ago, showed no agent work.
+  let confirming = false;
   let failures = 0;
   for (;;) {
     if (stopping) return;
     if (gatewayStopped) throw new Error(`Gateway exited with status ${await gatewayExit} while work was active`);
     let prepared;
+    let settled = false;
+    let ends = false;
+    let method = "gateway.suspend.prepare";
     try {
-      prepared = await call("gateway.suspend.prepare", rpcOptions, { requestId });
+      prepared = await call(method, rpcOptions, { requestId });
+      settled = prepared?.status === "ready" || onlyBackgroundCommandsRun(prepared);
+      // A `ready` answer needs a second one only when a sub-agent's result can still arrive. An answer that finds
+      // only background commands always needs one: unlike `ready`, it does not close admission.
+      ends = settled && (confirming || (prepared.status === "ready" && !confirmIdle));
+      // An answer with a suspension id holds admission closed, so work that OpenClaw starts on its own is refused.
+      // Only the answer that ends the turn keeps it.
+      if (prepared?.suspensionId && !ends) {
+        method = "gateway.suspend.resume";
+        await call(method, rpcOptions, { suspensionId: prepared.suspensionId });
+      }
       failures = 0;
     } catch (error) {
       if (stopping) return;
       if (++failures >= MAX_POLL_FAILURES) {
-        throw new Error(`gateway.suspend.prepare failed ${failures} times in a row: ${error.message}`);
+        throw new Error(`${method} failed ${failures} times in a row: ${error.message}`);
       }
-      log(`gateway.suspend.prepare failed, retrying: ${error.message}`);
+      log(`${method} failed, retrying: ${error.message}`);
+      settled = false;
     }
-    if (prepared?.status === "ready") return;
-    if (onlyBackgroundCommandsRun(prepared)) {
-      if (++settledPolls >= SETTLED_POLLS) {
+    if (ends) {
+      if (prepared.status !== "ready") {
         log("agents are finished; a background command still runs and stops with the Gateway");
-        return;
       }
-    } else {
-      settledPolls = 0;
+      return;
     }
-    await sleep(POLL_MS);
+    confirming = settled;
+    await sleep(settled && confirmIdle ? SETTLE_MS : POLL_MS);
   }
 }
 
@@ -158,7 +186,7 @@ try {
   agent.stdout.setEncoding("utf8");
   agent.stdout.on("data", (chunk) => (stdout += chunk));
   status = await exited(agent);
-  await waitUntilGatewayIdle(callGatewayFromCli);
+  await waitUntilGatewayIdle(callGatewayFromCli, waitsForSubAgents(stdout));
 } catch (error) {
   log(error.message);
   status ||= 1;

@@ -588,11 +588,19 @@ So with `subagents: true` each activation runs `run_gateway_turn.mjs` under the 
 The script starts an OpenClaw Gateway in the sandbox on a free loopback port with a token it generates, sends the
 turn with `openclaw agent --json`, and stops the Gateway before it exits. A sub-agent's result reaches the session
 that started it as a later turn of that session, after `openclaw agent` has returned. The script therefore waits
-until the Gateway reports no active work (`gateway.suspend.prepare` answers `ready`, which also stops the Gateway
-from admitting new work) and only then stops it. A background `exec` command that is still running, such as a
-server the agent started, does not hold the turn open: once it is the only work the Gateway reports and no write
-is pending, the turn ends and the command stops with the Gateway, as it stops with `openclaw agent --local`.
-The wait ends with a failed turn, exit status 1 and the reason on stderr, when 10 requests in a row fail; a `busy`
+until the Gateway reports no active work (`gateway.suspend.prepare` answers `ready`) and only then stops it. A
+background `exec` command that is still running, such as a server the agent started, does not hold the turn open:
+once it is the only work the Gateway reports and no write is pending, the turn ends and the command stops with the
+Gateway, as it stops with `openclaw agent --local`.
+
+For a turn that started sub-agents or yielded to wait for one, one answer without active work does not end the
+turn: when a sub-agent reaches the run timeout its `sessions_spawn` call set, OpenClaw can report no active work
+for 5 seconds before it tells the session that started the sub-agent. The script asks again 8 seconds later and
+ends the turn when the Gateway still reports no active work, so such a turn takes 8 seconds longer. A `ready`
+answer stops the Gateway from admitting new work, so the script reopens admission with `gateway.suspend.resume`
+after each one that does not end the turn.
+
+The wait ends with a failed turn, exit status 1 and the reason on stderr, when 10 polls in a row fail; a `busy`
 answer starts that count again. Such a turn is a failed run, not one that reached its deadline.
 
 A sub-agent runs on the configured model only, through a provider entry of its own (`nemo-subagents`, set as

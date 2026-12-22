@@ -16,6 +16,8 @@ import pytest
 pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
 
 SCRIPT = Path(__file__).resolve().parents[1] / "run_gateway_turn.mjs"
+# The tests run a copy of the script that asks an idle Gateway again after this long instead of 8 seconds.
+SETTLE_MS = 300
 
 # `openclaw gateway run` serves until SIGTERM; `openclaw agent` prints what the test prepared.
 _LAUNCHER = """
@@ -46,12 +48,21 @@ if (command === "gateway") {
 # is counted in `activeCount` and listed in `writeCustody`, and has no blocker.
 # A `prepare.script` file lists what the first `gateway.suspend.prepare` requests meet instead, one entry each:
 # `transport` (no answer: the connection closed), `refused` (the Gateway answers with an error), `retryable` (it
-# answers with an error it marks retryable) or `busy`. The errors have the shape OpenClaw 2026.11.5 throws.
+# answers with an error it marks retryable), `busy` or `ready`. The errors have the shape OpenClaw 2026.11.5 throws.
+# `gateway.suspend.resume` reopens admission; a `resume.failures` file holds how many of its first requests fail.
+# A `result.after_ms` file holds how long after the first resume a sub-agent's result reaches the root session: the
+# next `gateway.suspend.prepare` then finds the root session's run.
 _GATEWAY_SDK = """
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 const dir = process.env.FAKE_DIR;
 let prepared = 0;
 let scripted = 0;
+let resumed = 0;
+let rootRuns = 0;
+function ready() {
+  appendFileSync(`${dir}/order.log`, "gateway idle\\n");
+  return { status: "ready", suspensionId: "suspension", activeCount: 0, blockers: [], writeCustody: [] };
+}
 export function isGatewayClientRequestError(error) {
   return error instanceof Error && error.name === "GatewayClientRequestError" &&
     typeof error.gatewayCode === "string" && typeof error.retryable === "boolean";
@@ -75,6 +86,7 @@ export async function callGatewayFromCli(method, options, params) {
     if (step === "retryable") {
       throw requestError("UNAVAILABLE", "another gateway suspension is already prepared", true);
     }
+    if (step === "ready") return ready();
     if (step === "busy") {
       const blockers = [{ kind: "chat-run", count: 1 }];
       return { status: "busy", reason: "active-work", activeCount: 1, blockers, writeCustody: [] };
@@ -82,6 +94,11 @@ export async function callGatewayFromCli(method, options, params) {
     const busy = Number(readFileSync(`${dir}/busy`, "utf8"));
     const writes = existsSync(`${dir}/writes`) ? Number(readFileSync(`${dir}/writes`, "utf8")) : 0;
     const background = existsSync(`${dir}/background`) ? [{ kind: "background-exec", count: 1 }] : [];
+    if (rootRuns > 0) {
+      rootRuns -= 1;
+      const blockers = [{ kind: "chat-run", count: 1 }];
+      return { status: "busy", reason: "active-work", activeCount: 1, blockers, writeCustody: [] };
+    }
     const answer = prepared++;
     if (answer < busy) {
       const blockers = [{ kind: "chat-run", count: 1 }, ...background];
@@ -92,8 +109,19 @@ export async function callGatewayFromCli(method, options, params) {
       const activeCount = 1 + writeCustody.length;
       return { status: "busy", reason: "active-work", activeCount, blockers: background, writeCustody };
     }
-    appendFileSync(`${dir}/order.log`, "gateway idle\\n");
-    return { status: "ready", suspensionId: "suspension", activeCount: 0, blockers: [], writeCustody: [] };
+    return ready();
+  }
+  if (method === "gateway.suspend.resume") {
+    const failures = existsSync(`${dir}/resume.failures`) ? Number(readFileSync(`${dir}/resume.failures`, "utf8")) : 0;
+    if (resumed++ < failures) throw requestError("UNAVAILABLE", "gateway is not reachable", true);
+    appendFileSync(`${dir}/order.log`, "admission reopened\\n");
+    if (resumed === failures + 1 && existsSync(`${dir}/result.after_ms`)) {
+      setTimeout(() => {
+        rootRuns = 1;
+        appendFileSync(`${dir}/order.log`, "sub-agent result delivered\\n");
+      }, Number(readFileSync(`${dir}/result.after_ms`, "utf8")));
+    }
+    return { ok: true, status: "running", resumed: true };
   }
   throw new Error(`unexpected method ${method}`);
 }
@@ -110,6 +138,10 @@ def openclaw(tmp_path: Path) -> Path:
     )
     (package / "openclaw.mjs").write_text(_LAUNCHER)
     (package / "sdk" / "gateway-runtime.mjs").write_text(_GATEWAY_SDK)
+    settle = "const SETTLE_MS = 8_000;"
+    script = SCRIPT.read_text()
+    assert script.count(settle) == 1
+    (tmp_path / SCRIPT.name).write_text(script.replace(settle, f"const SETTLE_MS = {SETTLE_MS};"))
     fake = tmp_path / "fake"
     (fake / "state").mkdir(parents=True)
     (fake / "busy").write_text("0")
@@ -120,7 +152,7 @@ def openclaw(tmp_path: Path) -> Path:
 def start(fake: Path) -> subprocess.Popen:
     launcher = fake.parent / "runtime" / "node_modules" / "openclaw" / "openclaw.mjs"
     return subprocess.Popen(
-        ["node", str(SCRIPT), str(launcher), "--agent", "main", "--session-id", "root"],
+        ["node", str(fake.parent / SCRIPT.name), str(launcher), "--agent", "main", "--session-id", "root"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -130,6 +162,14 @@ def start(fake: Path) -> subprocess.Popen:
 
 def calls(fake: Path) -> list[dict]:
     return [json.loads(line) for line in (fake / "calls.jsonl").read_text().splitlines()]
+
+
+def resumes(fake: Path) -> list[dict]:
+    return [call["params"] for call in calls(fake) if call["method"] == "gateway.suspend.resume"]
+
+
+# A turn that waits for sub-agents: the first `ready` answer is released, the second ends the turn.
+IDLE_END = ["agent ran", "gateway idle", "admission reopened", "gateway idle", "gateway stopped"]
 
 
 def gateway_runs(fake: Path) -> bool:
@@ -162,11 +202,13 @@ def test_turn_ends_when_the_gateway_is_idle_and_prints_the_commands_result(openc
     assert (agent["port"], agent["token"]) == (gateway["port"], gateway["token"])
     assert int(gateway["port"]) > 0 and len(gateway["token"]) >= 32
     prepares = [call for call in calls(openclaw) if call["method"] == "gateway.suspend.prepare"]
-    assert len(prepares) == 3
+    assert len(prepares) == 4
     assert len({call["params"]["requestId"] for call in prepares}) == 1
     assert all(call["options"]["port"] == gateway["port"] for call in prepares)
-    # The Gateway is stopped only once it reported no work left, and it is gone when the script exits.
-    assert (openclaw / "order.log").read_text().splitlines() == ["agent ran", "gateway idle", "gateway stopped"]
+    # The Gateway is stopped only once it reported no work left twice, and it is gone when the script exits. The
+    # first `ready` answer closed admission, so the script reopened it; the last one keeps it closed.
+    assert resumes(openclaw) == [{"suspensionId": "suspension"}]
+    assert (openclaw / "order.log").read_text().splitlines() == IDLE_END
     assert not gateway_runs(openclaw)
     assert "gateway log line" in stderr
 
@@ -183,9 +225,10 @@ def test_turn_ends_with_its_answer_while_a_background_command_still_runs(opencla
     assert process.returncode == 0, stderr
     assert json.loads(stdout)["result"] == answer
     # The wait lasts while a run is active beside the background command, then two more polls confirm that only
-    # the background command is left. The Gateway never answered `ready`.
+    # the background command is left. The Gateway never answered `ready`, so there is no admission to reopen.
     prepares = [call for call in calls(openclaw) if call["method"] == "gateway.suspend.prepare"]
     assert len(prepares) == 5
+    assert resumes(openclaw) == []
     assert (openclaw / "order.log").read_text().splitlines() == ["agent ran", "gateway stopped"]
     assert not gateway_runs(openclaw)
 
@@ -299,7 +342,84 @@ def test_failed_requests_are_retried_below_the_limit(openclaw: Path, script: lis
     assert process.returncode == 0, stderr
     assert prepares(openclaw) == requests
     assert json.loads(stdout) == {"result": {"payloads": [], "meta": {}}}
+    # The turn started no sub-agent and did not yield, so the first `ready` answer ends it and is not released.
     assert (openclaw / "order.log").read_text().splitlines() == ["agent ran", "gateway idle", "gateway stopped"]
+    assert resumes(openclaw) == []
+
+
+# What `openclaw agent --json` of OpenClaw 2026.11.5 prints for a turn that waits for sub-agents.
+SPAWNED = {"payloads": [], "meta": {}, "acceptedSessionSpawns": [{"runId": "run-2", "expectsCompletionMessage": True}]}
+
+
+@pytest.mark.parametrize("turn", [pytest.param(FIRST_TURN, id="yielded"), pytest.param(SPAWNED, id="spawned")])
+def test_a_sub_agents_result_that_arrives_after_an_idle_answer_keeps_the_turn_open(openclaw: Path, turn: dict) -> None:
+    # A sub-agent reached its run timeout: the Gateway is idle until OpenClaw tells the session that started it,
+    # here a third of the settle time after the script's first request.
+    (openclaw / "result.after_ms").write_text(str(SETTLE_MS // 3))
+    (openclaw / "agent.stdout").write_text(json.dumps({"result": turn}))
+
+    process = start(openclaw)
+    stdout, stderr = process.communicate(timeout=60)
+
+    assert process.returncode == 0, stderr
+    assert json.loads(stdout) == {"result": turn}
+    # The Gateway runs until the result is delivered and the root session's run on it is over. Admission is open
+    # whenever the script waits: each `ready` answer but the last is followed by a resume.
+    assert (openclaw / "order.log").read_text().splitlines() == [
+        "agent ran",
+        "gateway idle",
+        "admission reopened",
+        "sub-agent result delivered",
+        "gateway idle",
+        "admission reopened",
+        "gateway idle",
+        "gateway stopped",
+    ]
+    assert prepares(openclaw) == 4
+    assert not gateway_runs(openclaw)
+
+
+def test_a_failed_request_between_two_idle_answers_starts_the_second_check_again(openclaw: Path) -> None:
+    (openclaw / "prepare.script").write_text(json.dumps(["ready", "transport"]))
+    (openclaw / "agent.stdout").write_text(json.dumps({"result": FIRST_TURN}))
+
+    process = start(openclaw)
+    _, stderr = process.communicate(timeout=60)
+
+    assert process.returncode == 0, stderr
+    assert prepares(openclaw) == 4
+    assert (openclaw / "order.log").read_text().splitlines() == [
+        "agent ran",
+        "gateway idle",
+        "admission reopened",
+        "gateway idle",
+        "admission reopened",
+        "gateway idle",
+        "gateway stopped",
+    ]
+
+
+def test_a_failed_resume_is_retried_before_the_turn_can_end(openclaw: Path) -> None:
+    (openclaw / "resume.failures").write_text("2")
+    (openclaw / "agent.stdout").write_text(json.dumps({"result": FIRST_TURN}))
+
+    process = start(openclaw)
+    _, stderr = process.communicate(timeout=60)
+
+    assert process.returncode == 0, stderr
+    # Two `ready` answers whose resume failed, one whose resume reopened admission, and the one that ends the turn.
+    assert prepares(openclaw) == 4
+    assert len(resumes(openclaw)) == 3
+    assert stderr.count("gateway.suspend.resume failed, retrying") == 2
+    assert (openclaw / "order.log").read_text().splitlines() == [
+        "agent ran",
+        "gateway idle",
+        "gateway idle",
+        "gateway idle",
+        "admission reopened",
+        "gateway idle",
+        "gateway stopped",
+    ]
 
 
 @pytest.mark.parametrize(
