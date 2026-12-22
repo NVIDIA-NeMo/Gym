@@ -238,12 +238,16 @@ the cap.
 | Qwen3.5-35B-A3B-Base (vLLM) | 33.63 [25.7, 42.0] | 63.38 [53.1, 73.2] | 70.16 [59.1, 80.1] | 0 | 0 |
 | DeepSeek-V4-Flash-Base (vLLM) | 24.60 [17.9, 31.5] | 58.07 [48.2, 67.5] | 68.55 [58.1, 79.0]¹ | 1 | 4 (`query-optimize@t6` x3, `cobol-modernization@t39`: tests timed out) |
 | Hy4-flash-Base (vLLM)² | 43.22 [35.0, 51.5] | 72.92 [64.1, 81.5] | 79.58 [71.1, 87.6] | 0 | 2 (tests timed out) |
+| Hy4-Base (vLLM)² | 55.83 [47.1, 64.6] | 83.06 [75.6, 89.8] | 88.24 [81.4, 94.2] | 0 | 1 (tests timed out) |
+| DeepSeek-V4-Flash-Base (vLLM)², rerun | 23.87 [17.9, 30.1] | 56.54 [46.6, 65.8] | 63.79 [53.9, 73.8] | 0 | 4 (tests timed out) |
 
 ¹ A lost sandbox masked one rollout of `code-from-image@t33`, leaving it 15;
 pass@16 uses pass@15 there (`--clip-k`).
 
-² 32 samples per point (pass@32 84.68 [76.6, 91.9]); `server_stop_limit: 4`,
-`top_p: 1.0`.
+² 32 samples per point; `server_stop_limit: 4`, `top_p: 1.0`. pass@32: Hy4-flash-Base
+84.68 [76.6, 91.9], Hy4-Base 91.40 [84.7, 97.3], DeepSeek-V4-Flash-Base 68.82
+[58.6, 79.0]. The DeepSeek-V4-Flash-Base rerun agrees with the K=16 run above
+within its intervals.
 
 On the 82 points v2 and v3 share, the protocol changes move no score beyond
 noise (every pass@1 difference's interval contains 0); the point-set edits
@@ -320,7 +324,9 @@ changed. **Baselines on v4**, 16 samples per point, the config as shipped
 
 | checkpoint | pass@1 | pass@8 | pass@16 | masked | scored 0 for a missing report |
 |---|---|---|---|---|---|
+| Hy4-Base (vLLM) | 46.88 [35.6, 59.0] | 76.96 [64.9, 88.5] | 80.73 [68.2, 92.7] | 0 | 0 |
 | Hy4-flash-Base (vLLM) | 30.53 [20.3, 42.3] | 60.69 [46.9, 75.1] | 68.75 [53.7, 83.3] | 0 | 0 |
+| DeepSeek-V4-Flash-Base (vLLM) | 16.54 [8.5, 27.1] | 35.58 [22.7, 51.1] | 41.67 [27.6, 57.3] | 0 | 0 |
 
 The grading wait reaches its 200 s cap on about a fifth of TB 4.1 rollouts
 (10x TB 2.1's rate): several 4.1 tasks leave long builds or services running.
