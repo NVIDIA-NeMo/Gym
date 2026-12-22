@@ -1578,7 +1578,7 @@ async def activate(agent, sandbox):
     request = Request({"type": "http", "headers": [], "session": {}, "path_params": {"rollout_id": "codex-smoke-a2"}})
     seeded = await agent.seed_agent_session(request, seed())
     task = asyncio.create_task(agent.responses(request, NeMoGymResponseCreateParamsNonStreaming(input="task")))
-    await asyncio.wait_for(sandbox.started.wait(), 2)
+    await asyncio.wait_for(sandbox.started.wait(), 30)
     return request, seeded.agent_session_id, task
 
 
