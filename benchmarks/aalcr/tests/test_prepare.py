@@ -11,7 +11,8 @@ from omegaconf import OmegaConf
 
 from benchmarks.aalcr import prepare as v1_0
 from benchmarks.aalcr import prepare_v1_1 as v1_1
-from nemo_gym.data.dataset_preparation import TrainDataProcessor, TrainDataProcessorConfig
+from nemo_gym.data import TrainDataProcessor
+from nemo_gym.data.dataset_preparation import TrainDataProcessorConfig
 
 
 ROW = {
