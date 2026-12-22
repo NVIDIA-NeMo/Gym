@@ -179,8 +179,13 @@ async def test_cleanup_does_not_scan_active_prefix_with_finished_group(server, c
 
 @pytest.mark.parametrize("whole_group", [False, True])
 @pytest.mark.parametrize("phase", ["collecting", "evaluating"])
-async def test_active_groups_do_not_evict_a_finished_result(server, whole_group, phase):
+async def test_active_groups_do_not_evict_a_finished_result(server, clock, monkeypatch, whole_group, phase):
     server.config.max_terminal_cohorts = 2
+    # Pause cohort deadlines while testing retention. Keep the test's asyncio watchdogs on the real event-loop clock.
+    controlled_asyncio = SimpleNamespace(**vars(asyncio))
+    controlled_asyncio.sleep = lambda _: asyncio.Event().wait()
+    controlled_asyncio.timeout = lambda _: asyncio.timeout(None)
+    monkeypatch.setattr(genrm, "asyncio", controlled_asyncio)
     judge_started = 0
     judging = asyncio.Event()
     release = asyncio.Event()
@@ -206,6 +211,8 @@ async def test_active_groups_do_not_evict_a_finished_result(server, whole_group,
             await asyncio.wait_for(judging.wait(), 1)
         else:
             await asyncio.sleep(0)
+        active_cohorts = [server._verify_cohorts[server._group_cohort_key(f"active-{group}", 0)] for group in range(3)]
+        assert all(cohort.phase == phase for cohort in active_cohorts)
         assert [r.reward for r in await complete(server, "done")] == [3, 3]
         calls = server._collect_comparisons.await_count
         indices = range(2) if whole_group else [0]
@@ -214,6 +221,7 @@ async def test_active_groups_do_not_evict_a_finished_result(server, whole_group,
         )
         assert [r.reward for r in retry] == [3] * len(indices)
         assert server._collect_comparisons.await_count == calls
+        assert all(cohort.phase == phase for cohort in active_cohorts)
     finally:
         release.set()
         for task in active:

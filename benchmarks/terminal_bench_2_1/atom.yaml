@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -22,13 +22,11 @@ config_paths:
 agent:
   responses_api_agents:
     nooa_agent:
-      nooa:
-        agent_class: nooa_atom.gym:AtomHarness
-        invocation_adapter: responses_api_agents.nooa_agent.atom_adapter:invoke_atom
-        execution_mode: sandboxed
-        init_kwargs:
-          turn_method: handle_batch
-          # NOOA's benchmark policy: no done-reflection, no session titles or renames; a per-rollout receipt.
-          benchmark_policy: no_reflection_no_titles_v1
-          experimental_done_reflection: false
-          benchmark_allow_session_titles: false
+      agent: nooa_atom.gym:AtomHarness
+      execution_mode: sandboxed
+      agent_kwargs:
+        turn_method: handle_batch
+        # NOOA's benchmark policy: no done-reflection, no session titles or renames; a per-rollout receipt.
+        benchmark_policy: no_reflection_no_titles_v1
+        experimental_done_reflection: false
+        benchmark_allow_session_titles: false

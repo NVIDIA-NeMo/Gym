@@ -211,6 +211,7 @@ def test_profile_preserves_evaluation_settings_and_adds_deployment_from_sandbox_
         {
             "name": "terminal_bench_2_1_inkling_small",
             "type": "benchmark",
+            "taskset": "terminal_bench_2_1/inkling_small",
             "jsonl_fpath": "benchmarks/terminal_bench_2_1/data/benchmark_inkling_small.jsonl",
             "prepare_script": "benchmarks/terminal_bench_2_1/prepare_inkling_small.py",
             "num_repeats": 8,

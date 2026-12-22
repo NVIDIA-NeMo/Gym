@@ -404,6 +404,25 @@ def test_sampling_overrides_reach_openhands_llm_without_mutating_model_info(
     assert model_info == {"max_input_tokens": 65536, "max_output_tokens": 32768}
 
 
+def test_openhands_requests_leave_reasoning_effort_to_the_model_server(tmp_path, monkeypatch):
+    from openhands.sdk.llm.options.chat_options import select_chat_options
+
+    agent = SkillsBenchOpenHands(logs_dir=tmp_path, model_name="test-policy", api_base="http://model.example/v1")
+    real_llm = openhands_agent.SkillsBenchLLM
+    built = []
+
+    def capture_llm(**kwargs):
+        built.append(real_llm(**kwargs))
+        raise RuntimeError("stop after LLM construction")
+
+    monkeypatch.setattr(openhands_agent, "SkillsBenchLLM", capture_llm)
+    with pytest.raises(RuntimeError, match="stop after LLM construction"):
+        agent._run_openhands("task", None, None, "id", "/root", _RunControl())
+    sdk_default = real_llm(model="openai/test-policy", api_key="dummy", base_url="http://model.example/v1")
+    assert select_chat_options(sdk_default, {}, has_tools=True)["reasoning_effort"] == "high"
+    assert "reasoning_effort" not in select_chat_options(built[0], {}, has_tools=True)
+
+
 @pytest.mark.asyncio
 async def test_timeout_waits_for_worker_before_verifier_can_start() -> None:
     started = threading.Event()

@@ -7,12 +7,8 @@ code_gen:
       verified_url: https://wandb.ai/nvidia/bxyu-nemo-gym-rl-integration-20250926/runs/54uzarwq
       description: Model must submit the right code to solve a problem
       value: Improve competitive coding capabilities
-      num_processes: 8
       unit_test_timeout_secs: 10
       debug: false
-      # Configure a sandbox provider and CODE_GEN_SANDBOX_IMAGE before starting.
-      # num_processes caps the sandboxes code_gen starts itself; see the README for provider setup.
-      sandbox_provider: sandbox
       sandbox_config:
         image: ${oc.env:CODE_GEN_SANDBOX_IMAGE,null}
         # One test runs at a time. Memory stays above the harness's 4 GiB
@@ -22,13 +18,6 @@ code_gen:
           memory_mib: 6144
         metadata:
           benchmark: code-gen
-        provider_options:
-          # Candidate code needs no network, and must not fetch answers. OpenSandbox enforces this;
-          # Docker ignores it (set its `network: none` instead), and Daytona, E2B and OpenShell reject
-          # the key, so remove it for them.
-          network_policy:
-            defaultAction: deny
-            egress: []
 code_gen_simple_agent:
   responses_api_agents:
     simple_agent:

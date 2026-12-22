@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # Shared BioNMIbench-DA Harbor runtime for --shared-data-mode bind.
 # Build: docker build -t biomnibench-da-runtime:smoke -f docker/biomnibench-da-runtime.Dockerfile .
 FROM ubuntu:24.04

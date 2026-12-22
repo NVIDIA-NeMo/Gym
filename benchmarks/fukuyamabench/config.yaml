@@ -9,6 +9,7 @@ fukuyamabench_benchmark_agent:
       datasets:
       - name: fukuyamabench
         type: benchmark
+        taskset: fukuyamabench
         jsonl_fpath: benchmarks/fukuyamabench/data/fukuyamabench_benchmark.jsonl
         prepare_script: benchmarks/fukuyamabench/prepare.py
         # null: the preparation script already materialises each row, embedding
