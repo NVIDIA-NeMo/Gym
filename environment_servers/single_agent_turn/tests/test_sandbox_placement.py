@@ -353,13 +353,12 @@ async def test_a_pure_model_task_can_run_without_a_sandbox() -> None:
     assert server._owned_sandboxes == {}
 
 
-@pytest.mark.parametrize("execution_mode", ["embedded", "sandboxed"])
-async def test_nooa_receives_the_resources_sandbox_in_either_mode(execution_mode: str) -> None:
-    """NOOA works in the task sandbox in both modes: it runs inside it, or shells into it from the agent server."""
+async def test_nooa_receives_the_resources_sandbox() -> None:
+    """NOOA's worker runs inside the task sandbox."""
     server, client = _environment_server()
     access = _sandbox_access("nooa-task")
     client.responses[0] = _seed_reply(sandbox_access=access)
-    _bind_agent(client, "nooa_agent", execution_mode=execution_mode)
+    _bind_agent(client, "nooa_agent")
 
     result = await server.run_request(_request())
 
