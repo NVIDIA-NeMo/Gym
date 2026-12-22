@@ -52,13 +52,15 @@ vllm:
 # one TP1 x DP8 / EP8 decode group across two nodes, with one API per node.
 shared_run_warmup_env_vars:
   MODEL: /scratch/fsw/portfolios/nemotron/projects/nemotron_n4_post/users/guyueh/sft-runs/nt4-super-sa-576n-20261120T071714Z-2026428/checkpoints/step_30000_hf
-  VLLM_CONFIG: benchmarks/nemotron_3.5_super/vllm_configs/nemotron_4_super.sh
+  VLLM_CONFIG: benchmarks/nemotron_3.5_super/vllm_configs/nemotron_4_super_dfw.sh
   VLLM_MODE: pd
   VLLM_PD_DEPLOYMENT_MODE: independent
   VLLM_ENGINES_PER_NODE: 1
   VLLM_AGGREGATED_MULTINODE: 0
-  VLLM_PREFILL_ENGINES_PER_NODE: 4
+  VLLM_PREFILL_ENGINES_PER_NODE: 1
   VLLM_DECODE_ENGINES_PER_NODE: 1
+  VLLM_PREFILL_DP_SIZE: 16
+  VLLM_DECODE_DP_SIZE: 16
   # Prefill engines have separate APIs; decode APIs balance local DP ranks.
   ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE: 1
   ENABLE_MOONCAKE: 1

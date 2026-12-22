@@ -39,7 +39,6 @@ VLLM_COMMON_ARGS=(
     --trust-remote-code
     --dtype bfloat16
     --max-model-len 1048576
-    --max-num-batched-tokens 16384
     --enable-prefix-caching
     --chat-template "$MODEL/chat_template.jinja"
     --enable-auto-tool-choice
@@ -51,7 +50,7 @@ VLLM_COMMON_ARGS=(
     --no-disable-hybrid-kv-cache-manager
     --mamba-backend flashinfer
     --use-replayssm
-    --replayssm-buffer-len 16
+    --replayssm-buffer-len 8
     --mamba-cache-mode align
     --mamba-ssm-cache-dtype float32
     --enable-mamba-shared-prefix-checkpoint
@@ -61,7 +60,9 @@ VLLM_COMMON_ARGS=(
     --kv-cache-dtype fp8
     --gpu-memory-utilization 0.92
     --prefix-cache-retention-interval 0
-    --quantization nvfp4_per_token
+    --quantization online
+    --quantization-config '{"moe":"fp8_per_block"}'
+    --moe-backend flashinfer_cutlass
     --model-loader-extra-config '{"enable_multithread_load":false}'
 )
 
@@ -69,6 +70,7 @@ VLLM_COMMON_ARGS=(
 # Keep MTP metadata but disable drafting for prefill batches of 1–1024 requests.
 VLLM_PREFILL_ARGS=(
     --enable-prefill-batching-metrics
+    --max-num-batched-tokens 4096
     --kv-transfer-config '{
         "kv_connector": "MultiConnector",
         "kv_role": "kv_producer",
@@ -93,13 +95,12 @@ VLLM_PREFILL_ARGS=(
         }
     }'
     --tensor-parallel-size 1
-    --max-num-seqs 256
+    --max-num-seqs 64
     --speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${NUM_SPECULATIVE_TOKENS},\"rejection_sample_method\":\"standard\",\"num_speculative_tokens_per_batch_size\":[[1,1024,0]]}"
     --compilation-config '{"mode":3,"cudagraph_mode":"NONE"}'
-    --data-parallel-size 1
-    --data-parallel-size-local 1
-    --moe-backend flashinfer_prims
-    --dwdp-config '{"world_size":4,"port":29590,"timeout_seconds":3600,"merge_free":true}'
+    --data-parallel-size "$VLLM_PREFILL_DP_SIZE"
+    --data-parallel-size-local 8
+    --enable-expert-parallel
 )
 
 # Four DP ranks per node, grouped by VLLM_DECODE_DP_SIZE. Prefill owns the Mooncake lookup.
@@ -131,19 +132,16 @@ VLLM_DECODE_ARGS=(
     }'
     --tensor-parallel-size 1
     --data-parallel-size "$VLLM_DECODE_DP_SIZE"
-    --data-parallel-size-local 4
+    --data-parallel-size-local 8
     --speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${NUM_SPECULATIVE_TOKENS},\"rejection_sample_method\":\"standard\"}"
-    --max-num-batched-tokens 2048
-    --max-num-seqs 256
+    --max-num-batched-tokens 512
+    --max-num-seqs 64
     --compilation-config '{
         "cudagraph_mode": "FULL_DECODE_ONLY",
         "cudagraph_capture_sizes": [
             8, 16, 24, 32, 40, 48, 56, 64,
-            96, 128, 192, 256, 320, 384, 448, 512,
-            640, 768, 896, 1024, 1152, 1280, 1408, 1536,
-            1664, 1792, 1920, 2048
+            96, 128, 192, 256, 320, 384, 448, 512
         ]
     }'
-    --max-cudagraph-capture-size 2048
-    --moe-backend flashinfer_trtllm
+    --max-cudagraph-capture-size 512
 )
