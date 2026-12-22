@@ -245,6 +245,7 @@ from nemo_gym.client.server_client import ServerClient
 from nemo_gym.client.server_client import (
     setup_server_client as setup_server_client_utils,
 )
+from nemo_gym.client.usage_telemetry import note_run_components, note_run_rollouts, run_active
 from nemo_gym.data.task_materialization import TASK_ID_FIELDS
 from nemo_gym.data.task_selection import select_task_rows, select_tasks
 from nemo_gym.models.token_capture.config import TokenCaptureConfig, token_capture_enabled_for_agent
@@ -3903,6 +3904,26 @@ class _BoundedCompletionIterator:
         return completed
 
 
+def _note_usage_telemetry(
+    examples: list[dict],
+    global_config_dict: DictConfig,
+    semaphore: Semaphore | None,
+    max_resident_tasks: int | None,
+) -> None:
+    """Add one dispatch to this process's usage telemetry run: its tasks, rollouts, in-flight limit and servers."""
+    try:
+        # A row without a task index is its own task.
+        task_count = len({row.get(TASK_INDEX_KEY_NAME, id(row)) for row in examples})
+        # MeteredSemaphore keeps its configured limit; a plain semaphore's free slots are its limit before dispatch.
+        semaphore_limit = getattr(semaphore, "_limit", None) or getattr(semaphore, "_value", None)
+        limits = [limit for limit in (semaphore_limit, max_resident_tasks) if isinstance(limit, int) and limit > 0]
+        note_run_rollouts(task_count=task_count, rollout_count=len(examples), concurrency=min(limits, default=None))
+        note_run_components(global_config_dict)
+    except Exception:
+        # Usage telemetry never fails a dispatch.
+        logger.debug("Unable to note rollouts for usage telemetry", exc_info=True)
+
+
 class RolloutCollectionHelper(BaseModel):
     """Collect rollouts by sending tasks to a running Gym deployment.
 
@@ -6134,6 +6155,8 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
         the order they supplied.
         """
         server_client = self.setup_server_client(head_server_config)
+        if run_active():
+            _note_usage_telemetry(examples, server_client.global_config_dict, semaphore, max_resident_tasks)
         if environment_server_name is not None:
             for row in examples:
                 row[NG_ENVIRONMENT_SERVER_KEY] = environment_server_name

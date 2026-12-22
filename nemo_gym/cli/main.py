@@ -2709,6 +2709,15 @@ def _command_path(args: argparse.Namespace) -> str:
     return " ".join(prog[1:])
 
 
+def _run_entry_point(command_path: str, args: argparse.Namespace) -> str | None:
+    """The `gym_run` usage telemetry entry point of a command that runs Gym servers or collects rollouts."""
+    if command_path == "env start":
+        return "env_start"
+    if command_path == "eval run":
+        return "eval_run_no_serve" if getattr(args, "no_serve", False) else "eval_run"
+    return None
+
+
 def main() -> None:
     parser = build_parser()
     args, overrides = parser.parse_known_args()
@@ -2775,7 +2784,8 @@ def main() -> None:
 
         from nemo_gym.client.usage_telemetry import cli_command_telemetry
 
-        with cli_command_telemetry(_command_path(args)):
+        command_path = _command_path(args)
+        with cli_command_telemetry(command_path, run_entry_point=_run_entry_point(command_path, args)):
             try:
                 if callable(command.target):
                     command.target(args, overrides)
