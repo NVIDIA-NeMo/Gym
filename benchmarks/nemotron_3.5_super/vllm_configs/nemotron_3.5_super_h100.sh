@@ -35,7 +35,7 @@ export VLLM_MAMBA_EVICT_ON_DIRECT_DESCENDANT=1
 # @bxyu-nvidia: `--skip-mm-profiling` Is needed to get Super VL checkpoint working, even with text benchmarks
 # @bxyu-nvidia: We set --prefix-match-unit 128 because the Mooncake store prefill lookup gets more expensive the smaller this number is
 # and caused prefill bottlenecks as a result when using Mooncake.
-# TODO @bxyu-nvidia: --quantization nvfp4_per_token works on Blackwells sm_10* but doesn't work for Hoppers sm_90. Instead we use fp8 quantization
+# @bxyu-nvidia: --quantization nvfp4_per_token works on Blackwells sm_10* but doesn't work for Hoppers sm_90. Instead we use fp8 quantization
 VLLM_COMMON_ARGS=(
     --trust-remote-code
     --disable-uvicorn-access-log
