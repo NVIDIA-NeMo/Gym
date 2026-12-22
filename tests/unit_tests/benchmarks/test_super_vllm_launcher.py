@@ -277,6 +277,24 @@ srun() {
                     args = self.eval_arguments(*override, stage=stage)
                     self.assertEqual(args[4 : 4 + len(override)], list(override))
 
+    def test_metrics_arguments_survive_folded_line_continuations(self) -> None:
+        command, _ = self.generate_commands(env={"NUM_PREFILL_NODES": "1", "NUM_DECODE_NODES": "1"})
+        start = 'read -r -a nodes <<< "$ALL_NODES"'
+        setup = start + command.split(start, 1)[1].split("gym_config_args+=(--config", 1)[0]
+        # Reproduce the extra space arguments observed when continuation newlines are folded during launch.
+        setup = setup.replace("\\\n", "\\ ")
+        config_path = Path(self.workdir) / "metrics.yaml"
+        status, _, stderr = self.run_shell(
+            "set -euo pipefail\n" + setup,
+            env={"inference_metrics_config": str(config_path), "ALL_NODES": "node0 node1"},
+        )
+        self.assertEqual(status, 0, stderr)
+        metrics = json.loads(config_path.read_text())["inference_metrics"]
+        self.assertEqual(
+            metrics["endpoints"],
+            {"node0": "http://node0:8001/metrics", "node1": "http://node1:8001/metrics"},
+        )
+
     def test_mooncake_metrics_endpoint_uses_only_master_node(self) -> None:
         for mode in ("independent", "coupled"):
             for enabled in ("0", "1"):

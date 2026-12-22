@@ -285,16 +285,12 @@ fi
 
 # Produce one compact JSON object so external evaluation drivers can decode it from
 # their runtime environment. Ordinary Gym evaluation uses the same target list.
+# Keep arguments on one line: folding continuation newlines during launch can create literal space arguments.
 inference_metrics_command=$(cat <<EOF
-python3 - "$VLLM_MODE" "$VLLM_PD_DEPLOYMENT_MODE" "$VLLM_AGGREGATED_MULTINODE" \\
-    "$NUM_PREFILL_NODES" "$VLLM_PREFILL_ENGINES_PER_NODE" "$VLLM_DECODE_ENGINES_PER_NODE" \\
-    "$ENABLE_MOONCAKE" "$ENABLE_MOONCAKE_DISK_OFFLOAD" "$VLLM_CACHE_INVENTORY_INTERVAL" \\
-    "\$ROUTER_NODE" "\${nodes[@]}" <<'PY'
+python3 - "$VLLM_MODE" "$VLLM_PD_DEPLOYMENT_MODE" "$VLLM_AGGREGATED_MULTINODE" "$NUM_PREFILL_NODES" "$VLLM_PREFILL_ENGINES_PER_NODE" "$VLLM_DECODE_ENGINES_PER_NODE" "$ENABLE_MOONCAKE" "$ENABLE_MOONCAKE_DISK_OFFLOAD" "$VLLM_CACHE_INVENTORY_INTERVAL" "\$ROUTER_NODE" "\${nodes[@]}" <<'PY'
 import json
 import sys
 
-# TODO: Remove this diagnostic after identifying the whitespace argument in inference metrics startup.
-print(f"[inference_metrics] argv={sys.argv!r}", file=sys.stderr, flush=True)
 mode, deployment, multinode = sys.argv[1:4]
 prefill_nodes, prefill_engines, decode_engines = map(int, sys.argv[4:7])
 mooncake, disk_offload, inventory_interval = map(int, sys.argv[7:10])
