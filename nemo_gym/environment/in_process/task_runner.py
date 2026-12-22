@@ -124,6 +124,7 @@ class TaskRunner:
             max_num_tries=_MAX_RUN_TRIES,
             connect_grace_s=_CONNECT_GRACE_S,
             looping_assessor=self._looping_pool.assessor if self._looping_pool else None,
+            include_failure_report=True,
         )
         try:
             (completion,) = completions

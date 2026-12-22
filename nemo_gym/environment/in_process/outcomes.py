@@ -35,8 +35,8 @@ class TaskFailure:
     the evidence does not say (an environment's own `<server>:<kind>`, or `provider_oom_killed` with no stage). It is
     the class the reporter applied, when it saved one, else `classify_failure` of the selected failure's kind, stage
     and HTTP status. A `TaskFailure` built without one classifies `kind`, `stage` and `http_status`. `gym eval`
-    recovery does not run a `model` failure again and reports it as a model fault; whether it scores as zero is the
-    caller's choice, as `count_failure_classes_as_zero` is for `gym eval`.
+    reports a `model` failure as a model fault; whether it scores as zero, and whether to run it again, are the
+    caller's choices, as `count_failure_classes_as_zero` and the recovery policy are for `gym eval`.
 
     `source` says who reported the failure. `delivery` is Gym's evidence about whether the `/run` request reached the
     agent: `not_sent` (every connection attempt was refused, so resending cannot start a second episode),

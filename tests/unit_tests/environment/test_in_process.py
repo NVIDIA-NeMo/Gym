@@ -17,6 +17,8 @@ from nemo_gym.config.global_config import maybe_get_global_config_dict, scoped_g
 from nemo_gym.core.episode_types import EpisodeId
 from nemo_gym.core.failure_kinds import FailureClass
 from nemo_gym.core.failure_records import EpisodeFailure
+from nemo_gym.core.failure_transport import FailureHeader
+from nemo_gym.core.typed_exceptions import NgFailureEvent, failure_report_for
 from nemo_gym.environment.in_process import (
     PlannedBenchmark,
     RolloutOutcome,
@@ -34,6 +36,7 @@ from nemo_gym.rollouts import rollout_collection
 from nemo_gym.rollouts.rollout_collection import RolloutCollectionHelper
 from nemo_gym.rollouts.rollout_outcomes import RolloutFailureRecord
 from nemo_gym.server_runtime.supervisor.server_supervisor import ServerSpinupTimeoutError, ServerStartFailedError
+from tests.unit_tests.rollouts.test_rollout_collection import FakeResponse, install_fake_server_client
 
 
 HEAD = BaseServerConfig(host="127.0.0.1", port=4242)
@@ -328,6 +331,70 @@ class TestTaskFailure:
         assert type(failure.attribution) is FailureClass
         with pytest.raises(ValueError):
             TaskFailure(kind="agent_timeout", source="environment", delivery="delivered", attribution="bogus")
+
+
+class _ReplyWithHeaders(FakeResponse):
+    """A `/run` reply whose headers carry the failure report a native environment server forwards."""
+
+    def __init__(self, payload: dict, headers: dict[str, str]) -> None:
+        super().__init__(200, payload)
+        self.headers = headers
+
+
+def _forwarded_report(*, kind: str, selected: bool, http_status: int | None = None) -> dict[str, str]:
+    report = failure_report_for(
+        NgFailureEvent(boundary="model", failure_kind=kind, failure_reason="observed", http_status=http_status)
+    )
+    return FailureHeader.encode(report if selected else report.model_copy(update={"failure_id": None}))
+
+
+class TestFailureReportsThroughCollection:
+    """The failure report travels in the `/run` reply's headers, beside the result, as native servers send it."""
+
+    @pytest.mark.parametrize(
+        "result, headers, attribution, http_status",
+        [
+            # The reply selects a model server's 503: the evaluation's failure, though the kind alone is the model's.
+            (
+                {"reward": 0.0, "response": {"output": []}, "failure_kind": "model_request_error"},
+                _forwarded_report(kind="model_request_error", selected=True, http_status=503),
+                FailureClass.EVALUATION,
+                503,
+            ),
+            # An agent timeout whose window held a sandbox provider failure is the evaluation's.
+            (
+                {"reward": 0.0, "response": {"output": []}, "failure_kind": "agent_timeout"},
+                _forwarded_report(kind="provider_unavailable", selected=False),
+                FailureClass.EVALUATION,
+                None,
+            ),
+            # Without such evidence the same timeout is the model's.
+            (
+                {"reward": 0.0, "response": {"output": []}, "failure_kind": "agent_timeout"},
+                {},
+                FailureClass.MODEL,
+                None,
+            ),
+        ],
+    )
+    async def test_the_attribution_reads_the_report_the_reply_forwarded(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        result: dict,
+        headers: dict[str, str],
+        attribution: FailureClass,
+        http_status: int | None,
+    ) -> None:
+        install_fake_server_client(
+            monkeypatch, AsyncMock(return_value=_ReplyWithHeaders(result, headers)), agent_names=("agent",)
+        )
+        runner = TaskRunner([_row("a")], registry_server=HEAD)
+
+        outcome = await runner.run_task("a")
+
+        assert outcome.failure is not None
+        assert outcome.failure.attribution == attribution
+        assert outcome.failure.http_status == http_status
 
 
 class TestFailedRuns:
@@ -669,7 +736,12 @@ class TestTaskRunner:
 
         await runner.run_task("a")
 
-        assert runs.bounds == {"max_num_tries": 2, "connect_grace_s": 60.0, "looping_assessor": None}
+        assert runs.bounds == {
+            "max_num_tries": 2,
+            "connect_grace_s": 60.0,
+            "looping_assessor": None,
+            "include_failure_report": True,
+        }
 
     async def test_calls_without_a_rollout_id_get_different_ones(self, monkeypatch: pytest.MonkeyPatch) -> None:
         runner = TaskRunner([_row("a"), _row("b")], registry_server=HEAD)

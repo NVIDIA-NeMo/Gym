@@ -145,7 +145,7 @@ A failure reports what Gym observed and leaves the decision to you:
 | `stage`, `terminal` | Where in the episode it happened, when known, and the reporter's statement that the episode must not be attempted again. `terminal=False` is not a retry hint. |
 | `reason`, `http_status`, `exception_type` | Diagnostics. |
 
-Gym does not turn a failure into a score. `gym eval` leaves failed rollouts out of its metrics unless `count_failure_classes_as_zero` names them, its recovery does not run a failure attributed to the model again, and its health report counts failures by attribution. A caller that needs one number per task, such as a prompt optimizer, can follow the same rule: use the reward when the rollout was graded, leave masked rollouts out, count a failure the model caused against the evaluated system, and retry the others a bounded number of times.
+Gym does not turn a failure into a score. `gym eval` leaves failed rollouts out of its metrics unless `count_failure_classes_as_zero` names them, and its health report counts failures by attribution. A caller that needs one number per task, such as a prompt optimizer, sets its own policy. The example below uses the reward when the rollout was graded, leaves masked rollouts out, counts a failure the model caused as a loss, and retries the others a bounded number of times. This is the example's policy, not `gym eval` recovery's: recovery can rerun some failures attributed to the model, such as an agent timeout that kept no answer.
 
 ```python
 from nemo_gym.core import FailureClass
@@ -158,7 +158,7 @@ async def score(runner: TaskRunner, task_id: str, *, max_attempts: int = 3) -> f
         if outcome.reward is not None and not outcome.masked:
             return outcome.reward  # graded: a valid measurement of the system
         if outcome.failure is not None and outcome.failure.attribution == FailureClass.MODEL:
-            # The evaluated system caused it, for example a context overflow or its own timeout: final, never rerun.
+            # The evaluated system caused it, for example a context overflow or its own timeout: a loss.
             # A masked one has no valid reward, so it is left out rather than counted.
             return None if outcome.masked else 0.0
         # masked, or a failure of the evaluation or of unknown cause: run it again
