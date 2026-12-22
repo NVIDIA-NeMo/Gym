@@ -86,6 +86,8 @@ NeMo Gym is an open-source library for evaluating and improving AI agents: run a
 
 `README.md` says when to use NeMo Gym and what it provides. Keep that description there and do not repeat it in this file.
 
+For a common job with NeMo Gym, check [`cookbook/`](cookbook/README.md) for a recipe before writing your own code: recipes are small, tested in CI, and show their expected results.
+
 An environment is the complete system an agent interacts with to complete a task. It consists of a dataset (tasks to solve), an agent harness (how the model interacts with the world), a verifier (task completion scoring), and state (per-task execution context).
 
 ## Architecture
@@ -142,8 +144,6 @@ package that owns it. Deleting `orchestration/` should leave only the CLI wiring
 For full architecture and concepts (environments, training approaches, verification), see `fern/versions/latest/pages/about/`.
 
 ## Creating Environments
-
-Start from the closest recipe in [`cookbook/`](cookbook/README.md) rather than copying a benchmark server: recipes are small, tested in CI, and show their expected results.
 
 The typical workflow is to create your own environments tailored to your evaluation or training task. An environment consists of:
 
