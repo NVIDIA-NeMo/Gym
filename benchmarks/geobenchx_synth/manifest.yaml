@@ -1,0 +1,45 @@
+name: geobenchx_synth
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-verifier
+domain: agent
+description: Held-out GeoBenchX-synth tasks (Georgia and Colorado), multistep GIS tool-use over OpenStreetMap,
+  Microsoft building footprints and the USDA Cropland Data Layer, scored on the final numeric answer or task rejection.
+modality:
+- text
+licensing: ODbL-1.0 AND CDLA-Permissive-2.0
+authors:
+- Pat Wilson
+maintainers:
+- patdevinwilson
+capabilities:
+- tool_and_computer_use
+- tool_and_computer_use/multi_step_tool_use
+- tool_and_computer_use/tool_calling
+- planning_and_autonomy
+domains:
+- geography
+- earth_environmental_science
+primary_metric: mean/reward
+requirements:
+  gpu: false
+  network: no-network
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: unknown
+resources_server: geobenchx_synth
+agent_server: simple_agent
+datasets:
+- name: geobenchx_synth
+  type: benchmark
+  jsonl_fpath: benchmarks/geobenchx_synth/data/geobenchx_synth_benchmark.jsonl
+  prepare_script: benchmarks/geobenchx_synth/prepare.py
+  num_repeats: 1
+model_server: policy_model
+canonical_split: heldout
+prompt_source: prepared
+lifecycle: active
