@@ -6,10 +6,11 @@ import asyncio
 import logging
 import time
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import anyio
 import pytest
+from aiohttp import ClientResponseError
 from fastapi import HTTPException
 
 from nemo_gym.core.episode_types import TaskId
@@ -733,3 +734,73 @@ async def test_release_all_stops_the_lent_sandboxes_while_a_lend_is_still_starti
     with pytest.raises(HTTPException):
         await seed
     assert len(stopped) == 2
+
+
+@pytest.mark.parametrize("stop_fails", [False, True])
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_delegated_verification_stops_only_its_own_group_and_strips_caller_access(
+    cancel: bool, stop_fails: bool
+) -> None:
+    config = sandbox_lending.DelegatedVerifierSandboxConfig(
+        provider="private", targets={"math"}, image="math-verifier", ttl_s=60
+    )
+    owner = MagicMock(spec=sandbox_lending.OwnedSandboxes)
+    owner.access.return_value = sandbox_lending.SandboxAccess(
+        connection=sandbox_lending.DirectSandboxConnection(provider_config_ref="private", descriptor={"id": "fresh"}),
+        workdir="/tmp",
+    )
+    if stop_fails:
+        # The sandbox is left to its ttl_s; the failed stop must not replace the grade or the error above it.
+        owner.stop.side_effect = RuntimeError("stop failed")
+    owner_for = MagicMock(return_value=owner)
+    incoming = {"question": "two plus two", "ng_sandbox_access": {"id": "caller-owned"}}
+    async with sandbox_lending.delegated_verify_body("mcqa", incoming, config=config, owner_for=owner_for) as plain:
+        assert plain == {"question": "two plus two"}
+    owner_for.assert_not_called()
+
+    async def grade() -> None:
+        async with sandbox_lending.delegated_verify_body("math", incoming, config=config, owner_for=owner_for) as body:
+            assert body["ng_sandbox_access"]["connection"]["descriptor"] == {"id": "fresh"}
+            if cancel:
+                raise asyncio.CancelledError
+            raise ConnectionError("lost verify reply")
+
+    for _ in range(2):
+        with pytest.raises(asyncio.CancelledError if cancel else ConnectionError):
+            await grade()
+    async with sandbox_lending.delegated_verify_body("math", incoming, config=config, owner_for=owner_for):
+        pass  # A grade that finished stays finished.
+    keys = [call.args[0] for call in owner.create.await_args_list]
+    assert len(set(keys)) == 3
+    assert keys == [call.args[0] for call in owner.stop.await_args_list]
+    assert config.network == "no_network" and incoming["ng_sandbox_access"] == {"id": "caller-owned"}
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "reason"),
+    [
+        (422, b'{"detail": "The verifier image cannot run the check\'s runtime"}', "cannot run the check's runtime"),
+        (422, b'{"detail": [{"loc": ["body", "ng_sandbox_access"]}]}', "ng_sandbox_access"),
+        (404, b"not json", "not json"),
+        (503, b'{"detail": "busy"}', None),
+        (429, b'{"detail": "slow down"}', None),
+    ],
+    ids=["refusal", "listed-detail", "non-json", "outage", "rate-limited"],
+)
+async def test_a_downstream_graders_refusal_fails_the_request_with_its_reason(
+    monkeypatch: pytest.MonkeyPatch, status: int, body: bytes, reason: str | None
+) -> None:
+    failure = ClientResponseError(request_info=MagicMock(), history=(), status=status, message="Not Found")
+    failure.response_content = body
+    monkeypatch.setattr(sandbox_lending, "raise_for_status", AsyncMock(side_effect=failure))
+
+    if reason is None:
+        # An outage stays the original error, which the caller retries.
+        with pytest.raises(ClientResponseError):
+            await sandbox_lending.raise_for_delegated_verify(MagicMock(), grader="math")
+        return
+    # Every retry would repeat a refusal, so the caller fails with the grader's status and reason.
+    with pytest.raises(HTTPException) as raised:
+        await sandbox_lending.raise_for_delegated_verify(MagicMock(), grader="math")
+    assert raised.value.status_code == status
+    assert "'math' refused the request" in raised.value.detail and reason in raised.value.detail

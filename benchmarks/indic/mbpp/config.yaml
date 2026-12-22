@@ -15,6 +15,7 @@ indic_mbpp_simple_agent:
       datasets:
         - name: indic_mbpp
           type: benchmark
+          taskset: indic/mbpp
           jsonl_fpath: benchmarks/indic/mbpp/data/mbpp_benchmark.jsonl
           prepare_script: benchmarks/indic/mbpp/prepare.py
           prompt_config: benchmarks/mbpp/prompts/default.yaml

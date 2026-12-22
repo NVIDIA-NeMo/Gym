@@ -1,0 +1,101 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: Force Draft PR
+
+run-name: "Force draft #${{ inputs.pr_number }} ${{ inputs.action }}"
+
+# An organization automation dispatches this workflow for pull request events
+# (opened and ready_for_review on main). The inputs are hints: the draft gate
+# re-reads the pull request from the API before deciding.
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number
+        required: true
+        type: string
+      action:
+        description: Pull request event action (opened or ready_for_review)
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: draft-gate-${{ inputs.pr_number }}
+  queue: max
+
+jobs:
+  validate-inputs:
+    name: Validate dispatch inputs
+    runs-on: ubuntu-latest
+    env:
+      PR_NUMBER: ${{ inputs.pr_number }}
+      PR_ACTION: ${{ inputs.action }}
+    steps:
+      - name: Validate dispatch inputs
+        run: |
+          if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]{0,17}$ ]]; then
+            echo "::error::Input pr_number must be a positive integer pull request number."
+            exit 1
+          fi
+          if [[ "$PR_ACTION" != opened && "$PR_ACTION" != ready_for_review ]]; then
+            echo "::error::Input action must be opened or ready_for_review."
+            exit 1
+          fi
+
+  force-draft:
+    needs: [validate-inputs]
+    if: github.repository == 'NVIDIA-NeMo/Gym'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR_NUMBER: ${{ inputs.pr_number }}
+      PR_ACTION: ${{ inputs.action }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Check draft policy
+        id: gate
+        run: |
+          decision=$(bash .github/scripts/pr_draft_gate.sh)
+          printf 'decision=%s\n' "$decision" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Convert PR to draft
+        if: >-
+          ${{ !cancelled() && (steps.gate.outputs.decision == 'draft' ||
+          (inputs.action == 'ready_for_review' && steps.gate.outcome == 'failure')) }}
+        run: gh pr ready --undo "$PR_NUMBER" --repo "$GITHUB_REPOSITORY"
+
+      - name: Explain the draft review flow
+        if: ${{ !cancelled() && inputs.action == 'opened' }}
+        shell: bash
+        run: |
+          guide_count=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments?per_page=100" |
+            jq -s '[.[][] | select(.user.login == "github-actions[bot]" and
+              (.body | startswith("<!-- gym-draft-review -->")))] | length')
+          if [[ "$guide_count" == 0 ]]; then
+            gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file .github/autobot/draft-review.md
+          fi
+
+      - name: Explain why the PR returned to draft
+        if: >-
+          ${{ !cancelled() && inputs.action == 'ready_for_review' &&
+          (steps.gate.outputs.decision == 'draft' || steps.gate.outcome == 'failure') }}
+        env:
+          GATE_OUTCOME: ${{ steps.gate.outcome }}
+        run: |
+          message_file=$(mktemp)
+          # shellcheck disable=SC2016
+          if [[ "$GATE_OUTCOME" == failure ]]; then
+            printf '%s\n' 'Returned to draft because automation could not check prior review commands. Retry **Ready for review** once the workflow error is resolved.' > "$message_file"
+          else
+            printf '%s\n' 'Returned to draft because no `/review` command was found in this PR conversation. Post `/review <sha>` (or `/review-approve <sha>`), address the findings, then click **Ready for review** again. Any prior `/review` command counts; bot approval and a review of the latest commit are not required.' > "$message_file"
+          fi
+          gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$message_file"

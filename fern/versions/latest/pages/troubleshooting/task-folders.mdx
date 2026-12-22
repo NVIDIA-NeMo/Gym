@@ -106,6 +106,19 @@ OpenSandbox needs both keys:
 ++harbor_environment_server.environment_servers.harbor.sandbox_provider_options.platform.arch=amd64
 ```
 
+## A Dockerfile with COPY needs a build the host cannot run
+
+**Symptom.** A task is listed in `skipped.json` or `gym eval run` stops because a Dockerfile `needs a build`, and
+the host has no build tool that can run the Dockerfile's `RUN` lines for the sandbox platform (an arm64 host and
+`linux/amd64` sandboxes, with no emulation).
+
+**Cause.** A `COPY` line sends a Dockerfile to build mode unless the dataset opts in.
+
+**Fix.** Set `overlay_copy = true` in the dataset's `[gym]` table: the seed uploads each `COPY` source from
+`environment/` at its place among the `RUN` lines, and nothing is built. A flag, wildcard, URL, exec form or heredoc
+in the `COPY`, a source that is missing, a link, a name the task digest skips or one that `.dockerignore` leaves out
+still needs a build. See [Dockerfile modes](/main/data/task-folders/task-folder-format#dockerfile-modes).
+
 ## Builds without a repository
 
 **Symptom.** Prepare stops with

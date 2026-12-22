@@ -19,11 +19,12 @@ from nemo_gym.data.tasks.harbor.dataset_config import (
     apply_dataset_config,
     read_dataset_config,
 )
-from nemo_gym.data.tasks.harbor.digest import content_hash, context_digest
+from nemo_gym.data.tasks.harbor.digest import content_hash, context_digest, dockerignore, is_ignored
 from nemo_gym.data.tasks.harbor.dockerfile import (
     BaseImageConfig,
     DockerfileNeedsBuild,
     ImageConfigRequired,
+    OverlayCopy,
     OverlayRun,
     OverlayWorkdir,
     parse_dockerfile,
@@ -163,7 +164,9 @@ class HarborTask:
 
     ``overlay`` is Gym-derived data, not a Harbor field: the Dockerfile's ``RUN`` lines
     (with the ``WORKDIR``, ``ENV`` and ``USER`` in effect for each) that the server runs
-    in the pulled base image at seed. Empty for a prebuilt image or a pull-mode Dockerfile.
+    in the pulled base image at seed, and its ``COPY`` lines (:class:`OverlayCopy`), whose sources the server
+    uploads from ``environment/`` at their place among the ``RUN`` lines. Empty for a prebuilt image or a
+    pull-mode Dockerfile.
 
     ``overlay_workdirs`` are the Dockerfile's ``WORKDIR`` instructions for an overlay-mode task,
     in order with the user in effect at each, so the server creates every one of them as a build
@@ -249,7 +252,7 @@ class HarborTask:
     workdir: str | None
     env: dict[str, str]
     user: str | None
-    overlay: tuple[OverlayRun, ...] = ()
+    overlay: tuple[OverlayRun | OverlayCopy, ...] = ()
     sandbox_user: str | None = None
     built_image: str | None = None
     context_id: str | None = None
@@ -354,7 +357,26 @@ def _build_required(dockerfile: Path, reason: Exception, root: Path) -> HarborTa
     )
 
 
-def dockerfile_base_image(task_folder: Path, declared_image: str | None) -> str | None:
+def copy_sources_need_build(context: Path, overlay: tuple[OverlayRun | OverlayCopy, ...]) -> str | None:
+    """Why the overlay cannot reproduce the ``COPY`` lines, or ``None``. The loader and the build planner both ask."""
+    ignored = dockerignore(context)
+    for step in (step for step in overlay if isinstance(step, OverlayCopy)):
+        for source in step.sources:
+            path = context / source
+            if path.is_symlink() or not path.exists():
+                return f"{step.command}: {source!r} is missing or a link"
+            # A linked folder higher up the path would upload files from outside the task; docker build keeps
+            # links inside the context, so such a source goes to a build.
+            if not path.resolve().is_relative_to(context.resolve()):
+                return f"{step.command}: {source!r} leaves the build context through a link"
+            if is_ignored(source):
+                return f"{step.command}: {source!r} is a name the task digest skips"
+            if source != "." and ignored(source):
+                return f"{step.command}: {source!r} is left out by .dockerignore"
+    return None
+
+
+def dockerfile_base_image(task_folder: Path, declared_image: str | None, *, allow_copy: bool = False) -> str | None:
     """The image whose recorded configuration the task's Dockerfile resolves against, if it has one.
 
     A prebuilt ``docker_image`` already holds whatever its Dockerfile's ``RUN`` lines did, so only a
@@ -365,7 +387,7 @@ def dockerfile_base_image(task_folder: Path, declared_image: str | None) -> str 
     if not dockerfile.is_file():
         return None
     try:
-        parsed = parse_dockerfile(dockerfile.read_text())
+        parsed = parse_dockerfile(dockerfile.read_text(), allow_copy=allow_copy)
     except (DockerfileNeedsBuild, UnicodeDecodeError):
         return None
     if declared_image is not None and parsed.has_runs:
@@ -545,7 +567,7 @@ def load_task(path: Path, *, root: Path | None = None, image_configs: Mapping[st
     workdir = environment.workdir
     env = dict(environment.env)
     user: str | None = None
-    overlay: tuple[OverlayRun, ...] = ()
+    overlay: tuple[OverlayRun | OverlayCopy, ...] = ()
     overlay_workdirs: tuple[OverlayWorkdir, ...] = ()
     resolved = None
     base_known = False
@@ -580,7 +602,7 @@ def load_task(path: Path, *, root: Path | None = None, image_configs: Mapping[st
         except (OSError, UnicodeDecodeError) as exc:
             raise HarborTaskError(f"{dockerfile}: {exc}") from exc
         try:
-            parsed = parse_dockerfile(dockerfile_text)
+            parsed = parse_dockerfile(dockerfile_text, allow_copy=dataset.overlay_copy)
         except DockerfileNeedsBuild as exc:
             # Build mode: prepare built the context once and recorded the image next to the tasks. A task that
             # declares docker_image runs it, unless prepare built its own Dockerfile for it under `builds.force`
@@ -630,7 +652,12 @@ def load_task(path: Path, *, root: Path | None = None, image_configs: Mapping[st
             # image starts, so a moved tag cannot change the image under the recorded settings.
             pinned_image = str(record.get("image") or "") if base is not None else ""
             try:
-                resolved = resolve_dockerfile(parsed, base)
+                candidate = resolve_dockerfile(parsed, base)
+                reason = copy_sources_need_build(dockerfile.parent, candidate.runs)
+                if reason is not None:
+                    # A COPY the overlay cannot reproduce: the same build fallback as an unresolvable expansion.
+                    raise DockerfileNeedsBuild(reason)
+                resolved = candidate
             except ImageConfigRequired as exc:
                 raise HarborTaskError(
                     f"{dockerfile}: {exc}, and the configuration of base image {parsed.image!r} is not recorded "
@@ -644,7 +671,7 @@ def load_task(path: Path, *, root: Path | None = None, image_configs: Mapping[st
                     logger.debug("%s: %s; the declared image %s runs as is", dockerfile, exc, image)
                     base_known = False
                 else:
-                    # An expansion the overlay cannot resolve: a build, unless prepare already built it.
+                    # An expansion or COPY the overlay cannot reproduce: a build, unless prepare already built it.
                     built = recorded_builds().get(MAIN_SERVICE)
                     if built is None:
                         raise _build_required(dockerfile, exc, root) from exc

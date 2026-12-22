@@ -43,6 +43,8 @@ From deployment of this configuration, a lightweight preparation job will valida
 `gym-review-pools-191584-<MR IID>`. Updates to one MR will remain serialized while
 different MRs can run concurrently. Irrelevant events will generate a no-op child
 without credentials or dependency installation.
+Trigger pipelines opt out of auto-cancel (`on_new_commit: none`): all of them run on
+`nv-internal-main`, so a merge would otherwise cancel other MRs' still-pending pool runs.
 
 ```mermaid
 flowchart LR

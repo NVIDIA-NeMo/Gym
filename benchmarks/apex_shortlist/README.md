@@ -36,6 +36,7 @@ Writes `data/apex_shortlist_benchmark.jsonl` with one row per problem:
 
 ```bash
 gym env start \
+    --config nemo_gym/sandbox/providers/docker/configs/docker.yaml \
     --model-type vllm_model \
     --benchmark apex_shortlist
 ```
@@ -55,26 +56,37 @@ gym eval run --no-serve \
 Use `--benchmark apex_shortlist/opencode` or `apex_shortlist/pi` for Python tools
 without search. These presets preserve the standard boxed-answer prompt and
 symbolic grading, with 16 dataset repeats per question.
-Keep collection repeats at one.
+The historical `opencode_legacy_agent` and `pi_legacy_agent` presets were removed because their `legacy_agent` relay cannot provide the verifier sandbox. The differences below matter when comparing to their scores.
+Keep collection repeats at one. Each native session must return its agent-owned sandbox ID before activation.
+The Environment Server grades in a separate network-disabled Math-Verify sandbox. The shared `sandbox`
+provider must enforce network rules at the packet level, which the shipped OpenSandbox config assumes
+(`networking.enforces_network_policy: true`).
+
+Results under one taskset are compared as one measurement. `apex_shortlist`'s own config gives the model one call
+and no tools, so these presets, where the model can run code in the harness's sandbox, measure something else and
+file their results under the catalog entry `apex_shortlist/code_execution`
+([`code_execution/manifest.yaml`](code_execution/manifest.yaml), whose config is `opencode.yaml`). OpenCode and Pi
+share it although their built-in tools differ, and their 14,400 s budget, which APEX Shortlist does not set, goes with
+the harness. `gym list benchmarks` lists `opencode.yaml` as `apex_shortlist/code_execution`;
+`--benchmark apex_shortlist/opencode` still selects it.
 
 `apex_shortlist/opencode` runs `opencode_agent` through this benchmark's `single_agent_turn_legacy` Environment
 Server. Each session creates its own sandbox from `OPENCODE_SANDBOX_IMAGE`, the offline science image built from
 [`offline_science_image`](../../responses_api_agents/opencode_sandboxed_agent/offline_science_image), which reaches
 only the model server. The shared settings are in
 [`offline_science.yaml`](../../responses_api_agents/opencode_agent/configs/profiles/offline_science.yaml).
-`apex_shortlist/opencode_legacy_agent` keeps the deprecated `opencode_sandboxed_agent` on the `legacy_agent` relay.
 
-`opencode_agent` cannot express everything the deprecated OpenCode preset set, so scores of the two are not one
+`opencode_agent` cannot express everything the removed OpenCode preset set, so scores of the two are not one
 measurement:
 
 - Output budget: 32,768 tokens per model call within a 229,376-token context. OpenCode asks for the output cap on
-  every call, so the deprecated preset's `remaining_context` policy has no equivalent, and asking for the whole
+  every call, so the removed preset's `remaining_context` policy has no equivalent, and asking for the whole
   262,144-token window makes vLLM refuse the call.
 - Compaction, the step limit and session titles follow OpenCode's defaults: `opencode_agent` accepts only
-  `permission` and `tools` in `opencode_config`, so the deprecated preset's no-compaction setting and 400-step cap
+  `permission` and `tools` in `opencode_config`, so the removed preset's no-compaction setting and 400-step cap
   do not apply.
 - Failures: a run that stops at its output, context or time limit is graded on what it produced. A harness crash
-  (nonzero exit, no result) is retried and then reported as a failed rollout. The deprecated preset scored both
+  (nonzero exit, no result) is retried and then reported as a failed rollout. The removed preset scored both
   as 0 (`execution_failure_reward_zero`).
 - Commands: `opencode_agent`'s default rules (destructive commands, Git network and history mining) apply, and
   subagents stay denied.
@@ -90,13 +102,12 @@ measurement:
 `apex_shortlist/pi` runs `pi_agent` the same way, from `PI_SANDBOX_IMAGE`, the image built from
 [Pi's `offline_science_image`](../../responses_api_agents/pi_sandboxed_agent/offline_science_image), with the shared
 settings in [`offline_science.yaml`](../../responses_api_agents/pi_agent/configs/profiles/offline_science.yaml).
-`apex_shortlist/pi_legacy_agent` keeps the deprecated `pi_sandboxed_agent` on the `legacy_agent` relay.
 
-`pi_agent` carries over the deprecated Pi preset's runtime, output policy, compaction, Bash cap and network policy.
+`pi_agent` carries over the removed Pi preset's runtime, output policy, compaction, Bash cap and network policy.
 What still differs:
 
 - Failures: a run that stops at its output, context or time limit is graded on what it produced. A harness crash
-  (nonzero exit, no result) is retried and then reported as a failed rollout. The deprecated preset scored both
+  (nonzero exit, no result) is retried and then reported as a failed rollout. The removed preset scored both
   as 0 (`execution_failure_reward_zero`).
 - Prompt: `pi_agent`'s runtime guard adds a short note on sandbox execution to the system prompt.
 - Requests: `pi_agent` refuses request fields other than the input, `instructions` and `model`, such as
@@ -106,4 +117,4 @@ What still differs:
 
 See the shared [OpenCode and Pi setup guide](../../responses_api_agents/opencode_sandboxed_agent/README.md#offline-scientific-evaluation-with-opencode-or-pi)
 for images, credentials and network policies. Its token limits, step cap and artifact directories describe the
-`*_legacy_agent` presets.
+HLE `*_legacy_agent` presets, not these.

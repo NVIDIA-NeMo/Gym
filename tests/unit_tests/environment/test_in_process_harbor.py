@@ -126,6 +126,38 @@ class TestPlanHarborBenchmark:
         server = run_config["harbor_fixture_5fds_environment"]["environment_servers"]["harbor"]
         assert list(server["tasksets"]["fixture_ds"]["tasks"]) == ["alpha"]
 
+    @pytest.mark.parametrize(
+        ("overrides", "required_images"),
+        [
+            ({}, ()),
+            (
+                {"harbor_environment_server": {"environment_servers": {"harbor": {"model_sidecar": "${sidecar}"}}}},
+                ("model-sidecar",),
+            ),
+            (
+                {
+                    "harbor_oracle_agent": {
+                        "responses_api_agents": {"harbor_oracle_agent": {"model_sidecar": "${sidecar}"}}
+                    }
+                },
+                ("model-sidecar",),
+            ),
+            (
+                {"harbor_tool_server": {"resources_servers": {"tools": {"tool_sidecar": "${sidecar}"}}}},
+                ("tool-sidecar",),
+            ),
+        ],
+    )
+    def test_the_plan_names_the_sidecars_the_served_run_asks_for(
+        self, harbor: Path, tmp_path: Path, overrides: dict, required_images: tuple
+    ) -> None:
+        # The sidecar's image comes from the runtime environment, which planning does not have.
+        overrides = {"sidecar": {"image": "${oc.env:UNSET_SIDECAR_IMAGE}"}, **overrides}
+
+        planned = plan_benchmark("fixture_harbor", task_ids=["alpha"], overrides=overrides, work_dir=tmp_path / "work")
+
+        assert planned.required_images == required_images
+
     def test_the_sandbox_provider_config_joins_the_configuration_files(self, harbor: Path, tmp_path: Path) -> None:
         planned = plan_benchmark("fixture_harbor", work_dir=tmp_path / "work", sandbox="docker")
 
