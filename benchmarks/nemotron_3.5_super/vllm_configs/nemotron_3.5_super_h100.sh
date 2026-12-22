@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 
 NUM_SPECULATIVE_TOKENS="${NUM_SPECULATIVE_TOKENS:-5}"
 
@@ -39,7 +41,7 @@ export VLLM_MAMBA_EVICT_ON_DIRECT_DESCENDANT=1
 VLLM_COMMON_ARGS=(
     --trust-remote-code
     --disable-uvicorn-access-log
-    --gpu-memory-utilization 0.85
+    --gpu-memory-utilization 0.95
     --distributed-executor-backend mp
     --data-parallel-backend mp
     --enable-auto-tool-choice
@@ -63,8 +65,8 @@ VLLM_COMMON_ARGS=(
     --use-replayssm
     --replayssm-buffer-len 16
     --quantization online
-    --quantization-config '{"moe":"fp8_per_channel"}'
-    --moe-backend triton
+    --quantization-config '{"moe":"fp8_per_block"}'
+    --moe-backend flashinfer_cutlass
 )
 # @bxyu-nvidia: Lease duration is set to 180s since to give nodes a chance to pick up the request. Helps with resilience.
 # @bxyu-nvidia: We set num_speculative_tokens_per_batch_size to 0 here since prefill does not need to speculate any tokens, it just needs to know that we are speculating.
@@ -106,7 +108,7 @@ VLLM_PREFILL_ARGS=(
             ]
         }
     }'
-    --max-num-batched-tokens 8192
+    --max-num-batched-tokens 4096
     --max-num-seqs 256
     --enable-prefill-batching-metrics
 )
