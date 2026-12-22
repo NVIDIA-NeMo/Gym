@@ -108,7 +108,7 @@ VLLM_PREFILL_ARGS=(
             ]
         }
     }'
-    --max-num-batched-tokens 33920
+    --max-num-batched-tokens 8192
     --max-num-seqs 256
     --enable-prefill-batching-metrics
 )
