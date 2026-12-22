@@ -1010,7 +1010,7 @@ def test_a_token_minted_without_checkpointing_names_only_its_session_and_tools()
     # Byte for byte the payload every harness got before checkpointing existed; the rest of a token is its signing
     # time and the signature over both.
     again = mcp_session_token_serializer(server.get_session_middleware_key()).dumps(payload)
-    assert token.split(".")[0] == again.split(".")[0]
+    assert token.rsplit(".", 2)[0] == again.rsplit(".", 2)[0]
 
 
 class SecretSigned(Store):
