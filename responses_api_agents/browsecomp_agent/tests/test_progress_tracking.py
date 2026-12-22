@@ -121,7 +121,7 @@ class _FakeServerClient:
         self.model_bodies = []
         self.tool_paths = []
 
-    async def post(self, server_name=None, url_path=None, json=None, cookies=None):
+    async def post(self, server_name=None, url_path=None, json=None, cookies=None, send_run_token=True):
         http = MagicMock()
         http.ok = True
         http.status = 200

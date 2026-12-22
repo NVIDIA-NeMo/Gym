@@ -6,7 +6,9 @@ integration_profile: custom-gym-agent-loop
 domain: other
 description: CG-Bench-hard agentic full-video multiple-choice QA (long_acc without subtitles; 2,417 questions,
   1,010 videos, 5-8 options) answered by OpenCode in a shared video_mcqa sandbox with frame-sampling tools.
-modality: video
+modality:
+- text
+- video
 licensing: MIT
 authors:
 - Guo Chen

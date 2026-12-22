@@ -295,7 +295,7 @@ def test_server_configs_and_six_benchmark_entries() -> None:
         assert manifest["licensing"] == "MIT"
         assert manifest["resources_server"] == "cgbench"
         assert manifest["agent_server"] == agent
-        assert manifest["modality"] == "video"
+        assert manifest["modality"] == ["text", "video"]
         parsed = load_manifest(bench_dir / "manifest.yaml")
         assert parsed.maintainers == ["cg1177"]
         assert parsed.primary_metric == primary_metric

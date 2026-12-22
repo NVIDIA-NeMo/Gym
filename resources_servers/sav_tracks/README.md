@@ -18,6 +18,13 @@ location. Per-frame credit is averaged per object then across objects; extra,
 duplicate, or invalid entries scale the reward by `targets/(targets+extras)`;
 format failures score 0.
 
+A `pt` or `box` entry with `"visible": false` must not carry a location: by
+default such an entry is invalid, and one invalid entry makes the whole answer
+a format failure with reward 0. Set `ignore_location_on_invisibility_claim: true`
+on the resources server to ignore the location instead and score the entry as
+an invisibility claim (`absence_score` on a GT-invisible frame, 0 on a
+GT-visible one); the other entries of the answer are scored as usual.
+
 Data is produced by
 `tracking/data_utils/convert_sav_rl_to_tracks.py` (outside this repo) from the
 portable SA-V RL jsonls, matching each record back to its GT masklets.

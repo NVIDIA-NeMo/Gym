@@ -34,6 +34,7 @@ vstar_spatiotemporal_resources_server:
       datasets:
       - name: vstar_spatiotemporal
         type: benchmark
+        taskset: vstar_spatiotemporal
         jsonl_fpath: benchmarks/vstar_spatiotemporal/data/vstar_spatiotemporal_benchmark.jsonl
         prepare_script: benchmarks/vstar_spatiotemporal/prepare.py
         # Locked preparation environment: Pillow, NumPy and OpenCV, which scripts/component-lock-policy.json

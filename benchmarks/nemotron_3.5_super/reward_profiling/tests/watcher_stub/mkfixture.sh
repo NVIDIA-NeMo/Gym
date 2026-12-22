@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # Build a tiny sweep directory that the watcher will accept: N shards, M rollouts each.
 # Everything is 2-field JSON -- the watcher only ever reads _ng_task_index / _ng_rollout_index.
 set -euo pipefail
