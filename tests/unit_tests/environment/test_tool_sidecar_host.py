@@ -96,7 +96,9 @@ def recorded_host(tmp_path: Path) -> Iterator[tuple[Path, subprocess.Popen[bytes
     spec = tmp_path / "spec.json"
     spec.write_text(json.dumps({"resources_session_id": "one"}))
     # A disposable host that exits on SIGTERM without publishing a snapshot.
-    with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", str(spec)]) as process:
+    command = [sys.executable, "-c", "import time; print(flush=True); time.sleep(60)", str(spec)]
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as process:
+        assert process.stdout is not None and process.stdout.readline() == b"\n"
         (tmp_path / "tool.pid").write_text(str(process.pid))
         try:
             yield spec, process
