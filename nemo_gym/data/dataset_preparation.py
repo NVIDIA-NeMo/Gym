@@ -1382,9 +1382,10 @@ This could be due to a change in how metrics are calculated, leading to outdated
                         if validator is not None and row_index % d.num_repeats == 0:
                             validator.validate_row(row_index // d.num_repeats, row)
                         if d.taskset is not None and is_materialized_task_row(row):
-                            # A prepared task row already names its taskset; it must be this dataset's.
+                            # A prepared task row already names its taskset; it must be this dataset's, or a name
+                            # this dataset's taskset replaced, which the row then takes.
                             try:
-                                require_row_in_taskset(row, d.taskset)
+                                row["task_id"] = require_row_in_taskset(row, d.taskset, source=str(d.jsonl_fpath))
                             except ValueError as error:
                                 raise ValueError(f"{d.jsonl_fpath} row {row_index}: {error}") from error
                         elif d.taskset is not None and d.taskset in routed_tasksets:

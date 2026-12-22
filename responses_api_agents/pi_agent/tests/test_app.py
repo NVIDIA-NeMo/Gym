@@ -23,16 +23,19 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import yaml
-from fastapi import Request
+from fastapi import HTTPException, Request
 
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
+    ModelCallSampling,
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseFunctionToolCall,
     NeMoGymResponseOutputMessage,
+    encode_model_sampling,
+    model_sampling_context,
 )
 from nemo_gym.trajectory import AgentInvocation, ContextCompactionObservation, ToolCallObservation
 from responses_api_agents.pi_agent.app import (
@@ -72,6 +75,25 @@ def _config(**kwargs) -> PiAgentConfig:
 
 def _make_agent(**kwargs) -> PiAgent:
     return PiAgent(config=_config(**kwargs), server_client=MagicMock(spec=ServerClient))
+
+
+@pytest.mark.parametrize(
+    ("policy", "cap", "output", "expected"),
+    [
+        ("remaining_context", 128, 128, "model_output_limit"),
+        ("remaining_context", 128, 96, "model_context_limit"),
+        ("remaining_context", None, 128, "model_context_limit"),
+        ("fixed", 128, 128, "model_output_limit"),
+        ("fixed", 512, 256, "model_output_limit"),
+        ("fixed", 512, 128, "model_context_limit"),
+    ],
+)
+def test_length_stop_uses_the_effective_output_cap(policy, cap, output, expected):
+    agent = _make_agent(output_token_policy=policy, max_output_tokens=256)
+    result = {"stopReason": "length", "usage": {"output": output}}
+    with model_sampling_context(encode_model_sampling(ModelCallSampling(max_output_tokens=cap))):
+        assert agent.classify_outcome(result).failure_kind == expected
+        assert agent.classify_outcome({**result, "timed_out": True}).failure_kind == "agent_timeout"
 
 
 def test_prompt_control_defaults_and_validation() -> None:
@@ -239,6 +261,75 @@ class TestLocalRuntimeSetup:
             install.assert_called_once_with("0.80.2", command=["pi"], env={})
             assert spawn.await_count == 2
             assert all(response.output[0].content[0].text == "done" for response in responses)
+
+    @pytest.mark.parametrize(
+        ("pin", "reported", "effort", "supported", "probe_count"),
+        [
+            ("0.80.5", "0.80.5", "max", False, 0),
+            ("0.80.6", "0.80.6", "max", True, 0),
+            ("0.80.5", "0.80.5", "medium", True, 0),
+            ("^0.80", "0.81.0-nightly.1", "max", True, 1),
+            (None, "0.80.5", "max", False, 1),
+            ("^0.80", "0.80.6", "max", True, 1),
+            ("latest", "0.80.6-rc.1", "max", False, 1),
+            (None, "unknown", "max", False, 1),
+            (None, "0.80.2", None, True, 0),
+        ],
+    )
+    async def test_trained_max_checks_the_actual_launcher_for_unpinned_versions(
+        self, tmp_path, pin, reported, effort, supported, probe_count
+    ):
+        launcher = tmp_path / "pi"
+        launcher.write_text(
+            '#!/bin/sh\n[ "$1" = --version ] || exit 1\necho checked >> "$PROBE_LOG"\necho "$REPORTED"\n'
+        )
+        launcher.chmod(0o755)
+        log = tmp_path / "probes"
+        agent = _make_agent(
+            workspace_root=str(tmp_path),
+            pi_version=pin,
+            command=str(launcher),
+            env={"PROBE_LOG": str(log), "REPORTED": reported},
+        )
+        sampling = encode_model_sampling(ModelCallSampling(reasoning_effort=effort)) if effort else None
+        module = "responses_api_agents.pi_agent.app"
+        with (
+            model_sampling_context(sampling),
+            patch(f"{module}.ensure_pi"),
+            patch(f"{module}.asyncio.create_subprocess_exec", AsyncMock()) as spawn,
+        ):
+            if supported:
+                spawn.side_effect = [_exited_process(), _exited_process()]
+                await asyncio.gather(*(agent._run_pi("task", None, collect_observations=False) for _ in range(2)))
+                assert spawn.await_count == 2
+            else:
+                with pytest.raises(HTTPException, match=r"Pi 0.80.6 or later") as refused:
+                    await agent._run_pi("task", None, collect_observations=False)
+                assert refused.value.status_code == 422
+                spawn.assert_not_awaited()
+        assert (len(log.read_text().splitlines()) if log.exists() else 0) == probe_count
+
+    @pytest.mark.parametrize("effort", ["low", "none", "max", None])
+    @pytest.mark.parametrize("positional", [[], ["--", "--thinking", "low"]])
+    async def test_host_row_effort_wins_over_extra_options(self, tmp_path, effort, positional):
+        extra_args = ["--thinking", "medium", *positional]
+        agent = _make_agent(workspace_root=str(tmp_path), pi_version="0.85.1", thinking="high", extra_args=extra_args)
+        sampling = encode_model_sampling(ModelCallSampling(reasoning_effort=effort)) if effort else None
+        module = "responses_api_agents.pi_agent.app"
+        with (
+            model_sampling_context(sampling),
+            patch(f"{module}.ensure_pi"),
+            patch(f"{module}.asyncio.create_subprocess_exec", AsyncMock(return_value=_exited_process())) as spawn,
+        ):
+            await agent._run_pi("task", None, collect_observations=False)
+        args = spawn.await_args.args
+        options = args[: args.index("--")] if "--" in args else args
+        values = [options[index + 1] for index, value in enumerate(options) if value == "--thinking"]
+        expected = "off" if effort == "none" else effort
+        assert values == (["medium", expected] if effort else ["high", "medium"])
+        if positional:
+            assert args[args.index("--") :] == (*positional, "task")
+        assert agent.config.extra_args == extra_args
 
     async def test_failed_local_setup_can_retry(self, tmp_path) -> None:
         agent = _make_agent(workspace_root=str(tmp_path))
@@ -554,7 +645,8 @@ class TestRolloutObservability:
         assert stdout.encode() == payload
         assert events[0][1] == event
 
-    def test_exact_model_calls_parallel_tools_and_compaction(self) -> None:
+    @pytest.mark.parametrize("end_reason", ["threshold", {"unexpected": "object"}])
+    def test_exact_model_calls_parallel_tools_and_compaction(self, end_reason) -> None:
         assistant = {
             "type": "message_end",
             "message": {
@@ -585,7 +677,7 @@ class TestRolloutObservability:
                 7.0,
                 {
                     "type": "compaction_end",
-                    "reason": "threshold",
+                    "reason": end_reason,
                     "result": {
                         "summary": "condensed history",
                         "firstKeptEntryId": "entry-7",
@@ -617,7 +709,7 @@ class TestRolloutObservability:
         assert timings["b"].status == "failed"
         assert timings["b"].error_type is None
         [compaction] = _records(bundle, ContextCompactionObservation)
-        assert compaction.trigger == "threshold"
+        assert compaction.trigger == "automatic"
         assert compaction.tokens_before == 150_000
         assert compaction.tokens_after == 32_000
         assert compaction.outcome == "completed"
@@ -936,3 +1028,60 @@ async def test_task_timeout_reaches_local_subprocess_wait(tmp_path: Path, budget
     assert wait.await_args.kwargs["timeout"] == expected
     assert episode.response.metadata == {"agent_timeout_sec": str(float(expected))}
     assert agent.config.timeout == 1800
+
+
+@pytest.mark.parametrize("mismatch", [None, "other_session", "partial_summary", "duplicate", "policy_reply"])
+def test_compaction_capture_join_requires_unique_session_summary(mismatch):
+    from nemo_gym.trajectory import AgentObservationBundle, ModelCallRecord
+    from responses_api_agents.pi_agent.app import _associate_pi_compaction_calls
+
+    event = ContextCompactionObservation(
+        invocation_id="session", outcome="completed", summary="Turn Context\n\nfull summary"
+    )
+    bundle = AgentObservationBundle(source="pi", records=[AgentInvocation(invocation_id="session"), event])
+    helper = ModelCallRecord(
+        model_call_id="helper",
+        client_session_id="session",
+        call_index=0,
+        model_ref=ModelServerRef(type="responses_api_models", name="model"),
+        response_id="summary",
+        status_code=200,
+        request={"messages": []},
+        response={"choices": [{"message": {"content": "full summary"}}]},
+        tokens_in=7,
+        tokens_out=2,
+        tokens_total=9,
+    )
+    error = helper.model_copy(
+        update={
+            "model_call_id": "overflow",
+            "call_index": 1,
+            "status_code": 400,
+            "response_id": None,
+            "response": {"error": {}},
+            "tokens_in": None,
+            "tokens_out": None,
+            "tokens_total": None,
+        }
+    )
+    calls = [helper, error]
+    if mismatch == "other_session":
+        helper.client_session_id = "other"
+    elif mismatch == "partial_summary":
+        helper.response["choices"][0]["message"]["content"] = "summary"
+    elif mismatch == "duplicate":
+        calls.append(helper.model_copy(update={"model_call_id": "another", "call_index": 2}))
+    elif mismatch == "policy_reply":
+        bundle = _build_pi_observations(
+            [(1.0, {"type": "message_end", "message": {"role": "assistant", "responseId": "summary"}})],
+            "session",
+            helper.model_ref,
+            [],
+        )
+        bundle.records.append(event)
+    _associate_pi_compaction_calls(bundle, calls)
+    assert bool(event.model_calls) is (mismatch is None)
+    if mismatch is None:
+        assert event.model_calls[0].model_call_id == "helper"
+    assert any(gap.code == "model_call_usage_unavailable" for gap in bundle.gaps)
+    assert error.tokens_in is None and error.tokens_out is None

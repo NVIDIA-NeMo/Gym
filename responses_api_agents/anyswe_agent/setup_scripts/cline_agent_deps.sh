@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # Install cline_agent deps into $DEPS_DIR: portable Node + the cline CLI on PATH.
 set -euo pipefail
 

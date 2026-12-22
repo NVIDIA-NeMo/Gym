@@ -209,6 +209,11 @@ dependencies = [
     # License: Apache 2.0 https://github.com/psf/requests/blob/main/LICENSE
     "requests",
 
+    # docker: Docker's SDK; Harbor overlay COPY reads a task's .dockerignore with its matcher
+    # No lower bound: some server venvs pin docker==7.1.0 (mini_swe_agent, osworld_agent).
+    # License: Apache 2.0 https://github.com/docker/docker-py/blob/main/LICENSE
+    "docker",
+
     # yappi: profiling tool
     # Updated Wed Aug 12, 2026 with yappi==1.7.6 for CPython 3.14 support
     # License: MIT https://github.com/sumerc/yappi/blob/1d3f7501701e1f050b6dcd6a86fd36aec08185c7/LICENSE
@@ -330,6 +335,10 @@ vllm = [
     # CUDA kernels are used (avoids JIT compilation on first generation == slow step time).
     # flashinfer>=0.2 bundles compiled kernels in the python package directly.
     "flashinfer-python==0.7.2.post1",
+    # Keep nvcc on torch's CUDA release so flashinfer's runtime kernel builds match torch's CUDA headers.
+    # Updated: Wed Dec 16, 2026 with cuda-toolkit[nvcc] (version follows torch's cuda-toolkit pin)
+    # License: NVIDIA proprietary (CUDA Toolkit EULA) https://docs.nvidia.com/cuda/eula/index.html
+    "cuda-toolkit[nvcc]; sys_platform != 'darwin'",
 ]
 
 sandbox = [
@@ -920,7 +929,7 @@ layers = [
     # nothing that runs inside a server may import it
     "nemo_gym.server_runtime.supervisor",
     # server_runtime/
-    "nemo_gym.server_runtime._checkpoint : nemo_gym.server_runtime.agent_context : nemo_gym.server_runtime.attempt_sandbox : nemo_gym.server_runtime.base_environment_server : nemo_gym.server_runtime.base_resources_server : nemo_gym.server_runtime.base_server : nemo_gym.server_runtime.entrypoint_flags : nemo_gym.server_runtime.episode_tokens : nemo_gym.server_runtime.episode_tools : nemo_gym.server_runtime.mcp_auto_exposure : nemo_gym.server_runtime.owned_sandboxes : nemo_gym.server_runtime.ray_support : nemo_gym.server_runtime.registry_server : nemo_gym.server_runtime.request_handling : nemo_gym.server_runtime.runtime_dir : nemo_gym.server_runtime.sandbox_borrow : nemo_gym.server_runtime.sandbox_lending : nemo_gym.server_runtime.server_status : nemo_gym.server_runtime.single_agent_turn_types : nemo_gym.server_runtime.tool_access : nemo_gym.server_runtime.tool_sidecar : nemo_gym.server_runtime.testing : nemo_gym.server_runtime.uvicorn_reuse_port : nemo_gym.server_runtime.verifier_observability",
+    "nemo_gym.server_runtime._checkpoint : nemo_gym.server_runtime.agent_context : nemo_gym.server_runtime.attempt_sandbox : nemo_gym.server_runtime.base_environment_server : nemo_gym.server_runtime.base_resources_server : nemo_gym.server_runtime.base_server : nemo_gym.server_runtime.entrypoint_flags : nemo_gym.server_runtime.episode_tokens : nemo_gym.server_runtime.episode_tools : nemo_gym.server_runtime.mcp_auto_exposure : nemo_gym.server_runtime.owned_sandboxes : nemo_gym.server_runtime.ray_support : nemo_gym.server_runtime.registry_server : nemo_gym.server_runtime.request_handling : nemo_gym.server_runtime.runtime_dir : nemo_gym.server_runtime.sandbox_lending : nemo_gym.server_runtime.server_status : nemo_gym.server_runtime.single_agent_turn_types : nemo_gym.server_runtime.tool_access : nemo_gym.server_runtime.tool_sidecar : nemo_gym.server_runtime.testing : nemo_gym.server_runtime.uvicorn_reuse_port : nemo_gym.server_runtime.verifier_observability",
     # artifacts/
     "nemo_gym.artifacts",
     # metrics/

@@ -18,10 +18,11 @@ from pathlib import Path
 
 import pytest
 
+from nemo_gym.data.tasks.harbor import build_tools
 from nemo_gym.data.tasks.harbor.build_compose import COMPOSE_BUILD_FILE, compose_build_env, validate_task_compose
 from nemo_gym.data.tasks.harbor.build_plan import BuildError, BuildPlanEntry, BuildResult, plan_builds
 from nemo_gym.data.tasks.harbor.build_records import record_built_image
-from nemo_gym.data.tasks.harbor.build_tools import HTTP_403, ImageBuilder, normalize_inspect
+from nemo_gym.data.tasks.harbor.build_tools import HTTP_403, TOOL_CONFIG_DIR, ImageBuilder, normalize_inspect
 from nemo_gym.data.tasks.harbor.compose_variables import compose_variables
 from nemo_gym.data.tasks.harbor.digest import context_digest
 from nemo_gym.data.tasks.harbor.dockerfile import RECORD_VERSION, dockerfile_has_heredoc
@@ -354,8 +355,18 @@ class TestImageBuilder:
         assert argv[argv.index("--platform") + 1] == "linux/arm64"
 
 
+def _config_dir(tmp_path, tool):
+    """Where the builder writes its containers.conf and registries.conf: under builds.storage_root for buildah, under
+    the default storage root (``tmp_path / "default"`` here) for podman, which ignores the setting."""
+    return tmp_path / ("store" if tool == "buildah" else "default") / TOOL_CONFIG_DIR
+
+
 class TestToolEnvironment:
     """What buildah and podman run with: a containers.conf override, a registries.conf, and a proxy note on a 403."""
+
+    @pytest.fixture(autouse=True)
+    def _default_storage_root(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(build_tools, "default_storage_root", lambda: tmp_path / "default")
 
     @pytest.mark.parametrize("tool", ["buildah", "podman"])
     def test_buildah_and_podman_run_with_a_no_volumes_containers_conf(self, tmp_path, monkeypatch, tool):
@@ -368,14 +379,14 @@ class TestToolEnvironment:
         builder = ImageBuilder(tool=tool, repository=REPO, storage_root=tmp_path / "store", run=fake)
         (result,) = build_images(folder, builder=builder, log=lambda _: None)
         assert result.pushed
-        conf = tmp_path / "store" / "containers.conf"
+        conf = _config_dir(tmp_path, tool) / "containers.conf"
         # The host's containers.conf may bind-mount /etc/localtime into build steps; this layer removes the default
         # volumes so a Dockerfile that installs tzdata can replace the file.
         assert conf.read_text() == "[containers]\nvolumes = []\n"
         assert [c[0] for c in fake.calls] == [tool, tool, tool]  # build, inspect, push
         # Unqualified FROM names resolve to docker.io, as under docker compose build: Debian's and Ubuntu's stock
         # registries.conf names no unqualified-search registry and the tools then refuse `FROM oven/bun:1`.
-        registries = tmp_path / "store" / "registries.conf"
+        registries = _config_dir(tmp_path, tool) / "registries.conf"
         assert registries.read_text() == 'unqualified-search-registries = ["docker.io"]\n'
         for env in fake.envs:
             assert env is not None and env["CONTAINERS_CONF_OVERRIDE"] == str(conf)
@@ -401,8 +412,8 @@ class TestToolEnvironment:
         assert len(fake.envs) == 3
         for env in fake.envs:
             assert env["CONTAINERS_CONF_OVERRIDE"] == str(tmp_path / "mine.conf")
-            assert env["CONTAINERS_REGISTRIES_CONF"] == str(tmp_path / "store" / "registries.conf")
-        assert not (tmp_path / "store" / "containers.conf").exists()
+            assert env["CONTAINERS_REGISTRIES_CONF"] == str(_config_dir(tmp_path, "buildah") / "registries.conf")
+        assert not (_config_dir(tmp_path, "buildah") / "containers.conf").exists()
 
     @pytest.mark.parametrize("tool", ["buildah", "podman"])
     def test_a_callers_registries_conf_is_left_alone(self, tmp_path, monkeypatch, tool):
@@ -418,8 +429,44 @@ class TestToolEnvironment:
         assert len(fake.envs) == 3
         for env in fake.envs:
             assert env["CONTAINERS_REGISTRIES_CONF"] == "/etc/containers/site-registries.conf"
-            assert env["CONTAINERS_CONF_OVERRIDE"] == str(tmp_path / "store" / "containers.conf")
-        assert not (tmp_path / "store" / "registries.conf").exists()
+            assert env["CONTAINERS_CONF_OVERRIDE"] == str(_config_dir(tmp_path, tool) / "containers.conf")
+        assert not (_config_dir(tmp_path, tool) / "registries.conf").exists()
+
+    def test_files_already_in_the_storage_root_are_left_alone(self, tmp_path, monkeypatch):
+        """builds.storage_root may name a folder that holds the user's own containers.conf or registries.conf."""
+        monkeypatch.delenv("CONTAINERS_CONF_OVERRIDE", raising=False)
+        monkeypatch.delenv("CONTAINERS_REGISTRIES_CONF", raising=False)
+        store = tmp_path / "store"
+        store.mkdir()
+        (store / "containers.conf").write_text("[engine]\nmine = true\n")
+        (store / "registries.conf").write_text("# mine\n")
+        builder = ImageBuilder(tool="buildah", repository=REPO, storage_root=store, run=FakeTool("buildah"))
+        env = builder.tool_env()
+        assert env["CONTAINERS_CONF_OVERRIDE"] == str(store / TOOL_CONFIG_DIR / "containers.conf")
+        assert (store / "containers.conf").read_text() == "[engine]\nmine = true\n"
+        assert (store / "registries.conf").read_text() == "# mine\n"
+
+    def test_podman_ignores_the_storage_root(self, tmp_path, monkeypatch):
+        """builds.storage_root is buildah's layer store: podman neither writes there nor fails when it cannot."""
+        monkeypatch.delenv("CONTAINERS_CONF_OVERRIDE", raising=False)
+        monkeypatch.delenv("CONTAINERS_REGISTRIES_CONF", raising=False)
+        unwritable = tmp_path / "unwritable"
+        unwritable.mkdir()
+        unwritable.chmod(0o555)
+        try:
+            builder = ImageBuilder(tool="podman", repository=REPO, storage_root=unwritable, run=FakeTool("podman"))
+            env = builder.tool_env()
+        finally:
+            unwritable.chmod(0o755)
+        assert builder.storage_root == tmp_path / "default"
+        assert env["CONTAINERS_CONF_OVERRIDE"] == str(_config_dir(tmp_path, "podman") / "containers.conf")
+        assert list(unwritable.iterdir()) == []
+
+    def test_a_detected_buildah_takes_the_storage_root(self, tmp_path, monkeypatch):
+        """The setting follows the resolved tool, so it applies when builds.tool is unset and buildah is found."""
+        monkeypatch.setattr(build_tools, "detect_tool", lambda repository: "buildah")
+        builder = ImageBuilder(repository=REPO, storage_root=tmp_path / "store", run=FakeTool("buildah"))
+        assert builder.tool == "buildah" and builder.storage_root == tmp_path / "store"
 
     def test_docker_gets_no_containers_conf(self, tmp_path, monkeypatch):
         monkeypatch.delenv("CONTAINERS_CONF_OVERRIDE", raising=False)

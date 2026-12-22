@@ -33,16 +33,16 @@ To prepare only selected tiers, use one of these alternatives.
 
 ```bash
 # Direct questions only (Tiers 1, 2 and 5)
-gym eval prepare --benchmark litmus-bench/config_direct
+gym eval prepare --benchmark litmus-bench/direct
 
 # Tier 7 only
-gym eval prepare --benchmark litmus-bench/config_tier7
+gym eval prepare --benchmark litmus-bench/tier7
 
 # Optional individual subsets, in one run or separately:
-gym eval prepare --benchmark litmus-bench/config_tier12 \
-    --benchmark litmus-bench/config_adme_direct \
-    --benchmark litmus-bench/config_adme_analogue \
-    --benchmark litmus-bench/config_adme_comparison
+gym eval prepare --benchmark litmus-bench/tier12 \
+    --benchmark litmus-bench/adme_direct \
+    --benchmark litmus-bench/adme_analogue \
+    --benchmark litmus-bench/adme_comparison
 ```
 
 Preparation downloads the held-out file, verifies its SHA-256, row count, schema,
@@ -56,8 +56,8 @@ that directory must contain the published `validation.jsonl`. The same checks
 apply. Source selection and content pins live in `prepare.py`.
 
 `gym eval plan` accepts one dataset at a time, so plan the full benchmark in
-two calls using `--benchmark litmus-bench/config_direct` and
-`--benchmark litmus-bench/config_tier7` with separate `--out` paths.
+two calls using `--benchmark litmus-bench/direct` and
+`--benchmark litmus-bench/tier7` with separate `--out` paths.
 
 ## Evaluate
 
@@ -89,7 +89,7 @@ and individual ADME configs allow 8,192. Tier 7 enforces each task's own budgets
 
 ### Tier 7 retrosynthesis
 
-`--benchmark litmus-bench/config_tier7` replaces `--benchmark synclaw_chembl_1k`.
+`--benchmark litmus-bench/tier7` replaces `--benchmark synclaw_chembl_1k`.
 It uses the same 1,000 ChEMBL targets with new IDs and ordering.
 `metadata.sources[0].row_id` points to the line in
 [SynFormer's target file](https://github.com/wenhao-gao/synformer/blob/bef02bc4481adf3ed792090fc6169331d4d0553a/data/chembl_filtered_1k.txt)

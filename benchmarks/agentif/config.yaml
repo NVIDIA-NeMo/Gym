@@ -13,6 +13,7 @@ agentif_benchmark_simple_agent:
       datasets:
       - name: agentif
         type: benchmark
+        taskset: agentif
         jsonl_fpath: benchmarks/agentif/data/agentif_benchmark.jsonl
         prepare_script: benchmarks/agentif/prepare.py
         prompt_config: null

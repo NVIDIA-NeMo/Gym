@@ -121,6 +121,7 @@ memory_mb = 4096
 | `allowed_agents` | any | Harnesses that may run the dataset, by full folder name under `responses_api_agents/`, such as `hermes_agent`. The oracle is always admitted. `--allow-unsupported-pairing` skips the check. |
 | `domain` | none | One of Gym's domain values, such as `coding`. |
 | `verified` | `false` | Whether the rewards were baselined and reviewed. |
+| `overlay_copy` | `false` | Run plain `COPY` lines in [overlay mode](#dockerfile-modes) instead of building the image. |
 | `source` | none | The hub reference a committed entry under `environments/harbor/` is pulled from. |
 
 None of these keys enters a task digest.
@@ -156,8 +157,17 @@ Prepare puts each distinct `environment/Dockerfile` in one of three modes.
 | Mode | Dockerfile | How it runs |
 | --- | --- | --- |
 | Pull | `FROM` plus `WORKDIR`, `ENV`, `USER` and `LABEL` | The base image starts, pinned to its digest at prepare, with the Dockerfile's settings applied. |
-| Overlay | The same plus `RUN` lines | The base image starts and each `RUN` line runs at seed. Nothing is built or pushed. A failing line fails the seed with its output. |
-| Build | Anything else, such as `COPY`, `ARG`, multi-stage builds, `RUN --mount`, a heredoc `RUN`, or a non-empty `ENTRYPOINT` or `CMD` | Gym builds the image once from `environment/` and runs it like a pulled image. |
+| Overlay | The same plus `RUN` lines, and `COPY` lines when `[gym] overlay_copy = true` | The base image starts and each `RUN` line runs at seed, each `COPY` line uploads its source from `environment/` at its place among them. Nothing is built or pushed. A failing line fails the seed with its output. |
+| Build | Anything else, such as a `COPY` without `overlay_copy`, `ARG`, multi-stage builds, `RUN --mount`, a heredoc `RUN`, or a non-empty `ENTRYPOINT` or `CMD` | Gym builds the image once from `environment/` and runs it like a pulled image. |
+
+With `overlay_copy`, a `COPY` takes literal sources inside `environment/` (no flag, wildcard, URL, exec form or
+heredoc) and the Dockerfile still needs a build when it has other build-only instructions. A source must exist, not
+be a link, not be a name the task digest skips and not be left out by `environment/.dockerignore`. Otherwise
+prepare plans the Dockerfile as a build, and the task runs the image it records. The seed runs under the task's network policy, as
+every overlay line does. Files arrive owned by root, as in a build, a single file keeps its mode, and what `.dockerignore` leaves out of the
+context is not uploaded. The upload
+counts against `build_timeout_sec`, and a `COPY` that fails in the sandbox fails the seed as a failing `RUN` line
+does.
 
 Pull and overlay mode read the base image's configuration from its registry at prepare. A built image is named
 `hb__<hash>` after Harbor's content hash of `environment/`, so identical folders share one image. A task whose

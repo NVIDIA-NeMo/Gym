@@ -2,8 +2,8 @@
 
 Multi-turn text-to-SQL on BIRD dev. The model gets a read-only `execute_sql` tool for the task's
 SQLite database, so it can inspect tables, check values, and fix errors before giving its final
-answer in a `sql` code block. Scoring is the same as [`bird_sql`](../bird_sql/README.md): the last
-`sql` block is executed and compared with the gold query by unordered result-set equality.
+answer in a `sql` code block. As in [`bird_sql`](../bird_sql/README.md), the final answer must contain
+exactly one SQL block. Earlier tool calls and drafts do not count toward that limit.
 
 ## The `execute_sql` tool
 

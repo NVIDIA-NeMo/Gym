@@ -193,6 +193,9 @@ class GymVStepResponse(BaseModel):
 
 class GymVCloseRequest(BaseModel):
     env_id: str
+    horizon_terminated: bool = Field(
+        default=False, description="Agent exhausted its model-call budget before the simulator finished."
+    )
     discard_reward: bool = Field(
         default=False,
         description=(
