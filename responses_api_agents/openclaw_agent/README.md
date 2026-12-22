@@ -454,7 +454,14 @@ A reply cut at its output-token limit ends the run as `incomplete` with `model_o
 exits 1 after such a reply when it holds only reasoning: it reports an incomplete turn or, when the reply took
 longer than its session watchdog allows without progress (6 minutes), "Reply operation stalled". The cut reply is
 in the transcript, so the adapter returns the same `incomplete` response and the Environment Server verifies the
-work done so far. A stall whose last recorded reply was not cut at the limit still fails the activation.
+work done so far. The same holds when the cut reply follows a tool call: OpenClaw asks the model once more for an
+answer, the watchdog cancels that request, and the Gateway reports "session placement turn settlement is closed"
+while the CLI's log names the cut reply ("incomplete turn detected" with `stopReason=length`).
+
+A stall after a reply that completed ends the run as `incomplete` with `agent_limit`: the session watchdog, a limit
+of the harness, stopped the turn while a call that is not the session's own was open, for example a slow summary of
+the conversation. The Environment Server verifies the work done so far. A model call that never answered leaves an
+aborted reply instead and still fails the activation, as does any other CLI error.
 
 Sandbox sessions report these endings of OpenClaw 2026.11.5 with a cause:
 
@@ -467,9 +474,9 @@ Sandbox sessions report these endings of OpenClaw 2026.11.5 with a cause:
 | The model's reply holds a tool call OpenClaw cannot use (no such tool, or arguments that are not valid JSON), and asking again gives the same | `agent_invalid_output` |
 
 A turn stopped on a call that kept failing inside its tool stays `unknown`, because the failure can be the tool's.
-A run OpenClaw's reply watchdog stops ("Reply operation stalled") stays a runtime failure: the stop does not say
-whether the model or a tool made no progress. The one exception is the stop after a last reply cut at its
-output-token limit, described above.
+A run OpenClaw's session watchdog stops ("Reply operation stalled") is `incomplete` when its last recorded reply
+completed (`agent_limit`) or was cut at its output-token limit (`model_output_limit`), both described above. A stop
+that leaves an aborted or a failed reply stays a failure with that reply's cause.
 
 Usage sums observed assistant model calls, including cache reads/writes and failed final calls.
 Transcript rewrites retaining the same response ID and message count once; synthetic CLI summary

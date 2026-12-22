@@ -65,6 +65,7 @@ from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
 from nemo_gym.core import (
     AGENT_INVALID_OUTPUT,
+    AGENT_LIMIT,
     AGENT_ROUTE_FAILED,
     AGENT_RUN_ERROR,
     AGENT_RUNTIME_UNSUPPORTED,
@@ -791,6 +792,14 @@ _REPEATED_UNUSABLE_TOOL_CALL = re.compile(
 # arguments are not valid JSON. OpenClaw rejects the call before any tool runs, asks the model again, and ends the
 # turn with this message when every reply is the same.
 _UNUSABLE_TOOL_CALL_REPLY = "Provider returned an incomplete or malformed tool call"
+# OpenClaw's session watchdog stops a turn that made no progress for its fixed allowance: no finished tool call and no
+# reply with an answer or a tool call. A model call that is still open extends the allowance to that call's timeout.
+_REPLY_STALLED = "Reply operation stalled"
+# The Gateway's error for a turn that its own last step could no longer settle, and the CLI's log line that says why
+# a session's turn had no answer. Together with a last reply cut at the output limit they name that limit as the
+# ending.
+_TURN_SETTLEMENT_CLOSED = "session placement turn settlement is closed"
+_INCOMPLETE_TURN_LOGGED = re.compile(r"incomplete turn detected: [^\n]*")
 # The error of a model request whose response stream opened and delivered no event before OpenClaw's first-event
 # timeout. The provider, API and model names and a hint follow the sentence.
 _FIRST_EVENT_TIMEOUT = re.compile(
@@ -992,6 +1001,9 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             return AgentOutcome(failure_kind=AGENT_TIMEOUT)
         if native_result.get("stopReason") == "length":
             return AgentOutcome(failure_kind=MODEL_OUTPUT_LIMIT)
+        if native_result.get("stalled_after_reply"):
+            # The session watchdog, a limit of the harness, stopped the turn after a completed reply.
+            return AgentOutcome(failure_kind=AGENT_LIMIT)
         context_overflow = native_result.get("kind") == "context_overflow"
         message = str(native_result.get("message" if context_overflow else "errorMessage") or "")
         match = re.match(r"^(?:HTTP )?([45]\d{2})(?::|\s|$)", message)
@@ -1898,25 +1910,59 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             error = error or last.get("errorMessage") or f"OpenClaw model call {last['stopReason']}"
         # OpenClaw 2026.11.5 exits 1 after a last reply that was cut at its output-token limit and holds only
         # reasoning. Its envelope reports the turn as incomplete, or, when the reply took longer than the session
-        # watchdog allows without progress, "Reply operation stalled". The cut reply is in the transcript, so this is
-        # the output limit's ending and not a CLI failure. A stall without such a reply, another CLI error, and an
-        # exit without the CLI's envelope still raise.
-        ended_at_output_limit = bool(
+        # watchdog allows without progress, "Reply operation stalled". After a tool call the CLI first asks the model
+        # once more for an answer; when the watchdog cancels that request, the Gateway's envelope says only that the
+        # turn's settlement is closed, and the CLI's log names the cut reply. The cut reply is in the transcript, so
+        # this is the output limit's ending and not a CLI failure. Another CLI error and an exit without the CLI's
+        # envelope still raise.
+        exited_with_envelope_error = bool(
             result
             and result["return_code"] == 1
             and not result["timed_out"]
             and not result["error"]
-            and last.get("stopReason") == "length"
             and isinstance(envelope_error, dict)
+        )
+        envelope_message = str(envelope_error.get("message") or "") if isinstance(envelope_error, dict) else ""
+        # Sub-agents write to the same log, so only the root session's lines count.
+        incomplete_turns_logged = [
+            fields
+            for fields in map(
+                str.split, _INCOMPLETE_TURN_LOGGED.findall(_ANSI.sub("", artifacts.get("stderr.log", "")))
+            )
+            if f"sessionId={session_id}" in fields
+        ]
+        ended_at_output_limit = (
+            exited_with_envelope_error
+            and last.get("stopReason") == "length"
             and (
                 envelope_error.get("kind") == "incomplete_turn"
-                or str(envelope_error.get("message") or "").startswith("Reply operation stalled")
+                or envelope_message.startswith(_REPLY_STALLED)
+                or (
+                    envelope_message.startswith(_TURN_SETTLEMENT_CLOSED)
+                    and bool(incomplete_turns_logged)
+                    and "stopReason=length" in incomplete_turns_logged[-1]
+                )
             )
         )
-        if ended_at_output_limit and output is fallback:
+        # The session watchdog stopped the turn after a reply that had completed: the model call that was open then is
+        # not one of the session's own, for example a slow summary of the conversation. The watchdog is a limit of
+        # the harness, so the response is incomplete and the work done so far is graded. A model call that never
+        # answered ends in an aborted reply instead, and still fails.
+        stalled_after_reply = (
+            exited_with_envelope_error
+            and last.get("stopReason") in {"stop", "toolUse"}
+            and envelope_message.startswith(_REPLY_STALLED)
+        )
+        if (ended_at_output_limit or stalled_after_reply) and output is fallback:
             # The envelope holds the CLI's diagnostic, not generated assistant text.
             output = []
-        if result and result["return_code"] and not result["timed_out"] and not ended_at_output_limit:
+        if (
+            result
+            and result["return_code"]
+            and not result["timed_out"]
+            and not ended_at_output_limit
+            and not stalled_after_reply
+        ):
             stderr = artifacts.get("stderr.log", "stderr unavailable")[-4000:]
             error = error or f"OpenClaw exited {result['return_code']}: {stderr}"
         if error and (
@@ -1974,7 +2020,12 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         )
         if context_limited or deadline_after_context_limit:
             error = None
-        incomplete = context_limited or bool(result and result["timed_out"]) or last.get("stopReason") == "length"
+        incomplete = (
+            context_limited
+            or bool(result and result["timed_out"])
+            or last.get("stopReason") == "length"
+            or (stalled_after_reply and not error)
+        )
         if not incomplete and not error and last.get("stopReason") != "stop":
             error = "OpenClaw produced no terminal assistant result"
         status = "failed" if error else "incomplete" if incomplete else "completed"
@@ -2078,6 +2129,8 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         if reported_model_error:
             return self.report_outcome(response, terminal_result)
         if status == "incomplete":
+            if stalled_after_reply:
+                return self.report_outcome(response, {"stalled_after_reply": True})
             # The limit that ended the run: the whole-run deadline, or a reply that stopped at its output-token limit.
             return self.report_outcome(response, {**last, "timed_out": bool(result and result["timed_out"])})
         return response

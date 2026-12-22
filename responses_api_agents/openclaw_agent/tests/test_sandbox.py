@@ -866,16 +866,128 @@ def test_a_reasoning_only_reply_cut_at_the_output_limit_is_graded_when_the_cli_e
         assert closed.json()["agent_observations"]["records"][0]["status"] == "incomplete"
 
 
+_SETTLEMENT_CLOSED = json.dumps(
+    {
+        "ok": False,
+        "runId": "run-1",
+        "origin": "gateway",
+        "error": {
+            "type": "cli_error",
+            "message": "session placement turn settlement is closed | SESSION_PLACEMENT_TURN_SETTLEMENT_CLOSED",
+        },
+    }
+)
+_CHILD = "0f0e0d0c-0b0a-4908-8706-050403020100"
+
+
+def _incomplete_turn_log(*turns: tuple[str, str]) -> str:
+    """The CLI's log for these (session id, stop reason) turns that had no answer, in order."""
+    return "".join(
+        f"2026-01-01T00:00:0{index}.000+00:00 [agent/embedded] incomplete turn detected: runId=run-{index} "
+        f"sessionId={session} provider=nemo/test-model stopReason={stop_reason} hasLastAssistant=yes "
+        "hasCurrentAttemptAssistant=yes payloads=0 tools=1 replaySafe=no compactions=0 \u2014 surfacing error to user\n"
+        for index, (session, stop_reason) in enumerate(turns)
+    ) + (
+        '2026-01-01T00:00:09.000+00:00 [diagnostic] lane task error: lane=main durationMs=531057 error="session '
+        'placement turn settlement is closed" errorName=AbortError taskKind=turn\n'
+    )
+
+
+def _root_session(agent, session_id: str) -> str:
+    """The name OpenClaw's log gives the root session."""
+    return agent._session_records[session_id].state.session.session_dir.rsplit("/", 1)[-1]
+
+
+@pytest.mark.parametrize("child_turns", [(), ((_CHILD, "stop"),)], ids=["root_only", "then_a_sub_agent"])
+def test_a_cut_reply_after_a_tool_call_is_graded_when_the_gateway_reports_a_closed_settlement(setup, child_turns):
+    """After a tool call OpenClaw 2026.11.5 asks once more for an answer; the watchdog cancels that request."""
+    agent, sandbox = setup
+    sandbox.result["return_code"] = 1
+    sandbox.stdout = _SETTLEMENT_CLOSED
+    sandbox.events = _transcript_ending_in("length", [{"type": "thinking", "thinking": "thinking " * 50}])
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        # A sub-agent's later line in the shared log does not change what the root session's line says.
+        sandbox.stderr = _incomplete_turn_log((_root_session(agent, session_id), "length"), *child_turns)
+        response = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert (body["status"], body["error"]) == ("incomplete", None)
+        assert json.loads(body["metadata"]["ng_agent_outcome"]) == {"failure_kind": "model_output_limit"}
+        assert "settlement is closed" not in json.dumps(body["output"])
+        closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
+        assert closed.json()["agent_observations"]["records"][0]["status"] == "incomplete"
+
+
 @pytest.mark.parametrize(
-    ("stop_reason", "stdout"),
+    ("stop_reason", "turns"),
     [
-        ("toolUse", _REPLY_STALLED),
-        ("stop", _REPLY_STALLED),
-        # Another CLI error after a cut reply is not the watchdog's stop.
-        ("length", json.dumps({"ok": False, "error": {"type": "cli_error", "message": "worker failed"}})),
+        # The CLI's log does not name a cut reply as the reason the root session's turn had no answer.
+        pytest.param("length", [], id="no_log_line"),
+        pytest.param("length", [("root", "stop")], id="another_reason"),
+        pytest.param("length", [("root", "stop"), (_CHILD, "length")], id="only_a_sub_agent_was_cut"),
+        # The last reply was not cut at the output limit.
+        pytest.param("toolUse", [("root", "length")], id="last_reply_not_cut"),
     ],
 )
-def test_a_stall_without_a_reply_cut_at_the_output_limit_still_fails(setup, stop_reason, stdout):
+def test_a_closed_settlement_without_a_reply_cut_at_the_output_limit_still_fails(setup, stop_reason, turns):
+    agent, sandbox = setup
+    sandbox.result["return_code"] = 1
+    sandbox.stdout = _SETTLEMENT_CLOSED
+    sandbox.events = _transcript_ending_in(stop_reason, [{"type": "text", "text": "Working"}])
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        root = _root_session(agent, session_id)
+        sandbox.stderr = _incomplete_turn_log(
+            *((root if session == "root" else session, why) for session, why in turns)
+        )
+        response = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
+        assert response.status_code == 502
+        assert "exited 1" in response.json()["detail"]
+        client.post("/v1/agent_sessions/close", json=close_body(session_id))
+
+
+@pytest.mark.parametrize("stop_reason", ["toolUse", "stop"])
+def test_a_stall_after_a_completed_reply_is_graded_as_the_harness_limit(setup, stop_reason):
+    """The session watchdog stopped the turn while a call that is not the session's own was open."""
+    from nemo_gym.agents import agent_outcome_policy
+    from nemo_gym.core import NeMoGymResponse
+
+    agent, sandbox = setup
+    sandbox.result["return_code"] = 1
+    sandbox.stdout = json.dumps(
+        {
+            "ok": False,
+            "error": {"type": "cli_error", "message": "Reply operation stalled | OPENCLAW_SESSION_WATCHDOG"},
+        }
+    )
+    sandbox.events = _transcript_ending_in(stop_reason, [{"type": "text", "text": "Working"}])
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        response = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert (body["status"], body["error"]) == ("incomplete", None)
+        assert json.loads(body["metadata"]["ng_agent_outcome"]) == {"failure_kind": "agent_limit"}
+        assert agent_outcome_policy(NeMoGymResponse.model_validate(body)).value == "verify"
+        # The work done before the stall is kept; the CLI's diagnostic is not the model's answer.
+        assert body["output"][-1]["content"][0]["text"] == "Working"
+        assert "Reply operation stalled" not in json.dumps(body["output"])
+        closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
+        assert closed.json()["agent_observations"]["records"][0]["status"] == "incomplete"
+
+
+@pytest.mark.parametrize(
+    ("stop_reason", "stdout", "detail"),
+    [
+        # A model call that never answered: the last reply is the aborted one.
+        ("aborted", _REPLY_STALLED, "aborted"),
+        # Another CLI error after a completed or a cut reply is not the watchdog's stop.
+        ("toolUse", json.dumps({"ok": False, "error": {"type": "cli_error", "message": "worker failed"}}), "exited 1"),
+        ("length", json.dumps({"ok": False, "error": {"type": "cli_error", "message": "worker failed"}}), "exited 1"),
+    ],
+)
+def test_a_stall_on_an_aborted_reply_and_another_cli_error_still_fail(setup, stop_reason, stdout, detail):
     agent, sandbox = setup
     sandbox.result["return_code"] = 1
     sandbox.stdout = stdout
@@ -884,7 +996,7 @@ def test_a_stall_without_a_reply_cut_at_the_output_limit_still_fails(setup, stop
         session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
         response = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
         assert response.status_code == 502
-        assert "exited 1" in response.json()["detail"]
+        assert detail in response.json()["detail"]
         client.post("/v1/agent_sessions/close", json=close_body(session_id))
 
 
