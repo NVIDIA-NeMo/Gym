@@ -51,27 +51,37 @@ def _warn_renamed_taskset(source: str, old: str, new: str) -> None:
     )
 
 
+def flat_row_task_id(row: Mapping[str, JsonValue], *, task_index: int | None = None) -> str:
+    """The task ID of a flat row: its first of ``TASK_ID_FIELDS``, else its position.
+
+    The position is the row's ``_ng_task_index`` when it has one, else ``task_index``. Collation and rollout
+    collection both name a flat row's task with this rule, so an episode request and a flat row's result agree.
+
+    Raises:
+        ValueError: The row has no ID of its own and no non-negative position.
+    """
+    task_id = next((str(row[key]) for key in TASK_ID_FIELDS if row.get(key) is not None), None)
+    if task_id is not None:
+        return task_id
+    index = row.get(TASK_INDEX_KEY_NAME, task_index)
+    if not isinstance(index, int) or isinstance(index, bool) or index < 0:
+        raise ValueError("A flat row without a task ID requires a non-negative task_index")
+    return str(index)
+
+
 def materialize_task(
     row: Mapping[str, JsonValue], *, taskset: str, task_index: int | None = None
 ) -> dict[str, JsonValue]:
     """Preserve legacy task identity and task fields without embedding runtime routing.
 
-    Rows without an explicit ID use the collector's ``_ng_task_index``, or a source-row
-    index across all datasets of the same type in the collation, before repeats.
+    The task ID is ``flat_row_task_id``: rows without an explicit ID use the collector's ``_ng_task_index``, or a
+    source-row index across all datasets of the same type in the collation, before repeats.
     Adding or reordering other datasets shifts these positional IDs; editing prompt text does not.
     Prepared source files are never modified by this conversion.
     """
     if "task_input" in row or isinstance(row.get("task_id"), Mapping):
         raise ValueError("Expected a flat dataset row, not an already materialized task")
-    task_id = next(
-        (str(row[key]) for key in TASK_ID_FIELDS if row.get(key) is not None),
-        None,
-    )
-    if task_id is None:
-        index = row.get(TASK_INDEX_KEY_NAME, task_index)
-        if not isinstance(index, int) or isinstance(index, bool) or index < 0:
-            raise ValueError("A flat row without a task ID requires a non-negative task_index")
-        task_id = str(index)
+    task_id = flat_row_task_id(row, task_index=task_index)
     excluded = {AGENT_REF_KEY_NAME, TASK_SOURCE_KEY_NAME, SKILLS_REF_KEY_NAME, "_rowidx"}
     return {
         "task_id": TaskId(taskset=taskset, task_id=task_id).model_dump(mode="json"),
