@@ -1,7 +1,7 @@
 {
     "$schema": "http://json-schema.org/draft-07/schema#",
-    "description": "NeMo Gym's events from the central NeMo telemetry schema (nemo-telemetry repo, schemas/anonymous_events.json, schemaVersion 1.14). Keep in sync with that file.",
-    "schemaVersion": "1.14",
+    "description": "NeMo Gym's events from the central NeMo telemetry schema (nemo-telemetry repo, schemas/anonymous_events.json, schemaVersion 1.15). Keep in sync with that file.",
+    "schemaVersion": "1.15",
     "definitions": {
         "types": {
             "NemoSourceEnum": {
@@ -16,6 +16,7 @@
                     "safe-synthesizer",
                     "anonymizer",
                     "agent_toolkit",
+                    "fabric",
                     "platform",
                     "gym",
                     "undefined"

@@ -59,7 +59,7 @@ DEFAULT_ENDPOINT = "https://events.telemetry.data.nvidia.com/v1.1/events/json"
 CLIENT_ID = "184482118588404"
 NEMO_SOURCE = "gym"
 # The central schema version that adds Gym's events.
-SCHEMA_VERSION = "1.14"
+SCHEMA_VERSION = "1.15"
 CLI_COMMAND_EVENT_NAME = "gym_cli_command"
 
 _EVENT_PROTOCOL = "1.6"
