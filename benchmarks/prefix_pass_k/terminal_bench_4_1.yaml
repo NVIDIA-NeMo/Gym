@@ -5,7 +5,7 @@
 # of git: benchmarks/.gitignore excludes *.jsonl).
 #
 # Rows are POINTS: a step of a captured trajectory at which a set of the task's
-# tests first passes, 48 over 33 tasks in point set v4 -- TB 4.0's point set
+# tests first passes, 47 over 32 tasks in point set v4 -- TB 4.0's point set
 # v3.1 re-screened on the 4.1 packages, with the tests renamed to what 4.1's
 # verifiers report (terminal-bench.md, "Terminal-Bench 4.1"). A rollout replays
 # steps 1..T-1 and the candidate produces T onward; it passes when every test in

@@ -36,7 +36,7 @@ The pieces:
 | SWE-bench Pro | backticks | 130 instances, passed-only | `pro.yaml` |
 | AutomationBench | function calling: calls to three API tools, served by the resources server | 100 tasks (`pilot100`) | `automationbench.yaml` |
 | Terminal-Bench 2.1 | fence: the function-calling trace shown tool-free, each call a fenced bash block | 83 points / 62 tasks (point set v3) | `terminal_bench_2_1.yaml` |
-| Terminal-Bench 4.1 | fence, as Terminal-Bench 2.1 | 48 points / 33 tasks (point set v4) | `terminal_bench_4_1.yaml` |
+| Terminal-Bench 4.1 | fence, as Terminal-Bench 2.1 | 47 points / 32 tasks (point set v4) | `terminal_bench_4_1.yaml` |
 
 The wires differ in everything the model sees -- steer, primer, prefill,
 stop list, observation format -- so a trace must be replayed on the wire it was
@@ -135,7 +135,7 @@ gym env start ... +prefix_pass_k_agent_verified.responses_api_agents.prefix_pass
 | DeepSWE | **119/119** | **0/119** |
 | AutomationBench | **100/100** (replay 1..N) | **0/100** |
 | Terminal-Bench 2.1 (v3) | **83/83** at one repeat; 659/663 over 8 repeats | **0/664** over 8 repeats |
-| Terminal-Bench 4.1 (v4) | **48/48** at one repeat | **0/48** at one repeat |
+| Terminal-Bench 4.1 (v4) | **47/47** at one repeat; 375/376 over 8 repeats | **0/376** over 8 repeats |
 
 Each rollout also reports, in `response.metadata.prefix_pass_k` (one JSON string):
 

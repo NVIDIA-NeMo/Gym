@@ -25,7 +25,7 @@ per point, averaged over the task's points, then over tasks with equal weight
 | benchmark | config | default point set: rows / tasks | other point sets: rows / tasks | grading |
 |---|---|---|---|---|
 | Terminal-Bench 2.1 | `terminal_bench_2_1.yaml` | v3: 83 / 62, one trajectory per task | v2: 87 / 65 | in the task sandbox, per test |
-| Terminal-Bench 4.1 | `terminal_bench_4_1.yaml` | v4: 48 / 33 (made from TB 4.0's v3.1) | -- | in the package's verifier sandbox, per CTRF test or criterion |
+| Terminal-Bench 4.1 | `terminal_bench_4_1.yaml` | v4: 47 / 32 (made from TB 4.0's v3.1) | -- | in the package's verifier sandbox, per CTRF test or criterion |
 
 The prepare script builds v3 (the benchmark's section of
 `data/terminal_bench_points_v3.json` applied to the inputs' points);
@@ -237,9 +237,13 @@ the cap.
 |---|---|---|---|---|---|
 | Qwen3.5-35B-A3B-Base (vLLM) | 33.63 [25.7, 42.0] | 63.38 [53.1, 73.2] | 70.16 [59.1, 80.1] | 0 | 0 |
 | DeepSeek-V4-Flash-Base (vLLM) | 24.60 [17.9, 31.5] | 58.07 [48.2, 67.5] | 68.55 [58.1, 79.0]¹ | 1 | 4 (`query-optimize@t6` x3, `cobol-modernization@t39`: tests timed out) |
+| Hy4-flash-Base (vLLM)² | 43.22 [35.0, 51.5] | 72.92 [64.1, 81.5] | 79.58 [71.1, 87.6] | 0 | 2 (tests timed out) |
 
 ¹ A lost sandbox masked one rollout of `code-from-image@t33`, leaving it 15;
 pass@16 uses pass@15 there (`--clip-k`).
+
+² 32 samples per point (pass@32 84.68 [76.6, 91.9]); `server_stop_limit: 4`,
+`top_p: 1.0`.
 
 On the 82 points v2 and v3 share, the protocol changes move no score beyond
 noise (every pass@1 difference's interval contains 0); the point-set edits
@@ -278,9 +282,10 @@ replay 1..T, and `contamination`, replay 1..T-1, as above):
 | kept, mapped to rewritten criteria by what each checks (`embedding-drift-monitor` x3, `formal-crypto` x2, `biped-contact-dynamics` x2) or with a removed no-break test left out (`cargo-flight-dispatch` x3) | 10 |
 | dropped: fail at T on 4.1 | 7 |
 | dropped: flaky at T on 4.1 (`gsea-proteomics@t14`) | 1 |
-| **v4** | **48 over 33 tasks** |
+| dropped: flaky at T in the 8-repeat screen (`uefi-bootkit@t54`) | 1 |
+| **v4** | **47 over 32 tasks** |
 
-The eight 4.1 drops:
+The nine 4.1 drops:
 
 | point | on 4.1 |
 |---|---|
@@ -289,22 +294,33 @@ The eight 4.1 drops:
 | `freecad-platform-drawing@t172` (task level) | the spec consistency score is 0.79 against a new 0.9 threshold |
 | `ks-solver-cpp@t330` (task level) | relative MSE 8.4e-7 against 1e-7 |
 | `gsea-proteomics@t14` | gold 1 of 4: the replayed analysis does not reliably finish writing `/results` (`output.csv`, `gsea_stats.tsv`, `leading_edge_intersection.txt` are missing when the tests run); the task leaves the set |
+| `uefi-bootkit@t54` | gold 6 of 8 in the screen below: both misses fail the QEMU boot tests (`boot1_steady_state` onward) that pass in the other six; the task leaves the set |
 
 No mapping fell back to `task_level_reward`: every 4.0 target and no-break test
 of a kept point has a 4.1 name, and each mapped name passes at T.
 
-**Check of v4**, one repeat, `terminal_bench_4_1.yaml` as shipped:
+**Check of v4**, `terminal_bench_4_1.yaml` as shipped. One repeat checked the
+renames and drops (the 48 points then in v4 passed gold 48/48 and
+contamination 0/48); an 8-repeat screen, as for TB 2.1's v3, then dropped
+`uefi-bootkit@t54`:
 
-| | TB 4.1 (48 points) |
-|---|---|
-| gold (replay 1..T): passes | 48 of 48 |
-| contamination (replay 1..T-1): passes | 0 of 48; every point's targets fail at T-1 |
-| masked | 0 |
-| scored 0 by `missing_report_is_failure` | 0 |
+| | one repeat | 8 repeats |
+|---|---|---|
+| gold (replay 1..T): passes | 47 of 47 | 375 of 376; every point >= 7/8 (46 at 8/8) |
+| contamination (replay 1..T-1): passes | 0 of 47 | 0 of 376 |
+| masked | 0 | 0 |
+| scored 0 by `missing_report_is_failure` | 0 | 0 |
 
-The same run checked `gsea-proteomics@t14` (above). One repeat is a
-check that the renames and drops are right, not a screen: the TB 2.1 point set
-was screened at 8 repeats per point, v4 has not been.
+The same one-repeat run checked `gsea-proteomics@t14` (above).
 
 4.0 baselines do not carry over: the tasks, the tests and the point set all
-changed. Baselines on v4 are pending.
+changed. **Baselines on v4**, 16 samples per point, the config as shipped
+(vLLM, `server_stop_limit: 4`, `top_p: 1.0`). Scores in %, 95% intervals from
+1,000 task bootstrap resamples. 47 points / 32 tasks.
+
+| checkpoint | pass@1 | pass@8 | pass@16 | masked | scored 0 for a missing report |
+|---|---|---|---|---|---|
+| Hy4-flash-Base (vLLM) | 30.53 [20.3, 42.3] | 60.69 [46.9, 75.1] | 68.75 [53.7, 83.3] | 0 | 0 |
+
+The grading wait reaches its 200 s cap on about a fifth of TB 4.1 rollouts
+(10x TB 2.1's rate): several 4.1 tasks leave long builds or services running.
