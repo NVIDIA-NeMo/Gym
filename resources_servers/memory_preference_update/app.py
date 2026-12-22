@@ -31,7 +31,7 @@ class Scenario(BaseModel):
     initial_memory: dict[MemoryKey, MemoryValue] = Field(default_factory=dict)
 
     @model_validator(mode="after")
-    def validate_capacity(self):
+    def validate_capacity(self) -> "Scenario":
         if len(self.initial_memory) > self.budget:
             raise ValueError("Initial records exceed the episode memory budget")
         return self
@@ -58,10 +58,6 @@ class WriteRequest(BaseModel, extra="forbid"):
     value: MemoryValue
 
 
-class DeleteRequest(BaseModel, extra="forbid"):
-    key: MemoryKey
-
-
 class Episode(BaseModel):
     scenario: Scenario
     cursor: int = 0
@@ -78,13 +74,9 @@ class Episode(BaseModel):
 
     def write(self, body: WriteRequest) -> dict:
         if body.key not in self.memory and len(self.memory) >= self.scenario.budget:
-            return {"error": "Memory budget exceeded. Delete a record first."}
+            return {"error": "Memory budget exceeded."}
         self.memory[body.key] = body.value
         return {"stored": body.key}
-
-    def delete(self, body: DeleteRequest) -> dict:
-        self.memory.pop(body.key, None)
-        return {"deleted": body.key}
 
 
 def score(body: VerifyRequest, episode: Episode) -> float:
@@ -122,7 +114,6 @@ class MemoryResourcesServer(SimpleResourcesServer):
         app.post("/next_event")(self.next_event)
         app.post("/read_memory")(self.read_memory)
         app.post("/write_memory")(self.write_memory)
-        app.post("/delete_memory")(self.delete_memory)
         return app
 
     def has_session_state(self, session_id: str) -> bool:
@@ -147,9 +138,6 @@ class MemoryResourcesServer(SimpleResourcesServer):
     async def write_memory(self, request: Request, body: WriteRequest) -> dict:
         return self.episode(request).write(body)
 
-    async def delete_memory(self, request: Request, body: DeleteRequest) -> dict:
-        return self.episode(request).delete(body)
-
     async def release_session_state(self, session_id: str) -> None:
         self._episodes.pop(session_id, None)
 
@@ -169,7 +157,7 @@ class MemoryResourcesServer(SimpleResourcesServer):
 
 
 class FixtureRequest(VerifyRequest):
-    operations: list[WriteRequest | DeleteRequest | Literal["next_event"]]
+    operations: list[WriteRequest | Literal["next_event"]]
 
 
 class FixtureVerifier:
@@ -178,10 +166,8 @@ class FixtureVerifier:
         for operation in body.operations:
             if operation == "next_event":
                 episode.advance()
-            elif isinstance(operation, WriteRequest):
-                episode.write(operation)
             else:
-                episode.delete(operation)
+                episode.write(operation)
         return BaseVerifyResponse(**result_fields(body), reward=score(body, episode))
 
 

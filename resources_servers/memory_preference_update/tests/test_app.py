@@ -28,7 +28,8 @@ def test_live_routes_isolate_memory_and_retry_verification() -> None:
     config = MemoryResourcesConfig(host="127.0.0.1", port=8080, entrypoint="app.py", name="memory")
     server = MemoryResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
     app = server.setup_webserver()
-    fixture = json.loads(VERIFIER_FIXTURE.cases_path.read_text().splitlines()[1])["request"]
+    cases = map(json.loads, VERIFIER_FIXTURE.cases_path.read_text().splitlines())
+    fixture = next(case["request"] for case in cases if case["name"] == "memory_preference_update 0 True solved")
     operations = fixture.pop("operations")
     seed = {"scenario": fixture["scenario"]}
 
@@ -39,8 +40,7 @@ def test_live_routes_isolate_memory_and_retry_verification() -> None:
             if operation == "next_event":
                 observed = client.post("/next_event", json={})
             else:
-                path = "/write_memory" if "value" in operation else "/delete_memory"
-                observed = client.post(path, json=operation)
+                observed = client.post("/write_memory", json=operation)
             assert observed.status_code == 200
             assert "error" not in observed.json()
 
