@@ -446,6 +446,7 @@ rewards before a run finishes.
 | `LIMIT_PER_ENTRY` | 01 | take N source rows from *each* entry. Use `8` for a smoke run. Not the same as `gym eval run --limit` |
 | `NUM_SHARDS` | 02, 03_run_sharded | how many jobs to split across |
 | `MODEL`, `CONTAINER` | 03 | checkpoint path, eval sqsh |
+| `OPENSANDBOX_DOMAIN`, `OPENSANDBOX_API_KEY` | 03 | endpoint and credential for the separate Math-Verify sandbox in the math-bearing manifests |
 | `NUM_PREFILL_NODES`, `NUM_DECODE_NODES` | 03 | P/D split; nodes = P + D |
 | `SBATCH_ACCOUNT`, `SBATCH_GRES` | 03 | `nemotron_n4_post`, `gpu:4` — only when the manifest's `sbatch` block is silent |
 | `WALLTIME`, `MAX_ROUNDS` | 03 | per-job limit; total attempts per shard (100) |

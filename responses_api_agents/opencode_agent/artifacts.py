@@ -113,8 +113,13 @@ def _parse_opencode_session(
     agent_instance: str | None = None,
     clock_domain: str | None = None,
     observation_schema_version: Literal["1.0", "2.0"] = "1.0",
+    ended_at_time_limit: bool = False,
 ) -> AgentObservationBundle:
-    """Read persisted sessions; opt into v2 for qualified timings and stable attempt IDs."""
+    """Read persisted sessions; opt into v2 for qualified timings and stable attempt IDs.
+
+    ``ended_at_time_limit`` says OpenCode was ended at the agent's time limit, or as at it (a rollout stop or an
+    expired checkpoint pause of a sandbox session), so the step that cut is not a gap.
+    """
     if observation_schema_version not in {"1.0", "2.0"}:
         raise ValueError("observation_schema_version must be 1.0 or 2.0")
     qualified = observation_schema_version == "2.0"
@@ -537,6 +542,7 @@ def _parse_opencode_session(
             model_ref=model_ref,
             gym_reasoning=model_ref is not None,
             normalized_call_ids=normalized_ids,
+            ended_at_time_limit=ended_at_time_limit,
         )
 
     return AgentObservationBundle(

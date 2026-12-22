@@ -503,7 +503,7 @@ class AssertionTests(BaseModel):
     """Assertions run after the candidate's code; app.py grades with this model too.
 
     Validation splits each test (``split_assertion_test``), so a test of an unsupported form fails validation: when
-    the dataset loads, and at verify time before any sandbox starts.
+    the dataset loads, and at verify time before running candidate code.
     """
 
     model_config = ConfigDict(extra="forbid")

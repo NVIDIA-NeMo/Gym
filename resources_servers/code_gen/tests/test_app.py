@@ -41,16 +41,14 @@ from pydantic import ValidationError
 from task_data import AssertionTests, TaskData
 
 from environment_servers.single_agent_turn_legacy.app import SingleAgentTurnLegacyEnvironmentServerConfig
-from nemo_gym.client import SESSION_ID_KEY, ServerClient
+from nemo_gym.client import ServerClient
 from nemo_gym.config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME, AggregateMetricsRequest
 from nemo_gym.config.global_config import scoped_global_config_dict
 from nemo_gym.core import PROVIDER_UNAVAILABLE, VERIFIER_ERROR, NeMoGymResponse
-from nemo_gym.sandbox import AsyncSandbox, DirectSandboxConnection, SandboxAccess, SandboxSpec
+from nemo_gym.sandbox import AsyncSandbox, BorrowedSandbox, DirectSandboxConnection, SandboxAccess, SandboxSpec
 from nemo_gym.server_runtime import (
     CHECKPOINT_CLOSE_FOLLOWS_HEADER,
     NG_SANDBOX_ACCESS_KEY,
-    BaseSeedSessionRequest,
-    BorrowedSandbox,
     ResourcesSeedSessionRequest,
     verifier_observability,
 )
@@ -61,27 +59,54 @@ from nemo_gym.verification import SandboxVerificationError
 # Assertion runs measure the candidate's memory in /proc.
 _MEASURES_MEMORY = pytest.mark.skipif(not Path("/proc/self/statm").exists(), reason="measures memory in /proc")
 
+_ACCESS = {
+    "connection": {"kind": "direct", "provider_config_ref": "sandbox", "descriptor": {"sandbox_id": "attempt-1"}},
+    "workdir": "/workspace",
+}
+
+
+def _seed() -> dict:
+    return {
+        "resources_session_id": "resources-1",
+        "episode_id": {"rollout_id": "rollout-1"},
+        "task_id": {"taskset": "coding", "task_id": "square"},
+        "task_data": {},
+    }
+
+
+@pytest.fixture
+async def local_grader(monkeypatch):
+    async with AsyncSandbox({"local": {}}) as sandbox:
+        await sandbox.start(SandboxSpec())
+        monkeypatch.setattr(sandbox, "disconnect", AsyncMock())
+        monkeypatch.setattr(code_gen_app, "borrow", AsyncMock(return_value=sandbox))
+        yield sandbox
+
+
+async def _grade_request(server, body):
+    http = Request({"type": "http", "session": {}})
+    await server.seed_session(ResourcesSeedSessionRequest.model_validate(_seed()), request=http)
+    return await server.verify(body, http)
+
 
 class TestApp:
-    @pytest.fixture(scope="module")
-    def code_gen_resources_server_client(self) -> Generator[TestClient, None, None]:
+    @pytest.fixture
+    def code_gen_resources_server_client(self, local_grader) -> Generator[TestClient, None, None]:
         server = CompCodingResourcesServer(
             config=CompCodingResourcesServerConfig(
                 host="0.0.0.0",
                 port=8080,
                 entrypoint="",
                 name="",
-                num_processes=1,
                 unit_test_timeout_secs=10,
                 debug=False,
-                sandbox_provider={"local": {}},
                 sandbox_config={"image": "unused-local", "python": sys.executable},
             ),
             server_client=MagicMock(spec=ServerClient),
         )
-        server._sandbox_target = ({"local": {}}, {})
         app = server.setup_webserver()
         with TestClient(app) as client:
+            client.post("/seed_session", json=_seed()).raise_for_status()
             yield client
 
     async def test_verify_pass_via_response(self, code_gen_resources_server_client: TestClient) -> None:
@@ -112,6 +137,7 @@ class TestApp:
         )
 
         verify_req = CompCodingVerifyRequest(
+            ng_sandbox_access=_ACCESS,
             responses_create_params={
                 "input": [{"role": "user", "content": "Read n and print n^2."}],
                 "temperature": 0,
@@ -123,7 +149,7 @@ class TestApp:
 
         response = code_gen_resources_server_client.post(
             url="/verify",
-            json=verify_req.model_dump(),
+            json=verify_req.model_dump() | {NG_SANDBOX_ACCESS_KEY: _ACCESS},
         )
         res = CompCodingVerifyResponse.model_validate(response.json())
         assert res.reward == 1.0
@@ -156,6 +182,7 @@ class TestApp:
         )
 
         verify_req_bad = CompCodingVerifyRequest(
+            ng_sandbox_access=_ACCESS,
             responses_create_params={"input": [{"role": "user", "content": "square n"}]},
             response=response_bad,
             verifier_metadata={"unit_tests": {"inputs": ["3\n"], "outputs": ["9"]}},
@@ -163,7 +190,7 @@ class TestApp:
 
         response = code_gen_resources_server_client.post(
             url="/verify",
-            json=verify_req_bad.model_dump(),
+            json=verify_req_bad.model_dump() | {NG_SANDBOX_ACCESS_KEY: _ACCESS},
         )
         res = CompCodingVerifyResponse.model_validate(response.json())
         assert res.reward == 0.0 and res.metadata["error_message"] == "Wrong answer at output_line_idx=0: 4 != 9"
@@ -172,6 +199,7 @@ class TestApp:
         """Omitting `response` should fail request validation (schema requires it)."""
         with pytest.raises(ValidationError):
             CompCodingVerifyRequest(
+                ng_sandbox_access=_ACCESS,
                 responses_create_params={"input": [{"role": "user", "content": "anything"}]},
                 # response is intentionally omitted
                 verifier_metadata={"unit_tests": {"inputs": ["1\n"], "outputs": ["1"]}},
@@ -205,6 +233,7 @@ class TestApp:
         )
 
         verify_req = CompCodingVerifyRequest(
+            ng_sandbox_access=_ACCESS,
             responses_create_params={
                 "input": [{"role": "user", "content": "Read n and print n^2."}],
             },
@@ -214,7 +243,7 @@ class TestApp:
 
         response = code_gen_resources_server_client.post(
             url="/verify",
-            json=verify_req.model_dump(),
+            json=verify_req.model_dump() | {NG_SANDBOX_ACCESS_KEY: _ACCESS},
         )
         res = CompCodingVerifyResponse.model_validate(response.json())
         # LCB code extraction only accepts fenced code blocks.
@@ -248,6 +277,7 @@ class TestApp:
         )
 
         verify_req = CompCodingVerifyRequest(
+            ng_sandbox_access=_ACCESS,
             responses_create_params={"input": [{"role": "user", "content": "Print hello"}]},
             response=response,
             verifier_metadata={"unit_tests": {"inputs": ["\n"], "outputs": ["hello"]}},
@@ -255,7 +285,7 @@ class TestApp:
 
         response = code_gen_resources_server_client.post(
             url="/verify",
-            json=verify_req.model_dump(),
+            json=verify_req.model_dump() | {NG_SANDBOX_ACCESS_KEY: _ACCESS},
         )
         res = CompCodingVerifyResponse.model_validate(response.json())
         assert (
@@ -290,6 +320,7 @@ class TestApp:
         )
 
         verify_req = CompCodingVerifyRequest(
+            ng_sandbox_access=_ACCESS,
             responses_create_params={"input": [{"role": "user", "content": "Divide by zero"}]},
             response=response,
             verifier_metadata={"unit_tests": {"inputs": ["5\n"], "outputs": ["error"]}},
@@ -297,7 +328,7 @@ class TestApp:
 
         response = code_gen_resources_server_client.post(
             url="/verify",
-            json=verify_req.model_dump(),
+            json=verify_req.model_dump() | {NG_SANDBOX_ACCESS_KEY: _ACCESS},
         )
         res = CompCodingVerifyResponse.model_validate(response.json())
         assert res.reward == 0.0 and res.metadata["error_message"] == "Runtime Error"
@@ -363,7 +394,9 @@ class TestApp:
     ) -> None:
         request = _verify_request(code)
         request.verifier_metadata["unit_tests"] = unit_tests
-        response = code_gen_resources_server_client.post(url="/verify", json=request.model_dump())
+        response = code_gen_resources_server_client.post(
+            url="/verify", json=request.model_dump() | {NG_SANDBOX_ACCESS_KEY: _ACCESS}
+        )
         assert response.status_code == 200, response.text
         res = CompCodingVerifyResponse.model_validate(response.json())
         assert res.reward == reward
@@ -375,7 +408,6 @@ class TestApp:
 
 def _make_server(**config_overrides):
     config_overrides = {
-        "sandbox_provider": "sandbox",
         "sandbox_config": {"image": "code-gen-verifier:test"},
     } | config_overrides
     return CompCodingResourcesServer(
@@ -384,7 +416,6 @@ def _make_server(**config_overrides):
             port=12345,
             entrypoint="app.py",
             name="code_gen",
-            num_processes=1,
             unit_test_timeout_secs=10,
             debug=False,
             **config_overrides,
@@ -413,24 +444,18 @@ def _verify_request(code: str) -> CompCodingVerifyRequest:
         tools=[],
     )
     return CompCodingVerifyRequest(
+        ng_sandbox_access=_ACCESS,
         responses_create_params={"input": [{"role": "user", "content": "square n"}]},
         response=response,
         verifier_metadata={"unit_tests": {"inputs": ["3\n", "5\n"], "outputs": ["9", "25"]}},
     )
 
 
+@pytest.mark.usefixtures("local_grader")
 class TestSandboxVerify:
-    """verify() wiring for sandbox_provider; the sandbox path itself is covered in test_sandbox_execution.py."""
-
-    def _sandbox_server(self) -> CompCodingResourcesServer:
-        server = _make_server(sandbox_provider="sandbox", sandbox_config={"image": "code-gen-verifier:test"})
-        # Skip global-config resolution; check_correctness_in_sandbox is replaced in these tests.
-        server._sandbox_target = ({"local": {}}, {"nemo_gym_server": "code_gen"})
-        return server
-
-    def test_sandbox_provider_requires_image(self) -> None:
+    def test_verifier_requires_image(self) -> None:
         with pytest.raises(ValidationError, match="sandbox_config.image is required"):
-            _make_server(sandbox_provider="sandbox", sandbox_config={})
+            _make_server(sandbox_config={})
 
     async def test_sandbox_results_are_scored(self, monkeypatch) -> None:
         calls = []
@@ -440,12 +465,12 @@ class TestSandboxVerify:
             return [True, True], {"execution time": 0.01}
 
         monkeypatch.setattr(code_gen_app, "check_correctness_in_sandbox", _passing)
-        res = await self._sandbox_server().verify(_verify_request("n=int(input())\nprint(n*n)"))
+        res = await _grade_request(_make_server(), _verify_request("n=int(input())\nprint(n*n)"))
 
         assert res.reward == 1.0 and not res.mask_sample
         assert res.result == [True, True]
         assert calls[0]["num_tests"] == 2
-        assert calls[0]["metadata"] == {"nemo_gym_server": "code_gen"}
+        assert "sandbox" in calls[0]
 
     @pytest.mark.parametrize(
         "resource_limits, timeout, memory_limit_mb, deadline_s",
@@ -472,7 +497,7 @@ class TestSandboxVerify:
         if resource_limits is not None:
             request.verifier_metadata["unit_tests"]["type"] = "unit-tests"
             request.verifier_metadata["resource_limits"] = resource_limits
-        res = await self._sandbox_server().verify(request)
+        res = await _grade_request(_make_server(), request)
 
         ((args, kwargs),) = calls
         assert args[2] == timeout
@@ -487,7 +512,7 @@ class TestSandboxVerify:
         monkeypatch.setattr(code_gen_app, "check_correctness_in_sandbox", _passing)
         request = _verify_request("n=int(input())\nprint(n*n)")
         request.verifier_metadata["resource_limits"] = None
-        res = await self._sandbox_server().verify(request)
+        res = await _grade_request(_make_server(), request)
 
         assert res.limits.model_dump() == {"time_limit_s": 10, "memory_limit_mb": None}
 
@@ -498,9 +523,9 @@ class TestSandboxVerify:
             return [True, True], None
 
         monkeypatch.setattr(code_gen_app, "check_correctness_in_sandbox", _passing)
-        server = self._sandbox_server()
+        server = _make_server()
         server.config.unit_test_timeout_secs = 0
-        res = await server.verify(_verify_request("print(9)"))
+        res = await _grade_request(server, _verify_request("print(9)"))
 
         assert res.reward == 1
         assert res.limits.time_limit_s is None
@@ -518,13 +543,13 @@ class TestSandboxVerify:
         if format_tag is not None:
             packed["type"] = format_tag
         request.verifier_metadata["unit_tests"] = packed
-        server = self._sandbox_server()
+        server = _make_server()
 
         if format_tag == "unknown-format":
             with pytest.raises(ValidationError):
-                await server.verify(request)
+                await _grade_request(server, request)
         else:
-            assert (await server.verify(request)).reward == 1
+            assert (await _grade_request(server, request)).reward == 1
 
     @pytest.mark.parametrize(
         "resource_limits",
@@ -555,7 +580,7 @@ class TestSandboxVerify:
         with pytest.raises(ValidationError):
             TaskData.model_validate(request.verifier_metadata)
         with pytest.raises(ValidationError):
-            await self._sandbox_server().verify(request)
+            await _grade_request(_make_server(), request)
         assert calls == []
 
     @pytest.mark.parametrize(
@@ -576,7 +601,7 @@ class TestSandboxVerify:
         request.verifier_metadata["unit_tests"] = {"type": "assertions", "tests": ["assert f(1) == 1"]}
         if resource_limits is not None:
             request.verifier_metadata["resource_limits"] = resource_limits
-        res = await self._sandbox_server().verify(request)
+        res = await _grade_request(_make_server(), request)
 
         ((tests, kwargs),) = calls
         # The harness gets the tests split, so the expected values stay on the server.
@@ -607,7 +632,7 @@ class TestSandboxVerify:
         request = _verify_request("def f(x):\n    return x")
         request.verifier_metadata["unit_tests"] = unit_tests
         with pytest.raises(ValidationError):
-            await self._sandbox_server().verify(request)
+            await _grade_request(_make_server(), request)
         assert calls == []
 
     @pytest.mark.parametrize(
@@ -633,13 +658,13 @@ class TestSandboxVerify:
         monkeypatch.setattr(code_gen_app, "check_assertions_in_sandbox", _passing)
         request = _verify_request("answer = 42")
         request.verifier_metadata["unit_tests"] = {"type": "assertions", "tests": tests}
-        response = await self._sandbox_server().verify(request)
+        response = await _grade_request(_make_server(), request)
         assert response.mask_sample is True
         assert response.failure_kind == VERIFIER_ERROR
         assert response.reward == 0.0
         assert response.failure_reason.startswith("Invalid assertion test at index 1: ")
         assert reason in response.failure_reason
-        # Rejected before any sandbox starts, never run the old way.
+        # Rejected before the grader runs any candidate code.
         assert calls == []
 
     @pytest.mark.parametrize("test_format", ["unit-tests", "assertions"])
@@ -652,7 +677,7 @@ class TestSandboxVerify:
         request = _verify_request("print(9)")
         if test_format == "assertions":
             request.verifier_metadata["unit_tests"] = {"type": "assertions", "tests": ["assert True"]}
-        res = await self._sandbox_server().verify(request)
+        res = await _grade_request(_make_server(), request)
 
         assert res.mask_sample is True
         assert res.failure_kind == VERIFIER_ERROR
@@ -661,29 +686,14 @@ class TestSandboxVerify:
         assert res.extracted_model_code == "print(9)"
 
 
-_ACCESS = {
-    "connection": {"kind": "direct", "provider_config_ref": "sandbox", "descriptor": {"sandbox_id": "attempt-1"}},
-    "workdir": "/workspace",
-}
-
-
 class TestLentSandboxVerify:
     """The tests run in the sandbox the Environment Server lends /verify, never in one this server starts."""
-
-    @staticmethod
-    def _seed() -> dict:
-        return {
-            "resources_session_id": "resources-1",
-            "episode_id": {"rollout_id": "rollout-1"},
-            "task_id": {"taskset": "coding", "task_id": "square"},
-            "task_data": {},
-        }
 
     @pytest.fixture
     async def loan(self) -> tuple[CompCodingResourcesServer, Request]:
         server = _make_server()
         http = Request({"type": "http", "session": {}})
-        await server.seed_session(ResourcesSeedSessionRequest.model_validate(self._seed()), request=http)
+        await server.seed_session(ResourcesSeedSessionRequest.model_validate(_seed()), request=http)
         return server, http
 
     @pytest.fixture
@@ -703,7 +713,7 @@ class TestLentSandboxVerify:
             **environment, name="code_gen_environment_server", host="127.0.0.1", port=8000
         )
         assert config.sandbox_provider is None and config.sandbox_config is None
-        assert config.verifier_sandbox.provider == recipe.code_gen.resources_servers.code_gen.sandbox_provider
+        assert config.verifier_sandbox.provider == "sandbox"
         assert not config.resources_tool_transports
 
     @pytest.mark.skipif(
@@ -733,39 +743,6 @@ class TestLentSandboxVerify:
                     assert grade.reward == expected and not grade.mask_sample
             assert (await owner.exec("true")).return_code == 0
 
-    async def test_lent_assertion_grade_can_finish_while_a_direct_grade_is_running(
-        self, monkeypatch, loan, borrowed_client
-    ) -> None:
-        server, http = loan
-        started, finish = asyncio.Event(), asyncio.Event()
-
-        async def direct_grader(*args, **kwargs):
-            started.set()
-            await finish.wait()
-            return [True, True], None
-
-        monkeypatch.setattr(code_gen_app, "check_correctness_in_sandbox", direct_grader)
-        assertion_grader = AsyncMock(return_value=([True], None))
-        monkeypatch.setattr(code_gen_app, "check_assertions_in_sandbox", assertion_grader)
-        request = self._lent_request("def f(x): return x")
-        request.verifier_metadata["unit_tests"] = {"type": "assertions", "tests": ["assert f(1) == 1"]}
-        request.verifier_metadata["resource_limits"] = {"time_limit_s": 2, "memory_limit_mb": 256}
-
-        with scoped_global_config_dict(OmegaConf.create({"sandbox": {"local": {}}})):
-            direct = asyncio.create_task(server.verify(_verify_request("print(9)")))
-            try:
-                await asyncio.wait_for(started.wait(), timeout=5)
-                grade = await asyncio.wait_for(server.verify(request, http), timeout=5)
-            finally:
-                finish.set()
-                await direct
-
-        assert grade.reward == 1 and not grade.mask_sample
-        kwargs = assertion_grader.await_args.kwargs
-        assert kwargs["sandbox"] is borrowed_client
-        assert (kwargs["time_limit_s"], kwargs["memory_limit_mb"]) == (2, 256)
-        borrowed_client.disconnect.assert_awaited_once()
-
     async def test_retry_reuses_the_grade_after_disconnect(self, monkeypatch, loan, borrowed_client) -> None:
         started, finish = asyncio.Event(), asyncio.Event()
         calls = 0
@@ -793,22 +770,19 @@ class TestLentSandboxVerify:
         different = await server.verify(self._lent_request("print(0)"), http)
         assert different.reward == 0 and not different.mask_sample and calls == 2
 
-    async def test_legacy_seed_without_a_loan_finishes_at_verify(self, monkeypatch) -> None:
-        server = _make_server()
-        session_id = "legacy-cookie"
-        http = Request({"type": "http", "session": {SESSION_ID_KEY: session_id}})
-        await server.seed_session(BaseSeedSessionRequest(), request=http)
-        server._sandbox_target = ({"local": {}}, {})
-        monkeypatch.setattr(code_gen_app, "check_correctness_in_sandbox", AsyncMock(return_value=([True], None)))
-        assert (await server.verify(_verify_request("print(9)"), http)).reward == 1
-        assert not server.has_session_state(session_id)
+    def test_direct_verify_requires_a_loan(self) -> None:
+        with TestClient(_make_server().setup_webserver()) as client:
+            body = _verify_request("print(9)").model_dump(mode="json")
+            missing = client.post("/verify", json=body)
+            assert missing.status_code == 422
+            assert ["body", NG_SANDBOX_ACCESS_KEY] in [item["loc"] for item in missing.json()["detail"]]
 
     def test_delayed_http_retry_reuses_grade_until_owner_closes_session(self, monkeypatch, borrowed_client) -> None:
         window = 0.01
         server = _make_server(session_close_retry_window_seconds=window)
         grader = AsyncMock(side_effect=[([True], None), ([False], None)])
         monkeypatch.setattr(code_gen_app, "check_correctness_in_sandbox", grader)
-        seed = self._seed()
+        seed = _seed()
         body = self._lent_request().model_dump(mode="json")
         assert NG_SANDBOX_ACCESS_KEY not in body
         body[NG_SANDBOX_ACCESS_KEY] = _ACCESS
@@ -859,6 +833,7 @@ class TestLentSandboxVerify:
         assert "cannot reconnect" in res.failure_reason
 
 
+@pytest.mark.usefixtures("local_grader")
 class TestProgrammaticGrading:
     """A scored verify is one programmatic grade of the saved answer; an infrastructure failure grades nothing."""
 
@@ -867,16 +842,10 @@ class TestProgrammaticGrading:
         invocation = VerifierInvocation(invocation_id="verify-test")
         token = verifier_observability._active_verifier.set(invocation)
         try:
-            response = await server.verify(request)
+            response = await _grade_request(server, request)
         finally:
             verifier_observability._active_verifier.reset(token)
         return response, invocation
-
-    @staticmethod
-    def _sandbox_server(result) -> CompCodingResourcesServer:
-        server = _make_server(sandbox_provider="sandbox", sandbox_config={"image": "code-gen-verifier:test"})
-        server._sandbox_target = ({"local": {}}, {"nemo_gym_server": "code_gen"})
-        return server
 
     @pytest.mark.parametrize("result,reward", [([True, True], 1.0), ([True, -2], 0.0)], ids=["passed", "failed"])
     async def test_a_unit_test_run_records_one_programmatic_grading_operation(self, monkeypatch, result, reward):
@@ -885,7 +854,7 @@ class TestProgrammaticGrading:
 
         monkeypatch.setattr(code_gen_app, "check_correctness_in_sandbox", _run)
         response, invocation = await self._verify_under_invocation(
-            self._sandbox_server(result), _verify_request("print(int(input()) ** 2)")
+            _make_server(), _verify_request("print(int(input()) ** 2)")
         )
         assert response.reward == reward and response.result == result
         [operation] = invocation.grading_operations
@@ -905,9 +874,7 @@ class TestProgrammaticGrading:
             raise SandboxVerificationError(VERIFIER_ERROR, "runner failed (exit=137)")
 
         monkeypatch.setattr(code_gen_app, "check_correctness_in_sandbox", _failing)
-        response, invocation = await self._verify_under_invocation(
-            self._sandbox_server(None), _verify_request("print(9)")
-        )
+        response, invocation = await self._verify_under_invocation(_make_server(), _verify_request("print(9)"))
         assert response.mask_sample is True
         assert invocation.grading_operations is None
 

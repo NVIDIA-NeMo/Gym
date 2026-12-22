@@ -20,6 +20,7 @@ import pytest
 from sandbox_execution import check_assertions_in_sandbox, check_correctness_in_sandbox
 from task_data import AssertionTests
 
+from nemo_gym.sandbox import AsyncSandbox, SandboxSpec
 from nemo_gym.verification import SandboxVerificationConfig
 
 
@@ -41,17 +42,18 @@ _FIND_EXPECTED = (
 
 
 async def _grade(tmp_path: Path, generation: str, in_outs: dict = _IN_OUTS):
-    return await check_correctness_in_sandbox(
-        {"input_output": json.dumps(in_outs)},
-        generation,
-        5,
-        False,
-        num_tests=len(in_outs["inputs"]),
-        provider={"local": {}},
-        config=SandboxVerificationConfig(python=sys.executable),
-        metadata={},
-        work_dir=str(tmp_path / "work"),
-    )
+    async with AsyncSandbox({"local": {}}) as sandbox:
+        await sandbox.start(SandboxSpec())
+        return await check_correctness_in_sandbox(
+            {"input_output": json.dumps(in_outs)},
+            generation,
+            5,
+            False,
+            num_tests=len(in_outs["inputs"]),
+            sandbox=sandbox,
+            config=SandboxVerificationConfig(python=sys.executable),
+            work_dir=str(tmp_path / "work"),
+        )
 
 
 async def test_a_correct_answer_passes(tmp_path: Path) -> None:
@@ -135,17 +137,18 @@ _ASSERTIONS = ["assert answer(1) == 'kiwi'", "assert answer(2) == 'plum'"]
 
 
 async def _grade_assertions(tmp_path: Path, generation: str):
-    return await check_assertions_in_sandbox(
-        generation,
-        AssertionTests(type="assertions", tests=_ASSERTIONS).checks,
-        time_limit_s=5,
-        # No address-space cap, so these run where memory cannot be measured, such as macOS.
-        memory_limit_mb=None,
-        provider={"local": {}},
-        config=SandboxVerificationConfig(python=sys.executable),
-        metadata={},
-        work_dir=str(tmp_path / "work"),
-    )
+    async with AsyncSandbox({"local": {}}) as sandbox:
+        await sandbox.start(SandboxSpec())
+        return await check_assertions_in_sandbox(
+            generation,
+            AssertionTests(type="assertions", tests=_ASSERTIONS).checks,
+            time_limit_s=5,
+            # No address-space cap, so these run where memory cannot be measured, such as macOS.
+            memory_limit_mb=None,
+            sandbox=sandbox,
+            config=SandboxVerificationConfig(python=sys.executable),
+            work_dir=str(tmp_path / "work"),
+        )
 
 
 async def test_a_correct_assertion_answer_passes(tmp_path: Path) -> None:

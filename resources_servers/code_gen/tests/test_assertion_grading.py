@@ -17,6 +17,7 @@ from pydantic import ValidationError
 from sandbox_execution import check_assertions_in_sandbox
 from task_data import AssertionCheck, AssertionTests, InvalidAssertionTests, TaskData, split_assertion_test
 
+from nemo_gym.sandbox import AsyncSandbox, SandboxSpec
 from nemo_gym.verification import SandboxVerificationConfig
 
 
@@ -258,16 +259,17 @@ _NO_REPR = "import numpy as np\ndef f():\n    return np.array([0x110000], dtype=
     ],
 )
 async def test_honest_candidates_grade_as_before(tmp_path: Path, generation, tests, expected, message) -> None:
-    result, metadata = await check_assertions_in_sandbox(
-        generation,
-        AssertionTests(type="assertions", tests=tests).checks,
-        time_limit_s=1,
-        memory_limit_mb=None,
-        provider={"local": {}},
-        config=SandboxVerificationConfig(python=sys.executable),
-        metadata={},
-        work_dir=str(tmp_path / "work"),
-    )
+    async with AsyncSandbox({"local": {}}) as sandbox:
+        await sandbox.start(SandboxSpec())
+        result, metadata = await check_assertions_in_sandbox(
+            generation,
+            AssertionTests(type="assertions", tests=tests).checks,
+            time_limit_s=1,
+            memory_limit_mb=None,
+            sandbox=sandbox,
+            config=SandboxVerificationConfig(python=sys.executable),
+            work_dir=str(tmp_path / "work"),
+        )
     assert result == expected, metadata
     assert (metadata or {}).get("error_message") == message
 

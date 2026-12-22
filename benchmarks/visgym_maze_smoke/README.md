@@ -5,7 +5,7 @@ leaderboard or a held-out generalization claim. It is experimental and unbaselin
 
 ## Measurement contract
 
-- Provider: [visgym pinned source](https://github.com/visgym/VIsGym/tree/927271d107ad0196ad6aa597095ca57d01c6ddbb). The adapter uses the native environment's
+- Provider: [visgym pinned source](https://github.com/aroshanghias-nvd/VisGym/tree/ec7d7461fac435f24fec3f094974ffa1b3466ba7). The adapter uses the native environment's
   reset, observation and action interfaces.
 - Scope: maze_2d/easy, 5x5; 5 tasks, five seeds per fixture environment, one repeat.
 - Seeds: 900000 + 100 × fixture index + offset (offset 0–4). These are disjoint
@@ -70,9 +70,10 @@ maintainer baselining and review.
 
 ## VisGym source dependency
 
-The adapter pins a minimal packaging fork at
-`33f996cda320db5f127b1e2a858c5653bebc90fc`; it removes three duplicate extra
-aliases and changes no simulator code. No provider wheel is bundled in Gym.
+The adapter pins the VisGym fork at
+`ec7d7461fac435f24fec3f094974ffa1b3466ba7`.
+It removes three duplicate extra aliases and fixes the cube reference solver.
+Maze behavior is unchanged. No provider wheel is bundled in Gym.
 See [installation and provenance](../../resources_servers/visgym/README.md#dependency-isolation-and-headless-rendering).
 Upstream license files and declarations are preserved, including the documented
 metadata discrepancy. Optional robotics/counting dependencies and larger asset

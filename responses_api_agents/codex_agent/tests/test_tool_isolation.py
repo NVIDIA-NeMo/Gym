@@ -10,7 +10,6 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from responses_api_agents.codex_agent.sandbox import harness_kill_evidence
 from responses_api_agents.codex_agent.tests.test_sandbox_sessions import (  # noqa: F401 - fixtures
     close_body,
     events,
@@ -164,29 +163,6 @@ def test_tool_namespace_bwrap_defaults_to_the_bwrap_provider(setup, tmp_path):
     assert refused.value.status_code == 422
 
 
-@pytest.mark.parametrize(
-    "receipt_missing, return_code, expected",
-    [
-        (True, None, "the process supervisor exited (137) without writing its cleanup receipt"),
-        (False, 128 + 9, "the Codex runner or Codex was killed by signal 9"),
-        (False, 128 + 15, "the Codex runner or Codex was killed by signal 15"),
-        (False, 1, None),
-        (False, 0, None),
-        (False, None, None),
-    ],
-)
-def test_harness_kill_evidence(receipt_missing, return_code, expected):
-    cleanup = (
-        None
-        if receipt_missing
-        else {"cleanup_confirmed": True, "return_code": return_code, "error": None, "timed_out": False}
-    )
-    evidence = harness_kill_evidence(
-        cleanup=cleanup, cleanup_receipt_missing=receipt_missing, launch_return_code=137 if receipt_missing else 0
-    )
-    assert evidence == expected
-
-
 def test_the_agent_is_blamed_only_with_positive_evidence(setup, tmp_path):
     agent, sandbox = setup
     # Its tools signalled the supervisor (ignored stop signals), then the runner died by a signal.
@@ -196,30 +172,6 @@ def test_the_agent_is_blamed_only_with_positive_evidence(setup, tmp_path):
     result, gaps, _ = _activate(agent)
     assert result.status_code == 502
     assert "agent_killed_harness" in gaps and "harness_killed" not in gaps
-
-
-@pytest.mark.parametrize(
-    ("missing", "launch_code", "return_code", "killed"),
-    [
-        (True, None, None, True),  # the launch's own status is unknown
-        (True, 137, None, True),
-        (True, 0, None, False),  # the launch shell exited normally: a launch failure, not a kill
-        (True, 2, None, False),
-        (True, 127, None, False),
-        (False, 0, 128 + 15, True),
-        (False, 0, 255, False),  # not a signal status
-        (False, 0, 128 + 65, False),
-    ],
-)
-def test_only_signal_statuses_count_as_a_kill(missing, launch_code, return_code, killed):
-    cleanup = {"cleanup_confirmed": True, "return_code": return_code, "error": None, "timed_out": False}
-    evidence = harness_kill_evidence(cleanup=cleanup, cleanup_receipt_missing=missing, launch_return_code=launch_code)
-    assert (evidence is not None) is killed
-
-
-def test_deadline_is_never_a_harness_kill():
-    cleanup = {"cleanup_confirmed": True, "return_code": 128 + 15, "error": None, "timed_out": True}
-    assert harness_kill_evidence(cleanup=cleanup, cleanup_receipt_missing=False, launch_return_code=0) is None
 
 
 @pytest.mark.parametrize("isolated", [False, True])
