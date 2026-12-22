@@ -1374,6 +1374,11 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             session_config["agents"]["defaults"]["memorySearch"] = {"enabled": False}
         else:
             session_config.setdefault("memory", {})["search"] = {"enabled": False}
+        # OpenClaw's memory upkeep is not part of the task, and both parts are on by default. The scheduled
+        # "dreaming" turn starts a session of its own at a fixed hour of the day, whatever the task is doing. The
+        # flush before a compaction asks the model to write memory/<date>.md into the workspace.
+        session_config["plugins"]["entries"]["memory-core"] = {"config": {"dreaming": {"enabled": False}}}
+        session_config["agents"]["defaults"].setdefault("compaction", {})["memoryFlush"] = {"enabled": False}
         mcp_servers, required_grants = self._granted_mcp_servers(state.request)
         # The task declares its own MCP servers for its tools: each must connect, as a required grant must.
         task_servers = task_mcp_servers(state.task_context)

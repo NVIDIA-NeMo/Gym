@@ -228,7 +228,10 @@ def test_subagents_offer_the_tools_and_run_the_turn_through_a_gateway(setup):
     assert providers["nemo-subagents"] == {**providers["nemo"], "headers": {"x-session-id": f"{session_id}-subagents"}}
     # The provider plugin that states the replay policy is loaded with sub-agents as without them.
     assert config["plugins"]["allow"] == ["nemo-gym"]
-    assert config["plugins"]["entries"] == {"nemo-gym": {"enabled": True}}
+    assert config["plugins"]["entries"] == {
+        "nemo-gym": {"enabled": True},
+        "memory-core": {"config": {"dreaming": {"enabled": False}}},
+    }
 
 
 def test_subagents_need_a_release_whose_gateway_was_checked(setup):

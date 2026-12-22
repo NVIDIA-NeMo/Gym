@@ -327,6 +327,11 @@ Per-session OpenClaw state/config, prompt, transcript, and supervisor output are
 `/tmp/nemo-gym-openclaw-sessions/`. OpenClaw reads the generated config directly without onboarding
 or creating bootstrap files in the task repository. Task HOME, XDG directories, PATH and
 dependencies are preserved for tools and verification.
+The generated config turns off OpenClaw's memory upkeep, which is on by default and is not part of the task:
+the scheduled "dreaming" turn (`plugins.entries.memory-core.config.dreaming.enabled`), which starts a session of
+its own at a fixed hour of the day, and the memory flush before a compaction
+(`agents.defaults.compaction.memoryFlush.enabled`), which asks the model to write `memory/<date>.md` into the
+workspace.
 The sandbox adapter enables `read`, `write`, `edit`, `exec`, and `process`; channel and user-plugin
 execution and required direct-HTTP tool grants are unsupported, and sub-agents are off unless `subagents: true`
 (see [Sub-agents](#sub-agents)). MCP tool grants become streamable-HTTP

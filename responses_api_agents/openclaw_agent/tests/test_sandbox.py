@@ -372,7 +372,10 @@ def test_http_sandbox_flow_runs_openclaw_in_borrowed_sandbox(setup, model_timeou
                 "enabled": True,
                 "allow": ["nemo-gym"],
                 "load": {"paths": [f"{directory}/provider_plugin"]},
-                "entries": {"nemo-gym": {"enabled": True}},
+                "entries": {
+                    "nemo-gym": {"enabled": True},
+                    "memory-core": {"config": {"dreaming": {"enabled": False}}},
+                },
             }
             closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
             assert closed.status_code == 200, closed.text
@@ -3807,7 +3810,7 @@ async def test_sandbox_envelope_fallback_never_reports_reasoning_tokens(setup):
 
 @pytest.mark.parametrize("compaction_timeout_seconds", [None, 900])
 def test_the_summarization_timeout_reaches_the_session_config_only_when_configured(setup, compaction_timeout_seconds):
-    """Unset, the session config has no compaction settings. Set, the timeout is the one setting added."""
+    """The memory flush before a compaction is always off. Set, the timeout is the one setting added."""
     agent, sandbox = setup
     agent.config.compaction_timeout_seconds = compaction_timeout_seconds
     with TestClient(agent.setup_webserver()) as client:
@@ -3818,8 +3821,10 @@ def test_the_summarization_timeout_reaches_the_session_config_only_when_configur
     config = json.loads(sandbox.files[f"{sandbox.directory}/home/.openclaw/openclaw.json"])
     defaults = config["agents"]["defaults"]
 
-    expected = None if compaction_timeout_seconds is None else {"timeoutSeconds": 900}
-    assert defaults.pop("compaction", None) == expected
+    expected = {"memoryFlush": {"enabled": False}}
+    if compaction_timeout_seconds is not None:
+        expected["timeoutSeconds"] = 900
+    assert defaults.pop("compaction") == expected
     assert "compaction" not in json.dumps(config)
     assert set(defaults) == {"workspace", "skipBootstrap", "skills", "model", "sandbox", "memorySearch"}
 
@@ -3846,6 +3851,10 @@ def test_memory_search_setting_and_tool_search_follow_the_pinned_release(setup, 
         assert "memory" not in config
     # Every pin accepts the key; 2026.11.5 would otherwise hide MCP grant tools behind tool_search.
     assert config["tools"]["toolSearch"] is False
+    # Every pin accepts these keys too: no scheduled memory turn, and no memory file written into the workspace.
+    assert config["plugins"]["entries"]["memory-core"] == {"config": {"dreaming": {"enabled": False}}}
+    assert config["plugins"]["entries"]["nemo-gym"] == {"enabled": True}
+    assert config["agents"]["defaults"]["compaction"]["memoryFlush"] == {"enabled": False}
 
 
 @pytest.mark.parametrize(
