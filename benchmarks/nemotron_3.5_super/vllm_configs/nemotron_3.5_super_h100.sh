@@ -35,6 +35,7 @@ export VLLM_MAMBA_EVICT_ON_DIRECT_DESCENDANT=1
 # @bxyu-nvidia: `--skip-mm-profiling` Is needed to get Super VL checkpoint working, even with text benchmarks
 # @bxyu-nvidia: We set --prefix-match-unit 128 because the Mooncake store prefill lookup gets more expensive the smaller this number is
 # and caused prefill bottlenecks as a result when using Mooncake.
+# TODO @bxyu-nvidia: --quantization nvfp4_per_token works on Blackwells sm_10* but doesn't work for Hoppers sm_90. Instead we use fp8 quantization
 VLLM_COMMON_ARGS=(
     --trust-remote-code
     --disable-uvicorn-access-log
@@ -61,7 +62,9 @@ VLLM_COMMON_ARGS=(
     --prefix-match-unit 128
     --use-replayssm
     --replayssm-buffer-len 16
-    --quantization nvfp4_per_token
+    --quantization online
+    --quantization-config '{"moe":"fp8_per_channel"}'
+    --moe-backend triton
 )
 # @bxyu-nvidia: Lease duration is set to 180s since to give nodes a chance to pick up the request. Helps with resilience.
 # @bxyu-nvidia: We set num_speculative_tokens_per_batch_size to 0 here since prefill does not need to speculate any tokens, it just needs to know that we are speculating.
@@ -69,12 +72,13 @@ VLLM_COMMON_ARGS=(
 # The launcher assigns DWDP rank 0..3; merge_free reads resident shards directly.
 # Start with eager execution; graph-enabled DWDP is still experimental.
 # @bxyu-nvidia: max-num-batched-tokens=33920 tradesoff. Not clear yet why larger batch is not strictly faster.
+# TODO @bxyu-nvidia: Omit DWDP for now
+#    --moe-backend flashinfer_prims
+#    --dwdp-config '{"world_size":4,"port":29590,"timeout_seconds":3600,"merge_free":true}'
 VLLM_PREFILL_ARGS=(
     --speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${NUM_SPECULATIVE_TOKENS},\"num_speculative_tokens_per_batch_size\":[[1,1024,0]]}"
-    --data-parallel-size 1
-    --data-parallel-size-local 1
-    --moe-backend flashinfer_prims
-    --dwdp-config '{"world_size":4,"port":29590,"timeout_seconds":3600,"merge_free":true}'
+    --data-parallel-size 8
+    --data-parallel-size-local 8
     --compilation-config '{"mode":3,"cudagraph_mode":"NONE"}'
     --kv-transfer-config '{
         "kv_connector": "MultiConnector",
@@ -106,12 +110,12 @@ VLLM_PREFILL_ARGS=(
     --enable-prefill-batching-metrics
 )
 # @bxyu-nvidia: We set "enable_lookup": false for the Mooncake store connector because the prefill worker handles the prefix cache lookup and decode just needs to receive the transferred kv cache.
+# TODO @bxyu-nvidia: --moe-backend flashinfer_trtllm only supports Blackwell right now.
 VLLM_DECODE_ARGS=(
     --speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${NUM_SPECULATIVE_TOKENS}}"
-    --data-parallel-size 4
-    --data-parallel-size-local 4
+    --data-parallel-size 8
+    --data-parallel-size-local 8
     --enable-expert-parallel
-    --moe-backend flashinfer_trtllm
     --kv-transfer-config '{
         "kv_connector": "MultiConnector",
         "kv_role": "kv_consumer",
