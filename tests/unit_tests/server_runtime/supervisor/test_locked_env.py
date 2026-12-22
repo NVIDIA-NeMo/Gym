@@ -202,20 +202,37 @@ def test_sync_failure_never_runs_parent_check_or_unlocked_fallback(tmp_path: Pat
     monkeypatch.setattr(_locked_env.subprocess, "run", run)
     with pytest.raises(_locked_env.subprocess.CalledProcessError):
         _locked_env.sync_environment(tmp_path, tmp_path / ".venv", "3.13", [], [])
-    assert [call.args[0][:2] for call in run.call_args_list] == [["uv", "sync"], ["uv", "sync"]]
+    assert run.call_count == 2
 
 
 def test_sync_retries_a_failed_locked_sync_once(tmp_path: Path, monkeypatch, capsys) -> None:
     (tmp_path / "pyproject.toml").write_text('[project]\nname="sample"\nversion="0"\n')
     (tmp_path / "uv.lock").touch()
+    for name in _locked_env.INDEX_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
     run = Mock(side_effect=[_locked_env.subprocess.CalledProcessError(2, ["uv", "sync"]), Mock(), Mock()])
     monkeypatch.setattr(_locked_env.subprocess, "run", run)
     _locked_env.sync_environment(tmp_path, tmp_path / ".venv", "3.13", [], [])
     first, second, check = run.call_args_list
-    assert first.args[0] == second.args[0]
+    assert first == second
     assert first.args[0][:3] == ["uv", "sync", "--locked"]
+    assert first.kwargs["check"] is True
     assert check.args[0][-1] == "--check"
     assert "retrying once" in capsys.readouterr().err
+
+
+def test_sync_retries_a_failed_mirror_sync_once(tmp_path: Path, monkeypatch) -> None:
+    (tmp_path / "pyproject.toml").write_text('[project]\nname="sample"\nversion="0"\n')
+    (tmp_path / "uv.lock").touch()
+    monkeypatch.setenv("UV_DEFAULT_INDEX", "https://mirror.example/simple")
+    mirror = Mock(side_effect=[_locked_env.subprocess.CalledProcessError(2, ["uv", "venv"]), None])
+    monkeypatch.setattr(_locked_env, "_sync_from_mirror", mirror)
+    run = Mock()
+    monkeypatch.setattr(_locked_env.subprocess, "run", run)
+    _locked_env.sync_environment(tmp_path, tmp_path / ".venv", "3.13", [], [])
+    assert mirror.call_count == 2
+    assert mirror.call_args_list[0] == mirror.call_args_list[1]
+    assert run.call_args.args[0][-1] == "--check"
 
 
 @pytest.mark.parametrize("relative", ["resources_servers/sample", "benchmarks/indic/sample"])

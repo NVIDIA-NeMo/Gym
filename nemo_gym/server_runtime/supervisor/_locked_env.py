@@ -313,20 +313,23 @@ def sync_environment(
             subprocess.run(["uv", "lock", "--check", "--project", str(project)], env=lock_env, check=True)
             return
     marker.unlink(missing_ok=True)
-    if any(env.get(key) for key in INDEX_VARIABLES):
-        _sync_from_mirror(command, project, venv, env)
-    else:
+    for attempt in range(2):
         try:
-            subprocess.run(command, env=env, check=True)
+            if any(env.get(key) for key in INDEX_VARIABLES):
+                _sync_from_mirror(command, project, venv, env)
+            else:
+                subprocess.run(command, env=env, check=True)
+            break
         except subprocess.CalledProcessError:
+            if attempt:
+                raise
             # Servers set up in parallel share one uv cache, and uv can lose a cache write to another setup.
             print("Locked sync failed; retrying once.", file=sys.stderr)
-            subprocess.run(command, env=env, check=True)
     try:
         subprocess.run(check, check=True)
     except subprocess.CalledProcessError as error:
         # Only an explicit parent-contract mismatch permits compatibility resolution.
-        # Failed sync, stale locks, inaccessible sources and checker crashes stay fatal.
+        # A sync that fails twice, stale locks, inaccessible sources and checker crashes stay fatal.
         if error.returncode != 2:
             raise
         print("Resolving component dependencies with inherited parent requirements.", file=sys.stderr)
