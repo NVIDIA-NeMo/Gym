@@ -98,9 +98,10 @@ def recorded_host(tmp_path: Path) -> Iterator[tuple[Path, subprocess.Popen[bytes
     # A disposable host that exits on SIGTERM without publishing a snapshot.
     command = [sys.executable, "-c", "import time; print(flush=True); time.sleep(60)", str(spec)]
     with subprocess.Popen(command, stdout=subprocess.PIPE) as process:
-        assert process.stdout is not None and process.stdout.readline() == b"\n"
-        (tmp_path / "tool.pid").write_text(str(process.pid))
         try:
+            assert process.stdout is not None
+            assert process.stdout.readline() == b"\n"
+            (tmp_path / "tool.pid").write_text(str(process.pid))
             yield spec, process
         finally:
             process.kill()
