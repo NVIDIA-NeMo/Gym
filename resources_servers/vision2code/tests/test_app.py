@@ -295,6 +295,30 @@ async def test_policy_failure_is_unmasked_zero(setup, status, name, blend):
 
 
 @pytest.mark.asyncio
+async def test_response_cut_by_output_cap_before_answering_is_unmasked_zero(setup):
+    server, body, renderer, judge = setup
+    body.response = NeMoGymResponse(
+        id="resp",
+        created_at=0,
+        model="test",
+        object="response",
+        output=[{"id": "rs", "type": "reasoning", "summary": [{"type": "summary_text", "text": "Plan the chart"}]}],
+        parallel_tool_calls=False,
+        tool_choice="none",
+        tools=[],
+        status="incomplete",
+        incomplete_details={"reason": "max_output_tokens"},
+    )
+    renderer.side_effect = None
+    renderer.return_value = RenderResult(status="missing_output")
+    result = await server.verify(body)
+    assert renderer.call_args.kwargs["code"] == ""
+    assert result.reward == 0 and not result.mask_sample
+    assert result.failure_kind is None
+    judge.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_infrastructure_is_masked(setup):
     server, body, renderer, judge = setup
     renderer.side_effect = None
@@ -356,6 +380,48 @@ async def test_committed_reference_is_independent_of_server_working_directory(se
 
 
 @pytest.mark.asyncio
+async def test_reference_root_resolves_relative_reference_paths(setup, tmp_path, monkeypatch):
+    server, body, _, judge = setup
+    root = tmp_path / "refs"
+    (root / "data" / "set").mkdir(parents=True)
+    (tmp_path / "reference.png").rename(root / "data" / "set" / "reference.png")
+    server.config.reference_root = str(root)
+    body.verifier_metadata.image_path = "data/set/reference.png"
+    monkeypatch.chdir(tmp_path)
+    judge.return_value = judge_result(body.verifier_metadata.rubric)
+    result = await server.verify(body)
+    assert not result.mask_sample and result.failure_kind is None
+
+
+@pytest.mark.asyncio
+async def test_absolute_reference_path_ignores_reference_root(setup, tmp_path):
+    server, body, _, judge = setup
+    other = tmp_path / "other"
+    other.mkdir()
+    server.config = app.Vision2CodeConfig(**{**server.config.model_dump(), "reference_root": str(other)})
+    judge.return_value = judge_result(body.verifier_metadata.rubric)
+    result = await server.verify(body)
+    assert not result.mask_sample and result.failure_kind is None
+
+
+@pytest.mark.asyncio
+async def test_relative_reference_path_without_reference_root_is_masked(setup, tmp_path):
+    server, body, renderer, judge = setup
+    # Unset reference_root: a relative path resolves against the Gym checkout, which has no such file.
+    body.verifier_metadata.image_path = "data/set/reference.png"
+    result = await server.verify(body)
+    assert result.mask_sample and result.failure_kind == "verifier_error"
+    renderer.assert_not_awaited()
+    judge.assert_not_awaited()
+
+
+def test_reference_root_must_be_absolute(setup):
+    server, _, _, _ = setup
+    with pytest.raises(ValueError, match="reference_root must be an absolute directory"):
+        app.Vision2CodeConfig(**{**server.config.model_dump(), "reference_root": "relative/dir"})
+
+
+@pytest.mark.asyncio
 async def test_concurrency_and_unique_artifacts(setup):
     server, body, renderer, judge = setup
     server._render_slots = asyncio.Semaphore(2)
@@ -405,6 +471,70 @@ def test_no_provider_mount_override(setup, provider):
     values["sandbox_provider"] = provider
     with pytest.raises(ValidationError):
         app.Vision2CodeConfig.model_validate(values)
+
+
+def test_opensandbox_renderer_takes_a_registry_image(setup):
+    server, *_ = setup
+    values = server.config.model_dump()
+    values.update(sandbox_provider={"opensandbox": {}}, sandbox_image="registry.example/vision2code-render:1")
+    assert app.Vision2CodeConfig.model_validate(values).sandbox_provider == {"opensandbox": {}}
+    values["sandbox_image"] = ""
+    with pytest.raises(ValidationError):
+        app.Vision2CodeConfig.model_validate(values)
+
+
+@pytest.mark.parametrize(
+    "block,image,error",
+    [
+        ({"opensandbox": {"connection": {}}, "default_metadata": {"team": "rl"}}, "registry.example/render:1", None),
+        ({"docker": {}}, "registry.example/render:1", "Enroot or OpenSandbox"),
+        ({"enroot": {}}, "registry.example/render:1", "absolute local .sqsh"),
+        ({"enroot": {"exec": {"default_mounts": ["/:/host"]}}}, "/image.sqsh", "Enroot create"),
+        (
+            {"opensandbox": {"networking": {"enforces_network_policy": False}}},
+            "registry.example/render:1",
+            "enforces_network_policy",
+        ),
+    ],
+)
+def test_named_renderer_block_gets_the_inline_checks(setup, block, image, error):
+    server, *_ = setup
+    values = server.config.model_dump()
+    values.update(sandbox_provider="render_sandbox", sandbox_image=image)
+    server.config = app.Vision2CodeConfig.model_validate(values)
+    server.server_client.global_config_dict = {"render_sandbox": block}
+    if error is None:
+        assert server._renderer() == ({"opensandbox": {"connection": {}}}, {"team": "rl"})
+    else:
+        with pytest.raises(ValueError, match=error):
+            server._renderer()
+
+
+def test_inline_opensandbox_renderer_takes_default_metadata(setup):
+    server, *_ = setup
+    values = server.config.model_dump()
+    values.update(
+        sandbox_provider={"opensandbox": {"connection": {}}, "default_metadata": {"team": "rl"}},
+        sandbox_image="registry.example/render:1",
+    )
+    server.config = app.Vision2CodeConfig.model_validate(values)
+    assert server._renderer() == ({"opensandbox": {"connection": {}}}, {"team": "rl"})
+
+
+def test_inline_opensandbox_renderer_needs_network_policy_enforcement(setup):
+    server, *_ = setup
+    values = server.config.model_dump()
+    values.update(
+        sandbox_provider={"opensandbox": {"networking": {"enforces_network_policy": False}}},
+        sandbox_image="registry.example/render:1",
+    )
+    with pytest.raises(ValidationError, match="enforces_network_policy"):
+        app.Vision2CodeConfig.model_validate(values)
+
+
+def test_inline_enroot_renderer_keeps_no_metadata(setup):
+    server, *_ = setup
+    assert server._renderer() == ({"enroot": {}}, {})
 
 
 @pytest.mark.asyncio
@@ -792,3 +922,53 @@ def test_invalid_resource_limits(setup, setting, value):
     server, _, _, _ = setup
     with pytest.raises(ValidationError):
         app.Vision2CodeConfig.model_validate({**server.config.model_dump(), setting: value})
+
+
+@pytest.mark.asyncio
+async def test_sandbox_resources_reject_unknown_names(setup):
+    # Pydantic alone drops an unknown dataclass key, so memory_mb left the sandbox with no memory limit.
+    server, body, renderer, _ = setup
+    values = server.config.model_dump()
+    with pytest.raises(ValidationError, match="memory_mb"):
+        app.Vision2CodeConfig.model_validate({**values, "sandbox_resources": {"cpu": 2, "memory_mb": 4096}})
+    resources = {"cpu": 2, "memory_mib": 4096}
+    server.config = app.Vision2CodeConfig.model_validate({**values, "sandbox_resources": resources})
+    renderer.side_effect = None
+    renderer.return_value = RenderResult(status="code_error")
+    await server.verify(body)
+    assert renderer.call_args.kwargs["resources"] == app.SandboxResources(cpu=2, memory_mib=4096)
+
+
+@pytest.mark.parametrize(
+    "resources, field",
+    [({"cpu": [2]}, "cpu"), ({"memory_mib": {"size": 1}}, "memory_mib"), ({"gpu": "two"}, "gpu")],
+)
+def test_sandbox_resource_value_errors_name_the_field(setup, resources, field):
+    # The name check converts no values, so Pydantic reports a bad value with its field.
+    server, _, _, _ = setup
+    with pytest.raises(ValidationError, match=rf"sandbox_resources\.{field}\b"):
+        app.Vision2CodeConfig.model_validate({**server.config.model_dump(), "sandbox_resources": resources})
+
+
+@pytest.mark.parametrize(
+    "resources, expected",
+    [
+        ({}, app.SandboxResources(cpu=1, memory_mib=4096)),
+        ({"cpu": 2}, app.SandboxResources(cpu=2, memory_mib=4096)),
+        ({"memory_mib": 8192}, app.SandboxResources(cpu=1, memory_mib=8192)),
+    ],
+    ids=["empty", "cpu-only", "memory-only"],
+)
+def test_partial_sandbox_resources_keep_the_other_defaults(setup, resources, expected):
+    server, _, _, _ = setup
+    config = app.Vision2CodeConfig.model_validate({**server.config.model_dump(), "sandbox_resources": resources})
+    assert config.sandbox_resources == expected
+
+
+def test_sandbox_resource_values_keep_pydantic_conversion(setup):
+    server, _, _, _ = setup
+    resources = {"cpu": "0.5", "memory_mib": "4096.0", "disk_gib": 8, "gpu": 1, "gpu_type": "any"}
+    config = app.Vision2CodeConfig.model_validate({**server.config.model_dump(), "sandbox_resources": resources})
+    assert config.sandbox_resources == app.SandboxResources(
+        cpu=0.5, memory_mib=4096, disk_gib=8, gpu=1, gpu_type="any"
+    )

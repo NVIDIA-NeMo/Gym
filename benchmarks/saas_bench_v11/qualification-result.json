@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "integration": "single_agent_turn_legacy + SaaS resources server",
+  "real_model_evaluation": "ten official rows passed on final actor/verifier runtime; see evaluation-evidence.json; later preparation-only routing correction requires no actor/verifier changes",
+  "optimizer_smoke": "previous attempt failed before rollouts: prepared rows omitted routing metadata; corrected preparer; two-update retry pending",
+  "historical_results_qualify_this_revision": false,
+  "evaluation_evidence": "evaluation-evidence.json",
+  "evaluation_source_commit": "1754be6ae2939b8c8f79b90daa7604ece64e34f5",
+  "corrected_grader_before_after_comparison": "grader-comparison.json: isolated corrected-checkpoint rewards compared on identical state; not full-task model scores"
+}

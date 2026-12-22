@@ -18,6 +18,7 @@ genrm_rewardbench2_benchmark_agent:
       datasets:
         - name: genrm_rewardbench2
           type: benchmark
+          taskset: genrm_rewardbench2
           jsonl_fpath: benchmarks/genrm_rewardbench2/data/rewardbench2_validation.jsonl
           prepare_script: benchmarks/genrm_rewardbench2/prepare.py
           prompt_config: null

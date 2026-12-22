@@ -1,0 +1,62 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# OfficeQA Pro with a NOOA agent through nooa_agent. Experimental.
+#
+# NOOA runs inside the document sandbox as its own worker. Its runtime is built on the agent server and
+# uploaded, so the sandbox needs no network beyond the model server (officeqa_network_access: model_only).
+#
+# The verifier grades the rollout's last assistant text. A NOOA task agent ends with a structured result;
+# the agent ends the rollout with that result's `value` (the exact output the task asked for), or its
+# `report` when `value` is empty.
+#
+# The policy model must be declared: set the six settings marked ??? in the run's config or as
+# ++officeqa_pro_nooa_agent.responses_api_agents.nooa_agent.<key>=<value> overrides.
+config_paths:
+- benchmarks/officeqa_pro/config.yaml
+
+officeqa_pro_opencode_agent: null
+
+officeqa_pro_nooa_agent:
+  responses_api_agents:
+    nooa_agent:
+      entrypoint: app.py
+      model_server:
+        type: responses_api_models
+        name: policy_model
+      resources_server:
+        type: resources_servers
+        name: officeqa_pro_resources_server
+      # NOOA's benchmark agent. atom.yaml beside this file runs Atom on the same tasks.
+      agent: nooa_bench.gym:BenchAgentHarness
+      agent_kwargs:
+        # Stated, so that a run does not depend on a default: a snapshot of the live context blocks is
+        # appended to the history every five turns.
+        render_config:
+          live_context: {kind: append, every_n_turns: 5}
+      execution_mode: sandboxed
+      # Keep BenchAgent's session databases with the rollout's artifacts (<artifacts_dir>/<rollout_id>/sessions/),
+      # so a session can be inspected after the run. Without it no session records are kept.
+      artifact_sessions: true
+      context_window: ???
+      max_output_tokens: ???
+      temperature: ???
+      top_p: ???
+      reasoning_effort: ???
+      media_inputs: ???
+      # The benchmark's budget for one agent session, as for the other harnesses.
+      timeout: 7200
+      close_timeout: 30
+      max_policy_calls: null
+
+officeqa_pro_environment_server:
+  environment_servers:
+    single_agent_turn:
+      agent_server:
+        type: responses_api_agents
+        name: officeqa_pro_nooa_agent
+
+officeqa_pro_resources_server:
+  resources_servers:
+    officeqa:
+      allowed_agents: [nooa_agent]

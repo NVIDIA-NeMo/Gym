@@ -47,6 +47,7 @@ from nemo_gym.agents import (
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     Body,
+    SandboxLogsDir,
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
@@ -56,6 +57,9 @@ from nemo_gym.agents import (
 from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
 from nemo_gym.core import (
+    AGENT_TIMEOUT,
+    MODEL_CONTEXT_LIMIT,
+    MODEL_OUTPUT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
     MediaFile,
@@ -71,9 +75,16 @@ from nemo_gym.core import (
     NeMoGymResponseReasoningItem,
     NeMoGymResponseUsage,
     UnsupportedContentError,
+    current_model_call_reasoning_effort,
+    current_model_call_sampling,
     split_text_and_media,
 )
-from nemo_gym.models import ChatCompletionsConverter
+from nemo_gym.models import CaptureStore, ChatCompletionsConverter
+from nemo_gym.rollouts import (
+    await_model_call_capture_quiescence,
+    model_call_capture_dirs_from_config,
+    read_available_model_call_records,
+)
 from nemo_gym.sandbox import (
     AsyncSandbox,
     DirectSandboxConnection,
@@ -89,13 +100,14 @@ from nemo_gym.trajectory import (
     AgentInvocation,
     AgentObservationBundle,
     ContextCompactionObservation,
+    ModelCallRecord,
     ModelCallRef,
     ObservationGap,
     ToolCallObservation,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.pi_agent.sandbox import PiSandboxSession
-from responses_api_agents.pi_agent.setup_pi import ensure_pi
+from responses_api_agents.pi_agent.setup_pi import ensure_pi, read_pi_version
 
 
 LOG = logging.getLogger(__name__)
@@ -255,6 +267,20 @@ def _merge_settings(base: dict[str, Any], override: Mapping[str, Any]) -> dict[s
     return merged
 
 
+def _pi_thinking(effort: str) -> str:
+    return "off" if effort == "none" else effort
+
+
+def _require_pi_max_effort(version: str) -> None:
+    # Pi is an npm package: build metadata has no precedence and prereleases precede the matching release.
+    match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", version)
+    if match:
+        release = tuple(int(part) for part in match.group(1, 2, 3))
+        if release > (0, 80, 6) or (release == (0, 80, 6) and match[4] is None):
+            return
+    raise HTTPException(422, f"A row requesting max reasoning effort requires Pi 0.80.6 or later. Got: {version}")
+
+
 def _sandbox_prepare_command(directory: str, extra_directories: tuple[str, ...] = ()) -> str:
     # Keep the bootstrap POSIX sh: Bash must exist before its installer can run.
     bootstrap = """set -eu
@@ -277,6 +303,22 @@ fi
     return bootstrap + f"mkdir -p {paths}"
 
 
+def _compaction_usage(event: Mapping[str, Any]) -> dict[str, int]:
+    """The usage Pi reports for the summary call of a compaction that ran, as non-negative integers.
+
+    A compaction that an extension supplied, that failed, or that was aborted reports none, which counts as zero. A
+    summary call the backend served without cache details reports a zero ``cacheRead``, which leaves the cached
+    tokens of the run's other calls as they are.
+    """
+    result = event.get("result")
+    usage = result.get("usage") if isinstance(result, Mapping) else None
+    usage = usage if isinstance(usage, Mapping) else {}
+    return {
+        key: value if type(value := usage.get(key)) is int and value > 0 else 0
+        for key in ("input", "output", "cacheRead")
+    }
+
+
 def parse_pi_events(stdout: str | bytes) -> tuple[list[Any], dict[str, int | None]]:
     if isinstance(stdout, bytes):
         stdout = stdout.decode(errors="replace")
@@ -296,6 +338,14 @@ def parse_pi_events(stdout: str | bytes) -> tuple[list[Any], dict[str, int | Non
         except (json.JSONDecodeError, RecursionError):
             continue
         if not isinstance(event, dict):
+            continue
+        if event.get("type") == "compaction_end":
+            # Pi makes a compaction's summary call outside any assistant message and reports its usage here.
+            usage = _compaction_usage(event)
+            input_tokens += usage["input"] + usage["cacheRead"]
+            output_tokens += usage["output"]
+            if cache_measured and usage["cacheRead"]:
+                cached_tokens = (cached_tokens or 0) + usage["cacheRead"]
             continue
         if event.get("type") != "message_end":
             continue
@@ -521,6 +571,7 @@ def _build_pi_observations(
         elif event_type == "compaction_end":
             reason = event.get("reason")
             started_at, started_reason, before_model_call = compaction_start or (observed_at, None, None)
+            reason = reason if isinstance(reason, str) else started_reason
             raw_result = event.get("result")
             result: dict[str, Any] = raw_result if isinstance(raw_result, dict) else {}
             before = result.get("tokensBefore")
@@ -539,7 +590,9 @@ def _build_pi_observations(
             compaction = ContextCompactionObservation(
                 invocation_id=invocation_id,
                 observed_at=started_at,
-                trigger=reason if isinstance(reason, str) else started_reason,
+                trigger="automatic"
+                if (reason or started_reason) in {"overflow", "threshold"}
+                else reason or started_reason,
                 tokens_before=before if type(before) is int and before >= 0 else None,
                 tokens_after=after if type(after) is int and after >= 0 else None,
                 outcome=outcome,
@@ -674,6 +727,49 @@ class PiMCPServerConfig(BaseModel):
     timeout: int = Field(default=60000, gt=0)
 
 
+def _associate_pi_compaction_calls(bundle: AgentObservationBundle, calls: list[ModelCallRecord]) -> None:
+    """Join a persisted summary to its unique captured call in the same session."""
+    owners = {record.invocation_id for record in bundle.records if isinstance(record, AgentInvocation)}
+    calls = [call for call in calls if call.client_session_id in owners]
+    # Native message_end references identify policy replies, never summary helpers.
+    policy_responses = {
+        (record.invocation_id, ref.response_id)
+        for record in bundle.records
+        if isinstance(record, AgentInvocation)
+        for ref in record.model_calls
+        if ref.response_id
+    }
+    for event in bundle.records:
+        if not isinstance(event, ContextCompactionObservation) or event.outcome != "completed":
+            continue
+        matches = []
+        for call in calls:
+            choices = (call.response or {}).get("choices") or []
+            text = (choices[0].get("message") or {}).get("content") if len(choices) == 1 else None
+            if (
+                call.client_session_id == event.invocation_id
+                and (call.client_session_id, call.response_id) not in policy_responses
+                and call.status_code == 200
+                and not (call.request or {}).get("tools")
+                and isinstance(text, str)
+                and text.strip()
+                and event.summary
+                and (event.summary == text.strip() or event.summary.endswith("\n\n" + text.strip()))
+            ):
+                matches.append(call)
+        if len(matches) == 1:
+            call = matches[0]
+            event.model_calls = [
+                ModelCallRef(model_call_id=call.model_call_id, model_ref=call.model_ref, response_id=call.response_id)
+            ]
+        else:
+            bundle.gaps.append(
+                ObservationGap(code="compaction_model_call_reference_unavailable", invocation_id=event.invocation_id)
+            )
+    if any(call.tokens_in is None or call.tokens_out is None for call in calls):
+        bundle.gaps.append(ObservationGap(code="model_call_usage_unavailable"))
+
+
 class PiAgentConfig(BaseResponsesAPIAgentConfig):
     gzip_requests_enabled: bool = False
     # Only the direct /run compatibility path calls Resources. Sandbox sessions
@@ -689,6 +785,18 @@ class PiAgentConfig(BaseResponsesAPIAgentConfig):
     system_prompt: Optional[str] = None
     system_prompt_mode: Literal["append", "replace"] = "append"
     enable_tools: bool = True
+    plain_system_prompt: bool = Field(
+        default=False,
+        description=(
+            "Leave out of Pi's system prompt the part that points at Pi's documentation, whose paths name the "
+            "runtime's folder (a <docs> section in Pi 1.5.2), and the line with the machine's date that Pi 0.80 adds "
+            "before the working directory at the end of its prompt, for tasks whose prompt sets their own time. Pi "
+            "1.5.2, the version configs/pi_agent.yaml pins, adds no date line, so there the option leaves out the "
+            "documentation part only. The rest of the prompt stays, the task's own instructions and any date line of "
+            "theirs included; a prompt without either part, as under system_prompt_mode replace on Pi 1.5.2, goes to "
+            "the model as Pi builds it."
+        ),
+    )
     timeout: int = Field(default=900, gt=0)
     bash_timeout: Optional[int] = Field(default=None, gt=0)
     extra_args: list[str] = []
@@ -739,6 +847,18 @@ class PiAgentConfig(BaseResponsesAPIAgentConfig):
             "after the timeout, and the run as a whole stays bounded by `timeout`."
         ),
     )
+    sandbox_mcp_discovery_timeout_seconds: float = Field(
+        default=30,
+        ge=0.001,
+        # Node timers overflow above 2**31 - 1 ms.
+        le=2_147_483,
+        allow_inf_nan=False,
+        description=(
+            "Timeout of each request that sets up a sandbox session's MCP tools (initialize, tools/list), at most "
+            "`sandbox_mcp_timeout_seconds`. A required grant whose server does not answer in time stops Pi before its "
+            "first model call; raise it for a server that may be busy for longer with other sessions."
+        ),
+    )
     finish_tool_names: list[str] = Field(
         default_factory=list,
         description=(
@@ -767,7 +887,7 @@ class PiAgentConfig(BaseResponsesAPIAgentConfig):
     # events without the streaming deltas (pi.txt), its stderr (pi_stderr.txt) and, with log_requests,
     # every model request without its conversation (pi-requests.jsonl, the first one in full in
     # pi-requests.first.json). None keeps them in the private session directory, removed at close.
-    sandbox_logs_dir: Optional[str] = None
+    sandbox_logs_dir: SandboxLogsDir | None = None
     log_requests: bool = False
     # Sandbox sessions: raise the oom_score_adj of Pi and everything it starts to 1000 (0 when the
     # sandbox starts it below zero), so a memory-cgroup OOM kill picks agent work rather than the
@@ -800,16 +920,6 @@ class PiAgentConfig(BaseResponsesAPIAgentConfig):
             raise ValueError(f"sandbox_env cannot set {', '.join(managed)}")
         return value
 
-    @field_validator("sandbox_logs_dir")
-    @classmethod
-    def _absolute_logs_dir(cls, value: Optional[str]) -> Optional[str]:
-        if value is None:
-            return None
-        path = PurePosixPath(value)
-        if not path.is_absolute() or ".." in path.parts or path == PurePosixPath("/"):
-            raise ValueError("sandbox_logs_dir must be an absolute sandbox directory other than /")
-        return str(path)
-
     @model_validator(mode="after")
     def _request_log_needs_logs_dir(self) -> "PiAgentConfig":
         if self.log_requests and self.sandbox_logs_dir is None:
@@ -834,14 +944,41 @@ class PiAgentVerifyResponse(BaseVerifyResponse):
     )
 
 
+def _set_mcp_environment(env: dict[str, str], path: str) -> None:
+    env["NEMO_GYM_PI_MCP_CONFIG"] = path
+    # The Model Server can lower the cap after Pi's extensions have seen the request.
+    sampling = current_model_call_sampling()
+    if sampling is not None and sampling.max_output_tokens is not None:
+        env["NEMO_GYM_PI_ROLLOUT_CAP"] = str(sampling.max_output_tokens)
+    else:
+        env.pop("NEMO_GYM_PI_ROLLOUT_CAP", None)
+
+
 class PiAgent(SimpleResponsesAPIAgent):
     """Runs the pi CLI (pi --print --mode json --no-session)"""
 
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
         """Read the pinned Pi's terminal assistant error, such as `400: {...}`, `HTTP 503: ...` or `Connection error.`.
 
+        A run that ended on a limit names the limit: the agent's own deadline (``timed_out``, which the caller adds,
+        since a run stopped at its deadline has no terminal assistant message), or a last reply the model stopped
+        at its token limit (``length``). Under ``remaining_context``, Pi leaves the output cap to the Model Server.
+        Under ``fixed``, the smaller of Pi's and the rollout's caps applies. If the reply is shorter than
+        that cap the context window ran out first.
+
         tests/test_outcome.py and the pinned-Pi tests in test_sandbox.py check these against the pinned Pi.
         """
+        if native_result.get("timed_out"):
+            return AgentOutcome(failure_kind=AGENT_TIMEOUT)
+        if native_result.get("stopReason") == "length":
+            usage = native_result.get("usage")
+            output = usage.get("output") if isinstance(usage, Mapping) else None
+            sampling = current_model_call_sampling()
+            cap = sampling.max_output_tokens if sampling is not None else None
+            if self.config.output_token_policy == "fixed":
+                cap = min(cap, self.config.max_output_tokens) if cap is not None else self.config.max_output_tokens
+            at_output_cap = cap is not None and type(output) is int and output >= cap
+            return AgentOutcome(failure_kind=MODEL_OUTPUT_LIMIT if at_output_cap else MODEL_CONTEXT_LIMIT)
         if native_result.get("stopReason") != "error":
             return AgentOutcome(failure_kind="unknown")
         message = str(native_result.get("errorMessage") or "")
@@ -856,9 +993,12 @@ class PiAgent(SimpleResponsesAPIAgent):
     config: PiAgentConfig
     # Sandbox sessions run the CLI inside the task sandbox, which calls the model server from there.
     calls_model_from_sandbox: ClassVar[bool] = True
+    supports_row_reasoning_effort: ClassVar[bool] = True
     sem: Semaphore = None
     model_config = ConfigDict(arbitrary_types_allowed=True)
     _local_setup_task: asyncio.Task[None] | None = PrivateAttr(default=None)
+    _local_pi_version: str | None = PrivateAttr(default=None)
+    _local_max_effort_lock: asyncio.Lock = PrivateAttr(default_factory=asyncio.Lock)
 
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> PiSandboxSession:
         # Match Hermes: session initialization owns the sandbox runtime setup,
@@ -1014,6 +1154,9 @@ class PiAgent(SimpleResponsesAPIAgent):
             raise
         return state
 
+    def _rollout_sandbox_session(self, state: AgentSessionState) -> SandboxSession | None:
+        return state.session if isinstance(state, PiSandboxSession) else None
+
     async def _close_agent_session_state(self, state: AgentSessionState) -> AgentCloseSessionResponse:
         """Stop Pi-owned work before verification, retaining the borrowed sandbox."""
         assert isinstance(state, PiSandboxSession)
@@ -1031,6 +1174,9 @@ class PiAgent(SimpleResponsesAPIAgent):
 
         Returns a copy of the request with ``input`` as a list, and the user prompt's decoded media in order.
         """
+        if current_model_call_reasoning_effort() == "max":
+            # Session seeding installs the exact pin or verifies the preinstalled Pi against it.
+            _require_pi_max_effort(self.config.pi_version or "")
         if body.model is not None and body.model != self.config.model:
             raise HTTPException(422, "Pi model must match the configured model")
         if body.max_output_tokens is not None:
@@ -1088,6 +1234,7 @@ class PiAgent(SimpleResponsesAPIAgent):
                 "url": str(access.connection.url),
                 "headers": access.connection.headers,
                 "timeout": round(self.config.sandbox_mcp_timeout_seconds * 1000),
+                "discovery_timeout": round(self.config.sandbox_mcp_discovery_timeout_seconds * 1000),
                 "required": access.required,
                 "terminal_tools": list(self.config.finish_tool_names),
             }
@@ -1109,6 +1256,10 @@ class PiAgent(SimpleResponsesAPIAgent):
         extensions = [
             "remaining-context.mjs" if self.config.output_token_policy == "remaining_context" else "output-limit.mjs"
         ]
+        # Before the runtime guards, which add to the system prompt: plain-prompt.mjs finds Pi 0.80's date line by its
+        # place at the end of the prompt Pi built.
+        if self.config.plain_system_prompt:
+            extensions.append("plain-prompt.mjs")
         if self.config.enable_tools and self.config.sandbox_runtime_guards:
             extensions.append("runtime-guards.mjs")
         extensions.append("outcome.mjs")
@@ -1145,8 +1296,10 @@ class PiAgent(SimpleResponsesAPIAgent):
         command += ["--no-skills", "--no-prompt-templates", "--no-themes"]
         if not self.config.enable_tools:
             command.append("--no-builtin-tools")
-        if self.config.thinking:
-            command += ["--thinking", self.config.thinking]
+        row_effort = current_model_call_reasoning_effort()
+        thinking = _pi_thinking(row_effort) if row_effort else self.config.thinking
+        if thinking:
+            command += ["--thinking", thinking]
         if system:
             flag = "--system-prompt" if self.config.system_prompt_mode == "replace" else "--append-system-prompt"
             command += [flag, system]
@@ -1160,7 +1313,7 @@ class PiAgent(SimpleResponsesAPIAgent):
             "NEMO_GYM_PI_BASH_TIMEOUT": str(self.config.sandbox_bash_timeout_seconds),
         }
         if "gym_mcp.mjs" in extensions:
-            env["NEMO_GYM_PI_MCP_CONFIG"] = f"{directory}/mcp-servers.json"
+            _set_mcp_environment(env, f"{directory}/mcp-servers.json")
         if self.config.session_prompt_cache_key:
             # Unique per session (attempt), and the same for every model call of the session.
             env["NEMO_GYM_PI_PROMPT_CACHE_KEY"] = "pi-" + PurePosixPath(directory).name
@@ -1352,6 +1505,9 @@ class PiAgent(SimpleResponsesAPIAgent):
                 if compaction_started and event.get("reason") == "overflow" and isinstance(failure, str):
                     recovery_error = failure
                 compaction_started = False
+                # The summary call's cached input; parse_pi_events below counts its input and output.
+                if cached_tokens is not None:
+                    cached_tokens += _compaction_usage(event)["cacheRead"]
             message = event.get("message") or {}
             if event.get("type") == "message_end":
                 messages.append(message)
@@ -1484,8 +1640,13 @@ class PiAgent(SimpleResponsesAPIAgent):
                 "pi_version": self.config.pi_version,
                 AGENT_TIMEOUT_METADATA_KEY: str(timeout),
                 **({"graded_agent_error": graded_error[:500]} if graded_error is not None else {}),
-                # Stirrup's timeout report: the deadline stopped a run that had neither ended nor submitted.
-                **({"stop_reason": "wall_time"} if cleanup["timed_out"] and _was_still_working(events) else {}),
+                # Stirrup's timeout report: the deadline stopped a run that had neither ended nor submitted. A run
+                # a rollout stop ended (POST /rollouts/{rollout_id}/stop) says so in ng_rollout_stop instead.
+                **(
+                    {"stop_reason": "wall_time"}
+                    if cleanup["timed_out"] and not state.session.expired and _was_still_working(events)
+                    else {}
+                ),
             },
         )
         conversation_input = [NeMoGymEasyInputMessage(role="system", content=system)] if system else []
@@ -1526,11 +1687,35 @@ class PiAgent(SimpleResponsesAPIAgent):
                     detail="Pi cache counters are absent, invalid, or defaulted to zero",
                 )
             )
+        if self.config.model_server is not None:
+            try:
+                capture_dirs = model_call_capture_dirs_from_config(self.server_client.global_config_dict)
+                if capture_dirs:
+                    rollout_id = state.request.episode_id.capture_key
+                    await await_model_call_capture_quiescence(rollout_id, capture_dirs)
+                    calls, _ = await asyncio.to_thread(
+                        read_available_model_call_records, CaptureStore(capture_dirs[0], create=False), rollout_id
+                    )
+                    _associate_pi_compaction_calls(
+                        state.observations, [call for call in calls if call.model_ref == self.config.model_server]
+                    )
+            except Exception:
+                LOG.warning("Could not reconcile Pi captured calls", exc_info=True)
+                state.observations.gaps.append(ObservationGap(code="model_call_reconciliation_failed"))
         if error:
             if reported_error:
                 return self.report_outcome(response, assistant)
             raise RuntimeError(f"Pi agent failed: {error}")
-        return response
+        if status == "incomplete" and graded_error is None:
+            # The limit that ended the run: the deadline while Pi was still working (not a rollout stop, which is no
+            # limit of the agent's), the context window, or the per-call output cap.
+            deadline = cleanup["timed_out"] and not state.session.expired and _was_still_working(events)
+            limit = self.classify_outcome({**assistant, "timed_out": deadline})
+            if model_limit or limit.failure_kind == MODEL_CONTEXT_LIMIT:
+                response = self.report_context_limit(response)
+            else:
+                response = self.report_outcome(response, {**assistant, "timed_out": deadline})
+        return self.report_rollout_stop(response, state.session)
 
     def model_post_init(self, __context: Any) -> None:
         self.sem = Semaphore(self.config.concurrency)
@@ -1578,13 +1763,28 @@ class PiAgent(SimpleResponsesAPIAgent):
             "contextWindow": self.config.context_window,
             "maxTokens": self.config.max_output_tokens,
         }
-        if self.config.thinking_level_map:
-            model["thinkingLevelMap"] = dict(self.config.thinking_level_map)
+        compat = {**_DEFAULT_PROVIDER_COMPAT, **self.config.provider_compat}
+        level_map = dict(self.config.thinking_level_map)
+        sampling = current_model_call_sampling()
+        if sampling and sampling.max_output_tokens is not None:
+            # Pi uses maxTokens to decide whether a length stop warrants compaction and retry,
+            # even when remaining-context.mjs strips the limit from the outgoing request.
+            cap = sampling.max_output_tokens
+            model["maxTokens"] = (
+                min(self.config.max_output_tokens, cap) if self.config.output_token_policy == "fixed" else cap
+            )
+        row_effort = sampling.reasoning_effort if sampling else None
+        if row_effort:
+            # Pi downgrades unsupported levels (including max) before constructing the model call.
+            level_map[_pi_thinking(row_effort)] = row_effort
+            compat["supportsReasoningEffort"] = True
+        if level_map:
+            model["thinkingLevelMap"] = level_map
         providers["nemo"] = {
             "baseUrl": self._resolve_model_base_url(rollout_id),
             "api": "openai-completions",
             "apiKey": "EMPTY",  # pragma: allowlist secret
-            "compat": {**_DEFAULT_PROVIDER_COMPAT, **self.config.provider_compat},
+            "compat": compat,
             "models": [model],
         }
         if rollout_id is not None:
@@ -1592,6 +1792,15 @@ class PiAgent(SimpleResponsesAPIAgent):
             # with the same invocation used by _build_pi_observations.
             providers["nemo"]["headers"] = {"x-session-id": rollout_id}
         return config
+
+    def _pi_extra_args(self) -> list[str]:
+        args = list(self.config.extra_args)
+        effort = current_model_call_reasoning_effort()
+        if effort is not None:
+            # Pi uses the last --thinking option before the positional separator.
+            end = args.index("--") if "--" in args else len(args)
+            args[end:end] = ["--thinking", _pi_thinking(effort)]
+        return args
 
     async def _run_pi(
         self,
@@ -1605,6 +1814,11 @@ class PiAgent(SimpleResponsesAPIAgent):
         timeout = self.config.timeout if timeout is None else timeout
         # Local callers still get automatic installation. Sandbox sessions never
         # enter this path, so their host does not need Pi, Node, or npm.
+        row_effort = current_model_call_reasoning_effort()
+        max_row = row_effort == "max"
+        exact_version = self.config.pi_version and re.fullmatch(r"\d+\.\d+\.\d+", self.config.pi_version)
+        if max_row and exact_version:
+            _require_pi_max_effort(self.config.pi_version)
         if self._local_setup_task is None:
             # The version check runs the launcher and environment overrides that the run below uses.
             overrides = {key: value for key, value in self.config.env.items() if value}
@@ -1620,6 +1834,20 @@ class PiAgent(SimpleResponsesAPIAgent):
             if self._local_setup_task is setup_task:
                 self._local_setup_task = None
             raise
+        if max_row and not exact_version:
+            # One version probe for concurrent max rows. Ordinary requests and exact pins need no extra CLI process.
+            async with self._local_max_effort_lock:
+                if self._local_pi_version is None:
+                    env = {**os.environ, **{key: value for key, value in self.config.env.items() if value}}
+                    try:
+                        self._local_pi_version = await asyncio.to_thread(
+                            read_pi_version, self.config.command_parts, env
+                        )
+                    except RuntimeError as error:
+                        raise HTTPException(
+                            422, f"Could not verify Pi 0.80.6 or later for max reasoning effort: {error}"
+                        ) from error
+                _require_pi_max_effort(self._local_pi_version)
         effective_model = self._effective_model()
         provider, _, model_id = effective_model.partition("/")
         work_dir = self._workspace_root()
@@ -1637,11 +1865,13 @@ class PiAgent(SimpleResponsesAPIAgent):
             cmd += ["--extension", str(Path(__file__).with_name("bash-timeout.mjs"))]
         if self.config.output_token_policy == "remaining_context":
             cmd += ["--extension", str(Path(__file__).with_name("remaining-context.mjs"))]
+        if self.config.plain_system_prompt:
+            cmd += ["--extension", str(Path(__file__).with_name("plain-prompt.mjs"))]
         if self.config.mcp_servers:
             mcp_path = home / "mcp-servers.json"
             with open(mcp_path, "w", opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:
                 json.dump({name: server.model_dump() for name, server in self.config.mcp_servers.items()}, stream)
-            env["NEMO_GYM_PI_MCP_CONFIG"] = str(mcp_path)
+            _set_mcp_environment(env, str(mcp_path))
             cmd += ["--extension", str(Path(__file__).with_name("gym_mcp.mjs"))]
         if provider:
             cmd += ["--provider", provider, "--model", model_id]
@@ -1649,12 +1879,12 @@ class PiAgent(SimpleResponsesAPIAgent):
             cmd += ["--model", self.config.model]
         if not self.config.enable_tools:
             cmd.append("--no-builtin-tools")
-        if self.config.thinking:
+        if self.config.thinking and row_effort is None:
             cmd += ["--thinking", self.config.thinking]
         if system_prompt:
             flag = "--system-prompt" if self.config.system_prompt_mode == "replace" else "--append-system-prompt"
             cmd += [flag, system_prompt]
-        cmd += self.config.extra_args
+        cmd += self._pi_extra_args()
         cmd.append(instruction)
 
         try:

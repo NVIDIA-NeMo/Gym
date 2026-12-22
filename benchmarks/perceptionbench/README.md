@@ -27,18 +27,22 @@ by an LLM judge.
   final assistant message and calls `perceptionbench_judge_model` (`/v1/chat/completions`, default
   `openai/gpt-oss-120b`, `temperature: 0.3`, `max_tokens: 4096`) with the byte-identical upstream prompt
   (`resources_servers/perceptionbench/prompt_templates/judge_prompt.txt`). The boolean verdict is parsed after
-  `[judge]`, yielding binary reward `1.0` (`True`) or `0.0` (`False`).
+  `[judge]`, yielding binary reward `1.0` (`True`) or `0.0` (`False`). Emphasis, quotes or a closing `.` or `!`
+  around the verdict (`**True**`, `True.`) are ignored.
 - **Metrics:** Primary metric `mean/reward` is micro-average accuracy across all 3,000 items (upstream `Overall`).
   Per-capability accuracies are reported as `by_category/<category>/accuracy` (alongside `macro_category_accuracy`),
   per-source accuracies as `by_source/<source_bmk>/accuracy` (for example `by_source/DA-2K/accuracy`), and missing
   final answers as `mean/no_answer`.
-- **Failures & timeouts:** Empty replies, `[error]` prefixes, and unclosed `<think>` blocks score `0.0`
-  (`no_answer=1.0`) without calling the judge, matching upstream `is_failed`. Context-window rejections record
-  `model_context_limit` and score `0.0`. Transport errors and judge replies without a valid `[judge] True|False`
-  verdict after 3 attempts raise `JudgeError`, masking the row (`mask_sample: true`, `failure_kind: judge_failed`)
-  rather than scoring `0.0` as upstream does. No episode-level wall-clock deadline is set; episodes are bounded by
-  `max_steps: 1`, policy `max_output_tokens` (upstream uses `65536` with maximum reasoning effort), and judge
-  `max_tokens: 4096`.
+- **Failures & timeouts:** Empty replies, `[error]` prefixes, and replies that open with an unclosed `<think>` block
+  score `0.0` (`no_answer=1.0`) without calling the judge, matching upstream `is_failed`. A `<think>` tag later in an
+  answer is kept as part of it. A response with `status: incomplete` (for example, cut off at `max_output_tokens`)
+  also scores `0.0` without calling the judge, where upstream judges whatever text it holds. Context-window
+  rejections record `model_context_limit` and score `0.0`. Transport errors and judge replies without a valid
+  `[judge] True|False` verdict after 3 attempts raise `JudgeError`, masking the row (`mask_sample: true`,
+  `failure_kind: judge_failed`) rather than scoring `0.0` as upstream does. A judge reply that did not finish
+  (`finish_reason` other than `stop`) is not valid. No episode-level wall-clock deadline is set; episodes are
+  bounded by `max_steps: 1`, policy `max_output_tokens` (upstream uses `65536` with maximum reasoning effort), and
+  judge `max_tokens: 4096`.
 
 ## Prepare
 

@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Supervised harness activations over one retained sandbox connection."""
 
+from __future__ import annotations
+
 import asyncio
 import json
 import logging
@@ -12,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from shlex import quote
 from time import monotonic
-from typing import Literal, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 
 from pydantic import TypeAdapter
 
@@ -43,10 +45,18 @@ from nemo_gym.agents.utils.supervisor_client import (
     supervision_timeouts,
 )
 from nemo_gym.core.failure_kinds import PROVIDER_OOM_KILLED
+from nemo_gym.core.failure_records import SandboxFailureDetails
+from nemo_gym.core.failure_transport import observe_failure
 from nemo_gym.core.typed_exceptions import NgFailureEvent
 from nemo_gym.sandbox.api import AsyncSandbox
 from nemo_gym.sandbox.providers.base import SandboxExecResult
 from nemo_gym.sandbox.utils import read_text, upload_text
+from nemo_gym.trajectory.trajectory_record import ObservationGap, SandboxObservation
+from nemo_gym.utils.deadlines import monotonic_timeout
+
+
+if TYPE_CHECKING:
+    from nemo_gym.agents.utils.model_sidecar import ModelSidecar
 
 
 LOG = logging.getLogger(__name__)
@@ -80,6 +90,27 @@ def _provider_oom_killed(error: BaseException) -> bool:
     )
 
 
+def observe_sandbox_oom(oom: NgFailureEvent) -> SandboxObservation:
+    """Record the provider's confirmation that an OOM kill took an agent's whole sandbox, and return its observation.
+
+    ``oom`` is that confirmation, such as a session's ``execution_oom``. It is recorded as an observed failure of the
+    request being served. The reply's failure header then carries it and does not select it as the reply's own failure.
+    The returned observation has the role ``agent`` and the outcome ``oom``, and its ``failure_id`` names the recorded
+    failure. Its provider and sandbox ID come from the failure's sandbox details. Its stage is the failure's, or
+    ``agent`` when the failure names none.
+    """
+    observe_failure(oom)
+    details = oom.details if isinstance(oom.details, SandboxFailureDetails) else None
+    return SandboxObservation(
+        role="agent",
+        provider=details.provider if details else None,
+        sandbox_id=details.sandbox_id if details else None,
+        outcome="oom",
+        stage=oom.stage or "agent",
+        failure_id=oom.event_id,
+    )
+
+
 def _reuse_or_start[T](
     task: asyncio.Task[T] | None, factory: Callable[[], Coroutine[object, object, T]]
 ) -> asyncio.Task[T]:
@@ -93,6 +124,8 @@ class SandboxCommand:
     """Harness argv, run under the bash process supervisor."""
 
     argv: list[str]
+    # Linux Python interpreter used to adopt and reap even descendants in their own process groups.
+    subreaper_python: str | None = None
 
 
 def shell_assignments(values: Mapping[str, str | Sequence[str] | Mapping[str, str]]) -> str:
@@ -246,6 +279,8 @@ class SandboxSession[Artifacts]:
     workdir: str | None
     harness: str
     owns_sandbox: bool = False
+    model_sidecar: ModelSidecar | None = field(default=None, init=False)
+    model_sidecar_error: BaseException | None = field(default=None, init=False)
     pausable: bool = False
     pause_mode: PauseMode = "stop"
     launch_started: bool = field(default=False, init=False)
@@ -269,9 +304,12 @@ class SandboxSession[Artifacts]:
     _expire_requested: bool = field(default=False, init=False)
     # The caller's reason for the expiry ``expire`` requested, if it gave one.
     expire_reason: str | None = field(default=None, init=False)
-    # An expiry whose marker write failed, possibly after the marker reached the sandbox, and its reason.
+    # Whether that expiry ends a run whose task has ended, which then answers as completed rather than as a timeout.
+    expire_completed: bool = field(default=False, init=False)
+    # An expiry whose marker write failed, possibly after the marker reached the sandbox, its reason and kind.
     _unconfirmed_expiry: bool = field(default=False, init=False)
     _unconfirmed_expire_reason: str | None = field(default=None, init=False)
+    _unconfirmed_expire_completed: bool = field(default=False, init=False)
     _expire_write: asyncio.Task[None] | None = field(default=None, init=False)
     # Sequence numbers of the latest pause and continue requested of the current launch's supervisor,
     # and of the latest continue it confirmed.
@@ -431,6 +469,9 @@ class SandboxSession[Artifacts]:
         Callers that merely stop waiting (such as disconnected HTTP requests)
         must shield their shared activation task.
 
+        ``deadline`` is a ``time.monotonic()`` time, not an event loop time: past it, staging stops and the launch
+        does not start, and the harness runs for no longer than what is left of it or ``timeout``, whichever is less.
+
         ``pause_allowance_s`` extends the provider's execution deadline by the time the harness may
         spend paused for checkpoints, which the supervisor does not count against ``timeout``. A
         longer pause than the allowance fails the execution, so pause only within it, or stop instead.
@@ -444,7 +485,7 @@ class SandboxSession[Artifacts]:
         self._stage_task = asyncio.create_task(self._stage(stage_activation))
 
         async def launch() -> asyncio.Task[SandboxExecResult]:
-            async with asyncio.timeout_at(deadline):
+            async with monotonic_timeout(deadline):
                 command = await asyncio.shield(self._stage_task)
             if self._expire_requested:
                 await self._request_expiry(timeout=close_timeout)
@@ -460,6 +501,7 @@ class SandboxSession[Artifacts]:
             command_line = supervised_launch_command(
                 session_dir=self.session_dir,
                 command=command.argv,
+                subreaper_python=command.subreaper_python,
                 timeout=remaining,
                 cleanup_timeout=cleanup_timeout,
                 pausable=self.pausable,
@@ -467,6 +509,8 @@ class SandboxSession[Artifacts]:
                 max_pause=pause_allowance_s or None,
                 pause_mode=self.pause_mode,
             )
+            if self.model_sidecar is not None:
+                self.model_sidecar.check_running()
             self.launch_started = True
             return asyncio.create_task(self._exec_launch(command_line, provider_timeout=provider_timeout))
 
@@ -484,6 +528,7 @@ class SandboxSession[Artifacts]:
             return await self.sandbox.exec(command_line, cwd=self.workdir, timeout_s=provider_timeout)
         except Exception as error:
             # A provider-confirmed OOM kill took the whole sandbox: nothing is left there to ask or to wait for.
+            # The start check raises a kill that the provider confirms only then, in place of the lost connection.
             if _provider_oom_killed(error) or not await self._supervisor_started():
                 raise
             LOG.warning("%s launch connection lost (%s); waiting for its cleanup receipt", self.harness, error)
@@ -507,6 +552,7 @@ class SandboxSession[Artifacts]:
         """Whether the launch command claimed the launch; False when the sandbox cannot say after repeated asks.
 
         The claim is a symbolic link whose target names who took it and is no file, so the link itself is read.
+        A provider-confirmed OOM kill of the whole sandbox ends the asks and is raised: it answers for the launch.
         """
         claim = quote(f"{self.session_dir}/{LAUNCH_CLAIM_FILE}")
         pid = quote(f"{self.session_dir}/{SUPERVISOR_PID_FILE}")
@@ -519,10 +565,13 @@ class SandboxSession[Artifacts]:
                 what="supervisor start probe",
                 cwd=control_cwd(session_dir=self.session_dir, workdir=self.workdir),
                 timeout_s=30,
+                give_up=_provider_oom_killed,
             )
             return probe.return_code == 0 and not probe.error_type
-        except Exception:
-            # Whatever goes wrong here, the error that lost the launch's connection is the one to report.
+        except Exception as error:
+            if _provider_oom_killed(error):
+                raise
+            # Whatever else goes wrong here, the error that lost the launch's connection is the one to report.
             LOG.warning("%s could not check whether its supervisor started", self.harness, exc_info=True)
             return False
 
@@ -667,6 +716,21 @@ class SandboxSession[Artifacts]:
         """Wait for the launch ``launch`` starts, then finish it: stop, collect, release; artifacts survive errors."""
         try:
             self._exec_task = await launch()
+            if self.model_sidecar is not None:
+                try:
+                    await self.model_sidecar.wait_for_activation(self._exec_task)
+                except NgFailureEvent as error:
+                    # The provider confirms an OOM only for the sandbox's main container, to any exec on that
+                    # sandbox, so the sidecar listener can hear of the harness's OOM first. Any other sidecar
+                    # failure says nothing about the task container's OOM state.
+                    sandbox_id = getattr(error.details, "sandbox_id", None)
+                    if (
+                        _provider_oom_killed(error)
+                        and sandbox_id is not None
+                        and sandbox_id == self.sandbox.sandbox_id
+                    ):
+                        self.execution_oom = error
+                    raise
             try:
                 result = await asyncio.shield(self._exec_task)
             except NgFailureEvent as error:
@@ -721,6 +785,7 @@ class SandboxSession[Artifacts]:
             # An expiry applies to the activation it was requested for; one requested before the first launch stays.
             self._expire_requested = False
             self.expire_reason = None
+            self.expire_completed = False
             self._unconfirmed_expiry = False
             self._expire_write = None
         if self._session_root is None:
@@ -864,10 +929,11 @@ class SandboxSession[Artifacts]:
             self._continued_seq = self._continue_seq
         return result
 
-    async def expire(self, *, timeout: float, reason: str | None = None) -> bool:
+    async def expire(self, *, timeout: float, reason: str | None = None, completed: bool = False) -> bool:
         """End the harness as at its time limit, so its receipt records ``timed_out``.
 
-        Unlike ``stop_harness`` (a cancellation), the activation is then graded like a timeout.
+        Unlike ``stop_harness`` (a cancellation), the activation is then graded like a timeout, or with ``completed``,
+        for a run whose task has ended, as a completed run (``SimpleResponsesAPIAgent.report_rollout_stop``).
         A request made before launch ends the harness as it would launch. Returns False when the
         activation already finished, the session is closing, or expiry was already requested.
 
@@ -886,23 +952,28 @@ class SandboxSession[Artifacts]:
             )
         self._expire_requested = True
         self.expire_reason = reason
+        self.expire_completed = completed
         if self.launch_started:
             # A task, so that finalization can wait for a write still in flight before it checks the marker.
-            self._expire_write = asyncio.create_task(self._write_expiry(timeout=timeout, reason=reason))
+            self._expire_write = asyncio.create_task(
+                self._write_expiry(timeout=timeout, reason=reason, completed=completed)
+            )
             # Shielded, so a caller that stops waiting (a disconnected stop request) cannot cancel the write before
             # it starts and leave the stop requested but never delivered. The write is bounded by ``timeout`` and,
             # if it fails, makes the stop retryable again.
             await asyncio.shield(self._expire_write)
         return True
 
-    async def _write_expiry(self, *, timeout: float, reason: str | None) -> None:
+    async def _write_expiry(self, *, timeout: float, reason: str | None, completed: bool) -> None:
         try:
             await self._request_expiry(timeout=timeout)
         except BaseException:
             self._expire_requested = False
             self.expire_reason = None
+            self.expire_completed = False
             # The marker may have landed before the write failed; finalization keeps the stop only if it did.
             self._unconfirmed_expiry, self._unconfirmed_expire_reason = True, reason
+            self._unconfirmed_expire_completed = completed
             raise
 
     async def _request_expiry(self, *, timeout: float) -> None:
@@ -953,7 +1024,11 @@ class SandboxSession[Artifacts]:
         except TimeoutError as error:
             raise RuntimeError(f"{self.harness} launch outcome is unknown; termination deadline exceeded") from error
         except NgFailureEvent as error:
-            if is_harness_termination_failure(error):
+            if _provider_oom_killed(error) and self.execution_oom is None:
+                # The launch can return when the sandbox dies, so the stop may be the first exec the provider
+                # answers with the OOM confirmation. The harness was running then, so it is the execution's OOM.
+                self.execution_oom = error
+            elif is_harness_termination_failure(error):
                 self.termination_error = error
             raise
 
@@ -1031,13 +1106,14 @@ class SandboxSession[Artifacts]:
                 )
         except Exception:
             if self._expire_write is not None and not self._expire_write.done():
-                self._expire_requested, self.expire_reason = False, None
+                self._expire_requested, self.expire_reason, self.expire_completed = False, None, False
             LOG.warning(
                 "Could not confirm the %s expiry marker; the stop stays unattributed", self.harness, exc_info=True
             )
             return
         if probe.return_code == 0 and not probe.error_type and probe.stdout.strip() == "present":
             self._expire_requested, self.expire_reason = True, self._unconfirmed_expire_reason
+            self.expire_completed = self._unconfirmed_expire_completed
 
     async def _release_exec(self, *, timeout: float) -> None:
         if (
@@ -1047,6 +1123,27 @@ class SandboxSession[Artifacts]:
             or self.execution_oom is not None
         ) and self._exec_task is not None:
             await self._cancel_and_wait(self._exec_task, timeout=timeout)
+
+    def hold_model_sidecar(self, sidecar: ModelSidecar) -> None:
+        """Hold ``sidecar`` from before its process starts, so that close also reports the stop of a failed start."""
+        self.model_sidecar = sidecar
+
+    @property
+    def model_sidecar_stopped(self) -> bool:
+        """Whether the sidecar shut down cleanly or its process was seen to exit after an unclean shutdown."""
+        return self.model_sidecar_error is None or (self.model_sidecar is not None and self.model_sidecar.stopped)
+
+    def model_sidecar_gap(self) -> ObservationGap | None:
+        """The sidecar's shutdown error with its exception type, or None. The run's outcome stays as it was settled.
+
+        An exited sidecar keeps the error as a diagnosis. A sidecar whose exit was not seen is an observation gap and
+        leaves ``cleanup_confirmed``, which reports harness termination, as it was.
+        """
+        error = self.model_sidecar_error
+        if error is None:
+            return None
+        code = "model_sidecar_shutdown_unclean" if self.model_sidecar_stopped else "model_sidecar_shutdown_failed"
+        return ObservationGap(code=code, detail=f"{type(error).__name__}: {error}")
 
     async def close(self, *, timeout: float) -> None:
         """Join finalization before release; concurrent/retried closes never duplicate capture."""
@@ -1071,6 +1168,18 @@ class SandboxSession[Artifacts]:
                 )
             if not self._capture_attempted:
                 self.capture_error = error
+        if self.model_sidecar is not None:
+            try:
+                # Bounded like the other close phases, or by the sidecar's own shutdown settings when they allow
+                # longer: its stop and capture export would otherwise be cut off. A stop that takes longer is
+                # reported below, not waited for.
+                async with asyncio.timeout(max(timeout, self.model_sidecar.shutdown_budget_s)):
+                    await self.model_sidecar.shutdown()
+            except Exception as error:
+                # The close response reports it as an observation gap, so a dead sidecar or a lost capture is not
+                # only a log line. The owner's teardown removes the sidecar, and a borrowed client is released below.
+                self.model_sidecar_error = error
+                LOG.exception("%s model sidecar shutdown could not be confirmed", self.harness)
         if self.owns_sandbox:
             if not self.sandbox_stopped:
                 try:
