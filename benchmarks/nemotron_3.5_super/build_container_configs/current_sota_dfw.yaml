@@ -46,12 +46,10 @@ warmup:
 
 run:
   env:
-    NUM_PREFILL_NODES: 1
-    NUM_DECODE_NODES: 1
-
-    SBATCH_TIMELIMIT: "04:00:00"
+    NUM_PREFILL_NODES: 2
+    NUM_DECODE_NODES: 2
   args: |
     --config responses_api_models/vllm_model/configs/vllm_model.yaml \
     --config benchmarks/swebench/verified/opencode.yaml \
     ++swebench_verified_opencode_agent.responses_api_agents.opencode_agent.timeout=2700 \
-    ++num_samples_in_parallel=1024
+    ++num_samples_in_parallel=null
