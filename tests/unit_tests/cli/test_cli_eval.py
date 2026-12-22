@@ -382,6 +382,7 @@ class TestTaskRunSandboxBlock:
         # the roots and shadow any developer env.yaml with this test's own in cwd.
         monkeypatch.delenv(NEMO_GYM_EXTRA_ROOTS_ENV_VAR_NAME, raising=False)
         monkeypatch.delenv(NEMO_GYM_CONFIG_DICT_ENV_VAR_NAME, raising=False)
+        monkeypatch.delenv(nemo_gym.config.global_config.NEMO_GYM_CONFIG_DICT_FILE_ENV_VAR_NAME, raising=False)
         monkeypatch.chdir(tmp_path)
         monkeypatch.setattr(nemo_gym.config.global_config, "gethostbyname", lambda _: "192.0.2.20")
         dispatched: list[tuple] = []
