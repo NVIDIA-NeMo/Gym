@@ -30,7 +30,15 @@ gdpval_nooa_agent:
       resources_server:
         type: resources_servers
         name: gdpval_resources_server
+      agent_kwargs:
+        # Stated, so that a run does not depend on a default: a snapshot of the live context blocks is
+        # appended to the history every five turns.
+        render_config:
+          live_context: {kind: append, every_n_turns: 5}
       execution_mode: sandboxed
+      # Keep BenchAgent's session databases with the rollout's artifacts (<artifacts_dir>/<rollout_id>/sessions/),
+      # so a session can be inspected after the run. Without it no session records are kept.
+      artifact_sessions: true
 
 gdpval_environment_server:
   environment_servers:

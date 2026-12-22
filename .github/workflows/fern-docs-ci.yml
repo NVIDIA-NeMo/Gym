@@ -19,9 +19,8 @@
 name: Fern docs (check)
 
 # Triggers on push to mirrored PR branches (`pull-request/<n>`) created by
-# the FW-CI mirror bot. This runs in the trusted base-repo context, so
-# DOCS_FERN_TOKEN is available even for fork PRs — same pattern as
-# build-docs.yml.
+# the FW-CI mirror bot. `fern check` needs no Fern token; without one it skips
+# only the missing-redirects comparison with the published site, with a warning.
 on:
   push:
     branches:
@@ -56,6 +55,4 @@ jobs:
 
       - name: Validate Fern configuration
         working-directory: ./fern
-        env:
-          FERN_TOKEN: ${{ secrets.DOCS_FERN_TOKEN }}
         run: npm run check

@@ -71,6 +71,7 @@ from nemo_gym.agents import (
     check_restored,
     check_sandbox_access_env,
     exec_idempotent,
+    harness_kill_evidence,
     is_harness_termination_failure,
     observe_sandbox_oom,
     resolve_agent_timeout,
@@ -1419,6 +1420,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                         clock_domain=f"opencode-wall:{uuid4().hex}",
                         agent_instance=f"opencode-agent:{uuid4().hex}",
                         observation_schema_version="2.0",
+                        ended_at_time_limit=timed_out,
                     )
                 except Exception:
                     LOG.exception("failed to read OpenCode session artifact")
@@ -3929,6 +3931,26 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             error, mcp_failed = mcp_unconfirmed, True
         if context_limit:
             outcome = OpenCodeRunOutcome(status="incomplete")
+        # Nobody stopped the harness, yet a harness process died (a tool command's signal, the OOM killer or a crash).
+        # Blame the agent only on positive evidence: stop signals that its tools sent the supervisor.
+        if failure is None and error:
+            harness_kill = harness_kill_evidence(
+                harness="OpenCode",
+                cleanup=result,
+                cleanup_receipt_missing=state.session.cleanup_receipt_missing,
+                launch_return_code=state.session.launch_return_code,
+            )
+            if harness_kill:
+                label = "agent_killed_harness" if (result or {}).get("foreign_signals") else "harness_killed"
+                error = f"{label}: {harness_kill}; {error}"
+                observations.gaps.append(ObservationGap(code=label, detail=harness_kill))
+        if foreign_signals := (result or {}).get("foreign_signals"):
+            observations.gaps.append(
+                ObservationGap(
+                    code="harness_signals_ignored",
+                    detail=f"stop signals from inside the sandbox, ignored: supervisor {foreign_signals}",
+                )
+            )
         graded_error = None
         # A failure OpenCode reported from the model endpoint is classified below, not graded here.
         if (

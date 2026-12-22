@@ -40,7 +40,15 @@ swebench_pro_nooa_agent:
         name: swebench_pro_nooa_resources_server
       # NOOA's runtime is built on the controller and copied into the task sandbox at seed; installing it
       # there performs no downloads.
+      agent_kwargs:
+        # Stated, so that a run does not depend on a default: a snapshot of the live context blocks is
+        # appended to the history every five turns.
+        render_config:
+          live_context: {kind: append, every_n_turns: 5}
       execution_mode: sandboxed
+      # Keep BenchAgent's session databases with the rollout's artifacts (<artifacts_dir>/<rollout_id>/sessions/),
+      # so a session can be inspected after the run. Without it no session records are kept.
+      artifact_sessions: true
       max_policy_calls: null
 
 swebench_pro_nooa:
