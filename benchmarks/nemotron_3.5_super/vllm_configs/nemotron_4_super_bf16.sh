@@ -32,7 +32,7 @@ export VLLM_MAMBA_EVICT_ON_DIRECT_DESCENDANT=1
 GYM_MODEL_PARAMS=(
     ++policy_model.responses_api_models.vllm_model.sampling_overrides.temperature=1.0
     ++policy_model.responses_api_models.vllm_model.sampling_overrides.top_p=0.95
-    ++policy_model.responses_api_models.vllm_model.chat_template_kwargs.reasoning_effort=max
+    "++policy_model.responses_api_models.vllm_model.chat_template_kwargs.reasoning_effort=${REASONING_EFFORT:-max}"
 )
 
 # Keep checkpoint experts in BF16; KV cache remains FP8.
