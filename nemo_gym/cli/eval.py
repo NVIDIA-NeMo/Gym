@@ -67,16 +67,13 @@ from nemo_gym.config.global_config import (
     rollout_run_labels,
 )
 from nemo_gym.core.failure_kinds import MODEL_REQUEST_REJECTED
-from nemo_gym.data.tasks.harbor.build_options import _merged_cli_config
 from nemo_gym.data.tasks.harbor.build_plan import (
     BuildError,
 )
-from nemo_gym.data.tasks.harbor.entries import entry_target
 from nemo_gym.data.tasks.harbor.errors import HarborTaskError
 from nemo_gym.data.tasks.harbor.hub import (
     HubError,
     datasets_dir,
-    is_hub_ref,
 )
 from nemo_gym.data.tasks.harbor.manifest import (
     ManifestError,
@@ -85,7 +82,6 @@ from nemo_gym.data.tasks.harbor.materialize import (
     write_rows,
 )
 from nemo_gym.data.tasks.harbor.prepare import (
-    ENVIRONMENT_SERVER_CONFIG,
     HARBOR_TARGET_KEY,
     ORACLE_AGENT,
     AgentSelection,
@@ -1516,39 +1512,6 @@ def _patterns(args: argparse.Namespace, name: str) -> list[str]:
     return [part.strip() for part in raw.split(",") if part.strip()]
 
 
-def require_sandbox_block(
-    overrides: list[str], sandbox: str | None, *, target: str, agent_config: Path | None = None
-) -> None:
-    """Refuse a task-folder run whose configuration names no sandbox provider, before any server starts.
-
-    Task containers have no default provider: the ``sandbox:`` block comes from ``--sandbox <provider>``, from the
-    configuration the command names, or from the harness config ``agent_config`` (and what it includes), which the
-    run config loads below the command line with the Harbor environment server's config. The run config points the server's ``sandbox_provider`` at that block.
-    Without a block naming one provider, the environment server would stop at startup with an error about the merged
-    config that does not name the flag. ``_inherit_from`` and ``_copy`` are applied first, as the server's config
-    parse applies them; values are never resolved, so provider credentials are not needed. A ``target`` that is a
-    local path that does not exist is left to preparation, so the user learns about the wrong path first.
-
-    Raises:
-        ValueError: naming ``--sandbox`` when no ``sandbox:`` block names one provider.
-    """
-    if not is_hub_ref(target) and entry_target(target) is None and not Path(target).expanduser().exists():
-        return
-    files = [resolve_sandbox_config(sandbox)] if sandbox is not None else []
-    config = _merged_cli_config(overrides, files)
-    parser = GlobalConfigDictParser()
-    run_layers = ([str(agent_config)] if agent_config is not None else []) + [ENVIRONMENT_SERVER_CONFIG]
-    _, run_configs = parser.load_extra_config_paths(run_layers)
-    config = OmegaConf.merge(*run_configs, config)
-    parser.apply_inheritance(config)
-    if block_provider_name(config_source(config), SANDBOX_BLOCK_KEY) is None:
-        raise ValueError(
-            f"No sandbox provider for the task containers (the configuration has no `{SANDBOX_BLOCK_KEY}:` block "
-            "naming one provider). Pass --sandbox docker to run them on this machine's Docker, or name another "
-            "provider, e.g. --sandbox opensandbox."
-        )
-
-
 @exit_cleanly_on_config_error
 def run_target(args: argparse.Namespace, overrides: list[str], *, benchmark: HarborBenchmark | None = None) -> None:
     """Entry point for ``gym eval run <target> ...``, and for ``gym eval run --benchmark`` when the benchmark's
@@ -1571,13 +1534,6 @@ def run_target(args: argparse.Namespace, overrides: list[str], *, benchmark: Har
             agent = resolve_agent(agent_name)
         if sandbox is not None:
             resolve_sandbox_config(sandbox)
-        # A benchmark's run loads its config too, so its preparation overrides hold everything the server reads.
-        require_sandbox_block(
-            preparation_overrides if preparation_overrides is not None else overrides,
-            sandbox,
-            target=args.target,
-            agent_config=agent.config_path,
-        )
         harness_output_limit(overrides, agent)
     except (ValueError, OSError, yaml.YAMLError, ConfigError) as exc:
         args._parser.error(str(exc))
@@ -1600,6 +1556,7 @@ def run_target(args: argparse.Namespace, overrides: list[str], *, benchmark: Har
         args._parser.error(str(exc))
     tokens = _merge_config_paths(tokens)
     collection = _resolved_collection(tokens, prepared)
+    _require_sandbox_block(args)
     helper = RolloutCollectionHelper()
     expected: list[dict[str, Any]] | None = None
     before_dispatch = None
@@ -1922,6 +1879,34 @@ def _resolved_collection(tokens: list[str], prepared: PreparedTaskset) -> "Rollo
     return RolloutCollectionConfig.model_validate({**resolved, "input_jsonl_fpath": str(prepared.rows_path)})
 
 
+def _require_sandbox_block(args: argparse.Namespace) -> None:
+    """Refuse a task-folder run whose run configuration does not name exactly one sandbox provider, before any
+    server starts.
+
+    Task containers have no default provider. Reads the configuration :func:`_resolved_collection` just parsed for
+    dispatch, so the ``sandbox:`` block is judged exactly as the server will see it: from ``--sandbox``, the run's
+    config files and what they include, ``env.yaml`` and the command line, with ``_inherit_from`` and ``_copy``
+    applied. Only the block's keys are read. Without this, the environment server would stop at startup with an
+    error about the merged config that names neither the flag nor the conflicting providers.
+    """
+    from nemo_gym.config.global_config import get_global_config_dict
+    from nemo_gym.sandbox.config import SANDBOX_BLOCK_RESERVED_KEYS
+
+    keys = config_source(get_global_config_dict()).block_keys(SANDBOX_BLOCK_KEY) or []
+    providers = sorted(str(key) for key in keys if key not in SANDBOX_BLOCK_RESERVED_KEYS)
+    if not providers:
+        args._parser.error(
+            f"No sandbox provider for the task containers (the run configuration has no `{SANDBOX_BLOCK_KEY}:` "
+            "block naming one provider). Pass --sandbox docker to run them on this machine's Docker, or name "
+            "another provider, e.g. --sandbox opensandbox."
+        )
+    if len(providers) > 1:
+        args._parser.error(
+            f"The run configuration's `{SANDBOX_BLOCK_KEY}:` block names more than one provider "
+            f"({', '.join(providers)}), from --sandbox and the configuration it loads; keep one."
+        )
+
+
 def _requested_output(tokens: list[str], default: Path) -> Path:
     """The rollouts path ``tokens`` ask for (``--output``, ``+output_jsonl_fpath=`` or a ``--config`` overlay), or
     ``default`` when they name none.
@@ -2005,7 +1990,6 @@ def validate_target(
         if sandbox is not None:
             resolve_sandbox_config(sandbox)
         preparation = preparation_overrides if preparation_overrides is not None else overrides
-        require_sandbox_block(preparation, sandbox, target=args.target, agent_config=agent.config_path)
         # `+harbor_output_root` (a submitted run's job directory) moves both, as it does for a model's run.
         output_root = output_root_from_overrides(preparation)
         prepared = prepare_target(
@@ -2054,6 +2038,7 @@ def validate_target(
         tokens = _merge_config_paths(tokens)
         # Resolve through the same parser and cache used by dispatch, including file overlays.
         collection = _resolved_collection(tokens, prepared)
+        _require_sandbox_block(args)
         expected = RolloutCollectionHelper()._preprocess_rows_from_config(collection)
         rollouts = Path(collection.output_jsonl_fpath)
         before_dispatch = None
