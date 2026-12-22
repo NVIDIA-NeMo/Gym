@@ -90,6 +90,8 @@ If an existing scorer exports `VERIFIER_FIXTURE`, use `--reuse-verifier NAME --r
 
 Replace the scaffold's sample logic. The synchronous `prepare()` function must write the dataset declared in the config and return its output path. Pin the source, document transformations, and include representative rows that exercise both successful and failed verification.
 
+Give every prepared row its own task ID in `task_id` (or `problem_id` or `instance_id`), one that does not depend on row order: copy the source's own ID when it has one, as BIRD's `prepare.py` copies `question_id`; otherwise use the row's position in the pinned source. A run falls back to row position, but `gym eval plan` and `plan_benchmark` refuse rows without an ID, and `gym env validate` warns about them. If the Resources Server has a `task_data.py`, declare `task_id` there as an optional string (`task_id: str | None = None`): task-data validation reports an undeclared key, and its `error` mode fails collation.
+
 ```bash
 gym eval prepare --benchmark my_benchmark
 ```

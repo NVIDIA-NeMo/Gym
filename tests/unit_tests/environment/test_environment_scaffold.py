@@ -164,7 +164,11 @@ def test_generated_benchmark_prepare_writes_domain_rows(tmp_path: Path) -> None:
     output = tmp_path / "prepared.jsonl"
 
     assert prepare(asset / "data/source.jsonl", output) == output
-    assert output.read_text(encoding="utf-8") == '{"question": "What is 6 x 7?", "expected_answer": "42"}\n'
+    prepared = output.read_text(encoding="utf-8")
+    assert prepared == '{"task_id": "0", "question": "What is 6 x 7?", "expected_answer": "42"}\n'
+    # The committed example is what prepare writes, so a new benchmark validates without a task-id warning.
+    assert (asset / "data/example.jsonl").read_text(encoding="utf-8") == prepared
+    assert validate_environment(asset / "manifest.yaml").warnings == ()
 
 
 async def test_generated_scorer_fixture_runs_in_process(tmp_path: Path) -> None:
