@@ -1553,5 +1553,7 @@ class TestRefusedProviderConnection:
             response = await client.post("/v1/responses", json={"input": "hello"})
 
         assert response.status_code == 500
-        assert "ClientConnectorError" in response.text
+        assert response.json().startswith("Cannot connect to model endpoint ")
+        assert "(connection refused)" in response.json()
+        assert "policy_base_url" in response.json()
         assert len(attempts) == 3
