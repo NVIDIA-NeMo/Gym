@@ -416,6 +416,78 @@ class TestFailureReportsThroughCollection:
         assert outcome.failure.http_status == http_status
 
 
+class TestEpisodeReplyFailureReports:
+    """An environment server's episode reply carries its failure report in its body, beside the failure it names."""
+
+    @pytest.mark.parametrize(
+        "body_report, attribution, http_status",
+        [
+            # The body selects a model server's 503: the evaluation's failure, though the kind alone is the model's.
+            (
+                failure_report_for(
+                    NgFailureEvent(
+                        boundary="model", failure_kind="model_request_error", failure_reason="503", http_status=503
+                    )
+                ).model_dump(mode="json"),
+                FailureClass.EVALUATION,
+                503,
+            ),
+            (None, FailureClass.MODEL, None),
+        ],
+    )
+    async def test_a_failed_episode_is_classified_from_the_report_in_its_body(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        body_report: dict | None,
+        attribution: FailureClass,
+        http_status: int | None,
+    ) -> None:
+        # The header carries only an observation the reply did not select.
+        observation = _forwarded_report(kind="transport_peer_drop", selected=False)
+
+        async def reply(*_args, **kwargs) -> _ReplyWithHeaders:
+            body = kwargs["json"]
+            failure = {"failure_kind": "model_request_error", "failure_reason": "refused", "stage": "agent"}
+            envelope = {"episode_id": body["episode_id"], "task_id": body["task"]["task_id"], "failure": failure}
+            if body_report is not None:
+                envelope["failure_report"] = body_report
+            return _ReplyWithHeaders(envelope, observation)
+
+        client = install_fake_server_client(monkeypatch, AsyncMock(side_effect=reply))
+        client.global_config_dict = OmegaConf.create(
+            {
+                "resources": {"resources_servers": {"impl": {"allowed_agents": ["impl"]}}},
+                "agent": {
+                    "responses_api_agents": {
+                        "impl": {"resources_server": {"type": "resources_servers", "name": "resources"}}
+                    }
+                },
+                "environment": {
+                    "environment_servers": {
+                        "single_agent": {
+                            "agent_server": {"type": "responses_api_agents", "name": "agent"},
+                            "resources_server": {"type": "resources_servers", "name": "resources"},
+                        }
+                    }
+                },
+                "environment_server_routes": {"bench": "environment"},
+            }
+        )
+        task = {
+            "task_id": {"taskset": "bench", "task_id": "a"},
+            "task_input": {"responses_create_params": {"input": []}, "task_data": {}},
+        }
+        runner = TaskRunner([task], registry_server=HEAD)
+
+        outcome = await runner.run_task("a")
+
+        assert outcome.reward is None
+        assert outcome.failure is not None
+        assert outcome.failure.kind == "model_request_error"
+        assert outcome.failure.attribution == attribution
+        assert outcome.failure.http_status == http_status
+
+
 class TestFailedRuns:
     async def test_a_failed_run_comes_back_as_an_outcome(self, monkeypatch: pytest.MonkeyPatch) -> None:
         record = _record(kind="model_request_error", stage="agent", terminal=True)

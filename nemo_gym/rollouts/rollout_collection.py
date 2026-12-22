@@ -6786,10 +6786,11 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
         With a caller-owned ``looping_assessor``, the returned row carries ``is_looping``. This keeps the
         assessment of a saved response available even when the result is a judge failure record.
 
-        ``include_failure_report`` merges the failure report collection kept for the rollout into the returned row as
-        ``_ng_failure_events`` and ``_ng_failure_id``, the fields ``ng_collect_rollouts`` saves it in: the report the
-        `/run` reply forwarded in its ``X-NG-Failure-Report`` header, or collection's own for a failed dispatch. The
-        caller reads the failure the reply selected, for a completed result or a ``RolloutFailureRecord`` alike.
+        ``include_failure_report`` merges the failure reports collection kept for the rollout into the returned row as
+        ``_ng_failure_events`` and ``_ng_failure_id``, the fields ``ng_collect_rollouts`` saves them in: the report an
+        episode reply's body carries with its failure, then the one the `/run` reply forwarded in its
+        ``X-NG-Failure-Report`` header (or collection's own for a failed dispatch). The caller reads the failure the
+        reply selected, for a completed result or a ``RolloutFailureRecord`` alike.
 
         On early stopping, await the iterator's ``aclose()`` to cancel and join unfinished
         client tasks, or ``aclose_and_drain()`` to also retrieve settled, unconsumed outcomes.
@@ -6805,8 +6806,10 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
         async def enrich(completed: _CompletedRollout) -> None:
             if looping_assessor is not None:
                 completed.row["is_looping"] = completed.is_looping
-            if include_failure_report and completed.failure_report is not None:
-                FailureReportRow.merged_into(completed.row, completed.failure_report)
+            if include_failure_report:
+                # As the writer saves a failure: the reply body's report (kept in the diagnostics), then the header's.
+                reports = [FailureReportRow.report(completed.diagnostics or {}), completed.failure_report]
+                FailureReportRow.merged_into(completed.row, *(report for report in reports if report is not None))
 
         return _RowResultIterator(
             self._run_examples_with_metadata(
