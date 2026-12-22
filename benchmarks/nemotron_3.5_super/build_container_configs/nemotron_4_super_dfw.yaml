@@ -55,6 +55,8 @@ shared_run_warmup_env_vars:
   VLLM_CONFIG: benchmarks/nemotron_3.5_super/vllm_configs/nemotron_4_super_dfw.sh
   # Request-level chat-template setting; override run.env.REASONING_EFFORT for evaluation.
   REASONING_EFFORT: max
+  # Opt in to preserving a supplied VLLM_SDSA_CONFIG in the serving script.
+  SET_VLLM_SDSA_CONFIG: false
   VLLM_MODE: pd
   VLLM_PD_DEPLOYMENT_MODE: independent
   VLLM_ENGINES_PER_NODE: 1

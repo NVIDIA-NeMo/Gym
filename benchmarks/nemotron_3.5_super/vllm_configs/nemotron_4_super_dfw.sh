@@ -8,8 +8,12 @@ NUM_SPECULATIVE_TOKENS="${NUM_SPECULATIVE_TOKENS:-7}"
 # Four local ranks per decode node: 8 spans two nodes; 16 spans four nodes.
 VLLM_DECODE_DP_SIZE="${VLLM_DECODE_DP_SIZE:-8}"
 
-# Use the checkpoint's sparse-attention settings and built-in Rust parsers.
-unset RAY_ADDRESS VLLM_SDSA_CONFIG VLLM_AGGREGATED_ARGS
+# Preserve an attention override only with an explicit opt-in.
+unset RAY_ADDRESS VLLM_AGGREGATED_ARGS
+case "${SET_VLLM_SDSA_CONFIG:-false}" in
+    1|true|True|TRUE) ;;
+    *) unset VLLM_SDSA_CONFIG ;;
+esac
 export VLLM_USE_RUST_FRONTEND=1
 export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
 export VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES=4294967296
