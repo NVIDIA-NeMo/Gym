@@ -116,13 +116,14 @@ directly at that endpoint instead.
 
 Keep the model's sampling, tool parser, and context limit configured for your deployment.
 Each task sets its own budgets (turns, tool calls, output tokens and context limit), and its prompt states
-them; the agent has no budget settings of its own. A task's session is refused if the endpoint's
-`/v1/models` reports a smaller context than the task states, so serve at least the largest context limit
-in your task set. To use a smaller limit, build the task set with it (see [Collecting rollouts](#collecting-rollouts)).
+them; the agent has no budget settings of its own. The agent does not ask the endpoint for its context
+limit, so serve at least the largest context limit in your task set: a task whose context the endpoint
+cannot hold ends early on the endpoint's context refusal. To use a smaller limit, build the task set with it
+(see [Collecting rollouts](#collecting-rollouts)).
 Match `++num_samples_in_parallel` (or `gym eval run --concurrency`)
 to how many rollout histories your replicas can keep cached.
 
-The patched router accepts the agent's `reasoning_effort` values `low`, `medium`, `high` and
+The patched router accepts the agent's `reasoning_effort` values `low`, `medium`, `high`, `xhigh` and
 `max`.
 
 ### Hosted model endpoint
@@ -144,7 +145,7 @@ representation), so it would have to be set per-environment rather than on the a
 ## Collecting rollouts
 
 To evaluate a model on the ChEMBL-1000 test set, follow
-[`benchmarks/synclaw_chembl_1k`](../../benchmarks/synclaw_chembl_1k/README.md).
+[Litmus-Bench Tier 7](../../benchmarks/litmus-bench/README.md#tier-7-retrosynthesis).
 
 Rollouts can be collected using the example dataset as follows:
 
@@ -164,7 +165,8 @@ Each input row provides:
   message naming the target
 - `question` and `system_prompt`: the task text the prompt is built from
 - `max_turns`, `max_tool_calls`, `max_model_len` and `max_tokens`: the task's budgets; `inf` lifts a limit and
-  leaves it out of the prompt (an unstated context is enforced at the endpoint's limit)
+  leaves it out of the prompt (an unstated context is left to the endpoint: each response's output cap is the
+  task's `max_tokens`, none if that is `inf` too, and the rollout ends when the endpoint refuses the context)
 - `available_tools`: tools exposed to the model for this task
 - `target_smiles`: the target molecule the submitted pathway is scored against
 - `agent_context`: the task fields the agent reads (`SynClawAgentContext` in
@@ -174,8 +176,8 @@ To use your own targets, generate a task set with `synclaw make-taskset` (see th
 main `README.md` in the [BioNeMo-SynClaw](https://github.com/NVIDIA-BioNeMo/SynClaw) repository); its
 `--budget-set` option sets the tasks' budgets. Then convert each task with
 `resources_servers.synclaw.dataset.dataset_row(task, agent_name="synclaw_agent")` in the Resources Server's
-environment, as `benchmarks/synclaw_chembl_1k/prepare.py` does. It gives a budget the task leaves unset
-BioNeMo-SynClaw's default, renders the prompt, and adds `agent_ref` and `agent_context`.
+environment. This fills unset budgets with BioNeMo-SynClaw defaults, renders the prompt, and adds
+`agent_ref` and `agent_context`.
 
 ## Sessions
 

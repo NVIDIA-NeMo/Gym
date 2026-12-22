@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # 05 - Split the sweep by manifest entry, then reward-profile each entry and the whole sweep.
 #
 # No GPU and no Slurm: the profiler is CPU-only. Safe on a partial sweep -- partial groups are

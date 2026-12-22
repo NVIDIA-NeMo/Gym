@@ -5,9 +5,10 @@
 
 from typing import Self
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from nemo_gym.core import BaseEpisodeRequest, BaseEpisodeResponse, EpisodeFailure, validate_failure_kind
+from nemo_gym.trajectory import AgentObservationBundle
 from resources_servers.nemo_user_sim.episode_contracts import (
     USERSIM_EPISODE_PROTOCOL,
     UserSimInvocation,
@@ -30,6 +31,8 @@ class UserSimEpisodeResult(BaseModel):
     verification: UserSimVerification
     usersim_result: UserSimSimulationResult
     invocations: list[UserSimInvocation]
+    # Gym's trajectory builder uses these session observations to link captured model calls to the assistant's turns.
+    ng_agent_observations: AgentObservationBundle | None = Field(default=None, exclude_if=lambda value: value is None)
     episode_interaction_protocol: str = USERSIM_EPISODE_PROTOCOL
 
     @field_validator("failure_kind")
@@ -45,6 +48,7 @@ class UserSimEpisodeResult(BaseModel):
         verification: UserSimVerification,
         usersim_result: UserSimSimulationResult,
         invocations: list[UserSimInvocation],
+        agent_observations: AgentObservationBundle | None = None,
     ) -> Self:
         """Project verifier scoring fields onto Gym's persisted episode-result contract."""
         return cls(
@@ -56,6 +60,7 @@ class UserSimEpisodeResult(BaseModel):
             verification=verification.model_copy(update={"usersim_result": None}),
             usersim_result=usersim_result,
             invocations=invocations,
+            ng_agent_observations=agent_observations,
         )
 
 

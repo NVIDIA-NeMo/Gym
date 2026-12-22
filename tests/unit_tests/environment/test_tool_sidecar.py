@@ -27,16 +27,21 @@ from fastapi.testclient import TestClient
 from omegaconf import OmegaConf
 from pydantic import ValidationError
 
-from nemo_gym.agents.utils import sandbox_python
 from nemo_gym.client.server_client import SESSION_ID_KEY, ServerClient
 from nemo_gym.config.config_types import BaseServerConfig
 from nemo_gym.core.episode_types import EpisodeId, TaskId
+from nemo_gym.core.run_token import RUN_TOKEN_ENV, RUN_TOKEN_HEADER
 from nemo_gym.environment import tool_sidecar, tool_sidecar_host
 from nemo_gym.environment.tool_sidecar import ToolSidecarResources, _SidecarShell
 from nemo_gym.environment.tool_sidecar_host import build_app
+from nemo_gym.sandbox import python_runtime
 from nemo_gym.sandbox.access import SandboxAccess
 from nemo_gym.sandbox.providers.base import SandboxExecResult
-from nemo_gym.server_runtime.attempt_sandbox import ResourcesPrepareSandboxRequest, SandboxGroupSpec
+from nemo_gym.server_runtime.attempt_sandbox import (
+    PREPARE_SANDBOX_PATH,
+    ResourcesPrepareSandboxRequest,
+    SandboxGroupSpec,
+)
 from nemo_gym.server_runtime.base_resources_server import (
     ResourcesSeedRejectedError,
     ResourcesSeedSessionRequest,
@@ -44,6 +49,7 @@ from nemo_gym.server_runtime.base_resources_server import (
 )
 from nemo_gym.server_runtime.tool_sidecar import (
     TOOL_HOST_READY_PATH,
+    TOOL_SIDECAR_IMPORT_STATE_PATH,
     TOOL_STATE_IMPORTED_HEADER,
     ToolSidecarImportStateRequest,
 )
@@ -307,6 +313,23 @@ async def test_a_server_whose_tools_run_in_process_declares_no_group_and_serves_
     }
 
 
+def test_the_state_import_needs_the_runs_token_when_the_run_requires_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the Environment Server copies a session's tool state back, so the import needs the run's token, as the
+    seed, prepare and verify routes do."""
+    token = "fake-run-token-for-tests"
+    monkeypatch.setenv(RUN_TOKEN_ENV, token)
+    server = _server(_config())
+    app = server.setup_webserver()
+
+    guarded = server.setup_run_token_check(app, OmegaConf.create({"require_run_token": True}))
+
+    assert {TOOL_SIDECAR_IMPORT_STATE_PATH, PREPARE_SANDBOX_PATH, "/verify", "/close_session"} <= set(guarded)
+    host = TestClient(app)
+    assert host.post(TOOL_SIDECAR_IMPORT_STATE_PATH, json={}).status_code == 401
+    # With the token the call reaches the route, which refuses the empty body.
+    assert host.post(TOOL_SIDECAR_IMPORT_STATE_PATH, json={}, headers={RUN_TOKEN_HEADER: token}).status_code == 422
+
+
 class _ServerThatPrepares(SimpleResourcesServer):
     """A server that declares a file of its own and prepares the group itself."""
 
@@ -479,8 +502,8 @@ def test_prepare_distinguishes_an_unavailable_pin_from_an_offline_cache_miss(
     monkeypatch.setattr(LedgerResourcesServer, "tool_host_runtime", ToolSidecarResources.tool_host_runtime)
     monkeypatch.setattr(tool_sidecar, "TOOL_HOST_REQUIREMENTS", ())
     monkeypatch.setattr(LedgerResourcesServer, "tool_sidecar_requirements", ("sidecar-test-package==999",))
-    monkeypatch.setattr(sandbox_python, "_cache_dir", lambda: tmp_path)
-    monkeypatch.setattr(sandbox_python, "_python_archive", AsyncMock(return_value=tmp_path / "python.tar.gz"))
+    monkeypatch.setattr(python_runtime, "_cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(python_runtime, "_python_archive", AsyncMock(return_value=tmp_path / "python.tar.gz"))
     monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "uv"))
     monkeypatch.setenv("UV_OFFLINE", str(offline).lower())
     monkeypatch.setenv("UV_NO_INDEX", str(not offline).lower())
@@ -608,6 +631,9 @@ def test_weather_tool_app_loads_with_only_the_declared_runtime_dependencies(tmp_
     # Import the checkout's sources without putting the developer environment's packages on sys.path.
     probe = (
         "import json, sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
+        "import importlib.metadata, meteorjson, orjson; "
+        "assert orjson is meteorjson; "
+        "assert 'orjson' not in {d.metadata['Name'].lower() for d in importlib.metadata.distributions()}; "
         "from nemo_gym.environment.tool_sidecar_host import build_app; "
         "app = build_app(json.loads(sys.argv[2]), Path.cwd()); "
         "assert '/get_weather' in {route.path for route in app.routes}"

@@ -75,13 +75,14 @@ def _task_of_row(
     """A row's identity and task input, whether the row is flat or already materialized.
 
     A flat row is materialized into ``taskset``, or ``default_taskset`` when the dataset declares none. A materialized
-    row keeps the identity and task input it carries; when the dataset declares a taskset, the row must name it, as
-    dataset collation requires.
+    row keeps the identity and task input it carries; when the dataset declares a taskset, the row must name it, or a
+    name it replaced, as dataset collation requires.
     """
     if is_materialized_task_row(row):
+        task_id = row["task_id"]
         if taskset is not None:
-            require_row_in_taskset(row, taskset)
-        return TaskId.model_validate(row["task_id"]), row["task_input"]
+            task_id = require_row_in_taskset(row, taskset, source=f"benchmark {default_taskset!r}")
+        return TaskId.model_validate(task_id), row["task_input"]
     materialized = materialize_task(row, taskset=taskset or default_taskset)
     return TaskId.model_validate(materialized["task_id"]), materialized["task_input"]
 

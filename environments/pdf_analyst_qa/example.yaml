@@ -12,4 +12,5 @@ pdf_analyst_qa_agent:
       datasets:
       - name: example
         type: example
+        taskset: pdf_analyst_qa:example
         jsonl_fpath: resources_servers/pdf_analyst_qa/data/example/gym_input.jsonl

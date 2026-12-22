@@ -55,6 +55,7 @@ from nemo_gym.agents import (
     OutcomeAction,
     OutcomePolicyConfig,
     SimpleResponsesAPIAgent,
+    check_sandbox_access_env,
     confirmed_policy_response_timeout,
     failure_outcome_policy,
     sandbox_server_url,
@@ -101,6 +102,7 @@ from nemo_gym.core import (
     with_saved_failure_report,
 )
 from nemo_gym.rollouts.health.timeouts import TimeoutEvent
+from nemo_gym.sandbox import borrow
 from nemo_gym.server_runtime import (
     CHECKPOINT_CLOSE_FOLLOWS_HEADER,
     END_ACTIVATION_HEADER,
@@ -119,7 +121,6 @@ from nemo_gym.server_runtime import (
     RestoredAgentSession,
     RolloutIdRequiredError,
     StepType,
-    borrow,
     is_retryable_dependency_status,
     require_rollout,
     seed_resources_session_id,
@@ -447,6 +448,7 @@ class SimpleAgent(SimpleResponsesAPIAgent):
     runs_loop_in_lent_sandbox: ClassVar[bool] = True
     # Harbor uses this declaration to advertise a model server reachable from the lent sandbox.
     calls_model_from_sandbox: ClassVar[bool] = True
+    supports_row_reasoning_effort: ClassVar[bool] = True
     # With checkpointing, each legacy /run's loop reply, by its session key.
     # An entry leaves with its /run, or with a retire.
     _legacy_replies: dict[str, _LegacyLoopReply] = PrivateAttr(default_factory=dict)
@@ -464,6 +466,7 @@ class SimpleAgent(SimpleResponsesAPIAgent):
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> SimpleAgentSessionState:
         state = self._new_session_state(body)
         if body.sandbox_access is not None:
+            check_sandbox_access_env(body.sandbox_access, harness="Simple Agent")
             # The environment owns where the loop runs: a lent sandbox runs it there, never in this process.
             await self._borrow_sandbox(state)
         return state
@@ -1131,6 +1134,9 @@ class SimpleAgent(SimpleResponsesAPIAgent):
                                 url_path=f"{resources_prefix}/{output_function_call.name}",
                                 json=parsed_arguments,
                                 cookies=resources_server_cookies,
+                                # The model named this path, so the call goes without the run's token: it reaches the
+                                # tool routes, and no route that requires the token, such as /verify or /seed_session.
+                                send_run_token=False,
                             )
                         tool_output, images = _split_tool_output_images((await api_response.content.read()).decode())
                         tool_images.extend(images)

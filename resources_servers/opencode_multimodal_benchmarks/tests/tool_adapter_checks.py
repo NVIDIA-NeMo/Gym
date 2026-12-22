@@ -24,6 +24,9 @@ class AdapterChecks:
     parent: str
     invalid_fields: dict
 
+    def verifier_fields(self) -> dict:
+        return {}
+
     def component_dir(self):
         return Path(__file__).resolve().parents[2] / self.component
 
@@ -115,7 +118,7 @@ class AdapterChecks:
         evidence = trajectory(status)
         evidence.tool_calls[0].tool_name = shell_name
         request = module.ToolRewardVerifyRequest.model_validate(
-            row | {"response": original, "ng_trajectory": evidence}
+            row | self.verifier_fields() | {"response": original, "ng_trajectory": evidence}
         )
         result = await server.verify(request)
         expected = (0.95 if status == "failed" else 1.0) if correct else 0.0
@@ -161,7 +164,7 @@ class AdapterChecks:
             )
         response["output"].extend(messages)
         request = module.ToolRewardVerifyRequest.model_validate(
-            row | {"response": response, "ng_trajectory": evidence}
+            row | self.verifier_fields() | {"response": response, "ng_trajectory": evidence}
         )
         result = await server.verify(request)
         assert result.reward == pytest.approx(0.975)

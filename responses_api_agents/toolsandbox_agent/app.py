@@ -30,6 +30,7 @@ from pydantic import ConfigDict, Field, ValidationError
 from tenacity import retry, stop_after_attempt, wait_exponential_jitter
 
 from nemo_gym.agents import BaseResponsesAPIAgentConfig, SimpleResponsesAPIAgent
+from nemo_gym.client import raise_for_status
 from nemo_gym.config import ModelServerRef, ResourcesServerRef
 from nemo_gym.core import (
     AGENT_RUN_ERROR,
@@ -112,7 +113,7 @@ class ToolSandboxAgent(SimpleResponsesAPIAgent):
             url_path="/seed_session",
             json={"task_idx": task_idx},
         )
-        reset_response.raise_for_status()
+        await raise_for_status(reset_response)
         seed = ToolSandboxSeedSessionResponse.model_validate(await reset_response.json())
         if not seed.obs:
             raise ValueError("No observations in seed session response")
@@ -147,7 +148,7 @@ class ToolSandboxAgent(SimpleResponsesAPIAgent):
                         json=agent_state,
                         cookies=model_server_cookies,
                     )
-                    raw.raise_for_status()
+                    await raise_for_status(raw)
                     model_server_cookies = raw.cookies
                     model_response_json = await raw.json()
                 except (json.JSONDecodeError, aiohttp.ClientResponseError) as e:
@@ -199,7 +200,7 @@ class ToolSandboxAgent(SimpleResponsesAPIAgent):
                     url_path="/step",
                     json=step_payload,
                 )
-                raw_step.raise_for_status()
+                await raise_for_status(raw_step)
                 step_response = ToolSandboxStepResponse.model_validate(await raw_step.json())
                 obs = step_response.obs
                 done = step_response.done

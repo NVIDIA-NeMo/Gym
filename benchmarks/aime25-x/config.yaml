@@ -19,6 +19,7 @@ config_paths:
       datasets:
       - name: aime25-x
         type: benchmark
+        taskset: aime25-x
         jsonl_fpath: benchmarks/aime25-x/data/aime25-x_benchmark.jsonl
         prompt_config: benchmarks/prompts/generic/default.yaml
         prepare_script: benchmarks/aime25-x/prepare.py

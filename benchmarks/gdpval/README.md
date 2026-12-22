@@ -80,7 +80,8 @@ The task sandbox runs on OpenSandbox:
   do not share one by accident
 
 The agent runs inside the sandbox and calls the model and resources servers from there, so pass
-`++use_absolute_ip=true` when the servers' default addresses are not reachable from the sandbox.
+`++use_absolute_ip=true` when the servers' default addresses are not reachable from the sandbox. With a model sidecar
+(see `resources_servers/gdpval/README.md`) it calls only the resources server.
 
 By default deliverables are graded by a **panel** of judges (GPT-5.5, Gemini 3.1
 Pro Preview, Claude Opus 4.8), one sampled per call. See
@@ -580,11 +581,11 @@ Replace `opencode` with `openclaw` for OpenClaw.
 `benchmarks/gdpval/nooa.yaml` runs [NOOA](../../responses_api_agents/nooa_agent/README.md) in the task sandbox the
 resources server lends it. Follow the [NOOA GDPval tutorial](../../fern/versions/latest/pages/evaluation-tutorials/nooa-gdpval.mdx)
 to configure the policy model, prepare the data, and run the benchmark.
-NOOA calls the task tools as methods in its Python cell, such as `await self.finish(reason=..., paths=[...])`, through
+NOOA calls the task tools as methods in its Python cell, such as `await self.task_tools.finish(reason=..., paths=[...])`, through
 the resources server's HTTP routes.
 
 - NOOA's own task instruction ends a run with `return_result(TaskResult(...))`, which submits no files. The rows
-  therefore use `prompts/nooa.yaml`: `prompts/harness-neutral.yaml` plus one sentence that names `self.finish` and says
+  therefore use `prompts/nooa.yaml`: `prompts/harness-neutral.yaml` plus one sentence that names `self.task_tools.finish` and says
   to call it before `return_result`. A run that ends with `return_result` alone is judged as an empty submission.
 - As for the other harnesses, the prompt and the harness differ from the certified Stirrup setup, so these are not
   AA v2 scores.

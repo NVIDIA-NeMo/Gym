@@ -26,6 +26,7 @@ from resources_servers.toolathlon_verified.app import (
     UNAVAILABLE_MESSAGE,
     VERIFIER_FIXTURE,
     ToolathlonSeedRequest,
+    ToolathlonVerifiedResourcesServerConfig,
     ToolathlonVerifyRequest,
 )
 from resources_servers.toolathlon_verified.sandbox import PREPROCESS_LOG, ToolResult
@@ -119,6 +120,29 @@ async def test_a_rollout_runs_setup_relays_tools_and_is_graded_by_the_task_evalu
     assert world.trajectories[0]["messages"][-1] == {"role": "assistant", "content": "Done."}
     assert (world.running, world.stopped) == (0, 1)
     assert not world.server.has_session_state("session-1")
+
+
+@pytest.mark.asyncio
+async def test_the_task_container_gets_the_configured_resources(world: World) -> None:
+    world.server.config.sandbox_config["resources"] = {"cpu": 4, "memory_mib": 8192}
+    await seed(world)
+    resources = world.specs[0].resources
+    assert (resources.cpu, resources.memory_mib, resources.disk_gib) == (4.0, 8192, None)
+
+
+@pytest.mark.asyncio
+async def test_without_configured_resources_the_size_is_left_to_the_sandbox_provider(world: World) -> None:
+    await seed(world)
+    resources = world.specs[0].resources
+    assert (resources.cpu, resources.memory_mib, resources.disk_gib) == (None, None, None)
+
+
+def test_an_unknown_sandbox_config_or_resource_key_is_refused_at_startup(world: World) -> None:
+    settings = world.server.config.model_dump()
+    with pytest.raises(ValueError, match="Unknown sandbox resource keys: memory"):
+        ToolathlonVerifiedResourcesServerConfig(**settings | {"sandbox_config": {"resources": {"memory": "8Gi"}}})
+    with pytest.raises(ValueError, match="not \\['image'\\]"):
+        ToolathlonVerifiedResourcesServerConfig(**settings | {"sandbox_config": {"image": "other"}})
 
 
 @pytest.mark.asyncio
@@ -374,6 +398,44 @@ async def test_an_evaluation_that_was_rate_limited_masks_the_rollout_instead_of_
     await seed(world)
     result = await verify(world, [message("Done.")])
     assert (result.reward, result.mask_sample, result.failure_kind) == (0.0, False, None)
+
+
+@pytest.mark.asyncio
+async def test_a_rate_limited_evaluation_runs_again_after_each_backoff_wait(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waits: list[float] = []
+
+    async def record_wait(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr("resources_servers.toolathlon_verified.app._wait_before_rerun", record_wait)
+    limited = {"pass": False, "failure": "HttpError 429: Quota exceeded for quota metric 'Read requests'"}
+    world.server.config.evaluation_rate_limit_backoff_s = [15, 30, 60]
+
+    # The quota window passes: the second rerun grades the rollout, and its result is the score.
+    world.evaluation_queue = [limited, limited]
+    await seed(world)
+    result = await verify(world, [message("Done.")])
+    assert (result.reward, result.mask_sample, result.failure_kind) == (1.0, False, None)
+    assert waits == [15, 30] and world.steps.count("evaluate") == 3
+
+    # A rerun that fails for another reason is a scored failure, and ends the reruns.
+    waits.clear()
+    world.evaluation_queue = [limited, {"pass": False, "failure": "the report has the wrong total"}]
+    await seed(world)
+    result = await verify(world, [message("Done.")])
+    assert (result.reward, result.mask_sample, result.failure_kind) == (0.0, False, None)
+    assert waits == [15]
+
+    # Still rate limited after the last wait: masked, after one evaluation per wait and the first.
+    waits.clear()
+    evaluations = world.steps.count("evaluate")
+    world.evaluation = limited
+    await seed(world)
+    result = await verify(world, [message("Done.")])
+    assert result.mask_sample and result.failure_kind == "toolathlon_verified:evaluation_rate_limited"
+    assert waits == [15, 30, 60] and world.steps.count("evaluate") - evaluations == 4
 
 
 @pytest.mark.asyncio

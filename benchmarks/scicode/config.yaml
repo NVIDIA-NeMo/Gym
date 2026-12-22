@@ -24,6 +24,7 @@ scicode_benchmark_agent:
       datasets:
       - name: scicode
         type: benchmark
+        taskset: scicode
         jsonl_fpath: benchmarks/scicode/data/scicode_benchmark.jsonl
         prepare_script: benchmarks/scicode/prepare.py
         # null: the agent builds per-sub-step prompts (prompt_fpath); no row-level materialization.

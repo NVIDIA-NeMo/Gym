@@ -937,6 +937,39 @@ async def test_a_transport_failure_while_the_server_still_answers_is_not_scored_
     assert [error.split(":")[0] for error in result.service_errors] == ["sandbox_unreachable"]
 
 
+@pytest.mark.parametrize("probe_error", ["host_deadline", "reply_deadline"])
+async def test_a_health_probe_that_gets_no_answer_does_not_score_the_rollout_as_destroyed(
+    monkeypatch, probe_error: str
+) -> None:
+    """A program tool ran and the provider is fine, but the probe timed out: it cannot tell, so the row is masked."""
+    import resources_servers.mcp_atlas.backends.scale_live as scale_live_module
+    import resources_servers.mcp_atlas.sandbox as sandbox_module
+
+    errors = {"host_deadline": asyncio.TimeoutError, "reply_deadline": sandbox_module.SandboxReplyTimeoutError}
+    server = make_server("http://unused", judge_client("fulfilled", "fulfilled"))
+    server._backend.pool = pool(PROCESS_TOOLS)
+    await seed(server, metadata=PROCESS_META)
+    assert await server.call_tool(http_request(), "desktop-commander_start_process", {"command": "ls"}) == "ok"
+
+    async def failing_call(box, name, arguments, *, timeout_s):
+        raise SandboxError("sandbox exec failed: error_type=None, return_code=255")
+
+    async def unanswered_probe(box, method, path, timeout_s, payload=None):
+        assert path == "/health"
+        raise errors[probe_error]()
+
+    monkeypatch.setattr(scale_live_module, "call_sandbox_tool", failing_call)
+    monkeypatch.setattr(sandbox_module, "_sandbox_http_json", unanswered_probe)
+    output = await server.call_tool(http_request(), "calculator_calculate", {"expression": "1"})
+    assert output == "Error: tool call failed: SandboxError"
+    assert server._rollouts["s1"].handle.destroyed is False
+    body = verify_body("Created 2013, registered 2006.")
+    body.verifier_metadata = PROCESS_META
+    result = await server.verify(http_request(), body)
+    assert result.mask_sample is True and result.failure_kind == "mcp_atlas:sandbox_unreachable"
+    assert "environment_destroyed" not in result.provenance
+
+
 def _deadline_on(monkeypatch, tool_name: str, error: type[Exception] | None = None) -> None:
     """Make ``tool_name``'s server leave its calls unanswered past the deadline; other tools answer."""
     import resources_servers.mcp_atlas.backends.scale_live as scale_live_module
