@@ -34,6 +34,9 @@ The stack limit cannot exceed the provider's hard limit. The overall deadline is
 With the server setting `unit_test_timeout_secs: 0`, the per-case timer is disabled and the overall deadline still
 applies. The response then reports `limits.time_limit_s` as null. An explicit task time limit must be positive.
 
+Each task needs at least one test input and exactly one expected output per input. The server excludes
+an empty or mismatched set of tests with `failure_kind: verifier_error`.
+
 Unit tests separate running from grading. The sandbox receives the candidate and the test inputs, never the
 expected outputs. It runs each test in a new process that holds only that test's input: the candidate is compiled
 there, with its module-level code, and run once. The process returns what the candidate printed or, for

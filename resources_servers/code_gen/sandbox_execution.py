@@ -31,10 +31,12 @@ from assertion_harness.grading import grade_assertion_run, parse_assertion_run
 from lcb_integration.grading import grade_outcomes, parse_unit_test_run
 from task_data import AssertionCheck
 
+from nemo_gym.core import VERIFIER_ERROR
 from nemo_gym.sandbox import AsyncSandbox, cpu_cap_env
 from nemo_gym.verification import (
     RUNNER_FILE,
     SandboxVerificationConfig,
+    SandboxVerificationError,
     run_verification_in_sandbox,
 )
 
@@ -95,6 +97,9 @@ async def check_correctness_in_sandbox(
         in_outs = json.loads(sample["input_output"])
     except (ValueError, MemoryError):
         return [-1], None
+    # Comparing pairs would silently skip unmatched tests, and an empty result would earn full credit.
+    if not in_outs["inputs"] or len(in_outs["inputs"]) != len(in_outs["outputs"]):
+        raise SandboxVerificationError(VERIFIER_ERROR, "Unit tests need at least one input and one output per input")
     request: dict[str, Any] = {
         "generation": generation,
         "inputs": in_outs["inputs"],

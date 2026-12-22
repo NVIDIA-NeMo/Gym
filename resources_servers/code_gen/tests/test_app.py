@@ -457,6 +457,19 @@ class TestSandboxVerify:
         with pytest.raises(ValidationError, match="sandbox_config.image is required"):
             _make_server(sandbox_config={})
 
+    @pytest.mark.parametrize(
+        "inputs, outputs",
+        [([], []), (["3"], []), (["3", "4"], ["9"]), (["3"], ["9", "16"])],
+    )
+    async def test_incomplete_unit_tests_cannot_earn_credit(self, inputs, outputs) -> None:
+        request = _verify_request("print(9)")
+        request.verifier_metadata["unit_tests"] = {"inputs": inputs, "outputs": outputs}
+        response = await _grade_request(_make_server(), request)
+
+        assert response.mask_sample and response.failure_kind == VERIFIER_ERROR
+        assert response.reward == 0.0 and response.result is None
+        assert "one output per input" in response.failure_reason
+
     async def test_sandbox_results_are_scored(self, monkeypatch) -> None:
         calls = []
 
