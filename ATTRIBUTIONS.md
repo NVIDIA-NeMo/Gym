@@ -171,6 +171,16 @@ loader and the hint block (`eval/tasks/summarization.py`, `eval/tasks/diagnosis.
 SQLite database. Each file names its source and its changes. The database itself is downloaded at preparation time
 and is not included in this repository.
 
+## BTF-3 open example prompts and tool definitions
+
+`resources_servers/btf3_open/data/example.jsonl` holds two made-up questions, not BTF-3 open questions, rendered
+with the prompt template and toolset-3 tool definitions of
+[futuresearch-btf](https://github.com/futuresearch/futuresearch-btf/tree/fa11d7043d083c4e000f4a67c9f5a830eadf6b48)
+0.5.4, revision `fa11d7043d083c4e000f4a67c9f5a830eadf6b48`, under Apache-2.0 (Copyright FutureSearch). The package
+itself is a dependency of the `btf3_open` Resources Server's own project, installed from PyPI, not vendored. BTF-3
+open's questions and corpus are not in this repository: the benchmark's preparation downloads them under their own
+licences (the BTF Evaluation Licence 1.0, which forbids training, and each page's licence).
+
 ## Python Package Dependencies
 
 | Component | Version | License | URL |

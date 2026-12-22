@@ -1,0 +1,50 @@
+name: btf3_open
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-verifier
+domain: knowledge
+description: 'BTF-3 open (Bench to the Future 3, FutureSearch): 216 resolved yes/no questions, each researched offline in the openly licensed pages captured in its 28-day window, with futuresearch-btf''s tools and turn rule, and scored with the Brier score. Evaluation only: the licence forbids training on it.'
+modality:
+- text
+licensing: Apache-2.0 AND LicenseRef-BTF-Evaluation-Licence-1.0 AND LicenseRef-BTF-3-Open-Corpus-Page-Licences
+authors:
+- jfarris-nvidia
+maintainers:
+- jfarris-nvidia
+capabilities:
+- reasoning/probabilistic_reasoning
+- knowledge/knowledge_uncertainty
+- retrieval_and_grounding/source_assessment
+- tool_and_computer_use/multi_step_tool_use
+domains:
+- politics_government
+- public_policy
+- law
+- economics
+primary_metric: brier
+requirements:
+  gpu: false
+  network: no-network
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: unknown
+resources_server: btf3_open
+agent_server: simple_agent
+datasets:
+- name: btf3_open
+  type: benchmark
+  jsonl_fpath: benchmarks/btf3_open/data/btf3_open.jsonl
+  prepare_script: benchmarks/btf3_open/prepare.py
+  num_repeats: 1
+model_server: policy_model
+canonical_split: full
+prompt_source: prepared
+adopted_from:
+  source: https://github.com/futuresearch/futuresearch-btf
+  ref: fa11d7043d083c4e000f4a67c9f5a830eadf6b48  # pragma: allowlist secret
+  reconciled: '2026-12-22'
+lifecycle: active

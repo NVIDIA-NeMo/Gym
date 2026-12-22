@@ -1,0 +1,53 @@
+# BTF-3 open with research: each question researched in the pages captured in its 28-day window, with
+# futuresearch-btf's tools, and its first accepted forecast scored with the Brier score. Evaluation only: the licence
+# forbids training on the questions. See README.md.
+config_paths:
+- resources_servers/btf3_open/configs/btf3_open.yaml
+
+btf3_open_agent:
+  responses_api_agents:
+    simple_agent:
+      entrypoint: app.py
+      resources_server:
+        type: resources_servers
+        name: btf3_open_resources_server
+      model_server:
+        type: responses_api_models
+        name: policy_model
+btf3_open_resources_server:
+  resources_servers:
+    btf3_open:
+      release_dir: ${oc.env:BTF3_OPEN_RELEASE_DIR,benchmarks/btf3_open/data/release}
+      research: true
+      datasets:
+      - name: btf3_open
+        type: benchmark
+        taskset: btf3_open
+        jsonl_fpath: benchmarks/btf3_open/data/btf3_open.jsonl
+        prepare_script: benchmarks/btf3_open/prepare.py
+        # The prepare script renders the prompts and tools with the pinned futuresearch-btf, which the Resources
+        # Server's locked project installs.
+        prepare_project: resources_servers/btf3_open
+        prompt_config: null
+        num_repeats: 1
+        license: LicenseRef-BTF-Evaluation-Licence-1.0
+btf3_open_environment_server:
+  environment_servers:
+    btf_forecast:
+      entrypoint: app.py
+      resources_server:
+        type: resources_servers
+        name: btf3_open_resources_server
+      agent_server:
+        type: responses_api_agents
+        name: btf3_open_agent
+      # The agent calls the tool routes directly, with the episode's session cookie.
+      resources_tool_transports: [direct_http]
+      end_on_task_state: true
+      # futuresearch-btf 0.5.4's reference agent (futuresearch_btf.agent.run_question): 30 turns, then two more to
+      # submit. resources_servers/btf3_open/tests/test_tools.py checks these against the installed package.
+      max_turns: 30
+      final_attempts: 2
+      max_episode_steps: 32
+      nudge: "Use one of the tools: search, read_page, or submit_forecast."
+      last_turn_message: "This is your last turn. Call submit_forecast now."

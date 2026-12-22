@@ -1,0 +1,18 @@
+btf3_open_resources_server:
+  resources_servers:
+    btf3_open:
+      entrypoint: app.py
+      domain: knowledge
+      verified: false
+      description: BTF-3 open forecasting questions, researched in a frozen web corpus with futuresearch-btf's tools and scored with the Brier score
+      value: Measure how well a model researches and forecasts real-world events whose outcomes it cannot know
+      # Evaluation only: the questions' licence forbids training. The release is downloaded by the benchmark's
+      # preparation; see benchmarks/btf3_open/README.md.
+      release_dir: null
+      research: false
+      datasets:
+      - name: example
+        type: example
+        jsonl_fpath: resources_servers/btf3_open/data/example.jsonl
+        num_repeats: 1
+        license: Apache-2.0

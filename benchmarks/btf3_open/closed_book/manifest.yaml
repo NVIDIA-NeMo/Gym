@@ -1,0 +1,49 @@
+name: btf3_open/closed_book
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-verifier
+domain: knowledge
+description: 'BTF-3 open''s closed-book baseline: the same 216 questions with the reference agent''s no-research prompt and submit_forecast as the only tool, scored with the Brier score. Evaluation only: the licence forbids training on it.'
+modality:
+- text
+licensing: Apache-2.0 AND LicenseRef-BTF-Evaluation-Licence-1.0 AND LicenseRef-BTF-3-Open-Corpus-Page-Licences
+authors:
+- jfarris-nvidia
+maintainers:
+- jfarris-nvidia
+capabilities:
+- reasoning/probabilistic_reasoning
+- knowledge/knowledge_uncertainty
+domains:
+- politics_government
+- public_policy
+- law
+- economics
+primary_metric: brier
+requirements:
+  gpu: false
+  network: no-network
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: unknown
+config_path: ../config_closed_book.yaml
+resources_server: btf3_open
+agent_server: simple_agent
+datasets:
+- name: btf3_open_closed_book
+  type: benchmark
+  jsonl_fpath: benchmarks/btf3_open/data/btf3_open_closed_book.jsonl
+  prepare_script: benchmarks/btf3_open/prepare_closed_book.py
+  num_repeats: 1
+model_server: policy_model
+canonical_split: full
+prompt_source: prepared
+adopted_from:
+  source: https://github.com/futuresearch/futuresearch-btf
+  ref: fa11d7043d083c4e000f4a67c9f5a830eadf6b48  # pragma: allowlist secret
+  reconciled: '2026-12-22'
+lifecycle: active
