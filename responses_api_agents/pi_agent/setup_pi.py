@@ -109,21 +109,31 @@ def ensure_pi(
     LOG.info("pi is ready at %s", shutil.which("pi"))
 
 
-def _check_pi_version(version: str, command: list[str], env: dict[str, str]) -> None:
+def read_pi_version(command: Sequence[str], env: Mapping[str, str], *, expected: str | None = None) -> str:
+    """Read the version of the same launcher and environment that will run Pi."""
     try:
         result = subprocess.run(
             [*command, "--version"], capture_output=True, text=True, errors="replace", timeout=30, env=env
         )
     except (OSError, subprocess.TimeoutExpired) as error:
+        raise RuntimeError(str(error)) from error
+    version = result.stdout.strip()
+    if result.returncode == 0 and version and (expected is None or expected == version):
+        return version
+    got = version or "no version"
+    if result.returncode:
+        got += f" (exit code {result.returncode})"
+    if result.stderr.strip():
+        got += f"; stderr: {result.stderr.strip()}"
+    raise RuntimeError(got)
+
+
+def _check_pi_version(version: str, command: list[str], env: dict[str, str]) -> None:
+    try:
+        read_pi_version(command, env, expected=version)
+        return
+    except RuntimeError as error:
         got = str(error)
-    else:
-        if result.returncode == 0 and result.stdout.strip() == version:
-            return
-        got = result.stdout.strip() or "no version"
-        if result.returncode:
-            got += f" (exit code {result.returncode})"
-        if result.stderr.strip():
-            got += f"; stderr: {result.stderr.strip()}"
     where = shutil.which(command[0], path=env.get("PATH")) or command[0]
     raise RuntimeError(
         f"Expected Pi {version} from {shlex.join(command)} ({where}); install {_PI_PKG}@{version} with npm "

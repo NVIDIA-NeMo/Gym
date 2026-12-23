@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+[dataset]
+name = "3dcodebench/{track}"
+
+[gym]
+type = "benchmark"
+domain = "coding"
+verified = false
+allowed_agents = ["opencode_agent"]

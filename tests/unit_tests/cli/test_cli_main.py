@@ -32,7 +32,7 @@ import nemo_gym.config.global_config as gc
 import nemo_gym.server_runtime.supervisor.server_supervisor
 from nemo_gym import NEMO_GYM_EXTRA_ROOTS_ENV_VAR_NAME, WORKING_DIR
 from nemo_gym.cli.main import main
-from nemo_gym.config.config_types import AgentCompositionError
+from nemo_gym.config.config_types import AgentCompositionError, ConfigError
 from nemo_gym.config.global_config import NEMO_GYM_CONFIG_DICT_ENV_VAR_NAME
 from nemo_gym.environment.assets import asset_config_path
 
@@ -1720,6 +1720,9 @@ class TestAgentSelector:
         assert list(environment) == ["single_agent_turn_legacy"]
         assert environment.single_agent_turn_legacy.agent_server.name == new_name
         assert environment.single_agent_turn_legacy.resources_tool_transports == []
+        assert environment.single_agent_turn_legacy.verifier_sandbox.provider == "sandbox"
+        assert environment.single_agent_turn_legacy.get("sandbox_config") is None
+        assert environment.single_agent_turn_legacy.get("sandbox_provider") is None
         assert resolved.agent_map[old_name] == new_name
         assert "_selected_agent_config" not in resolved
         assert (
@@ -1749,6 +1752,23 @@ class TestAgentSelector:
         assert environment.agent_server.name == "aime24_math_with_judge_simple_agent"
         # math_with_judge serves no tools, so its Environment Server grants the agent none.
         assert environment.get("resources_tool_transports", []) == []
+
+    @pytest.mark.parametrize(
+        "selector",
+        [
+            # No agent sessions.
+            "simple_agent_with_compaction",
+            "opencode_sandboxed_agent",
+            # Session agents whose swap template runs on the host through /run.
+            "prime_agent",
+            "simple_strands_agent",
+        ],
+    )
+    def test_relay_swap_refuses_the_benchmarks_verifier_sandbox(self, monkeypatch: MonkeyPatch, selector: str) -> None:
+        # The legacy_agent relay cannot lend aime24's verifier sandbox, so every /verify call would fail.
+        argv = ["eval", "run", "--benchmark", "aime24", "--model-type", "openai_model", "--agent-type", selector]
+        with pytest.raises(ConfigError, match="configures a verifier_sandbox, but the legacy_agent relay"):
+            self._resolve(monkeypatch, *argv)
 
     @pytest.mark.parametrize(
         "command",
@@ -1830,18 +1850,18 @@ class TestAgentSelector:
         [
             # The taskset routes to a single_agent_turn Environment Server that binds OpenCode.
             (
-                ["eval", "run", "--benchmark", "swebench/pro/opencode"],
+                ["eval", "run", "--benchmark", "swebench/pro"],
                 "codex_agent",
                 "swebench_pro_opencode_agent (opencode_agent)",
             ),
             (
-                ["eval", "run", "--benchmark", "swebench/pro/opencode"],
+                ["eval", "run", "--benchmark", "swebench/pro"],
                 "claude_code_agent",
                 "swebench_pro_opencode_agent (opencode_agent)",
             ),
             # `gym env start` serves the two-step flow, so it refuses the selection before starting servers too.
             (
-                ["env", "start", "--benchmark", "swebench/pro/opencode"],
+                ["env", "start", "--benchmark", "swebench/pro"],
                 "hermes_agent",
                 "swebench_pro_opencode_agent (opencode_agent)",
             ),
@@ -1854,7 +1874,7 @@ class TestAgentSelector:
             (["eval", "run", "--benchmark", "gpqa"], "hermes_agent", "gpqa_mcqa_simple_agent (simple_agent)"),
             # Selecting one benchmark's harness does not run it on the other.
             (
-                ["eval", "run", "--benchmark", "gpqa", "--benchmark", "swebench/pro/opencode"],
+                ["eval", "run", "--benchmark", "gpqa", "--benchmark", "swebench/pro"],
                 "opencode_agent",
                 "gpqa_mcqa_simple_agent (simple_agent)",
             ),
@@ -1876,7 +1896,7 @@ class TestAgentSelector:
         [
             # The taskset route already binds the selected type.
             (
-                ["eval", "run", "--benchmark", "swebench/pro/opencode"],
+                ["eval", "run", "--benchmark", "swebench/pro"],
                 "opencode_agent",
                 [],
                 ("swebench_pro_opencode_agent", "opencode_agent"),
@@ -1900,7 +1920,7 @@ class TestAgentSelector:
             ),
             # A Harbor-backed benchmark declares no datasets until `gym eval run` prepares its target.
             (
-                ["env", "start", "--benchmark", "terminal_bench_4/miniswe"],
+                ["env", "start", "--benchmark", "terminal_bench_4"],
                 "mini_swe_agent/mini_swe_agent_sandboxed",
                 [],
                 ("mini_swe_agent", "mini_swe_agent"),
@@ -1925,7 +1945,7 @@ class TestAgentSelector:
         assert "_selected_agent_config" not in resolved
 
     def test_printed_rebinding_runs_the_selected_agent(self, monkeypatch: MonkeyPatch) -> None:
-        argv = ["eval", "run", "--benchmark", "swebench/pro/opencode", "--agent-type", "codex_agent"]
+        argv = ["eval", "run", "--benchmark", "swebench/pro", "--agent-type", "codex_agent"]
         argv += ["--model-type", "vllm_model", "--allow-unsupported-pairing"]
         with pytest.raises(AgentCompositionError) as error:
             self._resolve(monkeypatch, *argv)
@@ -2053,10 +2073,18 @@ class TestDidYouMean:
         assert "Did you mean `livecodebench/" in err
         assert "Did you mean `livecodebench`?" not in err
 
-    def test_benchmark_group_dir_with_flavor_configs_subdir(self, monkeypatch: MonkeyPatch, capsys) -> None:
-        # tau2 keeps its benchmarks under `configs/`; the hint should surface one of those tokens.
-        err = self._run_expecting_exit(monkeypatch, capsys, ["eval", "prepare", "--benchmark", "tau2"])
-        assert "Did you mean `tau2/configs/" in err
+    def test_benchmark_group_dir_with_flavor_configs_subdir(
+        self, monkeypatch: MonkeyPatch, capsys, tmp_path: Path
+    ) -> None:
+        # A group that keeps its benchmarks under `configs/` and has no entry of its own; the hint should surface one
+        # of those tokens. No benchmark in the repository is laid out this way since `tau2` became a catalog entry.
+        flavors = tmp_path / "benchmarks" / "grouped" / "configs"
+        flavors.mkdir(parents=True)
+        (flavors / "alltools.yaml").write_text("x:\n  datasets:\n  - type: benchmark\n")
+        err = self._run_expecting_exit(
+            monkeypatch, capsys, ["eval", "prepare", "--benchmark", "grouped", "--search-dir", str(tmp_path)]
+        )
+        assert "Did you mean `grouped/configs/" in err
 
 
 class TestSearchDir:

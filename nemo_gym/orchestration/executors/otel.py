@@ -57,11 +57,27 @@ COLLECTOR_CONFIG_NAME = "collector.yaml"
 COLLECTOR_LOCAL_DIR_PREFIX = "/tmp/gym-otel-"
 COLLECTOR_LOCAL_DIR_ENV = "GYM_OTEL_LOCAL_DIR"
 COLLECTOR_FILE_SIGNALS = ("metrics", "traces", "logs")
-# Below the clusters' ephemeral range (ip_local_port_range 9000-65000): the collector's default
-# 13133 lies inside it, so an outgoing connection on the node can hold it and abort startup.
-COLLECTOR_HEALTH_PORT = 4319
-OTLP_GRPC_PORT = 4317
-OTLP_HTTP_PORT = 4318
+# Each job picks its own collector ports at startup, so two jobs on one node never share a collector. job.sh
+# exports them in these variables, with OTEL_EXPORTER_OTLP_ENDPOINT for Gym's servers; every step inherits them from
+# the batch shell, so no staged task environment names them and a job.sh that predates them still loads.
+COLLECTOR_GRPC_PORT_ENV = "GYM_OTEL_GRPC_PORT"
+COLLECTOR_HTTP_PORT_ENV = "GYM_OTEL_HTTP_PORT"
+COLLECTOR_HEALTH_PORT_ENV = "GYM_OTEL_HEALTH_PORT"
+# Below the clusters' ephemeral range (ip_local_port_range 9000-65000), where an outgoing connection on the node can
+# hold a port and abort the collector's startup, and below the fixed ports Gym's services use there (the NIXL side
+# channels from 5600, Ray's 6379 and 8265, model servers from 8000), and above the fixed ports below, which a
+# job.sh from before the per-job ports still binds. Each job takes three consecutive ports: OTLP gRPC, OTLP HTTP,
+# health.
+COLLECTOR_PORT_RANGE = (4320, 5599)
+# Only a job.sh that picks its own collector ports has this text.
+COLLECTOR_PORTS_MARKER = f"export {COLLECTOR_GRPC_PORT_ENV}="
+# The fixed ports a job.sh without that text gives its collector and producers (OTLP gRPC, OTLP HTTP, health).
+FIXED_COLLECTOR_PORTS = (4317, 4318, 4319)
+# The fixed ports under their earlier names, so existing imports keep resolving.
+OTLP_GRPC_PORT, OTLP_HTTP_PORT, COLLECTOR_HEALTH_PORT = FIXED_COLLECTOR_PORTS
+# What a collector on per-job ports answers its health check with once all its listeners are up. It names the job,
+# so job.sh never takes another job's collector on the same ports for its own.
+COLLECTOR_HEALTHY_BODY = "Gym telemetry collector of Slurm job {job_id}"
 GYM_TELEMETRY_EXTRA = "telemetry"
 
 
@@ -69,14 +85,14 @@ def driver_telemetry_env(gym_job_id: str, span_groups: str, *, logs: bool = True
     """Environment that switches on Gym's Lens instrumentation and points it at the collector.
 
     Gym reads these in every server process (`NEMO_GYM_OTEL_*` are Gym's own, the `OTEL_*` ones
-    are the SDK's); an explicit value in `driver.env` wins over these.
+    are the SDK's); an explicit value in `driver.env` wins over these. The endpoint is not here: job.sh exports
+    `OTEL_EXPORTER_OTLP_ENDPOINT` for the job's own collector port.
     """
     return {
         "NEMO_GYM_OTEL_ENABLED": "1",
         "NEMO_GYM_OTEL_RUN_ID": gym_job_id,
         "NEMO_GYM_OTEL_SPAN_GROUPS": span_groups,
         "NEMO_GYM_OTEL_LOGS_ENABLED": "1" if logs else "0",
-        "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://localhost:{OTLP_HTTP_PORT}",
         "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
     }
 
@@ -85,8 +101,11 @@ VLLM_TRACES_FLAG = "--otlp-traces-endpoint"
 
 
 def vllm_traces_flag(host: str = "localhost") -> str:
-    """The `vllm serve` flag that sends one span per request to the collector's OTLP/HTTP receiver."""
-    return f"{VLLM_TRACES_FLAG} http://{host}:{OTLP_HTTP_PORT}/v1/traces"
+    """The `vllm serve` flag that sends one span per request to the collector's OTLP/HTTP receiver.
+
+    The port is the job's shell variable: the shell that runs the command expands it, and the Ray Serve gateway,
+    which gets the flag inside quotes, expands it itself."""
+    return f"{VLLM_TRACES_FLAG} http://{host}:${{{COLLECTOR_HTTP_PORT_ENV}}}/v1/traces"
 
 
 def vllm_traces_env(component: str, service_name: str) -> dict[str, str]:
@@ -181,7 +200,12 @@ def _policy_model_name(config: SubmitConfig) -> str | None:
 
 
 def render_collector_config(
-    config: SubmitConfig, benchmark_name: str, remote_bench_dir: Path, *, node_local: bool = True
+    config: SubmitConfig,
+    benchmark_name: str,
+    remote_bench_dir: Path,
+    *,
+    node_local: bool = True,
+    job_ports: bool = True,
 ) -> str:
     """The collector's YAML for one benchmark job.
 
@@ -190,8 +214,19 @@ def render_collector_config(
     `SubmissionRecord.cluster` records. Values only known inside the job (`SLURM_JOB_ID`, the
     token, the node-local directory) are left as `${env:...}` for the collector to expand at startup.
     `node_local=False` writes the jsonl straight into the job directory, for a job.sh that predates the copy.
+    The listener ports are the job's own, from job.sh, and the health check names the job; `job_ports=False` keeps
+    the fixed ports and the default health answer that a job.sh from before the per-job ports expects.
     """
     obs = config.otel
+    health_check: dict[str, dict[str, str]] = {}
+    if job_ports:
+        grpc_port, http_port, health_port = (
+            f"${{env:{name}}}"
+            for name in (COLLECTOR_GRPC_PORT_ENV, COLLECTOR_HTTP_PORT_ENV, COLLECTOR_HEALTH_PORT_ENV)
+        )
+        health_check["response_body"] = {"healthy": COLLECTOR_HEALTHY_BODY.format(job_id="${env:SLURM_JOB_ID}")}
+    else:
+        grpc_port, http_port, health_port = FIXED_COLLECTOR_PORTS
     file_dir = f"${{env:{COLLECTOR_LOCAL_DIR_ENV}}}" if node_local else str(remote_bench_dir / COLLECTOR_DIR)
     token = f"${{env:{obs.token_env}}}"
     interval = f"{obs.scrape_interval_seconds}s"
@@ -295,14 +330,14 @@ def render_collector_config(
     local_filters = [NODE_METRICS_FILTER] if node_filter else []
     trace_transforms = ["transform/identity"] + (["transform/engine_rollout_id"] if obs.vllm_traces else [])
     doc = {
-        "extensions": {"health_check": {"endpoint": f"0.0.0.0:{COLLECTOR_HEALTH_PORT}"}},
+        "extensions": {"health_check": {"endpoint": f"0.0.0.0:{health_port}", **health_check}},
         "connectors": {"span_metrics": span_metrics},
         "receivers": {
             **({"prometheus": {"config": {"scrape_configs": scrape_configs}}} if scrape_configs else {}),
             "otlp": {
                 "protocols": {
-                    "grpc": {"endpoint": f"0.0.0.0:{OTLP_GRPC_PORT}"},
-                    "http": {"endpoint": f"0.0.0.0:{OTLP_HTTP_PORT}"},
+                    "grpc": {"endpoint": f"0.0.0.0:{grpc_port}"},
+                    "http": {"endpoint": f"0.0.0.0:{http_port}"},
                 }
             },
         },
@@ -322,7 +357,8 @@ def render_collector_config(
         "service": {
             "extensions": ["health_check"],
             # debug would print every batch, token included, into the collector log.
-            "telemetry": {"logs": {"level": "info"}},
+            # No self-metrics: they would open the collector's fixed default listener, localhost:8888.
+            "telemetry": {"logs": {"level": "info"}, "metrics": {"level": "none"}},
             "pipelines": {
                 "metrics": {
                     "receivers": [*local_receivers, "span_metrics"],

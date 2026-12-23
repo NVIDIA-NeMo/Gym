@@ -18,7 +18,7 @@ class HarnessSandboxConfig(SandboxConfig):
 
     The owner is the server that starts it and stops it: an Environment Server that starts one for an attempt and
     lends it, or an agent that starts its own because nothing was lent. A lent sandbox is borrowed instead, with
-    ``borrow()`` from ``nemo_gym.server_runtime``.
+    ``borrow()`` from ``nemo_gym.sandbox``.
 
     A server takes the image, working directory and files of a task sandbox from its task. A harness sandbox has no
     task to take them from, so they are configured here, with the keys agent recipes set today.

@@ -55,6 +55,7 @@ if TYPE_CHECKING:
         project_main_chain_response,
         run_builder,
     )
+    from nemo_gym.models.token_capture.completion import completion_items
     from nemo_gym.models.token_capture.config import TokenCaptureConfig, token_capture_config
     from nemo_gym.models.token_capture.conformance import ConformanceError, ConformanceWarning, run_conformance
     from nemo_gym.models.token_capture.consumer import (
@@ -132,7 +133,7 @@ if TYPE_CHECKING:
     )
     from nemo_gym.models.token_capture.staging.records import CallRecord, CaptureLedgerCommit
     from nemo_gym.models.token_capture.store import TokenCaptureStore, make_token_store, validate_rollout_id
-    from nemo_gym.models.token_capture.terminal import TerminalAttribution, resolve_terminal
+    from nemo_gym.models.token_capture.terminal import TerminalAttribution, resolve_terminal, terminal_text_metadata
 
 
 # What code outside the library, such as servers, imports from this package.
@@ -189,6 +190,7 @@ _PUBLIC_API = {
     "capture_tokens": "sink",
     "clear_token_captures_for_rollouts": "consumer",
     "commit_entry": "sink",
+    "completion_items": "completion",
     "compute_digest": "records",
     "cumulative_tokens": "records",
     "current_capture_context": "sink",
@@ -217,6 +219,7 @@ _PUBLIC_API = {
     "set_token_sink": "sink",
     "stamp_continuation": "lineage",
     "stamp_lineage": "records",
+    "terminal_text_metadata": "terminal",
     "token_capture_config": "config",
     "token_capture_dirs_from_config": "consumer",
     "trajectories_for_rollout": "consumer",

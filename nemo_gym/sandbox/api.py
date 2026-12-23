@@ -1,16 +1,5 @@
-# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 
 """Provider-neutral public sandbox API."""
 
@@ -56,7 +45,9 @@ from nemo_gym.sandbox.providers import (
     SupportsSandboxPty,
     SupportsSandboxPtyAttach,
     SupportsSandboxSidecars,
+    SupportsSandboxSidecarUpload,
     SupportsSandboxSnapshot,
+    SupportsSandboxToolSidecarAttestation,
     create_provider,
 )
 from nemo_gym.sandbox.providers.base import SupportsSandboxExecScopedProcesses
@@ -1199,6 +1190,12 @@ class AsyncSandboxSidecar:
             )
         return f"http://{self._provider.sidecar_host(self._handle, self.name)}:{port}"
 
+    async def attested_tool_url(self) -> str | None:
+        """The live provider's independently verified tool origin, if it can establish one for this sidecar."""
+        if isinstance(self._provider, SupportsSandboxToolSidecarAttestation):
+            return await self._provider.attested_tool_sidecar_url(self._handle, self.name)
+        return None
+
     async def exec(
         self, *argv: str, timeout_s: int | float, on_stdout: Callable[[str], None] | None = None
     ) -> SandboxExecResult:
@@ -1213,6 +1210,12 @@ class AsyncSandboxSidecar:
     async def download(self, remote_path: str, local_path: Path | str) -> None:
         """Download one file from the sidecar's filesystem."""
         await self._provider.download_sidecar_file(self._handle, self.name, remote_path, Path(local_path))
+
+    async def upload(self, local_path: Path | str, remote_path: str) -> None:
+        """Upload one local file to the sidecar's filesystem."""
+        if not isinstance(self._provider, SupportsSandboxSidecarUpload):
+            raise NotImplementedError(f"Sandbox provider does not support file upload into sidecar {self.name!r}")
+        await self._provider.upload_sidecar_file(self._handle, self.name, Path(local_path), remote_path)
 
 
 class _AsyncLoopRunner:
@@ -1319,10 +1322,13 @@ class Sandbox:
     def start(
         self,
         spec: SandboxSpec | None = None,
+        *,
+        snapshot_id: str | None = None,
     ) -> "Sandbox":
+        """Blocking ``AsyncSandbox.start``; ``snapshot_id`` creates the sandbox from that snapshot."""
         self._runner.run(
             "start",
-            lambda: self._async_sandbox.start(spec),
+            lambda: self._async_sandbox.start(spec, snapshot_id=snapshot_id),
         )
         return self
 
@@ -1368,6 +1374,10 @@ class Sandbox:
 
     def resume(self) -> None:
         self._runner.run("resume", self._async_sandbox.resume)
+
+    def snapshot(self, *, name: str | None = None) -> str:
+        """Blocking ``AsyncSandbox.snapshot``."""
+        return self._runner.run("snapshot", lambda: self._async_sandbox.snapshot(name=name))
 
     def stop(self) -> None:
         if self._closed:

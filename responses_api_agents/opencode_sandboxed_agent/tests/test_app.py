@@ -253,6 +253,41 @@ class TestOpenCodeSandboxedAgent:
 
         assert expected_output_items == actual_output_items
 
+    def test_null_text_keeps_the_empty_message_with_capture(self) -> None:
+        export = {"messages": [{"info": {"role": "assistant"}, "parts": [{"type": "text", "text": None}]}]}
+        hint = {}
+        for collector in (None, hint):
+            output = OpenCodeSandboxedAgent._opencode_export_to_output_items(None, export, terminal_metadata=collector)
+            assert [item.type for item in output] == ["message"]
+            assert [part.text for part in output[0].content] == [""]
+        assert hint == {}
+
+    def test_split_reply_keeps_the_original_text_for_attribution(self) -> None:
+        from nemo_gym.models.token_capture import TokenEntry, resolve_terminal
+
+        original = "<think>work</think>\n\nanswer"
+        parts = [
+            {"type": "text", "text": original},
+            {"type": "step-finish"},
+            {"type": "step-start"},
+            {"type": "text", "text": "<think>later</think>"},
+        ]
+        export = {"messages": [{"info": {"role": "assistant"}, "parts": parts}]}
+        metadata = {}
+        output = OpenCodeSandboxedAgent._opencode_export_to_output_items(None, export, terminal_metadata=metadata)
+        assert [item.type for item in output] == ["reasoning", "message", "reasoning"]
+        assert output[1].content[0].text == "\n\nanswer"
+        entry = TokenEntry(
+            capture_key="r",
+            model_call_id="kept",
+            prompt_token_ids=[1],
+            generation_token_ids=[2],
+            generation_log_probs=[-0.1],
+            output_items=[{"role": "assistant", "content": original}],
+        )
+        response = {**metadata, "output": [i.model_dump() for i in output]}
+        assert resolve_terminal([entry], response).model_call_id == "kept"
+
     def test_opencode_export_to_usages(self, opencode_export_test_data: Dict[str, Any]) -> None:
         actual_usages = OpenCodeSandboxedAgent._opencode_export_to_usages(None, opencode_export_test_data)
         expected_usages = [
@@ -2250,6 +2285,28 @@ class TestBenchmarkLifecycle:
         assert (agent_home / "agent-started").is_file()
         assert client.post.await_count == 2
         sandbox.stop.assert_awaited_once()
+
+    async def test_agent_sandbox_oom_reporting_is_opt_in(self):
+        """By default an OOM kill of the sandbox while OpenCode runs is raised as the run's error."""
+        config = self._create_config()
+        config.preinstalled_opencode = True
+        assert config.report_agent_sandbox_oom is False
+        server = OpenCodeSandboxedAgent(config=config, server_client=MagicMock(spec=ServerClient))
+        failure = sandbox_oom("OOM while OpenCode ran")
+        # Without the setting, setup and OpenCode run as one command.
+        sandbox = MagicMock(upload=AsyncMock(), exec=AsyncMock(side_effect=[failure]))
+        server._sandbox_id_to_sandbox = {"trial": sandbox}
+        server._create_opencode_config = AsyncMock(return_value={})
+        request = SimpleNamespace(
+            cookies={"sandbox_id": "trial"}, session={SESSION_ID_KEY: "trial"}, state=SimpleNamespace()
+        )
+        body = NeMoGymResponseCreateParamsNonStreaming(input=[{"role": "user", "content": "Solve"}])
+
+        with raises(NgFailureEvent) as caught:
+            await server.responses(request, body)
+
+        assert caught.value is failure
+        assert server._sandbox_id_to_run_result == {}
 
     @mark.parametrize("failure_phase", ["setup_oom", "agent_transport", "status_timeout", "io_timeout"])
     async def test_unconfirmed_agent_oom_does_not_produce_a_scored_response(

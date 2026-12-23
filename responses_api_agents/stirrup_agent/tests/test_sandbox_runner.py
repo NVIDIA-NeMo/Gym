@@ -30,7 +30,16 @@ from responses_api_agents.stirrup_agent.sandbox_runner import (
     remote_tool,
     run,
 )
-from responses_api_agents.stirrup_agent.tests.fakes import _TOOLS, _call, _ModelServer, _Resources, _resources_app
+from responses_api_agents.stirrup_agent.tests.fakes import (
+    _TOOLS,
+    _call,
+    _exa_app,
+    _malformed_exa_app,
+    _ModelServer,
+    _Resources,
+    _resources_app,
+)
+from responses_api_agents.stirrup_agent.web_tools import WebToolsSettings
 
 
 @pytest.fixture(autouse=True)
@@ -156,6 +165,29 @@ def test_the_summarization_cutoff_reaches_stirrup(tmp_path, resources, monkeypat
         model.close()
 
     assert seen["context_summarization_cutoff"] == (math.inf if cutoff is None else cutoff)
+
+
+@pytest.mark.parametrize("strip", [True, False])
+def test_an_assistant_turn_goes_back_to_the_model_as_written_unless_stripping_is_on(tmp_path, resources, strip):
+    """Training on recorded tokens needs each call to continue the previous one as the model wrote it; by default an
+    unparsed tool-call block is removed from the history sent back."""
+    workdir = tmp_path / "root"
+    workdir.mkdir()
+    reply = 'Checking first.\n<tool_call>{"name": "code_exec", "arguments": {"cmd": "true"}}</tool_call>'
+    model = _ModelServer(
+        [{"role": "assistant", "content": reply}, _call("finish", json.dumps({"reason": "done", "paths": []}))]
+    )
+    payload = _payload(model.base_url, resources.base_url, workdir)
+    payload["client"]["strip_unparsed_tool_blocks"] = strip
+    try:
+        asyncio.run(run(payload, tmp_path, Observer()))
+    finally:
+        model.close()
+    assert len(model.requests) == 2
+    (assistant,) = [m for m in model.requests[1]["messages"] if m["role"] == "assistant"]
+    content = assistant["content"]
+    text = content if isinstance(content, str) else "".join(part["text"] for part in content)
+    assert ("<tool_call>" in text) is (not strip)
 
 
 async def _cancelled_after_the_model_hangs(payload: dict, tmp_path: Path, model: _ModelServer) -> dict:
@@ -349,6 +381,82 @@ def _run_main(tmp_path: Path, payload: dict) -> dict:
     input_path.write_text(json.dumps(payload))
     main(str(input_path), str(output_path))
     return json.loads(output_path.read_text())
+
+
+def test_web_tools_are_answered_by_the_runner_and_not_the_resources_server(tmp_path, calls, resources):
+    seen = []
+    exa = _Resources(_exa_app(seen))
+    model = _ModelServer(
+        [
+            _call("web_search", json.dumps({"query": "gdp"})),
+            _call("fetch_web_page", json.dumps({"url": "https://stats.test/gdp"})),
+            _call("web_search", json.dumps({"q": "gdp"})),
+            _call("finish", json.dumps({"reason": "done", "paths": []})),
+        ]
+    )
+    payload = _payload(model.base_url, resources.base_url, tmp_path)
+    payload["web_tools"] = WebToolsSettings(base_url=exa.base_url).model_dump()
+    try:
+        output = asyncio.run(run(payload, tmp_path, Observer()))
+    finally:
+        model.close()
+        exa.close()
+
+    results = [item["output"] for item in output["output_items"] if item["type"] == "function_call_output"]
+    assert results[0] == (
+        "<results>\n<result>\n<title>GDP</title>\n<url>https://stats.test/gdp</url>\n<content>GDP grew.</content>"
+        "\n</result>\n</results>"
+    )
+    assert results[1] == "<web_fetch><url>https://stats.test/gdp</url><body>GDP grew.</body></web_fetch>"
+    # A call the tool's arguments reject reaches the model as the resources server's 422 would.
+    assert results[2] == (
+        "Tool arguments are not valid: query: Field required (type=missing). "
+        'Submitted arguments (first 500 chars): \'{"q": "gdp"}\''
+    )
+    # Only the finish call reaches the resources server, and the API gets neither its cookies nor a key.
+    assert [name for name, *_ in calls] == ["finish"]
+    assert seen == [("/search", None, None), ("/contents", None, None)]
+
+
+def test_the_model_continues_after_a_malformed_web_reply(tmp_path, calls, resources):
+    exa = _Resources(_malformed_exa_app())
+    model = _ModelServer(
+        [
+            _call("web_search", json.dumps({"query": "gdp"})),
+            _call("finish", json.dumps({"reason": "done", "paths": []})),
+        ]
+    )
+    payload = _payload(model.base_url, resources.base_url, tmp_path)
+    payload["web_tools"] = WebToolsSettings(base_url=exa.base_url).model_dump()
+    try:
+        output = asyncio.run(run(payload, tmp_path, Observer()))
+    finally:
+        model.close()
+        exa.close()
+
+    results = [item["output"] for item in output["output_items"] if item["type"] == "function_call_output"]
+    assert results[0] == "<error>search failed: a reply whose results are not a list</error>"
+    assert len(model.requests) == 2
+    assert [name for name, *_ in calls] == ["finish"]
+
+
+def test_the_model_sees_the_web_tools_description_from_the_settings(tmp_path, resources):
+    model = _ModelServer([_call("finish", json.dumps({"reason": "done"}))])
+    payload = _payload(model.base_url, resources.base_url, tmp_path)
+    payload["web_tools"] = WebToolsSettings(
+        base_url="http://search.test", search_description="Look things up."
+    ).model_dump()
+    try:
+        asyncio.run(run(payload, tmp_path, Observer()))
+    finally:
+        model.close()
+
+    tools = {t["function"]["name"]: t["function"] for t in model.requests[0]["tools"]}
+    rows = {t["name"]: t for t in _TOOLS}
+    assert tools["web_search"]["description"] == "Look things up."
+    assert tools["fetch_web_page"]["description"] == WebToolsSettings(base_url="").fetch_description
+    assert tools["web_search"]["parameters"] == rows["web_search"]["parameters"]
+    assert tools["finish"]["description"] == rows["finish"]["description"]
 
 
 def test_task_tool_calls_retry_the_connection_before_the_request_is_sent(tmp_path, resources, monkeypatch):
@@ -566,8 +674,8 @@ def test_a_model_server_error_that_is_not_a_rejected_request_still_fails_the_run
 def test_a_timed_out_command_is_a_timeout_observation_and_the_model_sees_the_failure(tmp_path, resources, monkeypatch):
     init = LocalShell.__init__
 
-    def short_timeout(self, *args):
-        init(self, *args)
+    def short_timeout(self, *args, **kwargs):
+        init(self, *args, **kwargs)
         self._shell_timeout = 1
 
     monkeypatch.setattr(sandbox_runner.LocalShell, "__init__", short_timeout)

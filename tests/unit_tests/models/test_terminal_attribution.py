@@ -1064,6 +1064,47 @@ def test_assemble_unattributed_aux_rollout_keeps_the_strict_policy():
     assert built["metrics"]["terminal_attribution"]["method"] == "none"
 
 
+@pytest.mark.parametrize("valid_binding", [False, True], ids=["label", "fingerprint"])
+def test_echoed_request_metadata_preserves_literal_content_attribution(valid_binding: bool) -> None:
+    literal = "<think>literal</think> stays"
+    entries = [_entry("literal", [1], [2], text=literal), _entry("other", [3], [4], text="different")]
+    output = [_assistant_item(literal)]
+    label = "ordinary caller label"
+    if valid_binding:
+        # Even a well-formed caller value pointing to the other call has no bearing on attribution.
+        other = assistant_fingerprint(entries[1].output_items)
+        label = f"{FINGERPRINT_VERSION}:{assistant_fingerprint(output)}:{other}"
+    response = {"output": output, "metadata": {"ng_terminal_text_fingerprint": label}}
+    attribution = resolve_terminal(entries, response)
+    assert attribution.model_call_id == "literal", attribution
+    assert attribution.method == "content_output"
+
+
+def test_split_text_requires_the_complete_served_output_and_the_scored_final_message():
+    from nemo_gym.models.token_capture.terminal import terminal_text_metadata
+
+    original = "<think>work</think>\tanswer"
+    response = {
+        **terminal_text_metadata(served_text=original, scored_text="answer"),
+        "output": [_assistant_item("answer")],
+    }
+    bare = _entry("bare", [1], [2], text="answer")
+    served = _entry("served", [3], [4], text=original)
+    other = _entry("other", [5], [6], text=original)
+    assert not resolve_terminal([bare], response).attributed
+    assert "content_ambiguous" in resolve_terminal([bare, served, other], response).reason
+    assert "witness_disagreement" in resolve_terminal([bare, served], response, "bare").reason
+    changed = {**response, "output": [_assistant_item("answer"), _assistant_item("another answer")]}
+    assert not resolve_terminal([served], changed).attributed
+    assert not resolve_terminal(
+        [served], {**response, "output": [*response["output"], _tool_call_item("t")]}
+    ).attributed
+    assert not resolve_terminal([served], {**response, "ng_terminal_text_fingerprint": 9}).attributed
+    # Without a split reported by the harness, tags remain literal in either direction.
+    assert not resolve_terminal([served], {"output": response["output"]}).attributed
+    assert resolve_terminal([bare, served], {"output": [_assistant_item(original)]}).model_call_id == "served"
+
+
 def test_assemble_attributed_but_undeliverable_chain_masks():
     # The named terminal is not among the buildable entries.
     built = _assemble(

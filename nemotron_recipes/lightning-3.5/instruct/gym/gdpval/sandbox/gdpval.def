@@ -1,17 +1,5 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-#
+# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # GDPval-AA v2 sandbox.
 #
 # Aligned to the environment Artificial Analysis publishes for GDPval-AA v2:
@@ -281,12 +269,19 @@ From: debian:trixie
     else
         grep -E '^[A-Za-z0-9]' "$REQ" > "$EFFECTIVE"
     fi
+    # Replace the snapshot's serializer; retain the published manifest for provenance.
+    grep '^orjson==' "$EFFECTIVE" >> "$EXCLUDED"
+    sed '/^orjson==/d' "$EFFECTIVE" > /tmp/gdpval_requirements.txt
+    mv /tmp/gdpval_requirements.txt "$EFFECTIVE"
+    printf '%s\n' 'meteorjson==3.13.0' 'meteorjson-orjson==0.1.0' >> "$EFFECTIVE"
     echo "[gdpval.def] installing $(wc -l < "$EFFECTIVE") pins on $ARCH"
 
     # This MUST fully succeed: a pin that will not install means this sif is not
     # the advertised sandbox, and shipping it anyway would silently invalidate
     # every rollout run in it.
-    $PIP -r "$EFFECTIVE"
+    # The snapshot pins the full closure; prevent transitive upstream orjson installs.
+    $PIP --no-deps -r "$EFFECTIVE"
+    python /opt/gdpval/verify_gdpval_sandbox.py --dependencies-only
 
     # Fail loud if the pinned install did not land what the prompt advertises.
     # Import names differ from distribution names, hence the explicit mapping.

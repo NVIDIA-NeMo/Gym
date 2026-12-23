@@ -8,6 +8,7 @@ genrm_mmrb1_benchmark_agent:
       datasets:
         - name: genrm_mmrb1
           type: benchmark
+          taskset: genrm_mmrb1/genrm
           jsonl_fpath: benchmarks/genrm_mmrb1/data/genrm_mmrb1_genrm_validation.jsonl
           prepare_script: benchmarks/genrm_mmrb1/prepare.py
           prompt_config: null

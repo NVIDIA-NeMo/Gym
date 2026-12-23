@@ -1,16 +1,5 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """GDPVal pairwise comparison judging.
 
 Used by the GDPVal resources server's ``verify`` (per-task pairwise judge
@@ -1687,6 +1676,26 @@ def filter_media_eligible_judges(
     return eligible, exclusions
 
 
+def native_pdf_stats(*sections: list[dict]) -> dict[str, int]:
+    """Page, document and byte totals of the native PDF data URLs in *sections*."""
+    from resources_servers.gdpval.media_conversion import pdf_page_count
+
+    pages = documents = byte_count = 0
+    prefix = "data:application/pdf;base64,"
+    for section in sections:
+        for block in section:
+            if block.get("type") != "image_url":
+                continue
+            url = str((block.get("image_url") or {}).get("url", ""))
+            if not url.startswith(prefix):
+                continue
+            payload = base64.b64decode(url[len(prefix) :], validate=True)
+            documents += 1
+            byte_count += len(payload)
+            pages += pdf_page_count(payload)
+    return {"pages": pages, "documents": documents, "bytes": byte_count}
+
+
 def plan_native_pdf_overflow(
     sections: dict[str, list[dict]],
     *,
@@ -1921,6 +1930,23 @@ def preflight_judge_transport(
         submission_a=sections["submission_a"],
         submission_b=sections["submission_b"],
     )
+    return preflight_request_transport(judge, messages, telemetry=telemetry, telemetry_context=telemetry_context)
+
+
+def preflight_request_transport(
+    judge: Judge,
+    messages: list[dict],
+    *,
+    telemetry: JudgeTelemetrySink | None = None,
+    telemetry_context: Optional[dict[str, Any]] = None,
+    ignore_reasons: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
+    """Check one built request against *judge*'s transport caps and return the receipt.
+
+    Shared by pairwise comparison and rubric scoring; *judge* only needs the cap
+    attributes (a ``ResolvedJudge`` works). *ignore_reasons* names reasons that are
+    still visible in the receipt (``loss_markers``) but do not make it ineligible.
+    """
     create_kwargs = merge_create_kwargs(
         {
             "model": judge.model,
@@ -1968,6 +1994,7 @@ def preflight_judge_transport(
         reasons.append("provider_total_image_byte_cap")
     if judge.max_video_files is not None and video_count > judge.max_video_files:
         reasons.append("provider_video_count_cap")
+    reasons = [reason for reason in reasons if reason not in ignore_reasons]
     receipt = {
         "eligible": not reasons,
         "judge": judge.name,
