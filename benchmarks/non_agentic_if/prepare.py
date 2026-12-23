@@ -115,8 +115,8 @@ def prepared_rows(directory: Path, pin: dict) -> Iterator[dict]:
         item_id = row["id"]
         if row["membership"] != members[item_id]:
             raise ValueError("Request membership mismatch")
-        # Gym collates these rows into the run directory. Only the driver reads
-        # the exact private Chat request from the verified registry cache.
+        # Gym collates these rows into the run directory. The driver and verifier
+        # read exact private requests from the verified registry cache.
         yield {
             "task_id": item_id,
             "responses_create_params": {"input": []},

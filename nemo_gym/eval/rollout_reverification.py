@@ -867,6 +867,11 @@ def _build_verify_payload(
         task_data = fields.pop("task_data", {})
         if not isinstance(task_data, dict):
             raise ConfigError("reverify: task_input.task_data must be an object")
+        # Nested task fields must not override the collected task source or group coordinates.
+        task_data = dict(task_data)
+        for key in (TASK_SOURCE_KEY_NAME, "_ng_group_id", "_ng_group_attempt"):
+            task_data.pop(key, None)
+            fields.pop(key, None)
         for key in fields.keys() & task_data.keys():
             if fields[key] != task_data[key]:
                 raise ConfigError(f"reverify: conflicting task field {key!r} inside and outside task_data")
@@ -1582,28 +1587,30 @@ def bind_judge_failures(
     cap = store.manifest.max_rollout_attempts
     if cap is None:
         raise ConfigError(f"{source} has no saved failure cap; judge-only settlement needs one. Nothing was judged.")
-    spent = set()
-    for row in store.failures():
+    # Keep only the rows we will re-judge. A single judge failure can trigger a scan of a whole run.
+    failures = {}
+    for row in store.iter_failures():
+        if not _is_judge_failure(row):
+            continue
         identity = logical_rollout_id(row)
-        if _is_judge_failure(row) and store._state.failure_count(identity) >= cap:
+        if store._state.failure_count(identity) >= cap:
             if not skip_spent:
                 raise ConfigError(
                     f"Rollout {identity!r} has spent its {cap} saved failure attempts; nothing was judged."
                 )
-            spent.add(identity)
-    saved_results = {
-        logical_rollout_id(row): row for row in store.selected("success") if _reverifiable_saved_result(row)
-    }
+            continue
+        failures[identity] = row
+    saved_results = set()
+    for row in store.iter_selected("success"):
+        if _reverifiable_saved_result(row):
+            identity = logical_rollout_id(row)
+            failures[identity] = row
+            saved_results.add(identity)
     return {
         "manifest": store.manifest.model_dump_json(),
         "materialized": materialized_path_for(store.output).read_bytes(),
-        "failures": {
-            logical_rollout_id(row): row
-            for row in store.failures()
-            if _is_judge_failure(row) and logical_rollout_id(row) not in spent
-        }
-        | saved_results,
-        "saved_results": set(saved_results),
+        "failures": failures,
+        "saved_results": saved_results,
     }
 
 

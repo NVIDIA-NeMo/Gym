@@ -4,7 +4,9 @@
 
 import hashlib
 import json
+from pathlib import Path
 
+from benchmarks.non_agentic_if.prepare import digest
 from nemo_gym.models import reconstruct_upstream_chat_completion
 
 
@@ -182,3 +184,72 @@ def judge_projection(
             "visible_extraction_rule": EMPTY_RULE,
         }
     return payload, receipt
+
+
+FROZEN_CHAT_FIELDS = {
+    "chat_template_kwargs",
+    "max_tokens",
+    "messages",
+    "model",
+    "reasoning_effort",
+    "seed",
+    "stream",
+    "temperature",
+    "top_p",
+}
+
+
+def policy_request(row: dict, model: str) -> dict:
+    frozen = row["baseline_request"]
+    if frozen.keys() - FROZEN_CHAT_FIELDS:
+        raise ValueError("Frozen policy requests cannot include provider-managed context or tool grants")
+    if canonical_hash({"messages": frozen["messages"]}) != row["baseline_provenance"]["input_sha256"]:
+        raise ValueError("Policy messages differ from the frozen input")
+    return {**frozen, "model": model}
+
+
+def stored_capture(completion: dict, captures: Path) -> tuple[dict, bytes, str]:
+    metrics = completion["metrics"]
+    capture_sha = metrics["upstream_chat_capture_sha256"]
+    raw_sha = metrics["upstream_chat_stream_sha256"]
+    if any(len(value) != 64 or any(c not in "0123456789abcdef" for c in value) for value in (capture_sha, raw_sha)):
+        raise ValueError("Invalid upstream capture handle")
+    receipt = captures / f"{capture_sha}.json"
+    path = captures / f"{raw_sha}.sse"
+    if digest(receipt) != capture_sha or digest(path) != raw_sha:
+        raise ValueError("Upstream capture bytes do not match the served Chat Completion")
+    evidence = json.loads(receipt.read_bytes())
+    if evidence["response_sha256"] != raw_sha:
+        raise ValueError("Upstream request is bound to a different response")
+    return evidence["request"], path.read_bytes(), capture_sha
+
+
+def response_params(request: dict) -> dict:
+    """Keep each text turn separate. Participant names have no Responses input field."""
+    items = []
+    names = {}
+    for index, message in enumerate(request["messages"]):
+        content = message["content"]
+        if isinstance(content, list):
+            if any(part["type"] != "text" for part in content):
+                raise ValueError("Expected text-only inputs")
+            content = [{"type": "input_text", "text": part["text"]} for part in content]
+        items.append({"type": "message", "role": message["role"], "content": content})
+        if "name" in message:
+            names[str(index)] = message["name"]
+    metadata = {"extra_body": json.dumps({"seed": request["seed"]})}
+    if names:
+        metadata["chat_message_names"] = json.dumps(names)
+    if "chat_template_kwargs" in request:
+        metadata["chat_template_kwargs"] = json.dumps(request["chat_template_kwargs"])
+    params = {
+        "input": items,
+        "metadata": metadata,
+        "temperature": request["temperature"],
+        "max_output_tokens": request["max_tokens"],
+    }
+    if "reasoning_effort" in request:
+        params["reasoning"] = {"effort": request["reasoning_effort"]}
+    if "top_p" in request:
+        params["top_p"] = request["top_p"]
+    return params

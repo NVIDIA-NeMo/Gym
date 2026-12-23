@@ -763,6 +763,28 @@ class TestSanitizeStreamingBody:
         assert cleaned["instructions"] == "You are Codex.\n\n<permissions>"
         assert [i["role"] for i in cleaned["input"]] == ["user"]
 
+    def test_hoisting_joins_message_parts_with_a_newline(self) -> None:
+        # Codex can send one leading developer message as several text parts.
+        cleaned, _ = sanitize_streaming_responses_body(
+            {
+                "stream": True,
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "developer",
+                        "content": [
+                            {"type": "input_text", "text": "<skills_instructions>"},
+                            {"type": "input_text", "text": ""},
+                            {"type": "input_text", "text": "<permissions instructions>"},
+                        ],
+                    },
+                    {"type": "message", "role": "developer", "content": "<environment_context>"},
+                    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+                ],
+            }
+        )
+        assert cleaned["instructions"] == "<skills_instructions>\n<permissions instructions>\n\n<environment_context>"
+
     def test_hoisting_prepends_existing_instructions(self) -> None:
         cleaned, _ = sanitize_streaming_responses_body(
             {

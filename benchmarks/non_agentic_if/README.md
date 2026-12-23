@@ -24,18 +24,22 @@ gym eval run --benchmark non_agentic_if \
 ```
 
 Use the standard vLLM model server with an endpoint that supplies its context
-length, tokenizer count, token IDs and log probabilities. The rollout driver
-sends the original Chat Completions history to preserve named participants and
-adjacent assistant turns. It uses seed 17, temperature 0.7 and context-bounded
+length, tokenizer count, token IDs and log probabilities. The model server preserves named
+participants, multipart text and adjacent assistant turns. The benchmark
+uses seed 17, temperature 0.7 and context-bounded
 caps of 32,768, 65,536 and 131,072 tokens. The verified upstream stream, full
 Responses output, and visible judge projection are stored separately. Tool
 calls stay inert. This benchmark fixes the request controls, so run without
 additional overrides or repeats.
 
-The rollout driver calls the stock Model Server's Chat route directly to
-preserve the frozen messages and request controls. There is no agent session
-or tool grant. The Environment Server reaggregates saved outcomes. Gym
-records one materialized input row per selected task before policy dispatch.
+Gym collects each turn through `RolloutCollectionHelper.run_examples`,
+`single_agent_turn_legacy`, `simple_agent` and `vllm_model`. The
+[resources server](../../resources_servers/non_agentic_if/README.md)
+verifies the captured request and grades the visible answer in `verify()`.
+Gym forwards aggregation to the same server. The benchmark driver records the
+selected inventory, schedules the next cap only for a verified incomplete
+delivery, and resumes pending judgments without regenerating policy answers.
+A failing grade never advances the cap.
 
 For new EFB scores, select `NON_AGENTIC_IF_JUDGE_PROFILE=inference_hub_v1` and
 supply `NON_AGENTIC_IF_JUDGE_API_KEY` through your runtime secret configuration.
@@ -51,10 +55,34 @@ reported as unscored. The complete accuracy metric requires valid grades for
 all 571 cases. Scores from bounded smoke runs carry the selected and scored
 denominators.
 
+## Real rollout results
+
+A deployed GLM-5.3 smoke run selected 5 of 571 cases with seed 17,
+temperature 0.7 and eager execution. The judge used GPT-6.2 Sol through
+Inference Hub (`inference_hub_v1`). These generations predate the migration
+to the shipped single-turn environment.
+
+| Stage | Generated | Pass | Fail | Unscored | Missing |
+|---|---:|---:|---:|---:|---:|
+| Initial run (`c94c5468`) | 5 | 0 | 4 | 1 | 0 |
+| After recovery (`10c50ca2`) | 5 | 0 | 5 | 0 | 0 |
+
+The first run rejected one multipart text observation before grading. Recovery
+reused all five answers and four valid grades and made one additional judge
+call. One of six criteria passed and five failed. All five rollouts passed
+Gym's health checks. Accuracy among scored cases was 0/5. The other 566 cases
+were outside this run, so complete accuracy is undefined.
+
+An offline replay through the resources verifier reproduced all five case
+grades and all six criterion decisions. It checked the original generation
+binding and the separate recovery binding, preserved reasoning, token IDs and
+log probabilities, and made zero model calls. This replay checks verification
+against saved answers. It does not measure fresh generation on the new path.
+
 The archived GLM-5.3 run on this cohort has 256 passes, 315 failures and zero
 unscored cases out of 571, for a mean binary reward of 0.4483. It used seed 17
-and temperature 0.7. These grades describe the historical evaluation. Measure
-the current Gym and Inference Hub profile with a separate run.
+and temperature 0.7. These grades describe the historical evaluation. They use a
+separate scoring protocol from the smoke run.
 
 Keep rollout artifacts and judge receipts private. A new provider, judge model,
 or scoring protocol needs a separate run. Resume can reuse a verified response

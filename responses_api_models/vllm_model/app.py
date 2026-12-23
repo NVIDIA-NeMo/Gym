@@ -972,6 +972,8 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     request_timeout_seconds: Optional[PositiveFloat] = None
     # Preserve upstream delivery evidence for benchmarks that require a real stream.
     upstream_chat_stream: bool = False
+    # Replay one text message per Responses input item, including adjacent assistant turns.
+    preserve_chat_message_layout: bool = False
     upstream_chat_capture_dir: Path | None = None
     # Wall-clock cap on connection-error retries per model call, on every client including
     # rebuilt endpoint clients. None waits without limit so a training run can ride out an engine restart.
@@ -1614,6 +1616,40 @@ class VLLMModel(SimpleResponsesAPIModel):
         chat = self._converter.responses_to_chat_completion_create_params(
             body, drop_unrepresentable_request_fields=self.config.drop_unrepresentable_request_fields
         )
+        if self.config.preserve_chat_message_layout:
+            # Chat has a participant name and distinct assistant turns that the standard
+            # Responses conversion cannot represent after it folds adjacent output items.
+            if not isinstance(body.input, list) or body.instructions or body.tools:
+                raise HTTPException(422, "Preserving Chat layout requires a list of text messages without tools")
+            try:
+                names = json.loads((body.metadata or {}).get("chat_message_names", "{}"))
+            except (TypeError, ValueError) as error:
+                raise HTTPException(422, "Expected a JSON object of Chat participant names") from error
+            if not isinstance(names, dict) or not all(isinstance(value, str) for value in names.values()):
+                raise HTTPException(422, "Invalid Chat participant name or message index")
+            messages = []
+            for index, item in enumerate(body.input):
+                message = item.model_dump(mode="json", exclude_none=True)
+                if message.get("type") != "message" or message.get("role") not in {
+                    "user",
+                    "assistant",
+                    "system",
+                    "developer",
+                }:
+                    raise HTTPException(422, "Expected text messages for Chat replay")
+                content = message["content"]
+                if isinstance(content, list):
+                    if any(part.get("type") != "input_text" for part in content):
+                        raise HTTPException(422, "Expected input_text for Chat replay")
+                    content = [{"type": "text", "text": part["text"]} for part in content]
+                messages.append({"role": message["role"], "content": content})
+                if str(index) in names:
+                    messages[-1]["name"] = names.pop(str(index))
+            if names:
+                raise HTTPException(422, "Unknown Chat participant message index")
+            chat = NeMoGymChatCompletionCreateParamsNonStreaming.model_validate(
+                chat.model_dump(exclude_unset=True) | {"messages": messages}
+            )
         effort = getattr(request.state, _UNLISTED_REASONING_EFFORT_STATE, None) if request is not None else None
         if self.config.forward_unvalidated_reasoning_effort and isinstance(effort, str):
             # Assigned, not validated: the chat params type reasoning_effort with the SDK literal
@@ -1639,7 +1675,7 @@ class VLLMModel(SimpleResponsesAPIModel):
             chat_completion=chat_completion_response,
             # Keep the backend envelope id only for captured requests. Terminal
             # attribution matches it to the ledger row.
-            preserve_envelope_id=self._preserve_envelope_id(),
+            preserve_envelope_id=self._preserve_envelope_id() or self.config.upstream_chat_stream,
         )
 
         execution = getattr(request.state, "nemo_gym_model_execution", {})
@@ -1947,6 +1983,12 @@ class VLLMModel(SimpleResponsesAPIModel):
                 else:
                     raise NotImplementedError
 
+        if self.config.preserve_chat_message_layout:
+            # These fields configure the conversion, not the engine.
+            for key in ("chat_message_names", "extra_body", "chat_template_kwargs"):
+                metadata.pop(key, None)
+            if not metadata:
+                body_dict.pop("metadata", None)
         if extra_body:
             body_dict = merge_chat_extra_body(body_dict, extra_body=extra_body)
         if row_effort is not None:

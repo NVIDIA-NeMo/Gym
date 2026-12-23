@@ -10,16 +10,29 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import yaml
 from aiohttp import ClientConnectionError, ClientPayloadError, ConnectionTimeoutError
-from fastapi import Request
+from fastapi import HTTPException, Request
 
-from benchmarks.non_agentic_if import judge as judge_runtime
 from benchmarks.non_agentic_if import rollout_driver
-from benchmarks.non_agentic_if.delivery import canonical_bytes, canonical_hash, visible_delivery
-from benchmarks.non_agentic_if.reporting import aggregate
-from benchmarks.non_agentic_if.scoring import validate_review
 from nemo_gym.client.server_client import ServerClient
 from nemo_gym.config.global_config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME
+from nemo_gym.core import (
+    NeMoGymChatCompletion,
+    NeMoGymResponseCreateParamsNonStreaming,
+    maybe_rollout_id_from_run_body,
+)
+from nemo_gym.models import ChatCompletionsConverter
 from nemo_gym.models.model_call_capture import reconstruct_upstream_chat_completion
+from resources_servers.non_agentic_if import judge as judge_runtime
+from resources_servers.non_agentic_if.delivery import (
+    canonical_bytes,
+    canonical_hash,
+    policy_request,
+    response_params,
+    visible_delivery,
+)
+from resources_servers.non_agentic_if.reporting import aggregate
+from resources_servers.non_agentic_if.scoring import validate_review
+from resources_servers.non_agentic_if.verifier import Verifier, VerifyRequest
 from responses_api_models.vllm_model.app import VLLMModel, VLLMModelConfig
 
 
@@ -56,35 +69,56 @@ def test_frozen_policy_fields_reject_provider_context_and_tools(field: str, valu
         "baseline_provenance": {"input_sha256": canonical_hash({"messages": messages})},
     }
     with pytest.raises(ValueError, match="provider-managed context or tool grants"):
-        rollout_driver._policy_request(row, "test-model")
+        policy_request(row, "test-model")
     del row["baseline_request"][field]
-    assert rollout_driver._policy_request(row, "test-model") == {"messages": messages, "model": "test-model"}
+    assert policy_request(row, "test-model") == {"messages": messages, "model": "test-model"}
 
 
 @pytest.mark.parametrize("unsent", [True, False])
 async def test_policy_dispatch_resumes_only_if_known_unsent(tmp_path, monkeypatch, unsent: bool) -> None:
     error_type = ConnectionTimeoutError if unsent else ClientConnectionError
-    response = AsyncMock()
-    response.raise_for_status = lambda: None
-    client = SimpleNamespace(request=AsyncMock(side_effect=[error_type("disconnected"), response]))
-    monkeypatch.setattr(rollout_driver, "get_response_json", AsyncMock(return_value={"id": "synthetic"}))
+    helper = MagicMock()
+    response = AsyncMock(side_effect=[error_type("disconnected"), ({}, {"id": "synthetic"})])
+    runs = MagicMock()
+    runs.__iter__.side_effect = lambda: iter([response()])
+    runs.aclose = AsyncMock()
+    helper.run_examples.return_value = runs
     attempt = tmp_path / "attempt"
-    request = {"model": "policy", "seed": 17, "max_tokens": 32768}
+    request = {"task_id": "synthetic"}
     with pytest.raises(RuntimeError, match="before dispatch" if unsent else "ambiguous policy dispatch"):
-        await rollout_driver._completion(client, request, attempt, rollout_id="0-0")
+        await rollout_driver._completion(helper, request, attempt)
     if unsent:
-        assert await rollout_driver._completion(client, request, attempt, rollout_id="0-0") == {"id": "synthetic"}
-        assert await rollout_driver._completion(client, request, attempt, rollout_id="0-0") == {"id": "synthetic"}
-        assert client.request.await_count == 2
+        assert await rollout_driver._completion(helper, request, attempt) == {"id": "synthetic"}
+        assert await rollout_driver._completion(helper, request, attempt) == {"id": "synthetic"}
     else:
         with pytest.raises(RuntimeError, match="ambiguous policy dispatch"):
-            await rollout_driver._completion(client, request, attempt, rollout_id="0-0")
-        client.request.assert_awaited_once()
-    for call in client.request.await_args_list:
-        assert call.kwargs["json"] == request
-        assert call.kwargs["url_path"] == "/ng-rollout/0-0/v1/chat/completions"
-        assert call.kwargs["_max_num_tries"] == 1
-        assert call.kwargs["_resend_after_disconnect"] is False
+            await rollout_driver._completion(helper, request, attempt)
+    assert helper.run_examples.call_count == runs.aclose.await_count == (2 if unsent else 1)
+    for call in helper.run_examples.call_args_list:
+        assert call.args == ([request],)
+        assert call.kwargs["retry_requests"] is False
+
+
+async def test_deferred_judge_resumes_without_another_policy_call(tmp_path, monkeypatch):
+    helper = MagicMock()
+    response = AsyncMock()
+    response.raise_for_status = lambda: None
+    helper.setup_server_client.return_value.request = AsyncMock(return_value=response)
+    monkeypatch.setattr(
+        rollout_driver, "get_response_json", AsyncMock(return_value={"status": "graded", "grade": "pass"})
+    )
+    request = {"task_id": "synthetic"}
+    (tmp_path / "request.json").write_bytes(canonical_bytes(request))
+    saved = {"status": "judge_deferred", "response": {"id": "answer"}, "ng_trajectory": {"retained": True}}
+    (tmp_path / "completion.json").write_bytes(canonical_bytes(saved))
+    for _ in range(2):
+        result = await rollout_driver._completion(helper, request, tmp_path)
+        assert result == saved | {"status": "graded", "grade": "pass"}
+    helper.run_examples.assert_not_called()
+    verify = helper.setup_server_client.return_value.request
+    verify.assert_awaited_once()
+    assert verify.call_args.kwargs["url_path"] == "/verify"
+    assert verify.call_args.kwargs["json"] == request | {"response": saved["response"]}
 
 
 @pytest.mark.parametrize("status, model", [(200, judge_runtime.HUB_MODEL), (200, "another-model"), (401, "")])
@@ -204,59 +238,90 @@ async def test_first_complete_stream_is_scored_once_and_retained(
     }
     completions = iter([incomplete, completion])
 
-    async def deliver(_client, _request, directory, *, rollout_id):
-        response = next(completions)
+    work = tmp_path / canonical_hash(row["id"])
+    (tmp_path / "requests.jsonl").write_bytes(canonical_bytes(row))
+    (tmp_path / "criteria.jsonl").write_bytes(
+        canonical_bytes({"id": row["id"], "criteria": [{"criterion_id": "cedar", "mechanical_checks": []}]})
+    )
+    (tmp_path / "release_manifest.json").write_bytes(b"{}")
+    binding = {
+        "model": {"id": "policy", "max_model_len": 131072},
+        "requested_ids": [row["id"]],
+        "release_profile": {"context_bounded_output_caps": [32768, 65536, 131072]},
+        "release": canonical_hash({}),
+        "judge_profile": judge_runtime.judge_settings(judge_runtime.INFERENCE_HUB_PROFILE),
+    }
+    (tmp_path / "run-binding.json").write_bytes(canonical_bytes(binding))
+    verifier = Verifier(tmp_path, tmp_path, tmp_path, judge_runtime.INFERENCE_HUB_PROFILE)
+
+    async def deliver(_helper, request, directory):
+        chat = next(completions)
+        params = NeMoGymResponseCreateParamsNonStreaming.model_validate(request["responses_create_params"])
+        response = ChatCompletionsConverter(return_token_id_information=True).chat_completion_to_response(
+            params.model_copy(update={"model": "policy"}),
+            NeMoGymChatCompletion.model_validate(chat),
+            preserve_envelope_id=True,
+        )
+        result = await verifier.verify(VerifyRequest.model_validate(request | {"response": response}))
         directory.mkdir()
-        (directory / "completion.json").write_bytes(canonical_bytes(response))
-        return response
+        (directory / "request.json").write_bytes(canonical_bytes(request))
+        (directory / "completion.json").write_bytes(canonical_bytes(result.model_dump(mode="json")))
+        return result.model_dump(mode="json")
 
     generate = AsyncMock(side_effect=deliver)
-    attempt = tmp_path / "work/judge/attempt-1"
+    attempt = work / "judge/attempt-1"
     attempt.mkdir(parents=True)
     for name in ("binding.json", "response.json", "http-status", "hub-response.json"):
         (attempt / name).write_bytes(b"original")
     (attempt.parent / "result.json").write_text("{}")
     judge = AsyncMock(return_value={"grade": grade, "status": "graded", "response": {}, "attempt": 1})
     monkeypatch.setattr(rollout_driver, "_completion", generate)
-    monkeypatch.setattr(rollout_driver, "assess", judge)
+    monkeypatch.setattr(verifier, "evaluate", judge)
     engine = AsyncMock()
     engine.create_tokenize.return_value = {"count": 100}
     kwargs = {
         "judge_profile": judge_runtime.INFERENCE_HUB_PROFILE,
-        "client": AsyncMock(),
+        "helper": MagicMock(),
         "engine": engine,
         "model": "policy",
         "context": 131072,
-        "manifest_hash": "a" * 64,
+        "manifest_hash": canonical_hash(binding),
         "caps": [32768, 65536, 131072],
-        "rollout": {TASK_INDEX_KEY_NAME: 7, ROLLOUT_INDEX_KEY_NAME: 0},
-        "capture_dirs": [tmp_path / "model-calls"] if grade == "pass" else [],
+        "rollout": {
+            "task_id": row["id"],
+            "verifier_metadata": {"task_id": row["id"]},
+            TASK_INDEX_KEY_NAME: 7,
+            ROLLOUT_INDEX_KEY_NAME: 0,
+        },
     }
-    criteria = [{"criterion_id": "synthetic-criterion", "mechanical_checks": []}]
     if grade is None:
         # A malformed model envelope must leave the answer available for recovery.
-        completion["created"] = "invalid"
-        with pytest.raises(RuntimeError, match="represent the policy turn"):
-            await rollout_driver._evaluate(row, criteria, tmp_path / "work", tmp_path, tmp_path, **kwargs)
-        assert not (tmp_path / "work/result.json").exists()
+        completion["id"] = "another-answer"
+        with pytest.raises(RuntimeError, match="saved episode"):
+            await rollout_driver._evaluate(row, work, tmp_path, **kwargs)
+        assert not (work / "result.json").exists()
         judge.assert_not_awaited()
         return
-    result = await rollout_driver._evaluate(row, criteria, tmp_path / "work", tmp_path, tmp_path, **kwargs)
-    resumed = await rollout_driver._evaluate(row, criteria, tmp_path / "work", tmp_path, tmp_path, **kwargs)
+    result = await rollout_driver._evaluate(row, work, tmp_path, **kwargs)
+    resumed = await rollout_driver._evaluate(row, work, tmp_path, **kwargs)
 
     assert result == resumed
     assert result["reward"] == float(grade == "pass")
     assert result["mask_sample"] is False
-    if kwargs["capture_dirs"]:
-        invocation = result["ng_trajectory"]["invocations"][0]
-        assert invocation["conversation"][0]["content"] == [{"type": "input_text", "text": "Say Cedar."}]
-        assert invocation["model_calls"][0]["response_id"] == completion["id"]
+    assert result["responses_create_params"]["input"][0]["content"] == [{"type": "input_text", "text": "Say Cedar."}]
+    assert result["response"]["id"] == completion["id"]
     assert "Private reasoning." in json.dumps(result["response"])
     assert any(item.get("generation_token_ids") == [3, 4] for item in result["response"]["output"])
     assert any(item.get("generation_log_probs") == [-0.1, -0.2] for item in result["response"]["output"])
-    assert [call.args[1]["max_tokens"] for call in generate.await_args_list] == [32768, 65536]
-    assert all(call.args[1]["seed"] == 17 for call in generate.await_args_list)
-    assert [call.kwargs["rollout_id"] for call in generate.await_args_list] == ["7-0", "7-0-a1"]
+    assert [call.args[1]["responses_create_params"]["max_output_tokens"] for call in generate.await_args_list] == [
+        32768,
+        65536,
+    ]
+    assert all(
+        json.loads(call.args[1]["responses_create_params"]["metadata"]["extra_body"])["seed"] == 17
+        for call in generate.await_args_list
+    )
+    assert [maybe_rollout_id_from_run_body(call.args[1]) for call in generate.await_args_list] == ["7-0", "7-0-a1"]
     judge.assert_awaited_once()
     projection = judge.call_args.args[0]
     assert projection["input_request"]["messages"] == messages
@@ -265,20 +330,20 @@ async def test_first_complete_stream_is_scored_once_and_retained(
     for receipt in attempt.iterdir():
         receipt.write_bytes(b"changed")
         with pytest.raises(ValueError, match="original receipts"):
-            await rollout_driver._evaluate(row, criteria, tmp_path / "work", tmp_path, tmp_path, **kwargs)
+            await rollout_driver._evaluate(row, work, tmp_path, **kwargs)
         receipt.write_bytes(b"original")
 
     capture_path = tmp_path / f"{raw_hash}.sse"
     capture_path.write_bytes(raw + b"corruption")
     with pytest.raises(ValueError, match="original receipts"):
-        await rollout_driver._evaluate(row, criteria, tmp_path / "work", tmp_path, tmp_path, **kwargs)
+        await rollout_driver._evaluate(row, work, tmp_path, **kwargs)
     capture_path.write_bytes(raw)
-    saved_path = tmp_path / "work" / "result.json"
+    saved_path = work / "result.json"
     saved = json.loads(saved_path.read_bytes())
     saved["result"]["output"]["reward"] = 1 - result["reward"]
     saved_path.write_bytes(canonical_bytes(saved))
     with pytest.raises(ValueError, match="original result or run binding"):
-        await rollout_driver._evaluate(row, criteria, tmp_path / "work", tmp_path, tmp_path, **kwargs)
+        await rollout_driver._evaluate(row, work, tmp_path, **kwargs)
     assert generate.await_count == 2
     judge.assert_awaited_once()
 
@@ -527,6 +592,7 @@ async def test_run_materializes_selected_tasks_before_dispatch_and_checks_resume
         "model": "policy",
         "api_key": "test-token",
         "upstream_chat_stream": True,
+        "preserve_chat_message_layout": True,
         "return_token_id_information": True,
         "preserve_reasoning_in_assistant_content": True,
         "forward_request_chat_template_kwargs": True,
@@ -557,6 +623,14 @@ async def test_run_materializes_selected_tasks_before_dispatch_and_checks_resume
     evaluation = AsyncMock(side_effect=evaluate)
     monkeypatch.setattr(rollout_driver, "_evaluate", evaluation)
     resolved = {"policy_model": {"responses_api_models": {"vllm_model": policy}}}
+    resolved["non_agentic_if_resources"] = {
+        "resources_servers": {
+            "non_agentic_if": {
+                "capture_dir": policy["upstream_chat_capture_dir"],
+                "receipt_dir": str(output) + ".receipts",
+            }
+        }
+    }
     for override in (
         {"preserve_reasoning_in_assistant_content": False},
         {"chat_template_kwargs": {"reasoning_effort": "max"}},
@@ -642,8 +716,28 @@ def test_benchmark_preserves_literal_reasoning_in_assistant_history(tmp_path):
     )
     server = VLLMModel(config=VLLMModelConfig(**policy), server_client=MagicMock(spec=ServerClient))
     text = "<think>Fictional note.</think> North shore."
-    history = [{"role": "assistant", "content": text}, {"role": "user", "content": "Continue."}]
+    history = [
+        {"role": "assistant", "content": text},
+        {"role": "assistant", "content": "Again."},
+        {"role": "user", "name": "planner", "content": [{"type": "text", "text": "Continue."}]},
+    ]
+    request = {
+        "messages": history,
+        "seed": 17,
+        "temperature": 0.7,
+        "max_tokens": 32768,
+        "top_p": 0.95,
+        "chat_template_kwargs": {"enable_thinking": True},
+    }
+    body = NeMoGymResponseCreateParamsNonStreaming.model_validate(response_params(request))
+    chat = server._responses_to_chat_request(body)
     wire = server._preprocess_chat_completion_create_params(
-        Request({"type": "http", "headers": []}), {"messages": history}
+        Request({"type": "http", "headers": []}), chat.model_dump(exclude_unset=True)
     )
-    assert wire["messages"][0] == {"role": "assistant", "content": text}
+    assert {key: wire[key] for key in request} == request
+    assert "metadata" not in wire
+    for names in ("bad JSON", "[]", '{"3":"unknown"}', '{"0":false}'):
+        body.metadata["chat_message_names"] = names
+        with pytest.raises(HTTPException) as exc:
+            server._responses_to_chat_request(body)
+        assert exc.value.status_code == 422

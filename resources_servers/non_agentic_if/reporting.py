@@ -4,10 +4,9 @@
 import json
 from collections import Counter
 
+from benchmarks.non_agentic_if.prepare import ROOT
 from nemo_gym.config import AggregateMetrics
 from nemo_gym.metrics import compute_aggregate_metrics
-
-from .prepare import ROOT
 
 
 def aggregate(rows: list[dict]) -> AggregateMetrics:

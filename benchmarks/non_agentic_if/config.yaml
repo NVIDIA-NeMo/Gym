@@ -6,10 +6,19 @@ non_agentic_if_agent:
     simple_agent:
       entrypoint: app.py
       model_server: {type: responses_api_models, name: policy_model}
-      # The rollout driver owns the policy turn and has no tool grants.
+      # One assistant turn per cap. Tool calls remain inert.
       max_steps: 1
       max_model_retries: 0
-      skip_verification: true
+      execute_tools: false
+      resources_server: {type: resources_servers, name: non_agentic_if_resources}
+non_agentic_if_resources:
+  resources_servers:
+    non_agentic_if:
+      entrypoint: app.py
+      domain: instruction_following
+      verified: false
+      receipt_dir: ${oc.select:output_jsonl_fpath,${oc.env:HOME}/.cache/nemo-gym/non_agentic_if/validation}.receipts
+      capture_dir: ${oc.env:NON_AGENTIC_IF_CAPTURE_DIR,${oc.env:HOME}/.cache/nemo-gym/non_agentic_if/captures}
       datasets:
         - name: non_agentic_if
           taskset: non_agentic_if
@@ -19,7 +28,10 @@ non_agentic_if_agent:
           num_repeats: 1
 non_agentic_if_environment:
   environment_servers:
-    non_agentic_if:
+    single_agent_turn_legacy:
+      resources_server: {type: resources_servers, name: non_agentic_if_resources}
+      resources_tool_transports: []
+      tool_servers: []
       entrypoint: app.py
       agent_server: {type: responses_api_agents, name: non_agentic_if_agent}
 policy_model:
@@ -34,6 +46,7 @@ policy_model:
       # Historical assistant text must reach the endpoint byte-for-byte.
       preserve_reasoning_in_assistant_content: true
       upstream_chat_stream: true
+      preserve_chat_message_layout: true
       upstream_chat_capture_dir: ${oc.env:NON_AGENTIC_IF_CAPTURE_DIR,${oc.env:HOME}/.cache/nemo-gym/non_agentic_if/captures}
       return_token_id_information: true
       request_prompt_and_generation_token_ids: true

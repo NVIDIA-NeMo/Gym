@@ -2,11 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 [project]
-name = "gym-environment-servers-non-agentic-if"
+name = "gym-resources-servers-non-agentic-if"
 version = "0.0.0"
 requires-python = ">=3.13.14"
 dependencies = [
-    "nemo-gym[dev]",
+    "nemo-gym[dev,mlflow]",
+    "jsonschema==4.23.0",
 ]
 
 [tool.uv]

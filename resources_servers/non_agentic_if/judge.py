@@ -12,11 +12,11 @@ from pathlib import Path
 import jsonschema
 from aiohttp import ClientConnectorError, ClientError, ClientTimeout, ConnectionTimeoutError
 
+from benchmarks.non_agentic_if.prepare import private_directory, records, write_private_bytes
 from nemo_gym.client import request
 from nemo_gym.core import JUDGE_FAILED
 
 from .delivery import POLICIES, PROTOCOL, canonical_bytes, canonical_hash
-from .prepare import private_directory, records, write_private_bytes
 from .scoring import validate_review
 
 
