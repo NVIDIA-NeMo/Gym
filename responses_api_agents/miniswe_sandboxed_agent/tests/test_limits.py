@@ -199,6 +199,8 @@ async def test_a_runner_killed_mid_run_is_reported_only_from_a_saved_trajectory(
         # Reported before the budget ran out: the provider's own failure, not the agent's time.
         ("timeout", 0, "infrastructure_error"),
         ("sandbox", 0.5, "infrastructure_error"),
+        # Raised, not returned: a request of the provider's failed, even when that happens at the budget.
+        (TimeoutError("status request timed out"), 0.5, "infrastructure_error"),
     ],
 )
 async def test_a_command_stopped_at_the_agent_budget_is_the_agents_timeout(
@@ -210,6 +212,8 @@ async def test_a_command_stopped_at_the_agent_budget_is_the_agents_timeout(
     async def exec_(command, **kwargs):
         if command.startswith("setsid --fork --wait"):
             await asyncio.sleep(elapsed)
+            if isinstance(error_type, Exception):
+                raise error_type
             return SandboxExecResult(None, "stopped", 124, error_type=error_type)
         return await run(command, **kwargs)
 
