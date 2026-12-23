@@ -3,6 +3,9 @@
 
 import json
 import platform
+import shutil
+import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -12,6 +15,7 @@ from minisweagent.models.utils.actions_toolcall_response import BASH_TOOL_RESPON
 
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
 from responses_api_agents.miniswe_sandboxed_agent import harness as module
+from responses_api_agents.miniswe_sandboxed_agent import timed_environment
 
 
 MINI_CONFIG = yaml.safe_load((builtin_config_dir / "mini.yaml").read_text())
@@ -130,3 +134,25 @@ async def test_real_runner_preserves_model_history_and_tool_observations(
         )
     else:
         assert "ng_agent_observations" not in extra and "ng_trajectory" not in extra
+
+
+@pytest.mark.skipif(shutil.which("setsid") is None, reason="needs util-linux setsid")
+def test_a_command_limit_holds_when_a_detached_process_keeps_the_output_open(tmp_path, monkeypatch):
+    """The command returns at its limit with what it printed, and the process it detached runs to its end."""
+    detach = "setsid -f sh -c 'sleep 12; head -c 200000 /dev/zero; echo $? > done' && echo launched"
+    shells, popen = [], subprocess.Popen
+    monkeypatch.setattr(
+        timed_environment.subprocess, "Popen", lambda *a, **k: shells.append(popen(*a, **k)) or shells[-1]
+    )
+    environment = timed_environment.TimedLocalEnvironment(cwd=str(tmp_path), timeout=1)
+    started = time.monotonic()
+    output = environment.execute({"command": detach})
+    assert time.monotonic() - started < 10
+    assert output["extra"]["exception_type"] == "TimeoutExpired" and output["output"] == "launched\n"
+    assert not (tmp_path / "done").exists()
+    (shell,) = shells
+    assert shell.returncode is not None, "the shell is reaped while its detached process still runs"
+    deadline = time.monotonic() + 30
+    while not (tmp_path / "done").exists() and time.monotonic() < deadline:
+        time.sleep(0.2)
+    assert (tmp_path / "done").read_text() == "0\n"
