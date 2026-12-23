@@ -5,6 +5,7 @@ upstream's `call_tool` returns, and the episode hooks follow the reference agent
 
 import inspect
 import json
+import shutil
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -13,9 +14,13 @@ import yaml
 from fastapi.testclient import TestClient
 from futuresearch_btf import Release
 from futuresearch_btf.agent import FINAL_ATTEMPTS, LAST_TURN, NUDGE, NUDGE_CLOSED_BOOK, OUT_OF_BUDGET, run_question
+from omegaconf import DictConfig
 
 from nemo_gym.client import ServerClient
 from nemo_gym.core import ENVIRONMENT_SERVER_FAILED, SESSION_LOST, EpisodeId, NeMoGymResponse, TaskId
+
+# Not in nemo_gym.core's public API; resources_servers/officeenv/tests imports them the same way.
+from nemo_gym.core.run_token import RUN_TOKEN_ENV, RUN_TOKEN_HEADER
 from nemo_gym.server_runtime import (
     TOOL_CALL_ID_HEADER,
     TOOL_ERROR_HEADER,
@@ -24,8 +29,11 @@ from nemo_gym.server_runtime import (
 )
 
 from ..app import (
+    CORPUS_REVISION_FILE,
     END_RESEARCH_PATH,
     FORECAST_ALREADY_RECORDED,
+    QUESTIONS_REVISION_FILE,
+    SESSION_LOST_METADATA_KEY,
     Btf3OpenResourcesServer,
     Btf3OpenResourcesServerConfig,
     Btf3OpenVerifier,
@@ -47,7 +55,11 @@ def _server(release: Path | None, **config) -> Btf3OpenResourcesServer:
 
 
 def _seed(
-    session_id: str = "session", *, closed_book: bool = False, questions_revision: str | None = None
+    session_id: str = "session",
+    *,
+    closed_book: bool = False,
+    questions_revision: str | None = None,
+    corpus_revision: str | None = None,
 ) -> ResourcesSeedSessionRequest:
     metadata = {
         "question_id": QUESTION_ID,
@@ -57,6 +69,7 @@ def _seed(
         "release_index": 0,
         "release_questions": 2,
         "questions_revision": questions_revision,
+        "corpus_revision": corpus_revision,
     }
     return ResourcesSeedSessionRequest(
         resources_session_id=session_id,
@@ -129,10 +142,53 @@ def test_the_task_ends_at_the_first_accepted_forecast(release: Path) -> None:
     assert json.loads(later.text) == {"error": FORECAST_ALREADY_RECORDED}
 
 
-def test_end_research_is_not_a_tool_route() -> None:
-    # Two path segments: a tool call posts to /<tool name>, so no tool name reaches it.
-    assert END_RESEARCH_PATH == "/episode/end_research"
-    assert END_RESEARCH_PATH in _server(None).run_token_routes()
+RUN_TOKEN = "made-up-run-token"
+
+
+def _guarded(server: Btf3OpenResourcesServer, monkeypatch) -> TestClient:
+    """The server's app with the run-token check `run_webserver` installs when the run requires the token, as
+    `require_run_token: true` in the benchmark configs makes it."""
+    monkeypatch.setenv(RUN_TOKEN_ENV, RUN_TOKEN)
+    app = server.setup_webserver()
+    guarded = server.setup_run_token_check(app, DictConfig({"require_run_token": True}))
+    assert END_RESEARCH_PATH in guarded and "/seed_session" in guarded
+    return TestClient(app)
+
+
+def test_a_model_tool_call_cannot_reach_the_episode_routes(release: Path, monkeypatch) -> None:
+    server = _server(release)
+    client = _guarded(server, monkeypatch)
+    authorized = {RUN_TOKEN_HEADER: RUN_TOKEN}
+    seeded = client.post(
+        "/seed_session", json=_seed("closed", closed_book=True).model_dump(mode="json"), headers=authorized
+    )
+    assert seeded.status_code == 200, seeded.text
+
+    # A model's tool call goes to /<tool name> with the episode's cookies and no run token. A tool named seed_session
+    # whose arguments are a research seed would otherwise open a research session and hand the agent its cookie.
+    hijack = client.post("/seed_session", json=_seed("research", closed_book=False).model_dump(mode="json"))
+    assert hijack.status_code == 401
+    assert set(server._sessions) == {"closed"}
+    refusal = Release(release).call_tool(QUESTION_ID, "search", {"query": "widget"}, closed_book=True).text
+    assert client.post("/search", json={"query": "widget"}).text == refusal
+    for method, path in (
+        ("post", "/verify"),
+        ("post", "/close_session"),
+        ("post", END_RESEARCH_PATH),
+        ("get", "/task_state"),
+    ):
+        assert getattr(client, method)(path, **({"json": {}} if method == "post" else {})).status_code == 401, path
+    assert server._sessions["closed"].research_ended is False
+
+    # The run's own calls, and the model's real tool calls, still work.
+    assert client.get("/task_state", headers=authorized).json()["task_ended"] is False
+    assert client.post("/submit_forecast", json={"probability": 0.4, "rationale": "r"}).text == "forecast recorded"
+
+
+def test_both_benchmark_entries_require_the_run_token() -> None:
+    for config_name in ("config.yaml", "config_closed_book.yaml"):
+        config = yaml.safe_load((REPO_ROOT / "benchmarks" / "btf3_open" / config_name).read_text())
+        assert config["require_run_token"] is True, config_name
 
 
 def test_a_tool_call_without_a_session_is_a_lost_session(release: Path) -> None:
@@ -191,6 +247,66 @@ async def test_a_session_lost_mid_episode_masks_the_episode(release: Path) -> No
     assert result.mask_sample and result.failure_kind == SESSION_LOST
 
 
+def _response_request(output: list[dict], metadata: dict | None = None) -> Btf3OpenVerifyRequest:
+    response = NeMoGymResponse.model_validate(
+        {
+            "id": "r",
+            "created_at": 0,
+            "model": "m",
+            "object": "response",
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+            "output": output,
+            "metadata": metadata,
+        }
+    )
+    return Btf3OpenVerifyRequest.model_validate(
+        {
+            "responses_create_params": {"input": [{"role": "user", "content": "q"}]},
+            "verifier_metadata": _seed().task_data["verifier_metadata"],
+            "response": response.model_dump(),
+        }
+    )
+
+
+def _call_and_output(call_id: str, name: str, arguments: dict, text: str) -> list[dict]:
+    return [
+        {
+            "type": "function_call",
+            "call_id": call_id,
+            "name": name,
+            "arguments": json.dumps(arguments),
+            "id": f"f{call_id}",
+        },
+        {"type": "function_call_output", "call_id": call_id, "output": text},
+    ]
+
+
+async def test_a_session_the_environment_server_found_lost_masks_the_episode() -> None:
+    # A search ran; the session was gone at the task-state read, which no tool output shows.
+    request = _response_request(
+        _call_and_output("c1", "search", {"query": "q"}, "[]"), {SESSION_LOST_METADATA_KEY: "true"}
+    )
+    result = await Btf3OpenVerifier().verify(request)
+    assert result.mask_sample and result.failure_kind == SESSION_LOST and result.forecast_status == "masked"
+
+
+async def test_a_forecast_accepted_before_the_session_was_lost_is_scored() -> None:
+    output = _call_and_output("c1", "submit_forecast", {"probability": 0.8, "rationale": "r"}, "forecast recorded")
+    output += _call_and_output(
+        "c2", "search", {"query": "q"}, json.dumps({"detail": {"failure_kind": "session_lost"}})
+    )
+    result = await Btf3OpenVerifier().verify(_response_request(output, {SESSION_LOST_METADATA_KEY: "true"}))
+    assert not result.mask_sample and result.forecast_status == "accepted"
+    assert result.reward == pytest.approx(1 - 0.2**2)
+
+
+async def test_a_genuine_no_forecast_episode_stays_an_unmasked_zero() -> None:
+    result = await Btf3OpenVerifier().verify(_response_request(_call_and_output("c1", "search", {"query": "q"}, "[]")))
+    assert (result.mask_sample, result.reward, result.forecast_status) == (False, 0.0, "none")
+
+
 def test_a_resent_accepted_forecast_gets_the_same_answer(release: Path) -> None:
     client = _seeded(_server(release))
     forecast = {"probability": 0.6, "rationale": "r"}
@@ -213,14 +329,52 @@ def test_a_tool_the_benchmark_does_not_offer_gets_upstreams_refusal(release: Pat
     assert client.post("/search", json={"query": "widget"}).text.startswith("[")
 
 
-def test_a_row_prepared_from_another_revision_is_refused(release: Path) -> None:
-    server = _server(release)
-    server._revisions = {"questions": "a" * 40, "corpus": None}
-    client = TestClient(server.setup_webserver())
-    refused = client.post("/seed_session", json=_seed(questions_revision="b" * 40).model_dump(mode="json"))
-    assert refused.status_code == 422 and "prepare the benchmark again" in refused.text
-    accepted = client.post("/seed_session", json=_seed("other", questions_revision="a" * 40).model_dump(mode="json"))
-    assert accepted.status_code == 200, accepted.text
+def _release_with_records(release: Path, tmp_path: Path, **records: str) -> Path:
+    """A copy of the made-up release, with `hf download`'s revision records holding the given texts."""
+    copy = tmp_path / "release"
+    shutil.copytree(release, copy)
+    for dataset, text in records.items():
+        path = copy / {"questions": QUESTIONS_REVISION_FILE, "corpus": CORPUS_REVISION_FILE}[dataset]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    return copy
+
+
+@pytest.mark.parametrize(
+    ("records", "seed_revisions", "status"),
+    [
+        # Questions pinned: matching, mismatched, missing and empty records.
+        ({"questions": "a" * 40 + "\n"}, {"questions_revision": "a" * 40}, 200),
+        ({"questions": "a" * 40 + "\n"}, {"questions_revision": "b" * 40}, 422),
+        ({}, {"questions_revision": "a" * 40}, 422),
+        ({"questions": ""}, {"questions_revision": "a" * 40}, 422),
+        # Corpus pinned: matching, mismatched and missing records.
+        (
+            {"questions": "a" * 40, "corpus": "c" * 40},
+            {"questions_revision": "a" * 40, "corpus_revision": "c" * 40},
+            200,
+        ),
+        (
+            {"questions": "a" * 40, "corpus": "d" * 40},
+            {"questions_revision": "a" * 40, "corpus_revision": "c" * 40},
+            422,
+        ),
+        ({"questions": "a" * 40}, {"questions_revision": "a" * 40, "corpus_revision": "c" * 40}, 422),
+        # A closed-book row pins no corpus, so it needs no corpus record; an unpinned fixture needs none at all.
+        ({"questions": "a" * 40}, {"questions_revision": "a" * 40}, 200),
+        ({}, {}, 200),
+    ],
+)
+def test_a_pinned_row_needs_the_release_to_record_the_same_revision(
+    release: Path, tmp_path: Path, records: dict, seed_revisions: dict, status: int
+) -> None:
+    server = _server(_release_with_records(release, tmp_path, **records))
+    seeded = TestClient(server.setup_webserver()).post(
+        "/seed_session", json=_seed(**seed_revisions).model_dump(mode="json")
+    )
+    assert seeded.status_code == status, seeded.text
+    if status == 422:
+        assert "prepare the benchmark again" in seeded.text
 
 
 def test_the_server_follows_the_session_contract(release: Path) -> None:

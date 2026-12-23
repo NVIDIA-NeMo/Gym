@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from environment_servers.btf_forecast.app import (
     CUT_OFF_CALL,
+    SESSION_LOST_METADATA_KEY,
     TURNS_METADATA_KEY,
     BtfForecastEnvironmentServer,
     BtfForecastEnvironmentServerConfig,
@@ -133,6 +134,7 @@ class _Client(ServerClient):
     activations: int = 0
     ended: bool = False
     task_state_fails_at: int | None = None
+    task_state_lost_at: int | None = None
     end_research_reply: Any = None
 
     async def post(self, server_name: str, url_path: str, **kwargs) -> _Response:
@@ -164,6 +166,8 @@ class _Client(ServerClient):
         assert url_path == "/task_state"
         if self.task_state_fails_at is not None and self.activations >= self.task_state_fails_at:
             raise ClientConnectionError("resources connection dropped")
+        if self.task_state_lost_at is not None and self.activations >= self.task_state_lost_at:
+            return _Response(SESSION_LOST_BODY, status=404)
         return _Response({"task_ended": self.ended})
 
     def _resolve_base_url(self, server_name: str) -> str:
@@ -353,15 +357,58 @@ async def test_a_failed_task_state_read_after_the_last_turn_does_not_fail_the_ep
     assert client.verified_response()["metadata"]["ng_termination_reason"] == "max_episode_steps"
 
 
-async def test_a_session_lost_at_end_research_leaves_the_episode_to_verification() -> None:
+async def test_a_session_lost_at_end_research_ends_the_episode_and_says_so() -> None:
     server, client = _server([_search(n) for n in range(1, 6)])
     client.end_research_reply = _Response(SESSION_LOST_BODY, status=404)
 
     await server.run_request(_request())
 
-    # The episode goes on; its next tool calls are answered 404 by the Resources Server, which masks it at /verify.
-    assert client.activations == 5
-    assert "POST /verify" in client.paths()
+    # No turn after the loss: the Resources Server could not serve it. Its /verify masks the episode on the record.
+    assert client.activations == 2
+    response = client.verified_response()
+    assert response["metadata"][SESSION_LOST_METADATA_KEY] == "true"
+    assert response["metadata"][TURNS_METADATA_KEY] == "2"
+    assert "ng_termination_reason" not in response["metadata"]
+
+
+async def test_a_session_lost_at_the_task_state_read_is_not_taken_for_a_finished_task() -> None:
+    # A search ran, then the Resources Server restarted before the task state was read.
+    server, client = _server([_search(1), _submit(2)], max_turns=5, max_episode_steps=7)
+    client.task_state_lost_at = 1
+
+    await server.run_request(_request())
+
+    assert client.activations == 1
+    response = client.verified_response()
+    assert response["metadata"][SESSION_LOST_METADATA_KEY] == "true"
+    # The turn's transcript and usage are kept.
+    assert [item["type"] for item in response["output"]] == ["function_call", "function_call_output"]
+    assert response["usage"]["input_tokens"] == 10
+
+
+async def test_a_session_found_lost_before_the_first_turn_fails_the_episode_for_a_retry() -> None:
+    server, client = _server([_submit(1)], max_turns=1, final_attempts=0, max_episode_steps=1)
+    client.end_research_reply = _Response(SESSION_LOST_BODY, status=404)
+
+    result = await server.run_request(_request())
+
+    assert client.activations == 0
+    assert "POST /verify" not in client.paths()
+    assert result.failure is not None and result.failure.failure_kind == "session_lost"
+    assert result.failure.terminal is False
+
+
+async def test_an_episode_without_a_lost_session_says_nothing_about_one() -> None:
+    server, client = _server([_search(1), _submit(2)])
+
+    await server.run_request(_request())
+
+    assert SESSION_LOST_METADATA_KEY not in client.verified_response()["metadata"]
+
+
+def test_the_cut_off_answer_is_one_the_resources_server_counts_as_never_run() -> None:
+    # resources_servers/btf3_open/app.py leaves outputs starting so out of the searches and reads it counts.
+    assert json.dumps({"error": CUT_OFF_CALL}).startswith('{"error": "The reply was cut off')
 
 
 def test_an_interrupted_episode_starts_over() -> None:

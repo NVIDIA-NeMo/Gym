@@ -36,6 +36,7 @@ from nemo_gym.client import raise_boundary_failure
 from nemo_gym.config import get_first_server_config_dict
 from nemo_gym.core import (
     AGENT_LIMIT,
+    SESSION_LOST,
     FailureBoundary,
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
@@ -46,7 +47,9 @@ from nemo_gym.core import (
 )
 from nemo_gym.models import token_capture_enabled_for_agent
 from nemo_gym.server_runtime import (
+    RESOURCES_TASK_STATE_PATH,
     CheckpointMode,
+    ResourcesTaskState,
     SingleAgentTurnRequest,
     dependency_failure,
     is_handled_episode_failure,
@@ -56,8 +59,10 @@ from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 
 LOGGER = logging.getLogger(__name__)
 
-# Response metadata: the episode's model turns.
+# Response metadata: the episode's model turns, and "true" when the Resources Server no longer held the session (a
+# restart) at a point no tool output shows, so its /verify masks the episode instead of scoring it as no forecast.
 TURNS_METADATA_KEY = "btf_turns"
+SESSION_LOST_METADATA_KEY = "btf_session_lost"
 # The tool output for a call in a reply the model server cut off, which the agent does not run. Its arguments are
 # usually cut off too, and then the call gets upstream's message for arguments that are not JSON.
 CUT_OFF_CALL = "The reply was cut off before this call ran."
@@ -147,9 +152,9 @@ class BtfForecastEnvironmentServer(SingleAgentTurnLegacyEnvironmentServer):
         # The turn loop records no boundary between turns, so an interrupted episode starts over with new sessions.
         return "restart_only"
 
-    async def _end_research(self, handles: SessionHandles) -> None:
-        """Tell the Resources Server that the research tools now refuse. A session it no longer holds is left to the
-        episode's next tool calls, whose 404 answers make `/verify` mask the episode."""
+    async def _end_research(self, handles: SessionHandles) -> bool:
+        """Tell the Resources Server that the research tools now refuse. Returns False when it no longer holds the
+        session."""
         try:
             response = await self.server_client.post(
                 server_name=self.config.resources_server.name,
@@ -158,21 +163,39 @@ class BtfForecastEnvironmentServer(SingleAgentTurnLegacyEnvironmentServer):
             )
             content = await response.read()
             if response.status == 404 and _names_lost_session(content):
-                return
+                return False
             await raise_boundary_failure(response, content=content)
+            return True
         except Exception as error:
             raise dependency_failure(error, stage="agent") from error
 
-    async def _forecast_accepted(self, handles: SessionHandles, *, last_turn: bool) -> bool:
-        """Whether the Resources Server reports the task ended. After the last turn the answer changes nothing but the
-        record of what ended the episode, so a failed read then does not fail the episode."""
-        if not last_turn:
-            return await self._task_ended(handles)
+    async def _task_state(self, handles: SessionHandles) -> str:
+        """The resources session's state: "ended" once a forecast is accepted, "lost" when the server no longer holds
+        the session, else "open". Unlike `single_agent_turn`'s reader, a lost session is not reported as ended."""
         try:
-            return await self._task_ended(handles)
+            response = await self.server_client.get(
+                server_name=self.config.resources_server.name,
+                url_path=RESOURCES_TASK_STATE_PATH,
+                cookies=handles.resources_cookies,
+            )
+            content = await response.read()
+            if response.status == 404 and _names_lost_session(content):
+                return "lost"
+            await raise_boundary_failure(response, content=content)
+            return "ended" if ResourcesTaskState.model_validate_json(content).task_ended else "open"
+        except Exception as error:
+            raise dependency_failure(error, stage="agent") from error
+
+    async def _state_after_turn(self, handles: SessionHandles, *, last_turn: bool) -> str:
+        """The task state after a turn with tool calls. After the last turn the answer changes only the record of what
+        ended the episode, so a failed read then does not fail the episode."""
+        if not last_turn:
+            return await self._task_state(handles)
+        try:
+            return await self._task_state(handles)
         except NgFailureEvent as error:
             LOGGER.warning("Could not read the task state after the last turn: %s", error)
-            return False
+            return "open"
 
     async def _run_steps(
         self, request: SingleAgentTurnRequest, handles: SessionHandles, params: Any
@@ -195,18 +218,28 @@ class BtfForecastEnvironmentServer(SingleAgentTurnLegacyEnvironmentServer):
         response = None
         turns = 0
         termination: dict[str, str] = {}
+        session_lost = False
 
         def add_user_message(content: str) -> None:
             outputs.append(NeMoGymEasyInputMessage(role="user", content=content))
 
         def metadata() -> dict[str, Any]:
-            return {**((response.metadata if response else None) or {}), **termination, TURNS_METADATA_KEY: str(turns)}
+            lost = {SESSION_LOST_METADATA_KEY: "true"} if session_lost else {}
+            return {
+                **((response.metadata if response else None) or {}),
+                **termination,
+                **lost,
+                TURNS_METADATA_KEY: str(turns),
+            }
 
         try:
             for turn in range(limit):
                 final = turn >= config.max_turns - 1
                 if turn == config.max_turns - 1:
-                    await self._end_research(handles)
+                    if not await self._end_research(handles):
+                        # The session is gone (a Resources Server restart): no further turn could be served.
+                        session_lost = True
+                        break
                     add_user_message(config.last_turn_message)
                 response = await self._activate_agent(
                     request,
@@ -228,7 +261,10 @@ class BtfForecastEnvironmentServer(SingleAgentTurnLegacyEnvironmentServer):
                 if not any(item.type == "function_call" for item in response.output):
                     add_user_message(config.last_turn_message if final else config.nudge)
                     continue
-                if await self._forecast_accepted(handles, last_turn=turn == limit - 1):
+                state = await self._state_after_turn(handles, last_turn=turn == limit - 1)
+                if state == "lost":
+                    session_lost = True
+                if state != "open":
                     break
             else:
                 # No forecast within the turn limit: the reference agent records the question as failed. The reward
@@ -251,6 +287,14 @@ class BtfForecastEnvironmentServer(SingleAgentTurnLegacyEnvironmentServer):
                     update={"output": outputs, "usage": usage, "metadata": metadata()}
                 )
             raise
+        if response is None:
+            # The session was gone before the first turn (max_turns 1): there is no reply to verify.
+            raise dependency_failure(
+                RuntimeError("The resources session was lost before the first turn"),
+                stage="agent",
+                terminal=False,
+                failure_kind=SESSION_LOST,
+            )
         return response.model_copy(update={"output": outputs, "usage": usage, "metadata": metadata()})
 
 

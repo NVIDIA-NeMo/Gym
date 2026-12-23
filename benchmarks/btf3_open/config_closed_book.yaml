@@ -1,5 +1,8 @@
 # BTF-3 open closed-book: the reference agent's no-research baseline, with submit_forecast as the only tool.
 # Evaluation only: the licence forbids training on the questions. See README.md.
+# Every server answers its episode routes (/seed_session, /verify, /episode/end_research, ...) only to callers with
+# the run's token. A model's tool call carries none, so it cannot open, verify or change a session.
+require_run_token: true
 prepare_script_args:
   # The downloaded release, relative to the repository root; the Resources Server reads the same folder.
   release_dir: benchmarks/btf3_open/data/release

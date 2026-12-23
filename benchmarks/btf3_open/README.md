@@ -46,6 +46,8 @@ Upstream asks that every research score be reported next to the same model's clo
    - The release goes in `benchmarks/btf3_open/data/release/`, which git ignores. To keep one shared copy elsewhere,
      for example on a cluster filesystem, set `++prepare_script_args.release_dir=<folder>`. Preparation and the
      Resources Server both read that setting.
+   - A shared copy must keep the release's `.cache` folders: they record the downloaded revisions, and the Resources
+     Server refuses rows whose release records none.
    - While serving, the Resources Server uses 1 to 3.5 GB of memory.
 4. Run, with a model server config of your own:
 
@@ -72,8 +74,8 @@ Preparation fails when:
 - the pinned corpus still holds a page listed in the corpus's `removals.csv` at its latest revision. The corpus card
   asks users to honour removals; when one lands, move the corpus pin.
 
-Each row records the revisions it was prepared from, and the Resources Server refuses a row whose release on disk holds
-another revision.
+Each row records the revisions it was prepared from, and the Resources Server refuses a row whose release on disk
+records another revision, or none.
 
 When you publish a result, the licence asks you to cite "Bench to the Future 3, open (BTF-3 open), FutureSearch" and
 the revision of each dataset.
@@ -96,6 +98,9 @@ the revision of each dataset.
 
   The two one-line messages are upstream's, copied into the configs with their source and checked against the
   installed package by `resources_servers/btf3_open/tests/test_tools.py`.
+- **Session integrity.** Both configs set `require_run_token: true`, so the episode routes (`/seed_session`, `/verify`,
+  `/episode/end_research`, ...) answer only the run's own servers. A model's tool call carries no run token, so it
+  cannot open another session, for example a research one in a closed-book episode.
 - **Evidence.** Only the window's pages and the model's own knowledge. The tools never touch the live web, and the
   model endpoint is the only network access an episode needs.
 - **Bounds.** No per-question deadline beyond the Environment Server's episode timeout (6 hours by default). The
@@ -109,7 +114,8 @@ Departures from the reference agent, all in how malformed or unusual calls are a
 - The reference agent stops at an accepted forecast in the middle of a turn. Here the rest of that turn's calls run, and
   the server refuses them.
 - A reply the model server cuts off is not run by the agent. Its tool calls get upstream's message for arguments that
-  are not JSON, or a "cut off" refusal when the arguments are whole. Upstream would run the latter.
+  are not JSON, or a "cut off" refusal when the arguments are whole. Upstream would run the latter. Neither counts as
+  a search or a read.
 - The model call itself goes through Gym's model server, which may replay earlier turns differently from upstream's
   LiteLLM loop. For example, Gym's `vllm_model` sends earlier turns' reasoning back by default.
 
@@ -118,9 +124,10 @@ Departures from the reference agent, all in how malformed or unusual calls are a
 - Grading is programmatic (path A: `observe_programmatic_grading`, no judge). A question's score is the Brier score
   of its first accepted forecast, (p − outcome)². Lower is better, and 0.5 scores 0.25. The row's reward is
   1 − Brier, in [0, 1].
-- A question with no accepted forecast is the model's failure: reward 0, unmasked, `forecast_status: none`. A tool
-  call the server could not serve masks the row: a corpus or index fault (`environment_server_failed`), or a session
-  lost to a server restart (`session_lost`).
+- A question with no accepted forecast is the model's failure: reward 0, unmasked, `forecast_status: none`. An
+  episode the servers could not serve in full is masked instead, unless a forecast was already accepted: a corpus or
+  index fault (`environment_server_failed`), or a session lost to a Resources Server restart (`session_lost`),
+  whether a tool call or the Environment Server found it gone.
 - Metrics, as upstream's scorer and the leaderboard compute them:
   - `brier`: the mean over questions with an accepted forecast. It is the headline and the manifest's
     `primary_metric`.
@@ -133,7 +140,8 @@ Departures from the reference agent, all in how malformed or unusual calls are a
     reached the tools, as upstream counts them.
 
   With repeats, each question's repeats are averaged before the bootstrap, a repeat with no forecast counts 0.25 in
-  `brier/no_forecast_as_0.25`, and `brier/repeat_<k>` gives each repeat's mean.
+  `brier/no_forecast_as_0.25`, and `brier/repeat_<k>` gives each repeat's mean. A masked rollout counts as missing,
+  even in a repeat whose rollouts were all masked.
 
 A mean over fewer than 216 questions is not comparable with the leaderboard. Report the counts with it, and rerun
 questions without a result: a run resumes with `--resume`, and `--task-ids` reruns single questions by id.

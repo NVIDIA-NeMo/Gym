@@ -27,7 +27,12 @@ are `single_agent_turn`'s.
    - otherwise a "cut off" refusal.
 4. After each turn with a tool call, it reads the Resources Server's `GET /task_state` and ends the episode once a
    forecast has been accepted. A failed read after the last turn is logged and does not fail the episode.
-5. Without an accepted forecast after `max_turns + final_attempts` turns, the response records
+5. A session the Resources Server no longer holds (a 404 `session_lost`, as after a restart), at the task-state read
+   or at `end_research_path`, ends the episode. The response records `btf_session_lost: "true"` in its metadata, and
+   the Resources Server's `/verify` masks the episode unless a forecast was already accepted. `single_agent_turn`'s
+   own reader reports a lost session as a finished task, so this server reads the task state itself. A session lost
+   before the first turn fails the episode as a retryable `session_lost` failure.
+6. Without an accepted forecast after `max_turns + final_attempts` turns, the response records
    `ng_termination_reason: max_episode_steps`. The Resources Server scores a question with no accepted forecast as
    reward 0.
 
@@ -51,7 +56,7 @@ This is a best-effort check of the configuration.
 
 ## Coupling
 
-The class replaces `single_agent_turn`'s private `_run_steps`, calls its `_activate_agent` and `_task_ended`, and
-uses its `_names_lost_session`. The tests in `tests/test_app.py` drive the turn rule with scripted agent replies and
+The class replaces `single_agent_turn`'s private `_run_steps`, calls its `_activate_agent`, and uses its
+`_names_lost_session`. The tests in `tests/test_app.py` drive the turn rule with scripted agent replies and
 stub servers; they do not run `simple_agent` itself. A public per-step hook in `single_agent_turn` would remove this
 coupling.

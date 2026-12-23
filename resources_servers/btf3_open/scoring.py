@@ -100,14 +100,18 @@ def _mean(values: Sequence[float]) -> float | None:
     return float(np.mean(values)) if values else None
 
 
-def summarize(records: Sequence[RolloutRecord], *, release_questions: int) -> dict[str, Any]:
+def summarize(
+    records: Sequence[RolloutRecord], *, release_questions: int, repeats: Sequence[int] | None = None
+) -> dict[str, Any]:
     """Upstream's scorer summary over a run's verified rollouts.
 
     Counts are of rollouts. `brier` is the mean over the questions with an accepted forecast, each question's repeats
     averaged first, and its interval resamples those questions in the release's order. `brier/no_forecast_as_0.25`
     scores every repeat of every release question, with 0.25 for a repeat that has no forecast or no rollout.
+    `repeats` are the run's repeat ids, including a repeat whose rollouts were all masked and so are absent from
+    `records`; by default, the repeats present in `records`.
     """
-    repeats = sorted({record["repeat"] for record in records}) or [0]
+    repeats = sorted(set(repeats) if repeats is not None else {record["repeat"] for record in records}) or [0]
     by_question: dict[int, list[RolloutRecord]] = {}
     for record in records:
         by_question.setdefault(record["release_index"], []).append(record)
