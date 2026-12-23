@@ -2,21 +2,19 @@
 # SPDX-License-Identifier: Apache-2.0
 """Runs a Bench to the Future (BTF) question the way `futuresearch-btf`'s reference agent does.
 
-The reference agent (`futuresearch_btf.agent.run_question`) gives the model up to `max_turns` turns:
-- A turn without a tool call is answered with a nudge (`nudge`), and the episode goes on.
-- Before its last turn the model is told to submit (`last_turn_message`), and from then on the research tools refuse.
-  It then gets `final_attempts` more turns.
-- The episode ends at the first accepted forecast. A question with no accepted forecast after the last attempt has no
-  forecast, which the Resources Server scores as the model's failure.
+The reference agent (`futuresearch_btf.agent.run_question`) gives the model up to `max_turns` turns. A turn without a
+tool call gets a nudge (`nudge`). Before the last turn the model is told to submit (`last_turn_message`), research is
+refused from then on, and the model gets `final_attempts` more turns. The episode ends at the first accepted forecast;
+without one, the Resources Server scores the question as the model's failure.
 
-This server is `single_agent_turn_legacy`, which takes a benchmark's flat rows, with that turn rule in place of
+This server is `single_agent_turn_legacy`, which takes a benchmark's flat rows, with that rule in place of
 `single_agent_turn`'s step loop. It drives the stock `simple_agent` one turn (one model call and its tool calls) per
-activation. The Resources Server ends the research tools when this server posts `end_research_path`, and reports
-through `GET /task_state` that the task ended once a forecast is accepted.
+activation. It posts `end_research_path` to end the research, and reads `GET /task_state` to learn that a forecast was
+accepted or that the session was lost.
 
 Evaluation only: BTF's licence forbids training on its questions. The server refuses to start when the run would record
 the policy's tokens for training (token capture of the policy agent, or a policy model server that returns token ids).
-This is a best-effort check of the configuration, not a control over what a user does with the results.
+This is a best-effort check of the configuration, not a control.
 """
 
 import json

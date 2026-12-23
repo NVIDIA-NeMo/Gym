@@ -3,13 +3,12 @@
 """BTF-3 open: forecasts of resolved yes/no questions, researched in a frozen corpus and scored with the Brier score.
 
 The tools are upstream's own: each call runs through `futuresearch_btf.Release.call_tool` for the episode's question,
-so `search` and `read_page` see only the pages captured in that question's window, and the model gets exactly the text
-the reference agent would show it. A row in the closed-book entry is offered `submit_forecast` alone, and a call of
-any other tool name gets upstream's "unknown tool" refusal.
+so `search` and `read_page` see only that question's window and the model reads exactly the reference agent's text. A
+closed-book row is offered `submit_forecast` alone, and any other tool name gets upstream's "unknown tool" refusal.
 
-The episode is run by the `btf_forecast` Environment Server, which follows the reference agent's turn rule. Before the
-last turn it posts `/episode/end_research`, after which the research tools answer with the reference agent's refusal.
-Once a forecast is accepted, `GET /task_state` reports that the task has ended.
+The `btf_forecast` Environment Server runs the episode under the reference agent's turn rule. Before the last turn it
+posts `/episode/end_research`, after which research is refused, and `GET /task_state` tells it once a forecast has
+been accepted.
 
 Evaluation only: BTF-3 open's licence forbids using its questions, resolutions or run files to train a model.
 """

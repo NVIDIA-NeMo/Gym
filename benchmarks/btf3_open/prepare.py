@@ -3,12 +3,11 @@
 """Prepare BTF-3 open with research: download the release at its pinned revisions, build the search index, and write
 one row per question with `futuresearch-btf`'s own prompt and tool definitions.
 
-Evaluation only: BTF-3 open's licence forbids training on its questions, resolutions or run files. Both Hugging Face
-datasets are gated: accept their access forms and log in (`hf auth login`) before preparing. The prepared rows hold the
-resolutions, so they stay in the gitignored data folder and are never shared.
+Evaluation only: the licence forbids training on the questions, resolutions or run files. Both Hugging Face datasets
+are gated: accept their access forms and log in (`hf auth login`) before preparing. The prepared rows hold the
+resolutions. They stay in the gitignored data folder, and may be shared only as the licence allows.
 
-The release folder comes from the benchmark config (`prepare_script_args.release_dir`), the same setting the Resources
-Server reads, so one override moves both.
+The release folder comes from `prepare_script_args.release_dir`, which the Resources Server also reads.
 """
 
 import json

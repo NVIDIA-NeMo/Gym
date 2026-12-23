@@ -1,80 +1,69 @@
 # btf3_open Resources Server
 
-Serves BTF-3 open's research tools and scores its forecasts. The benchmark, its licence and its measurement contract
-are in [`benchmarks/btf3_open/README.md`](../../benchmarks/btf3_open/README.md). **Evaluation only.**
+Serves BTF-3 open's research tools and scores its forecasts. **Evaluation only.** The benchmark, its licence and its
+measurement contract are in [`benchmarks/btf3_open/README.md`](../../benchmarks/btf3_open/README.md).
 
 ## Tools
 
 `search`, `read_page` and `submit_forecast` run through `futuresearch_btf.Release.call_tool` (`futuresearch-btf`
-0.5.4, toolset 3) for the question the session was seeded with.
-- The reply body is upstream's `ToolResult.text`, exactly what its reference agent shows a model.
-  `X-NeMo-Gym-Tool-Error` says whether upstream refused the call.
-- A call of any other tool name goes through `call_tool` too, which answers with upstream's "unknown tool" refusal.
-- A closed-book session (`verifier_metadata.closed_book`) is offered only `submit_forecast`, as upstream's closed-book
-  run is.
+0.5.4, toolset 3) for the session's question. The reply body is upstream's `ToolResult.text`, exactly what its
+reference agent shows a model, and `X-NeMo-Gym-Tool-Error` says whether upstream refused the call.
+- Any other tool name also goes through `call_tool`, which answers with upstream's "unknown tool" refusal.
+- A closed-book session (`verifier_metadata.closed_book`) is offered only `submit_forecast`, as upstream's is.
 - An exception inside `call_tool`, such as a corpus or index fault, comes back with
   `failure_kind: environment_server_failed`, and `/verify` masks the row.
 
 ## Episode hooks
 
-The `btf_forecast` Environment Server calls these:
-- `POST /episode/end_research` makes `search` and `read_page` answer with the reference agent's refusal for the rest
-  of the session.
-- `GET /task_state` reports that the task has ended once a forecast has been accepted. Later tool calls are refused,
-  except a resend of the accepted call (same `X-NeMo-Gym-Tool-Call-Id`), which gets the same answer.
+The `btf_forecast` Environment Server calls two routes:
+- `POST /episode/end_research`: `search` and `read_page` answer with the reference agent's refusal from then on.
+- `GET /task_state`: the task has ended once a forecast is accepted. Later tool calls are refused, except a resend of
+  the accepted call (same `X-NeMo-Gym-Tool-Call-Id`), which gets the same answer.
 
-Both are run-token routes, like `/seed_session`, `/verify` and `/close_session`. The benchmark configs set
-`require_run_token: true`, so these routes answer only the run's own servers. A model's tool call is posted to
-`/<tool name>` with the episode's cookies but no run token: without the setting, a tool named `seed_session` could open
-another session, for example a research one in a closed-book episode, and the agent would adopt its cookie.
+These are run-token routes, like `/seed_session`, `/verify` and `/close_session`, and the benchmark configs set
+`require_run_token: true`. A model's tool call is posted to `/<tool name>` with the episode's cookies but no run token.
+Without the setting, a tool named `seed_session` could open another session, such as a research one in a closed-book
+episode, and the agent would adopt its cookie.
 
 ## Configuration
 
 | Field | Meaning |
 |---|---|
-| `release_dir` | The downloaded release, relative to the repository root unless absolute: `questions.parquet`, and for research also `corpus/` with its index. The benchmark configs set it from `prepare_script_args.release_dir`. Unset, every tool call is an infrastructure failure, which suits only the verifier fixture |
-| `research` | Open the corpus index at startup. Preparation builds it; a missing index is built here, which takes about five minutes |
+| `release_dir` | The downloaded release, relative to the repository root unless absolute. The benchmark configs set it from `prepare_script_args.release_dir`. Unset, every tool call is an infrastructure failure, which suits only the verifier fixture |
+| `research` | Open the corpus index at startup. Preparation builds it; a missing index takes about five minutes to build here |
 
-At startup the server reads the revisions `hf download` recorded for the release
-(`.cache/huggingface/download/questions.parquet.metadata`, and for research
-`corpus/.cache/huggingface/download/pages.parquet.metadata`). A row that pins a revision is refused with HTTP 422 when
-the release records another revision, or none (a missing or empty record). A copy of the release shared elsewhere
-must keep these `.cache` folders. Rows that pin nothing, such as the made-up fixtures, are not checked.
-Run one worker: each worker would load the index again.
+At startup the server reads the revisions `hf download` recorded (`.cache/huggingface/download/questions.parquet.metadata`
+and, for research, `corpus/.cache/huggingface/download/pages.parquet.metadata`). A row that pins a revision is refused
+with HTTP 422 when the release records a different one, or none, so a copied release must keep its `.cache` folders.
+Rows that pin nothing, such as the made-up fixtures, are not checked. Run one worker: each worker would load the index again.
 
 ## Verification
 
-`/verify` is stateless (`ReverifyMode.STATELESS`), so a re-verification scores the saved response alone.
-- It scores the first `submit_forecast` call in the response whose output is upstream's acceptance, `forecast
-  recorded`, with the Brier score against `verifier_metadata.resolution`. The reward is 1 − Brier.
+`/verify` is stateless (`ReverifyMode.STATELESS`): a re-verification scores the saved response alone.
+- It scores the first `submit_forecast` call whose output is upstream's acceptance, `forecast recorded`, with the
+  Brier score against `verifier_metadata.resolution`. The reward is 1 − Brier.
 - With no accepted forecast, `forecast_status` is `none` and the reward 0, unmasked.
-- It masks the row when the episode was not served in full:
-  - a tool output before the first accepted forecast shows the server could not serve the call: a corpus or index
-    fault, or a session it no longer held (a 404 `session_lost` body, as after a restart);
-  - or no forecast was accepted and the Environment Server recorded that the session was lost
-    (`btf_session_lost: "true"` in the response metadata), at a point no tool output shows.
-
-  A forecast accepted before any such failure is scored.
+- It masks the row when the episode was not served in full, unless a forecast was accepted first. That is the case
+  when a tool output shows a corpus or index fault or a lost session (a 404 `session_lost` body, as after a restart),
+  or when the Environment Server recorded a lost session in the response metadata (`btf_session_lost: "true"`).
 - Outputs are matched to calls by `call_id`, oldest first. Searches and reads count only calls that reached the tools.
 
-The metrics are described in the benchmark README. The server's `/aggregate_metrics` passes the run's repeat ids,
-masked rollouts' included, to them: Gym hands the metrics hook only unmasked rollouts, and a repeat whose rollouts were
-all masked must still count its questions as missing.
+The metrics are described in the benchmark README. Gym hands the metrics hook only unmasked rollouts, so
+`/aggregate_metrics` passes the run's repeat ids in as well: a repeat whose rollouts were all masked still counts its
+questions as missing.
 
 ## Tests
 
 `tests/made_up_release.py` builds a two-question, three-page release with a made-up canary line, indexed by
-`futuresearch-btf` itself. It holds no BTF-3 open data. The tests check:
-- that each tool reply equals upstream's `call_tool` text, and that search sees only the window;
-- the episode hooks, behind the run-token check `run_webserver` installs: a model-style call of `seed_session`,
-  `verify`, `close_session`, `episode/end_research` or `task_state` gets 401;
-- the resend of an accepted forecast, refusals of tools the benchmark does not offer, and refusals of rows whose
-  release records another revision or none;
-- masking of tool faults and lost sessions, and scoring of a forecast accepted before a loss;
-- the rows' schema (`task_data.py`), which the request models reuse;
-- aggregation through Gym's own entry point, with a fully masked repeat;
-- the preparation's rows;
-- that the benchmark configs carry the installed reference agent's turn rule.
+`futuresearch-btf` itself; it holds no BTF-3 open data. The tests cover:
+- tool replies against upstream's `call_tool` text, and window visibility;
+- the episode routes behind the real run-token check (a model-style call of `seed_session`, `verify`, `close_session`,
+  `episode/end_research` or `task_state` gets 401);
+- resent forecasts, unknown tools and revision checks;
+- masking, and scoring of a forecast accepted before a loss;
+- the rows' schema (`task_data.py`, which the request models reuse), the preparation's rows, and aggregation through
+  Gym's entry point;
+- that the benchmark configs match the installed reference agent's turn rule.
 
 ## Licensing
 
