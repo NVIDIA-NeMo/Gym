@@ -6,16 +6,19 @@ It binds no resources server, and its rows are observed through the grading reco
 which names the environment server. A record naming anyone else leaves the trial unobserved, as before. The test
 script grades the sandbox the agent left, not its final answer, so that record also grades an empty answer cut at the
 agent's time limit, which a resources server's record of an early zero does not.
+
+The Harbor server's own tests run a real episode through rollout collection with ``_collect_episode`` and check the
+saved row with ``_check_cut_answer_recorded``; they live there so this suite does not import the Harbor server.
 """
 
 import json
+from collections.abc import Awaitable, Callable
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
 from omegaconf import OmegaConf
 
-from environment_servers.harbor.app import HarborEpisodeRequest
-from environment_servers.harbor.tests.conftest import FakeSandbox, agent_response, episode, make_server
 from nemo_gym.core.failure_kinds import EMPTY_ANSWER
 from nemo_gym.eval.recovery.evidence import select_managed_evidence
 from nemo_gym.eval.recovery.grading import _empty_answer, _incomplete_answer
@@ -118,34 +121,33 @@ def test_a_resources_servers_record_still_does_not_grade_an_empty_answer():
     assert covered is False and passed is None, reason
 
 
-async def _collect_harbor_episode(tmp_path, monkeypatch, *, reward: float):
-    """A Harbor episode whose agent its own deadline cut, run by the environment server and saved and projected as a run
-    saves and projects it: collection persists the result, the health check runs and the collector reads the row."""
-    sandbox = FakeSandbox(verifier_files={"reward.txt": f"{reward:g}\n"})
-    server, task, _, _ = make_server(tmp_path / "environment", monkeypatch, sandbox)
-    # The agent ran out of its own time: an incomplete answer with no assistant message.
-    cut = agent_response().model_dump(mode="json")
-    cut |= {"status": "incomplete", "output": [], "metadata": {"stop_reason": "wall_time"}}
-    server.server_client.turn_response = cut
-
+async def _collect_episode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    run: Callable[[dict], Awaitable[dict]],
+    task_row: str,
+    environment_server: str,
+) -> Path:
+    """One episode as a run saves and projects it: collection sends the episode request it builds from ``task_row`` to
+    ``run`` (the environment server named ``environment_server``, JSON in and out), persists the result, and the health
+    check runs on the saved rows. Returns the rollouts file."""
     config = {
         "observability_enabled": True,
         "model_call_capture_dir": str(tmp_path / "captures"),
         "agent": {"responses_api_agents": {"test": {}}},
         # The instance the server's grading record names.
-        server.config.name: {
+        environment_server: {
             "environment_servers": {"harbor": {"agent_server": {"type": "responses_api_agents", "name": "agent"}}}
         },
     }
     artifacts = tmp_path / "artifacts"
     artifacts.mkdir()
     source, output = tmp_path / "input.jsonl", artifacts / "rollouts.jsonl"
-    source.write_text(episode(task).task.model_dump_json() + "\n")
+    source.write_text(task_row + "\n")
 
     async def post(**kwargs):
-        # The episode request collection built from the saved task, run by the environment server.
-        response = await server.run_request(HarborEpisodeRequest.model_validate(kwargs["json"]))
-        return FakeResponse(200, response.model_dump(mode="json"))
+        return FakeResponse(200, await run(kwargs["json"]))
 
     client = install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
     client.global_config_dict = OmegaConf.create(config)
@@ -156,7 +158,7 @@ async def _collect_harbor_episode(tmp_path, monkeypatch, *, reward: float):
         RolloutCollectionConfig(
             input_jsonl_fpath=str(source),
             output_jsonl_fpath=str(output),
-            environment_server_routes={"ds": server.config.name},
+            environment_server_routes={"ds": environment_server},
             route_failures_to_sidecar=True,
             disable_aggregation=True,
             disable_health_check=True,
@@ -167,9 +169,10 @@ async def _collect_harbor_episode(tmp_path, monkeypatch, *, reward: float):
     return output
 
 
-@pytest.mark.parametrize("reward", [0.0, 1.0])
-async def test_a_harbor_episode_cut_at_its_deadline_is_recorded_for_the_answer_it_saved(tmp_path, monkeypatch, reward):
-    output = await _collect_harbor_episode(tmp_path, monkeypatch, reward=reward)
+def _check_cut_answer_recorded(tmp_path: Path, output: Path, *, reward: float) -> None:
+    """The saved row of an episode its agent's own deadline cut keeps the empty answer and the verifier's grade, and
+    the collector observes it through the environment server's grading record only while the saved answer is the one
+    that record graded."""
     [saved] = [json.loads(line) for line in output.read_text().splitlines()]
     assert saved["reward"] == reward and saved["response"]["status"] == "incomplete"
     assert saved["response"]["metadata"]["stop_reason"] == "wall_time"

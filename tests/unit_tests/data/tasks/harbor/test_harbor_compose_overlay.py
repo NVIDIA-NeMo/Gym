@@ -677,6 +677,9 @@ def memory_overlay(tmp_path: Path, **extra) -> HarborComposeOverlay:
         (None, "judge:\n    image: org/judge:1\n    environment:\n      MODE: fast", "", False),
         # A service the overlay drops reads nothing.
         (None, "judge: !reset null", "", False),
+        # A file that does not read counts as host-derived: an unterminated interpolation, or YAML that does not parse.
+        ("main:\n    environment:\n      KEY: ${JUDGE_KEY", None, "", True),
+        (None, "main: [unclosed", "", True),
     ],
 )
 def test_compose_environment_from_host_names_what_a_shared_verifier_could_reach(

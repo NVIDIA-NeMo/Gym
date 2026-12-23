@@ -11,16 +11,23 @@ import json
 
 import pytest
 
+from environment_servers.harbor.app import HarborEpisodeRequest
 from environment_servers.harbor.tests.conftest import (
     SEPARATE_IN_TASK_IMAGE_TOML,
     TASK_TOML,
     AgentSandbox,
     FakeSandbox,
+    agent_response,
+    episode,
     make_server,
     run_episode,
 )
 from nemo_gym.sandbox import SandboxExecResult
 from nemo_gym.trajectory import grading_result_binding
+from tests.unit_tests.eval.recovery.test_harbor_verifier_record_coverage import (
+    _check_cut_answer_recorded,
+    _collect_episode,
+)
 
 
 async def _graded(tmp_path, monkeypatch, sandbox, **kwargs):
@@ -237,3 +244,28 @@ async def test_a_compose_check_that_fails_leaves_the_grade_unrecorded(tmp_path, 
     response = await run_episode(server, task)
     assert response.failure is None and response.result.reward == 1.0
     assert response.result.ng_verifier_invocations == []
+
+
+@pytest.mark.parametrize("reward", [0.0, 1.0])
+async def test_a_harbor_episode_cut_at_its_deadline_is_recorded_for_the_answer_it_saved(tmp_path, monkeypatch, reward):
+    # A run collects the episode, saves the row and runs its health check; the collector then reads that row.
+    sandbox = FakeSandbox(verifier_files={"reward.txt": f"{reward:g}\n"})
+    server, task, _, _ = make_server(tmp_path / "environment", monkeypatch, sandbox)
+    # The agent ran out of its own time: an incomplete answer with no assistant message.
+    cut = agent_response().model_dump(mode="json")
+    cut |= {"status": "incomplete", "output": [], "metadata": {"stop_reason": "wall_time"}}
+    server.server_client.turn_response = cut
+
+    async def run(body: dict) -> dict:
+        # The episode request collection built from the saved task, run by the environment server.
+        response = await server.run_request(HarborEpisodeRequest.model_validate(body))
+        return response.model_dump(mode="json")
+
+    output = await _collect_episode(
+        tmp_path,
+        monkeypatch,
+        run=run,
+        task_row=episode(task).task.model_dump_json(),
+        environment_server=server.config.name,
+    )
+    _check_cut_answer_recorded(tmp_path, output, reward=reward)
