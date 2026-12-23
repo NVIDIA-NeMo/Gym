@@ -3,7 +3,7 @@
 """Session boundary, sandbox ownership, credentials and verifier projection."""
 
 import json
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -270,9 +270,12 @@ def test_unsupported_controls_do_not_consume_the_activation(
     execute.assert_awaited_once()
 
 
+@pytest.mark.parametrize("max_effort", [False, True], ids=["default", "max"])
 def test_explicit_defaults_and_supported_overrides_reach_the_runner(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch
+    agent: ReactToolbeltAgent, client: TestClient, monkeypatch: pytest.MonkeyPatch, max_effort: bool
 ) -> None:
+    if max_effort:
+        agent.config.orchestrator_extra_args = Sampling(max_tokens=262144, reasoning_effort="max")
     execute = AsyncMock(return_value=_report())
     monkeypatch.setattr(app.ToolbeltSession, "execute", execute)
     assert client.post("/v1/agent_sessions", json=_seed()).status_code == 200
@@ -300,7 +303,7 @@ def test_explicit_defaults_and_supported_overrides_reach_the_runner(
     assert payload["model"] == "test-model"
     assert payload["orchestrator_extra_args"] == {
         "max_tokens": 1024,
-        "reasoning_effort": "high",
+        "reasoning_effort": "max" if max_effort else "high",
         "temperature": 0.0,
         "top_p": 0.8,
     }
@@ -315,6 +318,7 @@ def test_explicit_defaults_and_supported_overrides_reach_the_runner(
         {"orchestrator_extra_args": {"api_base": "https://outside"}},
         {"orchestrator_extra_args": {"tools": ["bash"]}},
         {"orchestrator_extra_args": {"top_p": 2}},
+        {"orchestrator_extra_args": {"reasoning_effort": "unsupported"}},
     ],
 )
 def test_invalid_limits_and_routing_bypasses(agent: ReactToolbeltAgent, values: dict) -> None:
@@ -356,6 +360,37 @@ def test_partial_usage_is_unknown_and_missing_evidence_is_reported(agent: ReactT
     assert app.response_from_report(report, model="policy", timeout=60).usage is None
     bundle = app.observations(report, agent.config.model_server)
     assert [gap.detail for gap in bundle.gaps] == ["Missing policy response usage"]
+
+
+@pytest.mark.parametrize("missing", [True, False], ids=["missing", "invalid-json"])
+async def test_unreadable_report_keeps_the_runner_traceback(
+    agent: ReactToolbeltAgent, sandbox: AsyncMock, monkeypatch: pytest.MonkeyPatch, missing: bool
+) -> None:
+    log = "earlier output" + "." * 4000 + "\nTraceback (most recent call last):\nRuntimeError: export failed"
+
+    async def download(remote: str, path: Path) -> None:
+        if remote.endswith("/trajectory.json"):
+            if missing:
+                raise FileNotFoundError(remote)
+            path.write_text("{")
+        else:
+            assert remote.endswith("/output.log")
+            path.write_text(log)
+
+    async def execute(session: SandboxSession, *, collect: Callable[[], Awaitable[dict]], **kwargs: object) -> dict:
+        return await collect()
+
+    sandbox.download.side_effect = download
+    monkeypatch.setattr(SandboxSession, "execute", execute)
+    state = await agent._seed_agent_session_state(AgentSeedSessionRequest.model_validate(_seed()))
+    try:
+        with pytest.raises(RuntimeError, match="without a readable ATIF report") as caught:
+            await state.execute({}, timeout=60, close_timeout=5)
+        assert str(caught.value).endswith(log[-4000:])
+        assert "earlier output" not in str(caught.value)
+        assert isinstance(caught.value.__cause__, FileNotFoundError if missing else json.JSONDecodeError)
+    finally:
+        await state.close(5)
 
 
 @pytest.mark.parametrize("completed", [False, True])

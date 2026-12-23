@@ -74,9 +74,33 @@ def test_verifier_uses_core_and_shares_including_automatic_failures(verifier: tu
         "criteria_met": 2,
         "criteria_total": 3,
         "critical_missed": 0,
+        "db_inconclusive": 0,
     }
     row = _row("task", 0, metrics["reward"]) | {"verifier_rewards": metrics}
     assert score.aggregate([row], tasks=1, repeats=1)["rubric_score"] == 2 / 3
+
+
+def test_inconclusive_db_checks_count_as_unmasked_zeros(verifier: tuple[Path, Path]) -> None:
+    tests, logs = verifier
+    reports = logs / "db_state"
+    reports.mkdir()
+    path = logs / "reward-details.json"
+    data = json.loads(path.read_text())
+    for component in data["reward"]["components"]:
+        component["detail"]["criteria"][0]["value"] = 0
+        (reports / f"{component['name']}.json").write_text('{"score": 0, "inconclusive": true}')
+    path.write_text(json.dumps(data))
+    (reports / "conclusive.json").write_text('{"score": 0, "inconclusive": false}')
+    (reports / "missing_flag.json").write_text('{"score": 0}')
+    (reports / "numeric_flag.json").write_text('{"score": 0, "inconclusive": 1}')
+
+    score.write_reward(tests=tests, logs=logs)
+    metrics = json.loads((logs / "reward.json").read_text())
+    assert metrics["db_inconclusive"] == 2
+    assert metrics["critical_missed"] == 2
+    assert metrics["reward"] == metrics["rubric_score"] == 0
+    row = _row("task", 0, metrics["reward"]) | {"verifier_rewards": metrics}
+    assert score.aggregate([row], tasks=1, repeats=1)["masked"] == 0
 
 
 @pytest.mark.parametrize("missed", ["b", "c", "both"])
@@ -205,6 +229,10 @@ def test_cluster_bootstrap_preserves_repeats_and_is_order_independent() -> None:
     result = score.aggregate(rows, resamples=5, seed=0)
     # Five seeded means are 1, 0, 0.5, 0.5, 0.5. Check linearly interpolated percentiles.
     assert result["ci95"] == pytest.approx([0.05, 0.95])
+    assert score.aggregate(reversed(rows), resamples=5, seed=0) == result
+    # These three means give asymmetric seeded percentiles that change if draws use insertion order.
+    rows = [_row("a", 0, 0.0), _row("b", 0, 0.5), _row("c", 0, 1.0)]
+    result = score.aggregate(rows, resamples=5, seed=0)
     assert score.aggregate(reversed(rows), resamples=5, seed=0) == result
 
 

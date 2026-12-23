@@ -159,11 +159,15 @@ async def _run(config: dict[str, Any], grants: list[dict[str, Any]]) -> dict[str
             finally:
                 loop.remove_signal_handler(signal.SIGTERM)
 
+    status = output.status.value
+    # The harness can receive SIGTERM while closing MCP sessions after it accepted final_answer.
+    if status == "cancelled" and agent._finalized:
+        status = "completed"
     extra = {
         "trajectory_id": trajectory_id,
         "archipelago_commit": config["archipelago_commit"],
         "agent_config": config["agent_config"],
-        "status": output.status.value,
+        "status": status,
         "fault": pop_terminal_fault(trajectory_id),
         "usage": output.usage,
         "time_elapsed": output.time_elapsed,

@@ -13,6 +13,8 @@ and RewardKit 0.2.3 grader. The release contains no oracle solutions.
 
 The catalog name `apex_agents_pro` selects ReAct Toolbelt with OpenSandbox.
 `apex_agents_pro/single_container` selects its Docker smoke preset with shared app state.
+**OpenCode and Stirrup are unvalidated on this revision.** Their presets have configuration
+tests, but neither has a graded APEX-Agents Pro rollout at this head.
 
 ## Leaderboard harness and differences
 
@@ -158,7 +160,7 @@ The pinned release has 3,087 criteria across 100 tasks. Each task has one to thr
 criteria, 220 in total, including 17 Python database checks. TOML severity labels do not
 determine which criteria are critical.
 
-The verifier records three metrics under `verifier_rewards`.
+The verifier records three scores under `verifier_rewards`.
 
 - **`rubric_score`** is the fraction of binary criteria met, including automatic failures in
   the denominator. Missing any core criterion zeros the run. With all core criteria met,
@@ -167,12 +169,30 @@ The verifier records three metrics under `verifier_rewards`.
   core rule zeros this score.
 - **`upstream_reward`** preserves Mercor's original weighted reward with its caps for core misses.
 
-Missing or invalid banding data leaves the run ungraded. After upgrading from severity-based
-scoring, rerun preparation and refresh the verifier images to include the updated scorer.
+Mercor's database judge fails closed. A check that runs out of time or iterations, or cannot
+corroborate an action, scores zero and stays in the denominator. An inconclusive core check
+zeros the rollout. `db_inconclusive` counts these checks in `reward.json` and `verifier_rewards`.
+They do not mask the rollout.
+
+Missing or invalid banding data leaves the run ungraded. Preparation copies `score.py` into
+each task's verifier image. After changing it, rerun preparation and refresh the verifier images.
 Aggregating existing JSONL reads the recorded scores. Recomputing them requires the original
 criterion verdicts and banding files.
 
 `score.py` averages the four runs of each task, then the 100 task means. Its 95% percentile
 interval resamples whole tasks with replacement (10,000 draws, seed 0). It excludes masked
-attempts and rejects incomplete, duplicate or ungraded runs. A judge failure exits 75 without
-a reward, which the separate verifier path masks. A missing deliverable can earn a genuine zero.
+attempts and rejects incomplete, duplicate or ungraded runs. A missing deliverable can earn a genuine zero.
+
+### Recover after a judge outage
+
+If grading fails without a complete set of verdicts, the verifier wrapper exits 75 without a
+reward. Harbor masks that attempt as `harbor:verifier_unavailable`. After restoring the judge,
+repeat the same command with `+resume_from_cache=true` to finish pending work. Gym does not
+automatically regrade these saved masked rows.
+
+Check `rollouts_coverage.json` and the masked task IDs in `rollouts.jsonl`. If any repeats
+are still missing a grade, rerun the affected tasks with `--only-tasks task-id-1,task-id-2`,
+the original repeat count and settings, and fresh `--output` and `+harbor_output_root` paths.
+Keep the original files. In a separate scoring JSONL, retain the original graded rows and add
+only replacements for missing `(_ng_task_id, _ng_rollout_index)` pairs. Run `score.py` with
+the original `--tasks` and `--repeats` counts. Record how many attempts were masked and why.

@@ -58,7 +58,7 @@ class Sampling(BaseModel):
 
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     max_tokens: int = Field(default=131072, gt=0)
-    reasoning_effort: Literal["low", "medium", "high"] | None = "high"
+    reasoning_effort: Literal["low", "medium", "high", "max"] | None = "high"
     temperature: float = Field(default=1.0, ge=0)
     top_p: float = Field(default=0.95, gt=0, le=1)
 
@@ -113,7 +113,9 @@ class ToolbeltSession(AgentSessionState):
                     return json.loads(await read_text(sandbox, path=f"{directory}/trajectory.json"))
                 except Exception as error:
                     if not self.session.expired:
-                        raise RuntimeError("ReAct Toolbelt exited without a readable ATIF report") from error
+                        # Session close removes the log. Preserve the traceback without copying the full run.
+                        log = (await self.session.read_output_log())[-4000:]
+                        raise RuntimeError(f"ReAct Toolbelt exited without a readable ATIF report: {log}") from error
                     # Only an explicit stop before a report was written can legitimately leave no output.
                     probe = await sandbox.exec(
                         f"test ! -e {quote(directory + '/trajectory.json')}", cwd="/", timeout_s=10

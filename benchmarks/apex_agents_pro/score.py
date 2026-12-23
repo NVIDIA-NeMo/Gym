@@ -88,6 +88,9 @@ def write_reward(*, tests: Path, logs: Path) -> None:
         "criteria_met": sum(values.values()),
         "criteria_total": len(values),
         "critical_missed": missed,
+        "db_inconclusive": sum(
+            json.loads(path.read_text()).get("inconclusive") is True for path in logs.glob("db_state/*.json")
+        ),
     }
     pending = logs / "reward.tmp"
     pending.write_text(json.dumps(metrics, allow_nan=False))

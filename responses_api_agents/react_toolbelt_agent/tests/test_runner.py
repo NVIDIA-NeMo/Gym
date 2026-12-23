@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import threading
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -52,6 +53,8 @@ class Endpoints:
         self.redirect: str | None = None
         self.tool_calls: list[dict[str, Any]] = []
         self.decisions = 0
+        self.cancel_on_delete: Callable[[], None] | None = None
+        self.cancelled_at: int | None = None
 
     def reply(self, body: dict[str, Any]) -> dict[str, Any]:
         self.requests.append(body)
@@ -84,6 +87,13 @@ class Endpoints:
 
 def _handler(endpoints: Endpoints) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
+        def do_DELETE(self) -> None:
+            if endpoints.cancel_on_delete and endpoints.cancelled_at is None:
+                endpoints.cancelled_at = endpoints.decisions
+                endpoints.cancel_on_delete()
+            self.send_response(204)
+            self.end_headers()
+
         def do_GET(self) -> None:
             self.send_response(200)
             if self.path.endswith("/health"):
@@ -135,6 +145,8 @@ def _handler(endpoints: Endpoints) -> type[BaseHTTPRequestHandler]:
                 reply = {"jsonrpc": "2.0", "id": body["id"], "result": result}
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
+            if endpoints.cancel_on_delete and body.get("method") == "initialize":
+                self.send_header("Mcp-Session-Id", self.path.split("/")[1])
             self.end_headers()
             self.wfile.write(json.dumps(reply).encode())
 
@@ -149,6 +161,8 @@ def _run(
     optional: bool = False,
     redirect: str | None = None,
     server_names: tuple[str, str] = ("filesystem", "pdfs"),
+    cancel_on_delete: bool = False,
+    sampling: Sampling | None = None,
 ) -> tuple[dict[str, Any], Endpoints]:
     assert _PYTHON
     endpoints = Endpoints()
@@ -174,7 +188,7 @@ def _run(
             "instruction": "Check the amount.",
             "model": "policy-model",
             "base_url": f"{host}/ng-rollout/episode/v1",
-            "orchestrator_extra_args": Sampling().model_dump(),
+            "orchestrator_extra_args": (sampling or Sampling()).model_dump(),
             # Force the upstream proactive ReSum check once enough history exists.
             "agent_config": {"context_window_tokens": 256, "max_steps": steps, "wall_clock_timeout_sec": 60},
         }
@@ -183,15 +197,21 @@ def _run(
         path.write_text(json.dumps(config))
         runner = Path(__file__).resolve().parents[1] / "sandbox_runner.py"
         try:
-            process = subprocess.run(
+            with subprocess.Popen(
                 [_PYTHON, "-I", str(runner), str(path)],
                 cwd=tmp_path,
-                capture_output=True,
-                timeout=90,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 text=True,
                 errors="replace",
-            )
-            assert process.returncode == 0, process.stderr
+            ) as process:
+                if cancel_on_delete:
+                    endpoints.cancel_on_delete = process.terminate
+                try:
+                    _, stderr = process.communicate(timeout=90)
+                finally:
+                    process.kill()
+            assert process.returncode == 0, stderr
         finally:
             server.shutdown()
     assert not (tmp_path / "grants.json").exists()
@@ -238,6 +258,23 @@ def test_dynamic_tools_resum_and_accepted_final_answer(tmp_path: Path) -> None:
     assert [r["trigger"] for r in records if r["kind"] == "context_compaction"] == ["proactive"]
 
 
+@pytest.mark.parametrize("steps", [6, 9], ids=["rejected-answer", "accepted-answer"])
+def test_cancel_during_mcp_disconnect_preserves_only_an_accepted_answer(tmp_path: Path, steps: int) -> None:
+    # The first final_answer still has an unfinished todo. Only the second submission is accepted.
+    report, endpoints = _run(tmp_path, steps=steps, cancel_on_delete=True)
+    assert endpoints.cancelled_at == steps
+    response = response_from_report(report, model="policy", timeout=60)
+    if steps == 6:
+        assert report["extra"]["status"] == "cancelled"
+        assert response.status == "incomplete"
+        assert response.metadata and response.metadata["stop_reason"] == "wall_time"
+    else:
+        assert report["extra"]["status"] == "completed"
+        assert response.status == "completed"
+        assert response.metadata and "stop_reason" not in response.metadata
+        assert report["steps"][-1]["message"] == "Amount is 27."
+
+
 def test_unavailable_required_mcp_prevents_inference(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
     monkeypatch.setenv("no_proxy", "")
@@ -264,8 +301,9 @@ def test_mcp_redirect_cannot_leave_the_granted_origin(tmp_path: Path) -> None:
 
 
 def test_step_limit_preserves_unfinished_transcript(tmp_path: Path) -> None:
-    report, endpoints = _run(tmp_path, steps=1)
+    report, endpoints = _run(tmp_path, steps=1, sampling=Sampling(reasoning_effort="max"))
     assert len(endpoints.requests) == 1
+    assert endpoints.requests[0]["reasoning_effort"] == "max"
     response = response_from_report(report, model="policy", timeout=60)
     assert response.status == "incomplete"
     assert response.metadata and response.metadata["stop_reason"] == "max_iterations"
