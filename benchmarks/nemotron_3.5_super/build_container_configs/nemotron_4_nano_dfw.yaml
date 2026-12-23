@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# TODO: Wire NT4 GDP prefill to FlashInfer's SM90 CAKE backend and support
-# NT4 clamped ReLU2 in the FP8 CUTLASS MoE path before running this recipe.
+# TODO: Support NT4 clamped ReLU2 in the FP8 CUTLASS MoE path before running
+# this recipe. Rebuild vLLM with the SM90 CAKE GDP prefill selection fix.
 config_paths:
 - benchmarks/nemotron_3.5_super/build_container_configs/current_sota_dfw.yaml
 

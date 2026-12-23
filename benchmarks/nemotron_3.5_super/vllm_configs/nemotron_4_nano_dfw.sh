@@ -4,8 +4,8 @@
 
 # NT4 Nano on H100: online FP8 block-scaled experts and FlashInfer CUTLASS.
 # One TP1 x DP8 / EP8 group per node; no DWDP. ReplaySSM uses an 8-token buffer.
-# TODO: Enable the SM90 GDP prefill route and NT4 clamped ReLU2 CUTLASS support
-# in vLLM/FlashInfer before running this recipe.
+# TODO: Enable NT4 clamped ReLU2 CUTLASS support before running this recipe.
+# Requires vLLM's SM90 CAKE GDP prefill selection fix.
 NUM_SPECULATIVE_TOKENS="${NUM_SPECULATIVE_TOKENS:-7}"
 # Eight local ranks per node: DP8 stays on one node; DP16 spans two.
 VLLM_PREFILL_DP_SIZE="${VLLM_PREFILL_DP_SIZE:-8}"
