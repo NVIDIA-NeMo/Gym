@@ -106,7 +106,8 @@ One behavior departs from published mini-SWE 2.4.6. There, a process that a comm
 detached (`setsid`) and that keeps the command's output open holds the command past
 its timeout, up to the whole agent budget. Here the command returns at its timeout,
 at most 5 seconds late, and the detached process keeps running. Every result records
-this in `harness_patches`, next to `harness_version`. `timed_environment.py` refuses
+this in `harness_patches`, next to `harness_version` (on an episode session, in the
+response metadata as `miniswe_patches` and `miniswe_version`). `timed_environment.py` refuses
 to start on a mini-SWE version where the change would not take effect.
 
 `trajectory.json` is the unmodified native transcript; `agent.log` contains CLI

@@ -47,6 +47,7 @@ class FakeHarness:
     async def execute(self, budget):
         self.budget = budget
         extra = {"ng_agent_observations": {"source": "miniswe", "records": []}}
+        extra |= {"harness_version": "2.4.6", "harness_patches": ["one", "two"]}
         return response_stub(), HarnessOutcome(reason="completed"), extra
 
     async def close(self) -> None:
@@ -143,6 +144,7 @@ def test_seed_connects_and_the_turn_runs_the_harness_on_that_sandbox(tmp_path, m
     payload = response.json()
     assert payload["output"][0]["content"][0]["text"] == "done"
     assert payload["metadata"]["miniswe_termination"] == "completed"
+    assert (payload["metadata"]["miniswe_version"], payload["metadata"]["miniswe_patches"]) == ("2.4.6", "one,two")
     assert payload["metadata"]["miniswe_agent_started"] == "true"
 
     (harness,) = FakeHarness.instances

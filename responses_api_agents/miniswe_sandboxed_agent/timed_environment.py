@@ -7,6 +7,7 @@ script puts its directory on the agent process's ``sys.path`` only, so mini-SWE 
 below by name while the commands it runs keep their environment unchanged.
 """
 
+import contextlib
 import inspect
 import os
 import signal
@@ -79,12 +80,12 @@ def _run(command: str, cwd: str, env: dict[str, str], timeout: int) -> subproces
     finally:
         # Also when the reader could not start: the command never outlives this call unsupervised.
         if timed_out:
-            try:
+            # A group that already ended, or whose processes switched user, cannot be signalled; the limit still holds.
+            with contextlib.suppress(OSError):
                 os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        process.wait()
-    reader.join(_CLOSE_GRACE_S)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(_CLOSE_GRACE_S)
+    reader.join(max(0, deadline + _CLOSE_GRACE_S - time.monotonic()))
     returned.set()
     output = b"".join(chunks).decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
     chunks.clear()
