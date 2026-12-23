@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import fcntl
 import json
 import math
 import os
@@ -73,10 +74,12 @@ _REJECTION_STATUSES = frozenset({400, 413, 422})
 class LocalShell(CodeExecToolProvider):
     """Mimic original ``code_exec`` behavior from the Apptainer backend."""
 
-    def __init__(self, workdir: str, scratch: Path) -> None:
+    def __init__(self, workdir: str, scratch: Path, *, image_directories: ImageDirectories | None = None) -> None:
         super().__init__()
         self._workdir = workdir
         self._scratch = scratch
+        # Where view_image reads files; None when the run has no view_image tool.
+        self.image_directories = image_directories
         # How the last command ended, for its tool-call observation.
         self.last_exit_code: int | None = None
         self.last_timed_out = False
@@ -143,7 +146,7 @@ class LocalShell(CodeExecToolProvider):
 
     async def view_image(self, path: str) -> ImageContentBlock:
         # In a worker thread: encoding a large image takes seconds, and the run's event loop goes on meanwhile.
-        return await asyncio.to_thread(_load_image, self._workdir, path)
+        return await asyncio.to_thread(_load_image, self.image_directories, path)
 
 
 class InvalidArguments(Exception):
@@ -263,7 +266,40 @@ class TaskTools(ToolProvider):
         pass
 
 
-VIEW_IMAGE_DESCRIPTION = "View an image file (PNG, JPEG, GIF, WebP, BMP or TIFF) in the workspace."
+class ImageDirectories:
+    """Where ``view_image`` reads files: the working directory, and the directories ``view_image_roots`` adds.
+
+    Each is resolved once, when the run starts. A resolved path is in one when it is inside it, compared component by
+    component (``/tmp2`` is not in ``/tmp``), and ``/`` holds every path. The tool's description and its refusals name
+    the added directories as the config gives them.
+    """
+
+    def __init__(self, workdir: str, roots: list[str]) -> None:
+        self.workdir = Path(workdir).resolve()
+        self.roots = roots
+        self._resolved = (self.workdir, *(Path(root).resolve() for root in roots))
+
+    def __contains__(self, path: Path) -> bool:
+        return any(path.is_relative_to(directory) for directory in self._resolved)
+
+    def _names(self, conjunction: str) -> str:
+        """``the workspace``, ``the workspace or /tmp``, ``the workspace, /tmp or /srv/pages``."""
+        names = ["the workspace", *self.roots]
+        return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} {conjunction} {names[-1]}"
+
+    def description(self) -> str:
+        """The tool's description, which says where its files may be."""
+        if Path("/") in self._resolved:
+            where = "by its path, relative to the workspace or absolute"
+        else:
+            where = f"in {self._names('or')}"
+        return f"View an image file (PNG, JPEG, GIF, WebP, BMP or TIFF) {where}."
+
+    def outside(self, path: str) -> str:
+        """The answer for a path outside every directory, the same whether or not the file exists."""
+        return f"Image `{path}` is outside {self._names('and')}."
+
+
 # The largest file ``view_image`` reads. A larger one is refused before any of it is read.
 _MAX_IMAGE_BYTES = 32 * 1024 * 1024
 
@@ -296,20 +332,46 @@ def _unviewable(path: str, error: BaseException) -> str:
     return f"Image `{path}` cannot be decoded: the file is damaged."
 
 
-def _read_image(workdir: Path, path: str) -> bytes:
-    """The bytes of the regular file ``path`` names in the working directory, at most ``_MAX_IMAGE_BYTES`` of them.
+def _opened_path(fd: int) -> Path:
+    """The path of the file open as ``fd``, as the kernel has it: where the open went, past every symbolic link.
 
-    A relative path is taken from the working directory; an absolute one, or one that leaves the working directory
-    (``..``, a symbolic link), must resolve inside it. A path outside gets the same answer whether or not it exists.
-    A directory, a FIFO or a device is refused before it is read, and so is a file over the size limit.
+    Linux names it in /proc/self/fd. macOS has no /proc, and answers fcntl's F_GETPATH instead.
     """
-    root = workdir.resolve()
-    target = (root / path).resolve()
-    if not target.is_relative_to(root):
-        raise _Unviewable(f"Image `{path}` is outside the workspace.")
-    # O_NONBLOCK opens a FIFO without waiting for a writer; its type is refused below, before any read.
-    fd = os.open(target, os.O_RDONLY | os.O_NONBLOCK)
     try:
+        return Path(os.readlink(f"/proc/self/fd/{fd}"))
+    except OSError as error:
+        failure = error
+    if hasattr(fcntl, "F_GETPATH"):
+        try:
+            # The path and then NULs, in a buffer of MAXPATHLEN (1024) bytes.
+            answer = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024))
+            return Path(os.fsdecode(answer.split(b"\0", 1)[0]))
+        except OSError as error:
+            failure = error
+    # Without either, the opened file cannot be checked, so the run ends rather than read it.
+    raise RuntimeError(f"view_image cannot check the file it opened: {failure}") from failure
+
+
+def _read_image(directories: ImageDirectories, path: str) -> bytes:
+    """The bytes of the regular file ``path`` names, at most ``_MAX_IMAGE_BYTES`` of them.
+
+    A relative path is taken from the working directory. The path, with ``..`` and symbolic links followed, must
+    resolve inside the working directory or a directory ``view_image_roots`` adds, and so must the file the open
+    reaches. A path outside gets the same answer whether or not it exists. A directory, a FIFO or a device is refused
+    before it is read, and so is a file over the size limit.
+    """
+    target = (directories.workdir / path).resolve()
+    if target not in directories:
+        raise _Unviewable(directories.outside(path))
+    # O_NONBLOCK opens a FIFO without waiting for a writer; its type is refused below, before any read. O_NOCTTY keeps
+    # a terminal named as an image from becoming the runner's controlling terminal.
+    fd = os.open(target, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+    try:
+        # The check again, on the file the open reached: a directory of the path can be swapped for a symbolic link
+        # between the check above and the open, which then follows it out. A hard link to a file elsewhere is that
+        # file, in the directory that holds the link, so no path check can tell it from the other files there.
+        if _opened_path(fd) not in directories:
+            raise _Unviewable(directories.outside(path))
         info = os.fstat(fd)
         if S_ISDIR(info.st_mode):
             raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)
@@ -330,11 +392,11 @@ def _read_image(workdir: Path, path: str) -> bytes:
     return b"".join(chunks)
 
 
-def _load_image(workdir: str, path: str) -> ImageContentBlock:
+def _load_image(directories: ImageDirectories, path: str) -> ImageContentBlock:
     """Read, check and encode the image file ``path`` names, for ``view_image``. Runs in a worker thread."""
     from responses_api_agents.stirrup_agent.stirrup_utils import EncodedImage
 
-    data = _read_image(Path(workdir), path)
+    data = _read_image(directories, path)
     # Checked here rather than by the block, whose own check puts the file's bytes in its error message.
     kind = filetype.guess(data)
     if kind is None or kind.mime not in ImageContentBlock.allowed_mime_types:
@@ -347,13 +409,14 @@ def _load_image(workdir: str, path: str) -> ImageContentBlock:
 
 
 class WorkspaceImages(ToolProvider):
-    """The ``view_image`` tool: the model looks at an image file in the working directory.
+    """The ``view_image`` tool: the model looks at an image file in the working directory, or in a directory
+    ``view_image_roots`` adds (``ImageDirectories``).
 
     The call answers with the file's pixels as an image block (``LocalShell.view_image``), which Stirrup's agent sends
     to the model in a user message after the tool's text answer (``text_only_tool_responses``), re-encoded as a PNG of
     at most one megapixel (``ImageContentBlock.to_base64_url``), as Stirrup's own ``view_image`` tool does. The file is
     read, checked and encoded in a worker thread, once (``EncodedImage``): every later request and the response reuse
-    that encoding. A file that cannot be shown (outside the working directory, missing, a directory or another
+    that encoding. A file that cannot be shown (outside those directories, missing, a directory or another
     non-regular file, over ``_MAX_IMAGE_BYTES``, unreadable, not an image, or an image whose data does not decode or
     does not fit in memory) is a failed call whose message says why in a sentence, and no image reaches the model.
     Other errors, and a cancellation, end the run.
@@ -375,7 +438,10 @@ class WorkspaceImages(ToolProvider):
             return ToolResult(content=[answer, image], metadata=ToolUseCountMetadata())
 
         return Tool(
-            name="view_image", description=VIEW_IMAGE_DESCRIPTION, parameters=ViewImageParams, executor=executor
+            name="view_image",
+            description=shell.image_directories.description(),
+            parameters=ViewImageParams,
+            executor=executor,
         )
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
@@ -581,6 +647,13 @@ async def run(payload: dict[str, Any], scratch: Path, observer: Observer) -> dic
 
     _report_invalid_arguments()
     system_prompt, messages = messages_from_input(payload["input"], payload["instructions"])
+    # Only view_image reads the image directories. A session without a working directory has none for it to start
+    # from, so such a run stops here rather than at the first call.
+    images = None
+    if payload.get("view_image"):
+        if not payload["workdir"]:
+            raise ValueError("view_image needs the session's working directory")
+        images = ImageDirectories(payload["workdir"], payload.get("view_image_roots") or [])
     # Without tool access the request has no tools the resources server answers, so the client is never used.
     access = payload["tool_access"] or {"base_url": "", "cookies": {}, "headers": {}}
     web_settings = WebToolsSettings.model_validate(payload["web_tools"]) if payload.get("web_tools") else None
@@ -605,7 +678,7 @@ async def run(payload: dict[str, Any], scratch: Path, observer: Observer) -> dic
         web = WebTools(web_settings, web_http or http, web_settings.base_url) if web_settings is not None else None
         task_tools = [task_tool(spec, http, web=web, web_settings=web_settings) for spec in payload["tools"]]
         client = DynamicMaxTokensChatCompletionsClient(api_key="gym", **payload["client"])
-        shell = LocalShell(payload["workdir"], scratch)
+        shell = LocalShell(payload["workdir"], scratch, image_directories=images)
         observer.watch_model_calls(client)
         observer.watch_tool_calls(NeMoAgent)
         observer.shell = shell
@@ -615,7 +688,7 @@ async def run(payload: dict[str, Any], scratch: Path, observer: Observer) -> dic
             max_turns=payload["max_turns"],
             tools=[
                 *([shell] if payload["code_exec"] else []),
-                *([WorkspaceImages(shell)] if payload.get("view_image") else []),
+                *([WorkspaceImages(shell)] if images is not None else []),
                 TaskTools([tool for tool in task_tools if tool.name not in (finish_names or [])]),
             ],
             finish_tool=[tool for tool in task_tools if tool.name in finish_names] if finish_names else None,
