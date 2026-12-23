@@ -2111,6 +2111,7 @@ class TestCollateTypedTaskRows:
         assert [row["task_id"] for row in rows] == [{"taskset": "swebench/verified", "task_id": "a:1"}]
         assert any("'swebench:verified'" in r.getMessage() and "d.jsonl" in r.getMessage() for r in caplog.records)
 
+
 class TestSplit:
     """`dataset_type` limits 'train_preparation' to the one dataset type a run dispatches."""
 
@@ -2186,9 +2187,7 @@ class TestSplit:
         assert not (tmp_path / "data" / "train_metrics_conflict.json").exists()
         assert json.loads((tmp_path / "data" / "train_metrics.json").read_text()) == {"Number of examples": 27568}
 
-    def test_without_dataset_type_every_split_is_still_checked(
-        self, tmp_path: Path, monkeypatch: MonkeyPatch
-    ) -> None:
+    def test_without_dataset_type_every_split_is_still_checked(self, tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
         with raises(ValueError, match="Found conflicting aggregate metrics"):
             TrainDataProcessor().run(self._global_config_dict(tmp_path, monkeypatch))
         assert (tmp_path / "data" / "train_metrics_conflict.json").exists()

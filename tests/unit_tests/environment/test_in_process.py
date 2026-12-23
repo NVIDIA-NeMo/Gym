@@ -853,7 +853,6 @@ class TestPlanBenchmark:
 
         assert parsed[0].skip_exporters
 
-
     def test_collated_rows_preserves_split_interpolation_against_plan(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -868,7 +867,9 @@ class TestPlanBenchmark:
         cfg_path.parent.mkdir(parents=True)
         cfg_path.write_text("{}\n")
         prep_script = tmp_path / "benchmarks" / "demo" / "prepare.py"
-        prep_script.write_text(f"from pathlib import Path\ndef prepare():\n    return Path({str(data_dir / 'validation.jsonl')!r})\n")
+        prep_script.write_text(
+            f"from pathlib import Path\ndef prepare():\n    return Path({str(data_dir / 'validation.jsonl')!r})\n"
+        )
         val_row = {
             "task_id": "task-1",
             "responses_create_params": {"input": [{"role": "user", "content": "from validation"}]},
@@ -1135,3 +1136,8 @@ class TestReadJsonlRows:
 
     def test_blank_lines_are_skipped(self, tmp_path: Path) -> None:
         from nemo_gym.environment.benchmark_preparation import read_jsonl_rows
+
+        path = tmp_path / "rows.jsonl"
+        path.write_text('{"a": 1}\n\n{"a": 2}\n   \n', encoding="utf-8")
+
+        assert read_jsonl_rows(path) == [{"a": 1}, {"a": 2}]
