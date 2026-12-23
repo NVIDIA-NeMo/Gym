@@ -1,11 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# TODO: Wire NT4 GDP prefill to FlashInfer's SM90 CAKE backend and support
+# NT4 clamped ReLU2 in the FP8 CUTLASS MoE path before running this recipe.
 config_paths:
 - benchmarks/nemotron_3.5_super/build_container_configs/current_sota_dfw.yaml
 
 input_container_fpath: results/vllm/vllm-openai:v0.32.0
-output_container_fpath: results/vllm/vllm-openai:v0.32.0___nt4-super-sota.sqsh
+output_container_fpath: results/vllm/vllm-openai:v0.32.0___nt4-nano-sota.sqsh
 
 num_samples_in_parallel: 512
 
@@ -48,48 +50,40 @@ vllm:
     - nvidia-cuda-crt==13.4.92
     - nvidia-nvvm==13.4.92
 
-# P2D2: four independent TP1/DP1 engines with DWDP4 per prefill node;
-# one TP1 x DP8 / EP8 decode group across two nodes, with one API per node.
+# Match the Super 3.5 DFW topology: one TP1 x DP8 / EP8 group per H100 node.
+# Inherit P1D1 warmup and P2D2 evaluation, with eight GPUs per node.
 shared_run_warmup_env_vars:
-  MODEL: /scratch/fsw/portfolios/nemotron/projects/nemotron_n4_post/users/guyueh/sft-runs/nt4-super-sa-576n-20261120T071714Z-2026428/checkpoints/step_30000_hf
-  VLLM_CONFIG: benchmarks/nemotron_3.5_super/vllm_configs/nemotron_4_super_dfw.sh
+  MODEL: /lustre/fsw/portfolios/nemotron/projects/nemotron_agents_dev/users/bxyu/Gym/results/n4-nano-glm53-effort-high-step-5300
+  VLLM_CONFIG: benchmarks/nemotron_3.5_super/vllm_configs/nemotron_4_nano_dfw.sh
   # Request-level chat-template setting; override run.env.REASONING_EFFORT for evaluation.
-  REASONING_EFFORT: max
-  # Opt in to preserving a supplied VLLM_SDSA_CONFIG in the serving script.
-  SET_VLLM_SDSA_CONFIG: false
+  REASONING_EFFORT: high
+  # Nano uses dense attention without the Super checkpoint's SDSA indexer.
+  SET_VLLM_SDSA_CONFIG: true
+  VLLM_SDSA_CONFIG: '{"debug_full_attention":true}'
   VLLM_MODE: pd
   VLLM_PD_DEPLOYMENT_MODE: independent
   VLLM_ENGINES_PER_NODE: 1
   VLLM_AGGREGATED_MULTINODE: 0
   VLLM_PREFILL_ENGINES_PER_NODE: 1
   VLLM_DECODE_ENGINES_PER_NODE: 1
-  VLLM_PREFILL_DP_SIZE: 16
-  VLLM_DECODE_DP_SIZE: 16
-  # Prefill engines have separate APIs; decode APIs balance local DP ranks.
+  VLLM_PREFILL_DP_SIZE: 8
+  VLLM_DECODE_DP_SIZE: 8
+  # Each node's API balances its local DP ranks.
   ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE: 1
   ENABLE_MOONCAKE: 1
   ENABLE_MOONCAKE_DISK_OFFLOAD: 1
-  SEGMENT: 4
   MAX_JOBS: 64
 
 warmup:
   env:
-    NUM_PREFILL_NODES: 2
-    NUM_DECODE_NODES: 2
-    NUM_NODES: 4
-    SEGMENT: 4
     ROUTER_WORKER_STARTUP_TIMEOUT_SECONDS: 7200
     SBATCH_TIMELIMIT: "02:00:00"
 
 run:
   env:
-    # AGA sets this independently; keep warmup and serving on the same checkpoint.
+    # Keep warmup and serving on the same checkpoint.
     MODEL: ${shared_run_warmup_env_vars.MODEL}
-    NUM_PREFILL_NODES: 2
-    NUM_DECODE_NODES: 2
-    NUM_NODES: 4
-    SEGMENT: 4
-    EXPERIMENT_NAME: opencode_swe_verified/nt4-super-p2d2
+    EXPERIMENT_NAME: opencode_swe_verified/nt4-nano-p2d2
     SBATCH_TIMELIMIT: "04:00:00"
   args: |
     --config responses_api_models/vllm_model/configs/vllm_model.yaml \

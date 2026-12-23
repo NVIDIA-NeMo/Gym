@@ -2,10 +2,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# NT4 Super: NVFP4 experts, DWDP4/Prims prefill, TP1 TRTLLM decode (DP8/EP8 by default).
-# Hidden-state-only ReplaySSM uses a 16-token buffer on both pools.
+# NT4 Nano on H100: online FP8 block-scaled experts and FlashInfer CUTLASS.
+# One TP1 x DP8 / EP8 group per node; no DWDP. ReplaySSM uses an 8-token buffer.
+# TODO: Enable the SM90 GDP prefill route and NT4 clamped ReLU2 CUTLASS support
+# in vLLM/FlashInfer before running this recipe.
 NUM_SPECULATIVE_TOKENS="${NUM_SPECULATIVE_TOKENS:-7}"
-# Four local ranks per decode node: 8 spans two nodes; 16 spans four nodes.
+# Eight local ranks per node: DP8 stays on one node; DP16 spans two.
+VLLM_PREFILL_DP_SIZE="${VLLM_PREFILL_DP_SIZE:-8}"
 VLLM_DECODE_DP_SIZE="${VLLM_DECODE_DP_SIZE:-8}"
 
 # Preserve an attention override only with an explicit opt-in.
@@ -15,6 +18,7 @@ case "${SET_VLLM_SDSA_CONFIG:-false}" in
     *) unset VLLM_SDSA_CONFIG ;;
 esac
 export VLLM_USE_RUST_FRONTEND=1
+export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
 export VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES=4294967296
 # GDP.pdf includes documents above 32 MiB of base64 and up to 192 pages.
@@ -25,7 +29,7 @@ export VLLM_WORKER_MULTIPROC_METHOD=spawn
 export VLLM_USE_FASTOKENS=1
 export TOKENIZERS_PARALLELISM=false
 export HF_HOME=/tmp/hf-home
-export VLLM_CACHE_ROOT="${VLLM_CACHE_ROOT:-/tmp/nm4-super-vllm}"
+export VLLM_CACHE_ROOT="${VLLM_CACHE_ROOT:-/tmp/nm4-nano-vllm}"
 export MAX_JOBS="${MAX_JOBS:-64}"
 # NIXL transfers require the dimension-sequence convolution-state layout.
 export VLLM_SSM_CONV_STATE_LAYOUT=DS
@@ -34,23 +38,27 @@ export VLLM_MAMBA_EVICT_ON_DIRECT_DESCENDANT=1
 GYM_MODEL_PARAMS=(
     ++policy_model.responses_api_models.vllm_model.sampling_overrides.temperature=1.0
     ++policy_model.responses_api_models.vllm_model.sampling_overrides.top_p=0.95
-    "++policy_model.responses_api_models.vllm_model.chat_template_kwargs.reasoning_effort=${REASONING_EFFORT:-max}"
+    "++policy_model.responses_api_models.vllm_model.chat_template_kwargs.reasoning_effort=${REASONING_EFFORT:-high}"
 )
 
-# Quantize experts on load; DWDP needs layerwise loading to select resident shards.
+# Quantize experts on load; use the Super 3.5 H100 executor and loading settings.
 # Keep prefix-checkpoint retention at 0.
 VLLM_COMMON_ARGS=(
     --trust-remote-code
+    --disable-uvicorn-access-log
+    --distributed-executor-backend mp
+    --data-parallel-backend mp
     --dtype bfloat16
-    --max-model-len 1048576
+    --max-model-len 262144
+    --enable-chunked-prefill
     --enable-prefix-caching
     --chat-template "$MODEL/chat_template.jinja"
     --enable-auto-tool-choice
     --tool-call-parser nemotron4_tool
     --reasoning-parser nemotron4
     --limit-mm-per-prompt "{\"image\":${VLLM_MAX_IMAGES_PER_PROMPT}}"
-    --mm-processor-kwargs '{"size":{"longest_edge":2048}}'
-    --hf-overrides '{"vision_config":{"image_size":2072}}'
+    --skip-mm-profiling
+    --api-server-count 1
     --no-disable-hybrid-kv-cache-manager
     --mamba-backend flashinfer
     --use-replayssm
@@ -62,15 +70,15 @@ VLLM_COMMON_ARGS=(
     --prefix-match-unit 128
     --linear-backend auto
     --kv-cache-dtype fp8
-    --gpu-memory-utilization 0.92
+    --gpu-memory-utilization 0.85
     --prefix-cache-retention-interval 0
     --quantization online
     --quantization-config '{"moe":"fp8_per_block"}'
     --moe-backend flashinfer_cutlass
-    --model-loader-extra-config '{"enable_multithread_load":false}'
+    --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":96}'
 )
 
-# Four independent engines share weights per prefill node; the launcher assigns DWDP ranks.
+# Each prefill group shards its experts across eight local DP ranks.
 # Keep MTP metadata but disable drafting for prefill batches of 1–1024 requests.
 VLLM_PREFILL_ARGS=(
     --enable-prefill-batching-metrics
@@ -107,8 +115,8 @@ VLLM_PREFILL_ARGS=(
     --enable-expert-parallel
 )
 
-# Four DP ranks per node, grouped by VLLM_DECODE_DP_SIZE. Prefill owns the Mooncake lookup.
-# MTP7 verifies eight positions per request; decode graphs capture through 2048.
+# Eight DP ranks per node, grouped by VLLM_DECODE_DP_SIZE. Prefill owns the Mooncake lookup.
+# MTP7 verifies eight positions per request; decode graphs capture through 512.
 VLLM_DECODE_ARGS=(
     --enable-expert-parallel
     --kv-transfer-config '{
