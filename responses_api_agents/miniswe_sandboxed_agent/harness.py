@@ -356,7 +356,7 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
         payload = {
             "run": {"task": self.context.instruction + self.extra_instruction},
             "agent": {
-                "agent_class": "default",
+                "agent_class": "timed_environment.CheckpointedAgent",
                 "step_limit": self.config.step_limit,
                 "cost_limit": 0,
             },
@@ -471,7 +471,7 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
             elif status in {"LimitsExceeded", "RepeatedFormatError", "ContextWindowExceededError", "TimeExceeded"}:
                 termination = HarnessOutcome(reason="nonzero_exit", detail=status)
             elif not status and native_trajectory is not None:
-                # mini-SWE saves the trajectory after every step and records an exit status whenever its loop
+                # mini-SWE checkpoints responses and observations and records an exit status whenever its loop
                 # ends, even on an exception, so a saved trajectory without one means the process was killed
                 # mid-run: by the agent's own command or by the per-process OOM killer.
                 termination = HarnessOutcome(
@@ -552,7 +552,7 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
                         if native_trajectory is None
                         else "native_trajectory_partial",
                         invocation_id=invocation.invocation_id,
-                        detail="Native mini-SWE saves after each step; an interrupted active step may be absent.",
+                        detail="An interrupted model call or tool action may not have a checkpointed response or observation.",
                     )
                 )
             adapter = TypeAdapter(list[NeMoGymResponseInputItem])
