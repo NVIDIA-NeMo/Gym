@@ -52,31 +52,15 @@ def write_atomic(path: Path, payload: dict[str, Any]) -> None:
     temporary.replace(path)
 
 
-def _collection_message(message: dict, token_fields: frozenset[str]) -> dict:
-    """Remove redundant data from the collection copy without touching model inputs or response output items."""
+def _collection_message(message: dict) -> dict:
+    """Omit unabridged command output only when it exceeds the observation the agent saw."""
     extra = message.get("extra")
     if not isinstance(extra, dict):
         return message
-    # mini-SWE keeps the unabridged command output alongside the rendered observation the agent saw.
-    compact = extra
     raw_output = extra.get("raw_output")
     if isinstance(raw_output, str) and len(raw_output) > len(message.get("output") or ""):
-        compact = {key: value for key, value in extra.items() if key != "raw_output"}
-    # A provider may also attach the original completion to a message, including format errors.
-    # Only its provider-specific copy is redundant. response.output owns the training tokens.
-    response = extra.get("response")
-    if isinstance(response, dict) and isinstance(response.get("choices"), list):
-        choices = []
-        for choice in response["choices"]:
-            reply = choice.get("message") if isinstance(choice, dict) else None
-            fields = reply.get("provider_specific_fields") if isinstance(reply, dict) else None
-            if isinstance(fields, dict) and not token_fields.isdisjoint(fields):
-                kept = {key: value for key, value in fields.items() if key not in token_fields}
-                choice = {**choice, "message": {**reply, "provider_specific_fields": kept}}
-            choices.append(choice)
-        if choices != response["choices"]:
-            compact = {**compact, "response": {**response, "choices": choices}}
-    return message if compact is extra else {**message, "extra": compact}
+        return {**message, "extra": {key: value for key, value in extra.items() if key != "raw_output"}}
+    return message
 
 
 def start_mcp(cli: Path, *, required: list[str], log: Path) -> tuple[Any, dict, list]:
@@ -241,7 +225,6 @@ def build_agent(payload: dict[str, Any], *, attribute_calls: bool):
             return output
 
     collection_path = payload.get("collection_path")
-    token_fields = frozenset(payload.get("token_metadata_fields", ()))
 
     class Agent(DefaultAgent):
         """``DefaultAgent`` whose step-by-step save cannot leave a half-written trajectory behind a forced stop."""
@@ -265,7 +248,7 @@ def build_agent(payload: dict[str, Any], *, attribute_calls: bool):
             if path:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 if collection_path:
-                    messages = [_collection_message(m, token_fields) for m in data["messages"]]
+                    messages = [_collection_message(m) for m in data["messages"]]
                     # Save before the full write so a hard stop during that write preserves the newest step.
                     if any(m is not original for m, original in zip(messages, data["messages"], strict=True)):
                         write_atomic(Path(collection_path), {**data, "messages": messages})

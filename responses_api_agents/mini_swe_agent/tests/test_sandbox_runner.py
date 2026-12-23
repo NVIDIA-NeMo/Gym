@@ -21,7 +21,6 @@ from pathlib import Path
 
 import pytest
 
-from nemo_gym.core import TOKEN_METADATA_FIELDS
 from responses_api_agents.mini_swe_agent import sandbox_runner
 from responses_api_agents.mini_swe_agent.tests.test_trajectory import native_trajectory
 from responses_api_agents.mini_swe_agent.trajectory import project
@@ -316,7 +315,6 @@ def stage_run(tmp_path: Path, model: ScriptedModel, *, command_timeout: int = 30
     staged = payload(
         session_dir,
         collection_path=str(session_dir / "observations.json"),
-        token_metadata_fields=sorted(TOKEN_METADATA_FIELDS),
         config={
             "agent": {"step_limit": 5, "cost_limit": 0},
             "environment": {"cwd": str(workdir), "timeout": command_timeout},
@@ -364,27 +362,12 @@ def test_collection_keeps_canonical_tokens_and_the_native_reply() -> None:
         "generation_log_probs": [-0.5],
         "routed_experts": [[[1, 2]]],
     }
-    fields = {**tokens, "reasoning": "inspect files"}
-    reply = {"role": "assistant", "provider_specific_fields": fields}
-    response = {"choices": [{"message": reply}], "usage": {"total_tokens": 100001}}
-    message = {"role": "user", "extra": {"timestamp": 42, "response": response}}
-    compact = sandbox_runner._collection_message(message, TOKEN_METADATA_FIELDS)
-    assert len(json.dumps(compact)) < 500
-    assert compact["extra"]["response"]["choices"][0]["message"]["provider_specific_fields"] == {
-        "reasoning": "inspect files"
-    }
-    assert compact["extra"]["response"]["usage"] == response["usage"]
-    assert compact["extra"]["timestamp"] == 42
-    assert message["extra"]["response"]["choices"][0]["message"]["provider_specific_fields"] == {
-        **tokens,
-        "reasoning": "inspect files",
-    }
-
     native = native_trajectory()
     native["messages"][2]["output"][0].update(tokens)
     native["messages"][3]["extra"]["raw_output"] = "x" * 100_000
+    native["messages"][4]["extra"]["response"]["output"][0].update(tokens)
     expected = project(native, [])
-    collected = [sandbox_runner._collection_message(m, TOKEN_METADATA_FIELDS) for m in native["messages"]]
+    collected = [sandbox_runner._collection_message(m) for m in native["messages"]]
     assert "raw_output" not in collected[3]["extra"]
     assert len(native["messages"][3]["extra"]["raw_output"]) == 100_000
     actual = project({**native, "messages": collected}, [])
@@ -393,7 +376,8 @@ def test_collection_keeps_canonical_tokens_and_the_native_reply() -> None:
         assert len(projection.responses) == 3
         assert len(projection.tools) == 2
     assert actual == expected
-    assert collected[2]["output"][0]["prompt_token_ids"] == [123] * 100_000
+    for output in (collected[2]["output"], collected[4]["extra"]["response"]["output"]):
+        assert {key: output[0][key] for key in tokens} == tokens
 
 
 @needs_runtime
