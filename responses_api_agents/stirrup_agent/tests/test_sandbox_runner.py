@@ -755,8 +755,8 @@ def test_a_model_server_error_that_is_not_a_rejected_request_still_fails_the_run
 def test_a_timed_out_command_is_a_timeout_observation_and_the_model_sees_the_failure(tmp_path, resources, monkeypatch):
     init = LocalShell.__init__
 
-    def short_timeout(self, *args):
-        init(self, *args)
+    def short_timeout(self, *args, **kwargs):
+        init(self, *args, **kwargs)
         self._shell_timeout = 1
 
     monkeypatch.setattr(sandbox_runner.LocalShell, "__init__", short_timeout)

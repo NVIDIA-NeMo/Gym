@@ -40,6 +40,8 @@ osworld_nano_omni_agent:
       asset_input_jsonl: ${oc.env:OSWORLD_GRPO_TRAIN_DATA}
       agent_class_path: responses_api_agents.osworld_agent.canonical_agent.CanonicalNemotronAgent
       fork_rollout_groups: ${oc.decode:${oc.env:OSWORLD_FORK_ROLLOUT_GROUPS,true}}
+      # NeMo RL retries all siblings under a fresh _ng_group_attempt if a claim fails.
+      fork_require_snapshot: true
       fork_post_setup_settle_s: ${oc.decode:${oc.env:OSWORLD_FORK_POST_SETUP_SETTLE_S,20}}
       sandbox_image_weights: ${oc.decode:${oc.env:AGENTENV_TEMPLATE_WEIGHTS,"{}"}}
       frozen_evaluator_root: ${oc.env:OSWORLD_RLVR_FUNCTIONS_ROOT}

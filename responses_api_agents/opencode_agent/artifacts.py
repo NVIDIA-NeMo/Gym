@@ -47,6 +47,7 @@ from responses_api_agents.opencode_agent.observability import (
     append_opencode_turns,
     opencode_tool_outcome,
     split_gym_reasoning,
+    split_reply_metadata,
 )
 
 
@@ -113,8 +114,13 @@ def _parse_opencode_session(
     agent_instance: str | None = None,
     clock_domain: str | None = None,
     observation_schema_version: Literal["1.0", "2.0"] = "1.0",
+    ended_at_time_limit: bool = False,
 ) -> AgentObservationBundle:
-    """Read persisted sessions; opt into v2 for qualified timings and stable attempt IDs."""
+    """Read persisted sessions; opt into v2 for qualified timings and stable attempt IDs.
+
+    ``ended_at_time_limit`` says OpenCode was ended at the agent's time limit, or as at it (a rollout stop or an
+    expired checkpoint pause of a sandbox session), so the step that cut is not a gap.
+    """
     if observation_schema_version not in {"1.0", "2.0"}:
         raise ValueError("observation_schema_version must be 1.0 or 2.0")
     qualified = observation_schema_version == "2.0"
@@ -537,6 +543,7 @@ def _parse_opencode_session(
             model_ref=model_ref,
             gym_reasoning=model_ref is not None,
             normalized_call_ids=normalized_ids,
+            ended_at_time_limit=ended_at_time_limit,
         )
 
     return AgentObservationBundle(
@@ -566,7 +573,11 @@ def last_assistant_message(db_path: Path) -> dict[str, Any]:
 
 
 def parse_opencode_session(
-    db_path: Path, *, root_session_only: bool = False, gym_reasoning: bool = False
+    db_path: Path,
+    *,
+    root_session_only: bool = False,
+    gym_reasoning: bool = False,
+    terminal_metadata: dict[str, str] | None = None,
 ) -> tuple[list[Any], dict[str, int | None]]:
     """Convert an OpenCode session database into the existing Gym response shape.
 
@@ -594,10 +605,13 @@ def parse_opencode_session(
     con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
     try:
-        roles = {
-            row["id"]: _load_json(row["data"]).get("role")
-            for row in con.execute(f"select id, data from message{scope}")
-        }
+        roles = {}
+        untranslated = set()
+        for row in con.execute(f"select id, data from message{scope}"):
+            info = _load_json(row["data"])
+            roles[row["id"]] = info.get("role")
+            if info.get("untranslatedContent"):
+                untranslated.add(row["id"])
         rows = con.execute(f"select id, message_id, data from part{scope} order by time_created, id").fetchall()
     finally:
         con.close()
@@ -607,6 +621,7 @@ def parse_opencode_session(
         if gym_reasoning
         else set()
     )
+    answer_row = None
     for row in rows:
         part = _load_json(row["data"])
         ptype = part.get("type")
@@ -624,6 +639,7 @@ def parse_opencode_session(
         elif roles.get(row["message_id"]) == "assistant" and ptype == "text" and (part.get("text") or "").strip():
             text = split_gym_reasoning(part["text"])[1] if gym_reasoning else part["text"]
             if text or row["id"] in empty_answer_part_ids:
+                answer_row = row
                 output_items.append(
                     NeMoGymResponseOutputMessage(
                         id=f"msg-{len(output_items)}",
@@ -661,6 +677,23 @@ def parse_opencode_session(
                         status=status,
                     )
                 )
+
+    if (
+        gym_reasoning
+        and terminal_metadata is not None
+        and answer_row is not None
+        and output_items[-1].type == "message"
+    ):
+        message_rows = [r for r in rows if r["message_id"] == answer_row["message_id"]]
+        parts = [_load_json(r["data"]) for r in message_rows]
+        terminal_metadata.update(
+            split_reply_metadata(
+                parts,
+                message_rows.index(answer_row),
+                output_items[-1].content[0].text,
+                untranslated=answer_row["message_id"] in untranslated,
+            )
+        )
 
     return output_items, {
         "input_tokens": input_tokens,

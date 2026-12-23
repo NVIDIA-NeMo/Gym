@@ -289,6 +289,23 @@ class TestApp:
         # Unset keeps the shell, as before the option existed.
         assert payload["code_exec"] is (code_exec is not False)
 
+    @pytest.mark.parametrize("roots", [None, ["/tmp"], ["/"]])
+    @pytest.mark.asyncio
+    async def test_view_image_roots_are_forwarded_to_the_rollout(self, roots) -> None:
+        fields = {} if roots is None else {"view_image_roots": roots}
+        body = NeMoGymResponseCreateParamsNonStreaming(input="ignored", model="policy")
+
+        payload = await _runner_payload(_make_config(view_image=True, **fields), body)
+
+        # Unset keeps view_image to the working directory.
+        assert payload["view_image_roots"] == (roots or [])
+
+    @pytest.mark.parametrize("roots", [["tmp"], ["/tmp", "renders"], [""]])
+    def test_view_image_roots_are_absolute_paths(self, roots) -> None:
+        # A relative directory would depend on where the runner starts, not on the working directory.
+        with pytest.raises(ValidationError, match="view_image_roots must be absolute paths"):
+            _make_config(view_image_roots=roots)
+
     @pytest.mark.parametrize("training", [False, True])
     @pytest.mark.asyncio
     async def test_the_summarization_cutoff_is_forwarded_to_the_rollout(self, training) -> None:

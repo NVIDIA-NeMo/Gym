@@ -526,6 +526,7 @@ def kept_paths():
 
 KEPT_PATHS = kept_paths()
 STRUCTURE = re.compile(rb'["{}\[\],:]')
+NUMBER_RUN = re.compile(rb"[-+0-9eE., ]*")
 NESTED = re.compile(rb'["{}\[\]]')
 HEX = frozenset(b"0123456789abcdefABCDEF")
 def unescaped(key):
@@ -688,6 +689,10 @@ class Pruner:
                 if len(self.keys) == 1:
                     self.target = False
                 self.expect_key = self.kinds[-1] == b"{"
+                # Consecutive numbers cannot change which strings to elide. Copy the original bytes
+                # through to json.loads, which validates the numbers and the delimiters.
+                if self.kinds[-1] == b"[":
+                    pos = NUMBER_RUN.match(chunk, pos).end()
         if copy is not None:
             self.out.append(chunk[copy:])
     def result(self, newline):

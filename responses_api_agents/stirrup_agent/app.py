@@ -16,7 +16,7 @@ from uuid import uuid4
 
 from fastapi import HTTPException, Request
 from openai.types.responses import ResponseError
-from pydantic import ConfigDict, Field, ValidationError, model_validator
+from pydantic import ConfigDict, Field, ValidationError, field_validator, model_validator
 from pydantic_core import InitErrorDetails, PydanticCustomError
 
 from nemo_gym.agents import (
@@ -345,12 +345,20 @@ class StirrupAgentWrapperConfig(BaseResponsesAPIAgentConfig):
     )
     view_image: bool = Field(
         default=False,
-        description="Give the model the view_image tool, which shows it an image file by its path in the working "
-        "directory or its absolute path, with or without code_exec. Stirrup sends the image in a user message after "
-        "the tool's answer, as a PNG of at most one megapixel, and the trajectory keeps it as an input_image part. "
-        "For vision models; a text-only model refuses the image. Gym's ATIF converter takes text only, so where the "
-        "transcript goes to ATIF (Harbor task folders, the reward-hacking judge) a run with an image is masked, not "
-        "graded.",
+        description="Give the model the view_image tool, which shows it an image file in the working directory (by "
+        "a relative path, or an absolute one inside it) or in a directory view_image_roots adds, with or without "
+        "code_exec. It needs the session's working directory: without one, the run stops before it starts. Stirrup "
+        "sends the image in a user message after the tool's answer, as a PNG of at most one "
+        "megapixel, and the trajectory keeps it as an input_image part. For vision models; a text-only model refuses "
+        "the image. Gym's ATIF converter takes text only, so where the transcript goes to ATIF (Harbor task folders, "
+        "the reward-hacking judge) a run with an image is masked, not graded.",
+    )
+    view_image_roots: List[str] = Field(
+        default_factory=list,
+        description="Absolute paths of directories, besides the working directory, whose image files view_image may "
+        "read; '/' allows any path, as the view_image of Stirrup's E2B backend reads. A relative path the model gives "
+        "is still taken from the working directory, and every other check applies there too. Empty keeps view_image "
+        "to the working directory.",
     )
     sandbox_provider: Optional[str] = Field(
         default=None, description="Sandbox provider config to start a sandbox from when the session lends none."
@@ -379,6 +387,14 @@ class StirrupAgentWrapperConfig(BaseResponsesAPIAgentConfig):
         ):
             raise ValueError("model_sidecar.max_lifetime_s must cover the run and the session close")
         return self
+
+    @field_validator("view_image_roots")
+    @classmethod
+    def _absolute_view_image_roots(cls, roots: List[str]) -> List[str]:
+        relative = [root for root in roots if not root.startswith("/")]
+        if relative:
+            raise ValueError(f"view_image_roots must be absolute paths, not {relative}")
+        return roots
 
 
 class StirrupAgentWrapper(SimpleResponsesAPIAgent):
@@ -554,6 +570,7 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
             ],
             "code_exec": self.config.code_exec,
             "view_image": self.config.view_image,
+            "view_image_roots": self.config.view_image_roots,
             "tool_access": state.tool_access.model_dump(mode="json") if state.tool_access else None,
             "workdir": state.session.workdir,
             "stop_request_path": state.session.stop_request_path,

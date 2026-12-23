@@ -43,6 +43,7 @@ UV_PIN_SOURCES = {
     ".github/workflows/component-locks.yml": rf"astral\.sh/uv/{_V}/install\.sh",
     ".github/workflows/unit-tests.yml": rf"astral\.sh/uv/{_V}/install\.sh",
     ".github/workflows/full-test-suite.yml": rf"astral\.sh/uv/{_V}/install\.sh",
+    "nemo_gym/orchestration/executors/script_templates.py": rf"astral\.sh/uv/{_V}/install\.sh",
 }
 [UV_PIN] = set(
     re.findall(UV_PIN_SOURCES["docker/Dockerfile"], (REPO_ROOT / "docker" / "Dockerfile").read_text(), re.M)
@@ -57,6 +58,15 @@ def test_uv_pin_is_identical_everywhere() -> None:
         assert versions, f"{rel}: no uv pin matched {pattern!r}"
         found[rel] = versions
     assert set().union(*found.values()) == {UV_PIN}, f"uv pin drift: {found}"
+
+
+def test_every_uv_installer_of_the_script_templates_names_the_pin() -> None:
+    """A job installs Gym with ``uv sync --locked``, so each installer line of the script templates names the
+    pinned uv. An installer without a version gives the newest release, which can refuse the lock file."""
+    templates = (REPO_ROOT / "nemo_gym" / "orchestration" / "executors" / "script_templates.py").read_text()
+    # One entry for each installer line: its version, or an empty text for an installer without one.
+    installers = re.findall(rf"astral\.sh/uv/(?:{_V}/)?install\.sh", templates)
+    assert installers and set(installers) == {UV_PIN}, f"uv installers of the script templates: {installers}"
 
 
 BEHAVIOR_CHANGING_ENV = {
@@ -575,7 +585,7 @@ def test_cicd_main_wires_preflight_cpu_and_gpu_workflows() -> None:
     assert "      send_notification:" in workflow
     assert "  contents: read\n" in workflow
     assert "  pull-requests: read\n" in workflow
-    assert workflow.count("id-token:") == 1
+    assert workflow.count("id-token:") == 2
     assert _cicd_main_jobs()["pre-flight"]["permissions"] == {
         "contents": "read",
         "pull-requests": "read",

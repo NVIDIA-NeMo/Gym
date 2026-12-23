@@ -10,10 +10,14 @@ nooa_agent:
       model_server:
         type: responses_api_models
         name: policy_model
-      # NOOA agent to run: module:Class with (llm, run_command) constructor args.
+      # NOOA agent to run, as module:Class. A harness class (BenchAgentHarness, AtomHarness) is built as
+      # Harness(llm, setup, **agent_kwargs), where setup holds what the task brings. Any other class is a
+      # plain agent, built as Agent(llm=..., **agent_kwargs). No shell is handed in: the agent opens its own
+      # in the task's workspace.
       agent: nooa_bench.gym:BenchAgentHarness
-      # Constructor arguments of the agent class. nooa_atom.gym:AtomHarness needs turn_method and its three
-      # benchmark policy settings; nooa_atom_agent.yaml sets them.
+      # The run's settings for the agent class, as keyword arguments. nooa_atom.gym:AtomHarness needs its
+      # three benchmark policy settings; nooa_atom_agent.yaml sets them. What the task brings (its workspace,
+      # tools, MCP servers, skills folder, session folder) is not a setting and is refused here.
       agent_kwargs: {}
       # The policy model, required for every run: set them in the run's config or as
       # ++<instance>.responses_api_agents.nooa_agent.<key>=<value> overrides.
@@ -23,15 +27,16 @@ nooa_agent:
       top_p: ???                  # sent on every model call
       reasoning_effort: ???       # none, minimal, low, medium, high or max; none sends no reasoning setting
       media_inputs: ???           # what the policy accepts: image, pdf; [] is text only
-      # embedded: NOOA runs in this server and shells into the sandbox.
-      # sandboxed: NOOA runs inside the sandbox as `python -m nooa_bench.gym_worker`.
+      # NOOA runs inside the task sandbox as `python -m nooa_bench.gym_worker`. `sandboxed` is the only value.
       execution_mode: sandboxed
-      # NOOA's trace of each sandboxed rollout is copied to <artifacts_dir>/<rollout_id>/. Set it to null to
+      # NOOA's trace of each rollout is copied to <artifacts_dir>/<rollout_id>/. Set it to null to
       # keep nothing: then none of NOOA's own records leave the sandbox.
       artifacts_dir: nooa-artifacts
-      artifact_sessions: false    # with artifacts_dir: also keep the agent's session records (Atom)
+      # Also keep the agent's session records, as <artifacts_dir>/<rollout_id>/sessions/ (BenchAgent: one
+      # database file per agent). It needs artifacts_dir: set it to false where artifacts_dir is null.
+      artifact_sessions: true
       runtime_python: null
-      # Sandboxed mode: another NOOA commit, and other repositories that hold the agent (see the README).
+      # Another NOOA commit, and other repositories that hold the agent (see the README).
       nooa_source: null           # {commit: <40 hex>} or {repository: <url>, commit: <40 hex>}
       agent_sources: []           # [{repository: <url>, commit: <40 hex>, packages: {<name>: <folder>}, import_paths: [...]}]
       runtime_constraints: null   # requirement lines that pin the sandbox environment of such a run

@@ -51,6 +51,7 @@ from nemo_gym.agents import (
     SandboxSession,
     SimpleResponsesAPIAgent,
     check_sandbox_access_env,
+    harness_kill_evidence,
     resolve_agent_timeout,
     restrict_sandbox_network,
     stage_skills,
@@ -158,6 +159,26 @@ _CONTEXT_WINDOW_MARKERS = ("maximum context length", "maximum model length")
 # output tokens" and in "'max_tokens' or 'max_completion_tokens' is too large: C".
 _CONTEXT_WINDOW_SIZE = re.compile(r"maximum context length is (\d+) tokens")
 _OUTPUT_BUDGET = re.compile(r"(\d+) in the completion|requested (\d+) output tokens|is too large: (\d+)")
+# In the text of a ``blocking_limit`` event, the error of a failed request for a compaction's summary follows this.
+_COMPACTION_FAILED = "automatic compaction failed: "
+# The HTTP status from 400 to 599 in Claude Code's three wordings of a failed request: "API Error: " and the status,
+# "API Error: Request rejected (429)" and "API Error: Repeated 529 Overloaded errors". A hint such as
+# "Please run /login · " can stand before "API Error".
+_ERROR_STATUS = re.compile(
+    r"API Error: (?:([45]\d\d)\b|Request rejected \(([45]\d\d)\)|Repeated (529) Overloaded errors)"
+)
+# Claude Code 2.1.312's wordings of a request that got no complete response: "Request timed out" alone when its own
+# timeout for the request expired, else after "API Error: " a refused, unreachable or lost connection, a timeout, a
+# stream that stalled, stopped, sent nothing, broke off or carried a malformed event, a retry without streaming
+# whose response held no message, a failed name lookup or TLS handshake, or a proxy that refused the tunnel.
+_NO_RESPONSE = re.compile(
+    r"^Request timed out$|API Error: (?:Unable to connect to API|Connection (?:lost|closed before the response "
+    r"finished|dropped|refused|to the API was lost)|No response from API|Request timed out|Stream idle timeout"
+    r"|Stream ended without receiving any events|The response stalled before a response was produced"
+    r"|The response stopped arriving|Server error mid-response|Part of the response never arrived"
+    r"|The response stream was malformed|Your computer went to sleep|API returned an empty or malformed response"
+    r"|Can't reach the API server|No internet route|Couldn't connect through your proxy)"
+)
 
 
 def _output_budget_exceeds_window(message: str) -> bool:
@@ -172,6 +193,22 @@ def _output_budget_exceeds_window(message: str) -> bool:
     if window is None or budget is None:
         return False
     return int(budget[budget.lastindex]) > int(window[1])
+
+
+def _failed_request_outcome(status: int, message: str) -> AgentOutcome:
+    """The cause of a model request that failed with the HTTP ``status``, from 400 to 599.
+
+    ``message`` is Claude Code's text for the error, such as ``API Error: 400`` and then the engine's message.
+    """
+    # vLLM's refusal for the context window differs from a refused parameter only in the engine's message.
+    if (
+        status == 400
+        and any(marker in message for marker in _CONTEXT_WINDOW_MARKERS)
+        # An output budget above the whole window is a refused parameter, although the message names the window.
+        and not _output_budget_exceeds_window(message)
+    ):
+        return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
+    return AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=status)
 
 
 class ClaudeCodeAgentConfig(BaseResponsesAPIAgentConfig):
@@ -284,10 +321,11 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
         """Read what ended the turn from Claude Code 2.1.312's ``result`` event.
 
-        ``api_error_status`` is the HTTP status of the failed model request that ended it. A turn that ended on a
-        limit names the limit: the agent's own deadline (``timed_out``, which the caller adds, since a run stopped
-        at its deadline writes no ``result`` event), the turn cap, or the per-call output cap. Any other ending
-        stays unknown.
+        ``api_error_status`` is the HTTP status of the failed model request that ended it. The text of an event with
+        the terminal reason ``blocking_limit`` can state the status of a failed request for a compaction's summary
+        instead, or that this request got no complete response. A turn that ended on a limit names the limit: the agent's
+        own deadline (``timed_out``, which the caller adds, since a run stopped at its deadline writes no ``result``
+        event), the turn cap, the per-call output cap, or the model's context window. Any other ending stays unknown.
         """
         if native_result.get("timed_out"):
             return AgentOutcome(failure_kind=AGENT_TIMEOUT)
@@ -297,22 +335,29 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         # Claude Code names a context overflow itself.
         if native_result.get("terminal_reason") == "prompt_too_long":
             return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
-        # vLLM's refusal for the context window differs from a refused parameter only in the text of the result,
-        # which is ``API Error: 400`` and then the engine's message.
         message = native_result.get("error_message", "")
-        if (
-            status == 400
-            and any(marker in message for marker in _CONTEXT_WINDOW_MARKERS)
-            # An output budget above the whole window is a refused parameter, although the message names the window.
-            and not _output_budget_exceeds_window(message)
-        ):
-            return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
         if type(status) is int and 400 <= status <= 599:
-            return AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=status)
+            return _failed_request_outcome(status, message)
         # A turn at the per-call output cap has no status, although its requests got responses, and ``api_error``
         # names it.
         if native_result.get("api_error") == OUTPUT_LIMIT_API_ERROR:
             return AgentOutcome(failure_kind=MODEL_OUTPUT_LIMIT)
+        # Claude Code ended the turn itself at its own count of the conversation's tokens. When its request for the
+        # summary of a compaction failed, the text goes on with that request's error.
+        if native_result.get("terminal_reason") == "blocking_limit":
+            error = message.partition(_COMPACTION_FAILED)[2]
+            error_status = _ERROR_STATUS.search(error)
+            if error_status is not None:
+                return _failed_request_outcome(int(error_status[error_status.lastindex]), error)
+            # The request for the summary got no complete response, as when a turn ends for an API error without a
+            # status.
+            if _NO_RESPONSE.search(error):
+                return AgentOutcome(failure_kind=MODEL_TRANSPORT_ERROR)
+            return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
+        # Claude Code ended the turn itself because the context had filled again soon after each of several
+        # compactions. The event states no failed request's status.
+        if native_result.get("terminal_reason") == "rapid_refill_breaker":
+            return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
         # A request without an HTTP response, such as a refused connection, has no status either.
         if native_result.get("terminal_reason") == "api_error":
             return AgentOutcome(failure_kind=MODEL_TRANSPORT_ERROR)
@@ -1065,7 +1110,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         else:
             status, reason = _invocation_outcome(run_metadata, cleanup["return_code"] if cleanup else None)
             if status == "failed" and outcome.failure_kind == MODEL_CONTEXT_LIMIT:
-                # A request above the context window ends the turn at a limit of the model, not with a failure.
+                # The context window is a limit of the model, so a turn that stopped there did not fail.
                 status, reason = "incomplete", "context_limit"
         if artifacts is not None:
             state.observations = await asyncio.to_thread(
@@ -1119,6 +1164,26 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         )
         if state.runtime_info is None:
             state.observations.gaps.append(ObservationGap(code="runtime_info_unavailable"))
+        # Nobody stopped the harness, yet a harness process died in a turn that failed or ended without its result
+        # (a tool command's signal, the OOM killer or a crash). Blame the agent only on positive evidence: stop
+        # signals that its tools sent the supervisor.
+        if failure is None and (status == "failed" or reason == "result_missing"):
+            harness_kill = harness_kill_evidence(
+                harness="Claude Code",
+                cleanup=cleanup,
+                cleanup_receipt_missing=state.session.cleanup_receipt_missing,
+                launch_return_code=state.session.launch_return_code,
+            )
+            if harness_kill:
+                label = "agent_killed_harness" if (cleanup or {}).get("foreign_signals") else "harness_killed"
+                state.observations.gaps.append(ObservationGap(code=label, detail=harness_kill))
+        if foreign_signals := (cleanup or {}).get("foreign_signals"):
+            state.observations.gaps.append(
+                ObservationGap(
+                    code="harness_signals_ignored",
+                    detail=f"stop signals from inside the sandbox, ignored: supervisor {foreign_signals}",
+                )
+            )
         if cleanup:
             access = state.request.sandbox_access
             state.observations.records.append(
