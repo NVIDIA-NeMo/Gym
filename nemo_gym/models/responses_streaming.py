@@ -45,6 +45,7 @@ from pydantic import TypeAdapter, ValidationError
 from pydantic_core import InitErrorDetails, PydanticCustomError
 
 from nemo_gym.core.responses_api_types import NeMoGymResponseCreateParamsNonStreaming, NeMoGymResponseInputItem
+from nemo_gym.models.chat_completions_converter import leading_message_text
 from nemo_gym.models.token_capture.records import NAMESPACE_TOOL_DELIMITER
 
 
@@ -141,14 +142,8 @@ def _is_system_like_message(item: Any) -> bool:
 
 
 def _input_message_text(item: dict[str, Any]) -> str:
-    content = item.get("content")
-    if isinstance(content, str):
-        return content
-    parts = []
-    for part in content or []:
-        if isinstance(part, dict) and part.get("type") in ("input_text", "output_text", "text"):
-            parts.append(part.get("text") or "")
-    return "".join(parts)
+    """Return the text of one hoisted input message."""
+    return leading_message_text(item.get("content"))
 
 
 # The field that holds the text of each kind of content part of an ``agent_message`` item.
