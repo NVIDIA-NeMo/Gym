@@ -102,6 +102,13 @@ There is no context compaction. Native format-error recovery and exception names
 are retained, including `RepeatedFormatError` and `ContextWindowExceededError`.
 Gym disables extra SDK/model retries; the model server retains its retry policy.
 
+One behavior departs from published mini-SWE 2.4.6. There, a process that a command
+detached (`setsid`) and that keeps the command's output open holds the command past
+its timeout, up to the whole agent budget. Here the command returns at its timeout,
+at most 5 seconds late, and the detached process keeps running. Every result records
+this in `harness_patches`, next to `harness_version`. `timed_environment.py` refuses
+to start on a mini-SWE version where the change would not take effect.
+
 `trajectory.json` is the unmodified native transcript; `agent.log` contains CLI
 stdout/stderr. With `observability_enabled: true`, Gym projects saved decisions,
 reasoning, tool results, return codes, completion timestamps, usage, and native

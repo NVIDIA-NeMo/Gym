@@ -7,6 +7,7 @@ script puts its directory on the agent process's ``sys.path`` only, so mini-SWE 
 below by name while the commands it runs keep their environment unchanged.
 """
 
+import inspect
 import os
 import signal
 import subprocess
@@ -48,7 +49,8 @@ def _run(command: str, cwd: str, env: dict[str, str], timeout: int) -> subproces
 
     A command ends when its shell exited and its output closed. At the limit its process group is killed. A process
     that left the group (``setsid``) and inherited the output survives that, and mini-SWE 2.4.6 waits for it without
-    a limit; here it keeps running and the command returns with the output so far.
+    a limit; here it keeps running and the command returns with the output so far, at most ``_CLOSE_GRACE_S`` after
+    the limit.
     """
     deadline = time.monotonic() + timeout
     process = subprocess.Popen(
@@ -91,7 +93,22 @@ def _run(command: str, cwd: str, env: dict[str, str], timeout: int) -> subproces
     return subprocess.CompletedProcess(command, process.returncode, stdout=output)
 
 
-local._run = _run
+def _replace_run() -> None:
+    """Put ``_run`` in place of mini-SWE's own, or refuse a mini-SWE where that would not take effect."""
+    original = getattr(local, "_run", None)
+    if (
+        not callable(original)
+        or list(inspect.signature(original).parameters) != list(inspect.signature(_run).parameters)
+        or "_run" not in LocalEnvironment.execute.__code__.co_names
+    ):
+        raise RuntimeError(
+            "mini-SWE's LocalEnvironment no longer runs commands through local._run(command, cwd, env, timeout), so a "
+            "detached process could hold a command past its limit; update timed_environment.py for this version"
+        )
+    local._run = _run
+
+
+_replace_run()
 
 
 def _timing(started_at: float, started: float) -> dict:

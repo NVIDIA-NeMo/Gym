@@ -133,6 +133,10 @@ def project_native_trajectory(trajectory: dict) -> tuple[list[dict], list[dict]]
     return history, tools
 
 
+# How the mini-SWE that runs differs from the published ``harness_version``; every result records it.
+HARNESS_PATCHES = ("command_limit_holds_for_detached_processes",)
+
+
 class MiniSWEConfig(BaseModel):
     step_limit: int = Field(default=0, ge=0)
     step_timeout_sec: int = Field(default=600, gt=0)
@@ -517,7 +521,7 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
             if responses and all(r.usage is not None for r in responses)
             else None,
         )
-        extra = {"harness_version": info.get("mini_version")}
+        extra = {"harness_version": info.get("mini_version"), "harness_patches": list(HARNESS_PATCHES)}
         if execution_failure is not None:
             report = report_for_current_request(execution_failure)
             if termination.reason != "infrastructure_error" or termination is cleanup_termination:

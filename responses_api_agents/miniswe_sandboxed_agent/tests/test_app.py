@@ -156,3 +156,15 @@ def test_a_command_limit_holds_when_a_detached_process_keeps_the_output_open(tmp
     while not (tmp_path / "done").exists() and time.monotonic() < deadline:
         time.sleep(0.2)
     assert (tmp_path / "done").read_text() == "0\n"
+
+
+def _renamed(command, directory, env, timeout):
+    """A private function a later mini-SWE changed."""
+
+
+@pytest.mark.parametrize("later", [None, _renamed], ids=["removed", "new_signature"])
+def test_a_mini_swe_whose_command_function_changed_is_refused(monkeypatch, later):
+    monkeypatch.setattr(timed_environment.local, "_run", later)
+    with pytest.raises(RuntimeError, match="update timed_environment.py"):
+        timed_environment._replace_run()
+    assert timed_environment.local._run is later
