@@ -22,9 +22,9 @@ turn per activation, where a turn is one model call and its tool calls. Seeding,
 
 1. Before turn `max_turns`, it posts `end_research_path` and adds `last_turn_message`.
 2. A turn without a tool call gets `nudge`, or `last_turn_message` from the last turn on.
-3. Tool calls in a reply the model server cut off were not run by the agent. Each gets an output before the next
-   turn: upstream's message for arguments that are not JSON when its arguments are cut off, otherwise a "cut off"
-   refusal.
+3. The agent does not run the tool calls of a reply the model server cut off, so this server runs them as the
+   reference agent would: a call whose arguments were cut off gets upstream's message for arguments that are not
+   JSON, and any other runs through the Resources Server.
 4. After each turn with a tool call, it reads `GET /task_state` and ends the episode once a forecast is accepted. A
    failed read after the last turn is logged and does not fail the episode.
 5. A session the Resources Server no longer holds (a 404 `session_lost`, as after a restart) ends the episode, at the

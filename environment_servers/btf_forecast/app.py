@@ -46,6 +46,7 @@ from nemo_gym.core import (
 from nemo_gym.models import token_capture_enabled_for_agent
 from nemo_gym.server_runtime import (
     RESOURCES_TASK_STATE_PATH,
+    TOOL_CALL_ID_HEADER,
     CheckpointMode,
     ResourcesTaskState,
     SingleAgentTurnRequest,
@@ -61,9 +62,6 @@ LOGGER = logging.getLogger(__name__)
 # restart) at a point no tool output shows, so its /verify masks the episode instead of scoring it as no forecast.
 TURNS_METADATA_KEY = "btf_turns"
 SESSION_LOST_METADATA_KEY = "btf_session_lost"
-# The tool output for a call in a reply the model server cut off, which the agent does not run. Its arguments are
-# usually cut off too, and then the call gets upstream's message for arguments that are not JSON.
-CUT_OFF_CALL = "The reply was cut off before this call ran."
 
 
 class BtfForecastEnvironmentServerConfig(SingleAgentTurnLegacyEnvironmentServerConfig):
@@ -96,29 +94,6 @@ class BtfForecastEnvironmentServerConfig(SingleAgentTurnLegacyEnvironmentServerC
         return self
 
 
-def _answer_cut_off_calls(response: NeMoGymResponse) -> list[NeMoGymFunctionCallOutput]:
-    """Outputs for the tool calls of a reply the model server cut off, which the agent does not run.
-
-    Without them the next turn would send calls that have no output, which a model endpoint can refuse. The reference
-    agent runs every call; a cut-off call's arguments are usually cut off too, and it then answers with this message.
-    """
-    if response.incomplete_details is None:
-        return []
-    answered = {item.call_id for item in response.output if item.type == "function_call_output"}
-    outputs = []
-    for item in response.output:
-        if item.type != "function_call" or item.call_id in answered:
-            continue
-        try:
-            json.loads(item.arguments or "{}")
-        except (ValueError, RecursionError) as error:
-            text = json.dumps({"error": f"arguments are not valid JSON: {error}"})
-        else:
-            text = json.dumps({"error": CUT_OFF_CALL})
-        outputs.append(NeMoGymFunctionCallOutput(type="function_call_output", call_id=item.call_id, output=text))
-    return outputs
-
-
 class BtfForecastEnvironmentServer(SingleAgentTurnLegacyEnvironmentServer):
     """Run one BTF question with the reference agent's turn rule, then verify and clean up as `single_agent_turn`."""
 
@@ -149,6 +124,45 @@ class BtfForecastEnvironmentServer(SingleAgentTurnLegacyEnvironmentServer):
     def checkpoint_mode_in_effect(self) -> CheckpointMode:
         # The turn loop records no boundary between turns, so an interrupted episode starts over with new sessions.
         return "restart_only"
+
+    async def _run_cut_off_calls(self, handles: SessionHandles, response: NeMoGymResponse) -> list[Any]:
+        """Outputs for the tool calls of a reply the model server cut off, which the agent does not run.
+
+        The reference agent runs every call of a reply. A call whose arguments were cut off gets upstream's message
+        for arguments that are not JSON; any other runs through the Resources Server as the agent would run it.
+        Without these outputs the next turn would send calls that have none, which a model endpoint can refuse.
+        """
+        if response.incomplete_details is None:
+            return []
+        answered = {item.call_id for item in response.output if item.type == "function_call_output"}
+        outputs = []
+        for item in response.output:
+            if item.type != "function_call" or item.call_id in answered:
+                continue
+            try:
+                # Upstream reads missing arguments as an empty object.
+                arguments = json.loads(item.arguments or "{}")
+            except (ValueError, RecursionError) as error:
+                text = json.dumps({"error": f"arguments are not valid JSON: {error}"})
+            else:
+                text = await self._run_tool(handles, item.name, item.call_id, arguments)
+            outputs.append(NeMoGymFunctionCallOutput(type="function_call_output", call_id=item.call_id, output=text))
+        return outputs
+
+    async def _run_tool(self, handles: SessionHandles, name: str, call_id: str, arguments: Any) -> str:
+        """One tool call through the Resources Server, as `simple_agent` makes it: the reply's body is the output, whatever
+        its status, so a lost session's 404 reaches `/verify`."""
+        try:
+            response = await self.server_client.post(
+                server_name=self.config.resources_server.name,
+                url_path=f"/{name}",
+                json=arguments,
+                cookies=handles.resources_cookies,
+                headers={TOOL_CALL_ID_HEADER: call_id},
+            )
+            return (await response.read()).decode("utf-8", errors="replace")
+        except Exception as error:
+            raise dependency_failure(error, stage="agent") from error
 
     async def _end_research(self, handles: SessionHandles) -> bool:
         """Tell the Resources Server that the research tools now refuse. Returns False when it no longer holds the
@@ -250,7 +264,7 @@ class BtfForecastEnvironmentServer(SingleAgentTurnLegacyEnvironmentServer):
                 )
                 turns = turn + 1
                 outputs.extend(response.output)
-                outputs.extend(_answer_cut_off_calls(response))
+                outputs.extend(await self._run_cut_off_calls(handles, response))
                 usage = accumulate_response_usage(usage, response.usage)
                 # A turn the model server failed or cancelled ends the episode. A reply cut short (incomplete) is still
                 # a turn, as the reference agent counts it.

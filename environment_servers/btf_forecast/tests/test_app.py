@@ -12,7 +12,6 @@ from omegaconf import OmegaConf
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from environment_servers.btf_forecast.app import (
-    CUT_OFF_CALL,
     SESSION_LOST_METADATA_KEY,
     TURNS_METADATA_KEY,
     BtfForecastEnvironmentServer,
@@ -21,6 +20,7 @@ from environment_servers.btf_forecast.app import (
 from nemo_gym.agents import AGENT_ACTIVATION_HEADER, AGENT_EPISODE_STEP_LIMIT_HEADER
 from nemo_gym.client import ServerClient
 from nemo_gym.config import BaseServerConfig
+from nemo_gym.server_runtime import TOOL_CALL_ID_HEADER
 from tests.helpers.single_agent_turn import _request
 
 
@@ -54,6 +54,17 @@ class _Response:
 
     async def read(self) -> bytes:
         return self.body
+
+
+class _ToolReply(_Response):
+    """A tool route's reply: its body is the tool output text."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__({})
+        self.body = text.encode()
+
+
+TOOL_REPLIES = {"search": "[]", "read_page": '{"text": "page"}', "submit_forecast": "forecast recorded"}
 
 
 def _reply(output: list[dict[str, Any]], **fields: Any) -> dict[str, Any]:
@@ -153,6 +164,11 @@ class _Client(ServerClient):
             return _Response(reply)
         if url_path == END_RESEARCH:
             return self.end_research_reply or _Response({"research_ended": True})
+        if url_path.lstrip("/") in TOOL_REPLIES:
+            # A tool call this server makes itself, for a cut-off reply.
+            name = url_path.lstrip("/")
+            self.ended |= name == "submit_forecast"
+            return _ToolReply(TOOL_REPLIES[name])
         if url_path == "/v1/agent_sessions/close":
             return _Response({"agent_session_id": body["agent_session_id"]})
         if url_path == "/verify":
@@ -330,7 +346,7 @@ async def test_no_forecast_within_the_turns_is_recorded_as_the_limit() -> None:
     assert response["metadata"][TURNS_METADATA_KEY] == "5"
 
 
-async def test_a_cut_off_reply_s_tool_call_gets_an_output_before_the_next_turn() -> None:
+async def test_a_cut_off_reply_s_tool_calls_run_as_the_reference_agent_would() -> None:
     server, client = _server(
         [_cut_off(1, '{"query": "wid'), _cut_off(2, '{"query": "widget"}'), _submit(3)],
         max_turns=5,
@@ -342,9 +358,33 @@ async def test_a_cut_off_reply_s_tool_call_gets_an_output_before_the_next_turn()
     assert client.activations == 3
     answers = [item for item in client.inputs()[2] if item.get("type") == "function_call_output"]
     assert [item["call_id"] for item in answers] == ["call1", "call2"]
-    # Cut-off arguments get upstream's message for arguments that are not JSON; whole ones say the call never ran.
+    # Cut-off arguments get upstream's message for arguments that are not JSON, without a tool call.
     assert json.loads(answers[0]["output"])["error"].startswith("arguments are not valid JSON:")
-    assert json.loads(answers[1]["output"]) == {"error": CUT_OFF_CALL}
+    # Whole arguments run through the Resources Server, with the model's call id, as the agent would run them.
+    assert answers[1]["output"] == TOOL_REPLIES["search"]
+    tool_calls = [(path, kwargs) for _, path, kwargs in client.calls if path == "/search"]
+    assert len(tool_calls) == 1
+    assert tool_calls[0][1]["json"] == {"query": "widget"}
+    assert tool_calls[0][1]["headers"] == {TOOL_CALL_ID_HEADER: "call2"}
+
+
+async def test_a_forecast_in_a_cut_off_reply_is_submitted_and_ends_the_episode() -> None:
+    cut_off_submit = _reply(
+        [_call(1, "submit_forecast", '{"probability": 0.4, "rationale": "r"}')],
+        status="incomplete",
+        incomplete_details={"reason": "max_output_tokens"},
+    )
+    server, client = _server([cut_off_submit, _search(2)], max_turns=5, max_episode_steps=7)
+
+    await server.run_request(_request())
+
+    assert client.activations == 1
+    output = client.verified_response()["output"]
+    assert (output[-1]["type"], output[-1]["call_id"], output[-1]["output"]) == (
+        "function_call_output",
+        "call1",
+        "forecast recorded",
+    )
 
 
 async def test_a_failed_task_state_read_after_the_last_turn_does_not_fail_the_episode() -> None:
@@ -404,11 +444,6 @@ async def test_an_episode_without_a_lost_session_says_nothing_about_one() -> Non
     await server.run_request(_request())
 
     assert SESSION_LOST_METADATA_KEY not in client.verified_response()["metadata"]
-
-
-def test_the_cut_off_answer_is_one_the_resources_server_counts_as_never_run() -> None:
-    # resources_servers/btf3_open/app.py leaves outputs starting so out of the searches and reads it counts.
-    assert json.dumps({"error": CUT_OFF_CALL}).startswith('{"error": "The reply was cut off')
 
 
 def test_an_interrupted_episode_starts_over() -> None:

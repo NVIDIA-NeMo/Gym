@@ -201,10 +201,10 @@ def test_run_metrics_reads_the_release_position_and_repeat_from_each_rollout() -
     assert metrics["turns_per_question"] == 3
 
 
-def test_a_cut_off_reply_s_unrun_calls_are_not_searches_or_reads() -> None:
-    # btf_forecast answers a cut-off reply's calls that have whole arguments this way; the tools never saw them.
-    cut_off = json.dumps({"error": "The reply was cut off before this call ran."})
-    output = _output(("search", {"query": "q"}, cut_off), ("read_page", {"doc_id": "d"}, cut_off))
+def test_a_cut_off_reply_s_calls_with_cut_off_arguments_are_not_searches_or_reads() -> None:
+    # btf_forecast answers them with upstream's message for arguments that are not JSON; the tools never saw them.
+    refused = json.dumps({"error": "arguments are not valid JSON: Unterminated string starting at: line 1 column 11"})
+    output = _output(("search", {"query": "q"}, refused), ("read_page", {"doc_id": "d"}, refused))
     assert count_calls(output, "search", ran=_ran) == count_calls(output, "read_page", ran=_ran) == 0
 
 

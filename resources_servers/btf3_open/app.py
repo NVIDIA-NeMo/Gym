@@ -73,17 +73,13 @@ FORECAST_ALREADY_RECORDED = "A forecast has already been recorded for this quest
 TURNS_METADATA_KEY = "btf_turns"
 SESSION_LOST_METADATA_KEY = "btf_session_lost"
 # Tool outputs refused before the call reached the tools, which the reference agent does not count as searches or
-# reads: its own refusals, arguments that are not JSON (simple_agent's message, or btf_forecast's for a call a cut-off
-# reply made, which repeats upstream's), and btf_forecast's answer to a cut-off reply's call with whole arguments.
+# reads: its own refusals, and arguments that are not JSON (simple_agent's message, or upstream's, which btf_forecast
+# gives a cut-off reply's call).
 REFUSED_BEFORE_TOOLS = (
     json.dumps({"error": OUT_OF_BUDGET}),
     json.dumps({"error": FORECAST_ALREADY_RECORDED}),
 )
-REFUSED_PREFIXES = (
-    '{"error": "Invalid tool call arguments',
-    '{"error": "arguments are not valid JSON',
-    '{"error": "The reply was cut off',
-)
+REFUSED_PREFIXES = ('{"error": "Invalid tool call arguments', '{"error": "arguments are not valid JSON')
 # Tool outputs that say the server could not serve the call, so the episode is masked rather than scored.
 SERVER_FAULT_KINDS = (ENVIRONMENT_SERVER_FAILED, SESSION_LOST)
 # Where `hf download` records the commit each file came from (the first line of the file).

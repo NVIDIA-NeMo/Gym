@@ -94,19 +94,15 @@ the revision of each dataset.
 - **Bounds.** 32 model calls and the model server's output-token limit. There is no per-question deadline beyond the
   Environment Server's episode timeout (6 hours by default).
 
-Departures from the reference agent:
-- Tool arguments that are not valid JSON get the simple agent's error text, not upstream's "arguments are not valid
-  JSON: ...". Empty arguments are such an error here, where upstream reads them as `{}`. JSON `null` arguments run as
-  `{}`, where upstream refuses them. NaN or infinity in `max_results` or `page` is read as the default, where upstream
-  refuses it.
-- Upstream stops at an accepted forecast in the middle of a turn. Here the rest of that turn's calls run, and the
-  server refuses them.
-- The agent does not run the tool calls of a reply the model server cut off. Each gets upstream's message for
-  arguments that are not JSON, or a "cut off" refusal when its arguments are whole; upstream would run the latter.
-  Neither counts as a search or a read.
-- Model calls go through Gym's model server, which may replay earlier turns differently from upstream's LiteLLM loop:
-  Gym's `vllm_model` sends earlier reasoning back by default. A run with GLM-5.3-Flash matched upstream's agent all
-  the same (see "Reference runs").
+Departures from the reference agent, none of which occurred in the reference runs:
+- **Malformed tool arguments.** `simple_agent` parses arguments before calling the server, so invalid JSON or empty
+  arguments get its own error text, and `null` arguments arrive as no arguments and run as `{}`. Gym's HTTP layer
+  turns NaN or infinity into `null`, so `max_results` or `page` falls back to its default. Upstream runs empty
+  arguments as `{}` and refuses the others with its own messages.
+- **Calls after an accepted forecast.** `simple_agent` runs every call in a turn, so calls after the forecast run and
+  are refused, where upstream stops at the forecast. The scored forecast and the counts are the same.
+- **Replay of earlier turns.** Gym's model server sends earlier reasoning back by default (`uses_interleaved_reasoning`),
+  which upstream's LiteLLM loop may not. GLM-5.3-Flash matched upstream's agent all the same (see "Reference runs").
 
 ## Scoring
 
