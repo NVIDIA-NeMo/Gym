@@ -849,11 +849,14 @@ async def test_exec_slow_non_124_exit_is_not_a_timeout(make_provider, fake_clien
     assert result.error_type is None and result.return_code == 1
 
 
-async def test_exec_grpc_deadline_maps_to_timeout(make_provider, fake_client: FakeClient) -> None:
+async def test_exec_request_deadline_after_the_command_timeout_is_a_sandbox_failure(
+    make_provider, fake_client: FakeClient
+) -> None:
     provider = make_provider()
+    fake_client.exec_delay_s = 1.0
     fake_client.exec_results = [FakeRpcError(grpc.StatusCode.DEADLINE_EXCEEDED)]
-    result = await provider.exec(_make_handle(), "sleep 999")
-    assert result.error_type == "timeout"
+    result = await provider.exec(_make_handle(), "sleep 999", timeout_s=1)
+    assert result.error_type == "sandbox"
     assert result.return_code == SANDBOX_RUNTIME_RETURN_CODE
 
 
