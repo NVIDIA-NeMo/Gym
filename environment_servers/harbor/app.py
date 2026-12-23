@@ -189,8 +189,8 @@ LOGGER = logging.getLogger(__name__)
 NO_TURN_RESULT_KIND = "harbor:no_turn_result"
 
 
-class HarborTurnResult(BaseModel):
-    """One turn of a multi-step task: what the agent returned and what the step's verifier wrote.
+class HarborStepResult(BaseModel):
+    """One Harbor ``[[steps]]`` entry's result: what the agent returned and what the step's verifier wrote.
 
     ``verifier_rewards`` is ``None`` when the turn produced no verifier result (``test.sh`` timed out
     or wrote no valid reward file); such a turn ends the episode. ``response`` is ``None`` for a turn whose
@@ -293,7 +293,7 @@ class HarborEpisodeResult(SingleAgentTurnResult):
     verifier_mode: Literal["shared", "separate", "mixed"] | None = None
     # The network the verifier ran under (the task's `[verifier].network_mode`, "public" when unset).
     verifier_network: str | None = None
-    turns: list[HarborTurnResult] | None = None
+    turns: list[HarborStepResult] | None = None
     turn_reward_strategy: Literal["mean", "final"] | None = None
     turns_without_verifier_result: int | None = None
     # The turn after which the episode stopped early: a mask, no verifier result, or a missed min_reward.
@@ -446,7 +446,7 @@ def min_reward_failure(rewards: dict[str, float] | None, min_reward: float | dic
     return None
 
 
-def roll_up_turns(turns: list["HarborTurnResult"], strategy: str, *, task_id: str = "") -> dict[str, Any]:
+def roll_up_turns(turns: list["HarborStepResult"], strategy: str, *, task_id: str = "") -> dict[str, Any]:
     """The episode's reward fields from its turns, by Harbor's ``multi_step_reward_strategy``.
 
     A masked turn masks the episode. ``final`` is the last turn that ran, as Harbor takes the last step
@@ -1494,7 +1494,7 @@ class HarborEnvironmentServer(
             )
         continued = self.config.turn_sessions == "continue" and len(task.turns) > 1
         handle: _AgentSessionHandle | None = None
-        results: list[HarborTurnResult] = []
+        results: list[HarborStepResult] = []
         stopped_after: str | None = None
         for index, (turn, turn_input) in enumerate(zip(task.turns, inputs), start=1):
             try:
@@ -1512,7 +1512,7 @@ class HarborEnvironmentServer(
                 # The step's own setup failed: a failed turn, no agent session, no verifier, and the episode stops.
                 LOGGER.warning(f"{task.task_id}: {error.reason}")
                 results.append(
-                    HarborTurnResult(
+                    HarborStepResult(
                         name=turn.name,
                         reward=0.0,
                         mask_sample=False,
@@ -1611,7 +1611,7 @@ class HarborEnvironmentServer(
                     agent_observations=handle.observations if handle is not None else observations,
                     trajectory=handle.trajectory if handle is not None else trajectory,
                 ) from error
-            result = HarborTurnResult(
+            result = HarborStepResult(
                 name=turn.name, response=response, agent_observations=observations, trajectory=trajectory, **outcome
             )
             results.append(result)
@@ -2243,7 +2243,7 @@ def _opensandbox_message(exc: Exception) -> str | None:
     return exc.args[0] if exc.args and isinstance(exc.args[0], str) else None
 
 
-def _turns_verifier_mode(turns: list[HarborTurnResult]) -> Literal["shared", "separate", "mixed"] | None:
+def _turns_verifier_mode(turns: list[HarborStepResult]) -> Literal["shared", "separate", "mixed"] | None:
     """The episode's ``verifier_mode`` from its turns': the one mode every graded turn used, ``mixed`` when the steps
     resolved to both (Harbor's ``resolve_step_verifier_mode`` is per step), ``None`` when no turn was graded."""
     modes = {turn.verifier_mode for turn in turns if turn.verifier_mode is not None}
