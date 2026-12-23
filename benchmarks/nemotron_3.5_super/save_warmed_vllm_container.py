@@ -123,7 +123,7 @@ def merge_cache(config_hash: str, existing: str, incoming: str) -> str:
     return json.dumps(merged, indent=2)
 
 
-def collect_caches(root: Path, *, allow_empty: bool) -> dict[str, str]:
+def collect_caches(root: Path, *, allow_empty: bool, allow_empty_autotune: bool = False) -> dict[str, str]:
     """Collect complete cache files after startup, preserving FlashInfer metadata."""
     started_at = (root / ".warmup-start").stat().st_mtime_ns
     caches = {}
@@ -135,14 +135,19 @@ def collect_caches(root: Path, *, allow_empty: bool) -> dict[str, str]:
         updated |= path.stat().st_mtime_ns >= started_at
     # Re-warming an exported image may reuse every tactic without rewriting
     # its JSON while still compiling missing kernels or creating startup plans.
-    if not allow_empty and not updated and not (caches and (root / ".baked").is_file()):
+    if (
+        not allow_empty
+        and not (allow_empty_autotune and not caches)
+        and not updated
+        and not (caches and (root / ".baked").is_file())
+    ):
         raise ValueError(
             "No autotuning caches were written during startup; check that FlashInfer autotuning is enabled"
         )
     return caches
 
 
-def install_caches(root: Path, payloads: list[str]) -> None:
+def install_caches(root: Path, payloads: list[str], *, allow_empty: bool = False) -> None:
     """Install the union of configuration directories from all warmed nodes."""
     caches: dict[str, str] = {}
     for payload in payloads:
@@ -157,8 +162,9 @@ def install_caches(root: Path, payloads: list[str]) -> None:
                 caches[config_hash] = merge_cache(config_hash, caches[config_hash], contents)
             else:
                 caches[config_hash] = contents
-    if not caches:
+    if not caches and not allow_empty:
         raise ValueError("No autotuning caches collected; refusing to export an unwarmed image")
+    root.mkdir(parents=True, exist_ok=True)
     for config_hash, contents in caches.items():
         path = autotune_cache_path(root, config_hash)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -225,10 +231,13 @@ def dump_warmup(
     output: BinaryIO,
     *,
     allow_empty: bool,
+    allow_empty_autotune: bool = False,
     cute_root: Path | None = None,
 ) -> None:
     """Stream tuning results, compiled kernels, and startup plans from one node."""
-    caches = json.dumps(collect_caches(cache_root, allow_empty=allow_empty)).encode()
+    caches = json.dumps(
+        collect_caches(cache_root, allow_empty=allow_empty, allow_empty_autotune=allow_empty_autotune)
+    ).encode()
     with tarfile.open(fileobj=output, mode="w|") as archive:
         entry = tarfile.TarInfo("autotune.json")
         entry.size = len(caches)
@@ -284,7 +293,13 @@ def compile_cache_group(name: str) -> str:
 
 
 def install_warmup(
-    cache_root: Path, aot_root: Path, startup_root: Path, source: BinaryIO, *, cute_root: Path | None = None
+    cache_root: Path,
+    aot_root: Path,
+    startup_root: Path,
+    source: BinaryIO,
+    *,
+    cute_root: Path | None = None,
+    allow_empty_autotune: bool = False,
 ) -> list[Path]:
     """Merge concatenated node archives into one image, including both PD roles."""
     caches = []
@@ -400,7 +415,14 @@ def install_warmup(
     for fingerprint, plan in plans.items():
         startup_root.mkdir(parents=True, exist_ok=True)
         (startup_root / f"startup_plan_{fingerprint}.json").write_text(json.dumps(plan))
-    install_caches(cache_root, caches)
+    # Some kernels select their own tactics and produce no FlashInfer tuning
+    # JSON. Opting out of that requirement must still export warmed artifacts.
+    install_caches(
+        cache_root,
+        caches,
+        allow_empty=allow_empty_autotune
+        and bool(libraries or plans or compile_groups or cute_files or flashinfer_cute_objects),
+    )
     if cute_root is not None and cute_cache_files(cute_root):
         (cache_root / ".cute-cache-baked").write_text("Loaded automatically by sbatch_external_vllm.sh\n")
     if plans:
@@ -425,7 +447,13 @@ def verify_libraries(libraries: list[Path]) -> None:
 
 
 def write_manifest(
-    cache_root: Path, aot_root: Path, startup_root: Path, libraries: list[Path], *, cute_root: Path | None = None
+    cache_root: Path,
+    aot_root: Path,
+    startup_root: Path,
+    libraries: list[Path],
+    *,
+    cute_root: Path | None = None,
+    allow_empty_autotune: bool = False,
 ) -> None:
     """Record what was baked so later jobs can identify and check the actual image."""
     path = cache_root / "warmed-manifest.json"
@@ -434,6 +462,7 @@ def write_manifest(
     manifest = {
         "schema": 1,
         "build_id": uuid.uuid4().hex,
+        "allow_empty_autotune": allow_empty_autotune,
         "autotune": {
             key: hashlib.sha256(cache.read_bytes()).hexdigest()
             for key, cache in autotune_cache_files(cache_root).items()
@@ -467,7 +496,15 @@ def inspect_manifest(
 ) -> list[Path]:
     """Check baked artifacts before startup, without loading CUDA or compiling."""
     manifest = json.loads((cache_root / "warmed-manifest.json").read_text())
-    if manifest.get("schema") != 1 or not manifest.get("autotune"):
+    has_artifacts = any(
+        manifest.get(key)
+        for key in ("startup_plans", "jit_modules", "torch_compile_files", "flashinfer_cute_files", "cute_files")
+    )
+    if (
+        manifest.get("schema") != 1
+        or not isinstance(manifest.get("autotune"), dict)
+        or (not manifest["autotune"] and not (manifest.get("allow_empty_autotune") is True and has_artifacts))
+    ):
         raise ValueError("Invalid warmed-container manifest; rebuild with SAVE_WARMED_CONTAINER")
     for name, digest in manifest["autotune"].items():
         path = autotune_cache_path(cache_root, name)
@@ -528,6 +565,12 @@ def main() -> None:
     dump.add_argument("--output", type=Path, required=True, help="Archive to append to; writers must run sequentially")
     install = commands.add_parser("install")
     install.add_argument("--input", type=Path, required=True, help="Archive containing all nodes' warmup artifacts")
+    for command in (dump, install):
+        command.add_argument(
+            "--allow-empty-autotune",
+            action="store_true",
+            help="Allow kernels without FlashInfer tuning JSON; installation still requires warmed artifacts",
+        )
     commands.add_parser("restore")
     commands.add_parser("inspect")
     commands.add_parser("verify")
@@ -544,6 +587,7 @@ def main() -> None:
                 VLLM_CACHE_ROOT / "startup_plan",
                 output,
                 allow_empty=args.allow_empty,
+                allow_empty_autotune=args.allow_empty_autotune,
                 cute_root=CUTE_CACHE_ROOT,
             )
         print(f"Appended warmup artifacts to {args.output}", flush=True)
@@ -557,6 +601,7 @@ def main() -> None:
                 VLLM_CACHE_ROOT / "startup_plan",
                 source,
                 cute_root=CUTE_CACHE_ROOT,
+                allow_empty_autotune=args.allow_empty_autotune,
             )
         verify_libraries(libraries)
         write_manifest(
@@ -565,6 +610,7 @@ def main() -> None:
             VLLM_CACHE_ROOT / "startup_plan",
             libraries,
             cute_root=CUTE_CACHE_ROOT,
+            allow_empty_autotune=args.allow_empty_autotune,
         )
         # All collected libraries now live in the package. Leave no disposable
         # compilation workspace (or object files) in the exported image.

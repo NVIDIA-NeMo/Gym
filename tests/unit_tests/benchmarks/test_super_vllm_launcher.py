@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import unittest
+from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -194,11 +195,15 @@ srun() {
     done
 }
 """
-        for mode in ("independent", "coupled"):
+        for mode, allow_empty_autotune in product(("independent", "coupled"), ("0", "1")):
             for fail_node in ("", "node3"):
-                with self.subTest(mode=mode, fail_node=fail_node):
+                with self.subTest(mode=mode, fail_node=fail_node, allow_empty_autotune=allow_empty_autotune):
                     _, _, batch, _ = self.capture_submission(
-                        env={"SAVE_WARMED_CONTAINER": f"{self.workdir}/new.sqsh", "VLLM_PD_DEPLOYMENT_MODE": mode}
+                        env={
+                            "SAVE_WARMED_CONTAINER": f"{self.workdir}/new.sqsh",
+                            "VLLM_PD_DEPLOYMENT_MODE": mode,
+                            "WARMUP_ALLOW_EMPTY_AUTOTUNE": allow_empty_autotune,
+                        }
                     )
                     start = "    # Stop and reap the serving step before collecting caches."
                     transfer = (
@@ -222,6 +227,7 @@ srun() {
                         self.assertTrue(Path(path).parent.is_dir())
                         self.assertEqual(Path(path).name, "caches.tar")
                         self.assertIn(operation, args)
+                        self.assertEqual("--allow-empty-autotune" in args, allow_empty_autotune == "1")
                         self.assertEqual("--allow-empty" in args, mode == "coupled" and node in (1, 2, 3, 5, 6, 7))
 
     def test_export_is_verified_in_fresh_container_before_publication(self) -> None:

@@ -55,6 +55,8 @@ set -euo pipefail
 # SAVE_WARMED_CONTAINER=/shared/images/warmed.sqsh runs startup only (omit eval args),
 # collects all nodes' FlashInfer autotuning caches, compiled JIT modules, CuTe-DSL
 # file caches, and vLLM startup plans inside one image, exports it, and exits.
+# WARMUP_ALLOW_EMPTY_AUTOTUNE=1 permits kernels that do not emit tuning JSON;
+# compiled caches/startup plans must still be present and pass export verification.
 # No cache mount is used.
 # Later runs with CONTAINER pointing to that image automatically load the baked
 # caches. Keep the same GPU type and
@@ -106,6 +108,14 @@ CONTAINER=$CONTAINER
 MOUNTS=$MOUNTS
 VLLM_CONFIG=$VLLM_CONFIG
 SAVE_WARMED_CONTAINER="${SAVE_WARMED_CONTAINER:-}"
+WARMUP_ALLOW_EMPTY_AUTOTUNE="${WARMUP_ALLOW_EMPTY_AUTOTUNE:-0}"
+case "$WARMUP_ALLOW_EMPTY_AUTOTUNE" in
+    0 | 1) ;;
+    *)
+        echo "ERROR: WARMUP_ALLOW_EMPTY_AUTOTUNE must be 0 or 1." >&2
+        exit 1
+        ;;
+esac
 warm_cache_helper=$(cat "$(dirname "${BASH_SOURCE[0]}")/save_warmed_vllm_container.py")
 if [[ -n "$SAVE_WARMED_CONTAINER" ]]; then
     if (( $# > 0 )); then
@@ -1518,8 +1528,12 @@ if [[ -n "$SAVE_WARMED_CONTAINER" ]]; then
     # Start fresh namespaces over each retained rootfs and mount the shared export
     # directory explicitly. no_exec bypasses stale namespace PIDs reported by Enroot.
     # Include both PD roles and headless workers' compiled modules/startup plans.
+    autotune_args=()
+    if [[ "$WARMUP_ALLOW_EMPTY_AUTOTUNE" == 1 ]]; then
+        autotune_args+=(--allow-empty-autotune)
+    fi
     for (( node_index = 0; node_index < \${#nodes[@]}; node_index++ )); do
-        dump_args=(--output "\$cache_export_dir/caches.tar")
+        dump_args=(--output "\$cache_export_dir/caches.tar" "\${autotune_args[@]}")
         if [[ "$VLLM_MODE" == pd && "$VLLM_PD_DEPLOYMENT_MODE" == coupled ]] && \
             (( node_index != 0 && node_index != $NUM_PREFILL_NODES )); then
             dump_args+=(--allow-empty)
@@ -1541,7 +1555,7 @@ if [[ -n "$SAVE_WARMED_CONTAINER" ]]; then
         --container-writable --no-container-mount-home --container-workdir=/ \
         --container-mounts="\$cache_export_dir:\$cache_export_dir" \
         --container-save="\$cache_export_dir/warmed.sqsh" \
-        python3 -c "\$warm_cache_helper" install --input "\$cache_export_dir/caches.tar"
+        python3 -c "\$warm_cache_helper" install --input "\$cache_export_dir/caches.tar" "\${autotune_args[@]}"
     test -s "\$cache_export_dir/warmed.sqsh"
     # Verify the exported image in a fresh, unnamed container. Checking the
     # mutable warmup rootfs alone cannot prove the squashfs contains the caches.

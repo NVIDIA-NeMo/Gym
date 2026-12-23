@@ -85,6 +85,91 @@ def test_headless_node_may_have_no_cache(helper: ModuleType, tmp_path: Path) -> 
         helper.collect_caches(tmp_path, allow_empty=False)
 
 
+def test_allow_empty_autotune_does_not_accept_stale_or_invalid_caches(helper: ModuleType, tmp_path: Path) -> None:
+    (tmp_path / ".warmup-start").touch()
+    directory = tmp_path / ("a" * 64)
+    directory.mkdir()
+    path = directory / "autotune_configs.json"
+    path.write_text('{"tactic": 1}')
+    os.utime(path, (1, 1))
+    with pytest.raises(ValueError, match="No autotuning caches were written"):
+        helper.collect_caches(tmp_path, allow_empty=False, allow_empty_autotune=True)
+    path.write_text("{}")
+    with pytest.raises(ValueError, match="No autotuning entries"):
+        helper.collect_caches(tmp_path, allow_empty=False, allow_empty_autotune=True)
+    with pytest.raises(ValueError, match="No autotuning entries"):
+        helper.install_caches(tmp_path, [json.dumps({"a" * 64: "{}"})], allow_empty=True)
+
+
+def test_empty_autotune_cli_roundtrip_requires_opt_in_and_verifies_artifacts(
+    helper: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache, jit, vllm, aot = (tmp_path / name for name in ("cache", "jit", "vllm", "aot"))
+    cache.mkdir()
+    (cache / ".warmup-start").touch()
+    library = jit / "version/90/cached_ops/fused_moe_90/fused_moe_90.so"
+    library.parent.mkdir(parents=True)
+    library.write_bytes(b"compiled library")
+    for name, path in (("CACHE_ROOT", cache), ("JIT_WORKSPACE", jit), ("VLLM_CACHE_ROOT", vllm)):
+        monkeypatch.setattr(helper, name, path)
+    monkeypatch.setattr(helper, "CUTE_CACHE_ROOT", tmp_path / "cute")
+    archive = tmp_path / "caches.tar"
+    monkeypatch.setattr(sys, "argv", ["helper", "dump", "--output", str(archive)])
+    with pytest.raises(ValueError, match="No autotuning caches were written"):
+        helper.main()
+    monkeypatch.setattr(sys, "argv", ["helper", "dump", "--output", str(archive), "--allow-empty-autotune"])
+    helper.main()
+
+    target = tmp_path / "installed"
+    monkeypatch.setattr(helper, "CACHE_ROOT", target)
+    jit_env = MagicMock(FLASHINFER_AOT_DIR=aot)
+    jit_env.get_aot_path.side_effect = lambda name: aot / name / f"{name}.so"
+    monkeypatch.setitem(sys.modules, "flashinfer", ModuleType("flashinfer"))
+    monkeypatch.setitem(sys.modules, "flashinfer.jit", MagicMock(env=jit_env))
+    loader = MagicMock()
+    monkeypatch.setitem(sys.modules, "tvm_ffi", loader)
+    monkeypatch.setenv("FLASHINFER_DISABLE_JIT", "0")
+    monkeypatch.setattr(sys, "argv", ["helper", "install", "--input", str(archive)])
+    with pytest.raises(ValueError, match="No autotuning caches collected"):
+        helper.main()
+    assert not (target / "warmed-manifest.json").exists()
+    monkeypatch.setattr(sys, "argv", ["helper", "install", "--input", str(archive), "--allow-empty-autotune"])
+    helper.main()
+
+    installed_library = aot / "fused_moe_90/fused_moe_90.so"
+    assert installed_library.read_bytes() == b"compiled library"
+    loader.load_module.assert_called_once_with(str(installed_library))
+    manifest_path = target / "warmed-manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    assert manifest["autotune"] == {}
+    assert manifest["allow_empty_autotune"] is True
+    assert helper.inspect_manifest(target, aot, vllm / "startup_plan") == [installed_library]
+    del manifest["allow_empty_autotune"]
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="Invalid warmed-container manifest"):
+        helper.inspect_manifest(target, aot, vllm / "startup_plan")
+    manifest["allow_empty_autotune"] = True
+    manifest_path.write_text(json.dumps(manifest))
+    installed_library.unlink()
+    with pytest.raises(ValueError, match="Baked FlashInfer module missing or changed"):
+        helper.inspect_manifest(target, aot, vllm / "startup_plan")
+
+
+def test_allow_empty_autotune_still_rejects_export_without_artifacts(helper: ModuleType, tmp_path: Path) -> None:
+    (tmp_path / ".warmup-start").touch()
+    stream = io.BytesIO()
+    helper.dump_warmup(
+        tmp_path, tmp_path / "jit", tmp_path / "startup", stream, allow_empty=False, allow_empty_autotune=True
+    )
+    stream.seek(0)
+    with pytest.raises(ValueError, match="No autotuning caches collected"):
+        helper.install_warmup(tmp_path, tmp_path / "aot", tmp_path / "startup", stream, allow_empty_autotune=True)
+    assert not (tmp_path / ".baked").exists()
+    helper.write_manifest(tmp_path, tmp_path / "aot", tmp_path / "startup", [], allow_empty_autotune=True)
+    with pytest.raises(ValueError, match="Invalid warmed-container manifest"):
+        helper.inspect_manifest(tmp_path, tmp_path / "aot", tmp_path / "startup")
+
+
 def test_ranked_autotune_caches_survive_export_install_and_verification(helper: ModuleType, tmp_path: Path) -> None:
     cache = tmp_path / "source"
     config = cache / ("a" * 64)

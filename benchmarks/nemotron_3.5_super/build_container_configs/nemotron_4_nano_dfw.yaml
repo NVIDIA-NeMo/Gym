@@ -85,6 +85,9 @@ shared_run_warmup_env_vars:
 
 warmup:
   env:
+    # NT4 block-FP8 CUTLASS selects its own GEMM tactics and may emit no autotune JSON.
+    # Still export and verify compiled kernels, Torch caches, and startup plans.
+    WARMUP_ALLOW_EMPTY_AUTOTUNE: 1
     ROUTER_WORKER_STARTUP_TIMEOUT_SECONDS: 7200
     SBATCH_TIMELIMIT: "02:00:00"
 
