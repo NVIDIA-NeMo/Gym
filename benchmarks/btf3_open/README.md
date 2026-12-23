@@ -141,21 +141,22 @@ questions without a result: a run resumes with `--resume`, and `--task-ids` reru
 ## Reference runs
 
 GLM-5.3-Flash through OpenRouter, pinned to BaseTen (fp8), on 2026-12-22. Its training cutoff is June 2025 (the
-leaderboard's estimate), before the questions. One run per entry:
+leaderboard's estimate), before the questions. One run per row:
 
-| | Gym (BaseTen, Gym harness) | Leaderboard (Z.ai, reference agent) |
-|---|---|---|
-| Closed-book Brier | 0.177 [0.154–0.201] | 0.181 |
-| Research Brier | 0.146 [0.122–0.171] | 0.159 [0.134–0.185] |
-| Turns / searches / reads per question | 15.5 / 15.6 / 14.1 | 12.4 / 12.4 / 10.6 |
-| Research runs that reached turn 30 | 10 of 216 | 0 of 216 |
+| | Gym (BaseTen) | Upstream's reference agent (BaseTen) | Leaderboard (Z.ai, reference agent) |
+|---|---|---|---|
+| Closed-book Brier | 0.177 [0.154–0.201] | – | 0.181 |
+| Research Brier | 0.146 [0.122–0.171] | 0.146 [0.123–0.172] | 0.159 [0.134–0.185] |
+| Turns / searches / reads per question | 15.5 / 15.6 / 14.1 | 16.0 / 15.8 / 14.5 | 12.4 / 12.4 / 10.6 |
+| Research runs that reached turn 30 | 10 of 216 | 9 of 216 | 0 of 216 |
 
-- The research score lies inside the leaderboard row's interval, which is the comparison the dataset card recommends.
-  Both intervals resample the same 216 questions, so with one run each this is a consistency check, not a
-  reproduction.
-- The research behaviour differs clearly: more turns, searches and reads, and 10 against 0 runs at the turn limit
-  (p ≈ 0.002). The host, the harness (earlier reasoning resent, `parallel_tool_calls`), the corpus revision and the
-  `search` description all differ from the leaderboard's run, and which one causes the difference was not isolated.
+- **Gym's harness is equivalent to upstream's reference agent.** On the same model, host, corpus and questions, the
+  mean per-question difference in Brier (upstream − Gym) is −0.0001, with 90% interval [−0.0098, +0.0092]. A two
+  one-sided test therefore shows equivalence at a margin of ±0.02, and in fact within ±0.01. The two forecasts
+  correlate at 0.93 per question, and turns, searches and reads match.
+- **The leaderboard row differs in host and data, not harness.** Both harnesses on BaseTen research more than the
+  leaderboard's run on Z.ai, and score inside its interval. The difference comes from the host, the corpus revision
+  or 0.5.4's `search` description; it was not isolated further.
 
 ## Reading a score
 
