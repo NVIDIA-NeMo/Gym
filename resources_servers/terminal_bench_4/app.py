@@ -749,6 +749,16 @@ class TerminalBench4ResourcesServer(SimpleResourcesServer):
             # caller sees of it.
             failure_reason = session.termination.detail[:_MAX_FAILURE_REASON]
         legacy = getattr(session, "resources_request", None) is None
+        # The sandbox failed mid-run and the agent marked its partial response failed: the grade is of unfinished work,
+        # so it is not a completed evaluation and the rollout can run again.
+        cut_off = (
+            bool(failure)
+            and agent_infrastructure_failed
+            and session.verify_body.response.status == "failed"
+            and _selected_failure_stage(extra) == "agent"
+        )
+        if cut_off:
+            failure_reason = f"The sandbox failed while the agent was working: {failure_reason}"[:_MAX_FAILURE_REASON]
         ungraded_verifier = bool(failure) and not completed and not agent_infrastructure_failed
         legacy_failure = {}
         if legacy and failure and not ungraded_verifier:
@@ -757,6 +767,8 @@ class TerminalBench4ResourcesServer(SimpleResourcesServer):
                 legacy_failure["_ng_failure_type"] = failure_type
             if failure_type in _DETERMINISTIC_SETUP:
                 legacy_failure[NG_TERMINAL_KEY] = True
+            if cut_off:
+                legacy_failure["_ng_failure_stage"] = "agent"
         return SandboxedVerifyResponse(
             **(
                 session.verify_body.model_dump(
@@ -769,7 +781,7 @@ class TerminalBench4ResourcesServer(SimpleResourcesServer):
             ),
             reward=float(rewards.get("reward", 0)),
             partial_credit=partial_credit,
-            evaluation_completed=completed,
+            evaluation_completed=completed and not cut_off,
             termination=session.termination,
             infrastructure_error=failure,
             failure_reason=failure_reason,
@@ -983,9 +995,18 @@ def _agent_failure_kind(termination: AgentTermination, harness_metadata: dict) -
 
 def _selected_failure_kind(harness_metadata: dict) -> str | None:
     """The kind of the failure the agent's harness selected for its result, if it reported one."""
-    report = FailureReportRow.report(harness_metadata)
-    selected = report.events.get(report.failure_id) if report.failure_id is not None else None
+    selected = _selected_failure(harness_metadata)
     return selected.failure_kind if selected is not None else None
+
+
+def _selected_failure_stage(harness_metadata: dict) -> str | None:
+    selected = _selected_failure(harness_metadata)
+    return selected.stage if selected is not None else None
+
+
+def _selected_failure(harness_metadata: dict):
+    report = FailureReportRow.report(harness_metadata)
+    return report.events.get(report.failure_id) if report.failure_id is not None else None
 
 
 if __name__ == "__main__":

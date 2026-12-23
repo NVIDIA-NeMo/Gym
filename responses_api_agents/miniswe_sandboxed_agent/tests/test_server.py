@@ -1419,6 +1419,58 @@ async def test_real_harness_cleanup_failure_reaches_verify_and_recovery(
     assert _policy_replay_is_unsupported(row)
 
 
+@pytest.mark.parametrize("cleanup_fails", [True, False])
+@pytest.mark.parametrize("ended", ["submitted", "unknown", "interrupted"])
+async def test_a_sandbox_lost_mid_run_is_retried_although_its_partial_work_was_graded(
+    fixture, monkeypatch, tmp_path, ended, cleanup_fails
+):
+    """The agent's command is lost while the agent works, and the verifier still grades what is in the sandbox.
+
+    The grade is of unfinished work, so the rollout runs again. An agent that submitted, or that saved no trajectory to
+    show it had not, keeps its graded answer and never does.
+    """
+    from nemo_gym.core import FailureReportRow
+    from responses_api_agents.miniswe_sandboxed_agent.harness import MiniSWEHarness
+    from tests.unit_tests.eval.recovery.test_recovery_saved_generation import persist_producer_result
+
+    f = fixture
+    output = {"type": "message", "id": "m", "role": "assistant", "status": "completed", "content": []}
+    turn = {"id": "r", "object": "response", "created_at": 0, "model": "model", "output": [output], "tools": []}
+    turn |= {"tool_choice": "auto", "parallel_tool_calls": False}
+    trajectory = {
+        "info": {"exit_status": "Submitted"} if ended == "submitted" else {},
+        "messages": [{"role": "user", "content": "work"}, turn],
+    }
+
+    def harness(**kwargs):
+        actual = MiniSWEHarness(**kwargs)
+        actual.directory.mkdir(parents=True, exist_ok=True)
+        actual.setup = AsyncMock()
+        actual.close = AsyncMock(side_effect=TimeoutError("cleanup timed out after 70s") if cleanup_fails else None)
+        actual.sandbox.upload = AsyncMock()
+        actual.sandbox.download = AsyncMock()
+        actual._download_artifact = AsyncMock(
+            return_value=trajectory, side_effect=OSError("no trajectory") if ended == "unknown" else None
+        )
+        actual.sandbox.exec = AsyncMock(side_effect=OSError("command status unavailable beyond recovery deadline"))
+        return actual
+
+    monkeypatch.setattr(module, "MiniSWEHarness", harness)
+    row = (await f.agent.run(f.request, f.body)).model_dump(mode="json")
+    decision, store, _ = await persist_producer_result(tmp_path / "persisted", monkeypatch, row)
+
+    selected = row[FailureReportRow.EVENTS][row[FailureReportRow.FAILURE_ID]]
+    if ended != "interrupted":
+        assert row["evaluation_completed"] is True
+        assert (decision.action.value, store.pending()) == ("stop", [])
+        return
+    assert (selected["operation"], selected["stage"]) == ("harness.run", "agent")
+    assert "failed while the agent was working" in row["failure_reason"]
+    assert row["evaluation_completed"] is False
+    assert row["response"]["status"] == "failed" and row["response"]["output"], "kept as evidence, not as the answer"
+    assert decision.action.value == "resubmit" and len(store.pending()) == 1
+
+
 @pytest.mark.parametrize("evicted", [True, False], ids=["storage_eviction", "container_exit_143"])
 async def test_a_storage_eviction_found_by_process_cleanup_is_a_settled_zero_through_collection(
     fixture, monkeypatch, tmp_path, evicted
