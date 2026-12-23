@@ -731,11 +731,11 @@ class TerminalBench4ResourcesServer(SimpleResourcesServer):
             if counts.num_tests_total and counts.num_tests_passed is not None:
                 fraction = counts.num_tests_passed / counts.num_tests_total
             partial_credit = max(float(rewards["reward"]), fraction)
-        # The sandbox stopped answering after the agent started. The official grade of what it left stands, like the grade
-        # of an agent that used up its time, unless the run asks for a retry of an agent that was still working.
-        agent_at_loss = extra.get("agent_at_sandbox_loss")
-        retry = agent_at_loss == "working" and self.config.retry_lost_sandbox
-        graded_as_left = agent_at_loss is not None and "reward" in rewards and not retry
+        # The sandbox stopped answering while the agent was working. The official grade of what it left stands, like the
+        # grade of an agent that used up its time, unless the run asks for a retry.
+        lost_mid_run = extra.get("sandbox_lost_mid_run") is True
+        retry = lost_mid_run and self.config.retry_lost_sandbox
+        graded_as_left = lost_mid_run and "reward" in rewards and not retry
         failure = None
         failure_type = None
         verifier_failure = None

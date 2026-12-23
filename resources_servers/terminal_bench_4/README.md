@@ -68,15 +68,14 @@ verifier that fails to start retain their existing infrastructure-error handling
 
 A sandbox that stops answering while mini-SWE runs, with no such report, is often the
 agent's own doing, so the official grade of what the agent left stands. The row keeps
-the failure events as observations and says in `agent_at_sandbox_loss` whether the
-agent was still `working` or had `finished`. Without a saved trajectory the agent may
-never have started, and the trial stays an infrastructure failure, as does one the
-verifier could not grade.
+the failure events as observations and sets `sandbox_lost_mid_run: true`. A trial stays
+an infrastructure failure when the agent had already ended, when no saved trajectory
+shows that it ever started, or when the verifier could not grade it.
 
-`retry_lost_sandbox: true` on this server runs a trial again when its agent was still
-`working`, up to the run's attempt limit; use it only when the cause is known to be
-infrastructure. Every failed attempt is a row in the run's `*_failures.jsonl`, and
-`_ng_attempt_index` on a trial's row counts the attempts before it, from 0.
+`retry_lost_sandbox: true` on this server runs such a trial again instead, up to the
+run's attempt limit; use it only when the cause is known to be infrastructure. Every
+failed attempt is a row in the run's `*_failures.jsonl`, and `_ng_attempt_index` on a
+trial's row counts the attempts before it, from 0.
 
 An agent whose process was killed before it finished (`termination.reason:
 killed`) also records a completed `reward: 0.0` without starting a verifier, with

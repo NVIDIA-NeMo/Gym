@@ -1421,14 +1421,14 @@ async def test_real_harness_cleanup_failure_reaches_verify_and_recovery(
 
 @pytest.mark.parametrize("cleanup_fails", [True, False])
 @pytest.mark.parametrize("retry", [False, True])
-@pytest.mark.parametrize("agent", ["finished", "working", "unknown"])
+@pytest.mark.parametrize("agent", ["working", "Submitted", "ServiceUnavailableError", "unknown"])
 async def test_a_trial_that_lost_its_sandbox_is_graded_as_left_unless_the_run_retries_it(
     fixture, monkeypatch, tmp_path, agent, retry, cleanup_fails
 ):
     """The agent's command is lost, and the verifier still grades what is in the sandbox.
 
-    That grade is the result. Only a run that asks for it starts over an agent that was still working. Without a saved
-    trajectory the agent may never have started, so the trial stays an infrastructure failure.
+    For an agent that was still working that grade is the result, unless the run asks for a retry. An agent that had
+    ended (on a model-server error, say) or that may never have started leaves an infrastructure failure.
     """
     from nemo_gym.core import FailureReportRow
     from responses_api_agents.miniswe_sandboxed_agent.harness import MiniSWEHarness
@@ -1440,7 +1440,7 @@ async def test_a_trial_that_lost_its_sandbox_is_graded_as_left_unless_the_run_re
     turn = {"id": "r", "object": "response", "created_at": 0, "model": "model", "output": [output], "tools": []}
     turn |= {"tool_choice": "auto", "parallel_tool_calls": False}
     trajectory = {
-        "info": {"exit_status": "Submitted"} if agent == "finished" else {},
+        "info": {} if agent == "working" else {"exit_status": agent},
         "messages": [{"role": "user", "content": "work"}, turn],
     }
 
@@ -1464,12 +1464,12 @@ async def test_a_trial_that_lost_its_sandbox_is_graded_as_left_unless_the_run_re
     assert row["reward"] == 0.75 and row["termination"]["reason"] == "infrastructure_error"
     operations = {event["operation"] for event in row[FailureReportRow.EVENTS].values()}
     assert "harness.run" in operations, "the lost sandbox stays on the row"
-    if agent == "unknown":
-        assert "agent_at_sandbox_loss" not in row and row["_ng_failure_class"] == "infrastructure_error"
+    if agent != "working":
+        assert "sandbox_lost_mid_run" not in row and row["_ng_failure_class"] == "infrastructure_error"
         assert decision.action.value == "stop" and len(store.failures()) == 1
         return
-    assert row["agent_at_sandbox_loss"] == agent
-    if agent == "working" and retry:
+    assert row["sandbox_lost_mid_run"] is True
+    if retry:
         assert row["evaluation_completed"] is False and row["response"]["status"] == "failed"
         assert "failed while the agent was working" in row["failure_reason"]
         assert decision.action.value == "resubmit" and len(store.pending()) == 1

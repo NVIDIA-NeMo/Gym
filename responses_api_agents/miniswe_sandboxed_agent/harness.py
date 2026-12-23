@@ -485,11 +485,9 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
                 termination = HarnessOutcome(
                     reason="infrastructure_error", detail=status or "mini-SWE produced no trajectory"
                 )
-        # The sandbox stopped answering during the agent's run. mini-SWE records an exit status when its loop ends, so a
-        # saved trajectory shows whether it was done; without one it may never have started.
-        agent_at_loss = None
-        if execution_failure is not None and native_trajectory is not None:
-            agent_at_loss = "finished" if info.get("exit_status") else "working"
+        # The sandbox stopped answering while mini-SWE was working: it records an exit status whenever its loop ends, a
+        # model-server error included. Without a saved trajectory it may never have started.
+        lost_mid_run = execution_failure is not None and native_trajectory is not None and not info.get("exit_status")
         if cleanup_termination is not None and termination.reason != "nonzero_exit":
             # Only a native limit or format stop settles the run without a submitted answer; otherwise, a submission
             # included, the failed cleanup is the run's failure.
@@ -530,19 +528,19 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
         if execution_failure is not None:
             report = report_for_current_request(execution_failure)
             if termination.reason != "infrastructure_error" or (
-                termination is cleanup_termination and not agent_at_loss
+                termination is cleanup_termination and not lost_mid_run
             ):
                 report = report.model_copy(update={"failure_id": None})
             extra.update(FailureReportRow.fields(report))
         if cleanup_failure is not None:
             report = report_for_current_request(cleanup_failure)
-            if termination is not cleanup_termination or agent_at_loss:
+            if termination is not cleanup_termination or lost_mid_run:
                 # The native limit stands as the result, or the sandbox had already failed during the run: the failed
                 # cleanup is an observation, not the run's cause.
                 report = report.model_copy(update={"failure_id": None})
             FailureReportRow.merged_into(extra, report)
-        if agent_at_loss and FailureReportRow.FAILURE_ID in extra:
-            extra["agent_at_sandbox_loss"] = agent_at_loss
+        if lost_mid_run and FailureReportRow.FAILURE_ID in extra:
+            extra["sandbox_lost_mid_run"] = True
         if native_trajectory is not None:
             extra["mini_swe_trajectory"] = native_trajectory
             termination.artifacts = [str(self.directory / "trajectory.json")]
