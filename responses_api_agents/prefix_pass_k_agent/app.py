@@ -320,6 +320,31 @@ def without_images(content: Any) -> Any:
     return [part for part in content if not (isinstance(part, dict) and part.get("type") == "input_image")]
 
 
+def portable_tool_calls(tool_calls: object) -> object:
+    """The chat tool calls with only the fields every chat endpoint accepts back.
+
+    An endpoint may add fields of its own to the calls it returns. The model server rejects fields outside the chat
+    schema, and a captured turn replayed to another model must not carry the first model's. A call that is not an
+    object is left as it is, for the caller's own parsing to reject.
+    """
+    if not isinstance(tool_calls, list):
+        return tool_calls
+    calls = []
+    for call in tool_calls:
+        function = call.get("function") if isinstance(call, dict) else None
+        if not isinstance(function, dict):
+            calls.append(call)
+            continue
+        calls.append(
+            {
+                "id": call.get("id"),
+                "type": call.get("type") or "function",
+                "function": {"name": function.get("name"), "arguments": function.get("arguments")},
+            }
+        )
+    return calls
+
+
 def tool_call_commands(tool_calls: Optional[List[Dict[str, Any]]]) -> List[tuple]:
     """(call_id, command) for every `bash` call, in order.
 
@@ -1394,12 +1419,13 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
                     stats["cached_prompt_tokens"] += (usage.get("prompt_tokens_details") or {}).get(
                         "cached_tokens"
                     ) or 0
+                    tool_calls = None if message is None else portable_tool_calls(message.get("tool_calls"))
                     stats["candidate_turns"].append(
                         {"context_overflow": True}
                         if message is None
                         else {
                             "content": message.get("content"),
-                            "tool_calls": message.get("tool_calls"),
+                            "tool_calls": tool_calls,
                             "finish_reason": finish_reason,
                         }
                     )
@@ -1411,7 +1437,6 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
                         # at handover, and all five scored 0/32 there.
                         stats["context_overflow"] = True
                         break
-                    tool_calls = message.get("tool_calls")
                     if isinstance(sandbox, ResourcesServerTools):
                         commands = tool_call_requests(tool_calls)
                     else:

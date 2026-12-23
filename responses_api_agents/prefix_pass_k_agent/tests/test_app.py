@@ -1586,6 +1586,26 @@ class TestSandboxReplayKeepsCapturedTextWhenAsked:
         assert messages[0] == {"role": "assistant", "content": content, "tool_calls": self.STEP["tool_calls"]}
 
 
+class TestPortableToolCalls:
+    def test_drops_fields_outside_the_chat_schema(self) -> None:
+        calls = [
+            {
+                "index": 0,
+                "id": "call_1",
+                "type": "function",
+                "provider_specific_fields": {"thought_signature": "abc"},
+                "function": {"name": "bash", "arguments": '{"command": "ls"}', "provider_specific_fields": {"x": 1}},
+            }
+        ]
+        assert AGENT.portable_tool_calls(calls) == [
+            {"id": "call_1", "type": "function", "function": {"name": "bash", "arguments": '{"command": "ls"}'}}
+        ]
+
+    def test_leaves_what_it_cannot_read_for_the_parser(self) -> None:
+        assert AGENT.portable_tool_calls(None) is None
+        assert AGENT.portable_tool_calls(["bash ls", {"id": "call_2"}]) == ["bash ls", {"id": "call_2"}]
+
+
 class TestToolCallRequests:
     def test_every_named_call_in_order_with_decoded_arguments(self):
         calls = [
