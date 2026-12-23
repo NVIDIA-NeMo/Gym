@@ -9,7 +9,7 @@ config_paths:
 input_container_fpath: results/vllm/vllm-openai:v0.32.0
 output_container_fpath: results/vllm/vllm-openai:v0.32.0___nt4-nano-sota.sqsh
 
-num_samples_in_parallel: 512
+num_samples_in_parallel: 1500
 
 vllm:
   branch: bxyu/v0.32.0-nt4-h100
