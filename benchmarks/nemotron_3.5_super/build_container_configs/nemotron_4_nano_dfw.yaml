@@ -53,6 +53,11 @@ vllm:
 
 flashinfer:
   branch: bxyu/v0.7.0.post1-nt4-h100
+  invalidate_modules:
+    - trtllm_gen_routing
+    - "fused_moe_trtllm_sm100*"
+    # Rebuild Hopper CUTLASS kernels with NT4 clamped ReLU2 support.
+    - "fused_moe_90*"
 
 # Match the Super 3.5 DFW topology: one TP1 x DP8 / EP8 group per H100 node.
 # Inherit P1D1 warmup and P2D2 evaluation, with eight GPUs per node.
