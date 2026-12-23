@@ -117,6 +117,21 @@ class TestExtractStatuses:
         log = f"PASSED {node_id}\n"
         assert extract_statuses(log, [node_id]) == {node_id: "PASSED"}
 
+    def test_reads_a_colored_summary(self) -> None:
+        # What pytest prints when the repo's own config has `addopts = --color=yes`.
+        log = (
+            "\x1b[32mPASSED\x1b[0m test_a.py::\x1b[1mtest_p[No address here]\x1b[0m\n"
+            "\x1b[32mPASSED\x1b[0m test_a.py::\x1b[1mTestC::test_m\x1b[0m\n"
+            "\x1b[31mFAILED\x1b[0m test_a.py::\x1b[1mtest_bad\x1b[0m - AssertionError: x\n"
+        )
+        assert extract_statuses(
+            log, ["test_a.py::test_p[No address here]", "test_a.py::TestC::test_m", "test_a.py::test_bad"]
+        ) == {
+            "test_a.py::test_p[No address here]": "PASSED",
+            "test_a.py::TestC::test_m": "PASSED",
+            "test_a.py::test_bad": "FAILED",
+        }
+
     def test_handles_a_failed_id_whose_own_text_contains_the_reason_delimiter(self) -> None:
         # A real dataset id: "...[2590 Elm Road NE - Warren, OH 44483-expected1]" contains a
         # literal " - " inside its brackets, so splitting a FAILED line on " - " to find where
