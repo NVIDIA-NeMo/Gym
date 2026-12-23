@@ -424,9 +424,8 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
                 )
         except asyncio.CancelledError:
             termination = HarnessOutcome(reason="cancelled")
-        except TimeoutError:
-            termination = HarnessOutcome(reason="timeout")
         except Exception as error:
+            # A raised TimeoutError included: providers return the command's own timeout and raise only failed requests.
             termination = HarnessOutcome(reason="infrastructure_error", detail=f"{type(error).__name__}: {error}")
             execution_failure = agent_route_failure(error, operation="harness.run", stage="agent")
             execution_failure.__cause__ = error
