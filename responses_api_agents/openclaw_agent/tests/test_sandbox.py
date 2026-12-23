@@ -947,8 +947,33 @@ def test_a_closed_settlement_without_a_reply_cut_at_the_output_limit_still_fails
         client.post("/v1/agent_sessions/close", json=close_body(session_id))
 
 
-@pytest.mark.parametrize("stop_reason", ["toolUse", "stop"])
-def test_a_stall_after_a_completed_reply_is_graded_as_the_harness_limit(setup, stop_reason):
+# OpenClaw's own context check makes no model call: it records a reply that holds only this error, then summarizes.
+_CONTEXT_CHECK = {
+    "type": "message",
+    "message": {
+        "role": "assistant",
+        "content": [],
+        "usage": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0},
+        "stopReason": "error",
+        "errorMessage": (
+            "Context window exceeded: estimated input 204847 leaves only 0 output tokens within the "
+            "200000-token context."
+        ),
+        "errorCode": "context_length_exceeded",
+    },
+}
+
+
+@pytest.mark.parametrize(
+    ("stop_reason", "context_check"),
+    [
+        pytest.param("toolUse", False, id="after_a_tool_call"),
+        pytest.param("stop", False, id="after_an_answer"),
+        # The summary that follows a full context: the watchdog's stop is the ending, not the context limit.
+        pytest.param("toolUse", True, id="during_the_summary_of_a_full_context"),
+    ],
+)
+def test_a_stall_after_a_completed_reply_is_graded_as_the_harness_limit(setup, stop_reason, context_check):
     """The session watchdog stopped the turn while a call that is not the session's own was open."""
     from nemo_gym.agents import agent_outcome_policy
     from nemo_gym.core import NeMoGymResponse
@@ -962,6 +987,8 @@ def test_a_stall_after_a_completed_reply_is_graded_as_the_harness_limit(setup, s
         }
     )
     sandbox.events = _transcript_ending_in(stop_reason, [{"type": "text", "text": "Working"}])
+    if context_check:
+        sandbox.events = "\n".join([*sandbox.events.splitlines()[:3], json.dumps(_CONTEXT_CHECK)])
     with TestClient(agent.setup_webserver()) as client:
         session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
         response = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
@@ -970,9 +997,10 @@ def test_a_stall_after_a_completed_reply_is_graded_as_the_harness_limit(setup, s
         assert (body["status"], body["error"]) == ("incomplete", None)
         assert json.loads(body["metadata"]["ng_agent_outcome"]) == {"failure_kind": "agent_limit"}
         assert agent_outcome_policy(NeMoGymResponse.model_validate(body)).value == "verify"
-        # The work done before the stall is kept; the CLI's diagnostic is not the model's answer.
+        # The work done before the stall is kept; the CLI's diagnostics are not the model's answer.
         assert body["output"][-1]["content"][0]["text"] == "Working"
         assert "Reply operation stalled" not in json.dumps(body["output"])
+        assert "Context window exceeded" not in json.dumps(body["output"])
         closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
         assert closed.json()["agent_observations"]["records"][0]["status"] == "incomplete"
 

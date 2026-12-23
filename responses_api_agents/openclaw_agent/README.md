@@ -460,8 +460,10 @@ while the CLI's log names the cut reply ("incomplete turn detected" with `stopRe
 
 A stall after a reply that completed ends the run as `incomplete` with `agent_limit`: the session watchdog, a limit
 of the harness, stopped the turn while a call that is not the session's own was open, for example a slow summary of
-the conversation. The Environment Server verifies the work done so far. A model call that never answered leaves an
-aborted reply instead and still fails the activation, as does any other CLI error.
+the conversation. The Environment Server verifies the work done so far. OpenClaw starts such a summary in the middle
+of a turn when its own check finds the context full, and first records a reply that holds only a "Context window
+exceeded" error; a stall during that summary is the same ending, not a context limit and not a failure. A model call
+that never answered leaves an aborted reply instead and still fails the activation, as does any other CLI error.
 
 Sandbox sessions report these endings of OpenClaw 2026.11.5 with a cause:
 
@@ -475,8 +477,9 @@ Sandbox sessions report these endings of OpenClaw 2026.11.5 with a cause:
 
 A turn stopped on a call that kept failing inside its tool stays `unknown`, because the failure can be the tool's.
 A run OpenClaw's session watchdog stops ("Reply operation stalled") is `incomplete` when its last recorded reply
-completed (`agent_limit`) or was cut at its output-token limit (`model_output_limit`), both described above. A stop
-that leaves an aborted or a failed reply stays a failure with that reply's cause.
+completed or is the error of OpenClaw's context check (`agent_limit`), or was cut at its output-token limit
+(`model_output_limit`), all described above. A stop that leaves an aborted reply or another failed reply stays a
+failure with that reply's cause.
 
 Usage sums observed assistant model calls, including cache reads/writes and failed final calls.
 Transcript rewrites retaining the same response ID and message count once; synthetic CLI summary
