@@ -19,8 +19,9 @@ Callers identify a group on each ``/run`` request with:
 
 The snapshot is deleted once the group is closed and every rollout that started from
 it has finished. A group closes when all of its rollouts have claimed the snapshot,
-or ``claim_timeout_s`` after the snapshot is ready, whichever comes first; a rollout
-that arrives after that starts from a fresh guest.
+or ``claim_timeout_s`` after the snapshot is ready, whichever comes first. A late or
+duplicate claim returns ``None``. The agent either starts a fresh guest or, with
+``fork_require_snapshot``, fails the rollout so the caller can retry the whole group.
 
 Note that :class:`ForkGroupRegistry` coordinates groups in process-local memory and
 therefore requires ``num_workers=1`` (enforced by
@@ -48,8 +49,7 @@ _LEGACY_ACTIVE_GENERATION_INDICES_KEY = "_ng_active_generation_indices"
 Prepare = Callable[[], Awaitable[str]]
 Release = Callable[[str], Awaitable[None]]
 
-# Keys of closed groups, kept so a row re-sent after its group closed gets a fresh
-# guest instead of preparing the whole group again.
+# Keep closed keys so a re-sent row cannot prepare a second snapshot for the same attempt.
 _MAX_CONSUMED_KEYS = 100_000
 
 
@@ -118,7 +118,7 @@ class ForkGroupRegistry:
         self._lock = asyncio.Lock()
 
     async def claim(self, claim: ForkClaim, *, prepare: Prepare, release: Release) -> str | None:
-        """Return the snapshot this rollout starts from, or None when it should start a fresh guest.
+        """Return the group snapshot, or None for a closed group or duplicate claim.
 
         ``prepare()`` runs once per group and returns a ready snapshot id; ``release`` deletes
         it. A rollout that gets a snapshot id must call :meth:`finish` once its guest is

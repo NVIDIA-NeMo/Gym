@@ -231,8 +231,12 @@ environment_servers:
 The Resources Server declares `verifier_mode = "separate"` at seed. The verifier's image and working directory
 come from the configuration or the Resources seed. The agent must use a reviewed built-in model-only entrypoint
 and a task without tools, tool grants or agent seed context. The Environment Server runs the model-only turn
-without allocating an agent group. After the agent closes, it lends the verifier a fresh group with
-`no_network` and releases it after use. A provisioning failure fails the attempt before grading.
+without allocating an agent group. After the agent closes, it lends the verifier a group with `no_network`:
+a fresh one, or an idle one when the verifier group allows reuse (`max_verifier_uses`).
+`max_concurrent_verifiers` caps how many of these groups are live at once in one Environment Server process;
+`math_with_judge` reuses each for up to 16 requests and caps them at 16 with its LLM judge off, or at 16 plus
+`judge_endpoint_max_concurrency` with it on (16 + 64 = 80 by default). A provisioning
+failure fails the attempt before grading.
 
 For tasks that use an agent sandbox, keep the existing `sandbox_provider` and `sandbox_config` pair. That
 placement lends the agent its group at seed. A verifier declared `separate` then gets a second group.

@@ -526,6 +526,7 @@ def kept_paths():
 
 KEPT_PATHS = kept_paths()
 STRUCTURE = re.compile(rb'["{}\[\],:]')
+NUMBER_RUN = re.compile(rb"[-+0-9eE., ]*")
 NESTED = re.compile(rb'["{}\[\]]')
 HEX = frozenset(b"0123456789abcdefABCDEF")
 def unescaped(key):
@@ -688,6 +689,10 @@ class Pruner:
                 if len(self.keys) == 1:
                     self.target = False
                 self.expect_key = self.kinds[-1] == b"{"
+                # Consecutive numbers cannot change which strings to elide. Copy the original bytes
+                # through to json.loads, which validates the numbers and the delimiters.
+                if self.kinds[-1] == b"[":
+                    pos = NUMBER_RUN.match(chunk, pos).end()
         if copy is not None:
             self.out.append(chunk[copy:])
     def result(self, newline):
@@ -867,6 +872,7 @@ def rows(name, skip=0):
                     "verifier_invocations": [({k: item.get(k) for k in ("invocation_id", "status", "failure_kind")} | {"model_calls": trial_refs(item.get("model_calls")), "grading_operations": trial_grading(item.get("grading_operations")), "grading_record": {k: item["grading_record"].get(k) for k in ("verifier", "score", "verdict", "result_binding_sha256")} if isinstance(item.get("grading_record"), dict) else None, "sandbox_observations": [{k: fact.get(k) for k in ("role", "provider", "sandbox_id", "outcome", "exit_code", "teardown_confirmed", "error_type")} if isinstance(fact, dict) else None for fact in item["sandbox_observations"]] if isinstance(item.get("sandbox_observations"), list) else item.get("sandbox_observations")})
                                             if isinstance(item, dict) else None for item in trajectory.get("verifier_invocations")] if isinstance(trajectory.get("verifier_invocations"), list) else None,
                     "model_calls": [{"model_call_id": item.get("model_call_id"), "started_at": finite(item.get("started_at")), "response_metadata": trial_metadata(item.get("response_metadata")), "repetition_stop": repetition_stop(item),
+                                     "has_response": isinstance(item.get("response"), dict),
                                      "output_items": trial_items(item.get("response"), "output", ("type", "role", "status", "call_id", "name")),
                                      "input_items": trial_items(item.get("request"), "input", ("type", "call_id")),
                                      # A request the row only names (model_call_payloads reference or none) stays in

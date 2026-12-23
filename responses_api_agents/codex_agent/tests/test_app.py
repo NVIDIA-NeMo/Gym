@@ -28,11 +28,14 @@ from pydantic import ValidationError
 from nemo_gym.client import ServerClient
 from nemo_gym.config import SKILLS_REF_KEY_NAME
 from nemo_gym.core import (
+    ModelCallSampling,
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseFunctionToolCall,
     NeMoGymResponseOutputMessage,
+    encode_model_sampling,
+    model_sampling_context,
 )
 from nemo_gym.trajectory import AgentObservationBundle
 from responses_api_agents.codex_agent.app import (
@@ -228,6 +231,14 @@ class TestBuildCommand:
 
 
 class TestBuildConfig:
+    @pytest.mark.parametrize("effort", ["low", "none", "max"])
+    def test_rollout_effort_overrides_only_this_sessions_default(self, effort: str) -> None:
+        agent = _make_agent(reasoning_effort="high", extra_config={"model_reasoning_effort": "medium"})
+        segment = encode_model_sampling(ModelCallSampling(reasoning_effort=effort))
+        with model_sampling_context(segment):
+            assert agent._build_config("http://x/v1")["model_reasoning_effort"] == effort
+        assert agent._build_config("http://x/v1")["model_reasoning_effort"] == "medium"
+
     def test_base_config_isolated_and_pinned_to_gym_provider(self) -> None:
         agent = _make_agent(timeout=30)
         config = agent._build_config("http://model:9000/v1")
@@ -779,7 +790,7 @@ class TestRolloutCorrelation:
         captured: dict = {}
 
         @asynccontextmanager
-        async def proxy(base_url, invocation_id):
+        async def proxy(base_url, invocation_id, *, attempts=None):
             assert invocation_id == run_kwargs["rollout_id"]
             captured["upstream"] = base_url
             yield base_url
@@ -1099,3 +1110,41 @@ async def test_task_timeout_reaches_local_subprocess_wait(tmp_path: Path, budget
     assert wait.await_args.kwargs["timeout"] == expected
     assert response.metadata == {"agent_timeout_sec": str(float(expected))}
     assert agent.config.timeout == 1800
+
+
+class TestLocalRunTerminalResponseId:
+    """Under capture, a local run names its response by the root thread's last call the forwarder relayed."""
+
+    @pytest.mark.parametrize(("capture", "rollout_id"), [(True, "rollout-1"), (False, "rollout-1"), (True, None)])
+    def test_response_id(self, capture, rollout_id) -> None:
+        agent = _make_agent(model_server=ModelServerRef(type="responses_api_models", name="policy"))
+        stdout = _item_completed({"id": "m", "type": "agent_message", "text": "Done"})
+
+        async def run_codex(self, instruction, **kwargs):
+            served = {"response_id": "resp_last", "status": "completed"}
+            kwargs["model_attempts"].extend(
+                [
+                    {"status": 200, "invocation_id": "rollout-1", "request_kind": "turn", "served_response": served},
+                    {
+                        "status": 200,
+                        "invocation_id": "rollout-1",
+                        "request_kind": "compaction",
+                        "served_response": {"response_id": "resp_summary", "status": "completed"},
+                    },
+                ]
+            )
+            return stdout, "codex-default", None, False
+
+        with (
+            patch.object(CodexAgent, "_run_codex", run_codex),
+            patch.object(CodexAgent, "_token_id_capture_enabled", return_value=capture),
+        ):
+            response = asyncio.run(
+                agent._create_response(NeMoGymResponseCreateParamsNonStreaming(input="task"), rollout_id=rollout_id)
+            )
+
+        assert response.output[-1].content[0].text == "Done"
+        if capture and rollout_id is not None:
+            assert response.id == "resp_last"
+        else:
+            assert response.id.startswith("resp_") and response.id not in {"resp_last", "resp_summary"}

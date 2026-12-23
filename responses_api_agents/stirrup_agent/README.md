@@ -65,6 +65,7 @@ it writes anything (during the seed, before the activation or while the runner s
 | `finish_tool_names` | `null` | Request tools that end the episode when they succeed; `null` uses Stirrup's own finish tool. |
 | `code_exec` | `true` | Whether the model gets the `code_exec` shell tool. Off when the request's tools are the only tools the task allows (EnterpriseOps-Gym). |
 | `view_image` | `false` | Whether the model gets the `view_image` tool, for vision models. It does not need `code_exec`. See [Viewing images](#viewing-images). |
+| `view_image_roots` | `[]` | Absolute paths of directories, besides the working directory, whose image files `view_image` may read; `["/"]` allows any path. See [Viewing images](#viewing-images). |
 | `sandbox_install_timeout_seconds` | `900` | Bound on building, uploading and installing the runtime at seed. |
 | `sandbox_runner_timeout_seconds` | `12600` | Bound on one episode; a request's `metadata.agent_timeout_sec` (as Harbor task rows carry) can shorten it, never extend it, and the response metadata records the applied `agent_timeout_sec`. At the limit the response carries the turns completed so far, with `status: incomplete` and `metadata.stop_reason: wall_time`. |
 | `session_close_timeout_seconds` | `30` | Bound on each cleanup phase at close. |
@@ -114,8 +115,8 @@ outside the sandbox.
 
 With `view_image: true` the model gets a `view_image` tool that shows it an image file in the sandbox. It is off by
 default and meant for vision models: a model server whose model takes no image input rejects the request that carries
-the image, and a rejected request ends the episode. The tool needs no shell, so it also works with
-`code_exec: false`:
+the image, and a rejected request ends the episode. It needs the session's working directory: without one, a run with
+`view_image: true` stops before it starts. The tool needs no shell, so it also works with `code_exec: false`:
 
 ```yaml
 stirrup_agent:
@@ -123,17 +124,24 @@ stirrup_agent:
     stirrup_agent:
       view_image: true
       code_exec: false  # optional: only the request's tools and view_image
+      view_image_roots: [/tmp]  # optional: image files under /tmp too
 ```
 
 - The model names the file by its path in the working directory (`charts/q3.png`) or by an absolute path inside it.
   A path that resolves outside the working directory (an absolute path elsewhere, `..`, a symbolic link out of it) is
-  refused with the same answer whether the file exists or not. PNG, JPEG, GIF, WebP, BMP and TIFF files can be viewed.
+  refused with the same answer whether the file exists or not. The runner checks the file it opened as well
+  (`/proc/self/fd` on Linux, `F_GETPATH` on macOS), so a directory swapped for a symbolic link between the check and
+  the open cannot lead the read out. PNG, JPEG, GIF, WebP, BMP and TIFF files can be viewed.
+- `view_image_roots` lists more directories the tool may read from, as absolute paths, for tasks whose files are not in
+  the working directory, such as pages rendered to `/tmp`; `["/"]` allows any path, as the `view_image` of Stirrup's
+  E2B backend reads. The tool's description names the directories. A relative path is still taken from the working
+  directory, every other check applies in those directories too, and a path outside all of them is refused as above.
 - The tool answers in text (`Viewing image at path: <path>`), and Stirrup sends the image in a user message right
   after that answer, re-encoded as a PNG of at most one megapixel. `image_token_estimate` counts it toward the
   completion budget.
 - The file is read, checked and encoded in a worker thread, once: every later model request and the response reuse
   that PNG. A file over 32 MiB, a FIFO or a device is refused before it is read.
-- A file that cannot be shown (outside the working directory, missing, a directory or another special file, too large,
+- A file that cannot be shown (outside those directories, missing, a directory or another special file, too large,
   unreadable, not an image, or an image whose data does not decode) is a failed call with a one-sentence answer, and no
   image reaches the model. The episode goes on.
 - The response's output items keep each image the model was sent, viewed or in the task's input, as an `input_image`

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -137,6 +138,90 @@ def _prepare_crewai() -> None:
     from .ci import _build_crewai_sandbox_runtime
 
     _build_crewai_sandbox_runtime()
+
+
+_NOOA_ATOM = {
+    "probe": ".nooa:AtomProbe",
+    "harness_overrides": {
+        "agent": "nooa_atom.gym:AtomHarness",
+        "agent_kwargs": {
+            "turn_method": "handle_batch",
+            "benchmark_policy": "no_reflection_no_titles_v1",
+            "experimental_done_reflection": False,
+            "benchmark_allow_session_titles": False,
+        },
+    },
+}
+
+# Atom with no shell of its own in the task: every command goes through the environment's HTTP tool.
+_NOOA_ATOM_TOOLS = {
+    **_NOOA_ATOM,
+    "probe": ".nooa:AtomToolProbe",
+    "session": {"tool_transports": ["direct_http"]},
+    "task_overrides": {
+        "responses_create_params": {
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "bash",
+                    "strict": False,
+                    "description": "Run a shell command.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"command": {"type": "string"}},
+                        "required": ["command"],
+                    },
+                }
+            ]
+        }
+    },
+}
+
+
+def _nooa_settings(timeout: float) -> dict:
+    """Base settings for the NOOA agent; NOOA_CONFORMANCE_AGENT chooses the agent."""
+    from omegaconf import OmegaConf
+
+    agent = {"atom": _NOOA_ATOM, "atom_tools": _NOOA_ATOM_TOOLS}.get(os.environ.get("NOOA_CONFORMANCE_AGENT", ""), {})
+    # NOOA's worker runs in the task sandbox, under Gym's supervisor. NOOA_CONFORMANCE_MODE chose between
+    # that and the embedded mode, which was removed; a run that still asks for another mode is refused.
+    mode = os.environ.get("NOOA_CONFORMANCE_MODE") or "sandboxed"
+    if mode != "sandboxed":
+        raise RuntimeError(
+            f"NOOA_CONFORMANCE_MODE={mode} is not supported: the embedded execution mode of nooa_agent was "
+            "removed, and the suite runs NOOA's worker in the task sandbox. Unset the variable or set it to "
+            "`sandboxed`"
+        )
+    # The agent requires the policy model to be declared; the scripted model server accepts any values.
+    overrides = {
+        "context_window": 131072,
+        "max_output_tokens": 8192,
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "reasoning_effort": "none",
+        "media_inputs": [],
+        "timeout": timeout,
+    }
+    # The suite's sandbox is this host, so the worker can use this interpreter. With
+    # NOOA_CONFORMANCE_RUNTIME=staged the agent builds and installs NOOA's private runtime instead.
+    if os.environ.get("NOOA_CONFORMANCE_RUNTIME") != "staged":
+        overrides["runtime_python"] = sys.executable
+    # NOOA_CONFORMANCE_ARTIFACTS=<dir> also collects NOOA's own trace of each rollout there. Without it the
+    # suite keeps none: the agent's default is a folder under the working directory, which a run from a
+    # checkout would leave behind. Session records go with the artifacts, so they are turned off as well.
+    if os.environ.get("NOOA_CONFORMANCE_ARTIFACTS"):
+        overrides["artifacts_dir"] = os.environ["NOOA_CONFORMANCE_ARTIFACTS"]
+    else:
+        overrides["artifacts_dir"] = None
+        overrides["artifact_sessions"] = False
+    # The probes drive NOOA's plain shell agent unless the environment names Atom: the agent server's own
+    # default (BenchAgent) is not what these scripted scenarios are written for.
+    default_agent = {"harness_overrides": {"agent": "nooa_bench.gym:ShellAgent"}}
+    # The agent's config refuses settings it does not know; these two belong to other harnesses.
+    merged = OmegaConf.merge(
+        default_agent, agent, {"harness_overrides": overrides, "pop_fields": ["model", "concurrency"]}
+    )
+    return OmegaConf.to_container(merged)
 
 
 HARNESSES = {
@@ -415,36 +500,31 @@ HARNESSES = {
     ),
     "nooa": HarnessDefinition(
         agent="NOOAAgent",
-        install_module="scripts.harness_conformance.nooa",
-        ci_container={"image": "python:3.13.14-slim", "options": "--init"},
-        ci_packages=("git", "curl"),
-        runtime_files={
-            "pyproject_sha256": "responses_api_agents/nooa_agent/pyproject.toml",
-            "lock_sha256": "responses_api_agents/nooa_agent/uv.lock",
-            "bootstrap_sha256": "responses_api_agents/nooa_agent/sandbox_runtime.py",
-            "observer_sha256": "scripts/harness_conformance/nooa_observer.py",
+        # NOOA is installed from its Git repository.
+        ci_container={
+            "image": "python:3.13.14-slim@sha256:9662417aace5ae7b8e2609cce472b72a8958e134ba372808abe9cc1a0c0125e6",
+            "options": "--init",
         },
-        runtime_metadata={"sandbox_ownership": "resources", "execution_mode": "sandboxed"},
-        base_settings=lambda directory, timeout: {
-            "probe": ".probes:NOOAProbe",
-            "required_imports": ["scripts.harness_conformance.nooa"],
-            "inherit_adapter_fields": ["nooa"],
-            "harness_overrides": {
-                "sandbox_runner_timeout_seconds": timeout,
-                # The probe model as NOOA must know it: the agent server refuses an undescribed policy model.
-                "context_window": 32768,
-                "max_output_tokens": 8192,
-                "temperature": 1.0,
-                "top_p": 1.0,
-                "reasoning_effort": "none",
-                "media_inputs": [],
-                "nooa": {
-                    "execution_mode": "sandboxed",
-                    "invocation_adapter": "${harness_conformance.nooa_observer:}:invoke_with_witness",
+        ci_packages=("git", "curl"),
+        runtime_metadata={"execution_mode": "sandboxed"},
+        # NOOA_CONFORMANCE_AGENT=atom (or atom_tools) runs Atom instead of the shell agent, with the same adapter.
+        base_settings=lambda directory, timeout: _nooa_settings(timeout),
+        scenario_settings={
+            # NOOA's TokenBudgetSummarizer compacts once a request's reported input passes the budget.
+            "context_compaction": lambda scenario: {
+                "harness_overrides": {"context_window": 32768, "agent_kwargs": {"summarize_above": 26000}},
+                "probe_overrides": {
+                    "responses": [
+                        *[
+                            {"kind": "tool", "input_tokens": 500, "output_tokens": 8}
+                            for _ in range(scenario.tool_steps - 1)
+                        ],
+                        {"kind": "tool", "input_tokens": 27000, "output_tokens": 8},
+                        {"kind": "summary", "input_tokens": 500, "output_tokens": 11},
+                        {"kind": "final", "input_tokens": 100, "output_tokens": 8},
+                    ]
                 },
-            },
-            "pop_fields": ["model", "concurrency"],
-            "session": {"harness_overrides": None, "sandbox_backend": "conformance_local"},
+            }
         },
     ),
     "miniswe_sandboxed": HarnessDefinition(

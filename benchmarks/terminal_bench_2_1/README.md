@@ -7,7 +7,9 @@ Terminal-Bench 2.1 evaluates agents on 89 terminal tasks, each in its own contai
 | `terminal_bench_2_1` (`terminus_2.yaml`) | Harbor's Terminus 2 (`terminus_2_agent` agent sessions) | Harbor environment server |
 | `terminal_bench_2_1/opencode` | OpenCode (`opencode_agent`) | Harbor environment server |
 | `terminal_bench_2_1/openclaw` | OpenClaw 2026.6.11 (`openclaw_agent`) | Harbor environment server |
-| `terminal_bench_2_1/nooa` | NOOA | `single_agent_turn` on the `terminal_bench_2_1` resources server |
+| `terminal_bench_2_1/nooa` | NOOA's BenchAgent (`nooa_agent`) | Harbor environment server |
+| `terminal_bench_2_1/atom` | NOOA's Atom (`nooa_agent`) | Harbor environment server |
+| `terminal_bench_2_1/nooa_single_agent_turn`, `terminal_bench_2_1/atom_single_agent_turn` | the previous NOOA recipes | `single_agent_turn` on the `terminal_bench_2_1` resources server |
 | `terminal_bench_2_1/inkling_small` | Terminus 2, pinned rows with a terminal-interaction note | the resources server's `legacy_agent` relay |
 | `terminal_bench_2_1/terminus_2_legacy_agent`, `terminal_bench_2_1/opencode_legacy_agent` | the previous `terminus_2` and `opencode` recipes (deprecated) | the resources server's `legacy_agent` relay |
 
@@ -42,12 +44,17 @@ gym eval run --benchmark terminal_bench_2_1 --sandbox opensandbox --model-type v
 
 ### Scoring
 
-Each harness gets the task's agent budget (`[agent].timeout_sec`, capped by its own 10,800-second limit). When the
+Each harness gets the task's agent budget (`[agent].timeout_sec`, capped by the harness's own limit: 10,800 seconds,
+except for the two NOOA presets, whose limit is 21,420 seconds and so never cuts a task's budget; the longest is
+12,000 seconds). When the
 budget runs out, the harness stops and the task's `tests/test.sh` grades the sandbox as the agent left it. Once
 `test.sh` has run, the row counts: a missing reward file scores 0. Infrastructure endings are retried or masked,
 never scored 0: a model-server or transport failure the harness reports, a sandbox or provider failure, a lost
-sandbox, and an episode that outlives its task's total budget. See the
-[`harbor` environment server](../../environment_servers/harbor/README.md#what-it-does).
+sandbox, and an episode that outlives its task's total budget. A sandbox the provider kills at the task's memory
+limit while the agent works is the model's result, not an infrastructure ending: the Harbor presets set the
+harness's `report_agent_sandbox_oom`, and the row scores 0 with `failure_kind: provider_oom_killed` and
+`failure_outcome_action: count_as_zero`. An OOM kill while the sandbox starts or the verifier runs is still retried
+or masked. See the [`harbor` environment server](../../environment_servers/harbor/README.md#what-it-does).
 
 ### Tasks the resources server repairs
 
@@ -83,7 +90,8 @@ server. Scores on the two paths are not interchangeable:
   harness's own run limit (10,800 seconds for both harnesses); the Harbor path uses each task's declared resources
   and agent and verifier timeouts (600 to 12,000 seconds of agent time, median 900). On a slow or shared endpoint
   more episodes stop at the task's budget on the Harbor path, which lowers its score against the resources server's.
-  `rstan-to-pystan` declares 8 GiB, and its sandbox can be OOM-killed there (a masked or failed sample, not a 0). The
+  `rstan-to-pystan` declares 8 GiB, and its sandbox can be OOM-killed there during the agent's turn (a 0, see
+  "Scoring"). The
   [Harbor tutorial](https://docs.nvidia.com/nemo/gym/main/tutorials/evaluation-tutorials/terminal-bench-2-1-harbor)
   shows the overlay that gives the Harbor path the resources server's sandbox size.
 - **OpenCode harness.** `opencode` runs `opencode_agent` in place of `opencode_sandboxed_agent`; the two adapters ship
@@ -128,7 +136,7 @@ The old commands still run under `terminal_bench_2_1/terminus_2_legacy_agent` an
 ## The resources-server path (legacy)
 
 The `terminal_bench_2_1` resources server is being retired in favor of the Harbor path above. It still backs
-`nooa`, `inkling_small` and the `*_legacy_agent` recipes. On it, the benchmark prepares task data and owns sandbox
+`inkling_small` and the `*_legacy_agent` recipes. On it, the benchmark prepares task data and owns sandbox
 setup, verification, and cleanup. Pi, Codex, OpenCode, OpenClaw, Copilot, and CrewAI can run their model/tool loops
 in the task sandbox through Gym's Environment Server.
 

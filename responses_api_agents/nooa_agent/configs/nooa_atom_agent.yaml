@@ -1,15 +1,22 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# Atom (nooa_atom) as the NOOA agent. Load together with nooa_agent.yaml; recipes inherit from
-# nooa_atom_agent the way they inherit from nooa_agent.
+#
+# nooa_agent running Atom, NOOA's general-purpose agent.
 nooa_atom_agent:
   _inherit_from: nooa_agent
   responses_api_agents:
     nooa_agent:
-      nooa:
-        agent_class: nooa_atom.gym:AtomHarness
-        invocation_adapter: responses_api_agents.nooa_agent.atom_adapter:invoke_atom
-        # The root session's turn method: handle_batch runs one agent unattended (default);
-        # handle_orchestrate lets the root delegate to child agents, each a model-calling session.
-        init_kwargs:
-          turn_method: handle_batch
+      agent: nooa_atom.gym:AtomHarness
+      # The root session's turn method: handle_batch runs one agent unattended (default);
+      # handle_orchestrate lets the root delegate to child agents, each a model-calling session.
+      agent_kwargs:
+        turn_method: handle_batch
+        # Atom's harness refuses to start a rollout without these three: its benchmark policy, with
+        # the two features that would add model calls of their own (done-reflection, session titles) off.
+        # It writes a receipt per rollout that says whether the policy held.
+        benchmark_policy: no_reflection_no_titles_v1
+        experimental_done_reflection: false
+        benchmark_allow_session_titles: false
+      # Keep Atom's session databases with the rollout's artifacts (<artifacts_dir>/<rollout_id>/sessions/), so
+      # a session can be inspected after the run. Without it they are removed with the sandbox.
+      artifact_sessions: true

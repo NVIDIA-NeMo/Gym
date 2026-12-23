@@ -119,12 +119,15 @@ if TYPE_CHECKING:
         MODEL_SAMPLING_HEADER,
         MODEL_SAMPLING_NULL,
         ModelCallSampling,
+        current_model_call_reasoning_effort,
+        current_model_call_sampling,
         current_model_sampling_segment,
         decode_model_sampling,
         encode_model_sampling,
         model_sampling_context,
         model_sampling_from_run_body,
         model_sampling_path_segment,
+        task_model_call_sampling,
     )
     from nemo_gym.core.operation_timing import OperationTiming, TimingBoundary
     from nemo_gym.core.outcome_policy import (
@@ -333,6 +336,8 @@ _PUBLIC_API = {
     "accumulate_response_usage": "responses_api_types",
     "agent_route_failure": "typed_exceptions",
     "choose_action": "outcome_policy",
+    "current_model_call_reasoning_effort": "model_call_sampling",
+    "current_model_call_sampling": "model_call_sampling",
     "current_model_sampling_segment": "model_call_sampling",
     "recorded_mcp_tool_identities": "mcp_tool_identities",
     "unresolved_mcp_tool_names": "mcp_tool_identities",
@@ -363,6 +368,7 @@ _PUBLIC_API = {
     "skip_token_capture_context": "episode_context",
     "skips_token_capture": "episode_context",
     "split_tool_output_images": "tool_output_images",
+    "task_model_call_sampling": "model_call_sampling",
     "validate_failure_kind": "failure_kinds",
     "verifier_invocation_context": "episode_context",
 }

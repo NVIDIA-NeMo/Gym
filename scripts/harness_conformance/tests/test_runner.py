@@ -96,10 +96,6 @@ def test_launch_uses_local_endpoints_and_isolated_workspaces(harness, use_agent_
             assert config["probe_environment"]["environment_servers"][environment_type][
                 "resources_tool_transports"
             ] == ["direct_http"]
-        elif harness == "nooa":
-            assert agent["nooa"]["execution_mode"] == "sandboxed"
-            assert "sandbox_config" not in agent and "sandbox_provider" not in agent
-            assert config["probe_sandbox"] == {"conformance_local": {"concurrency": 1}}
         else:
             assert agent["sandbox_config"]["workdir"] == str(tmp_path / "workspace")
             assert config[agent["sandbox_provider"]] == {"local": {"concurrency": 1}}
@@ -115,6 +111,41 @@ def test_launch_uses_local_endpoints_and_isolated_workspaces(harness, use_agent_
 
         module = importlib.import_module(f"responses_api_agents.{harness}_agent.app")
         getattr(module, HARNESSES[harness].agent).model_fields["config"].annotation.model_validate(agent)
+
+
+def test_nooa_settings_run_the_worker_in_the_sandbox_and_refuse_the_removed_mode(monkeypatch, tmp_path):
+    monkeypatch.delenv("NOOA_CONFORMANCE_AGENT", raising=False)
+    monkeypatch.delenv("NOOA_CONFORMANCE_RUNTIME", raising=False)
+    for mode in (None, "sandboxed"):
+        monkeypatch.delenv("NOOA_CONFORMANCE_MODE", raising=False)
+        if mode:
+            monkeypatch.setenv("NOOA_CONFORMANCE_MODE", mode)
+        overrides = _settings("nooa", tmp_path, 30.0)["harness_overrides"]
+        # The worker runs in the suite's local sandbox on this interpreter; no setting names another mode.
+        assert overrides["agent"] == "nooa_bench.gym:ShellAgent" and overrides["runtime_python"] == sys.executable
+        assert "execution_mode" not in overrides and "embedded_local_shell" not in overrides
+    monkeypatch.setenv("NOOA_CONFORMANCE_MODE", "embedded")
+    with pytest.raises(RuntimeError, match="NOOA_CONFORMANCE_MODE=embedded is not supported.*was removed"):
+        _settings("nooa", tmp_path, 30.0)
+
+
+def test_nooa_settings_keep_no_artifacts_unless_a_folder_is_named(monkeypatch, tmp_path):
+    """The agent's own default is `nooa-artifacts` under the working directory, which a run from a checkout
+    would leave behind as an untracked folder."""
+    for name in ("NOOA_CONFORMANCE_AGENT", "NOOA_CONFORMANCE_RUNTIME", "NOOA_CONFORMANCE_MODE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("NOOA_CONFORMANCE_ARTIFACTS", raising=False)
+    overrides = _settings("nooa", tmp_path, 30.0)["harness_overrides"]
+    # Both are stated: the agent refuses session records that have no artifacts folder to go to.
+    assert overrides["artifacts_dir"] is None and overrides["artifact_sessions"] is False
+    # The settings reach the agent's config as they are: a null is not dropped on the way.
+    ports = {"policy_model": 10001, "probe_resources": 10002, "probe_agent": 10003, "probe_environment": 10004}
+    config = _config("nooa", tmp_path / "launch", ports, 12, use_agent_sessions=True)
+    agent = config["probe_agent"]["responses_api_agents"]["nooa_agent"]
+    assert agent["artifacts_dir"] is None and agent["artifact_sessions"] is False
+    monkeypatch.setenv("NOOA_CONFORMANCE_ARTIFACTS", str(tmp_path / "kept"))
+    overrides = _settings("nooa", tmp_path, 30.0)["harness_overrides"]
+    assert overrides["artifacts_dir"] == str(tmp_path / "kept") and "artifact_sessions" not in overrides
 
 
 def test_session_runtime_does_not_require_host_cli(monkeypatch):

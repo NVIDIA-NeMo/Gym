@@ -17,6 +17,7 @@ indic_arena_proxy_v1_agent:
       datasets:
         - name: indic_arena_proxy_v1
           type: benchmark
+          taskset: indic/arena_proxy_v1
           jsonl_fpath: ${input_jsonl}
           prepare_script: benchmarks/indic/arena_proxy_v1/prepare.py
           # Prepared inputs contain the full conversation.

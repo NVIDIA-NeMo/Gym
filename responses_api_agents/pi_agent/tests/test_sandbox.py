@@ -54,10 +54,13 @@ from nemo_gym.core import (
     EpisodeId,
     FailureHeader,
     FailureReport,
+    ModelCallSampling,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NgFailureEvent,
     TaskId,
+    encode_model_sampling,
+    model_sampling_context,
     recorded_mcp_tool_identities,
     split_text_and_media,
 )
@@ -925,7 +928,8 @@ async def test_mcp_grants_reach_pi_through_the_gym_extension(setup, enable_tools
         # Pi has no direct HTTP client, and an optional grant may be left unused.
         {"kind": "direct_http", "name": "unused", "base_url": "http://resources", "required": False},
     )
-    request, session_id, task = await activate(agent, sandbox, body)
+    with model_sampling_context(encode_model_sampling(ModelCallSampling(max_output_tokens=128))):
+        request, session_id, task = await activate(agent, sandbox, body)
     response = await task
     assert response.status == "completed"
     payload = staged(sandbox)
@@ -934,6 +938,7 @@ async def test_mcp_grants_reach_pi_through_the_gym_extension(setup, enable_tools
     assert payload["command"][payload["command"].index(extension) - 1] == "--extension"
     assert payload["command"].index(extension) < payload["command"].index("--no-skills")
     assert payload["env"]["NEMO_GYM_PI_MCP_CONFIG"] == f"{sandbox.directory}/mcp-servers.json"
+    assert payload["env"]["NEMO_GYM_PI_ROLLOUT_CAP"] == "128"
     servers = json.loads(sandbox.files[f"{sandbox.directory}/mcp-servers.json"])
     assert servers == {
         "resources": {
@@ -2586,7 +2591,7 @@ async def test_pinned_pi_reports_a_context_overflow_after_a_long_turn(
         assert json.loads(response.metadata["ng_agent_outcome"]) == {"failure_kind": "unknown"}
 
 
-def _tool_turns_then_cut_off(requests, summary_status=200):
+def _tool_turns_then_cut_off(requests, summary_status=200, *, output_tokens=5):
     """A streaming chat model that reasons at length and calls `bash` three times, then replies with text cut at
     `length` well below the output cap, and finally answers. Pi's compaction requests, which carry no tools, get a
     summary, or `summary_status` with no body.
@@ -2617,13 +2622,37 @@ def _tool_turns_then_cut_off(requests, summary_status=200):
             "model": body.get("model"),
         }
         chunks = [{**data, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}]
+        output = output_tokens if finish == "length" else 5
         chunks.append(
-            {**data, "choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}
+            {
+                **data,
+                "choices": [],
+                "usage": {"prompt_tokens": 10, "completion_tokens": output, "total_tokens": 10 + output},
+            }
         )
         stream = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
         return 200, "text/event-stream", f"{stream}data: [DONE]\n\n".encode()
 
     return handle
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux sandbox contract")
+async def test_pinned_pi_does_not_retry_a_remaining_context_rollout_cap(setup, tmp_path, monkeypatch):
+    agent, _ = setup
+    agent.config.output_token_policy = "remaining_context"
+    agent.config.auto_compaction = True
+    agent.config.max_output_tokens = 131072
+    model = functools.partial(_tool_turns_then_cut_off, output_tokens=32768)
+    with model_sampling_context(encode_model_sampling(ModelCallSampling(max_output_tokens=32768))):
+        async with _pinned_pi_activation(setup, tmp_path, monkeypatch, grants=lambda up, down: [], model=model) as run:
+            response = await run.activation
+    assert response.status == "incomplete"
+    assert json.loads(response.metadata["ng_agent_outcome"])["failure_kind"] == "model_output_limit"
+    assert len(run.requests) == 4
+    assert all(
+        "tools" in request and "max_tokens" not in request and "max_completion_tokens" not in request
+        for request in run.requests
+    )
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux sandbox contract")
@@ -3763,6 +3792,45 @@ def test_thinking_level_map_keeps_the_gym_model_server_route(setup):
     assert provider["compat"] == {"supportsDeveloperRole": False, "supportsReasoningEffort": False}
     assert provider["headers"] == {"x-session-id": "pi-smoke-a2"}
     assert provider["models"][0]["thinkingLevelMap"] == {"max": "max"}
+
+
+@pytest.mark.parametrize("effort", ["none", "low", "medium", "max"])
+@pytest.mark.parametrize("policy", ["fixed", "remaining_context"])
+async def test_rollout_effort_reaches_pi_cli_and_model(setup, effort, policy):
+    agent, sandbox = setup
+    agent.config.output_token_policy = policy
+    if effort == "max":
+        agent.config.pi_version = "0.80.6"
+    agent.config.thinking = "high"
+    segment = encode_model_sampling(ModelCallSampling(reasoning_effort=effort, max_output_tokens=128))
+    with model_sampling_context(segment):
+        request, session_id, task = await activate(agent, sandbox)
+        await task
+        command = staged(sandbox)["command"]
+        thinking = "off" if effort == "none" else effort
+        assert command[command.index("--thinking") + 1] == thinking
+        provider = json.loads(sandbox.files[f"{sandbox.directory}/home/.pi/agent/models.json"])["providers"]["nemo"]
+        assert provider["compat"]["supportsReasoningEffort"] is True
+        assert provider["models"][0]["maxTokens"] == 128
+        assert provider["models"][0]["thinkingLevelMap"][thinking] == effort
+        await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
+    assert agent.config.thinking == "high"
+    default_provider = agent._build_models_config()["providers"]["nemo"]
+    assert default_provider["compat"]["supportsReasoningEffort"] is False
+    assert "thinkingLevelMap" not in default_provider["models"][0]
+
+
+async def test_old_sandbox_pi_refuses_trained_max_before_dispatch(setup):
+    agent, sandbox = setup
+    agent.config.pi_version = "0.80.5"
+    request = Request({"type": "http", "headers": [], "session": {}, "path_params": {"rollout_id": "pi-smoke-a2"}})
+    seeded = await agent.seed_agent_session(request, seed())
+    with model_sampling_context(encode_model_sampling(ModelCallSampling(reasoning_effort="max"))):
+        with pytest.raises(HTTPException, match=r"requires Pi 0.80.6 or later") as refused:
+            await agent.responses(request, NeMoGymResponseCreateParamsNonStreaming(input="task"))
+    assert refused.value.status_code == 422
+    assert not sandbox.started.is_set()
+    await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(seeded.agent_session_id)))
 
 
 @pytest.mark.parametrize(
