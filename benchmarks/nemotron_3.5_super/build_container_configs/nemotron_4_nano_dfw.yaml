@@ -12,6 +12,7 @@ output_container_fpath: results/vllm/vllm-openai:v0.32.0___nt4-nano-sota.sqsh
 num_samples_in_parallel: 512
 
 vllm:
+  branch: bxyu/v0.32.0-nt4-h100
   dependency_overrides:
     - torch==2.13.0
     - triton==3.7.1
@@ -49,6 +50,9 @@ vllm:
     - torch-c-dlpack-ext==0.1.5
     - nvidia-cuda-crt==13.4.92
     - nvidia-nvvm==13.4.92
+
+flashinfer:
+  branch: bxyu/v0.7.0.post1-nt4-h100
 
 # Match the Super 3.5 DFW topology: one TP1 x DP8 / EP8 group per H100 node.
 # Inherit P1D1 warmup and P2D2 evaluation, with eight GPUs per node.
