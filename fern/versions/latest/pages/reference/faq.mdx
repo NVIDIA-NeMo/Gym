@@ -9,7 +9,7 @@ This page provides quick answers to commonly asked questions. Over time, these t
 </Note>
 
 # How To: Upload and download a dataset from Hugging Face
-The Hugging Face client requires that your credentials are in `env.yaml`, along with some other pertinent details needed to upload to the designated place.
+Downloading a public dataset needs no token. Downloading a private or gated dataset needs `hf_token` in `env.yaml` (or an `HF_TOKEN` environment variable). Uploading needs `hf_token` in `env.yaml`, along with the other details below that say where to upload.
 
 <Warning>
 **Security**: The `env.yaml` file contains sensitive credentials. Ensure it is listed in your `.gitignore` to prevent accidental commits. Never commit API tokens to version control.
