@@ -153,6 +153,39 @@ class TestExtractPredictedValue:
     def test_bool_numeric_token(self):
         assert extract_predicted_value("((0))", BOOL) == 0.0
 
+    @pytest.mark.parametrize(
+        "capture, expected",
+        [
+            ("\u22123.5", -3.5),
+            ("\u22127", -7.0),
+            ("(\u22122)", -2.0),
+            ("1,234.5", 1234.5),
+            ("1,234", 1234.0),
+            ("-1,234,567", -1234567.0),
+            ("about .5 m", 0.5),
+            ("\u2212.25", -0.25),
+        ],
+    )
+    def test_float_number_text_variants(self, capture, expected):
+        assert extract_predicted_value(f"(({capture}))", FLOAT) == expected
+
+    @pytest.mark.parametrize("capture", ["1,23", "12,3456"])
+    def test_comma_that_is_not_a_thousands_separator_is_kept_apart(self, capture):
+        # Not a three-digit group, so the last number wins as before.
+        assert extract_predicted_value(f"(({capture}))", FLOAT) == float(capture.split(",")[-1])
+
+    @pytest.mark.parametrize(
+        "capture, expected",
+        [("True.", 1.0), ("Yes.", 1.0), ("false.", 0.0), ("No!", 0.0), ("1.", 1.0), ("0.0", 0.0)],
+    )
+    def test_bool_trailing_punctuation(self, capture, expected):
+        assert extract_predicted_value(f"(({capture}))", BOOL) == expected
+
+    def test_unicode_minus_keeps_sign_in_reward(self):
+        predicted = extract_predicted_value("((\u22123.5))", FLOAT)
+        assert compute_reward(predicted, -3.5, FLOAT) == 1.0
+        assert compute_reward(predicted, 3.5, FLOAT) == 0.0
+
     def test_unknown_answer_format_raises(self):
         with pytest.raises(ValueError, match="Unsupported answer_format='fmt_99'"):
             extract_predicted_value("((42))", FLOAT, answer_format="fmt_99")
