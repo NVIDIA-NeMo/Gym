@@ -222,6 +222,13 @@ def _stamp_path(path: Path) -> Path:
     return path.with_name(path.name + ".stamp")
 
 
+def _collation_metrics_paths(path: Path) -> tuple[Path, Path]:
+    """The aggregate metrics file that data collation keeps beside a dataset JSONL, and the conflict file it writes
+    when the rows no longer match it."""
+    metrics = path.with_name(f"{path.stem}_metrics.json")
+    return metrics, metrics.with_name(f"{metrics.stem}_conflict.json")
+
+
 def _code_digest(code_files: Iterable[Path]) -> str:
     return hashlib.sha256(b"".join(sha256_file(path).encode() for path in code_files)).hexdigest()
 
@@ -231,6 +238,11 @@ def write_jsonl(path: Path, rows: Iterable[dict], *, code_files: Iterable[Path],
 
     ``options`` records non-default preparation arguments (a row cap, an audio root); data prepared with them is
     never reported as current, so a cached run cannot silently reuse it.
+
+    Writing new rows also removes the aggregate metrics file that an earlier run's data collation left beside them
+    (``<stem>_metrics.json``, and its ``_conflict.json``). Prepared rows are never committed, so that file describes
+    the rows prepared before (a smoke run's capped rows, for example), and collation would refuse the new rows for
+    not matching it.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     staged = path.with_name(path.name + ".tmp")
@@ -243,6 +255,8 @@ def write_jsonl(path: Path, rows: Iterable[dict], *, code_files: Iterable[Path],
         staged.unlink()
         raise ValueError(f"No rows to write to {path}")
     os.replace(staged, path)
+    for stale in _collation_metrics_paths(path):
+        stale.unlink(missing_ok=True)
     _stamp_path(path).write_text(json.dumps({"code": _code_digest(code_files), "options": options or {}}))
     print(f"Wrote {count} rows to {path}")
     return path

@@ -124,7 +124,11 @@ gym eval run --benchmark <name> --model-type vllm_model --split benchmark --num-
   benchmarks cap per subset, locale or pair instead (`max_samples_per_subset`, `max_samples_per_locale`,
   `max_samples_per_pair`); their READMEs say so.
 - The default of every narrowing argument is the complete benchmark. Narrowed, capped or `audio_root`-remapped data is
-  never reported as already prepared, so a later default `prepare` rebuilds the full set.
+  never reported as already prepared, so a later default `prepare` rebuilds the full set. A `prepare` also removes the
+  aggregate metrics file that an earlier run's data collation left beside the rows (`data/<file>_metrics.json`), so
+  the next run checks the rows now on disk. Run the re-prepared set with a new `--output`: a run also keeps the
+  metrics of the rows it collated in its own output folder (`results/<name>_rollouts/preprocessed_datasets/`), and a
+  later run with the same `--output` refuses rows that differ from them.
 - Per-row rewards are placeholders (`0.0`); read the corpus metrics, published as `audio/<profile>/pass@1/<metric>` in
   `rollouts_aggregate_metrics.json`, and keep `num_repeats` at 1.
 - Unless a benchmark README says otherwise, requests use the `greedy` preset (temperature 0, seed 0, thinking
