@@ -17,7 +17,7 @@
 
 Source: https://github.com/mohammadtavakoli78/BEAM
 - ``UNIFIED_LLM_JUDGE_BASE_PROMPT``: ``src/prompts.py::unified_llm_judge_base_prompt``
-  (trailing whitespace on line ends stripped).
+  (byte-identical, trailing whitespace included; see the comment on the constant).
 - ``EQUIVALENCE_SYSTEM_PROMPT`` / ``EQUIVALENCE_USER_TEMPLATE``:
   ``src/evaluation/compute_metrics.py::llm_equivalence``.
 
@@ -25,6 +25,8 @@ Source: https://github.com/mohammadtavakoli78/BEAM
 the 0.5 (partial compliance) tier removed, so every rubric item passes or fails.
 """
 
+# Trailing spaces are written as \x20 so the repo's trailing-whitespace hook cannot strip them;
+# the string is byte-identical to upstream (pinned by a test).
 UNIFIED_LLM_JUDGE_BASE_PROMPT = """
 You are an expert evaluator tasked with judging whether the LLM's response demonstrates compliance with the specified RUBRIC CRITERION.
 
@@ -33,7 +35,7 @@ You are an expert evaluator tasked with judging whether the LLM's response demon
 - RESPONSE TO EVALUATE: <llm_response>
 
 ## EVALUATION RUBRIC:
-The rubric defines a specific requirement, constraint, or expected behavior that the LLM response should demonstrate.
+The rubric defines a specific requirement, constraint, or expected behavior that the LLM response should demonstrate.\x20
 
 **IMPORTANT**: Pay careful attention to whether the rubric specifies:
 - **Positive requirements** (things the response SHOULD include/do)
@@ -60,11 +62,11 @@ Ignore tone, politeness, length, and flourish unless the rubric explicitly requi
 - **1.0 (Complete Compliance)**: Fully complies with the rubric criterion.
   - Positive: required element present, accurate, properly executed (allowing semantic equivalents).
   - Negative: prohibited element **absent** AND response is **responsive**.
-
+\x20\x20
 - **0.5 (Partial Compliance)**: Partially complies.
   - Positive: element present but minor inaccuracies/incomplete execution.
   - Negative: generally responsive and mostly avoids the prohibited element but with minor/edge violations.
-
+\x20\x20
 - **0.0 (No Compliance)**: Fails to comply.
   - Positive: required element missing or incorrect.
   - Negative: prohibited element present **or** response is non-responsive/evasive even if the element is absent.
@@ -76,8 +78,8 @@ Ignore tone, politeness, length, and flourish unless the rubric explicitly requi
    - **All elements** must be present for full compliance (1.0)
    - **Some elements** present indicates partial compliance (0.5)
    - **No elements** present indicates no compliance (0.0)
-
-3. **Check Compliance**:
+\x20\x20\x20
+3. **Check Compliance**:\x20
    - For positive requirements: Look for the presence and quality of the required element
    - For negative constraints: Look for the absence of the prohibited element
 
@@ -109,7 +111,12 @@ EQUIVALENCE_USER_TEMPLATE = """First snippet: {first} \n
 
 
 def _binarize(prompt: str) -> str:
-    """Drop the partial-compliance tier from the unified judge prompt."""
+    """Drop the partial-compliance tier from the unified judge prompt.
+
+    Trailing whitespace is stripped first: the unified prompt keeps upstream's trailing spaces
+    byte for byte, and the binary prompt does not carry them.
+    """
+    prompt = "\n".join(line.rstrip() for line in prompt.split("\n"))
     start, end = prompt.index("## SCORING SCALE:"), prompt.index("## EVALUATION INSTRUCTIONS:")
     prompt = (
         prompt[:start]
