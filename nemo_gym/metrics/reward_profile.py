@@ -982,8 +982,8 @@ def coverage_by_agent(
     masked, which reads as that agent's own loss. An agent that masked nothing would carry
     another agent's count.
 
-    A run whose every result was masked still gets an entry,
-    so a caller can keep reporting it after the quality metrics drop it.
+    A run whose results were all masked or all missing still gets an entry.
+    Partial runs report the planned and saved denominators alongside masking.
     """
     labels = rollout_run_labels(rows)
     label_by_rollout = {}
@@ -998,11 +998,21 @@ def coverage_by_agent(
         if name is not None:
             per_agent[name].append(vr)
 
+    planned_by_agent = Counter(label_by_rollout.values())
     coverage: Dict[str, Dict[str, Any]] = {}
-    for name, records in per_agent.items():
+    for name, planned in planned_by_agent.items():
+        records = per_agent.get(name, [])
         scored, masked = _partition_on_mask(records)
         agent_coverage = _coverage_metrics(records, scored, masked)
         agent_coverage.update(looping_metrics(records))
+        if len(records) < planned:
+            agent_coverage.update(
+                {
+                    "coverage/planned_rollouts": planned,
+                    "coverage/saved_rollouts": len(records),
+                    "coverage/missing_rollouts": planned - len(records),
+                }
+            )
         if agent_coverage:
             coverage[name] = agent_coverage
     return coverage

@@ -1080,6 +1080,29 @@ class TestCoverageBelongsToTheAgentThatEarnedIt:
         assert coverage["broken_agent"]["coverage/masked_rollouts"] == 1
         assert coverage["broken_agent"]["coverage/measured_rollouts"] == 0
 
+    def test_partial_and_missing_agents_keep_their_planned_coverage(self) -> None:
+        rows = [
+            self._row(0, 0, "partial"),
+            self._row(0, 1, "partial"),
+            self._row(0, 2, "absent"),
+            self._row(0, 3, "complete"),
+        ]
+        results = [self._result(0, 0, masked=True), self._result(0, 3)]
+
+        coverage = coverage_by_agent(rows, results)
+
+        assert coverage["partial"]["coverage/planned_rollouts"] == 2
+        assert coverage["partial"]["coverage/saved_rollouts"] == 1
+        assert coverage["partial"]["coverage/missing_rollouts"] == 1
+        assert coverage["partial"]["coverage/masked_rollouts"] == 1
+        assert coverage["partial"]["coverage/measured_rollouts"] == 0
+        assert coverage["absent"] == {
+            "coverage/planned_rollouts": 1,
+            "coverage/saved_rollouts": 0,
+            "coverage/missing_rollouts": 1,
+        }
+        assert "complete" not in coverage
+
     def test_a_run_with_no_masking_reports_no_coverage_at_all(self) -> None:
         rows = [self._row(0, 0, "agent_a")]
         results = [self._result(0, 0)]
