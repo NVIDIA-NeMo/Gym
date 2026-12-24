@@ -16,16 +16,21 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import json
 import math
 import os
+import re
+import shutil
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError, field_validator
 
@@ -54,6 +59,7 @@ from nemo_gym.trajectory.atif_v1_7 import (
     AtifContent,
     AtifContentPart,
     AtifFinalMetrics,
+    AtifImageSource,
     AtifObservation,
     AtifObservationResult,
     AtifStep,
@@ -103,6 +109,53 @@ class AtifExportResult:
     output_dirpath: Path
     trajectory_count: int
     manifest_fpath: Path
+    image_count: int = 0
+
+
+# ATIF (v1.6 and later) keeps an image as a file beside the trajectory and names it in an image content part by a path
+# relative to the trajectory file, under images/ by convention (Harbor's `ImageSource`). An image URL is allowed too.
+ATIF_IMAGES_DIR = "images"
+# The media types ATIF's ImageSource accepts, with the file extension each is written under.
+_ATIF_IMAGE_EXTENSIONS = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
+# Spellings producers use for a type above; Harbor's own agents map image/jpg the same way.
+_IMAGE_MEDIA_TYPE_ALIASES = {"image/jpg": "image/jpeg"}
+# The media type of an image URL, read from its path, since the export does not fetch it.
+_IMAGE_URL_SUFFIXES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+}
+_BASE64_DATA_URL = re.compile(r"data:([^;,]+);base64,(.*)", re.S | re.I)
+
+
+class AtifImageFiles:
+    """The image files of an ATIF export, by their path relative to the trajectory file.
+
+    Each image is ``<directory>/<sha256 of its bytes>.<extension>``, so an image that appears twice is stored once and
+    a name always means the same bytes. ``files`` maps each path to the bytes; :meth:`write` writes them under the
+    folder that holds the trajectory.
+    """
+
+    def __init__(self, directory: str = ATIF_IMAGES_DIR) -> None:
+        if not directory or "/" in directory or "\\" in directory or directory in (".", ".."):
+            raise ValueError(f"the image directory must be one folder name, got {directory!r}")
+        self.directory = directory
+        self.files: dict[str, bytes] = {}
+
+    def add(self, data: bytes, media_type: str) -> str:
+        """Keep ``data`` and return the relative path that names it."""
+        path = f"{self.directory}/{hashlib.sha256(data).hexdigest()}.{_ATIF_IMAGE_EXTENSIONS[media_type]}"
+        self.files.setdefault(path, data)
+        return path
+
+    def write(self, root: Path) -> None:
+        """Write every image under ``root``, the folder of the trajectory file."""
+        for path, data in self.files.items():
+            target = root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
 
 
 @dataclass
@@ -201,7 +254,10 @@ def _preflight_conversation(conversation: Any, *, path: str) -> None:
 
     if not isinstance(conversation, list):
         return
-    input_part_fields = {"input_text": frozenset({"type", "text"})}
+    input_part_fields = {
+        "input_text": frozenset({"type", "text"}),
+        "input_image": frozenset({"type", "image_url", "file_id", "detail"}),
+    }
     output_part_fields = {
         "output_text": frozenset({"type", "text", "annotations", "logprobs"}),
     }
@@ -371,6 +427,85 @@ def _validate_json_value(value: Any, *, path: str) -> None:
     raise _path_error(path, f"{type(value).__name__} is not a JSON value")
 
 
+def _atif_media_type(value: str, *, path: str) -> str:
+    media_type = value.strip().lower()
+    media_type = _IMAGE_MEDIA_TYPE_ALIASES.get(media_type, media_type)
+    if media_type not in _ATIF_IMAGE_EXTENSIONS:
+        raise _path_error(path, f"image type {value!r} is not one ATIF can hold (PNG, JPEG, GIF or WebP)")
+    return media_type
+
+
+def _data_url_bytes(url: str, *, path: str) -> tuple[str, bytes] | None:
+    """The media type and bytes of a base64 ``data:`` image URL; ``None`` for any other URL."""
+    match = _BASE64_DATA_URL.fullmatch(url)
+    if match is None:
+        if url[:5].lower() == "data:":
+            raise _path_error(path, "a data: image URL must be base64")
+        return None
+    media_type = _atif_media_type(match.group(1), path=path)
+    try:
+        data = base64.b64decode("".join(match.group(2).split()), validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise _path_error(path, "the data: URL is not valid base64") from exc
+    if not data:
+        raise _path_error(path, "the data: URL holds no image")
+    return media_type, data
+
+
+def _image_part(raw: dict[str, Any], *, path: str) -> AtifContentPart:
+    """An ``input_image`` part as an ATIF image part.
+
+    A base64 ``data:`` URL is checked here and stays the part's path until :func:`_store_images` writes the image as a
+    file and names it. An ``http(s)`` URL stays the path: ATIF allows a URL, and the export never fetches it (a
+    verifier sandbox often has no network). Its type comes from its file extension. ``detail`` is not kept: ATIF has no
+    field for it, and it tells the model how closely to look, not what the image is. An image given only by
+    ``file_id`` is refused, because the export has no bytes to write for it.
+    """
+    url = raw.get("image_url")
+    if not isinstance(url, str) or not url:
+        detail = "an image given only by file_id has no bytes to export" if raw.get("file_id") else "expected a URL"
+        raise _path_error(f"{path}.image_url", detail)
+    inline = _data_url_bytes(url, path=f"{path}.image_url")
+    if inline is not None:
+        return AtifContentPart(type="image", source=AtifImageSource(media_type=inline[0], path=url))
+    parsed = urlsplit(url)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise _path_error(f"{path}.image_url", "expected a base64 data: URL or an http(s) URL")
+    media_type = _IMAGE_URL_SUFFIXES.get(PurePosixPath(parsed.path).suffix.lower())
+    if media_type is None:
+        raise _path_error(
+            f"{path}.image_url",
+            "an image URL must end in .png, .jpg, .jpeg, .gif or .webp: ATIF records the image's type, and the "
+            "export does not fetch URLs",
+        )
+    return AtifContentPart(type="image", source=AtifImageSource(media_type=media_type, path=url))
+
+
+def _store_images(trajectory: AtifTrajectoryV1_7, images: AtifImageFiles | None) -> None:
+    """Move each inline (``data:``) image of ``trajectory`` into ``images`` and name its file in the part, in place.
+
+    Without ``images`` an inline image is refused: the trajectory has no place for its bytes.
+    """
+    for step_index, step in enumerate(trajectory.steps):
+        contents = [(f"steps[{step_index}].message", step.message)]
+        for result_index, result in enumerate(step.observation.results if step.observation is not None else []):
+            contents.append((f"steps[{step_index}].observation.results[{result_index}].content", result.content))
+        for where, content in contents:
+            for part_index, part in enumerate(content if isinstance(content, list) else []):
+                if part.type != "image" or part.source is None:
+                    continue
+                inline = _data_url_bytes(part.source.path, path=f"{where}[{part_index}].source")
+                if inline is None:
+                    continue
+                if images is None:
+                    raise _path_error(
+                        f"{where}[{part_index}]",
+                        "image content parts need a place for their files; pass images=AtifImageFiles() and write "
+                        "them beside the trajectory",
+                    )
+                part.source = AtifImageSource(media_type=inline[0], path=images.add(inline[1], inline[0]))
+
+
 def _text_content(value: Any, *, path: str) -> AtifContent:
     if isinstance(value, str):
         return value
@@ -380,8 +515,11 @@ def _text_content(value: Any, *, path: str) -> AtifContent:
     parts: list[AtifContentPart] = []
     for index, part in enumerate(value):
         raw = _json_value(part)
+        if isinstance(raw, dict) and raw.get("type") == "input_image":
+            parts.append(_image_part(raw, path=f"{path}[{index}]"))
+            continue
         if not isinstance(raw, dict) or raw.get("type") not in {"input_text", "output_text", "text"}:
-            raise _path_error(f"{path}[{index}]", "only text content parts are supported")
+            raise _path_error(f"{path}[{index}]", "only text and image content parts are supported")
         text = raw.get("text")
         if not isinstance(text, str):
             raise _path_error(f"{path}[{index}].text", "expected a string")
@@ -938,8 +1076,14 @@ def _final_metrics(groups: list[_AgentGroup], *, total_steps: int) -> AtifFinalM
     )
 
 
-def gym_rollout_to_atif(rollout: dict[str, Any], *, session_id: str, agent_version: str) -> AtifTrajectoryV1_7:
-    """Convert one rollout row, rejecting any structure Gym cannot represent completely."""
+def gym_rollout_to_atif(
+    rollout: dict[str, Any], *, session_id: str, agent_version: str, images: AtifImageFiles | None = None
+) -> AtifTrajectoryV1_7:
+    """Convert one rollout row, rejecting any structure Gym cannot represent completely.
+
+    ``images`` receives the row's inline images (prompt images and images in tool results); each image part then names
+    its file. Without it, a row with an inline image is refused.
+    """
 
     if not isinstance(session_id, str) or not session_id.strip():
         raise _path_error("session_id", "expected a non-empty string")
@@ -1011,7 +1155,7 @@ def gym_rollout_to_atif(rollout: dict[str, Any], *, session_id: str, agent_versi
     model_name = (
         next(iter(known_model_names)) if len(known_model_names) == 1 and None not in step_model_names else None
     )
-    return AtifTrajectoryV1_7(
+    atif = AtifTrajectoryV1_7(
         schema_version=ATIF_SCHEMA_VERSION,
         session_id=session_id,
         trajectory_id=f"{session_id}:{task_index}:{rollout_index}",
@@ -1041,6 +1185,8 @@ def gym_rollout_to_atif(rollout: dict[str, Any], *, session_id: str, agent_versi
             }
         },
     )
+    _store_images(atif, images)
+    return atif
 
 
 def _index(row: dict[str, Any], key: str, *, path: str) -> int:
@@ -1069,6 +1215,8 @@ def export_rollouts_to_atif(config: ExportAtifConfig) -> AtifExportResult:
 
     keys: set[tuple[int, int]] = set()
     agent_names: set[str] = set()
+    # The images of every row, written once under images/ beside the trajectory files that name them.
+    images = AtifImageFiles()
     # Rows written with ``row_media: reference`` keep their images in the run's blob directories.
     media_capture_dirs: list[Path] | None = None
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -1117,6 +1265,7 @@ def export_rollouts_to_atif(config: ExportAtifConfig) -> AtifExportResult:
                         row,
                         session_id=config.session_id,
                         agent_version=config.agent_version,
+                        images=images,
                     )
                     encoded = _encoded_trajectory(trajectory)
                     digest = hashlib.sha256(encoded).hexdigest()
@@ -1145,20 +1294,20 @@ def export_rollouts_to_atif(config: ExportAtifConfig) -> AtifExportResult:
                 "Strict ATIF export requires one agent_ref.name per file because --agent-version is batch-scoped"
             )
         (staging / "manifest.jsonl").write_text("\n".join(manifest_lines) + "\n", encoding="utf-8")
+        images.write(staging)
         if os.path.lexists(output):
             raise AtifExportError(f"Output path was created during export: {output}")
         staging.chmod(0o755)
         os.replace(staging, output)
     finally:
         if staging.exists():
-            for child in staging.iterdir():
-                child.unlink()
-            staging.rmdir()
+            shutil.rmtree(staging)
 
     return AtifExportResult(
         output_dirpath=output,
         trajectory_count=len(manifest_lines),
         manifest_fpath=output / "manifest.jsonl",
+        image_count=len(images.files),
     )
 
 
@@ -1184,7 +1333,7 @@ _TEXT_PART_TYPES = frozenset({"input_text", "output_text", "text"})
 
 
 def _transcript_text(value: Any, *, path: str, reasons: set[str] | None = None) -> AtifContent:
-    """Text content of a message or tool output; images and other parts are not representable.
+    """Text and image content of a message or tool output; other parts (files, audio) are not representable.
 
     With ``reasons`` (the model's own output), a ``refusal`` part exports as its text and is noted there:
     the model refused, the harness went on, and the episode is still graded, as Harbor grades a refused
@@ -1199,19 +1348,22 @@ def _transcript_text(value: Any, *, path: str, reasons: set[str] | None = None) 
     for index, part in enumerate(value):
         raw = _json_value(part)
         if not isinstance(raw, dict):
-            raise _path_error(f"{path}[{index}]", "only text content parts are supported")
+            raise _path_error(f"{path}[{index}]", "only text and image content parts are supported")
+        if raw.get("type") == "input_image":
+            parts.append(_image_part(raw, path=f"{path}[{index}]"))
+            continue
         if raw.get("type") == "refusal" and reasons is not None:
             field = "refusal"
             reasons.add("refusal")
         elif raw.get("type") in _TEXT_PART_TYPES:
             field = "text"
         else:
-            raise _path_error(f"{path}[{index}]", "only text content parts are supported")
+            raise _path_error(f"{path}[{index}]", "only text and image content parts are supported")
         text = raw.get(field)
         if not isinstance(text, str):
             raise _path_error(f"{path}[{index}].{field}", "expected a string")
         parts.append(AtifContentPart(type="text", text=text))
-    if len(parts) == 1:
+    if len(parts) == 1 and parts[0].type == "text":
         # One text part is the common case; Harbor's own exporter writes it as a plain string.
         return parts[0].text or ""
     return parts if parts else ""
@@ -1249,8 +1401,12 @@ def transcript_to_atif(
     agent_version: str,
     model_name: str | None = None,
     usage: Mapping[str, Any] | None = None,
+    images: AtifImageFiles | None = None,
 ) -> AtifTrajectoryV1_7:
     """Convert a live Responses API transcript into an ATIF v1.7 trajectory.
+
+    ``images`` receives the transcript's inline images (prompt images, images in tool results and in user turns that
+    follow agent output); each image part then names its file. Without it, a transcript with an inline image is refused.
 
     ``input_items`` is the task's ``responses_create_params.input`` (a string or item list) and
     ``output_items`` the agent's ``response.output``. Shapes a model causes (reasoning without an answer
@@ -1417,7 +1573,7 @@ def transcript_to_atif(
     }
     if reasons:
         conversion["reasons"] = sorted(reasons)
-    return AtifTrajectoryV1_7(
+    atif = AtifTrajectoryV1_7(
         schema_version=ATIF_SCHEMA_VERSION,
         session_id=session_id,
         trajectory_id=session_id,
@@ -1432,6 +1588,8 @@ def transcript_to_atif(
             }
         },
     )
+    _store_images(atif, images)
+    return atif
 
 
 def encode_atif_trajectory(trajectory: AtifTrajectoryV1_7) -> bytes:

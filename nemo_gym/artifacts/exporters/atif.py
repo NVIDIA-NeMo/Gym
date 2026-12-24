@@ -37,4 +37,5 @@ class AtifExporter(Exporter):
             output_dirpath=str(result.output_dirpath),
             trajectory_count=result.trajectory_count,
             manifest_fpath=str(result.manifest_fpath),
+            image_count=result.image_count,
         )
