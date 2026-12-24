@@ -34,7 +34,12 @@ from nemo_gym.data.tasks.harbor.prepare import (
     resolve_sandbox_config,
     write_run_configs,
 )
-from nemo_gym.data.tasks.harbor.prepare_settings import config_source, pairing_override, preparation_settings
+from nemo_gym.data.tasks.harbor.prepare_settings import (
+    config_source,
+    pairing_override,
+    preparation_settings,
+    require_sandbox_provider,
+)
 from nemo_gym.data.tasks.harbor.registry import ImageConfigError
 from nemo_gym.environment.assets import asset_config_path
 from nemo_gym.environment.benchmark_preparation import read_jsonl_rows
@@ -111,7 +116,9 @@ def prepare_harbor_run(
     anything is prepared. `overrides` and `sandbox` play the roles of the command-line overrides and `--sandbox NAME`
     of `gym eval run`: the `builds:`, sandbox and Compose overlay settings preparation reads come from the `--sandbox`
     provider file, the benchmark's config, `env.yaml` and `overrides`, the last winning as a command-line override
-    does. `overrides` cannot set `config_paths` or `harbor_target` (`checked_harbor_overrides`).
+    does. Task containers have no default sandbox provider, so either `sandbox` or a top-level `sandbox:` block in
+    those sources must configure one; a missing or malformed sandbox configuration is refused as a `ConfigError` before
+    anything is prepared. `overrides` cannot set `config_paths` or `harbor_target` (`checked_harbor_overrides`).
 
     A task that preparation leaves out is not planned and is listed in `HarborRun.skipped`, as
     `gym eval run --skip-unloadable` leaves it out. A selected id that is not a task of the target, or that
@@ -123,15 +130,30 @@ def prepare_harbor_run(
     if task_ids is not None and not task_ids:
         raise ConfigError("task_ids is empty: pass None to plan every task, or at least one task id")
     checked_harbor_overrides(benchmark, overrides)
-    work_dir.mkdir(parents=True, exist_ok=True)
-    plan_dir = Path(tempfile.mkdtemp(prefix="harbor-plan-", dir=work_dir))
-    agent = benchmark.agent
-    only = None if task_ids is None else [glob.escape(task_id) for task_id in task_ids]
+    if sandbox is not None and (not isinstance(sandbox, str) or not sandbox.strip()):
+        raise ConfigError(
+            f"Harbor target {benchmark.target!r}: `sandbox` must name a sandbox provider "
+            "(for example `sandbox='docker'` or `sandbox='opensandbox'`)"
+        )
     try:
         files = [resolve_sandbox_config(sandbox)] if sandbox is not None else []
         source = config_source(
             merged_config({**overrides, CONFIG_PATHS_KEY_NAME: [str(benchmark.config_path)]}, files)
         )
+        provider = require_sandbox_provider(
+            source,
+            hint=(
+                "pass `sandbox` (for example `sandbox='docker'` or `sandbox='opensandbox'`) "
+                "or define a `sandbox:` block in the benchmark config, env.yaml or overrides"
+            ),
+        )
+    except ValueError as error:
+        raise ConfigError(f"Harbor target {benchmark.target!r}: {error}") from error
+    work_dir.mkdir(parents=True, exist_ok=True)
+    plan_dir = Path(tempfile.mkdtemp(prefix="harbor-plan-", dir=work_dir))
+    agent = benchmark.agent
+    only = None if task_ids is None else [glob.escape(task_id) for task_id in task_ids]
+    try:
         prepared = prepare_target(
             benchmark.target,
             only=only,
@@ -148,7 +170,7 @@ def prepare_harbor_run(
     run = HarborRun(
         target=benchmark.target,
         agent=agent.instance_name,
-        sandbox=sandbox,
+        sandbox=sandbox if sandbox is not None else provider,
         dataset_digest=prepared.dataset_digest,
         dataset_toml_digest=prepared.dataset_toml_digest,
         images=prepared.images,
