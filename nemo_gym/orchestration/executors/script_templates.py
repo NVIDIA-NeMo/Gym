@@ -316,22 +316,24 @@ _DECLARED_EXTRAS_FILTER = (
 )
 
 
-# A uv older than the checkout's `required-version` (a `>=X` lower bound in its pyproject.toml) is refused by `uv venv`
-# and `uv sync`, with an error that never reaches the reader's report. The requirement is only known after the
-# checkout, so a private copy of the caller's uv is checked then: one that is too old is replaced by a fresh private
-# install (the one used when no uv runs at all), and the read fails with both versions named only when that install
-# cannot meet the requirement either. Run inside the checkout, with the private uv first on PATH.
+# A uv older than the checkout's `required-version` (a `>=X` / `==X` lower bound in its pyproject.toml) is refused by
+# `uv venv` and `uv sync`, with an error that never reaches the reader's report or loses the version mismatch behind a
+# cryptic sync error. The requirement is only known after the checkout, so the resolved uv is verified then: one that
+# is missing or too old is replaced by a fresh unmanaged install into `$GYM_SRC/uv-bin`, and setup fails with both
+# versions named only when that install cannot meet the requirement either. Run inside the checkout, with
+# `$GYM_SRC/uv-bin` first on PATH.
 _UV_VERSION_CHECK = (
     "_gym_uv_old() { "
-    "_gym_uv_req=\"$(sed -n 's/^required-version *= *\"\\(>=\\)\\{0,1\\} *\\([0-9][0-9.]*\\).*/\\2/p' "
+    "_gym_uv_req=\"$(sed -n 's/^required-version *= *\"[>=]* *\\([0-9][0-9.]*\\).*/\\1/p' "
     'pyproject.toml 2>/dev/null | head -n 1 || true)"; '
-    "_gym_uv_have=\"$(uv --version | awk '{print $2}')\"; "
+    "_gym_uv_have=\"$(uv --version 2>/dev/null | awk '{print $2}')\"; "
     '[ -n "$_gym_uv_req" ] && '
-    '[ "$(printf \'%s\\n%s\\n\' "$_gym_uv_req" "$_gym_uv_have" | sort -V | head -n 1)" != "$_gym_uv_req" ]; }; '
+    '{ [ -z "$_gym_uv_have" ] || '
+    '[ "$(printf \'%s\\n%s\\n\' "$_gym_uv_req" "$_gym_uv_have" | sort -V | head -n 1)" != "$_gym_uv_req" ]; }; }; '
     "if _gym_uv_old; then "
     'curl -LsSf https://astral.sh/uv/0.13.8/install.sh | env UV_UNMANAGED_INSTALL="$GYM_SRC/uv-bin" sh || true; hash -r; '
     "if _gym_uv_old; then "
-    'echo "gym: uv $_gym_uv_have is older than the $_gym_uv_req this Gym checkout requires '
+    'echo "gym: uv ${_gym_uv_have:-missing} is older than the $_gym_uv_req this Gym checkout requires '
     "(required-version in pyproject.toml); update it with 'uv self update'\" >&2; exit 1; fi; fi"
 )
 
@@ -367,10 +369,15 @@ def render_driver_entrypoint(
     the install exits with a failure status (1 to 128; a signal is not an install failure), for the guard of the
     next segment. It replaces the EXIT trap, so it cannot be combined with `cleanup`.
 
-    `private_uv` gives the install its own uv binary inside its temporary directory (a copy of a working `uv`, else
-    a fresh install there), keeps uv's cache on the host's local disk in this user's own directory only, and gives
-    the install its own managed Pythons. Concurrent installs on other hosts replace the shared `~/.local/bin/uv` and
-    cache entries on a network home, and a uv running from those files then dies with SIGBUS.
+    When `repo` and `ref` are set, the entrypoint always installs/resolves `uv` into a run-owned directory
+    (`$GYM_SRC/uv-bin`) via `UV_UNMANAGED_INSTALL` rather than prepending `$HOME/.local/bin` to `PATH` (Pyxis may
+    reset `HOME`, and a shared `$HOME/.local/bin` may hold an older `uv`), and verifies `uv --version` against the
+    checkout's `required-version` in `pyproject.toml`.
+
+    `private_uv` additionally prefers a private copy of an existing working `uv` before curling, keeps uv's cache on
+    the host's local disk in this user's own directory only, and gives the install its own managed Pythons. Concurrent
+    installs on other hosts replace the shared `~/.local/bin/uv` and cache entries on a network home, and a uv running
+    from those files then dies with SIGBUS.
 
     `cleanup` removes the temporary checkout (`$GYM_SRC`) through an EXIT trap when the step exits.
 
@@ -399,7 +406,9 @@ def render_driver_entrypoint(
                 'GYM_SRC="$(mktemp -d /tmp/gym-install-XXXXXX)"',
                 *(["trap " + shlex.quote('rm -rf -- "$GYM_SRC"') + " EXIT"] if cleanup else []),
                 'mkdir -p "$GYM_SRC/uv-bin"',
-                'export PATH="$HOME/.local/bin:$PATH"',
+                # Append, never prepend, $HOME/.local/bin so a newer uv already on PATH is not shadowed by an older
+                # shared binary in ~/.local/bin while still finding ~/.local/bin/uv when PATH has none.
+                'export PATH="$PATH:$HOME/.local/bin"',
                 # Run a private copy, never the shared binary another host's installer may replace; a copy that
                 # does not run is replaced by a private install. That install is unmanaged: it writes no user-level
                 # receipt pointing at a directory this read deletes, and leaves PATH files alone.
@@ -424,12 +433,19 @@ def render_driver_entrypoint(
             ]
         else:
             uv_setup = [
-                "curl -LsSf https://astral.sh/uv/0.13.8/install.sh | sh",
-                # Not `source "$HOME/.local/bin/env"`: the installer skips writing that file when
-                # the directory is already on PATH, and the file only does this export anyway.
-                'export PATH="$HOME/.local/bin:$PATH"',
                 'GYM_SRC="$(mktemp -d /tmp/gym-install-XXXXXX)"',
                 *(["trap " + shlex.quote('rm -rf -- "$GYM_SRC"') + " EXIT"] if cleanup else []),
+                'mkdir -p "$GYM_SRC/uv-bin"',
+                # Install uv into a run-owned directory rather than $HOME/.local/bin: Pyxis may reset HOME
+                # (--no-container-mount-home), a shared $HOME/.local/bin may hold an older uv, and
+                # UV_UNMANAGED_INSTALL avoids writing user-level PATH/receipt files. If the installer cannot reach
+                # astral.sh, fall back to a uv already on PATH (verified against pyproject.toml below).
+                "_gym_uv_install_rc=0",
+                'curl -LsSf https://astral.sh/uv/0.13.8/install.sh | env UV_UNMANAGED_INSTALL="$GYM_SRC/uv-bin" sh '
+                "|| _gym_uv_install_rc=$?",
+                'if [ "$_gym_uv_install_rc" -ne 0 ] && ! command -v uv >/dev/null 2>&1; then '
+                'exit "$_gym_uv_install_rc"; fi',
+                'export PATH="$GYM_SRC/uv-bin:$PATH"',
             ]
         preamble += [
             *record_failure,
@@ -440,7 +456,7 @@ def render_driver_entrypoint(
             # venv` instead reads requires-python from pyproject.toml and auto-downloads a
             # satisfying interpreter if the container's own Python doesn't qualify. Also never
             # EXTERNALLY-MANAGED (PEP 668), so no --break-system-packages override needed either.
-            *([_UV_VERSION_CHECK] if private_uv else []),
+            _UV_VERSION_CHECK,
             "uv venv --seed .venv",
             "source .venv/bin/activate",
             f'_gym_declared_extras() {{ python -c {shlex.quote(_DECLARED_EXTRAS_FILTER)} "$@"; }}',
