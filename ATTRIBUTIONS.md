@@ -11,6 +11,14 @@ All third-party software is used without modification unless otherwise noted
 
 ---
 
+## regllm scoring core
+
+`resources_servers/regllm/scoring_core.py` is generated from `regllm/graders.py`, `regllm/text.py`
+and `regllm/export/scoring_source.py` in [esploro-group/regllm](https://github.com/esploro-group/regllm),
+revision `56c3dc409bb7335e631fda7283c9df7ce671c518`, originally under MIT. Its copyright holder,
+Esploro Group, contributes it to NeMo Gym under Apache-2.0; the file keeps Esploro Group's
+copyright line.
+
 ## 3DCodeBench single-turn prompt and response extraction
 
 `benchmarks/three_d_codebench/publisher_inputs.py` adapts the image instruction and
