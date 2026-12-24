@@ -24,6 +24,7 @@ from urllib.parse import urlsplit
 import requests
 from aiohttp import (
     ClientResponse,
+    ClientResponseError,
     RequestInfo,
 )
 from aiohttp.client import _RequestOptions
@@ -309,23 +310,34 @@ class ServerClient(BaseModel):
             # A server of the run may answer its orchestration routes only for callers that send the run's token.
             kwargs["headers"] = {**(kwargs.get("headers") or {}), RUN_TOKEN_HEADER: token}
 
-        response = await request(
-            method=method,
-            url=f"{base_url}{url_path}",
-            _internal=True,
-            _server_name=server_name,
-            _control=_control,
-            # A /run starts an episode attempt, so with checkpointing it is never sent twice.
-            # A dropped connection usually means the server's worker died mid-episode.
-            # Sending it again would run the attempt a second time,
-            # and the first run's sessions on other servers would never be released: the second run replies,
-            # so the controller never retires the attempt.
-            _resend_after_disconnect=_resend_after_disconnect
-            and not (self.checkpoint_enabled() and url_path == "/run"),
-            # Collection reads the whole /run reply, so a reply cut off mid-body counts as a failed attempt.
-            _read_body=url_path == "/run",
-            **kwargs,
-        )
+        try:
+            response = await request(
+                method=method,
+                url=f"{base_url}{url_path}",
+                _internal=True,
+                _server_name=server_name,
+                _control=_control,
+                # A /run starts an episode attempt, so with checkpointing it is never sent twice.
+                # A dropped connection usually means the server's worker died mid-episode.
+                # Sending it again would run the attempt a second time,
+                # and the first run's sessions on other servers would never be released: the second run replies,
+                # so the controller never retires the attempt.
+                _resend_after_disconnect=_resend_after_disconnect
+                and not (self.checkpoint_enabled() and url_path == "/run"),
+                # Collection reads the whole /run reply, so a reply cut off mid-body counts as a failed attempt.
+                _read_body=url_path == "/run",
+                **kwargs,
+            )
+        except ClientResponseError as error:
+            if token is not None:
+                info = error.request_info
+                headers = CIMultiDict(info.headers)
+                headers.popall(RUN_TOKEN_HEADER, None)
+                error.request_info = RequestInfo(info.url, info.method, CIMultiDictProxy(headers), info.real_url)
+                for kept in error.history:
+                    _forget_run_token(kept)
+                error.args = (error.request_info, error.history)
+            raise
         if token is not None and isinstance(response, ClientResponse):
             _forget_run_token(response)
         return response
