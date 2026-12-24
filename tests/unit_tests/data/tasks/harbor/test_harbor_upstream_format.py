@@ -104,10 +104,6 @@ UNMIRRORED_MODELS = {
 # and the failure is strict: once the mirror follows the field its case passes, which fails the run until the entry
 # is removed. The difference is pinned as well, so that a further change to the field in Harbor is not hidden.
 KNOWN_GAPS = {
-    "EnvironmentConfig.cpus in HarborEnvironment": (
-        ["Harbor accepts integer, number, the mirror integer"],
-        "Harbor accepts fractional `cpus` (since 0.25.0); the mirror reads an integer and refuses the task",
-    ),
     "MCPServerConfig.headers in HarborMCPServer": (
         ["not in the mirror"],
         "Harbor forwards `[[environment.mcp_servers]].headers` to the agent (since 0.25.0); the mirror ignores the "
@@ -117,15 +113,7 @@ KNOWN_GAPS = {
 # Definitions `harbor_compat.py` copies that Harbor has changed since the copy was taken, if any: for each, the hash
 # of the copy, the hash of Harbor's definition, and how the two differ. Both hashes are pinned, so an expected
 # failure covers that pair alone: a further change to the copy or to Harbor's definition fails the run.
-KNOWN_VENDORED_GAPS = {
-    "environment_content_hash": (
-        "704db8de3d4b4ddcd97af8076c02909069048d3ab7fe549c236ab7bf03c812cb",
-        "f28c006cf999cc63b339e76da48e7f9c0bab4d6f785477dafc01127984bc0d81",
-        "Harbor hashes files in chunks and widens the length prefix when a file is 4 GiB or larger (since 0.24.0); "
-        "the copy is Harbor 0.22.0's, which reads each file whole and raises OverflowError on such a file. Both "
-        "give the same hash for smaller files",
-    ),
-}
+KNOWN_VENDORED_GAPS: dict[str, tuple[str, str, str]] = {}
 # Harbor fields the mirror has no field for (a known gap, a refused table, or a legacy spelling it renames), with
 # what Harbor says about each. The mirror cannot be compared with them, so a change to one in Harbor shows here.
 UPSTREAM_ONLY_FIELDS = {
@@ -361,9 +349,18 @@ def test_mirror_model_has_harbors_model_level_rules(harbor_name, mirror):
     assert rules[0] == rules[1]
 
 
-@pytest.mark.xfail(strict=True, reason=KNOWN_GAPS["EnvironmentConfig.cpus in HarborEnvironment"][1])
-def test_fractional_cpus_load():
-    assert HarborTaskConfig.model_validate({"environment": {"cpus": 0.5}}).environment.cpus == 0.5
+def test_cpus_load_as_a_whole_number_or_a_fraction():
+    half = HarborTaskConfig.model_validate({"environment": {"cpus": 0.5}}).environment.cpus
+    two = HarborTaskConfig.model_validate({"environment": {"cpus": 2}}).environment.cpus
+    assert (half, type(half), two, type(two)) == (0.5, float, 2, int)
+    # Harbor's `normalize_cpus`, which the schema does not carry: a whole number written as `2.0` is the integer,
+    # so the limit is written out as "2" wherever Harbor writes "2".
+    written_as_float = HarborTaskConfig.model_validate({"environment": {"cpus": 2.0}}).environment.cpus
+    assert (written_as_float, type(written_as_float)) == (2, int)
+    # Not a number, and not a finite one: refused, as Harbor refuses them.
+    for refused in ("many", float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="cpus"):
+            HarborTaskConfig.model_validate({"environment": {"cpus": refused}})
 
 
 @pytest.mark.xfail(strict=True, reason=KNOWN_GAPS["MCPServerConfig.headers in HarborMCPServer"][1])
