@@ -425,6 +425,7 @@ async def test_the_pass_settles_saved_answers_in_place_once_and_counts_what_it_s
     async def judge_saved_answers(self, config):
         passes.append(config)
         _settle(output, failures[0], 1.0)  # the first judge answers; the second stays down
+        self._scored = 1
 
     monkeypatch.setattr(rollout_reverification.RolloutReverificationHelper, "run_from_config", judge_saved_answers)
     run_config = {
@@ -1153,3 +1154,34 @@ async def test_a_rejudgment_forwards_referenced_images_and_its_settled_row_resto
     # Settled once: a later pass has nothing left to judge.
     assert await rejudge_saved_judge_failures(run_config, output) == 0
     assert len(seen) == 1
+
+
+async def test_automatic_recovery_rejects_staged_failures_before_admission(tmp_path: Path) -> None:
+    output, _ = _run(tmp_path, judge_failures=1, failure_fields={"stage_index": 2})
+    before = manifest_path_for(output).read_bytes()
+    with pytest.raises(ConfigError, match="does not support multi-stage"):
+        await rejudge_saved_judge_failures({}, output)
+    assert manifest_path_for(output).read_bytes() == before
+    assert not (tmp_path / "reverification").exists()
+
+
+def test_indexed_close_rechecks_predecessor_bytes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from nemo_gym.rollouts.rollout_records import failures_path_for
+
+    output, failures = _run(tmp_path, judge_failures=1)
+    original_close = RolloutStore.close_rejudgment
+
+    def change_before_close(store, identity, operation_id):
+        sidecar = failures_path_for(output)
+        contents = sidecar.read_bytes()
+        assert b"resp_saved" in contents
+        sidecar.write_bytes(contents.replace(b"resp_saved", b"resp_other"))
+        original_close(store, identity, operation_id)
+
+    monkeypatch.setattr(RolloutStore, "close_rejudgment", change_before_close)
+    with pytest.raises(ConfigError, match="no saved outcome matches"):
+        _settle(output, failures[0], 1.0)
+    assert (
+        logical_rollout_id(failures[0])
+        in RunManifest.model_validate_json(manifest_path_for(output).read_bytes()).pending_rejudge
+    )

@@ -816,3 +816,64 @@ def test_a_saved_patch_of_a_verifier_that_reads_the_agent_session_is_not_reverif
         materialized=inventory(2), results=[scored(0), row | {"_ng_task_index": 1}], failures=[], budget=OK_BUDGET
     )
     assert d.identities[IdentityState.MASKED] == [(1, 0)]
+
+
+async def test_automatic_recovery_only_writes_retries(
+    tmp_path: Path, verifier, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nemo_gym.rollouts import rollout_records
+
+    # A legitimate zero is a success. Only the answer that lost its grade may be sent back.
+    output = _run(tmp_path, [verify_transport_masked(), ungraded(1, judge_response="A") | {"reward": 0.0}])
+    original = output.read_bytes()
+    reads = []
+    read = rollout_records.RolloutRecord.read
+
+    def track_read(record):
+        row = read(record)
+        if record.path == output:
+            reads.append(row["_ng_task_index"])
+        return row
+
+    monkeypatch.setattr(rollout_records.RolloutRecord, "read", track_read)
+    scans = []
+    indexed = rollout_records._indexed_records
+
+    def track(path, **kwargs):
+        if path == output:
+            scans.append(path)
+        yield from indexed(path, **kwargs)
+
+    monkeypatch.setattr(rollout_records, "_indexed_records", track)
+    assert await rejudge_saved_judge_failures({}, output) == 1
+    assert verifier["posted"] == [("rs", "/verify")]
+    (retry_path,) = tmp_path.glob("reverification/auto-*/rollouts.jsonl")
+    assert [orjson.loads(line)["_ng_task_index"] for line in retry_path.read_bytes().splitlines()] == [0]
+    assert output.read_bytes().startswith(original)
+    # Once for selection, once to validate the source again before settlement.
+    assert len(scans) == 2
+    scans.clear()
+    assert await rejudge_saved_judge_failures({}, output) == 0
+    assert len(scans) == 1
+    assert set(reads) == {0}
+    assert list(tmp_path.glob("reverification/auto-*")) == [retry_path.parent]
+    rows, store = _selected(output)
+    assert sorted(row["reward"] for row in rows.values()) == [0.0, 1.0]
+    assert not store.manifest.pending_rejudge
+
+
+async def test_automatic_recovery_exports_the_complete_run(
+    tmp_path: Path, verifier, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nemo_gym.eval import rollout_reverification
+
+    output = _run(tmp_path, [verify_transport_masked(), ungraded(1, judge_response="A") | {"reward": 0.0}])
+    exported = []
+    metrics = []
+    monkeypatch.setattr(rollout_reverification, "get_exporters", lambda: [object()])
+    monkeypatch.setattr(rollout_reverification, "export_rollouts", exported.extend)
+    monkeypatch.setattr(rollout_reverification, "export_metrics", metrics.append)
+    assert await rejudge_saved_judge_failures({"upload_rollouts": True}, output) == 1
+    assert verifier["posted"] == [("rs", "/verify")]
+    assert [(row["_ng_task_index"], row["reward"]) for row in exported] == [(0, 1.0), (1, 0.0)]
+    assert metrics[-1]["coverage/scored"] == 2

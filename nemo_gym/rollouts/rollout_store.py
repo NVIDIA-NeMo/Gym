@@ -187,6 +187,7 @@ class RolloutStore:
         self._files = None
         self._results_file = self._failures_file = None
         self._allocated: set[tuple[str, int]] = set()
+        self._rejudge_predecessors: dict[str, RolloutRecord] = {}
         self.outcomes_recorded: int = 0
         self.progress_outcomes_recorded: int = 0
         # Whether start_or_resume prepared a new run rather than resuming saved outcomes.
@@ -349,6 +350,7 @@ class RolloutStore:
         import_legacy: bool = True,
         retry_terminal_timeouts: bool = False,
         skip_keys: frozenset[str] = frozenset(),
+        observe_record: Callable[[RolloutRecord, dict], None] | None = None,
     ) -> "RolloutStore | None":
         """Read selected outcomes without modifying files or acquiring a writer lock.
 
@@ -382,7 +384,12 @@ class RolloutStore:
         else:
             return None
         state = RolloutRecords.load(
-            output, manifest, import_legacy=manifest.legacy_import, outcome_limits=outcome_limits, skip_keys=skip_keys
+            output,
+            manifest,
+            import_legacy=manifest.legacy_import,
+            outcome_limits=outcome_limits,
+            skip_keys=skip_keys,
+            observe_record=observe_record,
         )
         if not path.exists():
             state.retry_terminal_timeouts = retry_terminal_timeouts
@@ -440,12 +447,20 @@ class RolloutStore:
         if pending is None or pending.operation_id != operation_id:
             raise ConfigError(f"Rollout {identity!r} has no admitted re-judgment {operation_id!r}.")
         outcome = latest.record.read() if latest is not None else {}
-        if not rejudgment_admission_closed_by(pending, outcome, identity, failures_path_for(self.output), self.output):
+        if not rejudgment_admission_closed_by(
+            pending,
+            outcome,
+            identity,
+            failures_path_for(self.output),
+            self.output,
+            predecessor=self._rejudge_predecessors.get(operation_id),
+        ):
             raise ConfigError(
                 f"Rollout {identity!r}: no saved outcome matches admitted re-judgment {operation_id!r} "
                 "(operation, predecessor id or hash, identity, attempt or admission time differ)."
             )
         self._write_pending({k: v for k, v in self.manifest.pending_rejudge.items() if k != identity})
+        self._rejudge_predecessors.pop(operation_id, None)
         self._state.unresolved_dispatches.discard(identity)
 
     def withdraw_rejudgment(self, identity: str, operation_id: str, *, unsaved_judge_failure: bool = False) -> None:
@@ -569,7 +584,9 @@ class RolloutStore:
         settled = self.check_rejudgment(failure, result)
         if settled is None:
             return False
+        predecessor = self._state.payloads[self._state._key(failure)].record
         self.record_outcome(settled, sync=True)
+        self._rejudge_predecessors[result[REJUDGE_OPERATION_ID_KEY]] = predecessor
         return True
 
     def __enter__(self) -> "RolloutStore":
