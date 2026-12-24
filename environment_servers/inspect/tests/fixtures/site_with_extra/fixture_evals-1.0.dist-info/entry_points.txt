@@ -1,0 +1,2 @@
+[inspect_ai]
+fixture_evals = fixture_evals._registry
