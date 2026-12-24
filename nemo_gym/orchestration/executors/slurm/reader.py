@@ -807,6 +807,8 @@ def _remote_managed_evidence(
             "rerun_masked_applied",
             # The admitted re-judgments without a saved outcome the Store found (a pass killed after admitting).
             "unresolved_rejudgments",
+            # The Store's coverage as the reader selected it; an older reader leaves it unset.
+            "store_coverage",
         }
         # A pinned reader older than a host-collected field drops it on its own model (the reader's projection then
         # lacks the key); the host collection owns such fields, and these named ones, either way.

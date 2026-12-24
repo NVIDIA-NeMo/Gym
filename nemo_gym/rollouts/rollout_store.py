@@ -349,12 +349,14 @@ class RolloutStore:
         import_legacy: bool = True,
         retry_terminal_timeouts: bool = False,
         skip_keys: frozenset[str] = frozenset(),
+        digest_sources: bool = False,
     ) -> "RolloutStore | None":
         """Read selected outcomes without modifying files or acquiring a writer lock.
 
         Managed runs use their saved timeout policy. ``retry_terminal_timeouts``
         applies only to legacy artifacts without a manifest. ``skip_keys`` (see ``RolloutRecords.load``) is for a
-        selection that reads no trajectory: its records read back without those values.
+        selection that reads no trajectory: its records read back without those values. ``digest_sources`` records
+        in ``source_digests`` the SHA-256 of the bytes read from each outcome file.
         """
         output = resolve_rollout_path(output, read_only=True)
         path = manifest_path_for(output)
@@ -382,7 +384,12 @@ class RolloutStore:
         else:
             return None
         state = RolloutRecords.load(
-            output, manifest, import_legacy=manifest.legacy_import, outcome_limits=outcome_limits, skip_keys=skip_keys
+            output,
+            manifest,
+            import_legacy=manifest.legacy_import,
+            outcome_limits=outcome_limits,
+            skip_keys=skip_keys,
+            digest_sources=digest_sources,
         )
         if not path.exists():
             state.retry_terminal_timeouts = retry_terminal_timeouts
@@ -825,6 +832,11 @@ class RolloutStore:
 
     def coverage(self) -> dict:
         return self._state.coverage()
+
+    @property
+    def source_digests(self) -> dict[Path, str]:
+        """The SHA-256 of the bytes read from each outcome file, by path, when read with ``digest_sources``."""
+        return self._state.source_digests
 
     @property
     def attempt_extension(self) -> int:
