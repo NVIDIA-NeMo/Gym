@@ -20,12 +20,17 @@ class ReplayError(ValueError):
 
 @dataclass(frozen=True)
 class RecordedCommand:
-    """One completed shell call of the prefix, with the directory and deadline it ran under."""
+    """One completed shell call of the prefix, with the directory and deadline it ran under.
+
+    ``workspace_before`` is set when an edit or write call, which replay does not rerun, changed files after the
+    previous replayed command: the last per-call workspace diff recorded before this command, the files it ran on.
+    """
 
     command: str
     workdir: str
     output: str
     timeout_s: float
+    workspace_before: str | None = None
 
 
 def tool_parts(export: Mapping[str, Any]) -> Iterator[tuple[str, Mapping[str, Any]]]:
@@ -36,14 +41,30 @@ def tool_parts(export: Mapping[str, Any]) -> Iterator[tuple[str, Mapping[str, An
                 yield part.get("tool", ""), part["state"]
 
 
-def recorded_commands(export: Mapping[str, Any], *, default_workdir: str) -> list[RecordedCommand]:
-    """The prefix's completed shell commands, in order, with the directory they ran in and their recorded output."""
+def recorded_commands(
+    export: Mapping[str, Any], *, default_workdir: str, with_workspace: bool = False
+) -> list[RecordedCommand]:
+    """The prefix's completed shell commands, in order, with the directory they ran in and their recorded output.
+
+    With ``with_workspace``, a command also carries the files it ran on when an edit or write changed them after the
+    previous replayed command (``RecordedCommand.workspace_before``). Raises ``ReplayError`` when those files are
+    unknown: the last such call before the command recorded no workspace diff.
+    """
     out = []
+    last: str | None = None  # the per-call workspace diff of the last completed file-changing call
+    edited = False  # an edit or write changed files after the previous replayed command
     for tool, state in tool_parts(export):
-        if tool != "bash" or state.get("status") != "completed":
+        if tool not in FILE_TOOLS or state.get("status") != "completed":
+            continue
+        stamp = (state.get("metadata") or {}).get(PROFILE_METADATA_KEY)
+        diff = stamp.get("workspace_diff") if isinstance(stamp, Mapping) else None
+        diff = diff if isinstance(diff, str) else None
+        if tool != "bash":
+            edited, last = True, diff
             continue
         args = state.get("input") or {}
         command = args.get("command")
+        before, last = last, diff
         if not isinstance(command, str) or not command.strip():
             continue
         # OpenCode 1.17.11's bash tool uses milliseconds and a 120s default.
@@ -58,14 +79,18 @@ def recorded_commands(export: Mapping[str, Any], *, default_workdir: str) -> lis
             raise ReplayError("the replayed bash command has an invalid timeout") from error
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ReplayError("the replayed bash command has an invalid timeout")
+        if with_workspace and edited and before is None:
+            raise ReplayError("an edit or write before a replayed command recorded no workspace diff")
         out.append(
             RecordedCommand(
                 command=command,
                 workdir=args.get("workdir") or default_workdir,
                 output=str(state.get("output") or ""),
                 timeout_s=timeout_s,
+                workspace_before=before if with_workspace and edited else None,
             )
         )
+        edited = False
     return out
 
 
