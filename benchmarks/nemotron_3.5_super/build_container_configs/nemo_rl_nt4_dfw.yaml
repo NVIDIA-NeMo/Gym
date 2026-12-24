@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Build NT4 H100 inference dependencies inside NeMo RL's vLLM worker venv.
+# Supply an x86_64 NeMo RL input image and a distinct output path. AGA's
+# aarch64 images cannot be used on cw-dfw-cs-001.
+config_paths:
+  - benchmarks/nemotron_3.5_super/build_container_configs/nemo_rl_nt4_aga.yaml
+
+slurm:
+  account: nemotron_agents_dev
+  partition: interactive
+  qos: normal
+  gpus-per-node: "8"
+  mem: "0"
+  # DFW's local NVMe scratch is cleared between jobs; keep the image on Lustre.
+  container-mounts: /lustre:/lustre,/raid/scratch:/raid/scratch,/raid/scratch:/tmp,${oc.env:PWD}:${oc.env:PWD}
+
+vllm:
+  branch: bxyu/v0.32.0-nt4-h100
+  # Retain nemo_rl_nt4_aga.yaml's NCCL/nccl4py refit pins. The standalone
+  # nemotron_4_nano_dfw.yaml uses different pins and has no trainer communicator.
+
+flashinfer:
+  branch: bxyu/v0.7.0.post1-nt4-h100
+  invalidate_modules:
+    - trtllm_gen_routing
+    - "fused_moe_trtllm_sm100*"
+    - "fused_moe_90*"
+
+# Inherited: vLLM, FlashInfer, router and Mooncake builds, using the RL worker
+# Python. Gym, warmup and run are disabled; RL manages serving and refits.
