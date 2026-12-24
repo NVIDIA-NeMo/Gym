@@ -8,9 +8,9 @@ from copy import deepcopy
 import pytest
 from pydantic import TypeAdapter, ValidationError
 
+from nemo_gym.models import completion_items
 from nemo_gym.models.anthropic_converter import AnthropicConverter
 from nemo_gym.models.token_capture.completion import (
-    completion_items,
     completion_metadata,
     completion_replay_items,
     output_item_fingerprint,

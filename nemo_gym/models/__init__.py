@@ -58,6 +58,7 @@ if TYPE_CHECKING:
         synthesize_responses_sse,
     )
     from nemo_gym.models.streaming import is_keepalive_chunk
+    from nemo_gym.models.token_capture.completion import completion_items
     from nemo_gym.models.token_capture.external_capture import (
         DYNAMO_GYM_EXTRAS_ANNOTATION_PREFIX,
         DYNAMO_SESSION_ID_HEADER,
@@ -97,6 +98,7 @@ _PUBLIC_API = {
     "add_dynamo_gym_extras": "token_capture.external_capture",
     "chat_completion_usage_to_response_usage": "chat_completions_converter",
     "chat_stream_error_status": "chat_streaming",
+    "completion_items": "token_capture.completion",
     "context_overflow_error_fields": "base_responses_api_model",
     "dynamo_capture_refusal_suffix": "token_capture.external_capture",
     "flatten_namespace_tools": "responses_streaming",
