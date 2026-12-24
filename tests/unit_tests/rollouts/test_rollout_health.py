@@ -4843,6 +4843,27 @@ def test_rollouts_are_counted_by_the_failure_kind_in_their_agent_outcome(tmp_pat
     }
 
 
+def test_every_rollout_counted_under_agent_timeout_is_counted_as_timed_out(tmp_path: Path) -> None:
+    """`run.stats.timeouts` reads the agent outcome after the row's own fields, so the two sections agree."""
+    named = {"status": "incomplete", "metadata": _agent_outcome("agent_timeout")}
+    records = [
+        _ended(_record(0, 0, refs=[{"model_call_id": "c0"}]), named),
+        # A row field already identifies this one, so it keeps that evidence.
+        {**_ended(_record(1, 0, refs=[{"model_call_id": "c1"}]), named), "agent_timed_out": True},
+        # A time limit that the agent does not name is counted as timed out only.
+        {**_record(2, 0, refs=[{"model_call_id": "c2"}]), "agent_timed_out": True},
+        _ended(_record(3, 0, refs=[{"model_call_id": "c3"}]), {"metadata": _agent_outcome("agent_limit")}),
+    ]
+    rows = [(record, [_call(model_call_id=f"c{task}")]) for task, record in enumerate(records)]
+
+    stats = run_health_checks(_write_fixture(tmp_path, rows), workers=1).summary["run"]["stats"]
+
+    assert stats["agent_outcomes"]["ended_on_limit"]["agent_timeout"] == 2
+    assert stats["timeouts"]["timed_out"] == 3
+    assert stats["timeouts"]["by_evidence"] == {"typed": 0, "legacy": 2, "agent_outcome": 1}
+    assert stats["timeouts"]["by_limit"] == {"agent_timed_out": 2, "agent_outcome=agent_timeout": 1}
+
+
 def test_a_run_without_agent_outcomes_names_every_limit_kind_as_zero(tmp_path: Path) -> None:
     rows = [(_record(0, 0), [_call()])]
 
@@ -5420,7 +5441,7 @@ def test_opencode_timeout_is_reported_without_changing_grade_or_verdict(
 
     timeouts = result.summary["run"]["stats"]["timeouts"]
     assert timeouts["timed_out"] == timed_out
-    assert timeouts["by_evidence"] == {"typed": 0, "legacy": timed_out}
+    assert timeouts["by_evidence"] == {"typed": 0, "legacy": timed_out, "agent_outcome": 0}
     assert timeouts["by_limit"] == ({"opencode_error_type=timeout": 1} if timed_out else {})
     assert result.summary["run"]["verdicts"] == {"healthy": 1, "unhealthy": 0, "unobserved": 0}
     assert rollout_path.read_bytes() == saved_rollout

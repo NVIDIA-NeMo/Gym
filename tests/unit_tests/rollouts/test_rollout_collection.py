@@ -14078,6 +14078,53 @@ class TestEnvironmentServerRouting:
         line = next(line for line in report.table().splitlines() if "hit wall-clock limit" in line)
         assert "100.0% (1)" in line
 
+    @pytest.mark.parametrize(
+        ("failure_class", "timed_out"),
+        [("provider_unavailable", False), ("judge_failed", True)],
+        ids=["response saved as evidence", "response kept for the judge"],
+    )
+    async def test_the_timing_table_reads_a_failed_reply_as_saved_health_does(
+        self, monkeypatch: pytest.MonkeyPatch, empty_global_config: MagicMock, failure_class: str, timed_out: bool
+    ) -> None:
+        """Only the agent outcome names the time limit, and it counts only where the saved record keeps the response."""
+        from nemo_gym.rollouts.health.timeouts import classify_timeout
+        from nemo_gym.rollouts.rollout_collection import RunTimingReport, _collected_outcome
+
+        metadata = {"ng_agent_outcome": json.dumps({"failure_kind": "agent_timeout"})}
+        reply = {
+            NG_FAILURE_CLASS_KEY: failure_class,
+            "response": {"status": "incomplete", "output": [{"content": "partial"}], "metadata": metadata},
+        }
+        install_fake_server_client(
+            monkeypatch, AsyncMock(return_value=FakeResponse(200, reply)), agent_names=("agent",)
+        )
+        report = RunTimingReport(
+            total=1,
+            start_within_s=1800,
+            start_min_fraction=0.95,
+            all_started_within_s=2700,
+            long_rollout_s=9000,
+            long_rollout_max_fraction=0.10,
+            timed_out_max_fraction=0.05,
+        )
+        row = {
+            AGENT_REF_KEY_NAME: {"name": "agent"},
+            ROLLOUT_ID_KEY_NAME: "timing-test",
+            "_ng_run_id": "timing-test-run",
+            TASK_INDEX_KEY_NAME: 0,
+            ROLLOUT_INDEX_KEY_NAME: 0,
+            "responses_create_params": {"input": []},
+        }
+        (future,) = RolloutCollectionHelper()._run_examples_with_metadata(
+            [row], validate_results=True, route_failures_to_sidecar=True, run_timing=report
+        )
+        completed = await future
+
+        saved = _collected_outcome(completed, completed.result).record
+        assert (classify_timeout(saved) is not None) is timed_out
+        line = next(line for line in report.table().splitlines() if "hit wall-clock limit" in line)
+        assert ("100.0% (1)" if timed_out else "0.0% (0)") in line
+
     def test_taskset_route_requires_a_configured_environment_server(self) -> None:
         row = {
             "task_id": {"taskset": "swe_pro", "task_id": "instance"},

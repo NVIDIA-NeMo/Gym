@@ -89,6 +89,12 @@ def timed_out_row(elapsed: float = 100.0, calls: list | None = None, tools: list
     return row
 
 
+def agent_outcome_row(failure_kind: str, **fields) -> dict:
+    """A rollout whose agent states an outcome and sets no timeout field."""
+    metadata = {"ng_agent_outcome": json.dumps({"failure_kind": failure_kind})}
+    return {"response": {"status": "incomplete", "metadata": metadata}, "reward": 0.0, **fields}
+
+
 def section(*rows: dict) -> dict:
     return summarize_timeouts(read_rollout_timing(row) for row in rows).model_dump()
 
@@ -99,7 +105,7 @@ class TestEvidence:
 
         result = section(row)
 
-        assert result["by_evidence"] == {"typed": 1, "legacy": 0}
+        assert result["by_evidence"] == {"typed": 1, "legacy": 0, "agent_outcome": 0}
         assert result["by_limit"] == {"default_episode_timeout_seconds": 1}
         assert result["by_enforcer"] == {"gym.environment_server": 1}
 
@@ -197,8 +203,72 @@ class TestEvidence:
         result = section(deadline, missing)
 
         assert result["timed_out"] == 1
-        assert result["by_evidence"] == {"typed": 0, "legacy": 1}
+        assert result["by_evidence"] == {"typed": 0, "legacy": 1, "agent_outcome": 0}
         assert result["by_limit"] == {"failure_kind=harbor:verifier_timeout": 1}
+
+    def test_an_agent_outcome_that_names_the_time_limit_counts_as_timed_out(self) -> None:
+        """An agent that states `agent_timeout` and sets no field of its own is still counted."""
+        result = section(agent_outcome_row("agent_timeout"))
+
+        assert result["by_evidence"] == {"typed": 0, "legacy": 0, "agent_outcome": 1}
+        assert result["by_limit"] == {"agent_outcome=agent_timeout": 1}
+        assert result["by_enforcer"] == {}
+
+    @pytest.mark.parametrize(
+        ("field", "evidence", "limit"),
+        [
+            ({"timeouts": [event(limit="agent_timeout_seconds")]}, "typed", "agent_timeout_seconds"),
+            ({"agent_timed_out": True}, "legacy", "agent_timed_out"),
+        ],
+        ids=["typed-event", "legacy-signal"],
+    )
+    def test_a_row_field_wins_over_the_agent_outcome(self, field: dict, evidence: str, limit: str) -> None:
+        """A rollout that a row field already identifies keeps its evidence and its limit."""
+        result = section({**agent_outcome_row("agent_timeout"), **field})
+
+        assert result["timed_out"] == 1
+        assert result["by_evidence"] == {"typed": 0, "legacy": 0, "agent_outcome": 0, evidence: 1}
+        assert result["by_limit"] == {limit: 1}
+
+    @pytest.mark.parametrize(
+        "outcome",
+        [
+            json.dumps({"failure_kind": "agent_limit"}),
+            json.dumps({"failure_kind": "model_output_limit"}),
+            json.dumps({"failure_kind": "model_context_limit"}),
+            json.dumps({"failure_kind": "model_request_error", "status_code": 500}),
+            # Neither a malformed outcome nor one whose fields do not fit its kind names the time limit.
+            "{not json",
+            json.dumps({"failure_kind": "agent_timeout", "status_code": 500}),
+            {"failure_kind": "agent_timeout"},
+        ],
+        ids=["step-limit", "output-limit", "context-limit", "request-error", "not-json", "misfit-fields", "not-text"],
+    )
+    def test_only_an_agent_outcome_that_names_the_time_limit_counts(self, outcome) -> None:
+        row = {"response": {"status": "incomplete", "metadata": {"ng_agent_outcome": outcome}}, "reward": 0.0}
+
+        assert section(row)["timed_out"] == 0
+
+    def test_a_failed_rollout_without_a_response_is_not_read_for_an_agent_outcome(self) -> None:
+        """A failure row keeps the agent's reply only as a partial response, which is not its response."""
+        partial = agent_outcome_row("agent_timeout")["response"]
+        row = {NG_FAILURE_CLASS_KEY: "agent_run_error", "_ng_failure_partial_response": partial}
+
+        result = section(row)
+
+        assert (result["timed_out"], result["failed_without_signal"]) == (0, 1)
+
+    def test_a_judge_failure_that_keeps_the_response_is_read_for_an_agent_outcome(self) -> None:
+        """A judge failure keeps the agent's response to judge it again, so the time limit it states still counts."""
+        row = agent_outcome_row("agent_timeout", **{NG_FAILURE_CLASS_KEY: "judge_failed"})
+
+        result = section(row)
+
+        assert (result["timed_out"], result["by_evidence"]["agent_outcome"], result["failed_without_signal"]) == (
+            1,
+            1,
+            0,
+        )
 
     def test_a_completed_terminus_rollout_is_not_timed_out(self) -> None:
         row = {"response": {"metadata": {"terminus2_outcome": "completed"}}, "reward": 1.0}
@@ -220,6 +290,18 @@ def test_each_legacy_signal_is_still_written_by_its_producer(signal) -> None:
 
 
 class TestTimeSplit:
+    def test_a_rollout_that_only_its_agent_outcome_identifies_is_split_too(self) -> None:
+        row = agent_outcome_row(
+            "agent_timeout", **{ELAPSED_S_KEY: 100.0}, ng_model_call_capture={"calls": [model_call(0, 40)]}
+        )
+        row["ng_trajectory"] = {"tool_calls": [tool_call(40, 60)]}
+
+        result = section(row)
+
+        assert result["elapsed_s"] == {"p50": 100.0, "p95": 100.0}
+        assert result["time_split"]["rollouts_with_captures"] == 1
+        assert (result["time_split"]["policy_model"], result["time_split"]["tool"]) == (0.4, 0.2)
+
     def test_the_recorded_policy_server_is_policy_time_under_any_alias(self) -> None:
         """A policy server configured under another name is still the policy, by the name collection records."""
         row = timed_out_row(
@@ -748,6 +830,7 @@ def test_a_counter_only_an_earlier_attempt_named_is_sent_as_zero(tmp_path: Path)
     assert {key: value for key, value in tracked.items() if key.startswith("health/timeouts/by_")} == {
         "health/timeouts/by_evidence/typed": 0,
         "health/timeouts/by_evidence/legacy": 0,
+        "health/timeouts/by_evidence/agent_outcome": 0,
         "health/timeouts/by_limit/_ng_failure_class=timeout_exceeded": 0,
         "health/timeouts/by_limit/agent_timeout_seconds": 0,
         "health/timeouts/by_enforcer/gym.environment_server": 0,

@@ -3,6 +3,7 @@
 """Run timing summary: start coverage, wall-clock-limit hits and long rollouts."""
 
 import asyncio
+import json
 import signal
 
 import pytest
@@ -83,6 +84,14 @@ def test_a_timeout_the_run_health_summary_counts_counts_here_too():
     r = _report(1)
     r.record_start(r._t0)
     r.record_result({"agent_timed_out": True}, 10)
+    assert "100.0% (1)" in _row(r.table(), "hit wall-clock limit")
+
+
+def test_a_time_limit_that_only_the_agent_outcome_names_counts_here_too():
+    metadata = {"ng_agent_outcome": json.dumps({"failure_kind": "agent_timeout"})}
+    r = _report(1)
+    r.record_start(r._t0)
+    r.record_result({"response": {"status": "incomplete", "metadata": metadata}}, 10)
     assert "100.0% (1)" in _row(r.table(), "hit wall-clock limit")
 
 
