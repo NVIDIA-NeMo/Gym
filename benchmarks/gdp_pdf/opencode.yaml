@@ -15,3 +15,21 @@ gdp_pdf_opencode:
           prepare_script: benchmarks/gdp_pdf/prepare_opencode.py
           num_repeats: 5
           license: MIT
+      # Keep the file tools inside the task, as in benchmarks/officeqa_pro/config.yaml. These rules merge into
+      # the permission map from responses_api_agents/opencode_agent/configs/permissions/default.yaml, which
+      # starts with '*': allow; OpenCode applies the last matching rule.
+      opencode_config:
+        permission:
+          external_directory:
+            '*': deny
+            '/workspace/*': allow
+            '/tmp/*': allow
+            '/tmp/nemo-gym-opencode-sessions/*': deny
+          bash:
+            '*/mnt*': deny
+            'find / *': deny
+            'find /': deny
+            'rg * /': deny
+            'rg * / *': deny
+            'grep -r* /': deny
+            'grep -r* / *': deny

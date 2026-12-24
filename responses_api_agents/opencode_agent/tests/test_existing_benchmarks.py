@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import re
 from pathlib import Path
 
 import pytest
@@ -13,7 +14,9 @@ from responses_api_agents.opencode_agent.runtime import OPENCODE_VERSION
 from responses_api_agents.opencode_sandboxed_agent.app import OpenCodeSandboxedAgentConfig
 
 
-def _resolve_config(path: str, monkeypatch: pytest.MonkeyPatch, *, cli_args: tuple[str, ...] = ()) -> DictConfig:
+def _resolve_config(
+    path: str, monkeypatch: pytest.MonkeyPatch, *, cli_args: tuple[str, ...] = (), overrides: dict | None = None
+) -> DictConfig:
     monkeypatch.chdir(Path(__file__).resolve().parents[3])
     monkeypatch.setattr("sys.argv", ["gym", *cli_args])
     return GlobalConfigDictParser().parse(
@@ -27,6 +30,7 @@ def _resolve_config(path: str, monkeypatch: pytest.MonkeyPatch, *, cli_args: tup
                     "policy_base_url": "http://unused.invalid/v1",
                     "policy_api_key": "unused",
                     "policy_model_name": "test-model",
+                    **(overrides or {}),
                 }
             ),
         )
@@ -201,3 +205,66 @@ def test_the_agentenv_recipe_runs_opencode_sessions_on_agentenv(monkeypatch: pyt
     assert resources.sandbox_checkpoint.parallelism == 64
     environment = get_first_server_config_dict(config, "swebench_verified_opencode_single_agent_turn")
     assert environment.agent_server.name == "swebench_verified_opencode_agent"
+
+
+def _opencode_wildcard_match(text: str, pattern: str) -> bool:
+    # OpenCode's Wildcard.match: * and ? are wildcards (* also matches /), and a trailing " *" is optional.
+    escaped = re.sub(r"[.+^${}()|[\]\\]", lambda m: "\\" + m.group(0), pattern).replace("*", ".*").replace("?", ".")
+    if escaped.endswith(" .*"):
+        escaped = escaped[:-3] + "( .*)?"
+    return re.fullmatch(escaped, text, re.S) is not None
+
+
+def _opencode_permission_action(permission: dict, tool: str, pattern: str) -> str:
+    # OpenCode turns the permission map into rules in key order and applies the last rule that matches.
+    rules = []
+    for key, value in permission.items():
+        if isinstance(value, str):
+            rules.append((key, "*", value))
+        else:
+            rules.extend((key, rule_pattern, action) for rule_pattern, action in value.items())
+    matches = [
+        action
+        for key, rule_pattern, action in rules
+        if _opencode_wildcard_match(tool, key) and _opencode_wildcard_match(pattern, rule_pattern)
+    ]
+    return matches[-1] if matches else "ask"
+
+
+@pytest.mark.parametrize(
+    ("recipe", "agent_name", "extra"),
+    [
+        ("benchmarks/officeqa_pro/config.yaml", "officeqa_pro_opencode_agent", {}),
+        ("benchmarks/gdp_pdf/opencode.yaml", "gdp_pdf_opencode", {"gdp_pdf_sandbox_image": "unused"}),
+    ],
+)
+def test_document_benchmarks_keep_file_tools_in_the_task(
+    recipe: str, agent_name: str, extra: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _resolve_config(recipe, monkeypatch, overrides=extra)
+    settings = get_first_server_config_dict(config, agent_name)
+    permission = OmegaConf.to_container(settings.opencode_config.permission, resolve=True)
+    assert list(permission)[0] == "*" and permission["*"] == "allow"
+
+    def action(tool: str, pattern: str) -> str:
+        return _opencode_permission_action(permission, tool, pattern)
+
+    # The file tools ask for external_directory with "<directory>/*".
+    for directory in ("/workspace/task/docs", "/workspace", "/tmp/scratch"):
+        assert action("external_directory", f"{directory}/*") == "allow", directory
+    for directory in ("/", "/mnt", "/mnt/data", "/etc", "/tmp/nemo-gym-opencode-sessions/x/data"):
+        assert action("external_directory", f"{directory}/*") == "deny", directory
+    for command in ("pdftotext /workspace/docs/a.pdf -", "ls /tmp", "rg -n total /workspace", "find . -name '*.pdf'"):
+        assert action("bash", command) == "allow", command
+    for command in (
+        "ls /mnt",
+        "find / -name '*.csv'",
+        "find /",
+        "rg -l cpi /",
+        "rg -i cpi / --glob x",
+        "grep -rl cpi /",
+    ):
+        assert action("bash", command) == "deny", command
+    # Unrelated tools keep the profile's own rules.
+    assert action("read", "/workspace/task/docs/a.pdf") == "allow"
+    assert action("webfetch", "*") == "deny"
