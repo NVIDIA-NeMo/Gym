@@ -1,16 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Automatic job attribution (team / user / workload / run) for sandbox metadata.
+"""Automatic job attribution (team / user / workload / cluster / run) for sandbox metadata.
 
 Sandbox providers merge these keys into every sandbox's metadata so cluster
-operators can attribute running sandboxes to the team, user, and workload that
-created them (on OpenSandbox, metadata becomes queryable Kubernetes labels on
-the sandbox). Each field resolves from explicit configuration first, then
-``NEMO_GYM_*`` environment variables, then Slurm job environment variables,
-then (for ``user`` only) the OS login name and (for ``workload``) the server
-instance's config path. Fields that cannot be resolved are omitted rather than
-guessed.
+operators can attribute running sandboxes to the team, user, workload, and
+cluster that created them (on OpenSandbox, metadata becomes queryable
+Kubernetes labels on the sandbox). Each field resolves from explicit
+configuration first, then ``NEMO_GYM_*`` environment variables, then Slurm job
+environment variables, then (for ``user`` only) the OS login name and (for
+``workload``) the server instance's config path. ``cluster`` has no
+``NEMO_GYM_*`` variable: it comes from configuration, then the Slurm job's
+cluster name, then a host-level ``CLUSTER_NAME``. Fields that cannot be
+resolved are omitted rather than guessed.
 
 ``run`` identifies one launch of the creating process so a run's sandboxes can
 be listed or garbage-collected exactly, even when the same user runs the same
@@ -32,6 +34,7 @@ LOGGER = logging.getLogger(__name__)
 TEAM_KEY = "team"
 USER_KEY = "user"
 WORKLOAD_KEY = "workload"
+CLUSTER_KEY = "cluster"
 RUN_KEY = "run"
 PROCESS_KEY = "process"
 
@@ -42,6 +45,9 @@ USER_ENV_VARS = ("NEMO_GYM_USER", "SLURM_JOB_USER")
 # here to keep this module dependency-free) and names the server instance,
 # which is the best automatic description of the workload.
 WORKLOAD_ENV_VARS = ("NEMO_GYM_WORKLOAD", "SLURM_JOB_NAME", "NEMO_GYM_CONFIG_PATH")
+# Slurm sets SLURM_CLUSTER_NAME only inside a job step. Some clusters also export CLUSTER_NAME
+# on every host, which covers runs launched from a login node.
+CLUSTER_ENV_VARS = ("SLURM_CLUSTER_NAME", "CLUSTER_NAME")
 RUN_ENV_VARS = ("NEMO_GYM_RUN_ID",)
 
 # Container images default to running as root, so a "root" login attributes the
@@ -86,9 +92,10 @@ def resolve_attribution(
     team: str | None = None,
     user: str | None = None,
     workload: str | None = None,
+    cluster: str | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """Resolve ``team`` / ``user`` / ``workload`` attribution metadata.
+    """Resolve ``team`` / ``user`` / ``workload`` / ``cluster`` attribution metadata.
 
     Args:
         team: Explicit team; falls back to ``NEMO_GYM_TEAM``, then ``SLURM_JOB_ACCOUNT``.
@@ -98,10 +105,13 @@ def resolve_attribution(
         workload: Explicit workload; falls back to ``NEMO_GYM_WORKLOAD``, then
             ``SLURM_JOB_NAME``, then ``NEMO_GYM_CONFIG_PATH`` (the server instance
             name the gym CLI sets on every server process it spawns).
+        cluster: Configured cluster name; falls back to ``SLURM_CLUSTER_NAME`` (the Slurm
+            cluster that runs the job), then ``CLUSTER_NAME`` (a host-level variable some
+            clusters set, including on login nodes).
         environ: Environment mapping override, for testing. Defaults to ``os.environ``.
 
     Returns:
-        A dict with only the resolved keys among ``team``, ``user``, and ``workload``.
+        A dict with only the resolved keys among ``team``, ``user``, ``workload``, and ``cluster``.
         Values are returned raw; providers apply their own metadata sanitization.
     """
     environ = os.environ if environ is None else environ
@@ -115,6 +125,9 @@ def resolve_attribution(
     workload = workload or _first_env(environ, WORKLOAD_ENV_VARS)
     if workload:
         resolved[WORKLOAD_KEY] = str(workload)
+    cluster = cluster or _first_env(environ, CLUSTER_ENV_VARS)
+    if cluster:
+        resolved[CLUSTER_KEY] = str(cluster)
     return resolved
 
 
@@ -181,13 +194,14 @@ class AttributionConfig:
     Providers that propagate sandbox metadata as Kubernetes labels make attribution queryable at the
     cluster level (e.g. ``kubectl get pods -l nemo-gym.nvidia.com/team=my-team``). ``key_prefix``
     namespaces the label keys (Kubernetes prefixed-key convention); set it to ``""`` for bare
-    ``team`` / ``user`` / ``workload`` / ``run`` keys.
+    ``team`` / ``user`` / ``workload`` / ``cluster`` / ``run`` keys.
 
     Unset fields are auto-detected: ``NEMO_GYM_TEAM`` / ``NEMO_GYM_USER`` / ``NEMO_GYM_WORKLOAD``
     environment variables first, then Slurm job env vars (``SLURM_JOB_ACCOUNT`` /
     ``SLURM_JOB_USER`` / ``SLURM_JOB_NAME``), then the OS login name for ``user`` (``root`` is
     ignored) and the gym CLI's ``NEMO_GYM_CONFIG_PATH`` server instance name for ``workload``.
-    Fields that cannot be resolved are omitted. ``run`` scopes sandboxes to one launch of the
+    ``cluster`` names the cluster that creates the sandboxes; it defaults to ``SLURM_CLUSTER_NAME``,
+    then ``CLUSTER_NAME``. Fields that cannot be resolved are omitted. ``run`` scopes sandboxes to one launch of the
     creating process (``NEMO_GYM_RUN_ID``, else generated per process and logged) so a run's
     sandboxes can be listed and cleaned up exactly. Explicit ``SandboxSpec.metadata`` keys
     always take precedence over attribution keys.
@@ -197,6 +211,7 @@ class AttributionConfig:
     team: str | None = None
     user: str | None = None
     workload: str | None = None
+    cluster: str | None = None
     run: str | None = None
     key_prefix: str = DEFAULT_ATTRIBUTION_KEY_PREFIX
 
@@ -217,7 +232,7 @@ class AttributionConfig:
         """The prefixed attribution keys for a new sandbox (empty when disabled); values are raw."""
         if not self.enabled:
             return {}
-        resolved = resolve_attribution(team=self.team, user=self.user, workload=self.workload)
+        resolved = resolve_attribution(team=self.team, user=self.user, workload=self.workload, cluster=self.cluster)
         resolved[RUN_KEY] = resolve_run_id(self.run)
         metadata = {f"{self.key_prefix}{key}": value for key, value in resolved.items()}
         log_attribution_once(metadata)
