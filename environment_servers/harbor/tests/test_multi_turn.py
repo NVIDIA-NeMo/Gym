@@ -23,7 +23,7 @@ from omegaconf import OmegaConf
 from environment_servers.harbor.app import (
     NO_TURN_RESULT_KIND,
     HarborEpisodeRequest,
-    HarborTurnResult,
+    HarborStepResult,
     min_reward_failure,
     roll_up_turns,
 )
@@ -1744,10 +1744,10 @@ def turn(
     masked: bool = False,
     components: dict[str, float] | None = None,
     reward: float | None = None,
-) -> HarborTurnResult:
+) -> HarborStepResult:
     if reward is None:
         reward = (rewards or {}).get("reward", 0.0)
-    return HarborTurnResult(
+    return HarborStepResult(
         name=name,
         reward=reward,
         verifier_rewards=rewards,
@@ -2058,8 +2058,8 @@ def test_the_roll_up_scores_a_later_turn_the_agent_never_ran_0_and_masks_a_first
     (1.0 here) and its `final` would have no reward; the divergence is deliberate (see `roll_up_turns`). A first turn
     that never ran an agent leaves nothing to score: masked with the step's kind (the server raises before this)."""
     kind = "harbor:step_setup_failed"
-    unprepared = HarborTurnResult(name="b", reward=0.0, failure_kind=kind, failure_reason="y")
-    measured = HarborTurnResult(name="a", reward=1.0, verifier_rewards={"reward": 1.0}, response=agent_response())
+    unprepared = HarborStepResult(name="b", reward=0.0, failure_kind=kind, failure_reason="y")
+    measured = HarborStepResult(name="a", reward=1.0, verifier_rewards={"reward": 1.0}, response=agent_response())
     rolled = roll_up_turns([measured, unprepared], "final")
     assert (rolled["reward"], rolled["mask_sample"], rolled["failure_kind"]) == (0.0, False, kind)
     assert rolled["failure_reason"] == "turn 'b': y" and "verifier_rewards" not in rolled
@@ -2068,7 +2068,7 @@ def test_the_roll_up_scores_a_later_turn_the_agent_never_ran_0_and_masks_a_first
     assert (rolled["reward"], rolled["mask_sample"], rolled["failure_kind"]) == (0.5, False, kind)
     assert rolled["verifier_rewards"] == {"reward": 0.5} and rolled["failure_reason"] == "turn 'b': y"
     # Three turns, the third unprepared: two measured over three.
-    second = HarborTurnResult(name="a2", reward=0.5, verifier_rewards={"reward": 0.5}, response=agent_response())
+    second = HarborStepResult(name="a2", reward=0.5, verifier_rewards={"reward": 0.5}, response=agent_response())
     assert roll_up_turns([measured, second, unprepared], "mean")["reward"] == 0.5
     # No agent acted: masked, not a 0 on a turn nobody played.
     for strategy in ("mean", "final"):
@@ -2495,7 +2495,7 @@ def probes(sandbox: FakeSandbox) -> list[str]:
     return [path for path in asked if path != "/logs/agent"]
 
 
-def manifest_of(turn: HarborTurnResult) -> list[dict]:
+def manifest_of(turn: HarborStepResult) -> list[dict]:
     return json.loads((Path(turn.verifier_logs_dir) / "artifacts" / "manifest.json").read_text())
 
 
