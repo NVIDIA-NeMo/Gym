@@ -9,6 +9,7 @@ import math
 import shlex
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
+from typing import Any
 
 from resources_servers.terminal_bench_4.models import VerifierTestCounts
 from resources_servers.terminal_bench_4.task import resolve_env
@@ -35,6 +36,102 @@ class VerifierOutputParseError(ValueError):
 
 class VerifierTimeoutError(TimeoutError):
     pass
+
+
+# Bounds on verifier output copied into the verify response so rollout rows stay compact even when
+# verifier logs are large or the local trial directory is ephemeral.
+MAX_INLINE_TEST_OUTPUT_CHARS = 65_536
+MAX_INLINE_TEST_RESULTS_BYTES = 65_536
+MAX_INLINE_TEST_DETAIL_CHARS = 2_000
+
+
+def _truncate_middle(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    if limit <= 64:
+        return text[:limit]
+    dropped = len(text) - limit
+    marker = f"\n... [truncated {dropped} chars] ...\n"
+    budget = max(0, limit - len(marker))
+    head = budget // 2
+    tail = budget - head
+    return text[:head] + marker + (text[-tail:] if tail else "")
+
+
+def read_test_output(
+    directory: Path,
+    diagnostics: list[dict[str, object]],
+    *,
+    max_chars: int = MAX_INLINE_TEST_OUTPUT_CHARS,
+) -> str | None:
+    """Read bounded verifier stdout/stderr from ``test-stdout.txt`` when non-empty."""
+    path = directory / "test-stdout.txt"
+    if not path.is_file():
+        return None
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        diagnostics.append({"operation": "verifier_test_output", "source": path.name, "error": str(exc)})
+        return None
+    if not text.strip():
+        return None
+    return _truncate_middle(text, max_chars)
+
+
+def parse_test_results(
+    directory: Path,
+    diagnostics: list[dict[str, object]],
+    *,
+    max_bytes: int = MAX_INLINE_TEST_RESULTS_BYTES,
+    max_detail_chars: int = MAX_INLINE_TEST_DETAIL_CHARS,
+) -> list[dict[str, Any]] | None:
+    """Read bounded per-test verdicts from canonical ``ctrf.json`` when present.
+
+    Non-passing tests are kept first if the serialized list would exceed ``max_bytes``.
+    """
+    path = directory / "ctrf.json"
+    if not path.is_file():
+        return None
+    try:
+        report = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        tests = report.get("results", {}).get("tests") if isinstance(report, dict) else None
+    except (OSError, ValueError, AttributeError):
+        return None
+    if not isinstance(tests, list) or not tests:
+        return None
+    normalized: list[dict[str, Any]] = []
+    for entry in tests:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("name")
+        status = entry.get("status")
+        if not isinstance(name, str) or not isinstance(status, str):
+            continue
+        record: dict[str, Any] = {"name": name, "status": status}
+        if status != "passed":
+            for field in ("message", "trace"):
+                val = entry.get(field)
+                if isinstance(val, str) and val.strip():
+                    record[field] = _truncate_middle(val, max_detail_chars)
+        normalized.append(record)
+    if not normalized:
+        return None
+    ordered = [r for r in normalized if r["status"] != "passed"] + [r for r in normalized if r["status"] == "passed"]
+    kept: list[dict[str, Any]] = []
+    used = 2  # []
+    for record in ordered:
+        encoded = len(json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + (
+            1 if kept else 0
+        )
+        if used + encoded > max_bytes:
+            if not kept:
+                # Always keep at least the first failing/reported test with details trimmed if needed.
+                minimal = {"name": record["name"], "status": record["status"]}
+                kept.append(minimal)
+            break
+        kept.append(record)
+        used += encoded
+    return kept
 
 
 def parse_reward(directory):
@@ -265,4 +362,11 @@ async def run_verifier(environment, directory, diagnostics, timeout_sec=None):
             raise
         # A confirmed completed command and independently retrieved reward remain authoritative.
     counts = parse_test_counts(logs, diagnostics)
-    return {"rewards": rewards, **counts.model_dump(exclude_none=True)}
+    summary: dict[str, Any] = {"rewards": rewards, **counts.model_dump(exclude_none=True)}
+    test_output = read_test_output(logs, diagnostics)
+    if test_output is not None:
+        summary["test_output"] = test_output
+    test_results = parse_test_results(logs, diagnostics)
+    if test_results is not None:
+        summary["test_results"] = test_results
+    return summary
