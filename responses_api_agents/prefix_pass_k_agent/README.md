@@ -70,6 +70,21 @@ refused with it.
 | `forward_budget` | none | a fixed number of turns after the handover for every row, replacing the per-row budget (the post-trained arms set one per benchmark) |
 | `replay_through_target` | false | gold check, below |
 
+Terminal-Bench switches (all off by default; `benchmarks/prefix_pass_k/terminal_bench_2_1.yaml` turns them on, and
+[terminal-bench.md](../../benchmarks/prefix_pass_k/terminal-bench.md) says what each reproduces). All are sandbox-only:
+
+| field | default | notes |
+|---|---|---|
+| `prefix_transcript` | `live` | `captured`: show each prefix step's `captured_messages` verbatim while its `commands` still run |
+| `new_session` | false | run every command under `setsid -w`, so background jobs outlive the command that started it |
+| `sandboxed_harness_output` | false | report results as mini_swe_agent_sandboxed_agent did: the sandbox's status text appended, a kill at the timeout reported by that text |
+| `keep_candidate_text` | false | keep the candidate's generated text on its own turns |
+| `submit_without_running` | false | a command naming the submit sentinel submits without running |
+| `grade_wait_bg_s` | none | before grading, wait up to this many seconds until processes started after the session was seeded stop using CPU |
+| `grade_wait_io` | false | with `grade_wait_bg_s`, a process that still reads or writes also counts as busy |
+| `report_agent_sandbox_oom` (base setting) | false | a sandbox the provider reports OOM-killed while a command runs ends the turn as a failed response of kind `provider_oom_killed`, on which the Environment Server's `agent_outcome_policy` acts (by default it verifies), instead of failing the turn for a retry |
+| `track_git` | true | false: read no starting commit, so no harness git command runs in the sandbox (`worktree_patch` stays empty) |
+
 ## Required-commit outcomes
 
 When `commit_worktree` is enabled, a failed required commit never contributes a verifier score. Later Git mutations
@@ -123,8 +138,9 @@ The agent's account of each rollout rides in its verified response as one JSON s
 It carries `forwards`, `unparsed_forwards`, `truncated_forwards` (unparsed forwards cut off at
 `max_tokens`), `context_overflow`, `exec_errors` (command execution failures; replay and generation failures fail the turn,
 while required-commit failures follow `outcome_policy`),
-`submitted`, and `prefix_observations_compared` / `prefix_observations_identical` (replay fidelity against the captured
-observations).
+`submitted`, `prefix_observations_compared` / `prefix_observations_identical` (replay fidelity against the captured
+observations), `prefix_pass_k_id` (the row's task, trial and point, from its prefix file) and, with
+`grade_wait_bg_s`, `bg_wait` (how long the grading wait took and why it ended).
 
 Two fields make a rollout re-gradable without the model:
 
@@ -138,7 +154,8 @@ Two fields make a rollout re-gradable without the model:
 
 See `benchmarks/prefix_pass_k/README.md`: `verified.yaml` (SWE-bench Verified, backticks), `deepswe.yaml`
 (DeepSWE, function calling) and `pro.yaml` (SWE-bench Pro, backticks), their `*_post_trained.yaml` arms, and
-`automationbench.yaml` (AutomationBench, function calling, the resources server's tools).
+`automationbench.yaml` (AutomationBench, function calling, the resources server's tools), and
+`terminal_bench_2_1.yaml` (Terminal-Bench 2.1, function-calling traces read on the fence wire).
 
 ## Tests
 

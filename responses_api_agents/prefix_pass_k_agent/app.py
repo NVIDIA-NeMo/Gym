@@ -43,6 +43,12 @@ environment whose state lives in the resources server rather than in a
 container (AutomationBench): every call, replayed or generated, goes to the
 `direct_http` grant's `POST /<tool name>`, and its text comes back as the tool
 turn.
+
+Terminal-Bench (benchmarks/prefix_pass_k/terminal_bench_2_1.yaml) turns on a set
+of switches that reproduce its reference harness: the captured transcript shown
+verbatim, commands in their own session, the sandbox's status text in the
+observations, and a wait for background work before grading. Every one is off
+by default.
 """
 
 import asyncio
@@ -83,6 +89,7 @@ from nemo_gym.config_types import ModelServerRef, ResourcesServerRef
 from nemo_gym.core import (
     GIT_WORKTREE_COMMIT_REJECTED,
     PROVIDER_IO_TIMEOUT,
+    PROVIDER_OOM_KILLED,
     PROVIDER_REQUEST_FAILED,
     FailureBoundary,
     FailureClass,
@@ -133,6 +140,19 @@ TURN_STOP_TIMEOUT_S = 30.0
 # leading <think> block. The harness keeps only the reply -- mini stores
 # `content` and never `reasoning_content` -- so relay mode drops the block.
 THINK_BLOCK = re.compile(r"^\s*<think>.*?</think>\s*", re.DOTALL)
+
+# `grade_wait_bg_s`: CPU ticks (1/100 s) that processes started after the
+# sandbox came up may use per poll and still count as quiet, and how many quiet
+# polls in a row end the wait. A finished build or download leaves at most a
+# shell or two ticking; a compile, a model download or a server warming up
+# spends hundreds.
+GRADE_WAIT_POLL_S = 5.0
+GRADE_WAIT_QUIET_TICKS = 25
+GRADE_WAIT_QUIET_POLLS = 2
+# `grade_wait_io`: bytes those processes may read and write per poll (sockets
+# included) and still count as quiet. A download or a package install moves
+# megabytes while spending little CPU; an idle shell or server moves none.
+GRADE_WAIT_QUIET_IO_BYTES = 64 * 1024
 
 # `offline` points the sandbox's resolver at a port nothing listens on, so every
 # lookup fails at once, as it does in a container with no network.
@@ -561,6 +581,57 @@ class PrefixPassKAgentConfig(BaseResponsesAPIAgentConfig):
     # of OpenAI tool definitions, as base_model's `tool_definitions_json`.
     tool_definitions_json: Optional[str] = None
 
+    # Terminal-Bench (benchmarks/prefix_pass_k/terminal_bench_2_1.yaml turns all
+    # of these on; every one is off by default, so the other arms are
+    # unchanged). They reproduce the harness the Terminal-Bench traces were
+    # captured and the reference arms were measured with: Gym's
+    # mini_swe_agent_sandboxed_agent on the function-calling wire, read by a
+    # base checkpoint through a ```bash fence (base_model `wire: fence`).
+    #
+    # What the candidate reads of the prefix. "live": the replay's own output.
+    # "captured": each step's `captured_messages` -- the trajectory's assistant
+    # text, tool calls and observations, verbatim -- while the step's
+    # `commands` still run to bring the sandbox to the trajectory's state. The
+    # reference candidates read the source model's recorded transcript, so the
+    # first prompt is fixed per row; a live replay differs in timings, temp
+    # paths and the output of work left running in the background.
+    prefix_transcript: Literal["live", "captured"] = "live"
+    # Run every command in a session of its own (`setsid -w`). The sandbox's
+    # exec daemon kills a finished command's process group, so `server &` would
+    # die with the command that started it; Terminal-Bench tasks expect it to
+    # keep running, as it does under `docker exec`.
+    new_session: bool = False
+    # Report a command the way mini_swe_agent_sandboxed_agent did: the sandbox's
+    # own status text ("exit status 1", "signal: killed") is appended to the
+    # output, and a command killed at the timeout is reported by that text, not
+    # as a TimeoutExpired. The captured observations carry that text, so the
+    # candidate's own observations must as well.
+    sandboxed_harness_output: bool = False
+    # Keep the candidate's generated text on its own turns, as relay mode does.
+    # On the fence wire the next prompt then shows the generation as written
+    # followed by the command parsed from it, as the reference arms' did.
+    keep_candidate_text: bool = False
+    # A candidate command that mentions the submit sentinel submits without
+    # running, as the reference takeover did; otherwise it runs and submits only
+    # if it prints the sentinel (mini's own test).
+    submit_without_running: bool = False
+    # Before grading, wait until no process started after the sandbox came up
+    # still uses CPU, for at most this many seconds. Prefixes leave builds,
+    # downloads and servers running in the background; without the wait,
+    # whether they finish before the tests run depends on how long the model
+    # took to answer, i.e. on the serving stack rather than the checkpoint.
+    grade_wait_bg_s: Optional[float] = Field(default=None, gt=0)
+    # With `grade_wait_bg_s`, a process that still reads or writes (files or
+    # sockets) also counts as busy. A CPU-only wait ends while a download or an
+    # `apt-get install` is still running, and the tests then find dpkg locked.
+    grade_wait_io: bool = False
+    # Read the repository's commit when the session is seeded, the base of
+    # `worktree_patch` and the git state. Off for Terminal-Bench, whose sandboxes
+    # are not a repository under test: where the task's own directory is one,
+    # the scratch-index `git add -A` would write objects into it and refresh its
+    # index, which the reference never did.
+    track_git: bool = True
+
     debug: bool = False
 
     @model_validator(mode="after")
@@ -570,8 +641,18 @@ class PrefixPassKAgentConfig(BaseResponsesAPIAgentConfig):
                 raise ValueError("tool_executor: resources_server needs wire: function_calling")
             sandbox_only = [
                 name
-                for name in ("commit_worktree", "uncommit_worktree", "record_git_state", "offline")
-                if getattr(self, name)
+                for name in (
+                    "commit_worktree",
+                    "uncommit_worktree",
+                    "record_git_state",
+                    "offline",
+                    "prefix_transcript",
+                    "new_session",
+                    "sandboxed_harness_output",
+                    "grade_wait_bg_s",
+                    "report_agent_sandbox_oom",
+                )
+                if getattr(self, name) not in (None, False, "live")
             ]
             if sandbox_only:
                 raise ValueError(f"{', '.join(sandbox_only)} need tool_executor: sandbox")
@@ -681,6 +762,10 @@ class PrefixPassKSession(AgentSessionState):
     # The sandbox's commit when the session was seeded: the base of the rollout's patch and git state. The task
     # image need not sit at the row's `base_commit`, and the question is what the rollout changed.
     initial_head: Optional[str] = None
+    # `grade_wait_bg_s`: the processes that existed when the session was seeded (the sandbox's own daemons,
+    # services the image starts), which never hold up the grading wait; or why they could not be read.
+    process_baseline: Optional[set] = None
+    process_baseline_error: Optional[str] = None
     activated: bool = False
     # The activation's work, cancelled and joined at close so nothing runs after cleanup is confirmed.
     turn: Optional[asyncio.Task] = None
@@ -744,13 +829,26 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
         try:
             if self.config.offline:
                 await self._take_offline(sandbox)
-            initial_head = await self._head(sandbox)
+            baseline, baseline_error = None, None
+            if self.config.grade_wait_bg_s:
+                try:
+                    baseline = set(await self._process_cpu(sandbox))
+                except Exception as exc:
+                    # The wait is skipped and the rollout says why; the replay itself is unaffected.
+                    baseline_error = f"baseline_error: {type(exc).__name__}"
+            initial_head = await self._head(sandbox) if self.config.track_git else None
         except BaseException:
             # The seed failed: release the client, then let the Environment Server see why.
             await sandbox.disconnect()
             raise
         return PrefixPassKSession(
-            request=body, tools=sandbox, spec=spec, max_forwards=max_forwards, initial_head=initial_head
+            request=body,
+            tools=sandbox,
+            spec=spec,
+            max_forwards=max_forwards,
+            initial_head=initial_head,
+            process_baseline=baseline,
+            process_baseline_error=baseline_error,
         )
 
     def _seed_prefix(self, body: AgentSeedSessionRequest) -> tuple[Dict[str, Any], int]:
@@ -812,8 +910,12 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
         exports = "".join(f"export {name}={quote(value)}; " for name, value in (self.config.exec_env or {}).items())
         if self.config.interpreter:
             interpreter = " ".join(quote(part) for part in self.config.interpreter)
-            return f"{exports}exec {interpreter} {quote(command)} 2>&1"
-        return f"{exports}exec 2>&1; {command}"
+            run = f"exec {interpreter} {quote(command)} 2>&1"
+        else:
+            run = f"exec 2>&1; {command}"
+        if self.config.new_session:
+            return f"{exports}exec setsid -w /bin/sh -c {quote(run)}"
+        return f"{exports}{run}"
 
     def _render(self, returncode: Any, output: str, exception_info: Optional[str] = None) -> str:
         if self.config.wire == "function_calling":
@@ -841,6 +943,9 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
             kind = (
                 TRANSPORT_PEER_DROP if isinstance(exc, (ConnectionError, ClientConnectionError)) else AGENT_RUN_ERROR
             )
+            if self.config.report_agent_sandbox_oom and getattr(exc, "failure_kind", None) == PROVIDER_OOM_KILLED:
+                # The provider's own evidence that the sandbox ran out of memory: kept, so the turn reports it.
+                kind = PROVIDER_OOM_KILLED
             raise SandboxExecError(kind, f"sandbox exec failed: {type(exc).__name__}: {exc}"[:500]) from exc
         # Providers may return an infrastructure failure instead of raising it.
         if result.error_type and result.error_type != "timeout":
@@ -853,6 +958,14 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
         # harness would not show it, and appending it put "exit status 1" under
         # every grep that matched nothing.
         output = result.stdout or ""
+        if self.config.sandboxed_harness_output:
+            # Except in the harness the Terminal-Bench traces were captured with,
+            # which did show it (see the field).
+            if result.error_type == "timeout":
+                return -1, output, timeout_info
+            if result.stderr:
+                output += ("" if not output or output.endswith("\n") else "\n") + result.stderr
+            return result.return_code, output, None
         if self.config.debug and result.stderr:
             print(f"prefix_pass_k: sandbox status {result.stderr!r}", file=sys.stderr)
         # Not every provider types a timeout: OpenSandbox kills the command and
@@ -884,6 +997,8 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
         action = step.get("action")
         if isinstance(sandbox, ResourcesServerTools):
             return await self._replay_tool_step(sandbox, messages, step, stats)
+        if self.config.prefix_transcript == "captured":
+            return await self._replay_captured_step(sandbox, messages, step, stats)
         if self.config.wire == "function_calling":
             tool_calls = step.get("tool_calls") or []
             commands = tool_call_commands(tool_calls)
@@ -929,6 +1044,37 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
             observation = step.get("observation") or format_error_observation(0)
         messages.append({"role": "user", "content": observation})
         return submitted
+
+    async def _replay_captured_step(
+        self,
+        sandbox: AsyncSandbox,
+        messages: List[Dict[str, Any]],
+        step: Dict[str, Any],
+        stats: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """`prefix_transcript: captured`: run the step's commands for their effect
+        on the sandbox, and show the step exactly as it was captured.
+
+        `commands` lists what the capture actually executed, as
+        {"call_id", "command"}: a call the harness never answered, or the
+        submission, is shown but not run.
+        """
+        captured = [dict(message) for message in step.get("captured_messages") or []]
+        observations = {
+            message.get("tool_call_id"): message.get("content")
+            for message in captured
+            if message.get("role") == "tool"
+        }
+        for item in step.get("commands") or []:
+            observation, _ = await self._exec(sandbox, item["command"])
+            call_id = item.get("call_id")
+            if stats is not None and call_id in observations:
+                # The same fidelity gauge as the live replay: the transcript does
+                # not show this output, but a low rate still means the replay is off.
+                stats["prefix_observations_compared"] += 1
+                stats["prefix_observations_identical"] += observation == observations[call_id]
+        messages.extend(captured)
+        return False
 
     async def _replay_tool_step(
         self,
@@ -1114,6 +1260,74 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
                 file=sys.stderr,
             )
 
+    async def _process_cpu(self, sandbox: AsyncSandbox) -> Dict[tuple, int]:
+        """{(pid, start time): user+system CPU ticks} for every live process."""
+        result = await sandbox.exec("cat /proc/[0-9]*/stat 2>/dev/null", timeout_s=30)
+        if result.error_type is not None:
+            raise RuntimeError(f"process probe failed: {result.error_type}")
+        ticks: Dict[tuple, int] = {}
+        for line in (result.stdout or "").splitlines():
+            # The command name is parenthesised and may contain spaces.
+            pid, _, rest = line.partition(" (")
+            fields = rest.rpartition(") ")[2].split()
+            if len(fields) < 20 or fields[0] == "Z" or not pid.isdigit():
+                continue
+            # After the name: state=0, utime=11, stime=12, starttime=19.
+            ticks[(int(pid), fields[19])] = int(fields[11]) + int(fields[12])
+        return ticks
+
+    async def _process_io(self, sandbox: AsyncSandbox) -> Dict[int, int]:
+        """{pid: bytes read + written through read/write calls (rchar + wchar)}
+        for every process whose /proc/<pid>/io is readable."""
+        result = await sandbox.exec("grep -H -E '^(rchar|wchar):' /proc/[0-9]*/io 2>/dev/null", timeout_s=30)
+        if result.error_type is not None:
+            raise RuntimeError(f"process probe failed: {result.error_type}")
+        moved: Dict[int, int] = {}
+        for line in (result.stdout or "").splitlines():
+            # /proc/<pid>/io:rchar: <bytes>
+            path, _, field = line.partition(":")
+            pid, value = path.split("/")[2:3], field.partition(":")[2].strip()
+            if pid and pid[0].isdigit() and value.isdigit():
+                moved[int(pid[0])] = moved.get(int(pid[0]), 0) + int(value)
+        return moved
+
+    async def _wait_for_background(self, sandbox: AsyncSandbox, baseline: set) -> Dict[str, Any]:
+        """`grade_wait_bg_s`: poll until processes outside `baseline` are quiet
+        for GRADE_WAIT_QUIET_POLLS polls in a row, or the cap is reached."""
+        cap, with_io = self.config.grade_wait_bg_s, self.config.grade_wait_io
+        started, previous, previous_io, quiet, polls, busy, busy_io = monotonic(), None, {}, 0, 0, None, None
+
+        def result(status: str) -> Dict[str, Any]:
+            out = {
+                "waited_s": round(monotonic() - started, 1),
+                "status": status,
+                "polls": polls,
+                "last_busy_ticks": busy,
+            }
+            return out | {"last_busy_io_bytes": busy_io} if with_io else out
+
+        while True:
+            try:
+                snapshot = await self._process_cpu(sandbox)
+                io = await self._process_io(sandbox) if with_io else {}
+            except Exception as exc:
+                return result(f"probe_error: {type(exc).__name__}")
+            polls += 1
+            if previous is not None:
+                busy = sum(v - previous.get(k, 0) for k, v in snapshot.items() if k not in baseline)
+                quiet_now = busy < GRADE_WAIT_QUIET_TICKS
+                if with_io:
+                    started_since = {pid for pid, start in snapshot if (pid, start) not in baseline}
+                    busy_io = sum(max(0, io[pid] - previous_io.get(pid, 0)) for pid in started_since if pid in io)
+                    quiet_now = quiet_now and busy_io < GRADE_WAIT_QUIET_IO_BYTES
+                quiet = quiet + 1 if quiet_now else 0
+                if quiet >= GRADE_WAIT_QUIET_POLLS:
+                    return result("quiet")
+            if monotonic() - started >= cap:
+                return result("cap")
+            previous, previous_io = snapshot, io
+            await asyncio.sleep(min(GRADE_WAIT_POLL_S, max(0.0, cap - (monotonic() - started))))
+
     async def _take_offline(self, sandbox: AsyncSandbox) -> None:
         """Make hostnames unresolvable in the sandbox, for `offline`."""
         result = await sandbox.exec(f"printf %s {quote(OFFLINE_RESOLVER)} > {quote(RESOLV_CONF)}", timeout_s=60)
@@ -1223,6 +1437,21 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
     ) -> NeMoGymResponse:
         """The session's one turn: replay, hand over, and on a lent sandbox take the grading-side git steps."""
         response, stats = await self._run_turn(request, body, state.tools, state.spec, state.max_forwards)
+        if self.config.report_agent_sandbox_oom and stats.get("failure_kind") == PROVIDER_OOM_KILLED:
+            # The sandbox ran out of memory: the task's limit, so the candidate's failure rather than a lost attempt.
+            # No git step or grading wait runs on the dead sandbox; the Environment Server's agent outcome policy
+            # decides what is graded.
+            stats["oom"] = True
+            return response.model_copy(
+                update={
+                    "status": "failed",
+                    "metadata": {
+                        **(response.metadata or {}),
+                        "prefix_pass_k": json.dumps(stats),
+                        AGENT_OUTCOME_METADATA_KEY: AgentOutcome(failure_kind=PROVIDER_OOM_KILLED).model_dump_json(),
+                    },
+                }
+            )
         if stats.get("exec_errors"):
             # A tool call the server never answered may have changed the world: the state /verify would score
             # is not this candidate's. Fail the turn so the Environment Server dispatches the episode again.
@@ -1232,6 +1461,12 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
             # The Environment Server verifies after this session closes, so the grading-side git steps run now,
             # while the sandbox is still lent.
             decision = await self._prepare_worktree(state.tools, state.initial_head, stats)
+            if state.process_baseline_error is not None:
+                stats["bg_wait"] = {"status": state.process_baseline_error}
+            elif state.process_baseline is not None and decision is None:
+                # Last before the Environment Server verifies, so background work the replay left running gets the
+                # same time to finish whatever the serving stack.
+                stats["bg_wait"] = await self._wait_for_background(state.tools, state.process_baseline)
         # The rollout keeps the agent's account of the turn (forwards, replay fidelity, raw candidate turns) in
         # the response it verifies, as one JSON string: response metadata values are strings.
         metadata = {**(response.metadata or {}), "prefix_pass_k": json.dumps(stats)}
@@ -1266,6 +1501,9 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
             # fields Responses input items carry (`type`, `phase`).
             messages = [{"role": item.get("role"), "content": chat_content(item.get("content"))} for item in messages]
         stats: Dict[str, Any] = {
+            # Which row this rollout belongs to, read from the row's prefix file: the rollout keeps it even where the
+            # resources server does not echo the row's own `prefix_pass_k` block.
+            "prefix_pass_k_id": {key: spec[key] for key in ("task_id", "trial", "point") if key in spec},
             "target_turn": spec.get("target_turn"),
             "n_prefix_turns": len(spec.get("prefix") or []),
             "max_forwards": max_forwards,
@@ -1352,7 +1590,11 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
                             messages.append({"role": "assistant", "content": reply})
                             messages.append({"role": "user", "content": tool_call_error_observation()})
                         continue
-                    content = THINK_BLOCK.sub("", message.get("content") or "", count=1) if self.config.relay else None
+                    content = (
+                        THINK_BLOCK.sub("", message.get("content") or "", count=1)
+                        if self.config.relay or self.config.keep_candidate_text
+                        else None
+                    )
                     messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
                     if isinstance(sandbox, ResourcesServerTools):
                         for call_id, name, arguments in commands:
@@ -1360,6 +1602,10 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
                             messages.append({"role": "tool", "tool_call_id": call_id, "content": observation})
                         continue
                     for call_id, command in commands:
+                        if self.config.submit_without_running and SUBMIT_SENTINEL in command:
+                            messages.append({"role": "tool", "tool_call_id": call_id, "content": "submitted"})
+                            stats["submitted"] = True
+                            break
                         observation, submitted = await self._exec(sandbox, command)
                         messages.append({"role": "tool", "tool_call_id": call_id, "content": observation})
                         if submitted:

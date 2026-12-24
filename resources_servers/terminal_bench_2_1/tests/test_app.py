@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 import subprocess
 from io import StringIO
 from pathlib import Path
@@ -930,3 +931,170 @@ async def test_scored_task_failure_carries_no_failure_outcome_decision(tmp_path:
 def test_verifier_outcome_policy_rejects_actions_it_cannot_execute(action: str) -> None:
     with pytest.raises(ValueError, match="only retry and count_as_zero"):
         TerminalBench21OutcomePolicyConfig(default_action=action)
+
+
+# --- prefix pass@K: per-test reward and per-row settings --------------------------------
+
+
+def _ctrf(**statuses: str) -> str:
+    return json.dumps({"results": {"tests": [{"name": name, "status": status} for name, status in statuses.items()]}})
+
+
+def _per_test_server(tmp_path: Path, execute, files: dict[str, str], **config):
+    """A per-test-reward server whose sandbox runs `execute` and holds `files` (by remote path) for download."""
+    server, request = _infra_server(tmp_path, execute)
+    server.config = server.config.model_copy(update={"per_test_reward": True} | config)
+
+    async def download(remote_path, local_path):
+        if remote_path not in files:
+            raise FileNotFoundError(remote_path)
+        Path(local_path).write_text(files[remote_path])
+
+    server._session_id_to_sandbox["s"].download = AsyncMock(side_effect=download)
+    return server, request
+
+
+def _row_request(tmp_path: Path, **fields) -> TerminalBench21VerifyRequest:
+    body = _verify_request(tmp_path).model_dump() | {"target_tests": ["t::a"], "no_break_tests": ["t::b"]} | fields
+    return TerminalBench21VerifyRequest.model_validate(body)
+
+
+def _test_run(output: str = "", return_code: int = 0, error_type: str | None = None):
+    commands: list[str] = []
+
+    async def execute(command, **kwargs):
+        commands.append(command)
+        if "test.sh" in command:
+            return _ok(stdout=output, return_code=return_code, error_type=error_type)
+        return _ok(return_code=1) if command.startswith("test -f") else _ok()
+
+    return execute, commands
+
+
+class TestPerTestReward:
+    @pytest.mark.parametrize(
+        "statuses, reward",
+        [
+            ({"t::a": "passed", "t::b": "passed", "t::other": "failed"}, 1.0),
+            ({"t::a": "passed", "t::b": "failed"}, 0.0),
+            ({"t::a": "failed", "t::b": "passed"}, 0.0),
+            ({"t::b": "passed"}, 0.0),
+        ],
+        ids=["targets-pass-other-fails", "no-break-test-broke", "target-fails", "target-missing"],
+    )
+    async def test_the_rows_tests_decide_the_reward_not_reward_txt(self, tmp_path: Path, statuses, reward) -> None:
+        execute, _ = _test_run()
+        files = {"/logs/verifier/ctrf.json": _ctrf(**statuses), "/logs/verifier/reward.txt": "0"}
+        server, request = _per_test_server(tmp_path, execute, files)
+        result = await server.verify(request, _row_request(tmp_path))
+        assert (result.reward, result.evaluation_completed, result.mask_sample) == (reward, True, False)
+        assert (result.tests, result.task_reward) == (statuses, 0.0)
+
+    async def test_a_row_naming_no_tests_never_passes(self, tmp_path: Path) -> None:
+        execute, _ = _test_run()
+        server, request = _per_test_server(
+            tmp_path, execute, {"/logs/verifier/ctrf.json": _ctrf(**{"t::a": "passed"})}
+        )
+        result = await server.verify(request, _row_request(tmp_path, target_tests=[], no_break_tests=None))
+        assert result.reward == 0.0
+
+    async def test_the_verifier_paths_are_emptied_and_the_tests_run_unpatched(self, tmp_path: Path) -> None:
+        execute, commands = _test_run()
+        files = {"/logs/verifier/ctrf.json": _ctrf(**{"t::a": "passed", "t::b": "passed"})}
+        server, request = _per_test_server(tmp_path, execute, files, apply_test_sh_patches=False)
+        sandbox = server._session_id_to_sandbox["s"]
+        await server.verify(request, _row_request(tmp_path, verifier_timeout_s=900))
+        assert commands[0] == "rm -rf /tests /logs/verifier"
+        assert server._upload_folder.await_args.args[3] == {}
+        test_run = next(c for c in sandbox.exec.await_args_list if "test.sh" in c.args[0])
+        assert test_run.kwargs["timeout_s"] == 900
+
+    async def test_a_missing_report_is_masked_by_default(self, tmp_path: Path) -> None:
+        execute, _ = _test_run(output="Traceback: segfault")
+        server, request = _per_test_server(tmp_path, execute, {})
+        result = await server.verify(request, _row_request(tmp_path))
+        assert (result.reward, result.mask_sample, result.failure_kind) == (0.0, True, "verifier_error")
+        assert "no CTRF report" in result.failure_reason
+
+    @pytest.mark.parametrize(
+        "output, error_type, kind",
+        [
+            ("Traceback: segfault", None, "terminal_bench_2_1:no_test_report"),
+            ("", "timeout", "terminal_bench_2_1:tests_timed_out"),
+        ],
+    )
+    async def test_missing_report_is_failure_scores_the_rollouts_doing(
+        self, tmp_path: Path, output: str, error_type: str | None, kind: str
+    ) -> None:
+        execute, _ = _test_run(output=output, return_code=1, error_type=error_type)
+        server, request = _per_test_server(tmp_path, execute, {}, missing_report_is_failure=True)
+        result = await server.verify(request, _row_request(tmp_path))
+        assert (result.reward, result.mask_sample, result.failure_kind) == (0.0, False, kind)
+        assert result.evaluation_completed is True
+
+    @pytest.mark.parametrize(
+        "output",
+        [
+            "E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 412 (apt-get)",
+            "curl: (6) Could not resolve host: pypi.org",
+        ],
+    )
+    async def test_missing_report_is_failure_still_masks_what_the_environment_stopped(
+        self, tmp_path: Path, output: str
+    ) -> None:
+        execute, _ = _test_run(output=output, return_code=1)
+        server, request = _per_test_server(tmp_path, execute, {}, missing_report_is_failure=True)
+        result = await server.verify(request, _row_request(tmp_path))
+        assert (result.reward, result.mask_sample, result.failure_kind) == (0.0, True, "verifier_error")
+
+    async def test_a_sandbox_failure_stays_masked(self, tmp_path: Path) -> None:
+        execute, _ = _test_run(return_code=125, error_type="sandbox")
+        server, request = _per_test_server(tmp_path, execute, {}, missing_report_is_failure=True)
+        result = await server.verify(request, _row_request(tmp_path))
+        assert (result.mask_sample, result.failure_kind, result.tests) == (True, "verifier_error", None)
+
+
+class TestPerRowSandboxSettings:
+    async def _spec(self, monkeypatch, tmp_path: Path, sandbox_config: dict, **row):
+        sandbox = AsyncMock()
+        monkeypatch.setattr(terminal_bench_app, "AsyncSandbox", lambda _provider: sandbox)
+        monkeypatch.setattr(terminal_bench_app, "get_global_config_dict", lambda: {})
+        monkeypatch.setattr(terminal_bench_app, "resolve_provider_config", lambda *_: MagicMock())
+        monkeypatch.setattr(terminal_bench_app, "resolve_provider_metadata", lambda *_: {})
+        server = TerminalBench21ResourcesServer(
+            config=TerminalBench21ResourcesServerConfig(
+                sandbox_provider="test",
+                sandbox_config=sandbox_config,
+                prepare_package_sources=False,
+                host="",
+                port=0,
+                entrypoint="",
+                name="terminal_bench_2_1_resources_server",
+            ),
+            server_client=MagicMock(spec=ServerClient),
+        )
+        task = TerminalBench21SeedSessionRequest(
+            task_name="terminal-bench/test-task", docker_image="img", task_folder=str(tmp_path), **row
+        )
+        await server._create_sandbox(task, session_id="s")
+        return sandbox
+
+    async def test_the_rows_limits_replace_the_configs_and_clamp_the_scheduling_request(
+        self, monkeypatch, tmp_path: Path
+    ) -> None:
+        config = {
+            "resources": {"cpu": 4, "memory_mib": 16384, "disk_gib": 30},
+            "provider_options": {"resource_requests": {"cpu": 0.5, "memory_mib": 4096, "disk_gib": 30}},
+        }
+        row = {"cpu": 1, "memory_mib": 2048, "disk_gib": 10}
+        sandbox = await self._spec(monkeypatch, tmp_path, config, sandbox_resources=row)
+        spec = sandbox.start.await_args.args[0]
+        assert (spec.resources.cpu, spec.resources.memory_mib, spec.resources.disk_gib) == (1, 2048, 10)
+        assert spec.provider_options["resource_requests"] == {"cpu": 0.5, "memory_mib": 2048, "disk_gib": 10}
+
+    async def test_without_package_source_preparation_nothing_runs_before_the_agent(
+        self, monkeypatch, tmp_path: Path
+    ) -> None:
+        sandbox = await self._spec(monkeypatch, tmp_path, {})
+        sandbox.start.assert_awaited_once()
+        sandbox.exec.assert_not_awaited()
