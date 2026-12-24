@@ -495,6 +495,35 @@ def _request_was_not_sent(exception: BaseException) -> bool:
     return not_sent
 
 
+def _may_have_left_orphaned_create(exception: BaseException) -> bool:
+    """Whether a non-timeout create failure may have left a sandbox on the server without returning its id.
+
+    A transport error after the connection opened (for example ``Server disconnected`` / ``ReadError``,
+    ``RemoteProtocolError``, or a mid-request connection reset) can lose the reply to a create request
+    the server already accepted. Connect errors, pool timeouts, unsupported-protocol errors, and
+    non-transport errors (API responses, readiness timeouts where the SDK already killed the sandbox,
+    local errors) do not leave an unknown sandbox behind and skip the lookup.
+    """
+    import httpx
+
+    transport_types: tuple[type[BaseException], ...] = (ConnectionError, httpx.TransportError)
+    try:
+        import aiohttp
+
+        transport_types += (aiohttp.ClientError,)
+    except ModuleNotFoundError:
+        pass
+    has_transport_error = False
+    for link in explicit_causes(exception):
+        if isinstance(link, httpx.UnsupportedProtocol):
+            return False
+        if isinstance(link, transport_types):
+            has_transport_error = True
+    if not has_transport_error:
+        return False
+    return not _request_was_not_sent(exception)
+
+
 def _is_retryable_create_error(
     exception: BaseException,
     *,
@@ -3009,7 +3038,11 @@ class OpenSandboxProvider:
                     reason=f"The sidecar's container exited at start with code {exited['exit']}: image "
                     f"{spec.image!r} cannot run its entrypoint {kwargs.get('entrypoint')!r} on this deployment",
                 ) from e
-            if sandbox is not None or not _is_request_timeout(e):
+            if sandbox is not None:
+                raise
+            if not _is_request_timeout(e):
+                if _may_have_left_orphaned_create(e):
+                    await asyncio.shield(self._reap_orphaned_create(metadata, attempt_key))
                 raise
             # The SDK's own request timeout fired before the attempt budget: the same open request, the same
             # sandbox it may have left behind without telling the client its id.
