@@ -108,6 +108,7 @@ from nemo_gym.orchestration.executors.slurm.resume_script import (
     RETRY_EXTENSION_MARKER,
     SCHEDULER_CAUSE_MARKER,
     _walltime_to_seconds,
+    sacct_with_restarts,
 )
 from nemo_gym.orchestration.executors.slurm.scheduler import (
     _JOB_ID_RE,
@@ -482,9 +483,7 @@ class ChainRecovery:
             if watched:
                 try:
                     ids = shlex.quote(",".join(watched))
-                    scheduled = chain_accounting(
-                        conn.run([f"sacct -D -n -P -X -j {ids} --format={CHAIN_ACCOUNTING_FORMAT}"])
-                    )
+                    scheduled = chain_accounting(conn.run([sacct_with_restarts(ids, CHAIN_ACCOUNTING_FORMAT)]))
                 except (RuntimeError, OSError):
                     pass
             if collected.job_chain and scheduled is not None:
