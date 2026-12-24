@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from nemo_gym.utils.exception_inspection import bounded_text, explicit_causes
     from nemo_gym.utils.gym_commit import installed_gym_commit
     from nemo_gym.utils.http_deadline import get_within_deadline
-    from nemo_gym.utils.network_policy import public_network_options, reachable_host
+    from nemo_gym.utils.network_policy import allowlist_policy, public_network_options, reachable_host
     from nemo_gym.utils.path_utils import (
         aggregation_sources_path_for,
         failures_path_for,
@@ -56,6 +56,7 @@ _PUBLIC_API = {
     "is_nemo_gym_fastapi_worker": "server_process",
     "materialized_path_for": "path_utils",
     "monotonic_timeout": "deadlines",
+    "allowlist_policy": "network_policy",
     "public_network_options": "network_policy",
     "reachable_host": "network_policy",
     "resubmit_offset_path_for": "path_utils",
