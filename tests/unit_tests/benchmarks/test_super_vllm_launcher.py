@@ -713,7 +713,12 @@ hostname() { printf 'node%s\n' "$SLURM_PROCID"; }
                 self.assertEqual(command.count(registration), 1)
                 interrupt = r"""
             if (( engine_index == 3 )); then
-                while [[ ! -f "$TEST_STATE_DIR/engine-GPU-c-ready" ]]; do "$TEST_SLEEP" 0.01; done
+                # Background services can start in any order. Wait for every TERM
+                # trap, not just the last engine, before asserting graceful cleanup.
+                while [[ ! -f "$TEST_STATE_DIR/router-ready" ]]; do "$TEST_SLEEP" 0.01; done
+                for gpu in $TEST_GPU_GROUPS; do
+                    while [[ ! -f "$TEST_STATE_DIR/engine-$gpu-ready" ]]; do "$TEST_SLEEP" 0.01; done
+                done
                 kill -s "$TEST_SHUTDOWN_SIGNAL" "$$"
             fi
 """
