@@ -27,16 +27,7 @@ from nemo_gym.environment.taskset import create_taskset
 
 ROOT = Path(__file__).resolve().parents[3]
 # Existing entries can migrate independently. A local pull is data, so only consider tracked files.
-UNMIGRATED = {
-    "agentic_vbench",
-    "agentic_vbench_train",
-    "shellbench",
-    "skillsbench",
-    "skillsbench_no_skill",
-    "swe_interact",
-    "terminal_bench_4",
-    "terminal_bench_science",
-}
+UNMIGRATED = {"agentic_vbench_train"}
 
 
 def test_committed_harbor_entries_have_unique_taskset_manifests() -> None:

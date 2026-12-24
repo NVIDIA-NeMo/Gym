@@ -1,0 +1,1412 @@
+{
+  "dataset_digest": "49b0a8a5c149fb965dc8a4b2736ce1e84895ab70a3b0568d6a2b646fbb555877",
+  "harbor_dataset": {
+    "name": "scale-ai/swe-interact"
+  },
+  "schema_version": 1,
+  "source_revision": "1ae6d90b1ebea3d667a3f5ea21411c68514446f3",
+  "tasks": [
+    {
+      "digest": "77d500c59802958f392f4b1025b5ccb69e6952c3e1e66bd4e7f555031efc4293",
+      "executable_files": [
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/test.sh"
+      ],
+      "folder": "deepswe_arcane-drift-detection-baselines",
+      "folder_digest": "77d500c59802958f392f4b1025b5ccb69e6952c3e1e66bd4e7f555031efc4293",
+      "task_id": "scale-ai/deepswe_arcane-drift-detection-baselines"
+    },
+    {
+      "digest": "411195e473bc852093a6a43789fbe907a84306425f7cff6ca282b6b787adcac3",
+      "executable_files": [
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/test.sh"
+      ],
+      "folder": "deepswe_awilix-async-container-initialization",
+      "folder_digest": "411195e473bc852093a6a43789fbe907a84306425f7cff6ca282b6b787adcac3",
+      "task_id": "scale-ai/deepswe_awilix-async-container-initialization"
+    },
+    {
+      "digest": "11ce5ed46c6d6d56e85bf583c800bdafd7c3d68f1de6a9f6ae713eb3eff2ebc3",
+      "executable_files": [
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/test.sh"
+      ],
+      "folder": "deepswe_bandit-structured-nosec-directives",
+      "folder_digest": "11ce5ed46c6d6d56e85bf583c800bdafd7c3d68f1de6a9f6ae713eb3eff2ebc3",
+      "task_id": "scale-ai/deepswe_bandit-structured-nosec-directives"
+    },
+    {
+      "digest": "94d4b981fa392ec0115ffe9e983c8dd161b0b8b608c0fb33a1278a9d41bcd439",
+      "executable_files": [
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/test.sh"
+      ],
+      "folder": "deepswe_boa-hierarchical-evaluation-cancellation",
+      "folder_digest": "94d4b981fa392ec0115ffe9e983c8dd161b0b8b608c0fb33a1278a9d41bcd439",
+      "task_id": "scale-ai/deepswe_boa-hierarchical-evaluation-cancellation"
+    },
+    {
+      "digest": "2e509d47127c0a4cb38ae8e0457e1885fe1c725c374699f44236fbb498d37494",
+      "executable_files": [
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/test.sh"
+      ],
+      "folder": "deepswe_cattrs-partial-structuring-recovery",
+      "folder_digest": "2e509d47127c0a4cb38ae8e0457e1885fe1c725c374699f44236fbb498d37494",
+      "task_id": "scale-ai/deepswe_cattrs-partial-structuring-recovery"
+    },
+    {
+      "digest": "55c6079554ce3132b77fd13c1d8ebdc76487a355249d91212016b4632a662d2f",
+      "executable_files": [
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/test.sh"
+      ],
+      "folder": "deepswe_clack-async-autocomplete-options",
+      "folder_digest": "55c6079554ce3132b77fd13c1d8ebdc76487a355249d91212016b4632a662d2f",
+      "task_id": "scale-ai/deepswe_clack-async-autocomplete-options"
+    },
+    {
+      "digest": "104a090aed15a4acc78a55b78ce949cc9fd67164a23d07e39fc7c0d72db73653",
+      "executable_files": [
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/test.sh"
+      ],
+      "folder": "deepswe_drizzle-orm-window-function-builders",
+      "folder_digest": "104a090aed15a4acc78a55b78ce949cc9fd67164a23d07e39fc7c0d72db73653",
+      "task_id": "scale-ai/deepswe_drizzle-orm-window-function-builders"
+    },
+    {
+      "digest": "6e39da46cb812bc1eed4729ab343ed78149b729af28f0364aaa942062b33e890",
+      "executable_files": [
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/test.sh"
+      ],
+      "folder": "deepswe_etree-xml-diff-patch",
+      "folder_digest": "6e39da46cb812bc1eed4729ab343ed78149b729af28f0364aaa942062b33e890",
+      "task_id": "scale-ai/deepswe_etree-xml-diff-patch"
+    },
+    {
+      "digest": "08fe0089e4cf14fdc26fa6de7c1cfc62b0cf00082f3757b0e739c3239f1be842",
+      "executable_files": [
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/test.sh"
+      ],
+      "folder": "deepswe_fastapi-deprecation-response-headers",
+      "folder_digest": "08fe0089e4cf14fdc26fa6de7c1cfc62b0cf00082f3757b0e739c3239f1be842",
+      "task_id": "scale-ai/deepswe_fastapi-deprecation-response-headers"
+    },
+    {
+      "digest": "603879d5e8af1b4790d4f7901f2d78a6c90d7b8c94f37fb43693cd2a5fab05a1",
+      "executable_files": [
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/test.sh"
+      ],
+      "folder": "deepswe_fastapi-implicit-head-options",
+      "folder_digest": "603879d5e8af1b4790d4f7901f2d78a6c90d7b8c94f37fb43693cd2a5fab05a1",
+      "task_id": "scale-ai/deepswe_fastapi-implicit-head-options"
+    },
+    {
+      "digest": "b70256264a3740f84945302283206fd2b2cb58cf58a89084361a54e2234bae30",
+      "executable_files": [
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/test.sh"
+      ],
+      "folder": "deepswe_helm-array-merge-strategies",
+      "folder_digest": "b70256264a3740f84945302283206fd2b2cb58cf58a89084361a54e2234bae30",
+      "task_id": "scale-ai/deepswe_helm-array-merge-strategies"
+    },
+    {
+      "digest": "91121ff66852d44a8cb80d9d2b48e989997f53439855e49f55b02cb803512aa6",
+      "executable_files": [
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/test.sh"
+      ],
+      "folder": "deepswe_httpx-deterministic-cookie-store",
+      "folder_digest": "91121ff66852d44a8cb80d9d2b48e989997f53439855e49f55b02cb803512aa6",
+      "task_id": "scale-ai/deepswe_httpx-deterministic-cookie-store"
+    },
+    {
+      "digest": "8a2718c08e3eec54b6d8c99c5f92efa9dd4c0fae99a2c86b60b7db4e0483c9ce",
+      "executable_files": [
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/test.sh"
+      ],
+      "folder": "deepswe_httpx-streaming-json-iteration",
+      "folder_digest": "8a2718c08e3eec54b6d8c99c5f92efa9dd4c0fae99a2c86b60b7db4e0483c9ce",
+      "task_id": "scale-ai/deepswe_httpx-streaming-json-iteration"
+    },
+    {
+      "digest": "1517f54547eadd9f49678a2f5775de86193f6b8416c118a3bad7d9ff80a94137",
+      "executable_files": [
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/test.sh"
+      ],
+      "folder": "deepswe_kcp-go-multiplexed-kcp-streams",
+      "folder_digest": "1517f54547eadd9f49678a2f5775de86193f6b8416c118a3bad7d9ff80a94137",
+      "task_id": "scale-ai/deepswe_kcp-go-multiplexed-kcp-streams"
+    },
+    {
+      "digest": "398688f1fabc343660af035f567cb3555367d712ee2d4b7c7e653a4e113ddacf",
+      "executable_files": [
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/test.sh"
+      ],
+      "folder": "deepswe_kombu-single-active-consumer-priority",
+      "folder_digest": "398688f1fabc343660af035f567cb3555367d712ee2d4b7c7e653a4e113ddacf",
+      "task_id": "scale-ai/deepswe_kombu-single-active-consumer-priority"
+    },
+    {
+      "digest": "e87765c4a73aad711fada207cab11f53902e9bb6f4c0dd476a59de70fc77cd51",
+      "executable_files": [
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/test.sh"
+      ],
+      "folder": "deepswe_mobly-grouped-test-barriers",
+      "folder_digest": "e87765c4a73aad711fada207cab11f53902e9bb6f4c0dd476a59de70fc77cd51",
+      "task_id": "scale-ai/deepswe_mobly-grouped-test-barriers"
+    },
+    {
+      "digest": "700f0789b2f4df73077705eb530c3ebe7db1ad8f2c1cede2060a0ab88407b72d",
+      "executable_files": [
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/test.sh"
+      ],
+      "folder": "deepswe_ofetch-per-origin-circuit-breaker",
+      "folder_digest": "700f0789b2f4df73077705eb530c3ebe7db1ad8f2c1cede2060a0ab88407b72d",
+      "task_id": "scale-ai/deepswe_ofetch-per-origin-circuit-breaker"
+    },
+    {
+      "digest": "3a7e0bbf4cdf2d4fbfe949cd7e590062473af1954a9cece04801d8d09cca4063",
+      "executable_files": [
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/test.sh"
+      ],
+      "folder": "deepswe_participle-grammar-conflict-analysis",
+      "folder_digest": "3a7e0bbf4cdf2d4fbfe949cd7e590062473af1954a9cece04801d8d09cca4063",
+      "task_id": "scale-ai/deepswe_participle-grammar-conflict-analysis"
+    },
+    {
+      "digest": "cf09cbec89838bba735298f99f7ae02be8c3c391a4ab849155688ebf1b6468ee",
+      "executable_files": [
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/test.sh"
+      ],
+      "folder": "deepswe_pwntools-tube-multiplexing",
+      "folder_digest": "cf09cbec89838bba735298f99f7ae02be8c3c391a4ab849155688ebf1b6468ee",
+      "task_id": "scale-ai/deepswe_pwntools-tube-multiplexing"
+    },
+    {
+      "digest": "4630096ecfce39c85d94254a7480a5995c290dbe8c0df8d0f90ebcc9503506e3",
+      "executable_files": [
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/test.sh"
+      ],
+      "folder": "deepswe_returns-validated-error-accumulation",
+      "folder_digest": "4630096ecfce39c85d94254a7480a5995c290dbe8c0df8d0f90ebcc9503506e3",
+      "task_id": "scale-ai/deepswe_returns-validated-error-accumulation"
+    },
+    {
+      "digest": "0705b0fe95965e3251ba289abd0836db8f80909606c48934f6cc0fc85b87ce22",
+      "executable_files": [
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/test.sh"
+      ],
+      "folder": "deepswe_sqlite-utils-safe-import-checkpoints",
+      "folder_digest": "0705b0fe95965e3251ba289abd0836db8f80909606c48934f6cc0fc85b87ce22",
+      "task_id": "scale-ai/deepswe_sqlite-utils-safe-import-checkpoints"
+    },
+    {
+      "digest": "385edc69d5c12826bf1e940d60c1dd6e304393eedd9021412e2ed18c9ed0145c",
+      "executable_files": [
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/test.sh"
+      ],
+      "folder": "deepswe_testem-bail-on-test-failure",
+      "folder_digest": "385edc69d5c12826bf1e940d60c1dd6e304393eedd9021412e2ed18c9ed0145c",
+      "task_id": "scale-ai/deepswe_testem-bail-on-test-failure"
+    },
+    {
+      "digest": "b5379eac3815627d8999d351a4ec7df81469afaa7ee6e13b0b2776545eca2d6d",
+      "executable_files": [
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/test.sh"
+      ],
+      "folder": "deepswe_tomlkit-toml-table-converters",
+      "folder_digest": "b5379eac3815627d8999d351a4ec7df81469afaa7ee6e13b0b2776545eca2d6d",
+      "task_id": "scale-ai/deepswe_tomlkit-toml-table-converters"
+    },
+    {
+      "digest": "437f5f165524033345a6a895fcb40a8c68d88bd53af6a5453a99457b963d9c32",
+      "executable_files": [
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/test.sh"
+      ],
+      "folder": "deepswe_vitest-duration-sharding",
+      "folder_digest": "437f5f165524033345a6a895fcb40a8c68d88bd53af6a5453a99457b963d9c32",
+      "task_id": "scale-ai/deepswe_vitest-duration-sharding"
+    },
+    {
+      "digest": "ff23378fb41bc0d059b719602a3520c464427c08492f45ac3e09e0f0c80b5864",
+      "executable_files": [
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/test.sh"
+      ],
+      "folder": "deepswe_wazero-multi-module-snapshots",
+      "folder_digest": "ff23378fb41bc0d059b719602a3520c464427c08492f45ac3e09e0f0c80b5864",
+      "task_id": "scale-ai/deepswe_wazero-multi-module-snapshots"
+    },
+    {
+      "digest": "f0f42376528f2f2a6a93a951e98fd31a5a31d59c34e6ca9197f1f869c61dd9bc",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/master_validator_script.sh",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/master_validator_script.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "rf_task-69391d8d1ce51c407be1e531",
+      "folder_digest": "f0f42376528f2f2a6a93a951e98fd31a5a31d59c34e6ca9197f1f869c61dd9bc",
+      "task_id": "scale-ai/rf_task-69391d8d1ce51c407be1e531"
+    },
+    {
+      "digest": "0c66128caecd5d313e32cb7e77196ab7e2614f0d887b20259963fd65b49d3e97",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/master_validator_script.sh",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/master_validator_script.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "rf_task-69391d8d1ce51c407be1e533",
+      "folder_digest": "0c66128caecd5d313e32cb7e77196ab7e2614f0d887b20259963fd65b49d3e97",
+      "task_id": "scale-ai/rf_task-69391d8d1ce51c407be1e533"
+    },
+    {
+      "digest": "d2b99ee808bfc6ade39a33056f8a36a15e35d2fc36b545da6569c08ee1836f6b",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/master_validator_script.sh",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/master_validator_script.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "rf_task-694b4b99829f00e24fd11885",
+      "folder_digest": "d2b99ee808bfc6ade39a33056f8a36a15e35d2fc36b545da6569c08ee1836f6b",
+      "task_id": "scale-ai/rf_task-694b4b99829f00e24fd11885"
+    },
+    {
+      "digest": "92b0280b8a15a08735067f47701f4d4f511999b82c0dcd9577e34edc079e1b2d",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/master_validator_script.sh",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/master_validator_script.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "rf_task-694b4b99829f00e24fd11889",
+      "folder_digest": "92b0280b8a15a08735067f47701f4d4f511999b82c0dcd9577e34edc079e1b2d",
+      "task_id": "scale-ai/rf_task-694b4b99829f00e24fd11889"
+    },
+    {
+      "digest": "18e5fd66e87685d78bebd3a15ccf7faf2cb90ad49bc42af2fe5b1562181d87fe",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/master_validator_script.sh",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/master_validator_script.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "rf_task-694b4b99829f00e24fd11891",
+      "folder_digest": "18e5fd66e87685d78bebd3a15ccf7faf2cb90ad49bc42af2fe5b1562181d87fe",
+      "task_id": "scale-ai/rf_task-694b4b99829f00e24fd11891"
+    },
+    {
+      "digest": "fbfb30eacc360f5a191f2e55129006e6a840c0526f2ed714cf04ca4427cf7501",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/master_validator_script.sh",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/master_validator_script.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "rf_task-694b4b99829f00e24fd118a1",
+      "folder_digest": "fbfb30eacc360f5a191f2e55129006e6a840c0526f2ed714cf04ca4427cf7501",
+      "task_id": "scale-ai/rf_task-694b4b99829f00e24fd118a1"
+    },
+    {
+      "digest": "9c54bc27b4fe732bf8d960737e05ec4e505b657b15cb9fc1e081c84eca1328a8",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/master_validator_script.sh",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/master_validator_script.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "rf_task-696719205599a51110d4b40c",
+      "folder_digest": "9c54bc27b4fe732bf8d960737e05ec4e505b657b15cb9fc1e081c84eca1328a8",
+      "task_id": "scale-ai/rf_task-696719205599a51110d4b40c"
+    },
+    {
+      "digest": "0404d493f9fc4741532c041853f524e174ef2021418f7b84552ca5b99b352a7d",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/master_validator_script.sh",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/master_validator_script.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "rf_task-696719205599a51110d4b428",
+      "folder_digest": "0404d493f9fc4741532c041853f524e174ef2021418f7b84552ca5b99b352a7d",
+      "task_id": "scale-ai/rf_task-696719205599a51110d4b428"
+    },
+    {
+      "digest": "0ee986271fc2a3d08e3f325f39e2b5245797b3647c1e97611d466b0b799a3656",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/master_validator_script.sh",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/master_validator_script.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "rf_task-696719205599a51110d4b434",
+      "folder_digest": "0ee986271fc2a3d08e3f325f39e2b5245797b3647c1e97611d466b0b799a3656",
+      "task_id": "scale-ai/rf_task-696719205599a51110d4b434"
+    },
+    {
+      "digest": "2b7b092b729a2039ed0fce89953afbe44da51aff89e7a10cad2a091c43e00804",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/master_validator_script.sh",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/master_validator_script.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "rf_task-696719205599a51110d4b436",
+      "folder_digest": "2b7b092b729a2039ed0fce89953afbe44da51aff89e7a10cad2a091c43e00804",
+      "task_id": "scale-ai/rf_task-696719205599a51110d4b436"
+    },
+    {
+      "digest": "6b11b7b0ba8de69682b183809da4a92cfa508ba04590d477c135084c3f54f5c2",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/master_validator_script.sh",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/master_validator_script.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "rf_task-696719205599a51110d4b440",
+      "folder_digest": "6b11b7b0ba8de69682b183809da4a92cfa508ba04590d477c135084c3f54f5c2",
+      "task_id": "scale-ai/rf_task-696719205599a51110d4b440"
+    },
+    {
+      "digest": "6c56260e49bf9af81a676f173380ddfd947e5f7ae961bf9a7a74f7740f10c44d",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/master_validator_script.sh",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/master_validator_script.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "rf_task-696719205599a51110d4b441",
+      "folder_digest": "6c56260e49bf9af81a676f173380ddfd947e5f7ae961bf9a7a74f7740f10c44d",
+      "task_id": "scale-ai/rf_task-696719205599a51110d4b441"
+    },
+    {
+      "digest": "80ea19c2e22d450a5f1e2a9c20bcc4ef912a0d6c2c53df185f153894a5080e97",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/master_validator_script.sh",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/master_validator_script.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "rf_task-696719205599a51110d4b446",
+      "folder_digest": "80ea19c2e22d450a5f1e2a9c20bcc4ef912a0d6c2c53df185f153894a5080e97",
+      "task_id": "scale-ai/rf_task-696719205599a51110d4b446"
+    },
+    {
+      "digest": "01f6233430f502d931d0bebb7d6d062992db7332b5fd019a1db8645c3f4d7634",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/master_validator_script.sh",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/master_validator_script.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "rf_task-696719205599a51110d4b447",
+      "folder_digest": "01f6233430f502d931d0bebb7d6d062992db7332b5fd019a1db8645c3f4d7634",
+      "task_id": "scale-ai/rf_task-696719205599a51110d4b447"
+    },
+    {
+      "digest": "f8b1987f9fa1339aa7394cd2a4fde4e2a901e33819088049d2f9a3004f8b2ee1",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/master_validator_script.sh",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/master_validator_script.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "rf_task-696719205599a51110d4b451",
+      "folder_digest": "f8b1987f9fa1339aa7394cd2a4fde4e2a901e33819088049d2f9a3004f8b2ee1",
+      "task_id": "scale-ai/rf_task-696719205599a51110d4b451"
+    },
+    {
+      "digest": "42b3597dbdff3df90b3e4880b4ccfc42ac2a7226ee1fb1997e9bd42a72b919da",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/master_validator_script.sh",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/master_validator_script.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "rf_task-696719205599a51110d4b455",
+      "folder_digest": "42b3597dbdff3df90b3e4880b4ccfc42ac2a7226ee1fb1997e9bd42a72b919da",
+      "task_id": "scale-ai/rf_task-696719205599a51110d4b455"
+    },
+    {
+      "digest": "40a117783bb810ca47b5f27822ad7eca2f374b02d907e2e7844eaf8960285440",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/master_validator_script.sh",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/master_validator_script.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "rf_task-696719205599a51110d4b458",
+      "folder_digest": "40a117783bb810ca47b5f27822ad7eca2f374b02d907e2e7844eaf8960285440",
+      "task_id": "scale-ai/rf_task-696719205599a51110d4b458"
+    },
+    {
+      "digest": "89503f34ff60f4257aad78f839a055e49822e5a39b5963f9b648d621ac1e921e",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/master_validator_script.sh",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/master_validator_script.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "rf_task-696719205599a51110d4b476",
+      "folder_digest": "89503f34ff60f4257aad78f839a055e49822e5a39b5963f9b648d621ac1e921e",
+      "task_id": "scale-ai/rf_task-696719205599a51110d4b476"
+    },
+    {
+      "digest": "d1df4f2384d093677ce877c8d3582d87d3566b7243627106f1e1375160052b5b",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/master_validator_script.sh",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/master_validator_script.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "rf_task-69b7c2a04b6f8ff9ed98812f",
+      "folder_digest": "d1df4f2384d093677ce877c8d3582d87d3566b7243627106f1e1375160052b5b",
+      "task_id": "scale-ai/rf_task-69b7c2a04b6f8ff9ed98812f"
+    },
+    {
+      "digest": "1817d03585da76e87b8f423567058a29f93f36cc189605142c3a26efb2146611",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/master_validator_script.sh",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/master_validator_script.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "rf_task-69b7c2a04b6f8ff9ed988137",
+      "folder_digest": "1817d03585da76e87b8f423567058a29f93f36cc189605142c3a26efb2146611",
+      "task_id": "scale-ai/rf_task-69b7c2a04b6f8ff9ed988137"
+    },
+    {
+      "digest": "63eb6d6cbfbcb51d9e725e4c0d8a73afd62c72587a6ffd5701dfca92c8d05aeb",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/master_validator_script.sh",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/master_validator_script.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "rf_task-69b7c2a04b6f8ff9ed98813b",
+      "folder_digest": "63eb6d6cbfbcb51d9e725e4c0d8a73afd62c72587a6ffd5701dfca92c8d05aeb",
+      "task_id": "scale-ai/rf_task-69b7c2a04b6f8ff9ed98813b"
+    },
+    {
+      "digest": "316beac962d353d695f5cb7f4711dafd8a06f6b5aa6fb9a315a22e0b9d19e462",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/master_validator_script.sh",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/master_validator_script.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "rf_task-69b7c2a04b6f8ff9ed98813d",
+      "folder_digest": "316beac962d353d695f5cb7f4711dafd8a06f6b5aa6fb9a315a22e0b9d19e462",
+      "task_id": "scale-ai/rf_task-69b7c2a04b6f8ff9ed98813d"
+    },
+    {
+      "digest": "322a699dc397d66f6271431621a43fd47c01591373543b22755f95d5cb8080e1",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/master_validator_script.sh",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/master_validator_script.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "rf_task-69d196f015a150488265afb7",
+      "folder_digest": "322a699dc397d66f6271431621a43fd47c01591373543b22755f95d5cb8080e1",
+      "task_id": "scale-ai/rf_task-69d196f015a150488265afb7"
+    },
+    {
+      "digest": "971fd7d3f077bfeac766eefed3d8c47b1374420404fabd3d0e3fc40c59a3136a",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/master_validator_script.sh",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/master_validator_script.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "rf_task-69d196f015a150488265afb9",
+      "folder_digest": "971fd7d3f077bfeac766eefed3d8c47b1374420404fabd3d0e3fc40c59a3136a",
+      "task_id": "scale-ai/rf_task-69d196f015a150488265afb9"
+    },
+    {
+      "digest": "c84810444513c144d84c23b111a80851c520e6c15afde3f78e1e79ab378b5e0b",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/master_validator_script.sh",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/master_validator_script.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "rf_task-69d196f015a150488265afc1",
+      "folder_digest": "c84810444513c144d84c23b111a80851c520e6c15afde3f78e1e79ab378b5e0b",
+      "task_id": "scale-ai/rf_task-69d196f015a150488265afc1"
+    },
+    {
+      "digest": "e9dc46bb7e625c260595bd8d6520cccf00c89a7e5642f3e43bb33a4643bfc04d",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "swebenchpro_instance_ansible__ansible-4c5ce5a1a9e79a845aff4978cfeb72a0d4ecf7d6-v1055803c3a812189a1133297f7f5468579283f86",
+      "folder_digest": "e9dc46bb7e625c260595bd8d6520cccf00c89a7e5642f3e43bb33a4643bfc04d",
+      "task_id": "scale-ai/swebenchpro_instance_ansible__ansible-4c5ce5a1a9e79a845aff4978cfeb72a0d4ecf7d6-v1055803c3a812189a1133297f7f5468579283f86"
+    },
+    {
+      "digest": "3d99bc25e234b81a0bd3b348b7e60f4ac0ed4c4770e607755e8931e4f4e869af",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "swebenchpro_instance_ansible__ansible-c616e54a6e23fa5616a1d56d243f69576164ef9b-v1055803c3a812189a1133297f7f5468579283f86",
+      "folder_digest": "3d99bc25e234b81a0bd3b348b7e60f4ac0ed4c4770e607755e8931e4f4e869af",
+      "task_id": "scale-ai/swebenchpro_instance_ansible__ansible-c616e54a6e23fa5616a1d56d243f69576164ef9b-v1055803c3a812189a1133297f7f5468579283f86"
+    },
+    {
+      "digest": "ef8c7cc3a1b05012af85eba7ff9e5bcd592f7e28c37af94b9b305449fc15670b",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "swebenchpro_instance_ansible__ansible-e40889e7112ae00a21a2c74312b330e67a766cc0-v1055803c3a812189a1133297f7f5468579283f86",
+      "folder_digest": "ef8c7cc3a1b05012af85eba7ff9e5bcd592f7e28c37af94b9b305449fc15670b",
+      "task_id": "scale-ai/swebenchpro_instance_ansible__ansible-e40889e7112ae00a21a2c74312b330e67a766cc0-v1055803c3a812189a1133297f7f5468579283f86"
+    },
+    {
+      "digest": "a9198a90fd3c0705c1026353c95e4755478803e9b1aec7fc02a2f3689d7c87a3",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "swebenchpro_instance_element-hq__element-web-d06cf09bf0b3d4a0fbe6bd32e4115caea2083168-vnan",
+      "folder_digest": "a9198a90fd3c0705c1026353c95e4755478803e9b1aec7fc02a2f3689d7c87a3",
+      "task_id": "scale-ai/swebenchpro_instance_element-hq__element-web-d06cf09bf0b3d4a0fbe6bd32e4115caea2083168-vnan"
+    },
+    {
+      "digest": "52aac91747c506e7f84eaae829cac1bf5c4e921a431afe21ce76bff7a4a8171b",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "swebenchpro_instance_element-hq__element-web-fe14847bb9bb07cab1b9c6c54335ff22ca5e516a-vnan",
+      "folder_digest": "52aac91747c506e7f84eaae829cac1bf5c4e921a431afe21ce76bff7a4a8171b",
+      "task_id": "scale-ai/swebenchpro_instance_element-hq__element-web-fe14847bb9bb07cab1b9c6c54335ff22ca5e516a-vnan"
+    },
+    {
+      "digest": "fcd307b682656c4699e116c2da4dc7789bfa7f63a3b2a2bff8e4e00e652183cc",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "swebenchpro_instance_flipt-io__flipt-96820c3ad10b0b2305e8877b6b303f7fafdf815f",
+      "folder_digest": "fcd307b682656c4699e116c2da4dc7789bfa7f63a3b2a2bff8e4e00e652183cc",
+      "task_id": "scale-ai/swebenchpro_instance_flipt-io__flipt-96820c3ad10b0b2305e8877b6b303f7fafdf815f"
+    },
+    {
+      "digest": "ebe0480a5155920c77f970976b1f95b5a789837e5375f46e38d2c8a484d79356",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "swebenchpro_instance_flipt-io__flipt-c1728053367c753688f114ec26e703c8fdeda125",
+      "folder_digest": "ebe0480a5155920c77f970976b1f95b5a789837e5375f46e38d2c8a484d79356",
+      "task_id": "scale-ai/swebenchpro_instance_flipt-io__flipt-c1728053367c753688f114ec26e703c8fdeda125"
+    },
+    {
+      "digest": "c172602afd8190cdc79e7bbdf8f48ffbf4b1151d88500bd43742c4df66d42e42",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "swebenchpro_instance_flipt-io__flipt-e5fe37c379e1eec2dd3492c5737c0be761050b26",
+      "folder_digest": "c172602afd8190cdc79e7bbdf8f48ffbf4b1151d88500bd43742c4df66d42e42",
+      "task_id": "scale-ai/swebenchpro_instance_flipt-io__flipt-e5fe37c379e1eec2dd3492c5737c0be761050b26"
+    },
+    {
+      "digest": "a5720b426ef0a146d417460e940329671abe377310bb905cc6fc57ed4a679e46",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "swebenchpro_instance_future-architect__vuls-7eb77f5b5127c847481bcf600b4dca2b7a85cf3e",
+      "folder_digest": "a5720b426ef0a146d417460e940329671abe377310bb905cc6fc57ed4a679e46",
+      "task_id": "scale-ai/swebenchpro_instance_future-architect__vuls-7eb77f5b5127c847481bcf600b4dca2b7a85cf3e"
+    },
+    {
+      "digest": "34832e3c850d6946ce849e23eb3f54521469c87a19b8022b4c854caf02dc8969",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "swebenchpro_instance_gravitational__teleport-d6ffe82aaf2af1057b69c61bf9df777f5ab5635a-vee9b09fb20c43af7e520f57e9239bbcf46b7113d",
+      "folder_digest": "34832e3c850d6946ce849e23eb3f54521469c87a19b8022b4c854caf02dc8969",
+      "task_id": "scale-ai/swebenchpro_instance_gravitational__teleport-d6ffe82aaf2af1057b69c61bf9df777f5ab5635a-vee9b09fb20c43af7e520f57e9239bbcf46b7113d"
+    },
+    {
+      "digest": "4433d0a50e89cc942b66a007f268aa4813ac6b35db61d98e010d85f073f0c9bf",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "swebenchpro_instance_gravitational__teleport-f432a71a13e698b6e1c4672a2e9e9c1f32d35c12",
+      "folder_digest": "4433d0a50e89cc942b66a007f268aa4813ac6b35db61d98e010d85f073f0c9bf",
+      "task_id": "scale-ai/swebenchpro_instance_gravitational__teleport-f432a71a13e698b6e1c4672a2e9e9c1f32d35c12"
+    },
+    {
+      "digest": "b806682b27514c79c1644c5fcea8b143a67af2366b1953f6c82ed602005f6dbe",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "swebenchpro_instance_internetarchive__openlibrary-0a90f9f0256e4f933523e9842799e39f95ae29ce-v76304ecdb3a5954fcf13feb710e8c40fcf24b73c",
+      "folder_digest": "b806682b27514c79c1644c5fcea8b143a67af2366b1953f6c82ed602005f6dbe",
+      "task_id": "scale-ai/swebenchpro_instance_internetarchive__openlibrary-0a90f9f0256e4f933523e9842799e39f95ae29ce-v76304ecdb3a5954fcf13feb710e8c40fcf24b73c"
+    },
+    {
+      "digest": "d841571971a78a76f265c63b1d3a8baafc1dd769f8f3b7517c96d685c00fb15f",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "swebenchpro_instance_internetarchive__openlibrary-4b7ea2977be2747496ba792a678940baa985f7ea-v0f5aece3601a5b4419f7ccec1dbda2071be28ee4",
+      "folder_digest": "d841571971a78a76f265c63b1d3a8baafc1dd769f8f3b7517c96d685c00fb15f",
+      "task_id": "scale-ai/swebenchpro_instance_internetarchive__openlibrary-4b7ea2977be2747496ba792a678940baa985f7ea-v0f5aece3601a5b4419f7ccec1dbda2071be28ee4"
+    },
+    {
+      "digest": "aeb18aa877f7ef5f51719cf8978d56b0b989fd50ae1725bdc3beeeaf6144c2c1",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "swebenchpro_instance_internetarchive__openlibrary-5de7de19211e71b29b2f2ba3b1dff2fe065d660f-v08d8e8889ec945ab821fb156c04c7d2e2810debb",
+      "folder_digest": "aeb18aa877f7ef5f51719cf8978d56b0b989fd50ae1725bdc3beeeaf6144c2c1",
+      "task_id": "scale-ai/swebenchpro_instance_internetarchive__openlibrary-5de7de19211e71b29b2f2ba3b1dff2fe065d660f-v08d8e8889ec945ab821fb156c04c7d2e2810debb"
+    },
+    {
+      "digest": "aa0a89462cade135772087a89998ae3b4e339a244e0c750103efb775146f64f8",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "swebenchpro_instance_internetarchive__openlibrary-b67138b316b1e9c11df8a4a8391fe5cc8e75ff9f-ve8c8d62a2b60610a3c4631f5f23ed866bada9818",
+      "folder_digest": "aa0a89462cade135772087a89998ae3b4e339a244e0c750103efb775146f64f8",
+      "task_id": "scale-ai/swebenchpro_instance_internetarchive__openlibrary-b67138b316b1e9c11df8a4a8391fe5cc8e75ff9f-ve8c8d62a2b60610a3c4631f5f23ed866bada9818"
+    },
+    {
+      "digest": "0f9f8ad8728f1565bd2c2fe60b626eefd9aadc74ee92ab0aa476db7a64dd24be",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "swebenchpro_instance_internetarchive__openlibrary-d40ec88713dc95ea791b252f92d2f7b75e107440-v13642507b4fc1f8d234172bf8129942da2c2ca26",
+      "folder_digest": "0f9f8ad8728f1565bd2c2fe60b626eefd9aadc74ee92ab0aa476db7a64dd24be",
+      "task_id": "scale-ai/swebenchpro_instance_internetarchive__openlibrary-d40ec88713dc95ea791b252f92d2f7b75e107440-v13642507b4fc1f8d234172bf8129942da2c2ca26"
+    },
+    {
+      "digest": "c0624d133f19e8095d935ab81b860cc3d2243138e948496d2814acf0187a3031",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "swebenchpro_instance_navidrome__navidrome-3972616585e82305eaf26aa25697b3f5f3082288",
+      "folder_digest": "c0624d133f19e8095d935ab81b860cc3d2243138e948496d2814acf0187a3031",
+      "task_id": "scale-ai/swebenchpro_instance_navidrome__navidrome-3972616585e82305eaf26aa25697b3f5f3082288"
+    },
+    {
+      "digest": "3540a2e526f59302b1607a8fb06d405e286c01bc23aec07227aa27bb42dfd701",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "swebenchpro_instance_nodebb__nodebb-8168c6c40707478f71b8af60300830fe554c778c-vf2cf3cbd463b7ad942381f1c6d077626485a1e9e",
+      "folder_digest": "3540a2e526f59302b1607a8fb06d405e286c01bc23aec07227aa27bb42dfd701",
+      "task_id": "scale-ai/swebenchpro_instance_nodebb__nodebb-8168c6c40707478f71b8af60300830fe554c778c-vf2cf3cbd463b7ad942381f1c6d077626485a1e9e"
+    },
+    {
+      "digest": "cae8f92127253ed5f48a88887b1dfa6bb9098f26637b5a4115e9d7bb5ae142bb",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "swebenchpro_instance_nodebb__nodebb-f083cd559d69c16481376868c8da65172729c0ca-vnan",
+      "folder_digest": "cae8f92127253ed5f48a88887b1dfa6bb9098f26637b5a4115e9d7bb5ae142bb",
+      "task_id": "scale-ai/swebenchpro_instance_nodebb__nodebb-f083cd559d69c16481376868c8da65172729c0ca-vnan"
+    },
+    {
+      "digest": "dd402c58fd22b22be323c485cac6a506541a83f5fff3cbec3b9807d269391f62",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "swebenchpro_instance_protonmail__webclients-e65cc5f33719e02e1c378146fb981d27bc24bdf4",
+      "folder_digest": "dd402c58fd22b22be323c485cac6a506541a83f5fff3cbec3b9807d269391f62",
+      "task_id": "scale-ai/swebenchpro_instance_protonmail__webclients-e65cc5f33719e02e1c378146fb981d27bc24bdf4"
+    },
+    {
+      "digest": "5c94566d832e7afbf3747d73da80b1ed73f6bb9b98c540da32be2005348129c4",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "swebenchpro_instance_qutebrowser__qutebrowser-70248f256f93ed9b1984494d0a1a919ddd774892-v2ef375ac784985212b1805e1d0431dc8f1b3c171",
+      "folder_digest": "5c94566d832e7afbf3747d73da80b1ed73f6bb9b98c540da32be2005348129c4",
+      "task_id": "scale-ai/swebenchpro_instance_qutebrowser__qutebrowser-70248f256f93ed9b1984494d0a1a919ddd774892-v2ef375ac784985212b1805e1d0431dc8f1b3c171"
+    },
+    {
+      "digest": "d2c9b4089802ade45307b21103bc890e2c9a9ee273e22c7157e413ab9d4fabec",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "swebenchpro_instance_qutebrowser__qutebrowser-96b997802e942937e81d2b8a32d08f00d3f4bc4e-v5fc38aaf22415ab0b70567368332beee7955b367",
+      "folder_digest": "d2c9b4089802ade45307b21103bc890e2c9a9ee273e22c7157e413ab9d4fabec",
+      "task_id": "scale-ai/swebenchpro_instance_qutebrowser__qutebrowser-96b997802e942937e81d2b8a32d08f00d3f4bc4e-v5fc38aaf22415ab0b70567368332beee7955b367"
+    },
+    {
+      "digest": "7e698725c9a18306e4bbd517ec4e300ac798aca337205acede40ee3b06080dbe",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "swebenchpro_instance_qutebrowser__qutebrowser-bedc9f7fadf93f83d8dee95feeecb9922b6f063f-v2ef375ac784985212b1805e1d0431dc8f1b3c171",
+      "folder_digest": "7e698725c9a18306e4bbd517ec4e300ac798aca337205acede40ee3b06080dbe",
+      "task_id": "scale-ai/swebenchpro_instance_qutebrowser__qutebrowser-bedc9f7fadf93f83d8dee95feeecb9922b6f063f-v2ef375ac784985212b1805e1d0431dc8f1b3c171"
+    },
+    {
+      "digest": "4cfac0e2995c5fb2df71c25bc5f1145df3a299df2c4ac3e77dad279db38baa04",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "swebenchpro_instance_qutebrowser__qutebrowser-deeb15d6f009b3ca0c3bd503a7cef07462bd16b4-v363c8a7e5ccdf6968fc7ab84a2053ac78036691d",
+      "folder_digest": "4cfac0e2995c5fb2df71c25bc5f1145df3a299df2c4ac3e77dad279db38baa04",
+      "task_id": "scale-ai/swebenchpro_instance_qutebrowser__qutebrowser-deeb15d6f009b3ca0c3bd503a7cef07462bd16b4-v363c8a7e5ccdf6968fc7ab84a2053ac78036691d"
+    },
+    {
+      "digest": "278a2fa0ae1bc1a62b076d1bcafcec30c63a125b0b51c32e5755fd33d2d670be",
+      "executable_files": [
+        "solution/solve.sh",
+        "steps/01_plan/tests/test.sh",
+        "steps/02_implement/tests/test.sh",
+        "steps/03_handoff/tests/test.sh",
+        "steps/04_write_tests/tests/test.sh",
+        "steps/05_test_handoff/tests/canonical_test.sh",
+        "steps/05_test_handoff/tests/handoff_metrics.py",
+        "steps/05_test_handoff/tests/run_script.sh",
+        "steps/05_test_handoff/tests/test.sh",
+        "tests/run_script.sh",
+        "tests/test.sh"
+      ],
+      "folder": "swebenchpro_instance_qutebrowser__qutebrowser-fea33d607fde83cf505b228238cf365936437a63-v9f8e9d96c85c85a605e382f1510bd08563afc566",
+      "folder_digest": "278a2fa0ae1bc1a62b076d1bcafcec30c63a125b0b51c32e5755fd33d2d670be",
+      "task_id": "scale-ai/swebenchpro_instance_qutebrowser__qutebrowser-fea33d607fde83cf505b228238cf365936437a63-v9f8e9d96c85c85a605e382f1510bd08563afc566"
+    }
+  ],
+  "taskset_id": "swe_interact",
+  "taskset_version": "0.1.0"
+}

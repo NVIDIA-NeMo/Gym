@@ -1,0 +1,48 @@
+name: skillsbench/harbor
+version: 0.1.0
+kind: benchmark
+description: The 87 official SkillsBench tasks with skills enabled by default.
+maintainers:
+- abukharin-nv
+capabilities:
+- tool_and_computer_use
+- tool_and_computer_use/file_operations
+- instruction_and_format_following
+- instruction_and_format_following/structured_output
+- instruction_and_format_following/instruction_following
+- reasoning
+- reasoning/quantitative_reasoning
+- coding
+- coding/scientific_coding
+- coding/debugging_and_testing
+- coding/repository_coding
+- coding/code_generation
+- data_analysis
+- data_analysis/tabular_data_analysis
+- data_analysis/data_transformation
+- knowledge
+- knowledge/expert_knowledge
+- retrieval_and_grounding
+- retrieval_and_grounding/evidence_synthesis
+- planning_and_autonomy
+- planning_and_autonomy/optimization
+- multimodal_input_understanding
+- multimodal_input_understanding/structured_visual_artifact_understanding
+domains:
+- computer_science
+- engineering
+- artificial_intelligence
+- earth_environmental_science
+- general
+- cybersecurity
+- finance
+licensing: Apache-2.0
+requirements:
+  gpu: false
+  network: public
+overlaps_with:
+- skillsbench_no_skill
+primary_metric: mean/reward
+data_access: public
+intended_use: evaluation
+source_revision: 12ebd8653093e0734c7902835cb20c054196026c

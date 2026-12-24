@@ -33,7 +33,7 @@ STAGING_DIR = BENCHMARK_DIR / "data"
 ENTRIES_DIR = GYM_ROOT / "environments" / "harbor"
 DATASETS = {"with-skill": "skillsbench", "no-skill": "skillsbench_no_skill"}
 # The files an entry commits beside its tasks: what the repository's .gitignore keeps under environments/harbor/.
-ENTRY_FILES = ("README.md", "dataset.toml")
+ENTRY_FILES = ("README.md", "dataset.toml", "taskset-index.json")
 ENTRY_SUFFIXES = (".yaml",)
 # Where the with-skill condition's skills land at seed: the environment server uploads the task's
 # `environment/skills/` there, and harnesses read the path from the task context. Harbor's own skills example uses
