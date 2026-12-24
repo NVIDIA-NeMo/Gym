@@ -3408,6 +3408,8 @@ _AGGREGATION_DROPPED_KEYS = frozenset(
         NG_ROW_MEDIA_KEY,
     }
 )
+# Metrics-only aggregation reads a large saved row without these values: `/aggregate_metrics` never receives them.
+_METRICS_ONLY_SKIP_KEYS = frozenset({NG_TRAJECTORY_KEY, NG_AGENT_OBSERVATIONS_KEY})
 
 
 def _metric_input_row(result: Mapping[str, Any]) -> dict[str, Any]:
@@ -7412,7 +7414,11 @@ class RolloutAggregationHelper(BaseModel):
         for shard_path in input_paths:
             shard = Path(shard_path)
             history = RolloutStore.read(
-                shard, import_legacy=False, retry_terminal_timeouts=config.retry_terminal_timeouts
+                shard,
+                import_legacy=False,
+                retry_terminal_timeouts=config.retry_terminal_timeouts,
+                # A merge copies whole rows; recomputing metrics in place does not need trajectories.
+                skip_keys=frozenset() if config.merge_shards else _METRICS_ONLY_SKIP_KEYS,
             )
             health_histories[shard] = history
             if history is not None:
@@ -7427,9 +7433,10 @@ class RolloutAggregationHelper(BaseModel):
                 ]
                 results.extend(selected)
                 media_rows.extend((row, history.output.parent) for row in selected if NG_ROW_MEDIA_KEY in row)
-                with open(shard_path, "rb") as f:
-                    sha256 = hashlib.file_digest(f, "sha256").hexdigest()
-                    shard_digests[shard_path] = (f.tell(), sha256)
+                if config.merge_shards:  # only the merged file's shard list names the digests
+                    with open(shard_path, "rb") as f:
+                        sha256 = hashlib.file_digest(f, "sha256").hexdigest()
+                        shard_digests[shard_path] = (f.tell(), sha256)
                 continue
             legacy_paths.append(shard)
             keys = shard_keys[str(shard)] = set()
