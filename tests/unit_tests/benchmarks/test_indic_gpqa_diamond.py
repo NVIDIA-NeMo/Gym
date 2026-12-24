@@ -316,11 +316,10 @@ def test_missing_local_source_is_actionable(tmp_path):
         module.prepare(languages=["hi"], source_path=tmp_path / "missing.parquet")
 
 
-def test_manifest_matches_resolved_grading_mode(monkeypatch):
+def test_manifest_matches_resolved_grading_mode():
     from nemo_gym.environment import validation
 
     # Exercise real composition validation without requiring benchmark data in unit tests.
-    monkeypatch.setattr(validation, "_validate_dataset", lambda *args, **kwargs: None)
-    report = validation.validate_environment(module.DIRECTORY / "manifest.yaml")
+    report = validation.validate_environment(module.DIRECTORY / "manifest.yaml", validate_datasets=False)
     assert report.grading_mode == "lenient_answer_colon_md"
     assert report.synchronized_fields == ()

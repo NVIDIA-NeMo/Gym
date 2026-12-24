@@ -282,6 +282,73 @@ def test_materialized_task_rows_are_checked_as_the_environment_server_reads_them
         validate_environment(path)
 
 
+def _prepared_row(**fields: object) -> dict:
+    return {"responses_create_params": {"input": [{"role": "user", "content": "What is 1 + 1?"}]}, **fields}
+
+
+@pytest.mark.parametrize("id_field", ["task_id", "problem_id", "instance_id"])
+def test_benchmark_rows_with_their_own_task_id_are_not_reported(tmp_path: Path, id_field: str) -> None:
+    path = _benchmark_rows(
+        tmp_path, [_prepared_row(**{id_field: "a"}), _prepared_row(**{id_field: 7})], environment_server=None
+    )
+
+    report = validate_environment(path)
+
+    assert report.datasets[0].rows_without_task_id == 0
+    assert report.warnings == ()
+
+
+def test_benchmark_rows_without_a_task_id_are_reported_as_a_warning(tmp_path: Path) -> None:
+    # An id inside verifier_metadata or under another name is not the row's own id, as `gym eval plan` reads it.
+    rows = [
+        _prepared_row(task_id="a"),
+        _prepared_row(verifier_metadata={"task_id": "b"}),
+        _prepared_row(id="c"),
+        _prepared_row(task_id=None),
+    ]
+    path = _benchmark_rows(tmp_path, rows, environment_server=None)
+
+    report = validate_environment(path)
+
+    assert report.datasets[0].rows == 4
+    assert report.datasets[0].rows_without_task_id == 3
+    assert report.warnings == (
+        "Benchmark dataset 'example': 3 of 4 rows have no task id (none of ['task_id', 'problem_id', 'instance_id']), "
+        "so `gym eval plan` and `plan_benchmark` refuse them. Write a `task_id` in prepare.py that does not depend on "
+        "row order: the source's own id, or else the row's position in the pinned source.",
+    )
+
+
+def test_template_benchmark_rows_are_checked_for_a_task_id_before_the_template_applies(tmp_path: Path) -> None:
+    path = _asset(tmp_path, kind="benchmark")
+
+    assert validate_environment(path).datasets[0].rows_without_task_id == 1
+
+    (path.parent / "data/example.jsonl").write_text(
+        json.dumps({"task_id": "0", "question": "What is 1 + 1?", "expected_answer": "2"}) + "\n"
+    )
+
+    assert validate_environment(path).warnings == ()
+
+
+def test_materialized_benchmark_rows_are_not_reported_for_a_task_id(tmp_path: Path) -> None:
+    path = _benchmark_rows(tmp_path, [_task_row("1"), _task_row("2")])
+
+    report = validate_environment(path)
+
+    assert report.datasets[0].rows_without_task_id == 0
+    assert report.warnings == ()
+
+
+def test_example_dataset_rows_are_not_checked_for_a_task_id(tmp_path: Path) -> None:
+    # An environment's example rows feed no plan, so only benchmark datasets are checked.
+    report = validate_environment(_asset(tmp_path))
+
+    assert report.datasets[0].type == "example"
+    assert report.datasets[0].rows_without_task_id == 0
+    assert report.warnings == ()
+
+
 def test_prompt_templates_are_refused_for_materialized_task_rows(tmp_path: Path) -> None:
     path = _benchmark_rows(tmp_path, [_task_row()], prompt_source="template")
 
