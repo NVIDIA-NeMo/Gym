@@ -29,6 +29,7 @@ from nemo_gym.data.prompt import (
     materialize_prompts,
     validate_prompt_compatibility,
 )
+from nemo_gym.data.task_materialization import materialize_task
 
 
 @pytest.fixture(autouse=True)
@@ -186,7 +187,11 @@ class TestValidatePromptCompatibility:
         rows = [
             {"responses_create_params": {"input": [{"role": "user", "content": "baked"}]}},
             {"question": "raw"},
-            {"responses_create_params": {"input": [{"role": "user", "content": "also baked"}]}},
+            materialize_task(
+                {"responses_create_params": {"input": [{"role": "user", "content": "also baked"}]}},
+                taskset="dates:test",
+                task_index=0,
+            ),
         ]
         with pytest.raises(ValueError, match=r"mutually exclusive.*Violating rows: \[0, 2\]"):
             validate_prompt_compatibility(rows, self._config())
@@ -223,6 +228,38 @@ class TestApplyPromptToRow:
         row = {"question": "test", "responses_create_params": "not_a_dict"}
         result = apply_prompt_to_row(row, self._config())
         assert result["responses_create_params"] == {"input": [{"role": "user", "content": "test"}]}
+
+    @pytest.mark.parametrize("task_data_nested", [False, True])
+    def test_materialized_task_prompt_keeps_task_input_and_request_params(self, task_data_nested):
+        fields = {"task_id": "t1", "date_text": "05/11/02", "expected_answer": "2002-11-05"}
+        params = {"tools": [{"type": "function", "name": "parse_date"}], "temperature": 0.7}
+        row = materialize_task({**fields, "responses_create_params": params}, taskset="dates:test")
+        row["task_source"] = "date fixtures"
+        if task_data_nested:
+            row["task_input"] = {"task_data": fields, "responses_create_params": params}
+        original_task_input = row["task_input"].copy()
+
+        result = apply_prompt_to_row(
+            row,
+            PromptConfig(system="Use {expected_answer} style from {task_source}.", user="{task_id} date: {date_text}"),
+        )
+
+        assert result == {
+            "task_id": {"taskset": "dates:test", "task_id": "t1"},
+            "task_source": "date fixtures",
+            "task_input": {
+                **original_task_input,
+                "responses_create_params": {
+                    **params,
+                    "input": [
+                        {"role": "system", "content": "Use 2002-11-05 style from date fixtures."},
+                        {"role": "user", "content": "t1 date: 05/11/02"},
+                    ],
+                },
+            },
+        }
+        assert row["task_input"] == original_task_input
+        assert "input" not in params
 
 
 class TestMaterializePrompts:
