@@ -14,8 +14,8 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from nemo_gym import _resolve_under_cwd_or_install
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
-from nemo_gym.core import NeMoGymChatCompletion, NeMoGymChatCompletionCreateParamsNonStreaming
-from nemo_gym.verification import call_judge
+from nemo_gym.core import JUDGE_UNPARSEABLE, NeMoGymChatCompletion, NeMoGymChatCompletionCreateParamsNonStreaming
+from nemo_gym.verification import JudgeError, call_judge
 from resources_servers.voicebench.scorers.base import ScoringResult
 
 
@@ -37,23 +37,42 @@ class JudgePrompt(BaseModel):
     user: str
 
 
+RATING_MIN = 1.0
+RATING_MAX = 5.0
+
+
+def _unparseable(reason: str, text: str | None) -> JudgeError:
+    shown = repr(text if text is None or len(text) <= 200 else text[:200] + "...")
+    return JudgeError(f"{reason}; judge reply {shown}", failure_kind=JUDGE_UNPARSEABLE)
+
+
 def parse_score(text: str | None) -> float:
-    """Match OpenEvaluator: accept any float, otherwise extract a boxed integer."""
+    """Extract the judge's rating: a bare number, ``[[N]]`` or ``\\boxed{N}``, finite and within 1 to 5.
+
+    The VoiceBench judge prompt asks for a 1 to 5 rating. A reply without a valid rating (no number, not finite,
+    or outside that range) is a judge that answered without a verdict, so this raises
+    ``JudgeError(failure_kind=JUDGE_UNPARSEABLE)``: ``judge_failsafe`` masks the row, it is left out of the metrics,
+    and recovery judges it again from its saved answer. The public VoiceBench evaluator would instead average
+    any float, so an out-of-range grade such as ``8`` would score 1.6.
+    """
     if text is None:
-        raise AttributeError("legacy judge content is None and cannot be stripped")
+        raise _unparseable("judge content is None", text)
     try:
-        return float(text)
+        value = float(text)
     except ValueError:
         match = re.search(r"\[\[(\d+)\]\]", text) or re.search(r"\\boxed\s*{\s*(\d+)\s*}", text)
         if match is None:
-            raise NotImplementedError("legacy OpenEvaluator cannot extract a rating") from None
-        return float(match.group(1))
+            raise _unparseable("judge reply has no rating", text) from None
+        value = float(match.group(1))
+    if not (math.isfinite(value) and RATING_MIN <= value <= RATING_MAX):
+        raise _unparseable(f"judge rating {value} is not a finite number from 1 to 5", text)
+    return value
 
 
 def score_outputs(
     outputs: list[str | None], *, finish_reasons: list[str] | None = None, requested_n: int = 3
 ) -> ScoringResult:
-    """Score saved grades with the source parser, including its failure behavior.
+    """Score saved grades; an invalid grade raises ``JudgeError`` (see ``parse_score``).
 
     Finish reasons remain diagnostic: the original evaluator never inspected them.
     The source's empty mean is NaN; the transport reward stays finite while the
@@ -204,16 +223,15 @@ class OpenJudgeScorer:
 
     async def score(self, answer: str, metadata: dict[str, JsonValue]) -> ScoringResult:
         judged, timings = await self.collect(answer, metadata)
-        try:
-            # generate() strips every returned choice before OpenEvaluator sees it.
-            outputs = [choice.message.content.strip() for choice in judged.choices]
-            result = score_outputs(
-                outputs,
-                finish_reasons=[choice.finish_reason for choice in judged.choices],
-                requested_n=self.settings.judge_n,
-            )
-        except (AttributeError, NotImplementedError) as error:
-            result = scoring_failure(error)
+        # generate() strips every returned choice before OpenEvaluator sees it; a choice without content has no verdict.
+        outputs = [
+            None if choice.message.content is None else choice.message.content.strip() for choice in judged.choices
+        ]
+        result = score_outputs(
+            outputs,
+            finish_reasons=[choice.finish_reason for choice in judged.choices],
+            requested_n=self.settings.judge_n,
+        )
         return ScoringResult(
             result.reward, result.metrics, self.diagnostics(judged) | result.details | timings, result.valid
         )
