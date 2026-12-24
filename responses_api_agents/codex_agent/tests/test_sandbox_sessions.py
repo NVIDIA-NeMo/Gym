@@ -1578,7 +1578,15 @@ async def activate(agent, sandbox):
     request = Request({"type": "http", "headers": [], "session": {}, "path_params": {"rollout_id": "codex-smoke-a2"}})
     seeded = await agent.seed_agent_session(request, seed())
     task = asyncio.create_task(agent.responses(request, NeMoGymResponseCreateParamsNonStreaming(input="task")))
-    await asyncio.wait_for(sandbox.started.wait(), 2)
+    started = asyncio.create_task(sandbox.started.wait())
+    await asyncio.wait({task, started}, timeout=30, return_when=asyncio.FIRST_COMPLETED)
+    if not started.done():
+        started.cancel()
+        if task.done():
+            # The response ended before the sandbox started: report its own error.
+            task.result()
+        task.cancel()
+        raise TimeoutError("The fake sandbox did not start")
     return request, seeded.agent_session_id, task
 
 
