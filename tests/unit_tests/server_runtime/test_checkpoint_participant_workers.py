@@ -10,6 +10,7 @@ import os
 import shutil
 import socket
 import tempfile
+import threading
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -1158,41 +1159,40 @@ async def test_restoring_many_sessions_rewrites_their_owners_without_holding_up_
         await before.controller.resume(CheckpointRequest(**control()))
 
     real_replace = os.replace
+    loop = asyncio.get_running_loop()
+    replacing = asyncio.Event()
+    release = threading.Event()
 
-    def slow_replace(source: str, target: str) -> None:
-        # Each claim takes a few milliseconds to replace, as on a slow or busy filesystem.
-        if "session-owners" in target:
-            time.sleep(0.005)
+    def held_replace(source: str, target: str) -> None:
+        if "session-owners" in target and not release.is_set():
+            loop.call_soon_threadsafe(replacing.set)
+            # A synchronous rewrite must fail instead of deadlocking the event loop forever.
+            assert release.wait(timeout=10), "The event loop did not release the owner-file replacement"
         real_replace(source, target)
 
     routing_dir = tempfile.mkdtemp(prefix="ngc-", dir="/tmp")
-    gaps: list[float] = []
     try:
         async with coordinated(socket_dir, routed(agent_worker, routing_dir)) as after:
-            monkeypatch.setattr(os, "replace", slow_replace)
-            stop = asyncio.Event()
-
-            async def tick() -> None:
-                last = time.monotonic()
-                while not stop.is_set():
-                    await asyncio.sleep(0.005)
-                    now = time.monotonic()
-                    gaps.append(now - last)
-                    last = now
-
-            ticker = asyncio.create_task(tick())
-            await after.controller.restore(
-                RestoreRequest(
-                    **control(
-                        "r1",
-                        timeout=30,
-                        checkpoint_dir=str(tmp_path / "ckpt"),
-                        episode_ids=[{"rollout_id": key} for key in keys],
+            monkeypatch.setattr(os, "replace", held_replace)
+            restoring = asyncio.create_task(
+                after.controller.restore(
+                    RestoreRequest(
+                        **control(
+                            "r1",
+                            timeout=30,
+                            checkpoint_dir=str(tmp_path / "ckpt"),
+                            episode_ids=[{"rollout_id": key} for key in keys],
+                        )
                     )
                 )
             )
-            stop.set()
-            await ticker
+            try:
+                await asyncio.wait_for(replacing.wait(), timeout=10)
+                # Reaching here proves the event loop runs while owner-file replacement is held.
+                assert not restoring.done()
+            finally:
+                release.set()
+                await restoring
             monkeypatch.setattr(os, "replace", real_replace)
             await after.controller.resume(CheckpointRequest(**control("r1")))
             owned = {
@@ -1204,8 +1204,6 @@ async def test_restoring_many_sessions_rewrites_their_owners_without_holding_up_
         shutil.rmtree(routing_dir, ignore_errors=True)
 
     assert all(owned.values())
-    # About half a second of owner files per worker, which the event loop does not wait for.
-    assert max(gaps) < 0.2, max(gaps)
 
 
 async def test_a_worker_whose_readiness_regressed_refuses_to_export(socket_dir: str, tmp_path: Path) -> None:
