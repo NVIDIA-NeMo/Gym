@@ -601,7 +601,7 @@ def _c_interact_seed(**kwargs: Any) -> AgentSeedSessionRequest:
     return AgentSeedSessionRequest(
         agent_session_id="session",
         episode_id=EpisodeId(rollout_id="rollout"),
-        task_id=TaskId(taskset="bird_interact:c_interact", task_id="gym_members_1"),
+        task_id=TaskId(taskset="bird_interact/lite/c_interact", task_id="gym_members_1"),
         continuation=AgentContinuationRequirements(),
         **{"tool_accesses": [C_INTERACT_GRANT], **kwargs},
     )
