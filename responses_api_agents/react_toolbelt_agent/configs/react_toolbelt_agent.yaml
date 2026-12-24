@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+react_toolbelt_agent:
+  responses_api_agents:
+    react_toolbelt_agent:
+      entrypoint: app.py
+      resources_server: null
+      model_server:
+        name: policy_model
+        type: responses_api_models

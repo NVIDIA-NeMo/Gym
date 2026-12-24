@@ -13,9 +13,9 @@ import json
 import logging
 import re
 import uuid
-from typing import TYPE_CHECKING, Any, List, Optional, Tuple, cast
+from typing import TYPE_CHECKING, Any, ClassVar, List, Optional, Tuple, cast
 
-from pydantic import PrivateAttr
+from pydantic import BaseModel, ConfigDict, PrivateAttr, create_model
 from stirrup.clients.utils import to_openai_messages
 from stirrup.core.models import (
     AssistantMessage,
@@ -34,6 +34,24 @@ if TYPE_CHECKING:
 
 
 LOGGER = logging.getLogger(__name__)
+
+
+class RemoteParams(BaseModel):
+    """Publish the tool's exact JSON schema, leaving validation to the server."""
+
+    model_config = ConfigDict(extra="allow")
+    schema_: ClassVar[dict[str, Any]]
+
+    @classmethod
+    def model_json_schema(cls, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return cls.schema_
+
+
+def remote_parameters(schema: dict[str, Any]) -> type[RemoteParams]:
+    """Create a separate parameters model for each remote tool."""
+    params = create_model(schema.get("title", "Params"), __base__=RemoteParams)
+    params.schema_ = schema
+    return params
 
 
 class EncodedImage(ImageContentBlock):
@@ -341,7 +359,7 @@ def convert_stirrup_history_to_output_items(
                         )
 
             elif isinstance(msg, ToolMessage):
-                call_id = msg.tool_call_id if hasattr(msg, "tool_call_id") else f"call-{uuid.uuid4().hex[:8]}"
+                call_id = msg.tool_call_id or f"call-{uuid.uuid4().hex[:8]}"
                 output_items.append(
                     {
                         "call_id": _disambiguate(call_id, output_seq),
@@ -392,7 +410,7 @@ def _abbreviate(value: Any, keep: int = 40) -> str:
 def _media_bytes(source: Any, part_type: str) -> bytes:
     url = source.get("url") if isinstance(source, dict) else source
     match = _BASE64_DATA_URL_PREFIX.match(url) if isinstance(url, str) else None
-    if match is None:
+    if match is None or not isinstance(url, str):
         raise ValueError(
             f"Stirrup expects {part_type} as a base64 data URL, e.g. {_MEDIA_URL_EXAMPLES[part_type]}, "
             f"but {_abbreviate(source)} was given"

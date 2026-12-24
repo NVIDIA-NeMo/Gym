@@ -296,6 +296,7 @@ AGENT_SESSION_AGENT_TYPES = frozenset(
         "prefix_pass_k_agent",
         "prime_agent",
         "qwen_code_agent",
+        "react_toolbelt_agent",
         "simple_agent",
         "simple_strands_agent",
         "stirrup_agent",
@@ -330,6 +331,7 @@ ROLLOUT_STOP_AGENT_TYPES = frozenset(
         "pi_agent",
         "prime_agent",
         "qwen_code_agent",
+        "react_toolbelt_agent",
         "stirrup_agent",
         "terminus_2_agent",
     }

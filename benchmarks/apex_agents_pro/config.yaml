@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+harbor_target: benchmarks/apex_agents_pro/data/docker/apex_agents_pro
+config_paths:
+  - responses_api_agents/opencode_agent/configs/opencode_agent.yaml
+  - benchmarks/apex_agents_pro/common.yaml
+
+opencode_agent:
+  responses_api_agents:
+    opencode_agent:
+      context_window: 262144
+      max_output_tokens: 131072
+      image_input: ${oc.select:policy_image_input,false}
+      # The code execution tool itself allows 300 seconds.
+      mcp_tool_timeout_seconds: 330
+      # The grader extracts the last assistant message as the final answer.
+      exclude_compaction_summaries: true
+      timeout: 21600
+      system_prompt: >-
+        Work independently with the available tools. Save deliverables in /filesystem unless the task
+        specifies a different location. Keep intermediate results at full precision. When the task gives
+        no rounding rule, report as many significant digits as the least precise input and round ties
+        away from zero.
+      opencode_config:
+        agent:
+          build:
+            steps: 1000

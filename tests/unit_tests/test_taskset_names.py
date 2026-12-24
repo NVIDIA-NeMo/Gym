@@ -27,6 +27,7 @@ from omegaconf import DictConfig, ListConfig, OmegaConf
 
 from nemo_gym.config.config_types import ConfigPathNotFoundError
 from nemo_gym.config.global_config import GlobalConfigDictParser
+from nemo_gym.data.tasks.harbor.prepare import HARBOR_TARGET_KEY
 from nemo_gym.data.taskset_renames import RENAMED_TASKSETS
 from nemo_gym.environment.catalog_renames import RENAMED_CATALOG_NAMES
 from nemo_gym.environment.discovery import iter_server_configs
@@ -39,7 +40,6 @@ ROUTES_KEY = "environment_server_routes"
 # A label is one name with no `/` or `:`, so `<catalog name>:<label>` splits at the only `:`.
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 _INCLUDED = "its config includes the dataset from a resources server config, outside the catalog trees"
-_TASK_FOLDERS = "a task-folder benchmark: `gym eval run` writes its dataset and route from `harbor_target`"
 _SUITE = "a suite: its config only combines other entries' configs, whose datasets name those entries"
 # Manifests whose config declares no dataset that names them, and why. This list only shrinks: an entry that is no
 # longer needed fails the check.
@@ -49,10 +49,6 @@ UNNAMED_MANIFESTS = {
     "litmus-bench": _SUITE,
     "mm_coding_single": _INCLUDED,
     "rna_design": _INCLUDED,
-    "shellbench": _TASK_FOLDERS,
-    "terminal_bench_2_1": _TASK_FOLDERS,
-    "terminal_bench_4": _TASK_FOLDERS,
-    "terminal_bench_science": _TASK_FOLDERS,
     "vision2code": _INCLUDED,
 }
 # Run presets held to the entry their place gives, not to the entry that declares their dataset, and why. A dataset
@@ -465,8 +461,20 @@ def test_every_dataset_of_a_catalog_config_declares_its_taskset() -> None:
 
 def test_every_manifests_config_runs_its_taskset() -> None:
     problems = []
+    # Harbor generates the dataset and route at launch. Its config must name the manifest's exact task folder.
+    harbor_targets = {
+        entry.config_path.resolve(): entry.harbor_target
+        for entry in discover_environment_catalog()
+        if entry.harbor_target is not None
+    }
     for config_path, catalog_name in sorted(_catalog_names_by_config().items()):
         if config_path.relative_to(REPO_ROOT).as_posix() in TRAINING_SETS_WITHOUT_A_TASKSET:
+            continue
+        if config_path in harbor_targets:
+            config = _load(config_path)
+            expected = harbor_targets[config_path]
+            if not isinstance(config, dict) or config.get(HARBOR_TARGET_KEY) != expected:
+                problems.append(f"{config_path.relative_to(REPO_ROOT)}: expected `{HARBOR_TARGET_KEY}: {expected}`")
             continue
         try:
             tasksets = _dataset_tasksets(_composed(config_path))

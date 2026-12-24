@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+config_paths:
+  - benchmarks/apex_agents_pro/common.yaml
+  - responses_api_agents/stirrup_agent/configs/stirrup_agent.yaml
+
+stirrup_agent:
+  responses_api_agents:
+    stirrup_agent:
+      agent_max_turns: 1000
+      concurrency: 4
+      sandbox_runner_timeout_seconds: 21600
+      context_window_tokens: 262144
+      max_completion_tokens_cap: 131072
+      temperature: 1.0
+      top_p: 0.95
+      enable_thinking: true
+      context_summarization_cutoff: 0.7
+      truncation_recovery: true
+      context_overflow_recovery: true
+      # Use the task's filesystem and code execution servers. ATIF exports text only.
+      mcp_tools: true
+      code_exec: false
+      view_image: false
+      finish_reason_as_answer: true
+      system_prompt: >-
+        Work independently with the available tools. Save deliverables in /filesystem unless the task
+        specifies a different location. Keep intermediate results at full precision. When the task gives
+        no rounding rule, report as many significant digits as the least precise input and round ties
+        away from zero. After checking the results, call finish in a separate turn. Put your complete
+        final answer in reason and list the files you delivered in paths.
