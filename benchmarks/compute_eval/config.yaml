@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# ComputeEval with mini-SWE, run through the Harbor environment server on the task folders prepare.py writes into
+# environments/harbor/compute_eval. Export them first; see that folder's README for the image, the sandbox overlays
+# and the network policy, which this config does not set.
+harbor_target: compute_eval
+config_paths:
+- responses_api_agents/mini_swe_agent/configs/mini_swe_agent_sandboxed.yaml
+
+mini_swe_agent:
+  responses_api_agents:
+    mini_swe_agent:
+      # The agent's default of 30 s per command stops a cuDNN or CUTLASS build.
+      step_timeout: 300
