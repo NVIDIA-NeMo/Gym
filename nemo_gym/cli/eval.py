@@ -415,7 +415,8 @@ def e2e_rollout_collection():  # pragma: no cover
             )
 
         data_processor = TrainDataProcessor()
-        data_processor.run(data_processor_config_dict)
+        # Only the requested split is collected, so do not download or validate the others.
+        data_processor.run(data_processor_config_dict, dataset_type=e2e_rollout_collection_config.split)
     else:
         print(
             f"Skipping data preparation since `reuse_existing_data_preparation=true` and the final input jsonl fpath `{input_jsonl_fpath}` already exists"
