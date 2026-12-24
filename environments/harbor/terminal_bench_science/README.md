@@ -4,11 +4,18 @@ The 70 Terminal-Bench-Science v0.1 tasks run as plain Harbor task folders throug
 server. The dataset comes from Harbor's package store, pinned by the same digest
 `benchmarks/terminal_bench_science/manifest.json` records for the resources server's presets, so both paths run the
 same packages; the pull records each task's content hash in `manifest.toml` and refuses a task folder that no longer
-matches it. Run it through the `terminal_bench_science` benchmark, which carries the server settings a
-full run needs (see `benchmarks/terminal_bench_science/README.md`, "Run"):
+matches it.
+
+The catalog version is `terminal_bench_science@0.1.0`. Fresh results use full Harbor task IDs such as
+`terminal-bench-science/3x2pt-inference`. To compare with earlier results, match each `folder` in
+`taskset-index.json` to the previous ID. The index covers all 70 tasks, including tasks excluded from a run.
+
+Run the `terminal_bench_science` benchmark with the settings in `benchmarks/terminal_bench_science/README.md`.
 
 ```sh
 gym dataset pull terminal_bench_science
+folder=environments/harbor/terminal_bench_science
+gym dataset index "$folder" --output "$folder/taskset-index.json" --check
 gym dataset validate terminal_bench_science --sandbox opensandbox \
   --exclude-tasks inverse-lithography,noisy-blackbox-optimization,protein-active-learning
 gym eval run --benchmark terminal_bench_science --sandbox opensandbox \
@@ -16,7 +23,7 @@ gym eval run --benchmark terminal_bench_science --sandbox opensandbox \
   --model-type vllm_model --model <model> --model-url <url>
 ```
 
-Both commands refuse to start while preparation leaves a task out, so they exclude the three Compose tasks this
+`validate` and `eval run` refuse to start when preparation leaves a task out, so they exclude the three Compose tasks this
 route does not support (see Known limits). A direct `gym eval run terminal_bench_science --agent ...` runs without
 the benchmark's settings: the server's 21600-second episode cap would cut every 8-hour run short and retry it, and the
 run gets the default harness setup allowance, no sandbox labels or disk limit, and the harness's own step limit. Use

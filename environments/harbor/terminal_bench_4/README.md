@@ -8,10 +8,16 @@ Analysis settings (`gym eval run --benchmark terminal_bench_4`; see `benchmarks/
 
 The directory and CLI entry retain `terminal_bench_4` so existing commands and configuration paths keep working.
 They run TB4.1. Setting `name = "terminal_bench_4_1"` in the `[gym]` table of `dataset.toml` makes that version
-explicit in generated dataset entries and rollout `task_source`; it changes no task or verifier contents.
+explicit in generated dataset entries and rollout `task_source`. The catalog version is `terminal_bench_4@4.1.0`.
+
+Fresh results use full Harbor task IDs such as `terminal-bench/atrx-vep-crispr`. To compare with earlier
+results, match each `folder` in `taskset-index.json` to the previous ID. You can still select a task by
+folder name. After pulling the tasks, the index check verifies all 66 tasks before a run.
 
 ```sh
 gym dataset pull terminal_bench_4
+folder=environments/harbor/terminal_bench_4
+gym dataset index "$folder" --output "$folder/taskset-index.json" --check
 gym dataset validate terminal_bench_4 --sandbox opensandbox \
   --config environments/harbor/terminal_bench_4/harbor_sandbox.yaml
 gym eval run terminal_bench_4 --agent mini_swe_agent/mini_swe_agent_sandboxed --sandbox opensandbox \
