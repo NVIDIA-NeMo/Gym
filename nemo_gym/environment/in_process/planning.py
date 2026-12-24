@@ -147,7 +147,8 @@ def _plan_harbor_benchmark(
             benchmark=PlanBenchmark(name=benchmark, config_paths=[gym_relative_path(str(harbor.config_path))]),
             taskset=prepared.taskset,
             gym=PlanGym(version=__version__, commit=installed_gym_commit()),
-            selected_task_ids=task_ids,
+            # Preparation already resolved exact folder selectors to the task IDs stored in the rows.
+            selected_task_ids=[row["task_id"]["task_id"] for row in prepared.rows] if task_ids is not None else None,
         )
     # The servers start from the run's files and the overrides (`serve_benchmark`), so those decide the sidecar.
     required_images = _required_images(_run_config(prepared.run.config_paths, overrides))

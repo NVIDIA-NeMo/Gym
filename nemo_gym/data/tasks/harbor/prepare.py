@@ -25,6 +25,7 @@ import fnmatch
 import json
 import logging
 import shlex
+import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -43,7 +44,7 @@ from nemo_gym.data.tasks.harbor.build_plan import (
     DEFAULT_PLATFORM,
 )
 from nemo_gym.data.tasks.harbor.compose_overlay import HarborComposeOverlay
-from nemo_gym.data.tasks.harbor.dataset_config import DATASET_FILE, GymDatasetConfig, read_dataset_config
+from nemo_gym.data.tasks.harbor.dataset_config import DATASET_FILE, TASKSET_FILE, GymDatasetConfig, read_dataset_config
 from nemo_gym.data.tasks.harbor.entries import (
     DatasetEntry,
     PullPlan,
@@ -96,8 +97,9 @@ from nemo_gym.data.tasks.harbor.registry import (
     RegistryClient,
     platform_pair,
 )
-from nemo_gym.data.tasks.harbor.task import HarborTask, discover_tasks, is_task_folder, iter_task_folders
+from nemo_gym.data.tasks.harbor.task import TASK_FILE, HarborTask, discover_tasks, is_task_folder, iter_task_folders
 from nemo_gym.data.tasks.harbor.task_data import check_task_folders, check_tasks, load_task_data_schema
+from nemo_gym.data.tasks.harbor.taskset import read_taskset, taskset_task_id
 from nemo_gym.sandbox.compose_fields import DEFAULT_PLATFORM
 
 
@@ -174,15 +176,25 @@ class PreparedTaskset:
     # The ``[gym]`` table of the dataset's ``dataset.toml`` (empty without one): what the generated
     # ``datasets:`` entry and the run's defaults are built from.
     dataset: GymDatasetConfig = field(default_factory=GymDatasetConfig)
-    # The dataset label every row carries as ``task_source``: the dataset folder's name, which is the taskset
-    # unless the target is a single task folder inside a dataset (a parent with a ``dataset.toml`` or a
-    # ``manifest.toml``, whose table and images it uses); a task folder whose parent is no dataset is labelled
-    # by its own name (see ``_dataset_label``); a template's rows carry the template's name, not the ``rendered``
-    # folder's. ``None`` (a hand-built taskset) labels the rows with the taskset.
+    # An explicit [gym].name labels the rows. Otherwise a catalog entry uses its taskset name and a
+    # local folder uses the dataset label (a single task inside a dataset uses the parent dataset).
     task_source: str | None = None
     # Where the dataset came from (``manifest.toml``'s ``[dataset].source``: ``harbor-registry``,
     # ``harbor-package-store``, ``git`` or ``local``), for the run summary.
     dataset_source: str | None = None
+
+    def materialize_rows(self, *, path: Path | None = None) -> None:
+        """Write the selected tasks and provenance to the run or to a temporary file for resume checks."""
+        write_rows(
+            self.tasks,
+            self.taskset,
+            self.rows_path if path is None else path,
+            dataset_digest=self.dataset_digest,
+            task_source=self.task_source,
+        )
+        if path is None:
+            skipped_note = f", skipped {len(self.skipped)}" if self.skipped else ""
+            print(f"Materialized {len(self.tasks)} task(s) from {self.folder} into {self.rows_path}{skipped_note}")
 
 
 @dataclass(frozen=True)
@@ -207,6 +219,27 @@ def _write_skipped(output_dir: Path, errors: dict[str, HarborTaskError]) -> None
     )
 
 
+def _catalog_task_ids(root: Path) -> dict[str, str]:
+    """Resolve the entire taskset before selectors decide which images to record or build."""
+    ids: dict[str, str] = {}
+    seen: dict[str, Path] = {}
+    folders = [root] if is_task_folder(root) else iter_task_folders(root)
+    for folder in folders:
+        path = folder / TASK_FILE
+        if folder.is_symlink() or (path.is_symlink() and not path.resolve().is_relative_to(folder.resolve())):
+            raise HarborTaskError(f"Cannot read task ID through a link outside {folder}")
+        try:
+            raw = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise HarborTaskError(f"{path}: {exc}") from exc
+        task_id = taskset_task_id(folder, raw)
+        if task_id in seen:
+            raise HarborTaskError(f"{path}: duplicate Harbor task ID {task_id!r}, also declared in {seen[task_id]}")
+        seen[task_id] = path
+        ids[folder.name] = task_id
+    return ids
+
+
 def prepare_target(
     target: str,
     *,
@@ -225,11 +258,15 @@ def prepare_target(
     gpu_shared_storage: bool | None = None,
     compose_overlay: HarborComposeOverlay | None = None,
     rows_name: str = "tasks.jsonl",
+    defer_rows: bool = False,
     registry_credentials: Mapping[str, tuple[str, str]] | None = None,
     agent: str | None = None,
     allow_unsupported_pairing: bool = False,
 ) -> PreparedTaskset:
     """Fetch (for hub references) and load the tasks, then write the rows file.
+
+    When defer_rows is true, the caller runs PreparedTaskset.materialize_rows after checking the
+    selected inputs against a saved run. Until then the previous rows and their metrics stay intact.
 
     A task folder that does not load is skipped with a warning (and listed in
     ``PreparedTaskset.skipped``) so the rest of the dataset still prepares; so is a task whose
@@ -239,6 +276,8 @@ def prepare_target(
     not import (:mod:`nemo_gym.data.tasks.harbor.task_data`); both are checked before any image is
     recorded or built, and the loaded tasks are checked again before a row is written.
 
+    In a cataloged taskset, ``[task].name`` supplies the row ID when present. It must be unique across the
+    taskset. Selection accepts both this ID and the folder name. Other targets keep their folder IDs.
     Tasks matching an ``exclude`` glob, or not matching an ``only`` glob, are left out of the
     rows and listed on stdout. Dockerfiles outside pull and overlay mode are built once and
     recorded before the tasks load, as ``build`` (the ``builds:`` configuration block) says; the
@@ -306,7 +345,10 @@ def prepare_target(
             # check below never absorbs an edit of the copy that the next pull would then overwrite with the entry's
             # file.
             prepare_destination(entry, create=False)
-    taskset = folder.name
+    # The committed entry owns the catalog name even when its tasks were pulled to a separate location.
+    catalog = entry.folder if entry is not None else folder
+    metadata = read_taskset(catalog) if (catalog / TASKSET_FILE).is_file() else None
+    taskset = metadata.name if metadata is not None else folder.name
     template = folder if folder.is_dir() and is_template_folder(folder) else None
     if template is not None:
         # A parameterized dataset: the template and its rows become plain task folders under the taskset's output
@@ -343,8 +385,13 @@ def prepare_target(
     if task_data_schema is not None and folder.is_dir():
         check_task_folders(task_data_schema, [folder] if is_task_folder(folder) else iter_task_folders(folder))
 
-    def selected(task_id: str) -> bool:
-        return selection_reason(task_id, exclude, only) is None
+    task_ids = _catalog_task_ids(folder) if metadata is not None else {}
+
+    def skip_reason(folder_name: str) -> str | None:
+        return selection_reason(task_ids.get(folder_name, folder_name), exclude, only, folder_name=folder_name)
+
+    def selected(folder_name: str) -> bool:
+        return skip_reason(folder_name) is None
 
     # A single task folder inside a fetched dataset is held here to the manifest its dataset folder's check holds it
     # to (the nearest fetched one within that check's discovery range: at most MAX_DISCOVERY_DEPTH levels up, through
@@ -400,11 +447,19 @@ def prepare_target(
     _write_skipped(output_dir, errors)
     _check_dataset_task_keys(folder, loaded, errors)
     identity = _dataset_identity(folder, loaded, identity, digests, parent=parent)
+    # Overrides, builds and manifest hashes use folders. Rows, the server mapping and reports use task IDs.
+    if metadata is not None:
+        for task in loaded:
+            if task_ids.get(task.path.name) != task.config.task.get("name", task.path.name):
+                raise HarborTaskError(f"Task ID changed during preparation: {task.path}")
+        loaded = [replace(task, task_id=task_ids[task.path.name]) for task in loaded]
     tasks, skipped = select_tasks(loaded, exclude, only)
     # A left-out task that did not load (its base image was not recorded) is left out, not reported as broken.
-    for task_id in [task_id for task_id in errors if not selected(task_id)]:
-        skipped.append((task_id, selection_reason(task_id, exclude, only)))
-        del errors[task_id]
+    for name in list(errors):
+        if (reason := skip_reason(name)) is not None:
+            skipped.append((task_ids.get(name, name), reason))
+            del errors[name]
+    errors = {task_ids.get(name, name): error for name, error in errors.items()}
     _write_skipped(output_dir, errors)
     for task_id, error in errors.items():
         logger.warning("Skipping task %s: %s", task_id, error)
@@ -447,10 +502,9 @@ def prepare_target(
     rows_path = output_dir / rows_name
     # A template's rows are labelled by the template (the taskset), not by the `rendered` folder they were loaded
     # from, which every parameterized dataset shares: the label is what groups and filters rows and results.
-    task_source = dataset.name or (taskset if template is not None else _dataset_label(folder, dataset_root))
-    write_rows(tasks, taskset, rows_path, dataset_digest=identity.digest, task_source=task_source)
-    skipped_note = f", skipped {len(errors)}" if errors else ""
-    print(f"Materialized {len(tasks)} task(s) from {folder} into {rows_path}{skipped_note}")
+    task_source = dataset.name or (
+        taskset if metadata is not None or template is not None else _dataset_label(folder, dataset_root)
+    )
     print(f"Dataset digest {identity.digest} ({identity.source})")
     # Every distinct image a run starts, for pre-pulling onto the sandbox hosts before it: the task images, the
     # Compose sidecars' (as recorded, the pinned reference the sandbox gets) and the separate verifiers'.
@@ -460,7 +514,7 @@ def prepare_target(
         print(f"Images: {len(distinct)} distinct, listed in {output_dir / IMAGES_FILE}")
         for image in distinct:
             print(f"  {image}")
-    return PreparedTaskset(
+    prepared = PreparedTaskset(
         taskset=taskset,
         folder=folder,
         tasks=tasks,
@@ -474,6 +528,9 @@ def prepare_target(
         task_source=task_source,
         dataset_source=identity.source,
     )
+    if not defer_rows:
+        prepared.materialize_rows()
+    return prepared
 
 
 def entry_folder(entry: DatasetEntry) -> Path:
@@ -955,7 +1012,7 @@ def select_tasks(
     kept: list[HarborTask] = []
     skipped: list[tuple[str, str]] = []
     for task in tasks:
-        reason = selection_reason(task.task_id, exclude, only)
+        reason = selection_reason(task.task_id, exclude, only, folder_name=task.path.name)
         if reason is None:
             kept.append(task)
         else:
@@ -963,11 +1020,19 @@ def select_tasks(
     return kept, skipped
 
 
-def selection_reason(task_id: str, exclude: list[str], only: list[str] | None = None) -> str | None:
+def selection_reason(
+    task_id: str, exclude: list[str], only: list[str] | None = None, *, folder_name: str | None = None
+) -> str | None:
     """Why ``--only-tasks``/``--exclude-tasks`` leave ``task_id`` out, or ``None`` when they keep it."""
-    if only and not any(fnmatch.fnmatchcase(task_id, pattern) for pattern in only):
+
+    def matches(pattern: str) -> bool:
+        # Keep a folder glob such as "t*" from matching every task under "terminal-bench/".
+        target = task_id if "/" in pattern or folder_name is None else folder_name
+        return fnmatch.fnmatchcase(target, pattern)
+
+    if only and not any(matches(pattern) for pattern in only):
         return "not in --only-tasks"
-    pattern = next((pattern for pattern in exclude if fnmatch.fnmatchcase(task_id, pattern)), None)
+    pattern = next((pattern for pattern in exclude if matches(pattern)), None)
     if pattern is not None:
         return f"excluded by --exclude-tasks {pattern!r}"
     return None

@@ -343,7 +343,7 @@ class HarborTasksetConfig(BaseModel):
 
     folder: Path
     tasks: dict[str, str]
-    # Tasks found below the first level of the folder: task_id -> path relative to `folder`.
+    # When the relative path differs from the ID, map the ID to its location under `folder`.
     paths: dict[str, str] = Field(default_factory=dict)
     dataset_digest: str | None = None
     dataset_toml_digest: str | None = None
@@ -986,7 +986,7 @@ class HarborEnvironmentServer(
             ng_agent_observations=agent_observations,
             ng_trajectory=agent_trajectory,
         )
-        self._trace_score(session.task.task_id, episode_key, result)
+        self._trace_score(request.task.task_id.task_id, episode_key, result)
         return HarborEpisodeResponse(episode_id=request.episode_id, task_id=request.task.task_id, result=result)
 
     @staticmethod
@@ -1659,7 +1659,7 @@ class HarborEnvironmentServer(
             stopped_after_turn=stopped_after,
             **roll_up_turns(results, strategy, task_id=request.task.task_id),
         )
-        self._trace_score(task.task_id, request.episode_id.capture_key, episode)
+        self._trace_score(request.task.task_id.task_id, request.episode_id.capture_key, episode)
         return HarborEpisodeResponse(episode_id=request.episode_id, task_id=request.task.task_id, result=episode)
 
     async def _prepare_turn(self, session: HarborSession, turn: HarborTurn, access: SandboxAccess) -> SandboxAccess:

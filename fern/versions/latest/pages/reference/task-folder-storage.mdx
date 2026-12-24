@@ -15,15 +15,19 @@ the system temp folder until it shuts down. This page lists what each file is fo
 | `results/harbor/<taskset>/` | Rows, run config, rollouts, run summary and verifier logs of `gym eval run` |
 | `results/harbor/validation/<taskset>/` | The same, for `gym dataset validate`, but a parameterized dataset still renders into `results/harbor/<taskset>/rendered/` |
 
-`<taskset>` is the name of the target's folder: the dataset folder (for an entry or `harbor:` reference, the folder
-it was pulled into), or the task folder for a single task. `results/harbor/` is relative to the directory you run
-`gym` from; `+harbor_output_root=DIR` on `gym eval run` puts the taskset's folder under `DIR` instead (a parameterized
-dataset then also renders under `DIR`, not where `gym dataset validate` renders it).
+`<taskset>` comes from `taskset.yaml` when present, including nested names such as `swebench/verified`.
+Otherwise Gym uses the target folder's name. Paths under `results/harbor/` are relative to the directory
+where you run `gym`. Set `+harbor_output_root=DIR` on `gym eval run` to change that root. A parameterized
+dataset then also renders under `DIR`.
 
 An optional `[gym] name` in `dataset.toml` sets the dataset identity in generated `datasets` entries and rollout
 `task_source`. Use it when a versioned dataset keeps a stable entry folder, for example
 `name = "terminal_bench_4_1"` in `environments/harbor/terminal_bench_4/dataset.toml`. It changes no task routing,
-output directory or executable task digest. Without it, the existing folder-based labels apply.
+output directory or executable task digest. Without it, catalog entries use their taskset name.
+
+The `harbor_task` sandbox label and some environment server logs use the task folder name.
+For example, in Terminal-Bench 2.1 a log can show `fix-git` while the result records
+`terminal-bench/fix-git` in `_ng_task_id.task_id`.
 
 ## Pulled datasets
 

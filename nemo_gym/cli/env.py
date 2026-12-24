@@ -1196,8 +1196,26 @@ def _inspect_environment(
         exit_unknown_component(name, matching_names, kind or "environment")
         return
     entry = resolve_catalog_entry(name, kind, entries=entries)
+    if entry.taskset_path == entry.config_path:
+        render_component_inspection(
+            json_output=global_config_dict.get(JSON_OUTPUT_KEY_NAME, False),
+            name=name,
+            type_noun=entry.kind,
+            domain=entry.domain,
+            description=entry.description,
+            details={
+                "taskset": str(entry.taskset_path.resolve()),
+                "version": entry.version,
+                "licensing": entry.licensing,
+            },
+            usage=_inspect_usage(name, entry),
+        )
+        return
     parsed = read_environment_details(entry.config_path)
     details = {"config": str(entry.config_path.resolve())}
+    if entry.taskset_path is not None:
+        details["taskset"] = str(entry.taskset_path.resolve())
+        details["taskset version"] = entry.taskset_version
     if entry.status is not None:
         details["status"] = entry.status
     if entry.manifest_path is not None:
@@ -1237,10 +1255,10 @@ def _inspect_environment(
 def _inspect_usage(name: str, entry: EnvironmentCatalogEntry) -> str:
     """The example command an inspected entry shows: a Harbor-backed one runs through `gym eval run`, which composes
     its Harbor environment server; `gym env start` does not."""
-    if entry.harbor_target and entry.kind == "benchmark":
+    if entry.harbor_target and entry.kind == "benchmark" and entry.config_path != entry.taskset_path:
         return f"gym eval run --benchmark {name} --sandbox <provider> --model-type vllm_model"
     if entry.harbor_target:
-        return f"gym eval run {entry.harbor_target} --agent <harness> --sandbox <provider> --model-type vllm_model"
+        return f"gym eval run {shlex.quote(entry.harbor_target)} --agent <harness> --sandbox <provider> --model-type vllm_model"
     if entry.resources_server_selector:
         return f"gym env start --resources-server {entry.resources_server_selector} --model-type vllm_model"
     return f"gym env start --{entry.kind} {name} --model-type vllm_model"
@@ -1257,7 +1275,7 @@ def _entry_servers(
     file naming several does not say which one runs. ``details`` is the config's ``read_environment_details``
     result when the caller has it.
     """
-    if entry.manifest_path is not None:
+    if entry.manifest_path is not None or entry.taskset_path == entry.config_path:
         return entry.resources_server, entry.agent_server
     resolved = resolve_config_servers(entry.config_path)
     if resolved is not None:
@@ -1290,6 +1308,11 @@ def _catalog_payload(entry: EnvironmentCatalogEntry) -> Dict[str, object]:
         "resources_server": resources_server,
         "agent_server": agent_server,
     }
+    if entry.taskset_path is not None:
+        payload["taskset_path"] = str(entry.taskset_path.resolve())
+        payload["taskset_version"] = entry.taskset_version
+        if entry.taskset_path == entry.config_path:
+            payload["config_path"] = None
     if entry.status is None:
         payload.pop("status")
     return payload
@@ -1341,7 +1364,7 @@ def list_environments() -> None:
         print_no_matches("environments", query)
         return
 
-    coverage = sum(entry.manifest_path is not None for entry in discovered)
+    coverage = sum(entry.manifest_path is not None or entry.taskset_path is not None for entry in discovered)
     title = (
         f"Catalog entries matching '{query}' ({len(entries)}; manifests {coverage}/{len(discovered)})"
         if query

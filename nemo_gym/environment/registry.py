@@ -16,7 +16,7 @@
 
 import logging
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Dict, Iterable, List, Literal, Optional
 
@@ -25,6 +25,9 @@ from omegaconf import DictConfig, ListConfig, OmegaConf
 
 from nemo_gym import PARENT_DIR, component_search_roots
 from nemo_gym.config.config_types import ConfigError
+from nemo_gym.data.tasks.harbor.dataset_config import TASKSET_FILE
+from nemo_gym.data.tasks.harbor.entries import ENTRIES_SUBDIR, committed_entry_folder
+from nemo_gym.data.tasks.harbor.taskset import read_taskset
 from nemo_gym.environment.benchmarks import MANIFEST_FILENAME, _benchmark_config_name, _benchmark_config_paths
 from nemo_gym.environment.catalog_renames import renamed_catalog_name, renamed_catalog_name_warning
 from nemo_gym.environment.discovery import iter_server_configs, read_config_metadata
@@ -80,6 +83,8 @@ class EnvironmentCatalogEntry:
     # The Harbor target a Harbor-backed workload runs (the manifest's `harbor_target`); `gym eval run` composes its
     # environment server, `gym env start` does not.
     harbor_target: Optional[str] = None
+    taskset_path: Path | None = None
+    taskset_version: str | None = None
 
 
 @dataclass(frozen=True)
@@ -352,14 +357,77 @@ def discover_environments() -> Dict[str, EnvironmentEntry]:
     return environments
 
 
+def _taskset_entries(root: Path, *, roots: list[Path] | None = None) -> Iterable[EnvironmentCatalogEntry]:
+    """Read one root in isolation or respect the supplied search order for catalog discovery."""
+    if roots is None:
+        roots = [root]
+    seen: set[str] = set()
+    pulled = root / ENTRIES_SUBDIR
+    authored = root / ENVIRONMENTS_SUBDIR
+    for path in sorted([*pulled.glob(f"*/{TASKSET_FILE}"), *authored.glob(f"*/{TASKSET_FILE}")]):
+        if path.parent == pulled or path.parent.name.startswith(".") or path.is_symlink() or path.parent.is_symlink():
+            continue
+        # A folder in a higher-priority root shadows this target even if it has no taskset.yaml.
+        if path.parent.parent == pulled and committed_entry_folder(path.parent.name, roots=roots) != path.parent:
+            continue
+        try:
+            taskset = read_taskset(path.parent)
+        except (ValueError, OSError) as error:
+            raise RegistryError(f"Invalid taskset {path}: {error}") from error
+        if taskset.name in seen:
+            raise RegistryError(f"Duplicate taskset {taskset.name!r} under {authored}")
+        seen.add(taskset.name)
+        yield EnvironmentCatalogEntry(
+            name=taskset.name,
+            kind=taskset.kind,
+            path=path.parent,
+            config_path=path,
+            description=taskset.description,
+            version=taskset.version,
+            licensing=taskset.licensing,
+            status=None,
+            taskset_path=path,
+            taskset_version=taskset.version,
+            harbor_target=path.parent.name if path.parent.parent == pulled else str(path.parent.resolve()),
+        )
+
+
+def _same_harbor_target(target: str | None, taskset: EnvironmentCatalogEntry) -> bool:
+    """A manifest can select the same entry by its bare name or by a path to the folder."""
+    return target is not None and (
+        target == taskset.harbor_target or Path(target).expanduser().resolve() == taskset.path.resolve()
+    )
+
+
 def discover_environment_catalog() -> tuple[EnvironmentCatalogEntry, ...]:
     """Discover manifest and legacy runnable units across all workload locations."""
     entries: Dict[tuple[CatalogKind, str], EnvironmentCatalogEntry] = {}
-    for root in component_search_roots():
+    roots = component_search_roots()
+    for root in roots:
         for kind, subdir in (("environment", ENVIRONMENTS_SUBDIR), ("benchmark", BENCHMARKS_SUBDIR)):
             discovered = _discover_registry_tree(root / subdir, kind, claimed=frozenset(entries))
             entries.update(discovered)
         entries.update(_discover_resource_workloads(root / RESOURCES_SERVERS_SUBDIR, claimed=frozenset(entries)))
+        # While a workload still has a config, keep its selector and composition version.
+        for taskset in _taskset_entries(root, roots=roots):
+            key = (taskset.kind, taskset.name)
+            # A config and its converted tasks may coexist, but they must identify the same catalog entry.
+            for existing in entries.values():
+                if existing.manifest_path is None or not existing.path.is_relative_to(root):
+                    continue
+                if _same_harbor_target(existing.harbor_target, taskset) or existing.path == taskset.path:
+                    if (existing.kind, existing.name) != key:
+                        raise RegistryError(
+                            f"{taskset.taskset_path} must keep {existing.kind} name {existing.name!r} "
+                            f"from {existing.manifest_path}"
+                        )
+            previous = entries.get(key)
+            if previous is None:
+                entries[key] = taskset
+            elif previous.taskset_path is None and previous.path.is_relative_to(root):
+                if previous.harbor_target and not _same_harbor_target(previous.harbor_target, taskset):
+                    raise RegistryError(f"{previous.manifest_path} selects a different target for {taskset.name!r}")
+                entries[key] = replace(previous, taskset_path=taskset.taskset_path, taskset_version=taskset.version)
     return tuple(sorted(entries.values(), key=lambda entry: (entry.name.casefold(), entry.name, entry.kind)))
 
 
