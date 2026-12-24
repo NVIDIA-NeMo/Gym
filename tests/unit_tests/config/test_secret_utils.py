@@ -438,7 +438,7 @@ def test_mask_credentials_masks_url_password_and_its_source() -> None:
 def test_mask_credentials_never_evaluates_environment_or_custom_resolvers(monkeypatch) -> None:
     monkeypatch.delenv("MASK_TEST_UNSET", raising=False)
     called = []
-    OmegaConf.register_new_resolver("mask_test_resolver", lambda: called.append(True), replace=True)
+    OmegaConf.register_resolver("mask_test_resolver", lambda: called.append(True), replace=True)
     try:
         config = {
             "env_name": "MASK_TEST_UNSET",
