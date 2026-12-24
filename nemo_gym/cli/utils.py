@@ -158,18 +158,24 @@ def exit_cleanly_on_config_error(fn):
                 from nemo_gym.eval.recovery.markers import record_failure_kind
 
                 record_failure_kind(e)
+            # A message can carry an override or command to copy, such as `++<key>=<value>`. soft_wrap keeps
+            # each line whole instead of breaking it at the console width (80 columns when output is piped), and
+            # highlight=False keeps rich from styling parts of it.
+            console = rich.get_console()
             if isinstance(e, IncompleteEvaluationError):
-                rich.print(f"[yellow]Evaluation incomplete:[/yellow] {escape(str(e))}")
+                console.print(
+                    f"[yellow]Evaluation incomplete:[/yellow] {escape(str(e))}", soft_wrap=True, highlight=False
+                )
                 raise SystemExit(e.exit_code) from None
             if isinstance(e, ConfigError):
                 # escape() so '[...]' in the message (e.g. config_paths examples) isn't eaten as rich markup.
-                rich.print(f"[red]Error:[/red] {escape(str(e))}")
+                console.print(f"[red]Error:[/red] {escape(str(e))}", soft_wrap=True, highlight=False)
                 raise SystemExit(1)
             code = getattr(e, "stop_exit_code", None) if isinstance(e, RuntimeError) else None
             if code is None:
                 raise
             # A typed stop (for example a head server that never answered): exit with its code, not a traceback.
-            rich.print(f"[red]Stopped:[/red] {escape(str(e))}")
+            console.print(f"[red]Stopped:[/red] {escape(str(e))}", soft_wrap=True, highlight=False)
             raise SystemExit(code) from None
 
     return wrapper
