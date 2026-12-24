@@ -14,7 +14,7 @@ slurm:
   gpus-per-node: "8"
   mem: "0"
   # DFW's local NVMe scratch is cleared between jobs; keep the image on Lustre.
-  container-mounts: /lustre:/lustre,/raid/scratch:/raid/scratch,/raid/scratch:/tmp,${oc.env:PWD}:${oc.env:PWD}
+  container-mounts: /lustre:/lustre,${oc.env:PWD}:${oc.env:PWD}
 
 vllm:
   branch: bxyu/v0.32.0-nt4-h100
