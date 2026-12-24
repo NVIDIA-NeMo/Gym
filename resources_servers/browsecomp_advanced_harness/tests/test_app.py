@@ -34,6 +34,8 @@ from nemo_gym.core import (
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseOutputMessage,
     NeMoGymResponseOutputText,
+    NeMoGymResponseReasoningItem,
+    NeMoGymSummary,
 )
 from resources_servers.browsecomp_advanced_harness.app import (
     BrowseRequest,
@@ -293,6 +295,60 @@ class TestApp:
 
         assert res.reward == approx(0.0)
         assert res.extracted_final_answer == "London"
+
+    def _verify_with_judge_output(self, config, monkeypatch, output: list) -> tuple[dict, int]:
+        """/verify of a correct answer when every judge attempt returns `output`: (row, judge calls)."""
+        monkeypatch.setattr(TavilySearchResourcesServer, "JUDGE_MAX_ATTEMPTS", 2)
+        monkeypatch.setattr(browsecomp_advanced_harness_app, "sleep", AsyncMock())
+        server_client = MagicMock(spec=ServerClient)
+        server = TavilySearchResourcesServer(config=config, server_client=server_client)
+        reply = NeMoGymResponse(
+            id="judge_resp",
+            created_at=0.0,
+            model="judge_model",
+            object="response",
+            output=output,
+            parallel_tool_calls=False,
+            tool_choice="none",
+            tools=[],
+        ).model_dump()
+        post_mock = MagicMock()
+        post_mock.read = AsyncMock(return_value=orjson.dumps(reply))
+        server_client.post = AsyncMock(return_value=post_mock)
+        row = {
+            "question": "What is the capital of France?",
+            "ground_truth": "Paris",
+            "responses_create_params": {"input": []},
+        }
+        client = TestClient(server.setup_webserver(), raise_server_exceptions=False)
+        assert client.post("/seed_session", json=row).status_code == 200
+
+        response = self._create_model_response("Exact Answer: Paris").model_dump(mode="json")
+        verify = client.post("/verify", json=row | {"response": response})
+        assert verify.status_code == 200, verify.text
+        return verify.json(), server_client.post.await_count
+
+    def test_a_judge_reply_with_only_reasoning_is_a_masked_judge_failure(
+        self, config: TavilySearchResourcesServerConfig, monkeypatch
+    ) -> None:
+        """A reasoning judge can spend its whole output budget thinking, so its reply ends on a reasoning item and has
+        no message text. /verify retries it and then masks the row as a judge failure, instead of answering 500."""
+        reasoning = NeMoGymResponseReasoningItem(id="rs", summary=[NeMoGymSummary(text="Hmm.", type="summary_text")])
+        masked, calls = self._verify_with_judge_output(config, monkeypatch, [reasoning])
+        assert (masked["reward"], masked["mask_sample"], masked["failure_kind"]) == (0.0, True, "judge_failed")
+        assert "no message text" in masked["failure_reason"]
+        assert calls == 2  # each attempt got the same reply
+
+    def test_an_empty_final_judge_message_does_not_pass_off_an_earlier_verdict(
+        self, config: TavilySearchResourcesServerConfig, monkeypatch
+    ) -> None:
+        """The verdict is the judge's final message. An empty final message is a judge failure, even after an earlier
+        message that says `correct: yes`."""
+        output = [self._msg("extracted_final_answer: Paris\ncorrect: yes"), self._msg("")]
+        masked, calls = self._verify_with_judge_output(config, monkeypatch, output)
+        assert (masked["reward"], masked["mask_sample"], masked["failure_kind"]) == (0.0, True, "judge_failed")
+        assert "no message text" in masked["failure_reason"]
+        assert calls == 2
 
     # ---- _verify_answer_with_regex ----
 
