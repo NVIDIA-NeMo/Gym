@@ -400,13 +400,18 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
             )
             # --wait keeps this single exec open until mini-SWE exits. There is
             # no host-side request loop or sandbox polling between model calls.
+            run_started = monotonic()
             run_result = await self.sandbox.exec(
                 f"setsid --fork --wait bash -c {quote(command)}",
                 user=self.context.user,
                 cwd=self.context.workdir,
                 timeout_s=budget,
             )
-            if run_result.error_type:
+            if run_result.error_type == "timeout" and monotonic() - run_started >= budget - min(1, budget / 10):
+                # The provider stopped the command at ``budget``: the agent used up its own time and is graded. A
+                # timeout reported earlier is the provider's own (a failed request), not the agent's.
+                termination = HarnessOutcome(reason="timeout")
+            elif run_result.error_type:
                 termination = HarnessOutcome(reason="infrastructure_error", detail=run_result.error_type)
                 execution_failure = NgFailureEvent(
                     boundary="agent",
@@ -423,9 +428,8 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
                 )
         except asyncio.CancelledError:
             termination = HarnessOutcome(reason="cancelled")
-        except TimeoutError:
-            termination = HarnessOutcome(reason="timeout")
         except Exception as error:
+            # A raised TimeoutError included: providers return the command's own timeout and raise only failed requests.
             termination = HarnessOutcome(reason="infrastructure_error", detail=f"{type(error).__name__}: {error}")
             execution_failure = agent_route_failure(error, operation="harness.run", stage="agent")
             execution_failure.__cause__ = error
