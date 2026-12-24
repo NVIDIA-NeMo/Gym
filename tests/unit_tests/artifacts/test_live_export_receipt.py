@@ -96,7 +96,10 @@ def live(tmp_path, monkeypatch, request):
     output = tmp_path / "artifacts" / "rollouts.jsonl"
     output.parent.mkdir()
     source = tmp_path / "inputs.jsonl"
-    inputs = [{"_ng_task_index": i, "_ng_rollout_index": 0, "agent_ref": {"name": "agent"}} for i in range(2)]
+    inputs = [
+        {"_ng_task_index": i, "_ng_rollout_index": 0, "agent_ref": {"name": "agent"}, "_ng_taskset": "gpqa/diamond"}
+        for i in range(2)
+    ]
     source.write_bytes(b"".join(orjson.dumps(r) + b"\n" for r in inputs))
     prepare = lambda: (
         inputs,
@@ -505,11 +508,57 @@ def test_a_failed_supersession_tag_is_logged_and_keeps_the_receipt(live, monkeyp
     assert not registry.run_failed()
 
 
-def test_a_certified_live_run_is_not_tagged(live):
+def test_a_certified_live_run_is_not_marked_superseded(live):
     artifacts, exporter, client = live
     _finalize_live_exporters(artifacts.rollouts_jsonl_fpath)
     assert orjson.loads(artifacts.export_done_fpath("mlflow").read_bytes())["run_id"] == "live-run"
     assert client.run_tags == {}
+
+
+@pytest.mark.parametrize(
+    "live", [{}, {"upload_rollouts": False}], ids=["with-rollouts", "metadata-only"], indirect=True
+)
+def test_a_certified_live_run_is_tagged_with_the_taskset_its_results_record(live):
+    artifacts, exporter, client = live
+    _finalize_live_exporters(artifacts.rollouts_jsonl_fpath)
+    receipt = orjson.loads(artifacts.export_done_fpath("mlflow").read_bytes())
+    assert receipt["run_id"] == "live-run" and client.status == "FINISHED"
+    assert client.tags["nemo.gym.taskset"] == "gpqa/diamond"
+
+
+@pytest.mark.parametrize("live", [{"upload_rollouts": False}], ids=["metadata-only"], indirect=True)
+def test_an_unreadable_rollouts_line_leaves_live_completion_untagged_and_certified(live, caplog):
+    artifacts, exporter, client = live
+    # The rows before the bad line record a taskset: the tag is left off, never cut to the rows read so far. Called
+    # directly, because the run's health files bind the file's digest and the caller stops before completion when the
+    # file changes; what is checked here is that the tag's own read never stops completion.
+    with artifacts.rollouts_jsonl_fpath.open("ab") as stream:
+        stream.write(b"{not json\n")
+    exporter.finalize_live(artifacts, _artifact_version(artifacts))
+    receipt = orjson.loads(artifacts.export_done_fpath("mlflow").read_bytes())
+    assert receipt["run_id"] == "live-run" and receipt["uploaded_rollouts"] is False
+    assert client.status == "FINISHED"
+    assert "nemo.gym.taskset" not in client.tags
+    assert "sets no nemo.gym.taskset tag" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "live", [{}, {"upload_rollouts": False}], ids=["with-rollouts", "metadata-only"], indirect=True
+)
+def test_the_post_run_export_that_supersedes_a_reopened_run_is_tagged_with_its_taskset(live, monkeypatch):
+    artifacts, exporter, client = live
+    exporter.reopened = True
+    post = _post_run_client(monkeypatch)
+    created, create_run = [], post.create_run
+
+    def recording_create_run(*args, **kwargs):
+        created.append(kwargs["tags"])
+        return create_run(*args, **kwargs)
+
+    post.create_run = recording_create_run
+    _finalize_live_exporters(artifacts.rollouts_jsonl_fpath)
+    assert orjson.loads(artifacts.export_done_fpath("mlflow").read_bytes())["run_id"] == "post-run"
+    assert created == [{"nemo.gym.taskset": "gpqa/diamond"}]
 
 
 def test_an_existing_receipt_is_never_replaced_at_completion(live, monkeypatch):
