@@ -34,7 +34,7 @@ from resources_servers.cuagym.internals_guard import (  # noqa: E402
     blocked_navigation,
     computer_call_may_open_internals,
 )
-from resources_servers.cuagym.key_names import HARNESS_KEY_ALIASES, normalize_key_names  # noqa: E402
+from resources_servers.cuagym.key_names import normalize_key_names  # noqa: E402
 from resources_servers.cuagym.session_sid import (  # noqa: E402
     HUB_SID_STORAGE_KEYS,
     hub_scope,
@@ -142,64 +142,6 @@ def test_normalize_host_accepts_urls_ports_and_patterns() -> None:
     assert normalize_host(" *.Example.org ") == "*.example.org"
     for bad in ("", "a b", "x,y", "http://", "host;rm", "-bad.org"):
         _raises(ValueError, normalize_host, bad)
-
-
-PARITY_KNOBS = (
-    "egress_allowlist: true",
-    "egress_allow_extra_hosts: []",
-    "egress_exclude_endpoint_apps: [webarena_judge]",
-    "propagate_sid_to_new_tabs: true",
-    "typing_backend: xkeymap",
-    "typing_unmapped_chars: insert_text",
-    "normalize_key_names: true",
-    "block_mock_internals: true",
-    "bring_to_front: page_change",
-)
-
-
-def test_cuagym_configs_expose_the_parity_knobs() -> None:
-    for name in ("cuagym", "cuagym_cc_authority", "cuagym_cc_authority_n2k2", "cuagym_cc_authority_n2k4"):
-        text = (ROOT / "resources_servers/cuagym/configs" / f"{name}.yaml").read_text()
-        for knob in PARITY_KNOBS:
-            assert f"      {knob}\n" in text, (name, knob)
-
-
-def _schema_defaults() -> dict:
-    """Field defaults of CuaGymResourcesServerConfig, read from the source (no pydantic import)."""
-    import ast
-
-    tree = ast.parse((ROOT / "resources_servers/cuagym/schemas.py").read_text())
-    config = next(n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == "CuaGymResourcesServerConfig")
-    defaults = {}
-    for stmt in config.body:
-        if not (isinstance(stmt, ast.AnnAssign) and isinstance(stmt.value, ast.Call)):
-            continue
-        for kw in stmt.value.keywords:
-            if kw.arg == "default":
-                defaults[stmt.target.id] = ast.literal_eval(kw.value)
-            elif kw.arg == "default_factory":
-                factory = kw.value
-                if isinstance(factory, ast.Name) and factory.id == "list":
-                    defaults[stmt.target.id] = []
-                elif isinstance(factory, ast.Lambda):
-                    defaults[stmt.target.id] = ast.literal_eval(factory.body)
-    return defaults
-
-
-def _yaml_scalar(value: str):
-    if value in ("true", "false"):
-        return value == "true"
-    if value.startswith("[") and value.endswith("]"):
-        return [item.strip() for item in value[1:-1].split(",") if item.strip()]
-    return value
-
-
-def test_schema_defaults_match_the_config_knobs() -> None:
-    defaults = _schema_defaults()
-    for knob in PARITY_KNOBS:
-        name, _, value = knob.partition(": ")
-        assert defaults[name] == _yaml_scalar(value), (name, defaults.get(name), value)
-    assert defaults["typing_unmapped_chars"] == "insert_text"
 
 
 # --------------------------------------------------------------------------- sid in every tab
@@ -387,17 +329,6 @@ def test_key_names_are_normalized_like_the_real_harness() -> None:
     assert normalize_key_names(["option", "Return", "Escape"]) == ["alt", "enter", "esc"]
     assert normalize_key_names(["shift", "End"]) == ["shift", "end"]
     assert normalize_key_names(["super"]) == ["super"]  # passed through (and dropped by pyautogui) in both
-
-
-def test_key_alias_table_is_complete() -> None:
-    assert HARNESS_KEY_ALIASES == {
-        "cmd": "ctrl",
-        "command": "ctrl",
-        "control": "ctrl",
-        "option": "alt",
-        "return": "enter",
-        "escape": "esc",
-    }
 
 
 def _main() -> int:

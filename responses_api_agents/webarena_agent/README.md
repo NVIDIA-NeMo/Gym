@@ -94,3 +94,23 @@ WebArena deployment:
 Code: Apache 2.0
 
 Data: N/A
+
+## Agent sessions
+
+The CUA configurations use `resources_server: null` and pair this agent with
+`environment_servers/single_agent_turn_legacy/cuagym.py`. The environment owns browser seed, reward
+finalization and browser cleanup. The agent accepts exactly one direct HTTP
+browser grant and binds one activation to the seeded episode. Identical retries
+share the activation; changed, closed and unknown bindings return 409. Close
+cancels pending model/tool work and returns resource cookies and an explicit
+observation gap. It does not close the browser before verification.
+
+This is an in-process Evaluation-level adapter, not a shell harness. It does not
+emit invocation/tool timing records, and the shell conformance probes do not
+apply. Context-history token capture keeps its existing model route and returned
+history behavior. Real-model rollout validation is not run under this lane's
+user waiver. Browser and dataset-program images require separate deployment.
+
+An explicit `resources_server` binding keeps the legacy `/run` compatibility
+path. Sessionless requests with no such binding are rejected; they never create
+a browser or silently fall back to host execution.

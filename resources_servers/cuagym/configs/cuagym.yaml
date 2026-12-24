@@ -10,6 +10,14 @@ cuagym_resources_server:
       # Hub deployment. The base URL is substituted into the rows' inlined
       # setup/reward programs at episode time — rotating the (ephemeral) hub
       # IP is a one-line change here, never a dataset reconversion.
+      # Dataset setup/reward programs require an isolated Sandbox API provider.
+      # The provider must enforce hosts_only egress; local host-process providers are unsupported.
+      sandbox_provider: sandbox
+      episode_sandbox_image: ${oc.env:CUA_GYM_PROGRAM_IMAGE,null}
+      browser_sandbox_image: ${oc.env:CUA_GYM_BROWSER_IMAGE,null}
+      episode_sandbox:
+        ttl_s: 300
+      # Use an address reachable from the sandbox, not localhost.
       hub_base_url: ${oc.env:CUA_GYM_HUB_URL,http://localhost}
       hub_base_port: ${oc.env:CUA_GYM_HUB_BASE_PORT,8000}
       # Setup runs inside the seed call, which the agent-facing server bounds
@@ -70,9 +78,7 @@ cuagym_agent:
   responses_api_agents:
     webarena_agent:
       entrypoint: app.py
-      resources_server:
-        type: resources_servers
-        name: cuagym_resources_server
+      resources_server: null
       model_server:
         type: responses_api_models
         name: policy_model
@@ -117,8 +123,14 @@ cuagym_agent:
 
 cuagym_environment_server:
   environment_servers:
-    legacy_agent:
-      entrypoint: app.py
+    single_agent_turn_legacy:
+      entrypoint: cuagym.py
+      resources_server:
+        type: resources_servers
+        name: cuagym_resources_server
+      resources_tool_transports: [direct_http]
+      default_episode_timeout_seconds: 21600
+      cleanup_timeout_seconds: 180
       agent_server:
         type: responses_api_agents
         name: cuagym_agent
