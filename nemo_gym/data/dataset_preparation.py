@@ -392,6 +392,24 @@ def postprocess_other_metrics(metrics: DatasetMetrics, other_metrics: Dict[str, 
             setattr(metrics, k, StringMetrics(unique_count=len(v), total_count=sum(v.values())))
 
 
+def merge_other_metrics(metrics: dict[str, AvgMinMax | Counter], other: dict[str, AvgMinMax | Counter]) -> None:
+    """Merge one dataset's per-field accumulators into those of the datasets before it.
+
+    A field that is numeric in one dataset and text in another has no common summary, so the later dataset's is kept.
+    """
+    for k, v in other.items():
+        if isinstance(v, Counter):
+            # Only the counts are reported: keep hashes, so the text of every dataset does not stay in memory.
+            v = Counter({hash(value): occurrences for value, occurrences in v.items()})
+        current = metrics.get(k)
+        if isinstance(current, AvgMinMax) and isinstance(v, AvgMinMax):
+            current.add(v)
+        elif isinstance(current, Counter) and isinstance(v, Counter):
+            current.update(v)
+        else:
+            metrics[k] = v
+
+
 # Catalog declarations a dataset entry may carry about itself (`domain`, `verified`, `allowed_agents`): what a
 # trainer and the catalog read, never a property of the rows, so they stay out of the metrics sidecar beside the
 # rows. A Harbor dataset writes them into its generated entry from its `dataset.toml`, and flipping `verified`
@@ -1036,6 +1054,7 @@ class TrainDataProcessor(BaseModel):
     ) -> Dict[str, DatasetMetrics]:
         conflicting_fpaths: List[str] = []
         dataset_type_to_aggregate_metrics: Dict[str, DatasetMetrics] = defaultdict(DatasetMetrics)
+        dataset_type_to_other_metrics: dict[str, dict[str, AvgMinMax | Counter]] = defaultdict(dict)
         for c in server_instance_configs:
             for d in c.datasets:
                 dataset_metrics_hook = self._dataset_metrics_hook_for(
@@ -1046,6 +1065,7 @@ class TrainDataProcessor(BaseModel):
                 )
 
                 dataset_type_to_aggregate_metrics[d.type].add(state.metrics)
+                merge_other_metrics(dataset_type_to_other_metrics[d.type], state.other_metrics)
 
                 aggregate_metrics = state.metrics.aggregate()
 
@@ -1099,6 +1119,11 @@ This could be due to a change in how metrics are calculated, leading to outdated
                 print(print_str)
             else:
                 raise ValueError(print_str)
+
+        # Each dataset's field metrics are already summarized, so `add` above keeps only the last dataset's: set them
+        # from the merged accumulators instead.
+        for dataset_type, other_metrics in dataset_type_to_other_metrics.items():
+            postprocess_other_metrics(dataset_type_to_aggregate_metrics[dataset_type], other_metrics)
 
         return dict(dataset_type_to_aggregate_metrics)
 
