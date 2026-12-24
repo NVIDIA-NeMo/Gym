@@ -815,3 +815,126 @@ def test_the_capture_format_is_read_from_the_global_config(tmp_path: Path) -> No
     assert ModelCallCaptureConfig.model_validate({}).model_call_capture_format == "full"
     with pytest.raises(ValueError):
         ModelCallCaptureConfig.model_validate({"model_call_capture_format": "zstd"})
+
+
+def _with_tokens(exchange: dict, ids: list[int]) -> dict:
+    response = exchange["response"]
+    item = response["output"][0] if "output" in response else response["choices"][0]["message"]
+    item.update(
+        prompt_token_ids=ids,
+        generation_token_ids=[8, 9],
+        generation_log_probs=[-0.1, -0.5],
+        routed_experts=[[[1, 2]], [[3, 4]]],
+    )
+    return exchange
+
+
+def test_prompt_tokens_have_independent_bases_and_round_trip_on_all_read_paths(tmp_path):
+    store = CaptureStore(tmp_path, capture_format="delta")
+    root = list(range(1000, 2024))
+    branch = root + [11] * 512
+    exchanges = [
+        _with_tokens(_responses_exchange("root", ["start"]), root),
+        _with_tokens(_chat_exchange("branch", ["other"]), branch),
+        _with_tokens(_chat_exchange("sibling", ["other"]), root + [22] * 512),
+        _with_tokens(_chat_exchange("retry", ["different"]), branch),
+        _with_tokens(_responses_exchange("edit", ["start"]), branch[:1400] + [4, 5]),
+        _with_tokens(_responses_exchange("reset", ["start"]), [777] * 1000),
+    ]
+    expected = copy.deepcopy(exchanges)
+    _write(store, "r", exchanges)
+    assert exchanges == expected
+    specs = [line[CAPTURE_FORMAT_KEY] for line in _stored_lines(store, "r")]
+    assert "prompt_token_delta" not in specs[0]
+    assert specs[1]["prompt_token_delta"]["base_model_call_id"] == "root"
+    assert specs[2]["prompt_token_delta"]["shared_prefix"] == len(root)
+    assert specs[3]["prompt_token_delta"]["base_model_call_id"] == "branch"
+    assert specs[3]["prompt_token_delta"]["suffix"] == []
+    assert specs[4]["prompt_token_delta"]["shared_prefix"] == 1344
+    assert "prompt_token_delta" not in specs[5]
+    assert store.read("r") == expected
+    for lines in (store.iter_available("r", payloads=False), store.iter_openings("r")):
+        assert [line["response"] for _, line in lines] == [e["response"] for e in expected]
+    store.copy_full("r", tmp_path / "copy.capture.jsonl")
+    assert _stored_lines(store, "copy") == expected
+    store.delete("r")
+    store.record("r", exchanges[1])
+    assert store.read("r") == [exchanges[1]]
+
+
+@pytest.mark.parametrize("damage", ["missing", "base", "length", "suffix", "digest"])
+def test_prompt_delta_rejects_damaged_evidence_but_a_reset_recovers(tmp_path, damage):
+    from nemo_gym.models.capture_format import CaptureDecodeError
+
+    store = CaptureStore(tmp_path, capture_format="delta")
+    root = list(range(1024))
+    exchanges = [
+        _with_tokens(_responses_exchange(f"c{i}", [i]), ids) for i, ids in enumerate([root, root + [42], [999] * 1024])
+    ]
+    _write(store, "r", exchanges)
+    lines = _stored_lines(store, "r")
+    spec = lines[1][CAPTURE_FORMAT_KEY]["prompt_token_delta"]
+    if damage == "missing":
+        lines.pop(0)
+    elif damage == "base":
+        lines[0]["response"]["output"][0]["prompt_token_ids"][0] = 1234
+    elif damage == "length":
+        spec["shared_prefix"] = 1025
+    elif damage == "suffix":
+        spec["suffix"] = [True]
+    else:
+        spec["digest"] = "0" * 32
+    store.path_for("r").write_bytes(b"".join(orjson.dumps(line) + b"\n" for line in lines))
+    with pytest.raises(CaptureDecodeError):
+        store.read("r")
+    for payloads in (False, True):
+        available = list(store.iter_available("r", payloads=payloads))
+        assert available[-2][1] is None
+        assert available[-1][1]["response"] == exchanges[-1]["response"]
+
+
+def test_full_and_old_delta_lines_and_ambiguous_prompts_stay_readable(tmp_path):
+    store = CaptureStore(tmp_path, capture_format="delta")
+    exchange = _with_tokens(_responses_exchange("c", []), list(range(500)))
+    full = CaptureStore(tmp_path)
+    full.record("r", exchange)
+    older = dict(exchange, model_call_id="old", capture_format={"version": 2})
+    full.record("r", older)
+    ambiguous = copy.deepcopy(exchange)
+    ambiguous["model_call_id"] = "ambiguous"
+    ambiguous["response"]["output"] *= 2
+    store.record("r", ambiguous)
+    assert store.read("r") == [exchange, dict(exchange, model_call_id="old"), ambiguous]
+
+
+def test_retry_reusing_a_call_id_cannot_extend_the_superseded_prompt(tmp_path):
+    store = CaptureStore(tmp_path, capture_format="delta")
+    exchanges = [
+        _with_tokens(_responses_exchange("same", []), [1000] * 512),
+        _with_tokens(_responses_exchange("same", []), [2000] * 512),
+        _with_tokens(_responses_exchange("next", []), [1000] * 512 + [42]),
+    ]
+    _write(store, "r", exchanges)
+    assert store.read("r") == exchanges
+    assert "prompt_token_delta" not in _stored_lines(store, "r")[-1][CAPTURE_FORMAT_KEY]
+
+
+@pytest.mark.parametrize("other_length", [128, 512])
+def test_two_writers_can_extend_different_prompts_with_the_same_call_id(tmp_path: Path, other_length: int) -> None:
+    first, second = (CaptureStore(tmp_path, capture_format="delta") for _ in range(2))
+    original = [1000] * 512
+    replacement = [2000] * other_length
+    expected = []
+    for writer, call_id, tokens in (
+        (first, "same", original),
+        (second, "same", replacement),
+        (first, "first", original + [42]),
+        (second, "second", replacement + [43]),
+    ):
+        expected += _write(writer, "r", [_with_tokens(_responses_exchange(call_id, []), tokens)])
+
+    assert first.read("r") == expected
+    for lines in (first.iter_available("r", payloads=False), first.iter_openings("r")):
+        assert [line["response"] for _, line in lines] == [e["response"] for e in expected]
+    first.copy_full("r", tmp_path / "copy.capture.jsonl")
+    assert _stored_lines(first, "copy") == expected

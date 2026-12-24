@@ -8504,6 +8504,123 @@ class TestRolloutCollection:
         if redact_payloads:
             assert "data:image/png;base64,secret" not in orjson.dumps(results[0]).decode()
 
+    @pytest.mark.parametrize(
+        ("capture_format", "placement", "keep_copies"),
+        [
+            ("full", "reference", False),
+            ("delta", "reference", False),
+            ("delta", "inline", False),
+            ("delta", "reference", True),
+        ],
+    )
+    async def test_saved_prompt_deltas_round_trip_without_captures(
+        self, tmp_path, empty_global_config, monkeypatch, capture_format, placement, keep_copies
+    ):
+        from nemo_gym.models.model_call_capture import CaptureStore
+        from nemo_gym.rollouts.model_calls import resolve_model_call_payloads
+        from nemo_gym.rollouts.rollout_records import RolloutRecord
+        from nemo_gym.trajectory.trajectory_record import TrajectoryRecord
+
+        store = CaptureStore(tmp_path / "capture", capture_format=capture_format)
+        empty_global_config.return_value = {
+            "observability_enabled": True,
+            "model_call_capture_dir": str(store.root),
+            "model_call_capture_format": capture_format,
+            "model_call_payloads": placement,
+            "token_ids_in_all_trajectory_fields": keep_copies,
+        }
+        source = tmp_path / "input.jsonl"
+        source.write_bytes(
+            orjson.dumps({"responses_create_params": {"input": []}, AGENT_REF_KEY_NAME: {"name": "agent"}}) + b"\n"
+        )
+        output = tmp_path / "output.jsonl"
+        exchanges = [
+            {
+                "model_call_id": f"c{i}",
+                "dialect": "responses",
+                "request": {"input": [{"role": "user", "content": "solve"}]},
+                "response": {
+                    "id": f"r{i}",
+                    "output": [
+                        {
+                            "type": "message",
+                            "id": f"item-{i}",
+                            "content": "ok",
+                            "prompt_token_ids": list(range(10000, 10000 + 512 * (i + 1))),
+                            "generation_token_ids": [41, 42],
+                            "generation_log_probs": [-0.1, -0.2],
+                            "routed_experts": [[[1, 2]], [[3, 4]]],
+                        }
+                    ],
+                },
+            }
+            for i in range(8)
+        ]
+
+        class Helper(RolloutCollectionHelper):
+            def _run_examples_with_metadata(self, examples, *args, **kwargs):
+                for exchange in exchanges:
+                    store.record("0-0", exchange)
+                result = {
+                    "response": {"output": []},
+                    "reward": 1.0,
+                    "ng_agent_observations": {
+                        "source": "test",
+                        "records": [
+                            {
+                                "kind": "agent_invocation",
+                                "invocation_id": "root",
+                                "model_calls": [{"model_call_id": e["model_call_id"]} for e in exchanges],
+                            }
+                        ],
+                    },
+                }
+                future = Future()
+                future.set_result(_CompletedRollout(row=examples[0], result=result, rollout_latency_ms=None))
+                return [future]
+
+        [live] = await Helper().run_from_config(
+            RolloutCollectionConfig(
+                input_jsonl_fpath=str(source), output_jsonl_fpath=str(output), disable_aggregation=True
+            )
+        )
+        raw = output.read_bytes()
+        saved = orjson.loads(raw)
+        trajectory = saved["ng_trajectory"]
+        original = live["ng_trajectory"]
+        assert [c["response"] for c in original["model_calls"]] == [e["response"] for e in exchanges]
+        assert [t["answer"][0]["id"] for t in original["turns"]] == [f"item-{i}" for i in range(len(exchanges))]
+        assert store.read("0-0") == exchanges
+        store.delete("0-0")
+        assert RolloutRecord(output, 0, len(raw)).read() == live
+        assert resolve_model_call_payloads(trajectory, []) == original
+        assert TrajectoryRecord.model_validate(trajectory) == TrajectoryRecord.model_validate(original)
+        assert orjson.loads(raw) == saved
+        if capture_format == "full" or keep_copies:
+            assert trajectory == original
+            return
+        assert len(raw) < len(orjson.dumps(live)) // 2
+        assert "prompt_token_delta" in trajectory["model_calls"][1]
+        assert trajectory["turns"][0]["answer"][0].get("prompt_token_ids") is None
+        from nemo_gym.rollouts.rollout_health import evaluate_record
+
+        assert evaluate_record(saved, frozenset()) == evaluate_record(live, frozenset())
+        merged = tmp_path / "merged.jsonl"
+        (tmp_path / "metrics.json").write_text("[]")
+        monkeypatch.setattr(
+            RolloutCollectionHelper, "_call_aggregate_metrics", AsyncMock(return_value=tmp_path / "metrics.json")
+        )
+        await RolloutAggregationHelper().run_from_config(
+            RolloutAggregationConfig(input_glob=str(output), output_jsonl_fpath=str(merged), merge_shards=True)
+        )
+        assert orjson.loads(merged.read_bytes())["ng_trajectory"] == trajectory
+        trajectory["model_calls"][0]["response"]["output"][0]["prompt_token_ids"][0] += 1
+        with pytest.raises(ValueError, match="digest mismatch"):
+            resolve_model_call_payloads(trajectory, [])
+        trajectory["model_calls"].pop(0)
+        with pytest.raises(ValueError, match="missing prompt base"):
+            TrajectoryRecord.model_validate(trajectory)
+
     @pytest.mark.parametrize("keep_copies", [False, True])
     @pytest.mark.usefixtures("empty_global_config")
     async def test_run_from_config_keeps_token_metadata_once_unless_all_copies_are_requested(

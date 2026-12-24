@@ -652,16 +652,16 @@ class CaptureStore:
         ``capture_index`` is the line's position, as in ``read_available``. ``exchange`` is ``None`` for a line
         that cannot be read: damaged JSON, or a delta line whose base call or blob cannot be resolved. Without
         ``payloads`` each exchange is a metadata view: its request keeps its small fields but not its history,
-        and ``request_raw`` is dropped, so memory stays flat however long the conversation grew. Treat yielded
-        exchanges as read-only: later calls of the same rollout can share their objects.
+        and ``request_raw`` is dropped. Response prompt deltas retain their suffixes for later calls. Treat
+        yielded exchanges as read-only because later calls of the same rollout can share their objects.
         """
         return self._iter_decoded(rollout_id, CaptureReader(self.blob_dir_for(rollout_id), payloads=payloads))
 
     def iter_openings(self, rollout_id: str) -> Iterator[tuple[int, dict[str, Any] | None]]:
         """``iter_available`` with each request replaced by ``{OPENING_KEY: opening_key(request)}``.
 
-        No history is rebuilt and no blob is read (``CaptureOpeningReader``), so memory grows with the number of
-        calls, not with what their requests hold. A line is ``None`` only when its opening cannot be read.
+        No request history is rebuilt and no blob is read. The reader keeps opening keys and prompt token
+        suffixes. A line is ``None`` when its opening or prompt delta cannot be read.
         """
         return self._iter_decoded(rollout_id, CaptureOpeningReader())
 

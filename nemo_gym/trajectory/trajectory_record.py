@@ -32,6 +32,7 @@ from nemo_gym.core.failure_transport import ModelOperationObservation
 from nemo_gym.core.operation_timing import OperationTiming
 from nemo_gym.core.responses_api_types import NeMoGymResponse, NeMoGymResponseInputItem
 from nemo_gym.trajectory.model_call_record import tool_request_evidence
+from nemo_gym.trajectory.prompt_tokens import restore_prompt_tokens
 from nemo_gym.trajectory.trajectory_format import (
     canonical_tool_record,
     project_bundle_v1,
@@ -632,6 +633,7 @@ class TrajectoryRecord(ObservationModel):
     def decode_identity(cls, value: Any) -> Any:
         if not isinstance(value, dict):
             return value
+        value = restore_prompt_tokens(value)
         if value.get("schema_version", "1.0") == "1.0":
             reject_v2_fields(
                 [*value.get("tool_calls", []), *value.get("invocations", []), *value.get("model_calls", [])]

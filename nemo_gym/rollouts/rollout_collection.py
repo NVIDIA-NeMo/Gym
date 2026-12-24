@@ -82,6 +82,7 @@ from nemo_gym.config.global_config import (
     ENVIRONMENT_SERVER_ROUTES_KEY_NAME,
     ENVIRONMENT_SERVER_STAMP_KEY_NAME,
     ENVIRONMENT_SERVER_TYPE_KEY_NAME,
+    MODEL_CALL_CAPTURE_FORMAT_KEY_NAME,
     MODEL_SAMPLING_KEY_NAME,
     RESPONSES_CREATE_PARAMS_KEY_NAME,
     ROLLOUT_ID_KEY_NAME,
@@ -218,6 +219,7 @@ from nemo_gym.telemetry.gym_metrics import (
 from nemo_gym.telemetry.observer import MeteredAdmission, count_resident, driver_metrics, observe_event_loop
 from nemo_gym.telemetry.setup import is_metrics_exporter_active, is_trace_exporter_active
 from nemo_gym.telemetry.span_groups import GymSpanGroup
+from nemo_gym.trajectory.prompt_tokens import compact_rollout_prompts
 from nemo_gym.trajectory.trajectory_format import project_result_v1
 from nemo_gym.trajectory.trajectory_record import (
     NG_AGENT_OBSERVATIONS_KEY,
@@ -4903,6 +4905,7 @@ executions → not run again (left to recovery)
         model_call_payloads = model_call_payloads_from_config(global_config)
         row_media = row_media_from_config(global_config)
         strip_token_metadata = not bool(global_config.get(TOKEN_IDS_IN_ALL_TRAJECTORY_FIELDS_KEY_NAME, False))
+        delta_prompts = strip_token_metadata and global_config.get(MODEL_CALL_CAPTURE_FORMAT_KEY_NAME) == "delta"
         # Live health metrics follow the metrics exporter alone: `disable_health_check` only gates the post-run
         # report. A traced dispatch also gets a `gym.rollout.health` span, whatever the metrics exporter does.
         health_metrics_enabled = is_metrics_exporter_active()
@@ -5320,6 +5323,8 @@ executions → not run again (left to recovery)
 
                 if failure_class is not None:
                     result[NG_FAILURE_MAX_ATTEMPTS_KEY] = store.attempt_cap
+                # Only the serialized copy uses deltas. Live health, training, and returned results keep full IDs.
+                saved = compact_rollout_prompts(result) if delta_prompts and not no_result else result
                 completed_count += 1
                 if config.retain_results_in_memory:
                     rows.append(row)
@@ -5375,7 +5380,7 @@ executions → not run again (left to recovery)
                         f"row={json.dumps(_rollout_request_debug_summary(row), sort_keys=True)} "
                         f"class={failure_class} execution {row.get(ATTEMPT_INDEX_KEY_NAME, 0)} error={detail}"
                     )
-                    store.record_outcome(result)
+                    store.record_outcome(saved)
                     settle_rollout(row, result)
                     outcome = "omitted" if store.disposition(row) == "omitted" else "failed"
                     _record_rollout_outcome(metric_result, outcome, dispatch_name)
@@ -5394,7 +5399,7 @@ executions → not run again (left to recovery)
                         batch_failure_rows.append(_batch_status_row(result, batch_agent_refs))
                 else:
                     # Success → main jsonl.
-                    store.record_outcome(result, sync=capture_build_can_retire(token_capture_build))
+                    store.record_outcome(saved, sync=capture_build_can_retire(token_capture_build))
                     persisted_success_keys.add((row[TASK_INDEX_KEY_NAME], row[ROLLOUT_INDEX_KEY_NAME]))
                     settle_rollout(row, result)
                     _record_rollout_outcome(result, "scored", dispatch_name)
@@ -7017,7 +7022,8 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                 snapshot = await _enrich_run_result(
                     completed.row, record, rollout_latency_ms=completed.rollout_latency_ms, **options
                 )
-                if not bool(global_config.get(TOKEN_IDS_IN_ALL_TRAJECTORY_FIELDS_KEY_NAME, False)):
+                strip_tokens = not bool(global_config.get(TOKEN_IDS_IN_ALL_TRAJECTORY_FIELDS_KEY_NAME, False))
+                if strip_tokens:
                     strip_duplicate_token_metadata(record)
                 _reflect_enrichment(completed.result, record)
                 if row_media == "reference":
@@ -7026,6 +7032,8 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                     # rollouts file) as each row is written, so its published rows name blobs that are there.
                     record = dict(record)
                     await _reference_rollout_row_media(record, capture_dirs, writer.rollouts_fpath)
+                if strip_tokens and global_config.get(MODEL_CALL_CAPTURE_FORMAT_KEY_NAME) == "delta":
+                    record = compact_rollout_prompts(record)
                 # Deleted only once the row is saved: never for a row the shard does not keep, and for a staged row
                 # only when its shard is published.
                 if writer.write(record) is not None and snapshot is not None:
@@ -7423,7 +7431,8 @@ class RolloutAggregationHelper(BaseModel):
                 # Imported legacy rows can lack a run tag. The merged projection
                 # must still retain the source run's identity for health checks.
                 selected = history_results[history.manifest.run_id] = [
-                    row | {RUN_ID_KEY: history.manifest.run_id} for row in history.selected("success")
+                    row | {RUN_ID_KEY: history.manifest.run_id}
+                    for row in iter_record_rows(history.selected_records("success").values(), restore_prompts=False)
                 ]
                 results.extend(selected)
                 media_rows.extend((row, history.output.parent) for row in selected if NG_ROW_MEDIA_KEY in row)
