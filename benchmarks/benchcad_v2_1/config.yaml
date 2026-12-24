@@ -1,0 +1,76 @@
+environment_server_routes:
+  benchcad_v2_1: opencode_agent_environment_server
+require_complete: true
+
+config_paths:
+  - nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
+  - responses_api_agents/opencode_agent/configs/opencode_agent.yaml
+
+use_absolute_ip: true
+absolute_ip_server_types: [responses_api_models]
+
+benchcad_split: core
+benchcad:
+  checkout: ${oc.env:BENCHCAD_CHECKOUT}
+  data: ${oc.env:BENCHCAD_DATA,null}
+  sandbox_config: ${oc.env:BENCHCAD_SANDBOX_CONFIG}
+  effort: null
+  use_api_meter: ${oc.decode:${oc.env:BENCHCAD_USE_API_METER,false}}
+  meter_image: ${oc.env:BENCHCAD_METER_IMAGE,python:3.12-slim-trixie}
+  image: ${oc.env:BENCHCAD_OPENCODE_IMAGE,benchcad-opencode:local}
+  verifier_image: ${oc.env:BENCHCAD_VERIFIER_IMAGE,benchcad-verifier:local}
+
+benchcad_meter_plugins:
+  "False": []
+  "True": [/opt/benchcad/meter.mjs]
+
+opencode_agent:
+  responses_api_agents:
+    opencode_agent:
+      host: 127.0.0.1
+      model: ${policy_model_name}
+      model_server: {type: responses_api_models, name: policy_model}
+      sandbox_model_id: ${policy_model_name}
+      plugins: ${oc.select:benchcad_meter_plugins.${benchcad.use_api_meter}}
+      opencode_version: 1.17.11
+      thinking: true
+      image_input: true
+      reasoning_effort: ${benchcad.effort}
+      context_window: 512000
+      max_output_tokens: 32768
+      output_token_policy: fixed
+      timeout: 28800
+      session_close_timeout_seconds: 180
+      export_dir: /tmp/benchcad-opencode-exports
+      sandbox_executable_path: /usr/local/bin/opencode
+      sandbox_executable_sha256: 0254a429cd0e6cf0ba53fc01672cf98e4a8dc728f7fa94be88f1e4b3645e6ded  # pragma: allowlist secret
+      sandbox_plugin_dependencies_path: /opt/opencode/opencode-1.17.11-plugin-dependencies.tar.gz
+      sandbox_plugin_dependencies_sha256: 77b03eba45c8d7fe3d0a58bfc215f6fb99a1db4dd18a7e3d91fd29981fddafb1  # pragma: allowlist secret
+      opencode_config:
+        permission: {task: deny}
+      datasets:
+        - name: benchcad_v2_1_opencode
+          type: benchmark
+          taskset: benchcad_v2_1
+          jsonl_fpath: benchmarks/benchcad_v2_1/data/${benchcad_split}.jsonl
+          prepare_script: benchmarks/benchcad_v2_1/prepare.py
+          num_repeats: 1
+
+opencode_agent_environment_server:
+  environment_servers:
+    benchcad_v2_1:
+      entrypoint: app.py
+      cleanup_timeout_seconds: 300
+      model_server: {type: responses_api_models, name: policy_model}
+      model: ${policy_model_name}
+      settings: ${benchcad}
+      output_path: ${oc.select:output_jsonl_fpath,results/benchcad_v2_1/rollouts.jsonl}
+      repeats: ${oc.select:num_repeats,1}
+      agent_server: {type: responses_api_agents, name: opencode_agent}
+
+policy_model:
+  responses_api_models:
+    vllm_model:
+      inline_tool_output_images: true
+      uses_reasoning_parser: true
+      separate_reasoning_in_chat_replies: true
