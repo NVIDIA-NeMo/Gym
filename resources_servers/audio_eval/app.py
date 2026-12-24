@@ -79,6 +79,9 @@ class AudioEvalVerifyResponse(BaseVerifyResponse):
     """The request plus the extracted ``generation``, the judge fields and the placeholder reward."""
 
     model_config = ConfigDict(extra="allow")
+    # Whether the row was scored: false when its generation failed and the row is masked. The gym-p0/v1 evidence
+    # profile (TE-6: verifier outcome) requires this boolean on every rollout.
+    evaluation_completed: bool = True
 
 
 @dataclass(frozen=True)
@@ -209,7 +212,13 @@ class AudioEvalResourcesServer(SimpleResourcesServer):
         if failure is not None:
             return AudioEvalVerifyResponse.model_validate(
                 result
-                | {"reward": 0.0, "mask_sample": True, "failure_kind": GENERATION_FAILED, "failure_reason": failure}
+                | {
+                    "reward": 0.0,
+                    "mask_sample": True,
+                    "evaluation_completed": False,
+                    "failure_kind": GENERATION_FAILED,
+                    "failure_reason": failure,
+                }
             )
         generation = assistant_text(response)
         judged = {}
