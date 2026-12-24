@@ -452,6 +452,20 @@ def toy_single_epoch_reducer(count: int = 6) -> Task:
     )
 
 
+@task
+def toy_ids_alike_as_text() -> Task:
+    """The integer 1 and the string "1": two samples to Gym, and one id to an Inspect eval call that is running."""
+    ids = [1, "1"]
+    return Task(
+        dataset=[
+            Sample(id=name, input=f"Say the word output. ({position})", target="output")
+            for position, name in enumerate(ids)
+        ],
+        solver=generate(),
+        scorer=includes(),
+    )
+
+
 @scorer(metrics=[accuracy()])
 def skips_the_first_sample():
     async def score(state, target):
