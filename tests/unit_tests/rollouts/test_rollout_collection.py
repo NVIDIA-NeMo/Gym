@@ -6239,6 +6239,132 @@ class TestRolloutCollection:
         assert result[0]["responses_create_params"]["tools"] == [{"type": "function", "name": "calc"}]
         assert result[0]["responses_create_params"]["input"] == [{"role": "user", "content": "test"}]
 
+    @pytest.mark.parametrize(
+        "prompt_doc",
+        [
+            {"user": "Task: {instruction}"},
+            {"system": "You are terse.", "user": "Do the task in this sandbox."},
+        ],
+        ids=["with_placeholder", "without_placeholder"],
+    )
+    def test_preprocess_rows_prompt_config_rejects_harbor_tasks(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prompt_doc: dict[str, str]
+    ) -> None:
+        """--prompt-config fails early for Harbor task folders instead of KeyError or silent ignore (#7448)."""
+        prompt_path = tmp_path / "prompt.yaml"
+        prompt_path.write_text(yaml.dump(prompt_doc))
+
+        row = {
+            "task_id": {"taskset": "hello-world", "task_id": "t1"},
+            "task_input": {
+                "responses_create_params": {"input": [{"role": "user", "content": "Original instruction."}]},
+                "task_data": {},
+            },
+            "task_source": "hello-world",
+        }
+        fpath = tmp_path / "input.jsonl"
+        fpath.write_text(json.dumps(row) + "\n")
+
+        config = RolloutCollectionConfig(
+            input_jsonl_fpath=str(fpath),
+            output_jsonl_fpath=str(tmp_path / "out.jsonl"),
+            prompt_config=str(prompt_path),
+            environment_routing_mode="taskset",
+            environment_server_routes={"hello-world": "harbor_hello_world_environment"},
+            num_repeats=1,
+        )
+        global_cfg = OmegaConf.create({"harbor_hello_world_environment": {"environment_servers": {"harbor": {}}}})
+        monkeypatch.setattr("nemo_gym.config.global_config._GLOBAL_CONFIG_DICT", global_cfg)
+
+        with pytest.raises(ValueError, match=r"harbor.*compose_overlay\.prompt_template"):
+            RolloutCollectionHelper._preprocess_rows_from_config(None, config)
+
+    def test_preprocess_rows_prompt_config_rejects_materialized_task_without_global_config(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """--prompt-config fails closed on materialized task rows even without deployment config loaded."""
+        prompt_path = tmp_path / "prompt.yaml"
+        prompt_path.write_text(yaml.dump({"system": "You are terse.", "user": "Do the task."}))
+
+        row = {
+            "task_id": {"taskset": "hello-world", "task_id": "t1"},
+            "task_input": {
+                "responses_create_params": {"input": [{"role": "user", "content": "Original instruction."}]},
+                "task_data": {},
+            },
+            "task_source": "hello-world",
+        }
+        fpath = tmp_path / "input.jsonl"
+        fpath.write_text(json.dumps(row) + "\n")
+
+        config = RolloutCollectionConfig(
+            input_jsonl_fpath=str(fpath),
+            output_jsonl_fpath=str(tmp_path / "out.jsonl"),
+            prompt_config=str(prompt_path),
+            environment_routing_mode="taskset",
+            environment_server_routes={"hello-world": "harbor_hello_world_environment"},
+            num_repeats=1,
+        )
+        monkeypatch.setattr("nemo_gym.config.global_config._GLOBAL_CONFIG_DICT", None)
+
+        with pytest.raises(ValueError, match=r"materialized task rows.*compose_overlay\.prompt_template"):
+            RolloutCollectionHelper._preprocess_rows_from_config(None, config)
+
+    def test_preprocess_rows_prompt_config_rejects_other_materialized_env_server(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """--prompt-config fails early for non-single_agent_turn materialized task servers."""
+        prompt_path = tmp_path / "prompt.yaml"
+        prompt_path.write_text(yaml.dump({"user": "Do the task."}))
+
+        row = {
+            "task_id": {"taskset": "bird", "task_id": "t1"},
+            "task_input": {"task_data": {}},
+        }
+        fpath = tmp_path / "input.jsonl"
+        fpath.write_text(json.dumps(row) + "\n")
+
+        config = RolloutCollectionConfig(
+            input_jsonl_fpath=str(fpath),
+            output_jsonl_fpath=str(tmp_path / "out.jsonl"),
+            prompt_config=str(prompt_path),
+            environment_routing_mode="taskset",
+            environment_server_routes={"bird": "bird_environment"},
+            num_repeats=1,
+        )
+        global_cfg = OmegaConf.create({"bird_environment": {"environment_servers": {"bird_interact": {}}}})
+        monkeypatch.setattr("nemo_gym.config.global_config._GLOBAL_CONFIG_DICT", global_cfg)
+
+        with pytest.raises(ValueError, match=r"bird_interact.*responses_create_params"):
+            RolloutCollectionHelper._preprocess_rows_from_config(None, config)
+
+    def test_preprocess_rows_prompt_config_preserves_flat_jsonl_with_harbor_config(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Flat JSONL rows still apply prompt_config even when a harbor server is present in config."""
+        prompt_path = tmp_path / "prompt.yaml"
+        prompt_path.write_text(yaml.dump({"system": "Be concise.", "user": "Q: {question}"}))
+
+        fpath = tmp_path / "input.jsonl"
+        fpath.write_text(json.dumps({"question": "2+2?", "expected_answer": "4"}) + "\n")
+
+        config = RolloutCollectionConfig(
+            agent_name="my_agent",
+            input_jsonl_fpath=str(fpath),
+            output_jsonl_fpath=str(tmp_path / "out.jsonl"),
+            prompt_config=str(prompt_path),
+            environment_server_routes={"hello-world": "harbor_hello_world_environment"},
+            num_repeats=1,
+        )
+        global_cfg = OmegaConf.create({"harbor_hello_world_environment": {"environment_servers": {"harbor": {}}}})
+        monkeypatch.setattr("nemo_gym.config.global_config._GLOBAL_CONFIG_DICT", global_cfg)
+
+        result = RolloutCollectionHelper._preprocess_rows_from_config(None, config)
+        assert result[0]["responses_create_params"]["input"] == [
+            {"role": "system", "content": "Be concise."},
+            {"role": "user", "content": "Q: 2+2?"},
+        ]
+
     def test_preprocess_rows_from_config(self, tmp_path: Path) -> None:
         fpath = tmp_path / "input.jsonl"
         samples = [json.dumps({"responses_create_params": {"input": []}, "x": i}) for i in range(10)]
