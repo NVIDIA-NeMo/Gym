@@ -402,6 +402,50 @@ omitted keys are frozen. Changing or removing that policy on `--resume` fails
 closed; start a fresh output path if you intentionally want a different
 calibration decision.
 
+## GDPval-AA v2.1
+
+`gdpval/aa_v2_1` (`aa_v2_1/config.yaml`) is GDPVal scored as an Elo against the models of Artificial Analysis's
+[GDPval-AA v2.1 leaderboard](https://artificialanalysis.ai/evaluations/gdpval-aa). Its Elo is Gym's estimate
+anchored to that leaderboard's ratings, not Artificial Analysis's own computation: their judge panel and Elo fitting
+have changed over time. Its runs record the taskset `gdpval/aa_v2_1`, so they are never mixed with `gdpval`'s
+rubric scores. It keeps `config.yaml`'s tasks, prompt, Stirrup agent, time limit and judge panel, and sets:
+
+- `reward_mode: comparison` against 17 `reference_models`, each with its leaderboard Elo as the anchor.
+- `strict_comparison_trials: true`: a row counts only when every matchup it asks for returned all
+  `num_comparison_trials` (4) valid votes. `/verify` fails a row with fewer, the multi-stage driver judges its saved
+  deliverable again, and a row that stays incomplete is left out under its stage's `partial_completion` floors
+  instead of entering the Elo fit on fewer votes (see [How sampling works](#how-sampling-works)).
+- Multi-stage Elo: 45 tasks against all references, then all 220 against the 4 closest, with `retry_inprocess` and
+  a `partial_completion` policy on both stages (overall floors 0.9 and 0.95, per reference 0.5,
+  `tolerate_unresolved: true`).
+- `judge_sampling_seed: 42`.
+
+The reference deliverables are not in the repository. Set `GDPVAL_REFS_ROOT` to a folder (or
+`s3://` prefix) with one subfolder per reference id in `aa_v2_1/config.yaml`, each laid out as in
+[comparison mode](#run-comparison-mode-pairwise-elo-vs-a-reference-model):
+
+```bash
+export GDPVAL_REFS_ROOT=/path/to/references
+export PERSIST_DELIVERABLES_DIR=$PWD/output/gdpval_aa_v2_1/deliverables
+gym eval prepare --benchmark gdpval/aa_v2_1
+gym eval run \
+    --model-type vllm_model \
+    --benchmark gdpval/aa_v2_1 \
+    --split benchmark \
+    --output results/gdpval_aa_v2_1.jsonl \
+    --model-url <vllm_base_url> \
+    --model-api-key <vllm_api_key> \
+    --model <served_model_name>
+```
+
+The headline is `comparison/eval_elo`, the eval model's Elo with the references' ratings held fixed (see
+[Aggregate metrics](#aggregate-metrics)). It is on the leaderboard's scale only while the anchors match the
+leaderboard, so update the `elo` values and the references together.
+
+The reference deliverables are part of the score: each task is judged against them. The entry does not pin which
+copy of each reference model's deliverables a run uses, so two runs with different copies can get different Elos
+under the same name. Compare only runs that used the same reference set.
+
 ## Agent settings
 
 The benchmark config sets these Stirrup agent keys on
