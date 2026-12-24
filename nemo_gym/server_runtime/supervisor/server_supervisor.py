@@ -375,7 +375,9 @@ def _server_shutdown_timeout_seconds(global_config_dict: DictConfig) -> float:
 def _signal_server_group(process: Popen, signal_number: int) -> None:
     try:
         os.killpg(process.pid, signal_number)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
+        # On macOS, killpg raises EPERM when only unreaped zombies remain in the group.
+        # For a genuine EPERM, _server_group_exists still returns True so shutdown reports it.
         pass
 
 
@@ -384,6 +386,10 @@ def _server_group_exists(process: Popen) -> bool:
         os.killpg(process.pid, 0)
     except ProcessLookupError:
         return False
+    except PermissionError:
+        # EPERM can mean an unreaped zombie-only group on macOS or a live group we cannot signal,
+        # so do not report the group as gone.
+        return True
     return True
 
 
