@@ -345,6 +345,45 @@ _NAME_OPERATOR_JOB = (
 )
 
 
+def _job_script_checks(config: SubmitConfig, job_dir: Path, *, keep_budget: bool, extend_retries: int) -> list[str]:
+    """The shell steps, run in the job dir, that refuse a saved job.sh this launcher cannot queue as it is. They read
+    only job.sh and the caller's environment, so a recovery runs them before its evidence read
+    (``ChainRecovery.job_script_refusal``) and the resubmit runs them again under its lock."""
+    return [
+        *(
+            [
+                f"grep -qxF -- {shlex.quote(RETRY_EXTENSION_MARKER)} job.sh || fail "
+                "'job.sh predates recorded retry extensions; repin the run or stage a new script'"
+            ]
+            if extend_retries
+            else []
+        ),
+        # An older chain retries FAILED, OUT_OF_MEMORY and DEADLINE as infrastructure failures.
+        # Refuse it before anything in the job dir changes.
+        f"if grep -qxF -- {shlex.quote(PROLOGUE_MARKER)} job.sh "
+        f"&& ! grep -qxF -- {shlex.quote(SCHEDULER_CAUSE_MARKER)} job.sh; then "
+        'fail "job.sh in $PWD predates scheduler-cause retry admission, so its chain would retry '
+        'FAILED, OUT_OF_MEMORY and DEADLINE jobs; stage a new job script"; fi',
+        f"if grep -qxF -- {shlex.quote(PROLOGUE_MARKER)} job.sh "
+        f"&& ! grep -qxF -- {shlex.quote(ALLOCATION_ACCOUNTING_MARKER)} job.sh; then "
+        'fail "job.sh predates durable allocation accounting; stage a new compatible script"; fi',
+        *(
+            [
+                f"if {{ grep -qxF -- {shlex.quote(PROLOGUE_MARKER)} job.sh "
+                "|| grep -qx -- '[[:space:]]*gym eval run' job.sh; } "
+                f"&& ! grep -qF -- {KEEP_BUDGET_ENV} job.sh; then "
+                'fail "job.sh in $PWD predates budget-preserving recovery, so a resubmit would reset '
+                'its spent retries, walltime and attempts; use a plain resubmit or submit again"; fi',
+                f"if ! grep -qxF -- {shlex.quote(BOUNDED_BUDGET_MARKER)} job.sh; then "
+                'fail "job.sh in $PWD predates bounded recovery budgets; stage a new job script '
+                'before automatic recovery"; fi',
+            ]
+            if keep_budget
+            else []
+        ),
+    ]
+
+
 class ChainRecovery:
     """The recovery half of ``SlurmExecutor``: read a run's saved evidence, decide, and continue its chain.
 
@@ -615,6 +654,33 @@ class ChainRecovery:
             limit = _partition_time_limit(conn, config.compute[record.cluster])
         return _plan_walltime(config, record.cluster, benchmark, max_walltime, limit)
 
+    def job_script_refusal(self, record: SubmissionRecord, benchmark: str, *, extend_retries: int = 0) -> str | None:
+        """Why a budget-keeping resubmit by this launcher would refuse the benchmark's saved job.sh as it is, read
+        before any evidence; None when it would queue it or when the check could not run (the resubmit checks again)."""
+        job_dir = Path(record.benchmark_job(benchmark).job_dir)
+        try:
+            with get_connection(record.hostname) as conn:
+                config = self._saved_config(conn, Path(record.run_dir))
+                checks = _job_script_checks(config, job_dir, keep_budget=True, extend_retries=extend_retries)
+                output = conn.run(
+                    [
+                        "(",
+                        'fail() { echo "Error: $*"; exit 1; }',
+                        f"cd {shlex.quote(str(job_dir))} || fail 'cannot enter the job dir'",
+                        "[ -r job.sh ] || fail 'cannot read job.sh'",
+                        *checks,
+                        ") 2>&1",
+                        'echo "__GYM_SCRIPT_RC:$?"',
+                    ]
+                )
+        except (OSError, RuntimeError, ValueError):
+            return None
+        lines = [line.strip() for line in output.splitlines() if line.strip()]
+        if not lines or lines[-1] == "__GYM_SCRIPT_RC:0" or not lines[-1].startswith("__GYM_SCRIPT_RC:"):
+            return None
+        message = lines[-2] if len(lines) > 1 else "job.sh failed the compatibility check"
+        return re.sub(r"^(Error|ValueError): ", "", message)
+
     def resubmit(
         self,
         record: SubmissionRecord,
@@ -829,23 +895,7 @@ class ChainRecovery:
                         *snapshot_check,
                         # The checks below then read the re-rendered job.sh; the exit trap restores it unless queued.
                         *repin_commands,
-                        *(
-                            [
-                                f"grep -qxF -- {shlex.quote(RETRY_EXTENSION_MARKER)} job.sh || fail "
-                                "'job.sh predates recorded retry extensions; repin the run or stage a new script'"
-                            ]
-                            if extend_retries
-                            else []
-                        ),
-                        # An older chain retries FAILED, OUT_OF_MEMORY and DEADLINE as infrastructure failures.
-                        # Refuse it before anything in the job dir changes.
-                        f"if grep -qxF -- {shlex.quote(PROLOGUE_MARKER)} job.sh "
-                        f"&& ! grep -qxF -- {shlex.quote(SCHEDULER_CAUSE_MARKER)} job.sh; then "
-                        'fail "job.sh in $PWD predates scheduler-cause retry admission, so its chain would retry '
-                        'FAILED, OUT_OF_MEMORY and DEADLINE jobs; stage a new job script"; fi',
-                        f"if grep -qxF -- {shlex.quote(PROLOGUE_MARKER)} job.sh "
-                        f"&& ! grep -qxF -- {shlex.quote(ALLOCATION_ACCOUNTING_MARKER)} job.sh; then "
-                        'fail "job.sh predates durable allocation accounting; stage a new compatible script"; fi',
+                        *_job_script_checks(config, job_dir, keep_budget=keep_budget, extend_retries=extend_retries),
                         *(
                             # Only the marker the evidence reconciled; its digest is also in the snapshot above.
                             [
@@ -878,21 +928,7 @@ class ChainRecovery:
                         "sed -i 's/GYM_CMD+=(++resubmit=True)/GYM_CMD+=(++resubmit=True ++resume_from_cache=True)/g' "
                         "job.sh || fail 'cannot normalize resubmit flags in job.sh'; fi",
                         *collector_update,
-                        *(
-                            [
-                                f"if {{ grep -qxF -- {shlex.quote(PROLOGUE_MARKER)} job.sh "
-                                "|| grep -qx -- '[[:space:]]*gym eval run' job.sh; } "
-                                f"&& ! grep -qF -- {KEEP_BUDGET_ENV} job.sh; then "
-                                'fail "job.sh in $PWD predates budget-preserving recovery, so a resubmit would reset '
-                                'its spent retries, walltime and attempts; use a plain resubmit or submit again"; fi',
-                                f"if ! grep -qxF -- {shlex.quote(BOUNDED_BUDGET_MARKER)} job.sh; then "
-                                'fail "job.sh in $PWD predates bounded recovery budgets; stage a new job script '
-                                'before automatic recovery"; fi',
-                                f"export {KEEP_BUDGET_ENV}=1",
-                            ]
-                            if keep_budget
-                            else []
-                        ),
+                        *([f"export {KEEP_BUDGET_ENV}=1"] if keep_budget else []),
                         *budget_update,
                         *(
                             [
