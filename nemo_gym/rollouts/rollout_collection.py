@@ -1880,6 +1880,18 @@ class SharedRolloutCollectionConfig(
         description="Health-check IDs to exclude from execution and verdict derivation.",
     )
 
+    @field_validator("output_jsonl_fpath")
+    @classmethod
+    def _reject_directory_output(cls, value: str) -> str:
+        # Check the raw string before Path() strips any trailing slash (e.g. "out.v1/").
+        if value.endswith("/") or Path(value).is_dir():
+            example = Path(value) / "rollouts.jsonl"
+            raise ConfigError(
+                f"`output_jsonl_fpath` (`--output`) takes the path of the rollouts JSONL file, not a directory "
+                f"(got {value!r}). For example: `--output {example}`."
+            )
+        return value
+
     @field_validator("health_check_ignored_checks", mode="before")
     @classmethod
     def _validate_health_check_ignored_checks(cls, value):
@@ -2156,6 +2168,20 @@ class E2ERolloutCollectionConfig(SharedRolloutCollectionConfig):
 
     split: Union[Literal["train"], Literal["validation"], Literal["benchmark"]]
     reuse_existing_data_preparation: bool = False
+
+    @field_validator("output_jsonl_fpath")
+    @classmethod
+    def _reject_suffixless_output(cls, value: str) -> str:
+        # e2e_rollout_collection writes preprocessed data to `<output.with_suffix("")>/preprocessed_datasets`,
+        # which creates a directory at `output` itself when `output` has no file suffix.
+        if not Path(value).suffix:
+            example = Path(value) / "rollouts.jsonl"
+            raise ConfigError(
+                f"`output_jsonl_fpath` (`--output`) takes the path of the rollouts JSONL file, not a directory "
+                f"(got {value!r}). End-to-end runs store preprocessed datasets under `<stem>/preprocessed_datasets/`, "
+                f"which collides with a path without a file suffix. For example: `--output {example}`."
+            )
+        return value
 
     @model_validator(mode="before")
     @classmethod
