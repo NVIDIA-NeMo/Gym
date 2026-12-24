@@ -67,7 +67,7 @@ _DEFAULT_JUDGE_PROMPT_PATH = str(Path(__file__).parent / "prompts" / "judge.yaml
 
 _THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 _THINKING_TAG_RE = re.compile(r"<thinking>.*?</thinking>", re.DOTALL)
-_JUDGEMENT_RE = re.compile(r"Judgement:\s*(YES|NO)", re.IGNORECASE)
+_JUDGEMENT_RE = re.compile(r"Judgement[*_`]*\s*:[\s*_`]*(YES|NO)", re.IGNORECASE)
 _NUMERIC_SCORE_RE = re.compile(r"([+-]?(?:\d+(?:\.\d+)?|\.\d+))")
 _RUBRIC_VERDICT_RE = re.compile(r"VERDICT:\s*" + _NUMERIC_SCORE_RE.pattern, re.IGNORECASE)
 
@@ -104,6 +104,7 @@ def parse_judgement(judge_text: str) -> Optional[str]:
     """Parse ``Judgement: YES`` / ``Judgement: NO`` from the judge response.
 
     Returns ``"YES"``, ``"NO"``, or ``None`` if neither marker is present.
+    Bold, italic and code marks around the label or verdict are ignored.
     The last occurrence wins, mirroring Skills' is_correct_judgement which
     looks at the final line.
     """
