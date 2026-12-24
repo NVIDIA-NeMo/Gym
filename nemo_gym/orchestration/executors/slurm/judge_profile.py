@@ -54,6 +54,7 @@ from nemo_gym.orchestration.api import (
 )
 from nemo_gym.orchestration.executors.slurm.resume_script import _walltime_to_seconds
 from nemo_gym.orchestration.executors.slurm.scheduler import _slurm_duration
+from nemo_gym.orchestration.executors.slurm.script import exported_pool_node_vars
 
 
 # The profile kinds: one CPU node without any service, or the run's own judge services on their saved node pools.
@@ -61,6 +62,11 @@ CPU_PROFILE = "cpu"
 SERVED_JUDGE_PROFILE = "served-judge"
 # The CPU profile's one node pool: one CPU node of the judge partition.
 JUDGE_POOL_NAME = "judge"
+# The saved run arguments name the run's hosts through the node pool variables its batch script exported (the policy
+# base_url is ``http://${oc.env:GYM_POOL_GPU_NODE_0}:8000/v1``). A judge-only job does not allocate the policy's pool,
+# so each such variable its own script does not export is bound to this host, which never resolves (.invalid).
+DROPPED_POOL_HOST = "gym-dropped-node-pool.invalid"
+_POOL_NODE_ENV_REF = re.compile(r"\$\{oc\.env:(GYM_POOL_[A-Z0-9_]+)\s*[,}]")
 # What a served-judge profile says of a --judge-partition or --judge-qos it was given.
 CPU_PLACEMENT_UNUSED = "--judge-partition/--judge-qos apply to the CPU judge profile only; not used"
 # The judge job's walltime when the run records no segment walltime and the partition's MaxTime is unknown.
@@ -416,7 +422,9 @@ def judge_job_config(
     pinned install, at ``gym_ref`` when given) runs ``command`` in place of ``gym eval run``, with no policy model and
     no resume chain, on the profile's compute. It keeps the run's preparation, since a server can read a prepared
     file at start. It starts the profile's services, the saved judge services of a served-judge profile, and none of
-    a CPU profile."""
+    a CPU profile. Every node pool variable ``command`` reads that the job's own batch script does not export, one of
+    the policy's dropped pool, is set to ``DROPPED_POOL_HOST`` in the driver's env, so the run's arguments compose and
+    any call to those hosts fails at once; a value the run's driver env sets wins."""
     original = config.driver.benchmarks[benchmark]
     bench = original.model_copy(update={"run": {}, "command": command, "resumable": False})
     install = config.driver.gym_install
@@ -426,4 +434,8 @@ def judge_job_config(
         update={"benchmarks": {benchmark: bench}, "policy_model": None, "gym_install": install}
     )
     services = {name: config.services[name] for name in profile.services}
-    return config.model_copy(update={"services": services, "driver": driver, "compute": {cluster: profile.compute}})
+    job = config.model_copy(update={"services": services, "driver": driver, "compute": {cluster: profile.compute}})
+    exported = exported_pool_node_vars(job, profile.compute)
+    unbound = {name: DROPPED_POOL_HOST for name in _POOL_NODE_ENV_REF.findall(command) if name not in exported}
+    env = {**unbound, **config.driver.env}
+    return job.model_copy(update={"driver": driver.model_copy(update={"env": env})})
