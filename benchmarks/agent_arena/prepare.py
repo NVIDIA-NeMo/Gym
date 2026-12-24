@@ -5,14 +5,17 @@
 The benchmark is the 433-turn Arena validation split (arena_rl_val.v2.jsonl), held out from the
 Arena RL training rows. It is NVIDIA internal use only and not in git: stage the file where the
 run can read it and pass its path as `source_jsonl` (prepare_script_args) or
-AGENT_ARENA_TURNS_JSONL. Preparation copies it into place and fails when no source is given, so a
-run never scores a partial or stale set.
+AGENT_ARENA_TURNS_JSONL. Preparation fails when no source is given, so a run never scores a partial
+or stale set.
+
+Preparation drops each row's recorded `reasoning.effort`: a request's effort overrides the one the
+policy model server is configured with, so a kept row effort would run every model at the effort the
+turn was recorded with.
 """
 
 import argparse
 import json
 import os
-import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -42,33 +45,35 @@ def prepare(source_jsonl: str | None = None, limit: int | None = None) -> Path:
     # prepared benchmark, since the cache check only looks for the path.
     with TemporaryDirectory(dir=OUTPUT_FPATH.parent) as staging_dir:
         staged = Path(staging_dir) / OUTPUT_FPATH.name
-        if limit is None:
-            shutil.copyfile(source_path, staged)
-        else:
-            with source_path.open(encoding="utf-8") as src, staged.open("w", encoding="utf-8") as out:
-                for i, line in enumerate(src):
-                    if i >= limit:
-                        break
-                    out.write(line)
-        rows = _validate(staged, source_path)
+        rows = _read_rows(source_path, limit)
+        with staged.open("w", encoding="utf-8") as out:
+            for row in rows:
+                out.write(json.dumps(row, ensure_ascii=False) + "\n")
         staged.replace(OUTPUT_FPATH)
     print(f"Wrote {len(rows)} AgentArena turns to {OUTPUT_FPATH}")
     return OUTPUT_FPATH
 
 
-def _validate(staged: Path, source_path: Path) -> list[dict]:
-    """Every physical line of the copy is a request the environment can run."""
-    # Not `if line.strip()`: the copy keeps the source's bytes, and collation reads each of its
-    # lines, so a blank line it skipped here would stop the run instead of the preparation.
-    with staged.open(encoding="utf-8") as f:
-        rows = [json.loads(line) for line in f]
+def _read_rows(source_path: Path, limit: int | None) -> list[dict]:
+    """Every physical line of the source is a request the environment can run."""
+    rows = []
+    with source_path.open(encoding="utf-8") as f:
+        for number, line in enumerate(f, 1):
+            if limit is not None and number > limit:
+                break
+            try:
+                row = json.loads(line)
+                BaseRunRequest.model_validate(row)
+            except (json.JSONDecodeError, ValidationError) as exc:
+                raise ValueError(f"{source_path}:{number}: {exc}") from exc
+            params = row["responses_create_params"]
+            reasoning = params.get("reasoning") or {}
+            reasoning.pop("effort", None)
+            if not reasoning:
+                params.pop("reasoning", None)
+            rows.append(row)
     if not rows:
         raise ValueError(f"{source_path} has no rows")
-    for number, row in enumerate(rows, 1):
-        try:
-            BaseRunRequest.model_validate(row)
-        except ValidationError as exc:
-            raise ValueError(f"{source_path}:{number}: {exc}") from exc
     return rows
 
 
