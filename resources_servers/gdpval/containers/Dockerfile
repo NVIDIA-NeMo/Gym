@@ -76,6 +76,7 @@ COPY gdpval_aa_v2_python_requirements.txt /opt/gdpval/aa_v2_python_requirements.
 COPY gdpval_aa_v2_apt_closure.txt /opt/gdpval/aa_v2_apt_closure.txt
 COPY gdpval_aa_v2_arm64_exclusions.txt /opt/gdpval/aa_v2_arm64_exclusions.txt
 COPY verify_gdpval_sandbox.py /opt/gdpval/verify_gdpval_sandbox.py
+COPY gdpval_python_overrides.txt /opt/gdpval/python_overrides.txt
 
 # Top-level packages only. The published 762-entry list is a transitive
 # closure, so most of it arrives as dependencies of the names below;
@@ -221,15 +222,14 @@ EOF
 # Deliberately NOT upgrading pip. Debian installs pip without a RECORD
 # file, so `pip install --upgrade pip` fails at the uninstall step with
 # `uninstall-no-record-file` and takes the whole build down. Debian's pip
-# resolves the pinned manifest fine, and pinning the resolver to whatever
-# trixie ships is one less thing drifting between builds.
-# --ignore-installed is load-bearing, not defensive. Several pins are also
+# installs the frozen manifest without resolving transitive dependencies.
+# --ignore-installed protects the manifest install. Several manifest pins are also
 # shipped as dpkg-managed python3-* packages pulled in by gdal-bin and yq
 # (tomlkit, xmltodict, yaml, numpy, argcomplete). Those have no RECORD
 # file, so pip cannot uninstall them to put its own version on top and
 # aborts the whole install with uninstall-no-record-file. Installing over
-# them puts the pinned copy in /usr/local/lib/python3/dist-packages, which
-# Debian places ahead of /usr/lib/python3/dist-packages on sys.path, so the
+# these distributions puts the pinned copy in /usr/local/lib/python3/dist-packages,
+# which Debian places ahead of /usr/lib/python3/dist-packages on sys.path, so the
 # pinned version is the one that imports. The published closure has the
 # same overlap (python3-numpy 2.2.4 alongside the numpy 2.4.4 pin), so this
 # reproduces the reference layout rather than working around it.
@@ -274,6 +274,7 @@ echo "[gdpval sandbox] installing $(wc -l < "$EFFECTIVE") pins on $ARCH"
 # the advertised sandbox, and shipping it anyway would silently invalidate
 # every rollout run in it.
 # The snapshot pins the full closure; prevent transitive upstream orjson installs.
+# The dependency verifier permits only the staged MoviePy/Pillow override.
 $PIP --no-deps -r "$EFFECTIVE"
 EOF
 

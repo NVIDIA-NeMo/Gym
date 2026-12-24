@@ -17,7 +17,7 @@ dependencies = [
     "regex",
     "tenacity",
     "matplotlib",
-    "Pillow==12.3.0",
+    "Pillow==13.0.0",
     "contourpy",
     "cycler",
     "kiwisolver",

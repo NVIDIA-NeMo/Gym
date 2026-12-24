@@ -9,7 +9,7 @@ dependencies = [
     "nemo-gym[dev]",
     "rouge-score>=0.1.2",
     "sacrebleu>=2.4",
-    "nltk>=3.10.3",
+    "nltk>=3.10.4",
     "bert-score>=0.3.13",
     "matplotlib",
     "pillow",
