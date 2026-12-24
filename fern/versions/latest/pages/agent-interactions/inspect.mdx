@@ -1,0 +1,138 @@
+---
+title: "Run Inspect AI Evals"
+description: "Run an eval written for Inspect AI in NeMo Gym as written, with the model served through Gym."
+position: 3
+---
+
+Run an eval written for [Inspect AI](https://inspect.aisi.org.uk/) in NeMo Gym without porting it. The eval's dataset, solver and scorer run as written. Gym serves the model and records every model call.
+
+<Note>
+The eval's code runs on the machine that runs Gym, as it does with `inspect eval`. `worker_location=host` in the command below says so.
+</Note>
+
+## Run an eval
+
+Run eight samples of BBQ from [`inspect_evals`](https://github.com/UKGovernmentBEIS/inspect_evals) against an OpenAI-compatible endpoint:
+
+```bash
+gym eval run inspect:inspect_evals/bbq \
+    +inspect.worker_location=host \
+    +inspect.task_args.subsets=Age \
+    +inspect.limit=8 \
+    +policy_base_url=https://integrate.api.nvidia.com/v1 \
+    +policy_api_key=$NVIDIA_API_KEY \
+    +policy_model_name=<model>
+```
+
+- The first run builds a Python environment for Inspect, so it takes longer.
+- Pass an argument of the eval as `+inspect.task_args.<name>=<value>`.
+- Run a task defined in a file with `inspect:path/to/task.py@my_task`.
+- Pick samples by id with `--only-tasks` and `--exclude-tasks`, for example `--only-tasks 'Age_0000*'`.
+
+## Read the results
+
+Results are written under `results/inspect/<package>_<task>/`, with a hash of the task arguments appended when any are set.
+
+- A task of another package whose name has an underscore, and a task defined in a file, get a folder with a hyphen and a hash of the whole reference at the end, for example `my_evals_word_count-1a2b3c4d`. The command prints the path. For a task file the hash follows the file's content: the same file in another folder gets the same results folder, and an edited file gets another. Rows name the file the same way, so `--resume` continues a run from a copy of the file in another folder or checkout. Only the task file itself counts: after a change to a module it imports, use another `output_root`.
+- The folder holds one run of the task at a time. A second command for the same task and task arguments stops before it writes anything while the first is running. To run both at once, give one of them its own folder with `+inspect.output_root=<folder>`.
+
+| File | Holds |
+| --- | --- |
+| `rollouts.jsonl` | One row per sample: the reward, each scorer's value and the model calls. |
+| `rollouts_failures.jsonl` | Samples that produced nothing to score. |
+| `rollouts_aggregate_metrics.json` | The mean reward, and the eval's own metrics as `inspect/<task>/<scorer>/<metric>`. A task with several epoch reducers has `inspect/<task>/<scorer>/<reducer>/<metric>` for each reducer. |
+| `tasks.jsonl` | One row per sample that was prepared. |
+| `run_config.yaml` | The settings of the run. |
+
+## How samples are scored
+
+The eval's own metrics are computed by Inspect, as in an `inspect eval` run.
+
+| What happened | Result |
+| --- | --- |
+| The sample was scored | The reward is the value of the eval's first scorer. `reward_scorer` picks another. A sample that scorer gave no score fails; its reward is not read from another scorer. |
+| A model call failed | The sample is left out of the metrics, even if the eval scored it. |
+| The scorer returned no value | The sample is left out of the metrics and counted in `unscored_samples`, as in Inspect. `reward_if_unscored` gives it a reward instead. |
+| The eval's code raised an error | The sample fails with no score. |
+| An error that would repeat for every sample, such as a rejected API key | The run stops. A rerun with `--resume` runs the samples that did not run. |
+
+With `num_repeats` above 1, the metrics are computed once per repeat and then reported as a mean and standard deviation across repeats.
+
+## Use a judge model
+
+An eval that grades with a judge needs a Model Server for the judge.
+
+| The eval asks for a judge | Setting |
+| --- | --- |
+| Through a model role, such as `grader` | `model_roles: {grader: {type: responses_api_models, name: <model server>}}` |
+| By name, such as `openai/gpt-4o-mini` | `judge_model_server: {type: responses_api_models, name: <model server>}` |
+
+- Name the judge `openai-api/gymjudge/<model id>` in the eval's judge argument to send it Chat Completions requests.
+- A judge on a provider Gym does not route, such as `anthropic/...`, stops the run. Point the eval at a routed model with a task argument or a model role.
+- A result whose judge is not the eval's default is labeled as not comparable with published scores (`inspect/comparability`).
+- Set `judge_override: true` when a task argument changes the judge.
+
+## Add packages an eval needs
+
+- An extra the eval's package declares for it, such as `inspect-evals[healthbench]`, is installed for you.
+- If the eval imports a package that is missing, the run stops before any model call and names it. Add it to `worker_packages`.
+- Some `inspect_evals` evals ship in a package of their own. The run stops and prints the setting to add, for example:
+
+```bash
+"+inspect.worker_packages=['inspect-evals','git+https://github.com/UKGovernmentBEIS/inspect_evals@v0.30.0#subdirectory=packages/abstention_bench']" \
++inspect.trust_unreviewed_packages=true
+```
+
+Keep the double quotes, so the shell passes the list whole.
+
+Packages are installed with `uv`, which reads no `uv.toml` or `pyproject.toml` for this and gets none of your model API keys. To use a package index mirror, set it in the environment, for example `UV_DEFAULT_INDEX`. Settings that change which versions are installed, such as `UV_OVERRIDE` or `UV_CONSTRAINT`, are not passed on; pin versions in `worker_packages`.
+
+## Checks before the run
+
+`gym eval run` checks the eval before any model call. It stops, with the reason and a fix, when the eval:
+
+- needs a sandbox
+- names a model Gym cannot route
+- uses a dataset your account has no access to
+- generates its samples during the run
+- imports a package that is not installed
+- comes from a file or a package other than `inspect_evals`, and `trust_unreviewed_packages` is not set
+
+## Settings
+
+Pass settings as `+inspect.<setting>=<value>`.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `task_args.<name>` | none | An argument of the eval, as `inspect eval -T` takes it. |
+| `limit` | all | Run only the first samples. |
+| `worker_location` | `sandbox` | Where the eval's code runs. Only `host` is available. |
+| `trust_unreviewed_packages` | `false` | Allow eval code from outside `inspect_evals` to run on the host. Gym does not review it. |
+| `max_workers` | `8` | Workers running at once. A worker is the process that runs the eval's code. |
+| `samples_per_worker` | `1` | Samples one worker runs at once, up to 64. For a large run of an eval without tools, try `32`. Scores are the same. |
+| `worker_max_samples` | `500` | Samples a worker runs before it is replaced. |
+| `judge_model_server`, `model_roles` | none | Model Servers for judges. See [Use a judge model](#use-a-judge-model). |
+| `judge_override` | `false` | Set it when a task argument changes the judge. |
+| `model_api` | `chat_completions` | `responses` sends the model's requests to the Responses API. |
+| `strict_tools` | `false` | Mark tools as `strict`. Leave it off unless your backend needs it: strict mode refuses a tool with an optional parameter. |
+| `reward_scorer` | first scorer | The scorer whose value is the reward. |
+| `reward_if_unscored` | none | The reward of a sample its scorer returned no value for. |
+| `worker_packages` | `inspect-evals`, for its evals | Packages installed for the eval. Keep credentials out of these entries. |
+| `install_eval_extra` | `true` | Install the extra the eval's package declares for it. |
+| `check_isolated_package` | `true` | Stop when an eval's own package is missing. |
+| `allow_missing_modules` | none | Modules the eval imports that the run does not need. |
+| `load_seed` | `0` | Seed used while the dataset loads, so sample ids are the same on every run. |
+| `worker_python` | none | The Python of an environment you built, used in place of the one Gym builds. |
+| `keep_inspect_log` | `false` | Keep Inspect's own `.eval` logs, for its viewer. |
+| `prepare_timeout_seconds` | `3600` | How long listing the samples may take, including the dataset download. |
+| `metrics_timeout_seconds` | `1800` | How long Inspect may take to compute the task's metrics at the end of the run. |
+| `output_root` | `results/inspect` | Where the results go. |
+
+## Supported versions
+
+| Package | Supported |
+| --- | --- |
+| `inspect_ai` | 0.3.292. An older version stops the run. A newer one runs with a notice. |
+| Eval package | Your choice. Validated with `inspect_evals` 0.30.0. |
+
+For how the server runs an episode and routes model calls, see the [server's README](https://github.com/NVIDIA-NeMo/Gym/tree/main/environment_servers/inspect).
