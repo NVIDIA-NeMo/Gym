@@ -105,7 +105,8 @@ done
 NUM_PREFILL_NODES=${NUM_PREFILL_NODES:-1}
 NUM_DECODE_NODES=${NUM_DECODE_NODES:-2}
 
-VLLM_CONFIG=${VLLM_CONFIG:-benchmarks/nemotron_3.5_super/vllm_configs/nemotron_3.5_super.sh}
+# Not vllm_configs/nemotron_3.5_super.sh: its prefill needs four DWDP engines per node, and this script starts one.
+VLLM_CONFIG=${VLLM_CONFIG:-benchmarks/nemotron_3.5_super/reward_profiling/configs/nemotron_3.5_super_vllm.sh}
 MOUNTS=${MOUNTS:-/lustre:/lustre}
 
 # Logs live inside SWEEP_DIR, so a sharded run keeps each shard's job logs separate.
