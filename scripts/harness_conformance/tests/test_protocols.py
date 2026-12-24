@@ -90,10 +90,12 @@ def test_terminus_requires_stdout_not_just_echoed_keystrokes(tmp_path, scenario_
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_messages_compaction_keeps_summary_and_usage_separate_from_policy(tmp_path, stream):
+@pytest.mark.parametrize("template", ["{summary}", "<summary>{summary}</summary>"])
+def test_messages_compaction_keeps_summary_and_usage_separate_from_policy(tmp_path, stream, template):
     probe = Probe(
         replace(SCENARIOS_BY_NAME["context_compaction"], tool_steps=1),
         tmp_path,
+        summary_template=template,
         responses=[
             {"kind": "tool", "input_tokens": 27000, "output_tokens": 8},
             {"kind": "summary", "input_tokens": 500, "output_tokens": 11},
@@ -118,7 +120,7 @@ def test_messages_compaction_keeps_summary_and_usage_separate_from_policy(tmp_pa
         summary_request = {**body, "messages": [{"role": "user", "content": "Any summary instruction"}]}
         assert client.post("/ng-rollout/0-0/v1/messages", json=summary_request).status_code == 200
         helper = probe.attempts[-1]["response"]
-        assert helper["content"] == [{"type": "text", "text": probe.compaction_summary}]
+        assert helper["content"] == [{"type": "text", "text": template.format(summary=probe.compaction_summary)}]
         assert helper["usage"]["input_tokens"] == 500
         assert helper["usage"]["output_tokens"] == 11
         assert probe.compaction_response_ids == [helper["id"]]

@@ -36,6 +36,9 @@ from nemo_gym.core.responses_api_types import (
     NeMoGymChatCompletionCreateParamsNonStreaming,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
+    NeMoGymResponseInputTokensDetails,
+    NeMoGymResponseOutputTokensDetails,
+    NeMoGymResponseUsage,
 )
 from nemo_gym.models.anthropic_converter import ANTHROPIC_PING_SSE
 from nemo_gym.models.base_responses_api_model import (
@@ -44,6 +47,7 @@ from nemo_gym.models.base_responses_api_model import (
     SimpleResponsesAPIModel,
 )
 from nemo_gym.models.model_call_capture import _reconstruct_anthropic_sse
+from nemo_gym.trajectory.model_call_record import extract_token_stats
 
 
 def _build_response(text: str, model: str = "downstream-model") -> NeMoGymResponse:
@@ -101,6 +105,21 @@ class _RequestAwareModel(SimpleResponsesAPIModel):
         self, body: NeMoGymChatCompletionCreateParamsNonStreaming = Body()
     ) -> NeMoGymChatCompletion:
         raise NotImplementedError
+
+
+class _ReasoningUsageModel(_BodyOnlyModel):
+    """A server whose responses() reports usage with a reasoning count."""
+
+    async def responses(self, body: NeMoGymResponseCreateParamsNonStreaming = Body()) -> NeMoGymResponse:
+        response = _build_response("hi after reasoning")
+        response.usage = NeMoGymResponseUsage(
+            input_tokens=100,
+            input_tokens_details=NeMoGymResponseInputTokensDetails(cached_tokens=None),
+            output_tokens=50,
+            output_tokens_details=NeMoGymResponseOutputTokensDetails(reasoning_tokens=30),
+            total_tokens=150,
+        )
+        return response
 
 
 def _config(**settings) -> BaseResponsesAPIModelConfig:
@@ -291,6 +310,28 @@ class TestDefaultMessagesRoute:
         assert "event: message_start" in body
         assert "event: content_block_delta" in body
         assert "event: message_stop" in body
+
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_reasoning_count_is_served_as_thinking_tokens(self, stream: bool) -> None:
+        client, _ = _client(_ReasoningUsageModel)
+        resp = client.post(
+            "/v1/messages",
+            json={
+                "model": "claude-x",
+                "max_tokens": 8,
+                "stream": stream,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        assert resp.status_code == 200
+        # A streamed call is read as model-call capture reads it: rebuilt from its events.
+        message = _reconstruct_anthropic_sse(_events(resp.text)) if stream else resp.json()
+        assert message["usage"] == {
+            "input_tokens": 100,
+            "output_tokens": 50,
+            "output_tokens_details": {"thinking_tokens": 30},
+        }
+        assert extract_token_stats(message["usage"])["tokens_reasoning"] == 30
 
 
 _KEEPALIVE_S = 0.02
