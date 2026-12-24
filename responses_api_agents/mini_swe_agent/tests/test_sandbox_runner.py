@@ -22,6 +22,7 @@ from pathlib import Path
 import pytest
 
 from responses_api_agents.mini_swe_agent import sandbox_runner
+from responses_api_agents.mini_swe_agent.tests.test_trajectory import native_trajectory
 from responses_api_agents.mini_swe_agent.trajectory import project
 
 
@@ -313,6 +314,7 @@ def stage_run(tmp_path: Path, model: ScriptedModel, *, command_timeout: int = 30
     shutil.copy(RUNNER, session_dir / "sandbox_runner.py")
     staged = payload(
         session_dir,
+        collection_path=str(session_dir / "observations.json"),
         config={
             "agent": {"step_limit": 5, "cost_limit": 0},
             "environment": {"cwd": str(workdir), "timeout": command_timeout},
@@ -351,6 +353,54 @@ def launch(session_dir: Path, workdir: Path, home: Path) -> subprocess.Popen:
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
+
+
+def test_collection_keeps_canonical_tokens_and_the_native_reply() -> None:
+    tokens = {
+        "prompt_token_ids": [123] * 100_000,
+        "generation_token_ids": [456],
+        "generation_log_probs": [-0.5],
+        "routed_experts": [[[1, 2]]],
+    }
+    native = native_trajectory()
+    native["messages"][2]["output"][0].update(tokens)
+    native["messages"][3]["extra"]["raw_output"] = "x" * 100_000
+    native["messages"][4]["extra"]["response"]["output"][0].update(tokens)
+    expected = project(native, [])
+    collected = [sandbox_runner._collection_message(m) for m in native["messages"]]
+    assert "raw_output" not in collected[3]["extra"]
+    assert len(native["messages"][3]["extra"]["raw_output"]) == 100_000
+    actual = project({**native, "messages": collected}, [])
+    for projection in (expected, actual):
+        assert not projection.invalid_response
+        assert len(projection.responses) == 3
+        assert len(projection.tools) == 2
+    assert actual == expected
+    for output in (collected[2]["output"], collected[4]["extra"]["response"]["output"]):
+        assert {key: output[0][key] for key in tokens} == tokens
+
+
+@needs_runtime
+def test_real_mini_swe_collects_the_last_observation_before_a_hard_stop(tmp_path, scripted_model) -> None:
+    model = scripted_model(["head -c 1000000 /dev/zero | tr '\\000' x", "kill -9 $PPID"])
+    session_dir, workdir, home = stage_run(tmp_path, model)
+    process = launch(session_dir, workdir, home)
+    log, _ = process.communicate(timeout=120)
+    assert process.returncode == -signal.SIGKILL, log.decode()
+    assert not (session_dir / "output.json").exists()
+    full = session_dir / "trajectory.json"
+    snapshot = session_dir / "observations.json"
+    assert snapshot.stat().st_size < full.stat().st_size / 10
+    native = json.loads(full.read_text())
+    assert (
+        len(next(m for m in native["messages"] if m.get("type") == "function_call_output")["extra"]["raw_output"])
+        == 1_000_000
+    )
+    collected = project(json.loads(snapshot.read_text()), [])
+    assert collected == project(native, [])
+    assert len(collected.responses) == 2
+    assert collected.tools[0].duration_ms is not None
+    assert collected.tools[1].status == "incomplete"
 
 
 @needs_runtime

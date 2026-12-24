@@ -87,7 +87,7 @@ def parse_runtime_info(payload: object) -> HarnessProcessInfo | None:
 class MiniSWEArtifacts:
     """What one run left in the session directory, copied before close removes it, including interrupted runs.
 
-    ``trajectory`` is mini-SWE's native transcript, saved after every step; ``None`` when the run saved none.
+    ``trajectory`` is the snapshot for projection or the native transcript; ``None`` when the run saved neither.
     ``output`` is the runner's account of how the run ended; ``None`` when the runner was killed before writing it.
     ``invalid_mcp_calls`` counts the lines of ``mcp_calls.jsonl`` that are not a call record; they are left out of
     ``mcp_calls``. ``mcp_calls_unread`` is set when the file was larger than ``MCP_CALLS_MAX_BYTES`` and not read.
@@ -213,7 +213,10 @@ class MiniSWESession(AgentSessionState):
     async def collect(self) -> MiniSWEArtifacts:
         """Copy the run's files after termination is confirmed; a file the run did not write is ``None`` or empty."""
         directory = self.session.session_dir
-        trajectory = await self._read_json(f"{directory}/trajectory.json")
+        trajectory = await self._read_json(f"{directory}/observations.json")
+        if trajectory is None:
+            # Short runs and runners without a compact snapshot only have the native transcript.
+            trajectory = await self._read_json(f"{directory}/trajectory.json")
         output = await self._read_json(f"{directory}/output.json")
         if output is not None:
             self.runtime_info = parse_runtime_info(output.get("runtime"))
