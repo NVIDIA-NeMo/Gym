@@ -61,6 +61,7 @@ from nemo_gym.models.token_capture.external_capture import TOKEN_FIELDS
 from nemo_gym.models.token_capture.fingerprint import assistant_fingerprint, conversation_digest
 from nemo_gym.models.token_capture.lineage import (
     FileLineageStore,
+    InMemoryLineageStore,
     LineageIndex,
     RolloutLineage,
     stamp_continuation,
@@ -286,6 +287,28 @@ def test_token_store_put_is_idempotent_and_conflicts_fail_closed(tmp_path):
         asyncio.run(store.put(entry.model_copy(update={"generation_token_ids": [8, 9]})))
     assert store.is_incomplete("r0")
     assert store.read_entries("r0") == [entry]
+
+
+def test_token_store_replays_pre_responses_mode_rows(tmp_path):
+    store = TokenCaptureStore(tmp_path)
+    entry = TokenEntry(**_entry_fields())
+    legacy = entry.model_dump(mode="json", exclude={"match_responses_reasoning"})
+    line = orjson.dumps(legacy, option=orjson.OPT_SORT_KEYS) + b"\n"
+    store.path_for("r0").write_bytes(line)
+    store.append(store.read_entries("r0")[0])
+    assert not store.is_incomplete("r0")
+    assert store.path_for("r0").read_bytes() == line
+    with pytest.raises(ValueError, match="different payload"):
+        store.append(entry.model_copy(update={"match_responses_reasoning": None}))
+
+
+@pytest.mark.parametrize("mode", [True, None])
+def test_token_store_retains_non_default_match_responses_reasoning_values(tmp_path, mode):
+    store = TokenCaptureStore(tmp_path)
+    entry = TokenEntry(**_entry_fields(match_responses_reasoning=mode))
+    store.append(entry)
+    store.append(entry)
+    assert store.read_entries("r0")[0].match_responses_reasoning is mode
 
 
 def test_token_store_append_uses_the_compact_entry_index(tmp_path, monkeypatch):
@@ -2293,6 +2316,20 @@ def test_lineage_misses_on_a_rewritten_history():
     )
 
 
+def test_duplicate_inline_tokens_with_different_finish_reasons_are_ambiguous():
+    lineage = RolloutLineage()
+    question = [{"role": "user", "content": "board"}]
+    move = [{"role": "assistant", "content": "move"}]
+    for call_id, reason in (("a", "length"), ("b", "stop")):
+        entry = TokenEntry(**(_entry_fields() | {"model_call_id": call_id}), output_items=move, finish_reason=reason)
+        stamp_lineage(entry, None, parent_resolution=ParentResolutionStatus.ROOT)
+        stamp_continuation(entry, question)
+        lineage.add_entry(entry)
+    parent = lineage.resolve(question + move)
+    assert parent.status == ParentResolutionStatus.UNRESOLVED
+    assert parent.reason == "ambiguous"
+
+
 def test_lineage_refuses_an_ambiguous_parent():
     """Refuse to guess between calls with identical output."""
     lineage = RolloutLineage()
@@ -3597,3 +3634,135 @@ def test_lineage_add_entry_indexes_responses_function_call_ids():
     ]
     resolved = lineage.resolve(echoed)
     assert resolved.status == ParentResolutionStatus.RESOLVED and resolved.match.model_call_id == "c-fc"
+
+
+async def test_responses_retry_keeps_terminal_evidence_and_rejects_conflicting_parents():
+    ledger = InMemoryLineageStore()
+    prompt = [{"role": "user", "content": "board"}]
+    reply = [{"type": "reasoning", "id": "r1", "summary": []}]
+    for i in (1, 2):
+        entry = TokenEntry(
+            capture_key="r",
+            model_call_id=str(i),
+            prompt_token_ids=[10],
+            generation_token_ids=[i],
+            generation_log_probs=[-0.1],
+            output_items=reply,
+        )
+        stamp_lineage(entry, None, parent_resolution=ParentResolutionStatus.ROOT)
+        await ledger.put(stamp_continuation(entry, prompt, match_responses_reasoning=True))
+        assert entry.output_items == reply and not entry.continuation_fingerprint
+        assert entry.parent_lookup_fingerprint
+        context = CaptureContext(
+            capture_key="r",
+            model_call_id="child",
+            token_sink=None,
+            lineage_store=ledger,
+            match_responses_reasoning=True,
+        )
+        token = set_token_sink(context)
+        try:
+            await resolve_parent(prompt + reply + [{"role": "user", "content": "retry"}])
+        finally:
+            reset_token_sink(token)
+        if i == 1:
+            assert context.parent_resolution.match.model_call_id == "1"
+        else:
+            assert context.parent_resolution.reason == "ambiguous"
+
+
+@pytest.mark.parametrize("file_backed", [False, True])
+async def test_responses_inline_tool_lookup_and_mixed_workers(tmp_path, file_backed):
+    question = [{"role": "user", "content": "board"}]
+    reasoning = {"type": "reasoning", "id": "r1", "summary": []}
+    call = {"type": "function_call", "name": "move", "call_id": "c1", "arguments": "{}"}
+    ledger = InMemoryLineageStore()
+    for idx, output in enumerate(([reasoning, call], [reasoning])):
+        entry = TokenEntry(
+            capture_key="r",
+            model_call_id=str(idx),
+            prompt_token_ids=[10],
+            generation_token_ids=[idx],
+            generation_log_probs=[-0.1],
+            output_items=output,
+        )
+        stamp_lineage(entry, None, parent_resolution=ParentResolutionStatus.ROOT)
+        stamp_continuation(entry, question, match_responses_reasoning=True)
+        if file_backed:
+            TokenCaptureStore(tmp_path).append(entry)
+        else:
+            await ledger.put(entry)
+        if not idx:
+            first = question + output
+            question = first + [{"role": "user", "content": "next"}]
+    if file_backed:
+        ledger = FileLineageStore(tmp_path)
+
+    async def lookup(items, enabled=True):
+        context = CaptureContext(
+            capture_key="r",
+            model_call_id="lookup",
+            token_sink=None,
+            lineage_store=ledger,
+            match_responses_reasoning=enabled,
+        )
+        token = set_token_sink(context)
+        try:
+            await resolve_parent(items)
+            return context.parent_resolution
+        finally:
+            reset_token_sink(token)
+
+    assert (await lookup(first)).match.model_call_id == "0"
+    assert (await lookup(first[:-1] + [dict(call, arguments='{"x":1}')])).reason == "tool_call_turn"
+    assert (await lookup([first[0], call])).reason == "no_match"
+    assert (await lookup(question + [reasoning], False)).reason == "match_responses_reasoning_mismatch"
+    assert (await lookup(question + [reasoning])).match.model_call_id == "1"
+
+
+async def test_responses_reasoning_capture_links_an_inline_retry(tmp_path):
+    store = TokenCaptureStore(tmp_path)
+    question = [{"role": "user", "content": "board"}]
+    reasoning = {"type": "reasoning", "id": "r1", "summary": [{"type": "summary_text", "text": "partial"}]}
+
+    async def call(call_id, request, output=None):
+        context = CaptureContext(
+            capture_key="r",
+            model_call_id=call_id,
+            token_sink=store,
+            lineage_store=FileLineageStore(tmp_path),
+            match_responses_reasoning=True,
+        )
+        token = set_token_sink(context)
+        try:
+            await resolve_parent(request)
+            if output is not None:
+                await capture_tokens({"output": output}, request_messages=request)
+            return context.parent_resolution
+        finally:
+            reset_token_sink(token)
+
+    tokens = dict(prompt_token_ids=PTOKS, generation_token_ids=GTOKS, generation_log_probs=LPS)
+    await call("first", question, [dict(reasoning, **tokens)])
+    assert store.read_entries("r")[0].output_items == [reasoning]
+    resolution = await call("retry", question + [reasoning, {"role": "user", "content": "retry"}])
+    assert resolution.match.model_call_id == "first"
+
+
+async def test_a_resolver_without_the_responses_keyword_works_with_the_setting_off():
+    class EarlierResolver(InMemoryLineageStore):
+        async def resolve(self, rollout_id, request_items, *, identity):
+            return await super().resolve(rollout_id, request_items, identity=identity)
+
+    history = [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "move"},
+        {"role": "user", "content": "next"},
+    ]
+    context = CaptureContext(capture_key="r", model_call_id="c", token_sink=None, lineage_store=EarlierResolver())
+    token = set_token_sink(context)
+    try:
+        await resolve_parent(history)
+    finally:
+        reset_token_sink(token)
+    assert context.parent_resolution.reason == "no_match"
