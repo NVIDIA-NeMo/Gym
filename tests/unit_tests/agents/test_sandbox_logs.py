@@ -214,3 +214,58 @@ async def test_copy_ends_in_the_sandbox_at_its_limit(tmp_path, source, monkeypat
     assert not late.exists()
     ((level, _, traceback),) = logged(caplog)
     assert (level, traceback) == ("WARNING", False)
+
+
+@pytest.mark.parametrize("target_kind", ["directory", "existing_link", "dangling_link"])
+def test_directory_copy_preserves_links_and_refuses_a_linked_target(tmp_path, target_kind):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "conversation.jsonl").write_text("conversation")
+    outside = tmp_path / "outside"
+    outside.write_text("trusted")
+    (source / "link").symlink_to(outside)
+    target = tmp_path / "target"
+    destination = tmp_path / "destination"
+    if target_kind == "existing_link":
+        destination.mkdir()
+    if target_kind != "directory":
+        target.symlink_to(destination, target_is_directory=True)
+    copied = subprocess.run(["sh", "-c", sandbox_logs._COPY_SCRIPT, "sh", str(source), str(target), "5"])
+    if target_kind != "directory":
+        assert copied.returncode != 0
+        assert not (destination / "conversation.jsonl").exists()
+        assert target.is_symlink()
+    else:
+        assert copied.returncode == 0
+        assert (target / "conversation.jsonl").read_text() == "conversation"
+        assert (target / "link").is_symlink()
+    assert outside.read_text() == "trusted"
+
+
+@requires_timeout
+@pytest.mark.parametrize("target_kind", ["file", "existing_link", "dangling_link"])
+async def test_copy_replaces_destination_files_without_following_links(tmp_path, target_kind, caplog):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "conversation.jsonl").write_text("conversation")
+    outside = tmp_path / "outside"
+    outside.write_text("trusted")
+    (source / "link").symlink_to(outside)
+    target = tmp_path / "target"
+    target.mkdir()
+    destination = target / "conversation.jsonl"
+    missing = tmp_path / "missing"
+    if target_kind == "file":
+        destination.write_text("old transcript")
+    else:
+        destination.symlink_to(outside if target_kind == "existing_link" else missing)
+
+    await copy_sandbox_directory(LocalSandbox(), str(source), str(target), time_left_s=None, name=NAME)
+
+    assert destination.read_text() == "conversation"
+    assert not destination.is_symlink()
+    assert (target / "link").is_symlink()
+    assert (target / "link").readlink() == outside
+    assert outside.read_text() == "trusted"
+    assert not missing.exists()
+    assert not logged(caplog)
