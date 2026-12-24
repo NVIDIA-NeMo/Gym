@@ -13,6 +13,8 @@
 
 import re
 
+from nemo_gym.core import VERIFIER_ERROR, FailureBoundary, observe_scored_despite_failure
+
 
 def normalize_text(text: str) -> str:
     """
@@ -773,13 +775,24 @@ def _is_direct_answer_only(ground_truth: str, predicted: str) -> tuple[bool, str
     return True, "Direct answer only"
 
 
+def _record_scorer_fault(exc: Exception) -> None:
+    """Record a scorer fault that is scored 0.0 anyway, so it is not mistaken for a wrong answer."""
+    observe_scored_despite_failure(
+        boundary=FailureBoundary.RESOURCES_SERVER,
+        failure_kind=VERIFIER_ERROR,
+        failure_reason=f"The OfficeQA scorer failed: {type(exc).__name__}: {exc}",
+        stage="verification",
+    )
+
+
 def score_answer(ground_truth: str, predicted: str, tolerance: float = 0.00) -> float:
     """
     Score the answer using robust fuzzy matching.
     """
     try:
         predicted, _ = extract_final_answer_from_xml(predicted)
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - scored 0.0 as before, and recorded
+        _record_scorer_fault(exc)
         return 0.0
 
     try:
@@ -788,7 +801,11 @@ def score_answer(ground_truth: str, predicted: str, tolerance: float = 0.00) -> 
             return 0.0
 
         is_correct, _ = fuzzy_match_answer(ground_truth, predicted, tolerance)
-    except Exception:
+    except ValueError:
+        # The matcher's documented parse failure: an answer it cannot read is a wrong answer.
+        return 0.0
+    except Exception as exc:  # noqa: BLE001 - scored 0.0 as before, and recorded
+        _record_scorer_fault(exc)
         return 0.0
 
     return 1.0 if is_correct else 0.0

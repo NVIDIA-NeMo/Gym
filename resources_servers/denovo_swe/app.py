@@ -43,6 +43,7 @@ from pydantic import BaseModel, ConfigDict
 
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.config import get_global_config_dict
+from nemo_gym.core import SESSION_LOST, VERIFIER_ERROR, FailureBoundary, observe_scored_despite_failure
 from nemo_gym.sandbox import (
     AsyncSandbox,
     SandboxResources,
@@ -66,6 +67,7 @@ from resources_servers.denovo_swe.verification import (
     VerificationResult,
     drop_patch_sections,
     run_verification,
+    seed_prep_failures,
     seed_prep_script,
     verification_files,
 )
@@ -130,6 +132,10 @@ class DeNovoSWEVerifyResponse(BaseVerifyResponse):
     error: str | None
     eval_sandbox_start_time_taken: float
     patch_verification_time_taken: float
+
+
+class AgentRepositoryError(RuntimeError):
+    """Git failed in the agent's checkout, which the agent controls: its result, not a sandbox failure."""
 
 
 class DeNovoSWEResourcesServer(SimpleResourcesServer):
@@ -212,6 +218,13 @@ class DeNovoSWEResourcesServer(SimpleResourcesServer):
         )
         if result.return_code != 0:
             print(f"Failed to init git repo at {workdir}: {result.stdout}\n{result.stderr}", file=sys.stderr)
+            # Seeding goes on, as before, without a base commit to diff against; record it.
+            observe_scored_despite_failure(
+                boundary=FailureBoundary.RESOURCES_SERVER,
+                failure_kind=VERIFIER_ERROR,
+                failure_reason=f"git init failed at {workdir} while seeding: {result.stderr or result.stdout}",
+                stage="seed",
+            )
 
     async def _pristine_untracked_files(self, sandbox: AsyncSandbox, workdir: str) -> frozenset[str]:
         """List of files ``workdir`` holds untracked before the agent touches it."""
@@ -219,10 +232,24 @@ class DeNovoSWEResourcesServer(SimpleResourcesServer):
             result = await sandbox.exec(f"git -C {shlex.quote(workdir)} ls-files --others --exclude-standard")
             if result.return_code != 0:
                 print(f"Failed to list pristine untracked files: {result.stderr}", file=sys.stderr)
+                # Seeding goes on with an empty list, as before, so the patch will not drop files that were already
+                # untracked; the failed listing is recorded.
+                observe_scored_despite_failure(
+                    boundary=FailureBoundary.RESOURCES_SERVER,
+                    failure_kind=VERIFIER_ERROR,
+                    failure_reason=f"Listing the untracked files failed while seeding: {result.stderr or result.error_type}",
+                    stage="seed",
+                )
                 return frozenset()
             return frozenset(line.strip() for line in (result.stdout or "").splitlines() if line.strip())
         except Exception:
             print("Failed to list pristine untracked files", format_exc(), file=sys.stderr)
+            observe_scored_despite_failure(
+                boundary=FailureBoundary.RESOURCES_SERVER,
+                failure_kind=VERIFIER_ERROR,
+                failure_reason="Listing the untracked files raised while seeding; the list is empty",
+                stage="seed",
+            )
             return frozenset()
 
     async def _extract_model_patch(self, session_id: str, workdir: str, base_commit: str) -> str:
@@ -230,6 +257,10 @@ class DeNovoSWEResourcesServer(SimpleResourcesServer):
 
         ``git add -N`` (intent-to-add) is what makes brand-new files show up in ``git diff`` too,
         not just edits to already-tracked files.
+
+        Raises ``AgentRepositoryError`` when git ran in the sandbox and failed: the agent controls that checkout (it
+        can move ``.git`` or corrupt the index), so that is the agent's result. Any other exception, or a command
+        that reported no exit code, is a sandbox failure and is not the agent's.
         """
         original_sandbox = self._session_id_to_sandbox.pop(session_id)
         pristine_untracked = self._session_id_to_pristine_untracked.pop(session_id, frozenset())
@@ -238,8 +269,14 @@ class DeNovoSWEResourcesServer(SimpleResourcesServer):
                 f"git -C {shlex.quote(workdir)} add -N . "
                 f"&& git -C {shlex.quote(workdir)} --no-pager diff {shlex.quote(base_commit)}"
             )
+            if result.error_type is not None or result.return_code is None:
+                # Providers put the cause of a failure they report, such as a 503 response, in stderr.
+                raise RuntimeError(
+                    f"The sandbox did not report the git exit code ({result.error_type}): "
+                    f"{result.stderr or result.stdout or 'no output'}"
+                )
             if result.return_code != 0:
-                raise RuntimeError(result.stderr or "git diff failed")
+                raise AgentRepositoryError(result.stderr or "git diff failed")
             return drop_patch_sections(result.stdout or "", pristine_untracked)
         finally:
             await self._stop_sandbox(original_sandbox)
@@ -259,11 +296,24 @@ class DeNovoSWEResourcesServer(SimpleResourcesServer):
             body, files={"/tmp/nemo_gym_seed_prep.sh": seed_prep_script(body.workdir), DOCUMENT_PATH: document}
         )
         prep_result = await sandbox.exec("bash /tmp/nemo_gym_seed_prep.sh")
-        if prep_result.return_code != 0:
+        # The script exits 0 whatever happens, so its own failures come from its receipt, not its exit code.
+        failed_steps = seed_prep_failures(prep_result.stdout)
+        if prep_result.return_code != 0 or failed_steps:
+            cause = prep_result.stderr or prep_result.error_type or ", ".join(failed_steps)
             print(
                 f"[denovo_swe] {body.instance_id}: seed prep (wipe+README) failed during seed_session "
-                f"(non-fatal, matching build_eval_script's own tolerance): {prep_result.stderr}",
+                f"(non-fatal, matching build_eval_script's own tolerance): {cause}",
                 file=sys.stderr,
+            )
+            # The agent may still see the source it is meant to regenerate, so the task is not what it claims to be.
+            observe_scored_despite_failure(
+                boundary=FailureBoundary.RESOURCES_SERVER,
+                failure_kind=VERIFIER_ERROR,
+                failure_reason=(
+                    f"seed prep (wipe and README) failed for {body.instance_id}"
+                    f"{' (' + ', '.join(failed_steps) + ')' if failed_steps else ''}: {cause}"
+                ),
+                stage="seed",
             )
 
         await self._ensure_git_repo(sandbox, body.workdir)
@@ -271,7 +321,16 @@ class DeNovoSWEResourcesServer(SimpleResourcesServer):
             await apply_anti_cheat_setup(sandbox, body.workdir, body.instance_id, "denovo_swe")
 
         head_result = await sandbox.exec(f"git -C {shlex.quote(body.workdir)} rev-parse HEAD")
-        self._session_id_to_base_commit[session_id] = (head_result.stdout or "").strip()
+        base_commit = (head_result.stdout or "").strip()
+        if head_result.return_code != 0 or not base_commit:
+            # No base commit means the first verify cannot extract the agent's patch. Seeding goes on, as before.
+            observe_scored_despite_failure(
+                boundary=FailureBoundary.RESOURCES_SERVER,
+                failure_kind=VERIFIER_ERROR,
+                failure_reason=f"git rev-parse HEAD failed while seeding {body.instance_id}: {head_result.stderr or 'no output'}",
+                stage="seed",
+            )
+        self._session_id_to_base_commit[session_id] = base_commit
         self._session_id_to_pristine_untracked[session_id] = await self._pristine_untracked_files(
             sandbox, body.workdir
         )
@@ -289,12 +348,31 @@ class DeNovoSWEResourcesServer(SimpleResourcesServer):
             if not base_commit:
                 patch = ""
                 extraction_error = "Failed to extract model patch: no base commit recorded (seed_session did not run for this session)"
+                # The empty patch is graded as before. The first verify of a session consumes its base commit and
+                # agent sandbox, so a retried verify lands here: record it rather than let it pass as a failed task.
+                observe_scored_despite_failure(
+                    boundary=FailureBoundary.RESOURCES_SERVER,
+                    failure_kind=SESSION_LOST,
+                    failure_reason=extraction_error,
+                    stage="verification",
+                )
             else:
                 try:
                     patch = await self._extract_model_patch(session_id, body.workdir, base_commit)
-                except Exception as exc:
+                except AgentRepositoryError as exc:
+                    # The agent damaged its own checkout: its result, graded on the empty patch.
                     patch = ""
                     extraction_error = f"Failed to extract model patch: {exc}"
+                except Exception as exc:
+                    # A sandbox failure, not the agent's. The empty patch is graded as before, and recorded.
+                    patch = ""
+                    extraction_error = f"Failed to extract model patch: {exc}"
+                    observe_scored_despite_failure(
+                        boundary=FailureBoundary.RESOURCES_SERVER,
+                        failure_kind=VERIFIER_ERROR,
+                        failure_reason=extraction_error,
+                        stage="verification",
+                    )
 
         inputs = self._inputs(body, patch)
         log_dir = Path(__file__).parent / "logs" / body.instance_id
@@ -347,6 +425,16 @@ class DeNovoSWEResourcesServer(SimpleResourcesServer):
                     f"retrying on a fresh sandbox ({attempt}/{attempts - 1})",
                     flush=True,
                 )
+
+        if not result.completed:
+            # Scored 0 as before. evaluation_completed=False says so on the row; the record makes it visible to a run
+            # check as well.
+            observe_scored_despite_failure(
+                boundary=FailureBoundary.RESOURCES_SERVER,
+                failure_kind=VERIFIER_ERROR,
+                failure_reason=f"Verification did not complete after {attempts} attempt(s): {result.error}",
+                stage="verification",
+            )
 
         return DeNovoSWEVerifyResponse.model_validate(
             body.model_dump()

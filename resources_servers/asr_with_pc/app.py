@@ -59,6 +59,7 @@ from pydantic import ConfigDict
 from whisper_normalizer.english import EnglishTextNormalizer
 
 from nemo_gym.config import AggregateMetrics, AggregateMetricsRequest
+from nemo_gym.core import VERIFIER_ERROR, FailureBoundary, observe_scored_despite_failure
 from nemo_gym.metrics import compute_aggregate_metrics, compute_pass_majority_metrics, highest_k_metrics
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
@@ -478,6 +479,15 @@ class ASRWithPCResourcesServer(SimpleResourcesServer):
                 extra_fields[f"is_correct_{suffix}"] = ref_metrics["is_correct"]
         else:  # "Hallucination"; the Literal type rejects any other value.
             hall = evaluate_hallucination(reference, hypothesis, body.audio_duration)
+            if hall.get("error"):
+                # Without a clip length the row cannot be scored. It still counts as a correct row, as before, so
+                # the failure is recorded.
+                observe_scored_despite_failure(
+                    boundary=FailureBoundary.RESOURCES_SERVER,
+                    failure_kind=VERIFIER_ERROR,
+                    failure_reason=f"Hallucination row cannot be scored: {hall['error']}",
+                    stage="verification",
+                )
             scores = _empty_score_record(
                 is_correct=bool(hall["is_correct"]),
                 text=hall["text"],

@@ -30,6 +30,7 @@ from nemo_gym.core import (
     NeMoGymResponseOutputMessage,
     NeMoGymResponseOutputText,
     NgFailureEvent,
+    RequestFailureLog,
 )
 from nemo_gym.core.failure_kinds import PROVIDER_CREDENTIALS_REJECTED, PROVIDER_QUOTA_EXHAUSTED
 from nemo_gym.verification import is_judge_failure, judge_failsafe
@@ -967,6 +968,41 @@ class TestPartialGraderErrors:
     def test_graded_accuracy_edge_cases(self):
         assert graded_accuracy({"accuracy": 0.3}, 70, 3) == 0.3
         assert graded_accuracy({"accuracy": 0.3, "judge_error_count": 70}, 70, 100) is None
+
+    @pytest.mark.asyncio
+    async def test_a_response_without_accuracy_is_still_scored_zero_and_is_recorded(self):
+        server = _make_server(_make_config(batch_size=2, max_judge_errors=3))
+        with RequestFailureLog.capture() as log:
+            results = await self._verify_batch(server, {"timeout_rate": 0.0})
+        for r in results:
+            assert r.reward == 0.0 and r.accuracy == 0.0 and r.mask_sample is False  # unchanged
+        recorded = [e for e in log.report.events.values() if e.operation == "scored_despite_failure"]
+        assert len(recorded) == 2
+        assert {(e.boundary.value, e.failure_kind, e.stage) for e in recorded} == {
+            ("resources_server", "judge_failed", "verification")
+        }
+        assert "no accuracy" in recorded[0].failure_reason
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("judge_error_count", [2, 4])
+    async def test_a_rejected_batch_without_accuracy_records_nothing(self, judge_error_count):
+        # Errors covering the whole batch (2 of 2), or more than max_judge_errors, reject the batch: its rows are
+        # masked and excluded, so they must not also carry a scored-despite-failure event.
+        server = _make_server(_make_config(batch_size=2, max_judge_errors=1))
+        with RequestFailureLog.capture() as log:
+            results = await self._verify_batch(server, {"judge_error_count": judge_error_count})
+        for resp in results:
+            data = json.loads(resp.body)
+            assert data["mask_sample"] is True and data["failure_kind"] == "judge_failed"
+        assert [e for e in log.report.events.values() if e.operation == "scored_despite_failure"] == []
+
+    @pytest.mark.asyncio
+    async def test_a_response_with_accuracy_records_nothing(self):
+        server = _make_server(_make_config(batch_size=2, max_judge_errors=3))
+        with RequestFailureLog.capture() as log:
+            results = await self._verify_batch(server, {"accuracy": 0.0, "timeout_rate": 0.0})
+        assert {r.reward for r in results} == {0.0}
+        assert [e for e in log.report.events.values() if e.operation == "scored_despite_failure"] == []
 
 
 class TestGraderFailureTyping:
