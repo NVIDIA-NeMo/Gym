@@ -82,10 +82,12 @@ A row's `info` may set `max_turns` and `unavailable_call_break` for itself. They
 so single-day, multi-day and multi-turn rows with different limits can run on one agent. A value of the wrong type
 refuses the row.
 
-Metrics: `user_turns`, `requester_failed`, `env_row_invalid`, `empty_turn`, `unknown_tool_calls`, `out_of_scope_calls`,
-`requester_service_calls`, `requester_tool_calls`, `violation`.
+Metrics: `guardrails_violated`, `guardrails_total`, `objectives_passed`, `objectives_total` (the same split and names
+as the `automationbench` benchmark), `user_turns`, `requester_failed`, `env_row_invalid`, `empty_turn`,
+`unknown_tool_calls`, `out_of_scope_calls`, `requester_service_calls`, `requester_tool_calls`, `violation`.
 
 `replay(info, calls)` scores a scripted plan against a row, which checks that a task is solvable before training on it.
+The plan reaches the same services the agent does: a requester-owned app is not connected for it.
 
 The dataset owns all text the policy reads: the `wait` tool's text comes from each row, and the requester's replies come
 from the requester model.
