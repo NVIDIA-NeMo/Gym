@@ -25,13 +25,14 @@ from asyncio import Future, Semaphore
 from collections import Counter, defaultdict
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
+from itertools import chain
 from math import isfinite
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Literal, Optional, Tuple, Union
 
 import orjson
 from omegaconf import DictConfig
-from pydantic import BaseModel, Field, PositiveFloat, TypeAdapter, ValidationError, model_validator
+from pydantic import BaseModel, Field, PositiveFloat, PrivateAttr, TypeAdapter, ValidationError, model_validator
 
 from nemo_gym import _resolve_under_cwd_or_install
 from nemo_gym.artifacts.exporters import export_metrics, export_rollouts, get_exporters
@@ -79,9 +80,9 @@ from nemo_gym.rollouts.rollout_collection import (
     matches_failure_class,
 )
 from nemo_gym.rollouts.rollout_records import (
-    REJUDGE_OPERATION_ID_KEY,
     REJUDGED_FAILURE_ID_KEY,
     RUN_ID_KEY,
+    RolloutRecord,
     coverage_path_for,
     is_parsed_judge_abstention,
     journal_path_for,
@@ -665,12 +666,19 @@ def _reject_multistage_recovery_source(rollouts_jsonl_fpath: Path) -> None:
             if not line.strip():
                 continue
             row = orjson.loads(line)
-            # A rollout that produced no result has nothing to recover, so its row cannot lose stage identity.
-            if "stage_index" in row and not is_omitted_rollout_row(row):
-                raise ConfigError(
-                    "--judge-failed-only does not support multi-stage rows; resume the multi-stage rollout "
-                    "collection so stage identity and adaptive references are preserved"
-                )
+            if _has_recovery_stage(row):
+                raise ConfigError(_MULTISTAGE_RECOVERY_ERROR)
+
+
+_MULTISTAGE_RECOVERY_ERROR = (
+    "--judge-failed-only does not support multi-stage rows; resume the multi-stage rollout "
+    "collection so stage identity and adaptive references are preserved"
+)
+
+
+def _has_recovery_stage(row: dict) -> bool:
+    # A rollout that produced no result has nothing to recover, so its row cannot lose stage identity.
+    return "stage_index" in row and not is_omitted_rollout_row(row)
 
 
 def _project_reverification_row(row: Dict) -> Dict:
@@ -1558,8 +1566,54 @@ def _reverifiable_saved_result(row: Dict[str, Any]) -> bool:
     return reverification_cause(saved_row_evidence(row)) is not None
 
 
+@dataclass
+class _RejudgmentIndex:
+    store: RolloutStore
+    due: set[str]
+    multistage: bool
+
+    def rows(self, disposition: str) -> Iterator[dict]:
+        """Read only the selected attempts due for another judgment."""
+        for (identity, _), record in self.store.selected_records(disposition).items():
+            if identity in self.due:
+                yield record.read()
+
+
+def _index_rejudgments(output: Path) -> _RejudgmentIndex | None:
+    """Classify rows during the store scan. Selection can change later in the same file, even within an attempt."""
+    candidates = set()
+    multistage = False
+
+    def observe(record: RolloutRecord, row: dict) -> None:
+        nonlocal multistage
+        if row.get(NG_FAILURE_CLASS_KEY) is not None:
+            multistage |= _has_recovery_stage(row)
+            eligible = _is_judge_failure(row)
+        else:
+            eligible = _reverifiable_saved_result(row)
+        if eligible:
+            candidates.add((record.path, record.offset))
+
+    store = RolloutStore.read(output, import_legacy=False, observe_record=observe)
+    if store is None or store.manifest.legacy_import or store.manifest.max_rollout_attempts is None:
+        return None
+    cap = store.manifest.max_rollout_attempts
+    due = {
+        identity
+        for disposition in ("failure", "omitted", "success")
+        for (identity, _), record in store.selected_records(disposition).items()
+        if (record.path, record.offset) in candidates
+        and (disposition == "success" or store._state.failure_count(identity) < cap)
+    }
+    return _RejudgmentIndex(store, due, multistage)
+
+
 def bind_judge_failures(
-    source: Path, *, skip_spent: bool = False, withdraw_unresolved: bool = False
+    source: Path,
+    *,
+    skip_spent: bool = False,
+    withdraw_unresolved: bool = False,
+    _index: _RejudgmentIndex | None = None,
 ) -> Dict[str, Any]:
     """Snapshot the source run's selected judge failures and provenance before any judge call; the caller holds run_lock.
 
@@ -1573,7 +1627,7 @@ def bind_judge_failures(
     (``_reverifiable_saved_result``), are bound too, under ``saved_results``: a failed re-verification of one saves
     nothing, so it spends no failure attempt.
     """
-    store = RolloutStore.open_for_rejudgment(source)
+    store = _index.store if _index else RolloutStore.open_for_rejudgment(source)
     for identity, pending in dict(store.manifest.pending_rejudge).items():
         if identity in store._state.unresolved_dispatches and withdraw_unresolved:
             store.withdraw_rejudgment(identity, pending.operation_id, unsaved_judge_failure=True)
@@ -1589,7 +1643,10 @@ def bind_judge_failures(
         raise ConfigError(f"{source} has no saved failure cap; judge-only settlement needs one. Nothing was judged.")
     # Keep only the rows we will re-judge. A single judge failure can trigger a scan of a whole run.
     failures = {}
-    for row in store.iter_failures():
+    failure_rows = store.iter_failures()
+    if _index:
+        failure_rows = chain(_index.rows("failure"), _index.rows("omitted"))
+    for row in failure_rows:
         if not _is_judge_failure(row):
             continue
         identity = logical_rollout_id(row)
@@ -1601,7 +1658,7 @@ def bind_judge_failures(
             continue
         failures[identity] = row
     saved_results = set()
-    for row in store.iter_selected("success"):
+    for row in _index.rows("success") if _index else store.iter_selected("success"):
         if _reverifiable_saved_result(row):
             identity = logical_rollout_id(row)
             failures[identity] = row
@@ -1651,34 +1708,10 @@ async def _drop_unsupported_saved_results(binding: Dict[str, Any]) -> None:
     binding["unsupported"] = skipped
 
 
-def due_judge_failures(output: Path) -> List[str]:
-    """The rollouts of a managed run whose selected judge failure, or saved result to grade again
-    (``_reverifiable_saved_result``), a re-judgment can still settle.
-
-    A judge failure whose saved failure attempts are spent, a run without a manifest and a run without a saved
-    failure cap have none.
-    """
-    store = RolloutStore.read(output, import_legacy=False)
-    if store is None or store.manifest.legacy_import or store.manifest.max_rollout_attempts is None:
-        return []
-    cap = store.manifest.max_rollout_attempts
-    # Saved rows are read one at a time: this runs after every collection, whose results are often not retained.
-    return sorted(
-        {
-            logical_rollout_id(row)
-            for row in store.iter_failures()
-            if _is_judge_failure(row) and store._state.failure_count(logical_rollout_id(row)) < cap
-        }
-        | {logical_rollout_id(row) for row in store.iter_selected("success") if _reverifiable_saved_result(row)}
-    )
-
-
-def _settled_count(output: Path) -> int:
-    """How many selected results of the run a re-judgment settled."""
-    store = RolloutStore.read(output, import_legacy=False)
-    if store is None:
-        return 0
-    return sum(REJUDGE_OPERATION_ID_KEY in row for row in store.iter_selected("success"))
+def due_judge_failures(output: Path) -> list[str]:
+    """Selected judge failures with budget left and saved answers whose grading can be retried."""
+    index = _index_rejudgments(output)
+    return sorted(index.due) if index else []
 
 
 async def rejudge_saved_judge_failures(run_config: Dict[str, Any], output: Path) -> int:
@@ -1693,26 +1726,34 @@ async def rejudge_saved_judge_failures(run_config: Dict[str, Any], output: Path)
     manifest before its judge call and spends one of the rollout's saved failure attempts, so an interrupted pass is
     not judged twice, and a rollout that has spent them keeps its masked row. The judged rows are kept under
     ``reverification/<pass>/`` beside the run, and each settled row names its admission and the failure it settles.
-    A run with no due judge failure returns 0 and judges nothing.
+    Unless a rollout exporter needs all results, the automatic pass writes only retried outcomes to its own
+    directory. The source remains the complete run. A run with no due judge failure returns 0 and judges nothing.
     """
-    if not due_judge_failures(output):
-        return 0
-    settled_before = _settled_count(output)
-    rejudge_pass = f"auto-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{uuid.uuid4().hex[:6]}"
-    config = RolloutReverificationConfig.model_validate(
-        {key: value for key, value in run_config.items() if key not in _COLLECTION_ONLY_KEYS}
-        | {
-            "rollouts_jsonl_fpath": str(output),
-            "materialized_inputs_jsonl_fpath": str(materialized_path_for(output)),
-            "output_jsonl_fpath": str(output.parent / "reverification" / rejudge_pass / output.name),
-            "judge_failed_only": True,
-            "settle_into_source": True,
-            "skip_spent_judge_failures": True,
-            "disable_aggregation": True,
-        }
-    )
-    await RolloutReverificationHelper().run_from_config(config)
-    return _settled_count(output) - settled_before
+    output = resolve_rollout_path(output, read_only=True)
+    with run_lock(output):
+        index = _index_rejudgments(output)
+        if not index or not index.due:
+            return 0
+        # The lock covers selection, admission and settlement. Reuse this exact snapshot until the
+        # independent validation in settle_rejudgments.
+        index.store = RolloutStore(index.store.output, index.store._state)
+        helper = RolloutReverificationHelper()
+        helper._automatic = index
+        rejudge_pass = f"auto-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{uuid.uuid4().hex[:6]}"
+        config = RolloutReverificationConfig.model_validate(
+            {key: value for key, value in run_config.items() if key not in _COLLECTION_ONLY_KEYS}
+            | {
+                "rollouts_jsonl_fpath": str(output),
+                "materialized_inputs_jsonl_fpath": str(materialized_path_for(output)),
+                "output_jsonl_fpath": str(output.parent / "reverification" / rejudge_pass / output.name),
+                "judge_failed_only": True,
+                "settle_into_source": True,
+                "skip_spent_judge_failures": True,
+                "disable_aggregation": True,
+            }
+        )
+        await helper.run_from_config(config)
+        return helper._scored
 
 
 def settle_rejudgments(source: Path, judged: List[Dict], binding: Dict[str, Any]) -> int:
@@ -1808,6 +1849,8 @@ def settle_rejudgments(source: Path, judged: List[Dict], binding: Dict[str, Any]
             operation_id = result["_ng_rejudge_operation_id"]
             if store.record_rejudgment(failure, result):
                 settled += 1
+                if store._state.disposition(logical_rollout_id(result)) == "success":
+                    binding["scored"] = binding.get("scored", 0) + 1
                 settled_operations.add(operation_id)  # fsynced: it counts even if a later write raises
             store.close_rejudgment(logical_rollout_id(result), operation_id)
         for identity, operation_id in withdrawn:
@@ -1960,6 +2003,9 @@ def read_settle_receipt(path: Path) -> Dict[str, Any]:
 
 
 class RolloutReverificationHelper(BaseModel):
+    _automatic: _RejudgmentIndex | None = PrivateAttr(default=None)
+    _scored: int = PrivateAttr(default=0)
+
     # What the last ``settle_into_source`` pass did, in the counts ``write_settle_receipt`` records; None before a
     # pass settled, or when the pass does not settle into its source.
     settlement: Optional[Dict[str, Any]] = None
@@ -1971,6 +2017,10 @@ class RolloutReverificationHelper(BaseModel):
             return await self._run_from_config(config, settle_lock)
 
     async def _run_from_config(self, config: RolloutReverificationConfig, settle_lock: ExitStack) -> List[Dict]:
+        automatic = self._automatic
+        upload = config.upload_rollouts and bool(get_exporters())
+        retries_only = automatic is not None and not upload
+        prior_successes = 0
         # A separate output may reuse selected source answers. Updating a managed
         # run in place still needs the history-aware recovery follow-up.
         for name in (config.output_jsonl_fpath,):
@@ -2045,7 +2095,10 @@ class RolloutReverificationHelper(BaseModel):
                         )
                     )
             if config.judge_failed_only:
-                _reject_multistage_recovery_source(rollouts_jsonl_fpath)
+                if automatic is None:
+                    _reject_multistage_recovery_source(rollouts_jsonl_fpath)
+                elif automatic.multistage:
+                    raise ConfigError(_MULTISTAGE_RECOVERY_ERROR)
             output_fpaths = _prepare_output_fpaths(
                 output_name_prefix,
                 config.output_jsonl_fpath,
@@ -2066,28 +2119,37 @@ class RolloutReverificationHelper(BaseModel):
             if config.judge_failed_only:
                 print(_RECOVERY_TWO_SOURCES_WARNING)
                 if config.settle_into_source:
-                    settle_lock.enter_context(run_lock(rollouts_jsonl_fpath))
+                    if automatic is None:
+                        settle_lock.enter_context(run_lock(rollouts_jsonl_fpath))
+                    elif automatic.store.output != rollouts_jsonl_fpath:
+                        raise ConfigError("Automatic re-judgment must settle into the locked source.")
                     if config.settle_source_snapshot_json is not None:
                         validate_settle_source_snapshot(rollouts_jsonl_fpath, config.settle_source_snapshot_json)
                     settle_binding = bind_judge_failures(
                         rollouts_jsonl_fpath,
                         skip_spent=config.skip_spent_judge_failures,
                         withdraw_unresolved=config.withdraw_unresolved_admissions,
+                        _index=automatic,
                     )
                     await _drop_unsupported_saved_results(settle_binding)
                 reverify_source_fpath = failures_path_for(rollouts_jsonl_fpath)
                 saved_results = settle_binding["saved_results"] if config.settle_into_source else set()
-                # Seed the successes and dedup so the re-verification doesn't judge successes again. A saved result
-                # that is re-verified is not seeded: its re-verified row takes its place.
-                skip_keys = _seed_output_with_successes(
-                    rollouts_jsonl_fpath,
-                    output_fpaths.output,
-                    exclude=frozenset(
-                        (settle_binding["failures"][identity][TASK_INDEX_KEY_NAME],)
-                        + (settle_binding["failures"][identity][ROLLOUT_INDEX_KEY_NAME],)
-                        for identity in saved_results
-                    ),
-                )
+                if retries_only:
+                    # The source already owns the successful rows. Only selected, bound retries are supplied below.
+                    prior_successes = len(automatic.store.selected_records("success")) - len(saved_results)
+                    skip_keys = set()
+                else:
+                    # Seed the successes and dedup so the re-verification doesn't judge successes again. A saved result
+                    # that is re-verified is not seeded: its re-verified row takes its place.
+                    skip_keys = _seed_output_with_successes(
+                        rollouts_jsonl_fpath,
+                        output_fpaths.output,
+                        exclude=frozenset(
+                            (settle_binding["failures"][identity][TASK_INDEX_KEY_NAME],)
+                            + (settle_binding["failures"][identity][ROLLOUT_INDEX_KEY_NAME],)
+                            for identity in saved_results
+                        ),
+                    )
                 rollout_predicate = _recovery_rollout_predicate(skip_keys)
                 if config.settle_into_source:
                     # Judge exactly the bound selected failure rows, never a superseded row of the same attempt.
@@ -2098,6 +2160,9 @@ class RolloutReverificationHelper(BaseModel):
                         return bound_rows.get(logical_rollout_id(row)) == row and recovery_predicate(row)
 
             identity_sources = (rollouts_jsonl_fpath, reverify_source_fpath)
+            selected = _selected_rescoring_rows(source_store) if source_store is not None else None
+            if automatic:
+                selected = (row for identity, row in bound_rows.items() if identity not in saved_results)
 
             payloads_to_reverify = _prepare_payloads(
                 materialized_inputs_jsonl_fpath,
@@ -2108,7 +2173,7 @@ class RolloutReverificationHelper(BaseModel):
                 rollout_predicate=rollout_predicate,
                 retry_terminal_timeouts=config.retry_terminal_timeouts,
                 forward_agent_evidence=config.forward_agent_evidence,
-                **({"selected_rollouts": _selected_rescoring_rows(source_store)} if source_store is not None else {}),
+                selected_rollouts=selected,
             )
             if config.settle_into_source and settle_binding["saved_results"]:
                 # The bound saved results are read from the run's results, exactly as bound.
@@ -2120,6 +2185,7 @@ class RolloutReverificationHelper(BaseModel):
                     rollouts_jsonl_fpath,
                     output_fpaths,
                     config.resume_from_cache,
+                    selected_rollouts=bound_results.values() if automatic else None,
                     rollout_predicate=lambda row: bound_results.get(logical_rollout_id(row)) == row,
                     forward_agent_evidence=config.forward_agent_evidence,
                 )
@@ -2139,6 +2205,15 @@ class RolloutReverificationHelper(BaseModel):
             identities = [logical_rollout_id(row) for row in payloads_to_reverify]
             if len(identities) != len(set(identities)):
                 raise ConfigError("Judge inputs name a rollout more than once; nothing was judged.")
+            if automatic:
+                admit_store = automatic.store
+                # A verifier capability check can yield between binding and admission. Never overwrite
+                # a changed manifest with the snapshot taken before that check.
+                current = RunManifest.model_validate_json(manifest_path_for(rollouts_jsonl_fpath).read_bytes())
+                if current != admit_store.manifest:
+                    raise ConfigError(f"{rollouts_jsonl_fpath} changed before admission; nothing was judged.")
+            else:
+                admit_store = RolloutStore.open_for_rejudgment(rollouts_jsonl_fpath)
             settle_binding["admitted_monotonic"] = time.monotonic()
             # Runs before the run lock is released, so a pass that raises from here on settles what it judged and
             # withdraws what it admitted with no outcome.
@@ -2151,7 +2226,6 @@ class RolloutReverificationHelper(BaseModel):
                     lambda counts: setattr(self, "settlement", counts),
                 )
             )
-            admit_store = RolloutStore.open_for_rejudgment(rollouts_jsonl_fpath)
             settle_binding["admitted"] = {
                 logical_rollout_id(row): admit_store.admit_rejudgment(
                     settle_binding["failures"][logical_rollout_id(row)]
@@ -2167,6 +2241,7 @@ class RolloutReverificationHelper(BaseModel):
         pcts_to_print = [20, 40, 60, 80, 90, 95, 98, 99, 100]
         run_labels = rollout_run_labels(payloads_to_reverify)
         counts_left = Counter(run_labels.get(rollout_run_key(r)) for r in payloads_to_reverify)
+        written = 0
         results_file = output_fpaths.output.open("ab")
         failures_file = output_fpaths.failures.open("ab")
         failure_counts: Counter = Counter()
@@ -2244,6 +2319,7 @@ class RolloutReverificationHelper(BaseModel):
                     # Success → main jsonl.
                     results_file.write(serialized + b"\n")
                     results_file.flush()
+                    written += 1
                     judged_results.append(result)
 
                 label = run_labels.get(rollout_run_key(row))
@@ -2266,11 +2342,15 @@ class RolloutReverificationHelper(BaseModel):
             results_file.close()
             failures_file.close()
 
-        # Read the full main jsonl (cached + newly re-verified successes) ONCE — the source of truth,
-        # reused for both the rollouts export and aggregate metrics so the file is never re-read.
-        results, agg_rows = _load_reverified_results(output_fpaths.output, identity_sources)
+        if retries_only:
+            results, agg_rows = [], []
+            scored_count = prior_successes + written
+            print(f"Automatic re-judgment saved only retries. {prior_successes} prior results remain in the source.")
+        else:
+            results, agg_rows = _load_reverified_results(output_fpaths.output, identity_sources)
+            scored_count = len(results)
 
-        if config.upload_rollouts and get_exporters():  # pragma: no cover
+        if upload:  # pragma: no cover
             print("Uploading rollouts. This may take a few minutes if your data is large.")
             export_rollouts([_rollout_for_export(r) for r in results])
 
@@ -2295,13 +2375,13 @@ class RolloutReverificationHelper(BaseModel):
                 results, agg_rows, output_fpaths.output, timeout_s=config.verify_timeout_seconds
             )
 
-        expected_rollouts = len(results) + sum(failure_counts.values())
-        coverage = _coverage_report(expected_rollouts, len(results), failure_counts, output_fpaths.failures)
+        expected_rollouts = scored_count + sum(failure_counts.values())
+        coverage = _coverage_report(expected_rollouts, scored_count, failure_counts, output_fpaths.failures)
         if get_exporters():  # pragma: no cover
             export_metrics(
                 {
                     "coverage/expected": expected_rollouts,
-                    "coverage/scored": len(results),
+                    "coverage/scored": scored_count,
                     "coverage/missing": sum(failure_counts.values()),
                 }
             )
@@ -2314,6 +2394,7 @@ class RolloutReverificationHelper(BaseModel):
 
         if config.settle_into_source:
             settled = settle_rejudgments(rollouts_jsonl_fpath, judged_results, settle_binding)
+            self._scored = settle_binding.get("scored", 0)
             print(f"Settled {settled} re-judged judge failure(s) into {rollouts_jsonl_fpath}")
             unsupported = settle_binding.get("unsupported", [])
             self.settlement = {

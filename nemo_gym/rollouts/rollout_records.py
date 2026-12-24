@@ -24,7 +24,7 @@ import os
 import re
 import warnings
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -506,7 +506,13 @@ def rejudge_predecessor_id(row: dict, *, record: RolloutRecord | None = None) ->
 
 
 def rejudgment_admission_closed_by(
-    pending, outcome: dict, identity: str, failures_path: Path, results_path: Path | None = None
+    pending,
+    outcome: dict,
+    identity: str,
+    failures_path: Path,
+    results_path: Path | None = None,
+    *,
+    predecessor: RolloutRecord | None = None,
 ) -> bool:
     """Whether outcome is the saved result of admission pending: operation, predecessor id and row hash, identity,
     attempt and admission time all match. Cold readers and the close use this one check.
@@ -521,7 +527,13 @@ def rejudgment_admission_closed_by(
     result_predecessor = pending.predecessor_failure_id.startswith(RESULT_PREDECESSOR_PREFIX)
     if result_predecessor and results_path is None:
         return False
-    for _, row in _indexed_records(results_path if result_predecessor else failures_path):
+    path = results_path if result_predecessor else failures_path
+    # The writer still has the exact location of the row it replaced. Read it back and perform
+    # the same checks as a cold reader recovering an interrupted close.
+    if predecessor is not None and predecessor.path != path:
+        return False
+    rows = (predecessor.read(),) if predecessor is not None else (row for _, row in _indexed_records(path))
+    for row in rows:
         if rejudge_predecessor_id(row) == pending.predecessor_failure_id:
             return (
                 logical_rollout_id(row) == identity
@@ -829,10 +841,13 @@ class RolloutRecords:
         import_legacy: bool = False,
         outcome_limits: dict[Path, int] | None = None,
         skip_keys: frozenset[str] = frozenset(),
+        observe_record: Callable[[RolloutRecord, dict], None] | None = None,
     ) -> "RolloutRecords":
         """Index outcomes, optionally restricted to prefixes captured before the manifest read.
 
         ``skip_keys`` names top-level row values that no selection rule reads; large rows are parsed without them.
+        An observer can collect metadata while each row is decoded. It sees history, including superseded
+        attempts. Intersect its record offsets with selected_records after the entire index is built.
         """
         expected = list(read_records(materialized_path_for(output)))
         if _digest(expected) != manifest.materialized_digest:
@@ -879,6 +894,8 @@ class RolloutRecords:
                     import_legacy and RUN_ID_KEY not in payload
                 ):
                     raise ConfigError(f"Outcome in the wrong artifact: {path}.")
+                if observe_record is not None:
+                    observe_record(record, payload)
                 state._payload(
                     payload,
                     record,
