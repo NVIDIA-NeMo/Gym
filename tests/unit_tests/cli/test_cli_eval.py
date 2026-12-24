@@ -364,3 +364,135 @@ def test_output_limit_hint_names_the_flag_only_for_a_refused_limit_the_harness_c
         )
     else:
         assert hint is None
+
+
+class TestTaskRunSandboxBlock:
+    """A task-folder run needs a `sandbox:` block naming one provider; task containers have no default. The block is
+    judged on the run configuration dispatch would use, so a provider from any layer the run loads counts, and a
+    run without one is refused before its servers start instead of failing at the environment server's startup."""
+
+    @pytest.fixture
+    def run(self, tmp_path: Path, monkeypatch: MonkeyPatch, capsys):
+        from tests.unit_tests.data.tasks.harbor.harbor_build_helpers import PULL_DOCKERFILE, write_task
+
+        task = write_task(tmp_path / "ds" / "a", dockerfile=PULL_DOCKERFILE)
+        (task / "solution").mkdir()
+        (task / "solution" / "solve.sh").write_text("#!/bin/sh\ntrue\n")
+        # env.yaml is read from the first of NEMO_GYM_EXTRA_ROOTS, cwd and the install root that has one, so clear
+        # the roots and shadow any developer env.yaml with this test's own in cwd.
+        monkeypatch.delenv(NEMO_GYM_EXTRA_ROOTS_ENV_VAR_NAME, raising=False)
+        monkeypatch.delenv(NEMO_GYM_CONFIG_DICT_ENV_VAR_NAME, raising=False)
+        monkeypatch.delenv(nemo_gym.config.global_config.NEMO_GYM_CONFIG_DICT_FILE_ENV_VAR_NAME, raising=False)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(nemo_gym.config.global_config, "gethostbyname", lambda _: "192.0.2.20")
+        dispatched: list[tuple] = []
+        monkeypatch.setattr("nemo_gym.cli.main.dispatch", lambda *args: dispatched.append(args))
+
+        def _run(command: list[str], *, env_yaml: str = "", files: dict[str, str] | None = None) -> int:
+            (tmp_path / "env.yaml").write_text(env_yaml)
+            for name, text in (files or {}).items():
+                (tmp_path / name).write_text(text)
+            monkeypatch.setattr(nemo_gym.config.global_config, "_GLOBAL_CONFIG_DICT", None)
+            dispatched.clear()
+            monkeypatch.setattr(sys, "argv", ["gym", *command])
+            try:
+                main()
+            except SystemExit as exc:
+                return int(exc.code or 0)
+            return 0
+
+        _run.dispatched = dispatched
+        _run.err = lambda: capsys.readouterr().err
+        return _run
+
+    MODEL = ["--model-type", "vllm_model", "+policy_model_name=m", "+policy_base_url=http://localhost:1"]
+    MODEL += ["+policy_api_key=none"]
+
+    @pytest.mark.parametrize(
+        "command", [["dataset", "validate", "ds"], ["eval", "run", "ds", "--agent", "hermes_agent"]]
+    )
+    def test_a_run_with_no_provider_is_refused_before_dispatch_naming_the_flag(self, run, command) -> None:
+        extra = self.MODEL if command[0] == "eval" else []
+        assert run([*command, *extra]) == 2
+        assert not run.dispatched
+        err = run.err()
+        assert "no `sandbox:` block" in err and "--sandbox docker" in err
+
+    def test_the_flag_reaches_dispatch(self, run) -> None:
+        run(
+            ["dataset", "validate", "ds", "--sandbox", "docker"]
+        )  # the stubbed dispatch returns no results, so the run then exits 1
+        assert run.dispatched
+
+    def test_a_provider_env_yaml_includes_yields_to_the_flag(self, run) -> None:
+        """The run's own config paths replace those `env.yaml` names, so `--sandbox docker` is the only provider."""
+        env_yaml = "config_paths:\n  - nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml\n"
+        run(
+            ["dataset", "validate", "ds", "--sandbox", "docker"], env_yaml=env_yaml
+        )  # the stubbed dispatch returns no results, so the run then exits 1
+        assert run.dispatched
+
+    def test_a_copy_of_a_key_the_run_sets_later_is_left_to_the_run(self, run) -> None:
+        files = {"run.yaml": "num_samples_in_parallel: ${copy:num_repeats}\n"}
+        run(
+            ["dataset", "validate", "ds", "--sandbox", "docker", "--config", "run.yaml"], files=files
+        )  # the stubbed dispatch returns no results, so the run then exits 1
+        assert run.dispatched
+
+    @pytest.mark.parametrize(
+        ("block", "dispatched"),
+        [
+            ("sandbox_base:\n  docker: {}\nsandbox:\n  _inherit_from: sandbox_base\n", True),
+            ("sandbox_base:\n  docker: {}\nsandbox:\n  _copy: sandbox_base\n", True),
+            ("sandbox: {}\n", False),
+        ],
+    )
+    def test_a_block_from_a_config_file_is_read_as_the_run_reads_it(self, run, block: str, dispatched: bool) -> None:
+        refused = run(["dataset", "validate", "ds", "--config", "sandbox.yaml"], files={"sandbox.yaml": block}) == 2
+        assert refused == (not dispatched)
+        assert bool(run.dispatched) == dispatched
+
+    def test_a_provider_file_that_includes_another_counts(self, run, tmp_path: Path) -> None:
+        """A `--config` file whose own `config_paths` bring the provider config, as a team overlay can."""
+        files = {"team.yaml": "config_paths:\n  - nemo_gym/sandbox/providers/docker/configs/docker.yaml\n"}
+        run(
+            ["dataset", "validate", "ds", "--config", "team.yaml"], files=files
+        )  # the stubbed dispatch returns no results, so the run then exits 1
+        assert run.dispatched
+
+    def test_a_provider_file_that_includes_the_provider_counts(self, run, tmp_path: Path, monkeypatch: MonkeyPatch):
+        """`--sandbox team` names a provider file whose own `config_paths` bring the Docker provider config."""
+        team = tmp_path / "extra" / "nemo_gym" / "sandbox" / "providers" / "team" / "configs" / "team.yaml"
+        team.parent.mkdir(parents=True)
+        team.write_text("config_paths:\n  - nemo_gym/sandbox/providers/docker/configs/docker.yaml\n")
+        monkeypatch.setenv(NEMO_GYM_EXTRA_ROOTS_ENV_VAR_NAME, str(tmp_path / "extra"))
+        run(["dataset", "validate", "ds", "--sandbox", "team"])
+        assert run.dispatched
+
+    def test_two_providers_are_named_and_one_is_asked_for(self, run) -> None:
+        files = {"box.yaml": "sandbox:\n  opensandbox: {}\n"}
+        assert run(["dataset", "validate", "ds", "--sandbox", "docker", "--config", "box.yaml"], files=files) == 2
+        assert not run.dispatched
+        err = run.err()
+        assert "more than one provider (docker, opensandbox)" in err and "keep one" in err
+
+    @pytest.mark.parametrize("flag", [[], ["--sandbox", "docker"]])
+    def test_a_swapped_harness_is_judged_on_the_run_configuration(
+        self, run, tmp_path: Path, monkeypatch: MonkeyPatch, flag: list[str]
+    ) -> None:
+        """The benchmark's harness config brings `sandbox: {opensandbox: {}}`, and `--agent-type` swaps the harness.
+        The benchmark's settings keep that block in the run configuration, so the swapped run reaches dispatch on
+        it, and `--sandbox docker` on top makes two providers, which the run refuses by name."""
+        import yaml
+
+        harness = tmp_path / "harness_with_provider.yaml"
+        hermes = Path(__file__).resolve().parents[3] / "responses_api_agents/hermes_agent/configs/hermes_agent.yaml"
+        harness.write_text(yaml.safe_dump({"config_paths": [str(hermes)], "sandbox": {"opensandbox": {}}}))
+        benchmark = tmp_path / "extra" / "benchmarks" / "with_provider" / "config.yaml"
+        benchmark.parent.mkdir(parents=True)
+        benchmark.write_text(yaml.safe_dump({"harbor_target": str(tmp_path / "ds"), "config_paths": [str(harness)]}))
+        monkeypatch.setenv(NEMO_GYM_EXTRA_ROOTS_ENV_VAR_NAME, str(tmp_path / "extra"))
+        code = run(["eval", "run", "--benchmark", "with_provider", "--agent-type", "harbor_oracle_agent", *flag])
+        assert bool(run.dispatched) == (not flag)
+        if flag:
+            assert code == 2 and "(docker, opensandbox)" in run.err()

@@ -107,9 +107,11 @@ from nemo_gym.data.tasks.harbor.prepare_settings import (  # noqa: F401  (the se
     _block_provider_name,
     _block_shared_storage,
     _block_volume_sources,
+    block_provider_name,
     command_line_source,
     compose_overlay_from_overrides,
     compose_platform_from_overrides,
+    config_source,
     gpu_sandbox_provider_from_overrides,
     gpu_shared_storage_from_overrides,
     gpu_volume_sources_from_overrides,
@@ -1556,6 +1558,7 @@ def run_target(args: argparse.Namespace, overrides: list[str], *, benchmark: Har
         args._parser.error(str(exc))
     tokens = _merge_config_paths(tokens)
     collection = _resolved_collection(tokens, prepared)
+    _require_sandbox_block(args)
     helper = RolloutCollectionHelper()
     expected: list[dict[str, Any]] | None = None
     before_dispatch = None
@@ -1878,6 +1881,34 @@ def _resolved_collection(tokens: list[str], prepared: PreparedTaskset) -> "Rollo
     return RolloutCollectionConfig.model_validate({**resolved, "input_jsonl_fpath": str(prepared.rows_path)})
 
 
+def _require_sandbox_block(args: argparse.Namespace) -> None:
+    """Refuse a task-folder run whose run configuration does not name exactly one sandbox provider, before any
+    server starts.
+
+    Task containers have no default provider. Reads the configuration :func:`_resolved_collection` just parsed for
+    dispatch, so the ``sandbox:`` block is judged exactly as the server will see it: from ``--sandbox``, the run's
+    config files and what they include, ``env.yaml`` and the command line, with ``_inherit_from`` and ``_copy``
+    applied. Only the block's keys are read. Without this, the environment server would stop at startup with an
+    error about the merged config that names neither the flag nor the conflicting providers.
+    """
+    from nemo_gym.config.global_config import get_global_config_dict
+    from nemo_gym.sandbox.config import SANDBOX_BLOCK_RESERVED_KEYS
+
+    keys = config_source(get_global_config_dict()).block_keys(SANDBOX_BLOCK_KEY) or []
+    providers = sorted(str(key) for key in keys if key not in SANDBOX_BLOCK_RESERVED_KEYS)
+    if not providers:
+        args._parser.error(
+            f"No sandbox provider for the task containers (the run configuration has no `{SANDBOX_BLOCK_KEY}:` "
+            "block naming one provider). Pass --sandbox docker to run them on this machine's Docker, or name "
+            "another provider, e.g. --sandbox opensandbox."
+        )
+    if len(providers) > 1:
+        args._parser.error(
+            f"The run configuration's `{SANDBOX_BLOCK_KEY}:` block names more than one provider "
+            f"({', '.join(providers)}), from --sandbox and the configuration it loads; keep one."
+        )
+
+
 def _requested_output(tokens: list[str], default: Path) -> Path:
     """The rollouts path ``tokens`` ask for (``--output``, ``+output_jsonl_fpath=`` or a ``--config`` overlay), or
     ``default`` when they name none.
@@ -2009,6 +2040,7 @@ def validate_target(
         tokens = _merge_config_paths(tokens)
         # Resolve through the same parser and cache used by dispatch, including file overlays.
         collection = _resolved_collection(tokens, prepared)
+        _require_sandbox_block(args)
         expected = RolloutCollectionHelper()._preprocess_rows_from_config(collection)
         rollouts = Path(collection.output_jsonl_fpath)
         before_dispatch = None
