@@ -675,7 +675,7 @@ class HarborEnvironmentServer(
                 if sidecar.is_file():
                     shutil.copy2(sidecar, snapshot_root / name)
             task = load_task(snapshot)
-            if task.digest != expected:
+            if not task.matches_digest(expected):
                 raise HTTPException(
                     409, f"Task folder {folder} changed since materialization; re-materialize the taskset"
                 )

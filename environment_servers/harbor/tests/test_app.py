@@ -3,6 +3,7 @@
 
 import asyncio
 import errno
+import hashlib
 import inspect
 import io
 import json
@@ -479,6 +480,30 @@ class TestEpisode:
         assert response.result is None and failure.stage == "seed" and failure.terminal
         assert fragment in failure.failure_reason
         assert created == [] and server.server_client.calls == []
+
+    async def test_override_for_another_task_preserves_a_materialized_task(self, tmp_path, monkeypatch):
+        server, task, _, created = make_server(tmp_path, monkeypatch)
+        (task.path.parent / "dataset.toml").write_text("[gym.tasks.other.verifier]\ntimeout_sec = 30\n")
+        assert (await run_episode(server, task)).failure is None
+        assert created == [("hello", "/app")]
+
+    async def test_saved_empty_override_requires_the_same_unadjusted_task(self, tmp_path, monkeypatch):
+        server, task, _, created = make_server(tmp_path, monkeypatch)
+        # This is the serialized slice an earlier run included for a task with no override of its own.
+        settings = (
+            '{"defaults": {"resource_multiplier": 1.0, "timeout_multiplier": 1.0, "verifier_timeout_multiplier": 1.0}, '
+            '"task": {"artifacts": [], "environment": {}, "verifier": {}}}'
+        )
+        saved = hashlib.sha256(f"{task.folder_digest}\n{settings}".encode()).hexdigest()
+        server.config.tasksets["ds"].tasks["hello"] = saved
+        config = task.path.parent / "dataset.toml"
+        config.write_text("[gym.tasks.hello.verifier]\ntimeout_sec = 30\n")
+        rejected = await run_episode(server, task, digest=saved)
+        assert "changed since materialization" in rejected.failure.failure_reason
+        assert created == []
+        config.write_text("[gym.tasks.other.verifier]\ntimeout_sec = 30\n")
+        assert (await run_episode(server, task, digest=saved, rollout="r2")).failure is None
+        assert created == [("hello", "/app")]
 
     async def test_dataset_toml_edit_after_materialization_is_refused(self, tmp_path, monkeypatch):
         server, task, _, created = make_server(tmp_path, monkeypatch)

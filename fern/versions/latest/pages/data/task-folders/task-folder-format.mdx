@@ -143,8 +143,10 @@ key of the task's table: `env` merges over the task's own, `verifier.environment
 `[environment]` (or, on a task without one, creates it and so selects separate mode), and every other key replaces
 it. `verifier` also takes the Gym-only `inputs` list (see
 [Sidecar inputs](/main/data/task-folders/task-folder-verifiers#sidecar-inputs)). `artifacts` adds entries after the task's own.
-Once `dataset.toml` sets a multiplier other than `1.0` or any override, every task's digest includes the defaults
-and its own (possibly empty) override, so adding the first such key, or removing the last, changes every digest.
+
+A per-task override changes only that task's digest, even when it is the first override added or the last
+one removed. For example, increasing one task's verifier timeout leaves the other tasks' digests unchanged.
+Changing a shared timeout or resource multiplier affects every task. Both edits change the dataset digest.
 
 <Note>
 `harbor add`, `harbor remove` and `harbor sync` rewrite `dataset.toml` without the `[gym]` table. Keep the

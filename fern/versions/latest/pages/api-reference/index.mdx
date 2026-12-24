@@ -182,10 +182,11 @@ with serve_benchmark("terminal_bench_2_1/opencode", model_type="vllm_model", ove
   `serve_benchmark`. Each plan writes into a directory of its own under it, so two plans never share files.
 - An empty `task_ids` list is a `ConfigError`; pass `None` for every task.
 - The plan lists each task once, whatever `num_repeats` the benchmark sets; each `run_task` call runs one rollout.
-- `PlannedBenchmark.harbor` records the target, the dataset digests, the images and the configuration files. The task
-  digests change with a task folder's content, and every row carries the digest of its whole dataset, so a change to any
-  task of the dataset changes every task's digest. Compare `harbor.dataset_digest` and `harbor.images` to detect a moved
-  dataset or image reference.
+- `PlannedBenchmark.harbor` records the target, the dataset digests, the images and the configuration files.
+  `PlannedBenchmark.task_digests()` hashes each complete input row, including the dataset digest. Editing one
+  task can therefore change every planned row's digest. To see which tasks changed, compare each task's
+  `digest` in the [taskset index](/main/reference/task-folder-storage#taskset-versions) or `_ng_digest` on
+  results. Compare `harbor.dataset_digest` and `harbor.images` to detect a change to the dataset or image references.
 - The Harbor environment server copies each verification's logs out of the sandbox into a `session-*` folder of
   `serve_benchmark`'s `artifacts_dir` and names it in the verify response (`verifier_logs_dir`). Without `artifacts_dir`,
   the logs go to a temporary folder that is removed when the servers stop; pass a folder to keep them.

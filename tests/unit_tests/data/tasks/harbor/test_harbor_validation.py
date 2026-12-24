@@ -12,6 +12,8 @@ import yaml
 import nemo_gym.cli.main as main_module
 import nemo_gym.config.global_config as global_config
 import nemo_gym.server_runtime.supervisor.server_supervisor
+from nemo_gym.data.tasks.harbor.dataset_config import GymDatasetDefaults
+from nemo_gym.data.tasks.harbor.digest import content_hash
 from nemo_gym.data.tasks.harbor.prepare import build_run, prepare_target, resolve_agent
 from nemo_gym.data.tasks.harbor.validation_report import summarize_validation
 from nemo_gym.utils.path_utils import failures_path_for, materialized_path_for
@@ -459,6 +461,32 @@ def oracle_collection(monkeypatch, validation_cli):
     return collection
 
 
+def _saved_results(folder: Path) -> dict[str, bytes]:
+    return {str(path.relative_to(folder)): path.read_bytes() for path in folder.rglob("*") if path.is_file()}
+
+
+def test_validate_preserves_version_and_refuses_to_resume_another_version(tmp_path, capsys, oracle_collection):
+    write_task(tmp_path / "ds" / "a")
+    write_taskset(tmp_path / "ds", name="ds", version="v1")
+    oracle_collection.payload = lambda row: result(row["task_id"]["task_id"])
+    oracle_collection.invoke()
+    rollouts = tmp_path / "results/harbor/validation/ds/rollouts.jsonl"
+    row = json.loads(rollouts.read_text())
+    assert row["_ng_task_id"]["task_id"] == "harbor/hello-world"
+    assert row["_ng_taskset"] == "ds" and row["_ng_taskset_version"] == "v1"
+    oracle_collection.invoke()
+    assert len(oracle_collection.dispatched) == 1
+    saved = _saved_results(rollouts.parent)
+    assert "tasks_harbor_oracle_agent_metrics.json" in saved
+    write_taskset(tmp_path / "ds", name="ds", version="v2")
+    with pytest.raises(SystemExit, match="1"):
+        oracle_collection.invoke()
+    assert "changed taskset version: v1 -> v2" in " ".join(capsys.readouterr().out.split())
+    assert json.loads(rollouts.read_text()) == row
+    assert len(oracle_collection.dispatched) == 1
+    assert _saved_results(rollouts.parent) == saved
+
+
 def test_validate_resume_rejects_changed_digest_and_preserves_unchanged_retries(
     tmp_path, monkeypatch, validation_cli, capsys, oracle_collection
 ):
@@ -492,7 +520,7 @@ def test_validate_resume_rejects_changed_digest_and_preserves_unchanged_retries(
         invoke()
     assert exc.value.code == 1
     assert len(dispatched) == 2
-    assert "task digests have changed" in capsys.readouterr().out
+    assert "task digests have changed" in " ".join(capsys.readouterr().out.split())
     assert materialized_path_for(rollouts).read_bytes() == cached_inputs
     assert rollouts.read_bytes() == cached_results
 
@@ -717,6 +745,17 @@ def test_validate_keeps_a_multi_step_task_whose_solutions_are_per_step(tmp_path,
     assert "per_step [repeat 0]\toracle solved\t1.0" in out and "mixed [repeat 0]\toracle solved\t1.0" in out
 
 
+def test_validate_resumes_unversioned_cache_without_relabeling_it(tmp_path, oracle_collection):
+    folder = tmp_path / "ds"
+    write_task(folder / "a")
+    oracle_collection.invoke()
+    write_taskset(folder, name="ds", version="v1")
+    oracle_collection.invoke()
+    assert len(oracle_collection.dispatched) == 1
+    summary = json.loads((tmp_path / "results/harbor/validation/ds/rollouts_run_summary.json").read_text())
+    assert "taskset_version" not in summary
+
+
 def test_limited_run_keeps_folder_mapping_for_tasks_beyond_the_limit(tmp_path, oracle_collection):
     folder = tmp_path / "ds"
     write_task(folder / "a", toml=HELLO_TOML.replace('[task]\nname = "harbor/hello-world"', ""))
@@ -745,10 +784,29 @@ def test_interrupted_folder_run_keeps_the_same_ids_when_cataloged(tmp_path, orac
     assert rollouts.read_bytes().startswith(first)
     rows = [json.loads(line) for line in rollouts.read_text().splitlines()]
     assert [row["_ng_task_id"]["task_id"] for row in rows] == ["a", "b"]
+    assert all("_ng_taskset_version" not in row for row in rows)
     config = yaml.safe_load((output / "run_config_harbor_oracle_agent.yaml").read_text())
     server = config["environment_server_routes"]["ds"]
     mapping = config[server]["environment_servers"]["harbor"]["tasksets"]["ds"]
     assert set(mapping["tasks"]) == {"a", "b"}
+
+
+def test_validation_can_resume_after_an_unselected_task_changes(tmp_path, oracle_collection):
+    folder = tmp_path / "ds"
+    write_task(folder / "a")
+    write_task(folder / "b", toml=HELLO_TOML.replace("hello-world", "b"))
+    write_taskset(folder, name="ds", version="v1")
+    oracle_collection.payload = lambda row: result(row["task_id"]["task_id"])
+    oracle_collection.invoke("--only-tasks", "a")
+    summary = tmp_path / "results/harbor/validation/ds/rollouts_run_summary.json"
+    before = json.loads(summary.read_text())
+    (folder / "b/instruction.md").write_text("An unrelated change")
+    (folder / "dataset.toml").write_text("# A comment changes the file digest only.\n")
+    oracle_collection.invoke("--only-tasks", "a")
+    after = json.loads(summary.read_text())
+    assert len(oracle_collection.dispatched) == 1
+    assert after["dataset"]["digest"] == before["dataset"]["digest"]
+    assert after["taskset_version"] == "v1"
 
 
 @pytest.fixture
@@ -776,14 +834,59 @@ def eval_resume(tmp_path, monkeypatch, oracle_collection):
     return invoke
 
 
+def test_eval_resumes_empty_override_digest_but_rejects_a_real_change(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, oracle_collection, eval_resume
+) -> None:
+    config = tmp_path / "ds/dataset.toml"
+    config.write_text("[gym.tasks.b.verifier]\ntimeout_sec = 30\n")
+    output = tmp_path / "results/harbor/ds/rollouts.jsonl"
+    # Reproduce the previous materialization, including the collector's saved input checks.
+    with monkeypatch.context() as patch:
+        patch.setattr(GymDatasetDefaults, "scales_tasks", property(lambda _: True))
+        eval_resume()
+    saved = oracle_collection.dispatched[0]["task_input"]["task_data"]["_ng_digest"]
+    assert saved != content_hash(tmp_path / "ds/a")
+    output.write_bytes(b"")
+
+    eval_resume()
+    assert len(oracle_collection.dispatched) == 2
+    assert oracle_collection.dispatched[-1]["task_input"]["task_data"]["_ng_digest"] == saved
+    run_config = yaml.safe_load((output.parent / "run_config_hermes_agent.yaml").read_text())
+    server = run_config["environment_server_routes"]["ds"]
+    assert run_config[server]["environment_servers"]["harbor"]["tasksets"]["ds"]["tasks"] == {"a": saved}
+
+    config.write_text("[gym.tasks.a.verifier]\ntimeout_sec = 30\n")
+    with pytest.raises(SystemExit) as exc:
+        eval_resume()
+    assert exc.value.code == 2 and "changed digest" in capsys.readouterr().err
+    assert len(oracle_collection.dispatched) == 2
+
+
+def test_eval_rejected_version_leaves_run_files_unchanged(tmp_path, capsys, oracle_collection, eval_resume):
+    folder = tmp_path / "ds"
+    write_taskset(folder, name="ds", version="v1")
+    eval_resume()
+    output = tmp_path / "results/harbor/ds"
+    before = _saved_results(output)
+    assert "tasks_hermes_agent_metrics.json" in before
+    write_taskset(folder, name="ds", version="v2")
+    with pytest.raises(SystemExit) as exc:
+        eval_resume()
+    assert exc.value.code == 2 and "changed taskset version: v1 -> v2" in capsys.readouterr().err
+    assert len(oracle_collection.dispatched) == 1
+    assert _saved_results(output) == before
+
+
 def test_eval_resumes_cached_inputs_without_relabeling_results(tmp_path, oracle_collection, eval_resume):
     folder = tmp_path / "ds"
     eval_resume()
     output = tmp_path / "results/harbor/ds/rollouts.jsonl"
     saved = json.loads(output.read_text())
     write_taskset(folder, name="ds", version="v1")
+    (folder / "b/instruction.md").write_text("Edited outside the selection")
     eval_resume()
     assert len(oracle_collection.dispatched) == 1
     assert json.loads(output.read_text()) == saved
     summary = json.loads((output.parent / "rollouts_run_summary.json").read_text())
+    assert "taskset_version" not in summary
     assert summary["dataset"]["digest"] == saved["_ng_dataset_digest"]

@@ -69,6 +69,14 @@ repos:
         additional_dependencies: [pyyaml]
         files: ^(benchmarks|environments)/.*manifest\.yaml$
         pass_filenames: true
+      - id: check-taskset-versions
+        name: Require a taskset index and a version change for changed inputs or index
+        language: python
+        entry: python scripts/check_taskset_versions.py
+        additional_dependencies: [pyyaml]
+        # A deleted verifier or task_data.py has no filename for pre-commit to match.
+        always_run: true
+        pass_filenames: false
       - id: update-readme-table
         name: Update environment list in README
         language: python
