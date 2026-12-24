@@ -18,6 +18,7 @@ import logging
 import re
 import sys
 from asyncio import Semaphore
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -25,7 +26,7 @@ from uuid import uuid4
 
 import ray
 from fastapi import Body, FastAPI
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, SecretStr
 
 from nemo_gym.agents import (
     BaseResponsesAPIAgentConfig,
@@ -35,6 +36,7 @@ from nemo_gym.config import (
     ModelServerRef,
     get_first_server_config_dict,
     get_global_config_dict,
+    looks_like_secret_key,
 )
 from nemo_gym.core import (
     AGENT_RUN_ERROR,
@@ -95,6 +97,12 @@ class HarborAgentConfig(BaseResponsesAPIAgentConfig):
     harbor_environment_import_path: Optional[str] = None
     # Extra kwargs forwarded to the Harbor EnvironmentConfig (e.g.
     # singularity_image_cache_dir, singularity_force_pull).
+    # A string under a secret-shaped key (api_key, password, token, headers, ...;
+    # see `looks_like_secret_key`) reaches the environment as a pydantic
+    # `SecretStr`, which Harbor writes as "**********" to its job and trial
+    # files, so the rollout does not hold it either. The NeMo Gym sandbox
+    # environment reads the values back; a custom environment that takes such
+    # a kwarg calls `get_secret_value()`.
     harbor_environment_kwargs: Optional[dict[str, Any]] = None
 
     # --- Timeouts ---
@@ -140,6 +148,23 @@ class HarborVerifierSetupError(RuntimeError):
     ``/run`` (a failures-sidecar row with ``route_failures_to_sidecar``, otherwise the end of the run), so an
     infrastructure failure is not scored as a model failure.
     """
+
+
+def _seal_credentials(value: Any, *, secret: bool = False) -> Any:
+    """``value`` with every string under a secret-shaped key wrapped in ``SecretStr``.
+
+    Harbor writes its job and trial configs, and each trial's ``result.json``, with ``model_dump_json``, which writes
+    a ``SecretStr`` as ``**********``. The rollout's ``metadata`` is that ``result.json``. The environment Harbor
+    builds from the config still receives the ``SecretStr`` objects and so the credentials themselves. Lists are kept
+    as they are: Harbor's Modal environment, for one, takes a list of secret names under ``secrets``.
+    """
+    if isinstance(value, Mapping):
+        return {
+            key: _seal_credentials(item, secret=secret or looks_like_secret_key(key)) for key, item in value.items()
+        }
+    if secret and isinstance(value, str):
+        return SecretStr(value)
+    return value
 
 
 def _find_trial_dir_with_result(job_dir: Path) -> Optional[Path]:
@@ -534,7 +559,7 @@ class HarborAgent(SimpleResponsesAPIAgent):
             type=self.config.harbor_environment_type if not self.config.harbor_environment_import_path else None,
             import_path=self.config.harbor_environment_import_path,
             delete=not self.config.harbor_no_delete,
-            kwargs=environment_kwargs,
+            kwargs=_seal_credentials(environment_kwargs),
         )
 
         verifier_config = VerifierConfig(
@@ -581,7 +606,9 @@ class HarborAgent(SimpleResponsesAPIAgent):
             datasets=[dataset_config],
         )
 
-        return job_config.model_dump(mode="json")
+        # Python mode, not JSON mode: JSON mode would write each sealed credential as "**********", and the Ray task
+        # that runs the job would hand the environment that mask instead of the credential.
+        return job_config.model_dump()
 
 
 if __name__ == "__main__":
