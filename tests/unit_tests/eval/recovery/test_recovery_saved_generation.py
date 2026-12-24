@@ -22,8 +22,11 @@ from nemo_gym.rollouts.rollout_store import RolloutStore
 from tests.unit_tests.rollouts.test_rollout_collection import FakeResponse, failing_row, install_fake_server_client
 
 
-async def persist_producer_result(job, monkeypatch, result):
-    """Feed an actual producer result through collection, close/reload, stdlib projection and installed reader."""
+async def persist_producer_result(job, monkeypatch, result, *, environment_type=None):
+    """Feed an actual producer result through collection, close/reload, stdlib projection and installed reader.
+
+    ``environment_type`` names the type of the environment server that produced it (``legacy_agent`` by default), as
+    collection stamps it on the row."""
     artifacts = job / "artifacts"
     artifacts.mkdir(parents=True)
     source = job / "input.jsonl"
@@ -31,6 +34,9 @@ async def persist_producer_result(job, monkeypatch, result):
     output = artifacts / "rollouts.jsonl"
     post = AsyncMock(side_effect=lambda **kwargs: FakeResponse(200, deepcopy(result)))
     client = install_fake_server_client(monkeypatch, post)
+    if environment_type is not None:
+        servers = client.global_config_dict.my_environment_server.environment_servers
+        servers[environment_type] = servers.pop("legacy_agent")
     monkeypatch.setattr(
         "nemo_gym.rollouts.rollout_collection.get_global_config_dict", lambda: client.global_config_dict
     )

@@ -267,9 +267,10 @@ class GradingOperationObservation(ObservationModel):
 
 
 class VerifierGradingRecord(ObservationModel):
-    """The grade a verifier returned without asking any model, recorded by the shared verify path.
+    """The grade a verifier returned without asking any model, recorded by the shared verify path, or by the Harbor
+    environment server for the task's own verifier it ran.
 
-    It names the verifier (its resources server), the score and the verifier's verdict on it (``masked`` when the
+    It names the verifier (its resources server, or that environment server), the score and the verifier's verdict on it (``masked`` when the
     verifier marked the score as no valid measurement), and binds the graded response and score like a grading
     operation. A verify execution that sent a model request records none: its grading is observed only through
     its captured calls.

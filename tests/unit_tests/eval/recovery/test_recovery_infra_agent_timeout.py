@@ -347,3 +347,126 @@ def test_applied_final_action_prevents_timeout_replay(action):
     row = timeout_row(0, [call(0, 600, 503)])
     row.update(failure_outcome_action=action, failure_outcome_attribution="evaluation")
     assert not is_infrastructure_agent_timeout(row)
+
+
+# A 200 s call that a 503 slowed before its retry succeeded, then a clean call: a third of a 600 s window.
+RETRIED_503 = [
+    call(
+        0,
+        200,
+        200,
+        failure_report={
+            "events": {
+                "e": {"boundary": "model", "failure_kind": "model_request_error", "http_status": 503, "stage": "agent"}
+            }
+        },
+    ),
+    call(200, 100),
+]
+
+
+def harbor_deadline(task: int, calls: list[dict], *, reward: float = 0.0, **metadata) -> dict:
+    """A graded Harbor result its agent's own deadline cut: a valid reward and no failure kind, and only the response
+    (incomplete, no assistant text, ``stop_reason: wall_time``) tells the deadline ended the run."""
+    answer = response([{"type": "reasoning", "id": "rs", "summary": []}])
+    answer |= {"status": "incomplete", "metadata": {"stop_reason": "wall_time", **metadata}}
+    return ident(
+        task,
+        reward=reward,
+        evaluation_completed=True,
+        mask_sample=False,
+        _ng_result_type="harbor",
+        _ng_elapsed_s=WINDOW_S,
+        response=answer,
+        ng_model_call_capture={"calls": calls},
+    )
+
+
+def test_the_stop_marker_is_the_agent_servers():
+    from nemo_gym.agents.base_responses_api_agent import ROLLOUT_STOP_METADATA_KEY
+    from nemo_gym.rollouts.rollout_recovery import ROLLOUT_STOP_MARKER
+
+    assert ROLLOUT_STOP_MARKER == ROLLOUT_STOP_METADATA_KEY
+
+
+@pytest.mark.parametrize(
+    "calls,infra",
+    [(RETRIED_503, True), (LONG_FAULTS, True), (LAST_503, True), (EARLY_RECOVERED, False), (CLEAN, False)],
+)
+@pytest.mark.parametrize("reward", [0.0, 1.0])
+def test_a_graded_harbor_result_cut_at_its_deadline_reads_the_server_faults_of_its_window(calls, infra, reward):
+    assert is_infrastructure_agent_timeout(harbor_deadline(0, calls, reward=reward)) is infra
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        # An operator's rollout stop ends the run the same way, on purpose.
+        lambda row: row["response"]["metadata"].update(ng_rollout_stop='{"reason":"budget"}'),
+        lambda row: row["response"]["metadata"].update(stop_reason="terminated"),
+        lambda row: row["response"].update(status="completed"),
+        lambda row: row.update(_ng_result_type="single_agent_turn"),
+        lambda row: row.update(mask_sample=True),
+        lambda row: row.update(reward=None),
+        lambda row: row.update(failure_kind="agent_limit"),
+        lambda row: row.update(_ng_failure_id="missing"),
+        lambda row: row.update(failure_outcome_action="count_as_zero", failure_outcome_attribution="evaluation"),
+    ],
+)
+def test_only_an_unmasked_graded_harbor_result_the_agents_own_deadline_cut_is_read(change):
+    row = harbor_deadline(0, RETRIED_503)
+    change(row)
+    assert not is_infrastructure_agent_timeout(row)
+
+
+def test_a_run_without_a_store_counts_a_harbor_deadline_with_server_faults_once_as_infrastructure() -> None:
+    results = [harbor_deadline(0, RETRIED_503), harbor_deadline(1, EARLY_RECOVERED, reward=1.0)]
+    d = decide_recovery(materialized=inventory(2), results=results, failures=[], budget=OK_BUDGET)
+    assert d.counts == {IdentityState.SCORED: 2} and d.action == RecoveryAction.NOOP
+    kinds = trial_faults(d, CollectedEvidence(materialized=inventory(2), results=results, failures=[]))
+    assert kinds[AGENT_TIMEOUT_INFRASTRUCTURE] == 1
+
+
+def test_the_collector_keeps_the_deadline_and_result_type_of_a_harbor_row_without_a_trajectory(tmp_path) -> None:
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    (artifacts / "rollouts_materialized_inputs.jsonl").write_text("".join(json.dumps(r) + "\n" for r in inventory(3)))
+    stopped = harbor_deadline(1, RETRIED_503, ng_rollout_stop='{"reason":"budget"}')
+    rows = [harbor_deadline(0, RETRIED_503, secret="kept on the host"), stopped, harbor_deadline(2, EARLY_RECOVERED)]
+    (artifacts / "rollouts.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    raw = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", COLLECT_SCRIPT, str(tmp_path)], capture_output=True, text=True, check=True
+    )
+    assert "kept on the host" not in raw.stdout and "budget" not in raw.stdout
+    collected = CollectedEvidence.model_validate_json(raw.stdout)
+    deadline, stop, early = collected.results
+    assert deadline["_ng_result_type"] == "harbor" and "ng_trial_observations" not in deadline
+    assert deadline["response"]["metadata"] == {"stop_reason": "wall_time"}
+    # An operator's stop leaves no deadline in the projection.
+    assert "metadata" not in stop["response"]
+    assert [is_infrastructure_agent_timeout(row) for row in (deadline, stop, early)] == [True, False, False]
+    d = decide_from_collected(collected, max_infra_retries=3, max_walltime_s=None, live_job=False)
+    assert d.counts == {IdentityState.SCORED: 3}
+    assert trial_faults(d, collected)[AGENT_TIMEOUT_INFRASTRUCTURE] == 1
+
+
+@pytest.mark.parametrize("calls,reopened", [(RETRIED_503, True), (CLEAN, False)])
+async def test_the_store_reopens_a_harbor_deadline_only_with_server_faults(tmp_path, monkeypatch, calls, reopened):
+    # Collection stamps the row's type and its own elapsed time (a fraction of a second here, so the early-retry case
+    # of a 600 s window is read above, from saved rows).
+    result = {k: v for k, v in harbor_deadline(0, calls).items() if not k.startswith("_ng_")}
+    decision, store, collected = await persist_producer_result(
+        tmp_path, monkeypatch, result, environment_type="harbor"
+    )
+    [projected] = collected.results
+    assert projected["_ng_result_type"] == "harbor" and projected["response"]["metadata"] == {
+        "stop_reason": "wall_time"
+    }
+    if reopened:
+        assert len(store.pending()) == 1 and store.selected("success") == []
+        assert store.attempt_count(store.pending()[0]) == 1
+        assert decision.counts == {IdentityState.RETRYABLE: 1} and decision.action == RecoveryAction.RESUBMIT
+        assert decision.evidence[0].failure_kind == AGENT_TIMEOUT_INFRASTRUCTURE
+    else:
+        assert store.pending() == [] and len(store.selected("success")) == 1
+        assert decision.counts == {IdentityState.SCORED: 1} and decision.action == RecoveryAction.NOOP

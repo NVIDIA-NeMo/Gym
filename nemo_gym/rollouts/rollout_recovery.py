@@ -68,6 +68,7 @@ from nemo_gym.core.failure_kinds import (
     is_server_status,
 )
 from nemo_gym.core.outcome_policy import OutcomeAction
+from nemo_gym.data.tasks.harbor.materialize import ENVIRONMENT_SERVER_IMPL as HARBOR_ENVIRONMENT_SERVER
 from nemo_gym.utils.path_utils import (
     attempt_extension_path_for,
     failures_path_for,
@@ -183,6 +184,12 @@ def is_answered_agent_deadline(
 COLLECTED_MODEL_CALLS_KEY = "_ng_collected_model_calls"
 # Faulted model calls own an agent's deadline when they took at least this share of its window.
 AGENT_TIMEOUT_FAULT_SHARE = 0.25
+# What marks a graded Harbor result its agent's own deadline cut (``is_graded_agent_deadline``), beside the Harbor
+# environment server type collection stamps on the row (``_ng_result_type``): the ``stop_reason`` the agent reports in
+# the response's metadata, and the key an operator's rollout stop adds beside it (``ROLLOUT_STOP_METADATA_KEY`` in
+# ``nemo_gym.agents.base_responses_api_agent``, spelled here because that module loads the agent server).
+WALL_TIME_STOP_REASON = "wall_time"
+ROLLOUT_STOP_MARKER = "ng_rollout_stop"
 # Capture error categories of a server-side failure: a 5xx class reply or an upstream error event, and a connection
 # that failed. ``timeout``, ``cancelled``, ``stream_truncated`` and client errors are not: a slow model is the model's
 # result under its time limit, and the agent's own deadline cancels the call it was waiting on.
@@ -409,22 +416,49 @@ def _sandbox_or_tool_fault(
     return False
 
 
+def is_graded_agent_deadline(row: Mapping[str, Any]) -> bool:
+    """Whether a graded Harbor result is what an agent left when its own deadline cut it.
+
+    Harbor's verifier grades the sandbox such a run left and writes a valid reward with no ``failure_kind``, so only
+    the response tells: it is ``incomplete`` and its ``metadata.stop_reason`` is ``wall_time`` (Terminus 2 reports its
+    deadline there), with no operator's rollout stop marked beside it (``ROLLOUT_STOP_METADATA_KEY``), which ends a
+    run the same way but on purpose. The row is unmasked, graded and names no failure: no selected failure event, no
+    failure kind and no applied decision.
+    """
+    reward, response = row.get("reward"), row.get("response")
+    metadata = response.get("metadata") if isinstance(response, Mapping) else None
+    return (
+        row.get("_ng_result_type") == HARBOR_ENVIRONMENT_SERVER
+        and row.get("mask_sample") is not True
+        and type(reward) in (int, float)
+        and math.isfinite(reward)
+        and "_ng_failure_id" not in row
+        and _row_failure_kind(row) is None
+        and applied_failure_class(row) is None
+        and isinstance(metadata, Mapping)
+        and response.get("status") == "incomplete"
+        and metadata.get("stop_reason") == WALL_TIME_STOP_REASON
+        and ROLLOUT_STOP_MARKER not in metadata
+    )
+
+
 def is_infrastructure_agent_timeout(
     row: Mapping[str, Any], *, classification: FailureClassificationConfig | None = None
 ) -> bool:
-    """Whether an ``agent_timeout`` row's window held a recorded server-side fault: the evaluation's failure.
+    """Whether an agent timeout's window held a recorded server-side fault: the evaluation's failure.
 
-    The row (a failure row, or a graded result such as Harbor's) names ``agent_timeout`` and either recorded a sandbox
-    or tool-server failure event (``_sandbox_or_tool_fault``), or its captured model calls show a server fault
-    (``is_server_fault_call``) that owns the window (``_material_model_call_faults``). A clean agent timeout stays the
-    model's result under the benchmark's time limit. Read from saved rows alone, so it applies to existing runs.
+    The row is a failure row or a graded result that names ``agent_timeout``, or a graded Harbor result its agent's
+    own deadline cut (``is_graded_agent_deadline``), and either recorded a sandbox or tool-server failure event
+    (``_sandbox_or_tool_fault``), or its captured model calls show a server fault (``is_server_fault_call``) that owns
+    the window (``_material_model_call_faults``). A clean agent timeout stays the model's result under the benchmark's
+    time limit. Read from saved rows alone, so it applies to existing runs.
     """
     applied = applied_failure_class(row)
     if applied is not None:
         if row.get("failure_outcome_action") in (OutcomeAction.COUNT_AS_ZERO, OutcomeAction.FAIL):
             return False
         return _row_failure_kind(row) == AGENT_TIMEOUT and applied == FailureClass.EVALUATION
-    return _row_failure_kind(row) == AGENT_TIMEOUT and (
+    return (_row_failure_kind(row) == AGENT_TIMEOUT or is_graded_agent_deadline(row)) and (
         _sandbox_or_tool_fault(row, classification=classification)
         or _material_model_call_faults(row, classification=classification)
     )
