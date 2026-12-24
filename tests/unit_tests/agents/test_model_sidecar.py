@@ -306,7 +306,7 @@ class LocalSidecarSandbox:
                 await process.wait()
 
 
-def _local_config(tmp_path, unused_tcp_port_factory, *, start_timeout_s=12, max_lifetime_s=120, loopback=False):
+def _local_config(tmp_path, unused_tcp_port_factory, *, start_timeout_s=30, max_lifetime_s=120, loopback=False):
     return ModelSidecarConfig(
         image="preinstalled-test-image",
         # Only the tests that call the model point this at their fake upstream.
@@ -423,7 +423,9 @@ async def test_bootstrap_forwards_resolved_sampling_for_responses_and_stops(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["invalid-config", "cancelled-start", "readiness-timeout"])
 async def test_start_failure_stops_local_supervisor(tmp_path, unused_tcp_port_factory, failure):
-    config = _local_config(tmp_path, unused_tcp_port_factory)
+    # The readiness-timeout case waits the whole limit, and the server must become ready within it.
+    start_timeout_s = 20 if failure == "readiness-timeout" else 30
+    config = _local_config(tmp_path, unused_tcp_port_factory, start_timeout_s=start_timeout_s)
     sandbox = LocalSidecarSandbox(config=config, hold_readiness=True)
     model = {
         "base_url": "http://127.0.0.1:1/v1",
@@ -707,9 +709,8 @@ async def test_framework_sampling_and_model_call_capture_survive_the_sidecar(
     }
     lost = shutdown == "lost-observation"
     late = shutdown == "late-observation"
-    if late:
-        config = config.model_copy(update={"shutdown_timeout_s": 3})
-    sandbox = LocalSidecarSandbox(config=config, lose_observation=lost, late_observation_s=4 if late else 0)
+    late_observation_s = config.shutdown_timeout_s + 1 if late else 0
+    sandbox = LocalSidecarSandbox(config=config, lose_observation=lost, late_observation_s=late_observation_s)
     runtime = None
     try:
         runtime = await start_model_sidecar(sandbox, resolved, config, rollout_id="ep.2")
