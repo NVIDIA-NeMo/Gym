@@ -179,13 +179,21 @@ class TestEvalUtils:
         assert execute_sqlite(tiny_db, "SELECT id FROM items ORDER BY id", timeout_s=5.0) == [(1,), (2,)]
 
     async def test_execute_sqlite_async_timeout_stops_the_query(self, tiny_db, sql_executor, monkeypatch):
-        monkeypatch.setattr(eval_utils, "_OUTER_TIMEOUT_BUFFER_S", 0.5)
+        # Advance only the query's clock, leaving the event loop's backstop on real time.
+        # A short wall-clock buffer can expire before a healthy worker gets CPU time in CI.
+        clock = MagicMock()
+        clock.monotonic.side_effect = [0.0, 1.0]
+        monkeypatch.setattr(eval_utils, "time", clock)
+        timed_out = threading.Event()
         finished = threading.Event()
         real_execute = eval_utils.execute_sqlite
 
         def tracked_execute(*args, **kwargs):
             try:
                 return real_execute(*args, **kwargs)
+            except TimeoutError:
+                timed_out.set()
+                raise
             finally:
                 finished.set()
 
@@ -193,6 +201,7 @@ class TestEvalUtils:
         sem = asyncio.Semaphore(1)
         assert await execute_sqlite_async(tiny_db, _SLOW_QUERY, sem, sql_executor, timeout_s=0.2) is None
         assert finished.is_set()
+        assert timed_out.is_set()
         assert not sem.locked()
 
     async def test_queries_queued_behind_slow_ones_still_run(self, tiny_db, monkeypatch):
