@@ -87,6 +87,7 @@ models. Raising both the worker count and the per-worker limit increases resourc
 |---|---|---|---|
 | [gpqa_diamond](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/gpqa_diamond) | Graduate-level science multiple choice (GPQA Diamond) | Exact match | ✓ |
 | [mcqa](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/mcqa) | Multiple-choice QA covering MMLU, GPQA, HLE, LongBench | Exact match | ✓ |
+| [medxpertqa_text](https://github.com/NVIDIA-NeMo/Gym/blob/main/benchmarks/medxpertqa_text/README.md) | MedXpertQA Text: 2,450 expert-level medical multiple-choice questions (A–J), asked with the paper's two-round zero-shot CoT protocol | Upstream answer cleansing (first standalone option letter); the DeepSeek-R1 variant (`answer_format: boxed`, no system prompt) takes the first boxed letter | ✓ |
 | [equivalence_llm_judge](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/equivalence_llm_judge) | Short-answer QA with LLM-as-a-judge equivalence scoring | LLM judge | ✓ |
 | [hotpotqa_qa](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/hotpotqa_qa) | Closed-book multi-hop QA (HotPotQA) | SQuAD-style substring match | ✓ |
 | [simpleqa](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/simpleqa) | Short-form factual QA with abstention scoring | LLM judge (3-tier) | ✓ |
