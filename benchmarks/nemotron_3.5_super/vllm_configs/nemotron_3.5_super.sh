@@ -1,6 +1,7 @@
 #!/bin/bash
 
 NUM_SPECULATIVE_TOKENS="${NUM_SPECULATIVE_TOKENS:-5}"
+VLLM_MAX_MODEL_LEN="${VLLM_MAX_MODEL_LEN:-262144}"
 
 # Optional detailed Nsight Systems capture on PD prefill nodes only.
 # PROFILE_PREFILL=1 auto-installs nsys if needed in root Ubuntu containers.
@@ -46,7 +47,7 @@ VLLM_COMMON_ARGS=(
     --reasoning-parser nemotron_v3
     --enable-chunked-prefill
     --enable-prefix-caching
-    --max-model-len 262144
+    --max-model-len "$VLLM_MAX_MODEL_LEN"
     --kv-cache-dtype fp8
     --no-disable-hybrid-kv-cache-manager
     --block-size 128

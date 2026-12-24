@@ -16,6 +16,8 @@ slurm_run:
   qos: short
 
 shared_run_warmup_env_vars:
+  # Context limit shared by prefill/decode during warmup and evaluation.
+  VLLM_MAX_MODEL_LEN: 262144
   UCX_NET_DEVICES: rdma_vf_rail0,rdma_vf_rail1,rdma_vf_rail2,rdma_vf_rail3
 
   SEGMENT: 1
