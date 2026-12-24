@@ -211,6 +211,7 @@ build. It is safe to run multiple times.
 - **[Agents](https://docs.nvidia.com/nemo/gym/main/agent-server)** — Explore available agent harnesses and learn how to integrate your own.
 - **[Training](https://docs.nvidia.com/nemo/gym/tutorials/training-tutorials)** — Improve your agent or model with RL or fine-tuning.
 - **[Build Custom Environments](https://docs.nvidia.com/nemo/gym/main/environment-tutorials)** — Create your own evaluation or training environments.
+- **[Cookbook](https://github.com/NVIDIA-NeMo/Gym/tree/main/cookbook)**: Small, tested recipes for common jobs with NeMo Gym.
 
 ## 🧭 Environment Tutorials
 
