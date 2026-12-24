@@ -19,6 +19,28 @@ ROOT = Path(__file__).resolve().parents[3]
 BENCHMARK = ROOT / "benchmarks/nemotron_3.5_super"
 
 
+def test_dfw_rl_build_uses_cuda13_and_refit_runtime_pins(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(ROOT)
+    monkeypatch.setenv("PWD", str(ROOT))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "test",
+            f"+config_paths=[{BENCHMARK / 'build_container_configs/nemo_rl_nt4_dfw.yaml'}]",
+            "++input_container_fpath=/tmp/base.sqsh",
+            "++output_container_fpath=/tmp/rebuilt.sqsh",
+        ],
+    )
+    config = GlobalConfigDictParser().parse(GlobalConfigDictParserConfig(skip_load_from_dotenv=True))
+    resolved = BuildContainerConfig.model_validate(config)
+    assert resolved.vllm.torch_backend == "cu130"
+    assert {"torch==2.13.0", "nvidia-nccl-cu13==2.32.6", "nccl4py==0.5.0"} <= set(resolved.vllm.dependency_overrides)
+    assert resolved.vllm.branch == "bxyu/v0.32.0-nt4-h100"
+    assert resolved.flashinfer.branch == "bxyu/v0.7.0.post1-nt4-h100"
+    assert not resolved.skip_container_copy
+
+
 def test_nt4_build_recipe_inherits_sources_and_preserves_runtime_pins(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(ROOT)
     monkeypatch.setenv("PWD", str(ROOT))

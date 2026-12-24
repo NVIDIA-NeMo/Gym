@@ -658,6 +658,7 @@ def test_cli_loads_configs_and_overrides(entrypoint, overwrite_existing, tmp_pat
         "++flashinfer.cpus_per_task=64",
         "++slurm_run.qos=normal",
         "++vllm.dependency_excludes=[flashinfer-python,flashinfer-cubin]",
+        "++vllm.torch_backend=cu130",
     ]
     if overwrite_existing:
         args.append("--overwrite-existing")
@@ -678,6 +679,7 @@ def test_cli_loads_configs_and_overrides(entrypoint, overwrite_existing, tmp_pat
     assert resolved.vllm.version == "0.32.0"
     assert resolved.vllm.precompiled_wheel_commit == "wheel-ref"
     assert resolved.vllm.dependency_excludes == ["flashinfer-python", "flashinfer-cubin"]
+    assert resolved.vllm.torch_backend == "cu130"
     assert resolved.flashinfer.branch == "dev"
     assert resolved.flashinfer.cpus_per_task == 64
     assert resolved.flashinfer.invalidate_modules == ["fused_moe_trtllm_sm100"]
@@ -723,22 +725,23 @@ async def test_vllm_preflight_pins_commit(vllm_builder, container_config, monkey
 
 @pytest.mark.parametrize("overrides", [[], ["nvidia-nccl-cu13==2.32.3", "nccl4py==0.5.0"]])
 @pytest.mark.parametrize("excludes", [[], ["flashinfer-python", "flashinfer-cubin", "flashinfer-jit-cache"]])
+@pytest.mark.parametrize("torch_backend", ["auto", "cu130", "cpu"])
 def test_vllm_dependency_options_reach_resolver(
     vllm_builder: VLLMBuilder,
     container_config: BuildContainerConfig,
     tmp_path: Path,
     overrides: list[str],
     excludes: list[str],
+    torch_backend: str,
 ) -> None:
     vllm_builder._head_sha = "a" * 40
     vllm_builder.config.dependency_overrides = overrides
     vllm_builder.config.dependency_excludes = excludes
+    vllm_builder.config.torch_backend = torch_backend
     argv = shlex.split(vllm_builder.get_srun_command_str())
     subprocess.run(["bash", "-n", "-c", argv[2]], check=True)
     script = (
-        argv[2]
-        .split("export VLLM_USE_PRECOMPILED=1\n", 1)[1]
-        .split("# Installation copies wheel Rust artifacts too.", 1)[0]
+        argv[2].split("export VLLM_USE_PRECOMPILED=1\n", 1)[1].split("# Verify Torch before compiling Rust;", 1)[0]
     )
     uv = tmp_path / "uv"
     uv.write_text(
@@ -783,12 +786,36 @@ def test_vllm_dependency_options_reach_resolver(
         ".",
         *overrides,
         "--prerelease=allow",
-        "--torch-backend=auto",
+        f"--torch-backend={torch_backend}",
         "--index-strategy",
         "unsafe-best-match",
     ]
     assert call["overrides"] == ("\n".join(overrides) + "\n" if overrides else None)
     assert call["excludes"] == ("\n".join(excludes) + "\n" if excludes else None)
+
+
+@pytest.mark.parametrize("backend", ["", "cu130 --no-deps", "cu130\nauto", "$(touch INJECTED)"])
+def test_vllm_torch_backend_rejects_invalid_values(vllm_builder: VLLMBuilder, backend: str) -> None:
+    with pytest.raises(ValidationError, match="torch_backend"):
+        VLLMConfig.model_validate({**vllm_builder.config.model_dump(), "torch_backend": backend})
+
+
+@pytest.mark.parametrize("backend,cuda", [("auto", "12.9"), ("cu130", "13.0"), ("cu129", "12.9"), ("cu130", "12.9")])
+def test_vllm_build_verifies_torch_cuda_backend(
+    vllm_builder: VLLMBuilder, monkeypatch: pytest.MonkeyPatch, backend: str, cuda: str
+) -> None:
+    vllm_builder._head_sha = "a" * 40
+    script = shlex.split(vllm_builder.get_srun_command_str())[2]
+    validator = script.split("<<'VERIFY_TORCH'\n", 1)[1].split("\nVERIFY_TORCH\n", 1)[0]
+    monkeypatch.setenv("VLLM_TORCH_BACKEND", backend)
+    monkeypatch.setitem(
+        sys.modules, "torch", SimpleNamespace(__version__="2.13.0", version=SimpleNamespace(cuda=cuda))
+    )
+    if backend == "cu130" and cuda == "12.9":
+        with pytest.raises(RuntimeError, match="PyTorch CUDA backend mismatch"):
+            exec(compile(validator, "<torch verification>", "exec"), {})
+    else:
+        exec(compile(validator, "<torch verification>", "exec"), {})
 
 
 @pytest.mark.parametrize("name", ["", "flashinfer-python==0.7.0.post1", "-r other.txt", "foo\nbar", "foo[extra]"])
@@ -948,7 +975,9 @@ elif tool == "python3":
     if args[0] == "-c":
         print(os.environ["INSTALLED_DIR"])
     elif args[0] == "-":
-        sys.exit(23)  # Stop before the real import checks and container cleanup.
+        script = sys.stdin.read()
+        if "VLLM_TORCH_BACKEND" not in script:
+            sys.exit(23)  # Stop at dependency verification, after the Rust install.
 """
     )
     driver.chmod(0o755)

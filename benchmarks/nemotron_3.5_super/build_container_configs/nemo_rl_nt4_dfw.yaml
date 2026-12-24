@@ -18,6 +18,8 @@ slurm:
 
 vllm:
   branch: bxyu/v0.32.0-nt4-h100
+  # Match the CUDA 13 runtime pins; auto can select CUDA 12.9 wheels on DFW.
+  torch_backend: cu130
   # Retain nemo_rl_nt4_aga.yaml's NCCL/nccl4py refit pins. The standalone
   # nemotron_4_nano_dfw.yaml uses different pins and has no trainer communicator.
 

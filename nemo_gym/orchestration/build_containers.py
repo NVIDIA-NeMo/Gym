@@ -89,6 +89,11 @@ class VLLMConfig(GitSourceConfig):
         pattern=r"^[0-9a-f]{40}$",
         description="Expected commit for the native wheel ref. Reject a moved tag before installing packages.",
     )
+    torch_backend: str = Field(
+        default="auto",
+        pattern=r"^(auto|cpu|cu[0-9]+|rocm[0-9]+(?:\.[0-9]+)*|xpu)$",
+        description="uv PyTorch wheel backend, such as auto or cu130. Pin it to match the CUDA dependency overrides.",
+    )
     dependency_overrides: List[str] = Field(
         default_factory=list,
         description="Requirements installed alongside vLLM and overriding its transitive dependency pins.",
@@ -760,7 +765,25 @@ class VLLMBuilder(BaseBuilder):
                 export UV_EXCLUDE="$BUILD_DIR/dependency-excludes.txt"
             fi
             uv pip install "${BUILD_PIP_ARGS[@]}" . "$@" \
-                --prerelease=allow --torch-backend=auto --index-strategy unsafe-best-match
+                --prerelease=allow --torch-backend="$VLLM_TORCH_BACKEND" --index-strategy unsafe-best-match
+
+            # Verify Torch before compiling Rust; a matching package version alone
+            # does not guarantee that its CUDA wheel matches the runtime libraries.
+            (cd / && "$BUILD_PYTHON" - <<'VERIFY_TORCH'
+            import os
+
+            import torch
+
+            backend = os.environ["VLLM_TORCH_BACKEND"]
+            print(f"PyTorch runtime: torch={torch.__version__}; CUDA={torch.version.cuda}; backend={backend}", flush=True)
+            if backend.startswith("cu"):
+                expected_cuda = f"{backend[2:-1]}.{backend[-1]}"
+                if torch.version.cuda != expected_cuda:
+                    raise RuntimeError(
+                        f"PyTorch CUDA backend mismatch: requested {backend}, installed CUDA={torch.version.cuda}"
+                    )
+            VERIFY_TORCH
+            )
 
             # Installation copies wheel Rust artifacts too. Rebuild AFTER installing
             # and unset both reuse switches so the source and launcher stay in sync.
@@ -865,6 +888,7 @@ class VLLMBuilder(BaseBuilder):
             "VLLM_BRANCH": self.config.branch,
             "VLLM_HEAD_SHA": self._head_sha,
             "VLLM_VERSION": self.config.version,
+            "VLLM_TORCH_BACKEND": self.config.torch_backend,
             "VLLM_PRECOMPILED_WHEEL_COMMIT": self.config.precompiled_wheel_commit,
             "VLLM_PRECOMPILED_WHEEL_SHA": self.config.precompiled_wheel_sha or "",
             "VLLM_DEPENDENCY_EXCLUDES": "\n".join(self.config.dependency_excludes),
