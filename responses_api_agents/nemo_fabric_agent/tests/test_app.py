@@ -58,9 +58,10 @@ def _agent(**kwargs) -> NeMoFabricAgent:
 class _FakeHttpResponse:
     ok = True
 
-    def __init__(self, payload: dict, cookies: dict | None = None) -> None:
+    def __init__(self, payload: dict, cookies: dict | None = None, headers: dict | None = None) -> None:
         self.payload = payload
         self.cookies = cookies or {}
+        self.headers = headers or {}
 
     async def read(self) -> bytes:
         import orjson
@@ -1381,3 +1382,204 @@ async def test_relay_timing_aggregates_only_an_identified_shared_clock(
         assert measured is None
     else:
         assert measured == pytest.approx(expected)
+
+
+async def test_run_skip_verification_closes_seeded_session_and_keeps_concurrent_session_open(tmp_path: Path) -> None:
+    agent = _agent(cwd=str(tmp_path), skip_verification=True, skip_verification_reward=0.4)
+    agent.server_client.global_config_dict = {
+        "resources": {"resources_servers": {"resources": {"host": "127.0.0.1", "port": 9001}}},
+        "policy_model": {"responses_api_models": {"policy_model": {"host": "127.0.0.1", "port": 9002}}},
+        OBSERVABILITY_ENABLED_KEY_NAME: True,
+    }
+    agent.server_client._build_server_base_url.side_effect = lambda config: f"http://{config['host']}:{config['port']}"
+
+    open_sessions: dict[str, str] = {}
+    close_calls: list[dict[str, Any]] = []
+    verify_calls: list[dict[str, Any]] = []
+    next_id = 0
+
+    async def post(server_name, url_path, json=None, cookies=None, **kwargs):
+        nonlocal next_id
+        if url_path == "/seed_session":
+            next_id += 1
+            sid = f"fabric-session-{next_id}"
+            cookie_val = f"cookie-{next_id}"
+            open_sessions[sid] = cookie_val
+            return _FakeHttpResponse(
+                {"resources_session_id": sid},
+                cookies={"resources_cookie": cookie_val},
+                headers={"x-ng-checkpoint-resources-session-id": sid},
+            )
+        if url_path == "/close_session":
+            close_calls.append({"server_name": server_name, "json": json, "cookies": dict(cookies or {})})
+            sid = json["resources_session_id"]
+            assert open_sessions.get(sid) == (cookies or {}).get("resources_cookie")
+            del open_sessions[sid]
+            return _FakeHttpResponse({"resources_session_id": sid})
+        if url_path == "/verify":
+            verify_calls.append(json)
+            raise AssertionError("/verify must not be called when skip_verification=True")
+        raise AssertionError(f"Unexpected path {url_path}")
+
+    agent.server_client.post = AsyncMock(side_effect=post)
+
+    second_started = asyncio.Event()
+    release_second = asyncio.Event()
+    both_seeded = asyncio.Event()
+
+    async def fabric_run(config, *, request, **kwargs):
+        if len(open_sessions) == 2:
+            both_seeded.set()
+        await both_seeded.wait()
+        if request.request_id == "2-0":
+            second_started.set()
+            await release_second.wait()
+        result = _FakeResult()
+        result.output["response"] = f"answer-{request.request_id}"
+        return result
+
+    fabric = MagicMock()
+    fabric.run = AsyncMock(side_effect=fabric_run)
+
+    body_1 = NeMoFabricAgentRunRequest.model_validate(
+        {"responses_create_params": {"input": "q1"}, TASK_INDEX_KEY_NAME: 1, ROLLOUT_INDEX_KEY_NAME: 0}
+    )
+    body_2 = NeMoFabricAgentRunRequest.model_validate(
+        {"responses_create_params": {"input": "q2"}, TASK_INDEX_KEY_NAME: 2, ROLLOUT_INDEX_KEY_NAME: 0}
+    )
+
+    with patch("responses_api_agents.nemo_fabric_agent.app.Fabric", return_value=fabric):
+        task_1 = asyncio.create_task(agent.run(MagicMock(cookies={}), body_1))
+        task_2 = asyncio.create_task(agent.run(MagicMock(cookies={}), body_2))
+
+        await asyncio.wait_for(second_started.wait(), timeout=5)
+        result_1 = await asyncio.wait_for(task_1, timeout=5)
+
+        # Rollout 1 closed only its own session; rollout 2's session remains open while running.
+        assert result_1.reward == 0.4
+        assert result_1.verification_skipped is True
+        assert result_1.response.output[-1].content[0].text == "answer-1-0"
+        assert len(close_calls) == 1
+        closed_sid_1 = close_calls[0]["json"]["resources_session_id"]
+        assert close_calls[0]["json"]["episode_id"] == {"rollout_id": "1-0", "attempt": 0}
+        assert len(open_sessions) == 1
+        assert closed_sid_1 not in open_sessions
+
+        release_second.set()
+        result_2 = await asyncio.wait_for(task_2, timeout=5)
+
+    assert result_2.reward == 0.4
+    assert result_2.verification_skipped is True
+    assert result_2.response.output[-1].content[0].text == "answer-2-0"
+    assert verify_calls == []
+    assert open_sessions == {}
+    assert len(close_calls) == 2
+    assert close_calls[1]["json"]["episode_id"] == {"rollout_id": "2-0", "attempt": 0}
+    assert close_calls[0]["json"]["resources_session_id"] != close_calls[1]["json"]["resources_session_id"]
+    assert close_calls[0]["cookies"] != close_calls[1]["cookies"]
+
+
+@pytest.mark.parametrize("skip_verification", [True, False])
+@pytest.mark.parametrize("error_type", [RuntimeError, asyncio.CancelledError])
+@pytest.mark.parametrize("close_fails", [False, True])
+async def test_run_closes_seeded_session_on_error_and_cancellation(
+    tmp_path: Path, skip_verification: bool, error_type: type[BaseException], close_fails: bool
+) -> None:
+    agent = _agent(cwd=str(tmp_path), skip_verification=skip_verification)
+    agent.server_client.global_config_dict = {
+        "policy_model": {"responses_api_models": {"policy_model": {"host": "127.0.0.1", "port": 9002}}},
+        OBSERVABILITY_ENABLED_KEY_NAME: True,
+    }
+    agent.server_client._build_server_base_url.side_effect = lambda config: f"http://{config['host']}:{config['port']}"
+    closes: list[dict[str, Any]] = []
+
+    async def post(server_name, url_path, json=None, cookies=None, **kwargs):
+        if url_path == "/seed_session":
+            return _FakeHttpResponse(
+                {"resources_session_id": "sess-err"},
+                cookies={"session": "seeded-cookie"},
+            )
+        if url_path == "/close_session":
+            closes.append({"json": json, "cookies": dict(cookies or {})})
+            if close_fails:
+                raise ConnectionError("close failed")
+            return _FakeHttpResponse({"resources_session_id": json["resources_session_id"]})
+        raise AssertionError(f"Unexpected path {url_path}")
+
+    agent.server_client.post = AsyncMock(side_effect=post)
+    fabric = MagicMock()
+    started = asyncio.Event()
+
+    async def fabric_run(*args, **kwargs):
+        if error_type is asyncio.CancelledError:
+            started.set()
+            await asyncio.Event().wait()
+        raise RuntimeError("fabric failure")
+
+    fabric.run = AsyncMock(side_effect=fabric_run)
+    body = NeMoFabricAgentRunRequest.model_validate(
+        {"responses_create_params": {"input": "q"}, TASK_INDEX_KEY_NAME: 5, ROLLOUT_INDEX_KEY_NAME: 2}
+    )
+
+    with patch("responses_api_agents.nemo_fabric_agent.app.Fabric", return_value=fabric):
+        if error_type is asyncio.CancelledError:
+            task = asyncio.create_task(agent.run(MagicMock(cookies={}), body))
+            await asyncio.wait_for(started.wait(), timeout=5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            with pytest.raises(RuntimeError, match="fabric failure"):
+                await agent.run(MagicMock(cookies={}), body)
+
+    assert closes == [
+        {
+            "json": {"resources_session_id": "sess-err", "episode_id": {"rollout_id": "5-2", "attempt": 0}},
+            "cookies": {"session": "seeded-cookie"},
+        }
+    ]
+
+
+async def test_run_does_not_close_session_when_seed_fails(tmp_path: Path) -> None:
+    agent = _agent(cwd=str(tmp_path), skip_verification=True)
+    calls: list[str] = []
+
+    async def post(server_name, url_path, **kwargs):
+        calls.append(url_path)
+        raise RuntimeError("seed failed")
+
+    agent.server_client.post = AsyncMock(side_effect=post)
+    body = NeMoFabricAgentRunRequest.model_validate({"responses_create_params": {"input": "q"}})
+
+    with pytest.raises(RuntimeError, match="seed failed"):
+        await agent.run(MagicMock(cookies={}), body)
+
+    assert calls == ["/seed_session"]
+
+
+async def test_run_skip_verification_returns_result_even_when_close_fails(tmp_path: Path) -> None:
+    agent = _agent(cwd=str(tmp_path), skip_verification=True, skip_verification_reward=0.75)
+    agent.server_client.global_config_dict = {
+        "policy_model": {"responses_api_models": {"policy_model": {"host": "127.0.0.1", "port": 9002}}},
+    }
+    agent.server_client._build_server_base_url.side_effect = lambda config: f"http://{config['host']}:{config['port']}"
+    calls: list[str] = []
+
+    async def post(server_name, url_path, **kwargs):
+        calls.append(url_path)
+        if url_path == "/seed_session":
+            return _FakeHttpResponse({"resources_session_id": "sess-close-fail"}, cookies={"session": "c"})
+        raise RuntimeError("close failed")
+
+    agent.server_client.post = AsyncMock(side_effect=post)
+    fabric = MagicMock()
+    fabric.run = AsyncMock(return_value=_FakeResult())
+    body = NeMoFabricAgentRunRequest.model_validate({"responses_create_params": {"input": "q"}})
+
+    with patch("responses_api_agents.nemo_fabric_agent.app.Fabric", return_value=fabric):
+        result = await agent.run(MagicMock(cookies={}), body)
+
+    assert result.reward == 0.75
+    assert result.verification_skipped is True
+    assert result.response.output[-1].content[0].text == "fabric answer"
+    assert calls == ["/seed_session", "/close_session"]

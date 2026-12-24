@@ -544,165 +544,186 @@ class GdpPdfAgent(SimpleAgent):
             cookies=cookies,
         )
         await raise_for_status(seed_session_response)
-        cookies = seed_session_response.cookies
-
-        meta = row.get("verifier_metadata") or {}
-        manifest_relpath = meta.get("document_manifest")
-        task_id = str(row.get("_ng_task_index", "unknown"))
-        rollout_id = self.rollout_id_from_run(body) or "unscoped"
-        model_url_path = self.url_path_for_run("/v1/responses", body)
-        collect_trajectory = self._model_call_capture_enabled()
-
-        delivery = DocumentDelivery(self.config.dpi, self.config.max_images)
-        terminal_limit: Optional[str] = None
-        pages_truncated = 0
-        trajectory = None
-
-        if manifest_relpath and (self.config.include_text or self.config.include_images):
-            manifest_path = resolved_base / manifest_relpath
-            if not manifest_path.is_file():
-                hint = "gym eval prepare --benchmark gdp_pdf"
-                raise FileNotFoundError(
-                    f"Document manifest not found: {manifest_path}\n"
-                    f"Source documents are not committed. Fetch and render them with:\n  {hint}"
+        cookies = self._cookie_values(seed_session_response.cookies)
+        resources_session_id = self._resources_session_id_from_seed_sync(seed_session_response, cookies=cookies)
+        needs_close = True
+        try:
+            if resources_session_id is None:
+                resources_session_id = await self.resources_session_id_from_seed(
+                    seed_session_response, cookies=cookies
                 )
-            manifest = await asyncio.to_thread(_load_manifest, manifest_path)
-            manifest_source_dpi = int(manifest.get("source_dpi", self.config.dpi))
-            if manifest_source_dpi != self.config.dpi:
-                raise ValueError(
-                    f"{manifest_path} was rendered at {manifest_source_dpi} DPI, but this agent's "
-                    f"starting dpi is configured as {self.config.dpi}. Pages can only be resized "
-                    "down from the cached screenshot, never rendered fresh at a higher DPI -- "
-                    "either re-render with prepare.py at the configured DPI, or match dpi to it."
-                )
-            manifest_dir = manifest_path.parent
 
-            prompt_blocks = _prompt_blocks(row)
-            text_blocks: list[dict[str, Any]] = []
-            if self.config.include_text:
-                text_blocks, pages_truncated = _manifest_text_blocks(manifest, max_pages=self.config.max_pages)
+            meta = row.get("verifier_metadata") or {}
+            manifest_relpath = meta.get("document_manifest")
+            task_id = str(row.get("_ng_task_index", "unknown"))
+            rollout_id = self.rollout_id_from_run(body) or "unscoped"
+            model_url_path = self.url_path_for_run("/v1/responses", body)
+            collect_trajectory = self._model_call_capture_enabled()
 
-            while True:
-                image_blocks: list[dict[str, Any]] = []
-                # Text-only fallback (delivery.text_only_fallback=True) suppresses image render
-                # after the DPI floor was hit and pages still didn't fit -- see adapt() below.
-                if self.config.include_images and not delivery.text_only_fallback:
-                    image_blocks, image_pages_truncated = await self._render_images(
-                        manifest,
-                        manifest_dir,
-                        delivery=delivery,
-                        max_pages=self.config.max_pages,
-                        source_dpi=manifest_source_dpi,
-                        image_format=self.config.image_format,
-                        jpeg_quality=self.config.jpeg_quality,
+            delivery = DocumentDelivery(self.config.dpi, self.config.max_images)
+            terminal_limit: Optional[str] = None
+            pages_truncated = 0
+            trajectory = None
+
+            if manifest_relpath and (self.config.include_text or self.config.include_images):
+                manifest_path = resolved_base / manifest_relpath
+                if not manifest_path.is_file():
+                    hint = "gym eval prepare --benchmark gdp_pdf"
+                    raise FileNotFoundError(
+                        f"Document manifest not found: {manifest_path}\n"
+                        f"Source documents are not committed. Fetch and render them with:\n  {hint}"
                     )
-                    pages_truncated = max(pages_truncated, image_pages_truncated)
-                delivery_notice_blocks = _delivery_notice_blocks(delivery)
-                # Reference request shape: images FIRST, then a single unified text block that
-                # contains the preamble + user prompt + extracted PDF text with ## Page N markers.
-                task_text_block = _build_task_text_block(prompt_blocks, delivery_notice_blocks, text_blocks)
-                content = [*image_blocks, task_text_block]
-                params_dict = body.responses_create_params.model_dump(exclude_unset=True)
-                params_dict["input"] = [{"role": "user", "content": content}]
-                params = NeMoGymResponseCreateParamsNonStreaming.model_validate(params_dict)
+                manifest = await asyncio.to_thread(_load_manifest, manifest_path)
+                manifest_source_dpi = int(manifest.get("source_dpi", self.config.dpi))
+                if manifest_source_dpi != self.config.dpi:
+                    raise ValueError(
+                        f"{manifest_path} was rendered at {manifest_source_dpi} DPI, but this agent's "
+                        f"starting dpi is configured as {self.config.dpi}. Pages can only be resized "
+                        "down from the cached screenshot, never rendered fresh at a higher DPI -- "
+                        "either re-render with prepare.py at the configured DPI, or match dpi to it."
+                    )
+                manifest_dir = manifest_path.parent
+
+                prompt_blocks = _prompt_blocks(row)
+                text_blocks: list[dict[str, Any]] = []
+                if self.config.include_text:
+                    text_blocks, pages_truncated = _manifest_text_blocks(manifest, max_pages=self.config.max_pages)
+
+                while True:
+                    image_blocks: list[dict[str, Any]] = []
+                    # Text-only fallback (delivery.text_only_fallback=True) suppresses image render
+                    # after the DPI floor was hit and pages still didn't fit -- see adapt() below.
+                    if self.config.include_images and not delivery.text_only_fallback:
+                        image_blocks, image_pages_truncated = await self._render_images(
+                            manifest,
+                            manifest_dir,
+                            delivery=delivery,
+                            max_pages=self.config.max_pages,
+                            source_dpi=manifest_source_dpi,
+                            image_format=self.config.image_format,
+                            jpeg_quality=self.config.jpeg_quality,
+                        )
+                        pages_truncated = max(pages_truncated, image_pages_truncated)
+                    delivery_notice_blocks = _delivery_notice_blocks(delivery)
+                    # Reference request shape: images FIRST, then a single unified text block that
+                    # contains the preamble + user prompt + extracted PDF text with ## Page N markers.
+                    task_text_block = _build_task_text_block(prompt_blocks, delivery_notice_blocks, text_blocks)
+                    content = [*image_blocks, task_text_block]
+                    params_dict = body.responses_create_params.model_dump(exclude_unset=True)
+                    params_dict["input"] = [{"role": "user", "content": content}]
+                    params = NeMoGymResponseCreateParamsNonStreaming.model_validate(params_dict)
+                    try:
+                        model_response, trajectory, _, cookies = await self._create_episode(
+                            params,
+                            model_url_path=model_url_path,
+                            resources_server_cookies=cookies,
+                            task_id=task_id,
+                            rollout_id=rollout_id,
+                            collect_trajectory=collect_trajectory,
+                        )
+                    except ClientResponseError as error:
+                        limit, image_cap = _input_limit(error)
+                        if limit is not None and delivery.adapt(limit, image_cap, min_dpi=self.config.min_dpi):
+                            continue
+                        if limit is None:
+                            # Not a limit of the document: a policy call that failed is the evaluation's fault, not a model
+                            # zero. A confirmed response timeout is typed as the policy's; any other failure (5xx, 429,
+                            # 401/403, transport) leaves with its typed model failure, so the agent boundary masks the
+                            # row and Collection retries it within its budget.
+                            timeout = policy_timeout_failure(error)
+                            if timeout is not None:
+                                raise timeout from error
+                            raise
+                        terminal_limit = limit
+                        model_response = _terminal_failure_response(self.config.model_server.name)
+                        break
+                    else:
+                        # An incomplete response means the model spent its output budget: an input that
+                        # does not fit is rejected up front (handled above), so this is the model's
+                        # result and is verified as is. Regenerating it with a smaller image footprint
+                        # re-samples a model result, so it only happens when explicitly enabled.
+                        if (
+                            model_response.status == "incomplete"
+                            and self.config.regenerate_on_incomplete_output
+                            and self.config.include_images
+                            and delivery.adapt("output_truncated", None, min_dpi=self.config.min_dpi)
+                        ):
+                            continue
+                        break
+            else:
+                model_response, trajectory, _, cookies = await self._create_episode(
+                    body.responses_create_params,
+                    model_url_path=model_url_path,
+                    resources_server_cookies=cookies,
+                    task_id=task_id,
+                    rollout_id=rollout_id,
+                    collect_trajectory=collect_trajectory,
+                )
+
+            result = row | {"response": model_response.model_dump(mode="json")}
+            if self.config.skip_verification:
+                result.update(
+                    reward=0.0 if terminal_limit else float(self.config.skip_verification_reward),
+                    verification_skipped=True,
+                )
+            else:
+                verify_body = result
+
+                async def verify() -> dict[str, Any]:
+                    verified = await self.server_client.post(
+                        server_name=self.config.resources_server.name,
+                        url_path="/verify",
+                        json=verify_body,
+                        cookies=cookies,
+                    )
+                    await raise_for_status(verified)
+                    return await get_response_json(verified)
+
                 try:
-                    model_response, trajectory, _, cookies = await self._create_episode(
-                        params,
-                        model_url_path=model_url_path,
-                        resources_server_cookies=cookies,
-                        task_id=task_id,
-                        rollout_id=rollout_id,
-                        collect_trajectory=collect_trajectory,
+                    # A reply lost in transport is tried again before the row is masked (verify_with_transport_retry).
+                    result = await verify_with_transport_retry(
+                        verify, server_client=self.server_client, server_name=self.config.resources_server.name
                     )
-                except ClientResponseError as error:
-                    limit, image_cap = _input_limit(error)
-                    if limit is not None and delivery.adapt(limit, image_cap, min_dpi=self.config.min_dpi):
-                        continue
-                    if limit is None:
-                        # Not a limit of the document: a policy call that failed is the evaluation's fault, not a model
-                        # zero. A confirmed response timeout is typed as the policy's; any other failure (5xx, 429,
-                        # 401/403, transport) leaves with its typed model failure, so the agent boundary masks the
-                        # row and Collection retries it within its budget.
-                        timeout = policy_timeout_failure(error)
-                        if timeout is not None:
-                            raise timeout from error
-                        raise
-                    terminal_limit = limit
-                    model_response = _terminal_failure_response(self.config.model_server.name)
-                    break
-                else:
-                    # An incomplete response means the model spent its output budget: an input that
-                    # does not fit is rejected up front (handled above), so this is the model's
-                    # result and is verified as is. Regenerating it with a smaller image footprint
-                    # re-samples a model result, so it only happens when explicitly enabled.
-                    if (
-                        model_response.status == "incomplete"
-                        and self.config.regenerate_on_incomplete_output
-                        and self.config.include_images
-                        and delivery.adapt("output_truncated", None, min_dpi=self.config.min_dpi)
-                    ):
-                        continue
-                    break
-        else:
-            model_response, trajectory, _, cookies = await self._create_episode(
-                body.responses_create_params,
-                model_url_path=model_url_path,
-                resources_server_cookies=cookies,
-                task_id=task_id,
-                rollout_id=rollout_id,
-                collect_trajectory=collect_trajectory,
+                    needs_close = False
+                except NgFailureEvent as failure:
+                    # Return the real generated answer on the established masked-failure path. Raising
+                    # here would discard it at the HTTP boundary and make a resume generate again. Every
+                    # attempt was observed as its own agent route failure of operation verify.
+                    result = masked_verify_failure(result, failure)
+
+            adaptations = delivery.adaptation_counts()
+            result["document_delivery"] = (
+                delivery.record(terminal_limit) | {"rejected_attempts": delivery.attempts} | adaptations
             )
-
-        result = row | {"response": model_response.model_dump(mode="json")}
-        if self.config.skip_verification:
-            result.update(
-                reward=0.0 if terminal_limit else float(self.config.skip_verification_reward),
-                verification_skipped=True,
-            )
-        else:
-            request = result
-
-            async def verify() -> dict[str, Any]:
-                verified = await self.server_client.post(
-                    server_name=self.config.resources_server.name, url_path="/verify", json=request, cookies=cookies
+            # The generic per-row counts the run's failure facts sum (recovery.failure_facts).
+            result["agent_adaptations"] = adaptations
+            if pages_truncated:
+                print(
+                    f"[gdp_pdf_agent] WARNING: truncated {pages_truncated} page(s) of {manifest_relpath} (max_pages)"
                 )
-                await raise_for_status(verified)
-                return await get_response_json(verified)
+                result.setdefault("verifier_metadata", meta)["pages_truncated"] = pages_truncated
+            if terminal_limit and not result.get("mask_sample"):
+                result["failure_reason"] = f"GDP.pdf terminal input limit: {terminal_limit}"
+                if self.config.mask_failed_attempts:
+                    result["mask_sample"] = True
+                    result["failure_kind"] = _failure_kind(terminal_limit)
+                    # NeMo RL versions that predate the top-level field read instance_config.
+                    result["instance_config"] = {**(result.get("instance_config") or {}), "mask_sample": True}
+            if trajectory is not None:
+                result["ng_trajectory"] = trajectory.model_dump(mode="json")
 
-            try:
-                # A reply lost in transport is tried again before the row is masked (verify_with_transport_retry).
-                result = await verify_with_transport_retry(
-                    verify, server_client=self.server_client, server_name=self.config.resources_server.name
+            result = SimpleAgentVerifyResponse.model_validate(result)
+            if self.config.strip_images_from_output:
+                result = _strip_image_blocks(result)
+            return result
+        finally:
+            if needs_close:
+                await self.close_resources_session_for_run(
+                    resources_server_name=self.config.resources_server.name,
+                    body=body,
+                    cookies=cookies,
+                    resources_session_id=resources_session_id,
                 )
-            except NgFailureEvent as failure:
-                # Return the real generated answer on the established masked-failure path. Raising
-                # here would discard it at the HTTP boundary and make a resume generate again. Every
-                # attempt was observed as its own agent route failure of operation verify.
-                result = masked_verify_failure(result, failure)
-
-        adaptations = delivery.adaptation_counts()
-        result["document_delivery"] = (
-            delivery.record(terminal_limit) | {"rejected_attempts": delivery.attempts} | adaptations
-        )
-        # The generic per-row counts the run's failure facts sum (recovery.failure_facts).
-        result["agent_adaptations"] = adaptations
-        if pages_truncated:
-            print(f"[gdp_pdf_agent] WARNING: truncated {pages_truncated} page(s) of {manifest_relpath} (max_pages)")
-            result.setdefault("verifier_metadata", meta)["pages_truncated"] = pages_truncated
-        if terminal_limit and not result.get("mask_sample"):
-            result["failure_reason"] = f"GDP.pdf terminal input limit: {terminal_limit}"
-            if self.config.mask_failed_attempts:
-                result["mask_sample"] = True
-                result["failure_kind"] = _failure_kind(terminal_limit)
-                # NeMo RL versions that predate the top-level field read instance_config.
-                result["instance_config"] = {**(result.get("instance_config") or {}), "mask_sample": True}
-        if trajectory is not None:
-            result["ng_trajectory"] = trajectory.model_dump(mode="json")
-
-        result = SimpleAgentVerifyResponse.model_validate(result)
-        if self.config.strip_images_from_output:
-            result = _strip_image_blocks(result)
-        return result
 
 
 if __name__ == "__main__":
