@@ -87,6 +87,7 @@ async def test_judge_refusal_is_accepted_only_after_retaining_submission(tmp_pat
         assert value["reward"] == 0 and value["mask_sample"] is True
         assert value["evaluation_completed"] is False and value["judge_score"] is None
         assert value["failure_kind"] is None and "_ng_failure_class" not in value
+        assert "_ng_failure_id" not in value and "_ng_failure_events" not in value
         assert value["evaluation_exclusion"] == {
             "reason": "judge_refused",
             "policy": "swe_together.accept_judge_refusals",
