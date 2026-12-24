@@ -7,6 +7,7 @@ names. With M28 the check is ``check_task_compose_fields``, whose first step is 
 a skipped task."""
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -39,7 +40,7 @@ TASK_SERVER_IMAGE = "harborframework/harbor-index:cybergym-task-server@sha256:" 
 
 # The three hub shapes D_TESTS reproduced: featurebench 265e447753be, rh-swe-bench 0884ee3e43b7, harbor-index 9d8c77f891ab.
 # M28 gives ``deploy``, ``extra_hosts`` and ``platform`` their meaning, so only featurebench's ``count: all`` is
-# still refused, in the check's own words; a key no provider starts (``privileged``) is the allow-list's refusal.
+# still refused, in the check's own words; a key no provider starts (``devices``) is the allow-list's refusal.
 FEATUREBENCH = """services:
   main:
     deploy:
@@ -95,7 +96,7 @@ PULL_POLICIES = """services:
 """
 SIDECAR_CACHE = "services:\n  main:\n    image: ${MAIN_IMAGE_NAME}\n  cache:\n    image: redis:7-alpine\n"
 SIDECAR_BUILD = "services:\n  main:\n    image: ${MAIN_IMAGE_NAME}\n  api:\n    image: org/api:1\n    build: .\n"
-PRIVILEGED = "services:\n  main:\n    privileged: true\n"
+DEVICES = "services:\n  main:\n    devices: [/dev/fuse]\n"
 
 
 class StubRegistry:
@@ -316,6 +317,115 @@ class TestCheckTaskComposeFields:
 
         assert checked["services"]["model"]["deploy"]["resources"]["reservations"] == {"gpus": 1}
         assert check_task_compose_fields(task, json.loads(json.dumps(checked)), gpu_provider="opensandbox") == checked
+
+
+# A Docker-in-Docker task without a data volume: main runs its own Docker daemon, so it is privileged.
+DIND = "services:\n  main:\n    privileged: true\n    environment:\n      DOCKER_HOST: unix:///var/run/docker.sock\n"
+NOT_ALLOWED = (
+    "service 'main' privileged: true needs `allow_privileged: true` in the docker sandbox provider config, which the "
+    "operator sets to accept that a privileged container's root is root on the host"
+)
+NOT_SUPPORTED = "service 'main' privileged is not supported by the opensandbox sandbox provider"
+
+
+class TestPrivilegedServices:
+    """A service may declare ``privileged: true``; the deployment runs it only on a provider that can start privileged
+    sandboxes and whose config sets ``allow_privileged: true``. Otherwise prepare (and ``gym dataset validate``)
+    leaves the task out, naming the setting or the provider, instead of every seed failing."""
+
+    def load(self, tmp_path, compose=DIND, toml=None):
+        task = write_task(tmp_path, "dind", compose=compose)
+        if toml is not None:
+            (task / "task.toml").write_text(toml)
+        image_configs.record_base_images(tmp_path)
+        (loaded,) = discover_tasks(tmp_path)
+        return loaded, load_compose_document(loaded)
+
+    def test_runs_where_the_provider_config_allows_it_and_is_left_to_seed_when_unknown(self, tmp_path):
+        task, document = self.load(tmp_path)
+        checked = check_task_compose_fields(task, document, provider="docker", allow_privileged=True)
+        main = checked["services"]["main"]
+        assert main["privileged"] is True and main["environment"] == {"DOCKER_HOST": "unix:///var/run/docker.sock"}
+        # No provider block named, or its setting not read: the seed and the adapter decide, against the live one.
+        for kwargs in ({}, {"provider": "docker"}):
+            assert check_task_compose_fields(task, load_compose_document(task), **kwargs) == checked
+
+    @pytest.mark.parametrize(
+        ("provider", "allow_privileged", "reason"),
+        [
+            ("docker", False, NOT_ALLOWED),
+            ("opensandbox", True, "service 'main' privileged is not supported by the opensandbox sandbox provider"),
+            ("opensandbox", None, "service 'main' privileged is not supported by the opensandbox sandbox provider"),
+        ],
+    )
+    def test_is_refused_naming_the_setting_or_the_provider(self, tmp_path, provider, allow_privileged, reason):
+        task, document = self.load(tmp_path)
+        with pytest.raises(ImageConfigError) as info:
+            check_task_compose_fields(task, document, provider=provider, allow_privileged=allow_privileged)
+        assert str(info.value) == f"dind: environment/docker-compose.yaml: {reason}"
+
+    def test_a_service_on_the_gpu_block_is_checked_against_that_blocks_provider_and_setting(self, tmp_path):
+        """A sidecar that reserves GPUs runs on the GPU block, and so does every service of a task that declares
+        GPUs; each is checked against that block, as the service options are."""
+        sidecar = (
+            "services:\n  main:\n    image: ${MAIN_IMAGE_NAME}\n  model:\n    image: org/model:1\n"
+            "    privileged: true\n    deploy:\n      resources:\n        reservations:\n"
+            "          devices:\n            - capabilities: [gpu]\n              count: 1\n"
+        )
+        task, document = self.load(tmp_path / "sidecar", compose=sidecar)
+        with pytest.raises(ImageConfigError, match="service 'model' privileged is not supported by the opensandbox"):
+            check_task_compose_fields(
+                task, document, provider="docker", allow_privileged=True, gpu_provider="opensandbox"
+            )
+        with pytest.raises(ImageConfigError, match=r"service 'model' privileged: true needs `allow_privileged: true`"):
+            check_task_compose_fields(
+                task,
+                load_compose_document(task),
+                allow_privileged=True,
+                gpu_provider="docker",
+                gpu_allow_privileged=False,
+            )
+        check_task_compose_fields(
+            task, load_compose_document(task), provider="opensandbox", gpu_provider="docker", gpu_allow_privileged=True
+        )
+        gpu_task, document = self.load(
+            tmp_path / "gpu-task", toml='schema_version = "1.4"\n\n[environment]\ngpus = 1\n'
+        )
+        # The task's own block allows it; the GPU block, where every service of this task runs, does not.
+        with pytest.raises(ImageConfigError, match=re.escape(NOT_ALLOWED)):
+            check_task_compose_fields(
+                gpu_task,
+                document,
+                provider="docker",
+                allow_privileged=True,
+                gpu_provider="docker",
+                gpu_allow_privileged=False,
+            )
+        check_task_compose_fields(
+            gpu_task,
+            load_compose_document(gpu_task),
+            provider="opensandbox",
+            gpu_provider="docker",
+            gpu_allow_privileged=True,
+        )
+
+    def test_prepare_leaves_the_task_out_without_the_opt_in_and_keeps_it_with_it(self, tmp_path):
+        folder = tmp_path / "ds"
+        folder.mkdir()
+        write_task(folder, "dind", compose=DIND)
+        write_task(folder, "good", compose=GOOD)
+        build = BuildOptions(enabled=False)
+
+        refused = prepare_target(
+            str(folder), output_root=tmp_path / "out", build=build, sandbox_provider="docker", allow_privileged=False
+        )
+        allowed = prepare_target(
+            str(folder), output_root=tmp_path / "out", build=build, sandbox_provider="docker", allow_privileged=True
+        )
+
+        assert [task.task_id for task in refused.tasks] == ["good"]
+        assert refused.skipped == {"dind": f"dind: environment/docker-compose.yaml: {NOT_ALLOWED}"}
+        assert [task.task_id for task in allowed.tasks] == ["dind", "good"] and not allowed.skipped
 
 
 class TestRestatedMainBuild:
@@ -545,7 +655,7 @@ class TestPrepareChecksTheFieldsBeforeBuilding:
 
         folder = tmp_path / "ds"
         folder.mkdir()
-        bad = write_task(folder, "privileged", compose=PRIVILEGED, dockerfile=BUILD_DOCKERFILE)
+        bad = write_task(folder, "devices", compose=DEVICES, dockerfile=BUILD_DOCKERFILE)
         fine = write_task(folder, "fine", compose=PULL_POLICIES, dockerfile=BUILD_DOCKERFILE)
         write_task(folder, "good", compose=GOOD)
         tool = FakeTool("docker", fail=str(bad / "environment"))
@@ -562,8 +672,8 @@ class TestPrepareChecksTheFieldsBeforeBuilding:
         assert [task.task_id for task in prepared.tasks] == ["fine", "good"]
         assert len(prepared.rows_path.read_text().splitlines()) == 2
         expected = {
-            "privileged": "privileged: environment/docker-compose.yaml: "
-            "Service 'main': unsupported Compose fields ['privileged']"
+            "devices": "devices: environment/docker-compose.yaml: "
+            "Service 'main': unsupported Compose fields ['devices']"
         }
         assert prepared.skipped == expected
         assert json.loads((tmp_path / "out" / "ds" / "skipped.json").read_text()) == expected
@@ -632,14 +742,249 @@ class TestPrepareChecksTheFieldsBeforeBuilding:
     def test_with_builds_disabled_the_field_is_still_the_reason(self, tmp_path):
         folder = tmp_path / "ds"
         folder.mkdir()
-        write_task(folder, "privileged", compose=PRIVILEGED, dockerfile=BUILD_DOCKERFILE)
+        write_task(folder, "devices", compose=DEVICES, dockerfile=BUILD_DOCKERFILE)
         write_task(folder, "good", compose=GOOD)
         prepared = prepare_target(str(folder), output_root=tmp_path / "out", build=BuildOptions(enabled=False))
         assert [task.task_id for task in prepared.tasks] == ["good"]
         assert prepared.skipped == {
-            "privileged": "privileged: environment/docker-compose.yaml: "
-            "Service 'main': unsupported Compose fields ['privileged']"
+            "devices": "devices: environment/docker-compose.yaml: "
+            "Service 'main': unsupported Compose fields ['devices']"
         }
+
+    @staticmethod
+    def no_builder(monkeypatch) -> list[dict]:
+        """A host without an image builder: constructing prepare_target's builder fails as ``ImageBuilder`` does when
+        no tool is on PATH. Returns the list every attempt is recorded in."""
+        asked: list[dict] = []
+
+        def missing(**kwargs):
+            asked.append(kwargs)
+            raise BuildError("No image builder found: install docker, buildah or podman, or name one with builds.tool")
+
+        monkeypatch.setattr(prepare_builds, "ImageBuilder", missing)
+        return asked
+
+    @pytest.mark.parametrize(
+        ("provider", "allow_privileged", "reason"),
+        [
+            ("opensandbox", False, "service 'main' privileged is not supported by the opensandbox sandbox provider"),
+            ("docker", False, NOT_ALLOWED),
+        ],
+    )
+    def test_a_privileged_task_the_deployment_cannot_start_is_left_out_before_a_builder_is_looked_for(
+        self, tmp_path, monkeypatch, provider, allow_privileged, reason
+    ):
+        """Review (#6335): ``privileged`` is on the allow-list, so the key screen no longer leaves such a task out, and
+        its Dockerfile's build asked for a builder before the permission was read. On a host without one, that stopped
+        the preparation of a pull-only task beside it. The resolved permission is read before the builder is looked
+        for: the task is left out with the reason the loader-time check gives, and the other task prepares."""
+        folder = tmp_path / "ds"
+        folder.mkdir()
+        write_task(folder, "dind", compose=DIND, dockerfile=BUILD_DOCKERFILE)
+        write_task(folder, "good", compose=GOOD)
+        asked = self.no_builder(monkeypatch)
+
+        prepared = prepare_target(
+            str(folder), output_root=tmp_path / "out", sandbox_provider=provider, allow_privileged=allow_privileged
+        )
+
+        expected = {"dind": f"dind: environment/docker-compose.yaml: {reason}"}
+        assert [task.task_id for task in prepared.tasks] == ["good"] and prepared.skipped == expected
+        assert json.loads((tmp_path / "out" / "ds" / "skipped.json").read_text()) == expected
+        assert asked == [] and not (folder / BUILT_IMAGES_FILE).exists()
+
+    def test_a_privileged_task_neither_block_can_start_is_left_out_before_a_builder_is_looked_for(
+        self, tmp_path, monkeypatch
+    ):
+        """Review (#6335): with a GPU block the screen answered only when both blocks refused in the same words, so
+        OpenSandbox beside a Docker GPU block without the opt-in still asked for a builder and stopped the pull-only
+        task. Neither block can start the service, so the task is left out with both reasons."""
+        folder = tmp_path / "ds"
+        folder.mkdir()
+        write_task(folder, "dind", compose=DIND, dockerfile=BUILD_DOCKERFILE)
+        write_task(folder, "good", compose=GOOD)
+        asked = self.no_builder(monkeypatch)
+
+        prepared = prepare_target(
+            str(folder),
+            output_root=tmp_path / "out",
+            sandbox_provider="opensandbox",
+            gpu_sandbox_provider="docker",
+            gpu_allow_privileged=False,
+        )
+
+        expected = {"dind": f"dind: environment/docker-compose.yaml: {NOT_SUPPORTED}; on the GPU block, {NOT_ALLOWED}"}
+        assert [task.task_id for task in prepared.tasks] == ["good"] and prepared.skipped == expected
+        assert asked == [] and not (folder / BUILT_IMAGES_FILE).exists()
+
+    def test_a_privileged_task_the_deployment_can_start_still_asks_for_its_builder(self, tmp_path, monkeypatch):
+        """The screen does not refuse more than the check: with the opt-in on Docker the task's Dockerfile is built,
+        so a host without a builder stops the preparation naming the task, as for any task that needs a build."""
+        folder = tmp_path / "ds"
+        folder.mkdir()
+        write_task(folder, "dind", compose=DIND, dockerfile=BUILD_DOCKERFILE)
+        write_task(folder, "good", compose=GOOD)
+        asked = self.no_builder(monkeypatch)
+
+        with pytest.raises(ValueError, match=r"task\(s\) dind: No image builder found"):
+            prepare_target(str(folder), output_root=tmp_path / "out", sandbox_provider="docker", allow_privileged=True)
+
+        assert len(asked) == 1
+
+    def test_the_privileged_screen_answers_only_what_is_known_before_the_task_loads(self, tmp_path):
+        """What the raw file does not settle stays with the check on the loaded task: no provider named, a value
+        interpolation still resolves, and, with a GPU block, a reason that depends on the block the service runs on
+        (a task that declares GPUs runs on the GPU block, which the screen does not read)."""
+        folder = tmp_path / "ds"
+        folder.mkdir()
+        write_task(folder, "dind", compose=DIND, dockerfile=BUILD_DOCKERFILE)
+        write_task(folder, "off", compose=DIND.replace("true", "false"), dockerfile=BUILD_DOCKERFILE)
+        write_task(
+            folder, "variable", compose=DIND.replace("true", "${PRIVILEGED:-true}"), dockerfile=BUILD_DOCKERFILE
+        )
+        plan = plan_builds(folder)
+        assert sorted(task for entry in plan for task in entry.tasks) == ["dind", "off", "variable"]
+
+        def screened(**kwargs) -> dict[str, str]:
+            return {task: str(error) for task, error in prepare_builds.refused_before_build(plan, **kwargs).items()}
+
+        refused = {"dind": f"dind: environment/docker-compose.yaml: {NOT_ALLOWED}"}
+        assert screened(provider="docker", allow_privileged=False) == refused
+        assert screened() == {} and screened(allow_privileged=False) == {}
+        assert screened(provider="docker", allow_privileged=True) == {}
+        # Both blocks refuse it in the same words, so the block the service runs on does not matter.
+        assert (
+            screened(provider="docker", allow_privileged=False, gpu_provider="docker", gpu_allow_privileged=False)
+            == refused
+        )
+        # Neither block can start it, each for its own reason: refused with both, whichever block it runs on.
+        assert screened(provider="docker", allow_privileged=False, gpu_provider="opensandbox") == {
+            "dind": f"dind: environment/docker-compose.yaml: {NOT_ALLOWED}; on the GPU block, {NOT_SUPPORTED}"
+        }
+        # One block can start it: the routing decides, after the load.
+        assert (
+            screened(provider="docker", allow_privileged=False, gpu_provider="docker", gpu_allow_privileged=True) == {}
+        )
+        assert screened(provider="docker", allow_privileged=True, gpu_provider="opensandbox") == {}
+
+    @staticmethod
+    def overlay(tmp_path, text: str):
+        """A job-level Compose overlay of one file holding ``text``, and that file's path as the reasons name it."""
+        from nemo_gym.data.tasks.harbor.compose_overlay import HarborComposeOverlay
+
+        overlay_file = tmp_path / "overlay.yaml"
+        overlay_file.write_text(text)
+        return HarborComposeOverlay(files=[overlay_file]), overlay_file.resolve()
+
+    def test_an_overlay_file_that_leaves_privileged_alone_does_not_turn_the_screen_off(self, tmp_path, monkeypatch):
+        """Review (#6335): any overlay file used to switch the screen off, one that only adds an ordinary sidecar
+        included, so the privileged task's Dockerfile asked for a builder again and a host without one stopped the
+        pull-only task beside it. The screen reads the services with the overlay files merged on: the task is left
+        out with the reason the loader-time check gives (naming the merged files), and the other task prepares."""
+        folder = tmp_path / "ds"
+        folder.mkdir()
+        write_task(folder, "dind", compose=DIND, dockerfile=BUILD_DOCKERFILE)
+        write_task(folder, "good", compose=GOOD)
+        overlay, overlay_file = self.overlay(tmp_path, "services:\n  cache:\n    image: redis:7-alpine\n")
+        asked = self.no_builder(monkeypatch)
+
+        prepared = prepare_target(
+            str(folder),
+            output_root=tmp_path / "out",
+            sandbox_provider="opensandbox",
+            allow_privileged=False,
+            compose_overlay=overlay,
+        )
+
+        expected = {
+            "dind": f"dind: environment/docker-compose.yaml merged with Compose overlay files [{overlay_file}]: "
+            "service 'main' privileged is not supported by the opensandbox sandbox provider"
+        }
+        assert [task.task_id for task in prepared.tasks] == ["good"] and prepared.skipped == expected
+        assert json.loads((tmp_path / "out" / "ds" / "skipped.json").read_text()) == expected
+        assert asked == [] and not (folder / BUILT_IMAGES_FILE).exists()
+
+    def test_an_overlay_file_that_turns_privileged_off_keeps_the_task_and_builds_it(self, tmp_path, monkeypatch):
+        """An overlay file can turn a service's ``privileged`` off, so the task's raw file alone is not the answer:
+        the merged services have no privileged one, the screen keeps the task and its Dockerfile is built."""
+        folder = tmp_path / "ds"
+        folder.mkdir()
+        dind = write_task(folder, "dind", compose=DIND, dockerfile=BUILD_DOCKERFILE)
+        overlay, _ = self.overlay(tmp_path, "services:\n  main:\n    privileged: false\n")
+        tool = self.docker_tool(monkeypatch)
+
+        prepared = prepare_target(
+            str(folder),
+            output_root=tmp_path / "out",
+            sandbox_provider="opensandbox",
+            allow_privileged=False,
+            compose_overlay=overlay,
+        )
+
+        assert [task.task_id for task in prepared.tasks] == ["dind"] and prepared.skipped == {}
+        assert any("build" in call and str(dind / "environment") in " ".join(call) for call in tool.calls)
+
+    @pytest.mark.parametrize("compose_file", [True, False], ids=["compose-file", "no-compose-file"])
+    def test_an_overlay_file_that_turns_privileged_on_is_screened_before_a_builder_is_looked_for(
+        self, tmp_path, monkeypatch, compose_file
+    ):
+        """The overlay's ``privileged: true`` is every task's, a task without a Compose file included (the overlay
+        extends Harbor's one-service group for it): the task whose Dockerfile needs a build is refused before a
+        builder is looked for, in the words the loader-time check uses for the pull-only task beside it."""
+        folder = tmp_path / "ds"
+        folder.mkdir()
+        built = write_task(folder, "built", compose=GOOD, dockerfile=BUILD_DOCKERFILE)
+        if not compose_file:
+            (built / "environment" / "docker-compose.yaml").unlink()
+        write_task(folder, "good", compose=GOOD)
+        overlay, overlay_file = self.overlay(tmp_path, "services:\n  main:\n    privileged: true\n")
+        asked = self.no_builder(monkeypatch)
+
+        with pytest.raises(ValueError, match="No runnable task left"):
+            prepare_target(
+                str(folder),
+                output_root=tmp_path / "out",
+                sandbox_provider="opensandbox",
+                allow_privileged=False,
+                compose_overlay=overlay,
+            )
+
+        files = f"Compose overlay files [{overlay_file}]"
+        merged = f"environment/docker-compose.yaml merged with {files}"
+        source = merged if compose_file else f"{files} (the task declares no Compose file of its own)"
+        refusal = "service 'main' privileged is not supported by the opensandbox sandbox provider"
+        assert json.loads((tmp_path / "out" / "ds" / "skipped.json").read_text()) == {
+            "built": f"built: {source}: {refusal}",
+            "good": f"good: {merged}: {refusal}",
+        }
+        assert asked == [] and not (folder / BUILT_IMAGES_FILE).exists()
+
+    def test_the_privileged_screen_reads_the_services_with_the_overlay_files_merged_on(self, tmp_path):
+        """The merge is the loader's, on the raw files: the last file's literal value decides, a ``!reset`` removes
+        the key, and what the raw files do not settle (an overlay value interpolation still resolves, an overlay
+        file that does not load) stays with the check on the loaded task, which reports it in its own words."""
+        folder = tmp_path / "ds"
+        folder.mkdir()
+        write_task(folder, "dind", compose=DIND, dockerfile=BUILD_DOCKERFILE)
+        write_task(folder, "plain", compose=GOOD, dockerfile=BUILD_DOCKERFILE)
+        plan = plan_builds(folder)
+        assert sorted(task for entry in plan for task in entry.tasks) == ["dind", "plain"]
+
+        def screened(text: str) -> list[str]:
+            overlay, overlay_file = self.overlay(tmp_path, text)
+            refused = prepare_builds.refused_before_build(
+                plan, provider="docker", allow_privileged=False, overlay=overlay
+            )
+            source = f"environment/docker-compose.yaml merged with Compose overlay files [{overlay_file}]"
+            assert all(str(error) == f"{task}: {source}: {NOT_ALLOWED}" for task, error in refused.items())
+            return sorted(refused)
+
+        assert screened("services:\n  cache:\n    image: redis:7-alpine\n") == ["dind"]
+        assert screened("services:\n  main:\n    privileged: true\n") == ["dind", "plain"]
+        assert screened("services:\n  main:\n    privileged: false\n") == []
+        assert screened("services:\n  main:\n    privileged: !reset null\n") == []
+        assert screened("services:\n  main:\n    privileged: ${PRIVILEGED:-false}\n") == []
+        assert screened("- not\n- a mapping\n") == []
 
 
 class TestPreparedImages:
@@ -684,7 +1029,7 @@ class TestPrepareReportsRefusedFieldsPerTask:
         """M28 gives ``extra_hosts`` (rh-swe-bench) and ``platform`` with ``deploy`` limits (harbor-index) their
         meaning, so those tasks prepare; featurebench's ``count: all`` and a key no provider starts are each a
         skipped task with the field named, as an unloadable task is, not a seed failure of every episode.
-        featurebench and privileged carry a stale built-image record: the record does not put a refused task in
+        featurebench and devices carry a stale built-image record: the record does not put a refused task in
         the rows."""
         folder = tmp_path / "ds"
         folder.mkdir()
@@ -693,7 +1038,7 @@ class TestPrepareReportsRefusedFieldsPerTask:
             folder, write_task(folder, "rh-swe-bench", compose=RH_SWE_BENCH, dockerfile=BUILD_DOCKERFILE)
         )
         write_task(folder, "harbor-index", compose=HARBOR_INDEX, dockerfile=None, docker_image=AGENT_IMAGE)
-        record_built(folder, write_task(folder, "privileged", compose=PRIVILEGED, dockerfile=BUILD_DOCKERFILE))
+        record_built(folder, write_task(folder, "devices", compose=DEVICES, dockerfile=BUILD_DOCKERFILE))
         good = record_built(folder, write_task(folder, "good", compose=PULL_POLICIES, dockerfile=BUILD_DOCKERFILE))
 
         prepared = prepare_target(str(folder), output_root=tmp_path / "out", build=BuildOptions(enabled=False))
@@ -703,13 +1048,13 @@ class TestPrepareReportsRefusedFieldsPerTask:
         assert set(prepared.images) == {"org/api:1", good, swe, AGENT_IMAGE, TASK_SERVER_IMAGE}
         skipped = json.loads((tmp_path / "out" / "ds" / "skipped.json").read_text())
         assert skipped == prepared.skipped
-        assert set(skipped) == {"featurebench", "privileged"}
+        assert set(skipped) == {"featurebench", "devices"}
         assert skipped["featurebench"].startswith(
             "featurebench: environment/docker-compose.yaml: deploy.resources.reservations.devices"
         )
         assert "count: all is not supported" in skipped["featurebench"]
-        assert skipped["privileged"] == (
-            "privileged: environment/docker-compose.yaml: Service 'main': unsupported Compose fields ['privileged']"
+        assert skipped["devices"] == (
+            "devices: environment/docker-compose.yaml: Service 'main': unsupported Compose fields ['devices']"
         )
         rows = prepared.rows_path.read_text().splitlines()
         assert len(rows) == 3 and '"good"' in rows[0]
@@ -722,12 +1067,12 @@ class TestPrepareReportsRefusedFieldsPerTask:
     def test_a_dataset_with_no_task_left_fails_after_writing_the_reasons(self, tmp_path):
         folder = tmp_path / "ds"
         folder.mkdir()
-        write_task(folder, "only", compose=PRIVILEGED)
+        write_task(folder, "only", compose=DEVICES)
         with pytest.raises(ValueError, match="No runnable task left"):
             prepare_target(str(folder), output_root=tmp_path / "out", build=BuildOptions(enabled=False))
         skipped = json.loads((tmp_path / "out" / "ds" / "skipped.json").read_text())
         assert skipped == {
-            "only": "only: environment/docker-compose.yaml: Service 'main': unsupported Compose fields ['privileged']"
+            "only": "only: environment/docker-compose.yaml: Service 'main': unsupported Compose fields ['devices']"
         }
 
     def test_a_refused_field_does_not_hide_a_task_the_selection_left_out(self, tmp_path):
