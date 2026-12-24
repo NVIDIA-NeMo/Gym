@@ -13,8 +13,9 @@ The dataset is in preparation and the example data can be found in `data/example
       - `type` (optional): `unit-tests` (the default) or `assertions`.
       - `inputs`: list of strings representing stdin input for each test case
       - `outputs`: list of strings representing expected stdout output for each test case
-      - With `type: assertions`, `tests` replaces `inputs` and `outputs`: Python statements, usually asserts,
-        run in order after the candidate's code.
+      - With `type: assertions`, `tests` replaces `inputs` and `outputs`: one Python statement each, usually an
+        assert, run in order after the candidate's code. [Assertion tests](#assertion-tests) lists the forms the
+        server accepts.
     - `resource_limits` (optional): the task's own limits. Each applies on its own; one left out keeps the server's.
       - `time_limit_s`: seconds per test case, or for all assertions together; fractions allowed.
         Default: `unit_test_timeout_secs`.
@@ -33,26 +34,96 @@ The stack limit cannot exceed the provider's hard limit. The overall deadline is
 With the server setting `unit_test_timeout_secs: 0`, the per-case timer is disabled and the overall deadline still
 applies. The response then reports `limits.time_limit_s` as null. An explicit task time limit must be positive.
 
-A task's `memory_limit_mb` also caps address space (`RLIMIT_AS`) at the grading process's size before grading
-(harness, NumPy and test inputs) plus `memory_limit_mb`. The harness's per-test stdin copies, about 11 times the
+Each task needs at least one test input and exactly one expected output per input. The server excludes
+an empty or mismatched set of tests with `failure_kind: verifier_error`.
+
+Unit tests separate running from grading. The sandbox receives the candidate and the test inputs, never the
+expected outputs. It runs each test in a new process that holds only that test's input: the candidate is compiled
+there, with its module-level code, and run once. The process returns what the candidate printed or, for
+`fn_name` tasks, its return value as JSON with tags for the types JSON lacks (`plain_values.py`). The server rebuilds
+the value with its own type (a dict with int keys, a tuple, a `Decimal` or `Fraction`, a complex number, a NumPy
+scalar or array with its dtype and shape, a masked array with its mask, a character array) and compares the outputs with the expected ones
+(`lcb_integration/grading.py`) using the harness's own comparisons, so they reach the verdicts they reached in the
+candidate's process: a one-element array equals `[1]`, and comparing a longer one is a runtime error (`-4`). A
+returned object that is not plain data, such as one with its own `__eq__`, cannot compare equal to anything. A
+printed number too large for the decimal tolerance gives `[-4]` with `Error during testing`. A test's own state, such
+as a `Solution` instance, does not carry over to the next test. The sandbox cannot tell a wrong answer from a right
+one, so it runs every test unless one fails to produce an output; an
+output over 32 MiB, or over 256 MiB for all tests, is graded as a wrong answer.
+
+A task's `memory_limit_mb` also caps address space (`RLIMIT_AS`) in each test's process at its size before the
+test (harness, NumPy and that test's input) plus `memory_limit_mb`. The harness's stdin copies, about 11 times the
 input, count against it. `metadata.memory` records the baseline and cap; without Linux's `/proc` the sample is masked.
-A fresh sandbox of this server's own gets the task's `memory_limit_mb` plus 2 GiB; the verifier's group the
-Environment Server lends has the memory its pairing's `verifier_sandbox.resources` sets, so set it above the largest
-task's.
+The Environment Server sets the group's memory from `verifier_sandbox.resources`. Allow enough for the largest
+task plus the runner and test harness.
 
 Confirmed timeouts return `-3`. `metadata.stage` identifies `compilation` (including module initialization),
-`test`, `preparation`, or the overall `grading` deadline. A worker that exits early without a result returns
-`-1` with stage `worker` and its `exit_code`; it is not reported as a timeout.
+`test`, `preparation`, or the overall `grading` deadline. A test's process that exits without a result returns
+`-1` for every test with stage `worker` and its `exit_code`; it is not reported as a timeout.
 
-All assertion statements are compiled before measuring the worker's memory baseline and held in an immutable
-tuple, so fixture compilation does not consume the candidate's memory allowance. Invalid task syntax or a worker
-setup failure makes the runner fail and verification mask the sample with `failure_kind: verifier_error`.
-Candidate syntax errors remain ordinary compilation failures.
+#### Assertion tests
+The server splits each assertion test before running candidate code (`task_data.split_assertion_test`): the sandbox
+gets the candidate's side of each `assert`, and the server keeps the expected value. The sandbox runs the
+candidate's code, then each test in order in one `__main__` module, under one timer and the same memory cap
+(`assertion_harness/check.py`). For each assert it evaluates the candidate's side and returns the value as JSON,
+encoded as for `fn_name` tasks. The server rebuilds the value and judges it (`assertion_harness/grading.py`), so the
+sandbox never returns a verdict. A value that is not plain data, such as an object with its own `__eq__`, fails its
+test; a subclass of a built-in type, such as `Counter` or a named tuple, arrives as its base type (a NumPy matrix as
+an array), and a NumPy value keeps its dtype, so `numpy.bool_(True) is True` stays false. A masked array keeps its
+mask, so a missing value equals nothing, and a character array still ignores trailing whitespace. The
+sandbox runs every test unless one raises or times out, and a candidate that exits before the last test fails with
+`-4`. The result lists `True` up to the first failure and then that failure's code (`-1` compile, `-2` assertion,
+`-3` time, `-4` runtime).
 
-Assertions run in a child process the same way (`assertion_harness/`): the candidate's code, then each statement of
-`tests` in one `__main__` module, under one timer and the same memory cap, stopping at the first failure. Exiting
-before the last statement fails. Tests are compiled with `optimize=0`, so assertions remain active even when
-the sandbox interpreter uses `-O`, `-OO`, or `PYTHONOPTIMIZE`. Results use the harness's codes (`-1` compile, `-2` assertion, `-3` time, `-4` runtime).
+Each test is one statement of one of these forms, with the expected value written in the test as a constant:
+
+| Form | Example | Judged |
+|---|---|---|
+| A comparison with a constant on either side: `==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `not in` | `assert f(1) == [1, 2]` | On the server, with Python's operator |
+| `is` or `is not` with `True`, `False` or `None`, on either side | `assert f() is None` | On the server |
+| `math.isclose`, `isclose`, or a name the tests give it (`import math as m`, `from math import isclose as near`, `m = math`), with constant `rel_tol` or `abs_tol`, as the whole condition | `assert math.isclose(f(10), 4188.79, rel_tol=1e-3)` | On the server; the sandbox only looks up the function the test names |
+| `abs(<candidate> - <constant>)` `<` or `<=` a number | `assert abs(f() - 0.3) < 1e-9` | On the server |
+| `not` before any form above | `assert not math.isclose(f(), 1.0)` | On the server |
+| Truthiness | `assert is_prime(7)`, `assert not is_prime(4)` | On the server, from the returned value |
+| Constants only | `assert True` | On the server; nothing runs in the sandbox |
+| Setup: an assignment to names, a call, or an import | `s = Solution()`, `s.add(1)`, `import math` | Passes unless it raises in the sandbox |
+
+The candidate's side is names, attributes, subscripts and calls, with arguments that are constants or such
+expressions: `Solution().twoSum(nums, 9)`, `f(*args)`, `f()[1:]`. A constant is a literal; a list, tuple, set or
+dict of constants; a number with `+` or `-`; or `set`, `frozenset`, `tuple`, `list`, `sorted` or `float` applied to
+constants, such as `float('inf')`. An assert's message is never evaluated.
+
+The server relies on Python's built-in `abs` for tolerance checks and on the constructors above for constants.
+If a setup statement rebinds one of these names, a comparison that needs that built-in fails validation.
+For example, after `from math import fabs as abs`, the server cannot safely judge `assert abs(f() - 3) < 0.01`.
+A wildcard import from an unknown module can also replace these names. An explicit import such as
+`from builtins import abs` restores the built-in.
+
+Any other test fails validation, for example a comparison of two calls, arithmetic on the candidate's value
+(`assert f() % 10 == 3`), a chained comparison, `and` or `or`, a loop, a function definition, or a test nested too
+deeply for the server to split, such as a chain of hundreds of attributes. So does a test that uses `math.isclose`
+or the `math` module in any other way, since `math.isclose` could then be called in the sandbox with the expected
+value: `assert math.isclose(f(), 1.0) == True`, `near = functools.partial(math.isclose, abs_tol=0.1)` or
+`near = getattr(math, "isclose")`. The module and its functions lead back to it through `math.__dict__` and
+`math.sqrt.__self__`, so a test may use the module only through its public attributes, such as `math.pi`, may only
+call or rename a function from math, such as `math.sqrt`, or `sin` after `from math import sin`, and may import only
+public names from math. A star import from another module, such as `from numpy import *`, may rebind any name the
+tests gave `math.isclose` or the module, and the server cannot tell which, so a test that uses one of them after it
+fails validation until the tests import it again by name. A dataset row with one fails to load, and at verify time
+the sample is masked with `failure_kind: verifier_error` before running candidate code.
+
+Only the assert's own comparison runs on the server. A comparison that the candidate's side makes itself runs in the
+candidate's process, where the candidate's code can replace it: write `assert f(x) == [1, 2]`, not
+`assert numpy.array_equal(f(x), [1, 2])` or `assert f(x).startswith("ab")`. Once the tests bind `isclose` or `math`
+to another module's, as `from numpy import isclose` does, a call through that name is such an ordinary call, with
+that module's tolerances. The server follows only `import` statements and renames, so `math` loaded any other way,
+such as with `importlib.import_module("math")`, is an ordinary module too. For the same reason a truthiness test or a
+setup statement passes whenever the candidate's code returns a truthy value or does not raise.
+
+The tests' code is compiled before the candidate's memory baseline is measured, so test fixtures do not count
+against its memory allowance. A step that does not compile, or a failure to set up the child process, makes the
+runner fail and verification mask the sample with `failure_kind: verifier_error`. Candidate syntax errors remain
+ordinary compilation failures.
 
 ### Running unit tests in a sandbox
 Configure a [sandbox provider](https://docs.nvidia.com/nemo/gym/main/infrastructure/sandbox)
@@ -86,9 +157,12 @@ Where each part runs:
 | Files | Where they run |
 |---|---|
 | `sandbox/sandbox_runner.py` | Only in the sandbox; uploaded with every verification. |
-| `lcb_integration/__init__.py`, `correctness.py`, `testing_util.py` | The grading harness, uploaded next to the runner in each sandbox. |
+| `lcb_integration/__init__.py`, `correctness.py`, `testing_util.py` | The unit-test harness, uploaded next to the runner in each sandbox. |
+| `lcb_integration/grading.py` | Only in the Gym server: compares the outputs the sandbox returns with the expected outputs, using the comparisons in `testing_util.py`. |
 | `assertion_harness/__init__.py`, `check.py` | The assertion harness, uploaded the same way. |
+| `assertion_harness/grading.py` | Only in the Gym server: judges the values the sandbox returns against the expected values that `task_data.py` kept when it split the tests. |
 | `sandbox_limits.py` | Task memory limits for both harnesses, uploaded the same way. |
+| `plain_values.py` | Encodes returned values in the sandbox and decodes them in the Gym server, for both harnesses; uploaded the same way. |
 | `sandbox/Dockerfile` | Builds the sandbox image; not uploaded. |
 | Everything else, including the server entrypoints and `sandbox_execution.py` (which does the upload) | Only in the Gym server. |
 

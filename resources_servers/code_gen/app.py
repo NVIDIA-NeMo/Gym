@@ -28,17 +28,17 @@ from weakref import WeakValueDictionary
 
 from fastapi import Request
 from lcb_integration.extraction_utils import LMStyle, extract_code
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, ValidationError, model_validator
 from sandbox_execution import (
     DEFAULT_WORK_DIR,
     check_assertions_in_sandbox,
     check_correctness_in_sandbox,
     task_deadline_s,
 )
-from task_data import AssertionTests, ResourceLimits
+from task_data import AssertionTests, InvalidAssertionTests, ResourceLimits
 
 from nemo_gym.client import SESSION_ID_KEY
-from nemo_gym.core import PROVIDER_UNAVAILABLE
+from nemo_gym.core import PROVIDER_UNAVAILABLE, VERIFIER_ERROR
 from nemo_gym.metrics import (
     add_avg_sample_std_dev,
     compute_pass_majority_metrics,
@@ -266,7 +266,25 @@ class CompCodingResourcesServer(SimpleResourcesServer):
                 "fn_name": _raw_tests.get("fn_name"),
             }
         if isinstance(_raw_tests, dict) and _raw_tests.get("type") == "assertions":
-            tests = AssertionTests.model_validate(_raw_tests)
+            try:
+                tests = AssertionTests.model_validate(_raw_tests)
+            except ValidationError as e:
+                invalid = [
+                    error["ctx"]["error"]
+                    for error in e.errors()
+                    if isinstance(error.get("ctx", {}).get("error"), InvalidAssertionTests)
+                ]
+                if not invalid:
+                    raise
+                # The task, not the policy, is at fault: exclude the sample rather than score it.
+                return CompCodingVerifyResponse(
+                    **body.model_dump(),
+                    reward=0.0,
+                    mask_sample=True,
+                    failure_kind=VERIFIER_ERROR,
+                    failure_reason=str(invalid[0]),
+                    difficulty=difficulty,
+                )
         else:
             tests = UnitTests.model_validate(_raw_tests)
         raw_limits = body.verifier_metadata.get("resource_limits")
@@ -343,18 +361,17 @@ class CompCodingResourcesServer(SimpleResourcesServer):
         memory_limit_mb: int | None,
         task_limits: ResourceLimits,
     ) -> Callable[..., Awaitable[GradeResult]]:
-        """How to grade ``code`` against ``tests`` under the task's limits; call it with the sandbox to grade in
-        (``sandbox=``) or the provider of a fresh one (``provider=``, ``metadata=``)."""
+        """Prepare a grader for the sandbox lent to this attempt."""
         if isinstance(tests, AssertionTests):
             return functools.partial(
                 check_assertions_in_sandbox,
                 code,
-                tests.tests,
+                tests.checks,
                 time_limit_s=timeout,
                 memory_limit_mb=memory_limit_mb,
                 config=self.config.sandbox_config,
             )
-        # A task's own time limit also bounds compilation; otherwise check_correctness keeps its deadline.
+        # A task's own time limit also bounds compilation; otherwise run_tests keeps its default deadline.
         deadline_s = task_deadline_s(timeout, len(tests.inputs)) if task_limits.time_limit_s is not None else None
         return functools.partial(
             check_correctness_in_sandbox,
