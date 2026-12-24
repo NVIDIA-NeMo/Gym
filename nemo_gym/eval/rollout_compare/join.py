@@ -38,13 +38,13 @@ def _lookup(row: dict[str, Any], dotted: str) -> Any:
     return value
 
 
-def _has_any_key(row: dict[str, Any]) -> bool:
-    return any(_lookup(row, candidate) is not None for candidate in TASK_KEY_CANDIDATES)
+def _has_any_key(row: dict[str, Any], candidates: tuple[str, ...] = TASK_KEY_CANDIDATES) -> bool:
+    return any(_lookup(row, candidate) is not None for candidate in candidates)
 
 
-def _names_a_task(row: dict[str, Any]) -> bool:
+def _names_a_task(row: dict[str, Any], candidates: tuple[str, ...] = TASK_KEY_CANDIDATES) -> bool:
     """Whether a row has a say in key detection: a sidecar failure that names no task at all does not."""
-    return not (row.get(SIDECAR_FLAG) and not _has_any_key(row))
+    return not (row.get(SIDECAR_FLAG) and not _has_any_key(row, candidates))
 
 
 def has_keyed_rows(rows: list[dict[str, Any]]) -> bool:
@@ -53,16 +53,41 @@ def has_keyed_rows(rows: list[dict[str, Any]]) -> bool:
     return any(_names_a_task(row) for row in rows)
 
 
-def detect_task_key(rows: list[dict[str, Any]]) -> str:
-    """The first candidate field every row carries. Sidecar failure rows that name no task at all are left out
-    of the vote; they cannot be joined and are listed as masked under an `unknown (<side>) #<n>` label."""
-    voters = [row for row in rows if _names_a_task(row)]
-    for candidate in TASK_KEY_CANDIDATES:
-        if voters and all(_lookup(row, candidate) is not None for row in voters):
-            return candidate
-    raise CompareInputError(
-        "no task id field found; rows carry none of " + ", ".join(TASK_KEY_CANDIDATES) + " (use --key)"
-    )
+def detect_task_key(rows: list[dict[str, Any]], candidates: tuple[str, ...] = TASK_KEY_CANDIDATES) -> str:
+    """The first of `candidates` every row carries. Sidecar failure rows that name no task at all are left out
+    of the vote; they cannot be joined and are listed as masked under an `unknown (<side>) #<n>` label.
+
+    When no candidate is carried by every voter, the scored rows decide alone: a run resumed after an upgrade can hold
+    older scored rows that name their task in one field and newer failures that name it only in another. A failure
+    without the scored rows' key is then listed as masked under an `unknown (<side>) #<n>` label too."""
+    voters = [row for row in rows if _names_a_task(row, candidates)]
+    scored = [row for row in voters if not row.get(SIDECAR_FLAG)]
+    for group in (voters, scored):
+        for candidate in candidates:
+            if group and all(_lookup(row, candidate) is not None for row in group):
+                return candidate
+    raise CompareInputError("no task id field found; rows carry none of " + ", ".join(candidates) + " (use --key)")
+
+
+def shared_key_besides_ng_task_id(ng_rows: list[dict[str, Any]], other_rows: list[dict[str, Any]]) -> Optional[str]:
+    """The key both sides are joined on when only `ng_rows` are keyed by `_ng_task_id`, or None to keep that key.
+
+    It is the first other candidate both sides carry, so a run recorded before flat rows carried `_ng_task_id`, or one
+    of a dataset that declares no taskset, joins as it did before. Sidecar failures that name their task only in
+    `_ng_task_id` do not vote. None when the sides share no other field, or when that field gives one label to tasks
+    `_ng_task_id` keeps apart, such as one name in two tasksets: `ng_rows` then keep `_ng_task_id`, and an id that
+    recurs across its tasksets is reported as ambiguous instead of combined.
+    """
+    ng_task_id = TASK_KEY_CANDIDATES[0]
+    try:
+        key = detect_task_key(ng_rows + other_rows, TASK_KEY_CANDIDATES[1:])
+    except CompareInputError:
+        return None
+    tasks_by_label: dict[str, set[tuple[Optional[str], str]]] = {}
+    for row in ng_rows:
+        if _lookup(row, ng_task_id) is not None and _lookup(row, key) is not None:
+            tasks_by_label.setdefault(task_id_of(row, key), set()).add(_task_identity(row, ng_task_id))
+    return key if all(len(tasks) == 1 for tasks in tasks_by_label.values()) else None
 
 
 def _task_identity(row: dict[str, Any], key: str) -> tuple[Optional[str], str]:

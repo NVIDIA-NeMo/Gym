@@ -262,7 +262,7 @@ from nemo_gym.client.server_client import ServerClient
 from nemo_gym.client.server_client import (
     setup_server_client as setup_server_client_utils,
 )
-from nemo_gym.data.task_materialization import TASK_ID_FIELDS
+from nemo_gym.data.task_materialization import TASK_ID_FIELDS, flat_row_task_id
 from nemo_gym.data.task_selection import select_task_rows, select_tasks
 from nemo_gym.models.model_call_capture import ModelCallPayloads
 from nemo_gym.models.token_capture.config import TokenCaptureConfig, token_capture_enabled_for_agent
@@ -1258,6 +1258,27 @@ def _stamp_collector_fields(completed: "_CompletedRollout", result: dict[str, An
     taskset = _materialized_taskset(row) or row.get(TASKSET_STAMP_KEY_NAME)
     if taskset is not None:
         result[TASKSET_STAMP_KEY_NAME] = taskset
+        # And its task, in the shape an episode result carries, so a reader joins runs on one key whichever path
+        # ran them. An episode result already names the task its Environment Server answered for.
+        if NG_TASK_ID_KEY not in result:
+            task_id = _record_task_id(row)
+            if task_id is not None:
+                result[NG_TASK_ID_KEY] = {"taskset": taskset, "task_id": task_id}
+
+
+def _record_task_id(row: Mapping[str, Any]) -> str | None:
+    """The task ID a record of ``row`` names: an episode request's ``task_id.task_id``, else ``flat_row_task_id``.
+
+    None when the row yields none, so a malformed row costs its record the field, never the run.
+    """
+    if is_materialized_task_row(row):
+        task_id = row["task_id"].get("task_id")
+        return task_id if isinstance(task_id, str) and task_id else None
+    try:
+        task_id = flat_row_task_id(row)
+    except ValueError:
+        return None
+    return task_id or None
 
 
 @dataclass
