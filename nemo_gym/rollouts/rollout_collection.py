@@ -1326,6 +1326,18 @@ def _collected_outcome(
     return _CollectedOutcome(result, structured_failure, diagnostics, metric_result, verification_response)
 
 
+def _saved_failure_report(completed: "_CompletedRollout") -> FailureReport:
+    """The failure report ``ng_collect_rollouts`` saves for ``completed``, read from the row it would write.
+
+    An episode reply's body and its ``X-NG-Failure-Report`` header can each carry a report; the writer decides how
+    they merge, so a caller that needs the report reads it here rather than repeating that order. The row is built
+    from a copy of the result, which is left as it was.
+    """
+    result = completed.result
+    record = _collected_outcome(completed, copy.deepcopy(result) if isinstance(result, dict) else result).record
+    return FailureReportRow.report(record)
+
+
 _SHARD_IDENTITY_KEYS = (
     ROLLOUT_ID_KEY_NAME,
     TASK_INDEX_KEY_NAME,
@@ -6766,6 +6778,7 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
         max_num_tries: Optional[int] = None,
         connect_grace_s: Optional[float] = None,
         looping_assessor: LoopingAssessor | None = None,
+        include_failure_report: bool = False,
     ) -> _RowResultIterator:
         """Yield ``(row, completed_dict | RolloutFailureRecord)`` in completion order.
 
@@ -6785,6 +6798,12 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
         With a caller-owned ``looping_assessor``, the returned row carries ``is_looping``. This keeps the
         assessment of a saved response available even when the result is a judge failure record.
 
+        ``include_failure_report`` adds to the returned row the failure report ``ng_collect_rollouts`` would save for the
+        rollout, as ``_ng_failure_events`` and ``_ng_failure_id``: an episode reply's own report and the one its
+        ``X-NG-Failure-Report`` header forwarded (or collection's own for a failed dispatch), merged as the writer
+        merges them. The caller reads the failure the reply selected, for a completed result or a
+        ``RolloutFailureRecord`` alike. The result itself is returned unchanged.
+
         On early stopping, await the iterator's ``aclose()`` to cancel and join unfinished
         client tasks, or ``aclose_and_drain()`` to also retrieve settled, unconsumed outcomes.
         Both have the same server/agent cleanup limitations documented by ``run_examples``.
@@ -6796,8 +6815,11 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                 raise ValueError("run_outcomes requires rollout ids; call preprocess_examples first.")
             logical_rollout_id(row)  # Enforce the shared EpisodeId rules before any HTTP dispatch.
 
-        async def keep_assessment(completed: _CompletedRollout) -> None:
-            completed.row["is_looping"] = completed.is_looping
+        async def enrich(completed: _CompletedRollout) -> None:
+            if looping_assessor is not None:
+                completed.row["is_looping"] = completed.is_looping
+            if include_failure_report:
+                FailureReportRow.merged_into(completed.row, _saved_failure_report(completed))
 
         return _RowResultIterator(
             self._run_examples_with_metadata(
@@ -6809,7 +6831,7 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                 _connect_grace_s=connect_grace_s,
                 looping_assessor=looping_assessor,
             ),
-            enrich=keep_assessment if looping_assessor is not None else None,
+            enrich=enrich if looping_assessor is not None or include_failure_report else None,
         )
 
     def run_examples(

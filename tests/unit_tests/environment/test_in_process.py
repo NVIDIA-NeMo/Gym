@@ -15,7 +15,10 @@ from nemo_gym.client.server_client import ServerClient
 from nemo_gym.config.config_types import BaseServerConfig, ConfigError
 from nemo_gym.config.global_config import maybe_get_global_config_dict, scoped_global_config_dict
 from nemo_gym.core.episode_types import EpisodeId
+from nemo_gym.core.failure_kinds import FailureClass
 from nemo_gym.core.failure_records import EpisodeFailure
+from nemo_gym.core.failure_transport import FailureHeader
+from nemo_gym.core.typed_exceptions import NgFailureEvent, failure_report_for
 from nemo_gym.environment.in_process import (
     PlannedBenchmark,
     RolloutOutcome,
@@ -33,6 +36,7 @@ from nemo_gym.rollouts import rollout_collection
 from nemo_gym.rollouts.rollout_collection import RolloutCollectionHelper
 from nemo_gym.rollouts.rollout_outcomes import RolloutFailureRecord
 from nemo_gym.server_runtime.supervisor.server_supervisor import ServerSpinupTimeoutError, ServerStartFailedError
+from tests.unit_tests.rollouts.test_rollout_collection import FakeResponse, install_fake_server_client
 
 
 HEAD = BaseServerConfig(host="127.0.0.1", port=4242)
@@ -181,6 +185,70 @@ class TestOutcomes:
         assert result == outcome
         assert result.raw == raw
 
+    @pytest.mark.parametrize(
+        "raw, attribution, masked",
+        [
+            ({"reward": 0.0, "failure_kind": "model_context_limit"}, FailureClass.MODEL, False),
+            ({"reward": 0.0, "failure_kind": "provider_unavailable"}, FailureClass.EVALUATION, False),
+            ({"reward": 0.0, "mask_sample": True, "failure_kind": "session_lost"}, FailureClass.EVALUATION, True),
+            # The saved stage reaches the classification: an OOM in the agent's turn is the model's.
+            (
+                {"reward": 0.0, "failure_kind": "provider_oom_killed", "_ng_failure_stage": "agent"},
+                FailureClass.MODEL,
+                False,
+            ),
+            # The failure event the row selects supplies the kind and status: a model server's 503 is the evaluation's.
+            (
+                {
+                    "reward": 0.0,
+                    "failure_kind": "model_request_error",
+                    "_ng_failure_id": "e",
+                    "_ng_failure_events": {
+                        "e": {"event_id": "e", "failure_kind": "model_request_error", "http_status": 503}
+                    },
+                },
+                FailureClass.EVALUATION,
+                False,
+            ),
+            # An agent timeout whose window held a sandbox failure is the evaluation's, as `gym eval` recovery reads it.
+            (
+                {
+                    "reward": 0.0,
+                    "failure_kind": "agent_timeout",
+                    "_ng_failure_events": {
+                        "s": {"event_id": "s", "boundary": "harness", "failure_kind": "provider_unavailable"}
+                    },
+                },
+                FailureClass.EVALUATION,
+                False,
+            ),
+            ({"reward": 0.0, "failure_kind": "agent_timeout"}, FailureClass.MODEL, False),
+            # An attribution the environment applied wins over the kind's default, as it does in `gym eval` recovery.
+            (
+                {
+                    "reward": 0.0,
+                    "mask_sample": True,
+                    "failure_kind": "session_lost",
+                    "failure_outcome_action": "fail",
+                    "failure_outcome_attribution": "unknown",
+                },
+                FailureClass.UNKNOWN,
+                True,
+            ),
+        ],
+    )
+    async def test_a_reported_failure_says_whose_it_is(
+        self, monkeypatch: pytest.MonkeyPatch, raw: dict, attribution: FailureClass, masked: bool
+    ) -> None:
+        runner = TaskRunner([_row("a")], registry_server=HEAD)
+        monkeypatch.setattr(RolloutCollectionHelper, "run_outcomes", _FakeResults(raw))
+
+        result = await runner.run_task("a")
+
+        assert result.failure is not None
+        assert result.failure.attribution == attribution
+        assert result.masked is masked
+
 
 def _record(
     *,
@@ -221,21 +289,205 @@ class TestTaskFailure:
         assert TaskFailure(kind=kind, source="environment", delivery="delivered").domain == domain
 
     @pytest.mark.parametrize(
-        "kind, evaluation_side",
+        "kind, stage, http_status, attribution",
         [
-            ("model_request_error", False),
-            ("agent_timeout", False),
-            ("model_transport_error", True),
-            ("agent_run_error", True),
-            ("agent_request_failed", True),
-            ("myenv:bad_input", None),
-            ("not_a_kind", None),
+            # The evaluated system caused these: a caller counts them against it.
+            ("model_context_limit", None, None, FailureClass.MODEL),
+            ("agent_timeout", None, None, FailureClass.MODEL),
+            ("malformed_answer", None, None, FailureClass.MODEL),
+            ("model_request_error", None, 400, FailureClass.MODEL),
+            # The evaluation's infrastructure caused these, though `domain` is `model` for the first two.
+            ("model_transport_error", None, None, FailureClass.EVALUATION),
+            ("model_request_error", None, 503, FailureClass.EVALUATION),
+            ("agent_request_failed", None, None, FailureClass.EVALUATION),
+            ("provider_unavailable", None, None, FailureClass.EVALUATION),
+            # The stage decides an OOM: in the agent's turn the model's work ran out of memory, during seed Gym's did.
+            ("provider_oom_killed", "agent", None, FailureClass.MODEL),
+            ("provider_oom_killed", "seed", None, FailureClass.EVALUATION),
+            ("provider_oom_killed", None, None, FailureClass.UNKNOWN),
+            ("myenv:bad_input", None, None, FailureClass.UNKNOWN),
+            ("not_a_kind", None, None, FailureClass.UNKNOWN),
         ],
     )
-    def test_evaluation_side_tells_a_model_outcome_from_an_evaluation_fault(
-        self, kind: str, evaluation_side: bool | None
+    def test_attribution_says_whose_failure_it_is_from_kind_stage_and_status(
+        self, kind: str, stage: str | None, http_status: int | None, attribution: FailureClass
     ) -> None:
-        assert TaskFailure(kind=kind, source="environment", delivery="delivered").evaluation_side is evaluation_side
+        failure = TaskFailure(
+            kind=kind, source="environment", delivery="delivered", stage=stage, http_status=http_status
+        )
+
+        assert failure.attribution == attribution
+
+    def test_an_attribution_the_reporter_applied_is_kept(self) -> None:
+        failure = TaskFailure(
+            kind="agent_timeout", source="environment", delivery="delivered", attribution=FailureClass.EVALUATION
+        )
+
+        assert failure.attribution == FailureClass.EVALUATION
+
+    def test_an_attribution_given_as_text_becomes_a_failure_class_and_an_unknown_one_is_refused(self) -> None:
+        failure = TaskFailure(kind="agent_timeout", source="environment", delivery="delivered", attribution="model")
+
+        assert type(failure.attribution) is FailureClass
+        with pytest.raises(ValueError):
+            TaskFailure(kind="agent_timeout", source="environment", delivery="delivered", attribution="bogus")
+
+
+class _ReplyWithHeaders(FakeResponse):
+    """A `/run` reply whose headers carry the failure report a native environment server forwards."""
+
+    def __init__(self, payload: dict, headers: dict[str, str]) -> None:
+        super().__init__(200, payload)
+        self.headers = headers
+
+
+def _forwarded_report(*, kind: str, selected: bool, http_status: int | None = None) -> dict[str, str]:
+    report = failure_report_for(
+        NgFailureEvent(boundary="model", failure_kind=kind, failure_reason="observed", http_status=http_status)
+    )
+    return FailureHeader.encode(report if selected else report.model_copy(update={"failure_id": None}))
+
+
+class TestFailureReportsThroughCollection:
+    """The failure report travels in the `/run` reply's headers, beside the result, as native servers send it."""
+
+    @pytest.mark.parametrize(
+        "result, headers, attribution, http_status",
+        [
+            # The reply selects a model server's 503: the evaluation's failure, though the kind alone is the model's.
+            (
+                {"reward": 0.0, "response": {"output": []}, "failure_kind": "model_request_error"},
+                _forwarded_report(kind="model_request_error", selected=True, http_status=503),
+                FailureClass.EVALUATION,
+                503,
+            ),
+            # An agent timeout whose window held a sandbox provider failure is the evaluation's.
+            (
+                {"reward": 0.0, "response": {"output": []}, "failure_kind": "agent_timeout"},
+                _forwarded_report(kind="provider_unavailable", selected=False),
+                FailureClass.EVALUATION,
+                None,
+            ),
+            # Without such evidence the same timeout is the model's.
+            (
+                {"reward": 0.0, "response": {"output": []}, "failure_kind": "agent_timeout"},
+                {},
+                FailureClass.MODEL,
+                None,
+            ),  # The same evidence on an episode that failed: the reply is a 200 whose body names the failure, which
+            # collection turns into a failure record.
+            (
+                {"_ng_failure_class": "environment_server_failed", "_ng_failure_kind": "model_request_error"},
+                _forwarded_report(kind="model_request_error", selected=True, http_status=503),
+                FailureClass.EVALUATION,
+                503,
+            ),
+            (
+                {"_ng_failure_class": "environment_server_failed", "_ng_failure_kind": "agent_timeout"},
+                _forwarded_report(kind="provider_unavailable", selected=False),
+                FailureClass.EVALUATION,
+                None,
+            ),
+            (
+                {"_ng_failure_class": "environment_server_failed", "_ng_failure_kind": "agent_timeout"},
+                {},
+                FailureClass.MODEL,
+                None,
+            ),
+        ],
+    )
+    async def test_the_attribution_reads_the_report_the_reply_forwarded(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        result: dict,
+        headers: dict[str, str],
+        attribution: FailureClass,
+        http_status: int | None,
+    ) -> None:
+        install_fake_server_client(
+            monkeypatch, AsyncMock(return_value=_ReplyWithHeaders(result, headers)), agent_names=("agent",)
+        )
+        runner = TaskRunner([_row("a")], registry_server=HEAD)
+
+        outcome = await runner.run_task("a")
+
+        assert outcome.failure is not None
+        assert outcome.failure.attribution == attribution
+        assert outcome.failure.http_status == http_status
+        # The report is read beside the result; the result the caller gets back is the reply's own.
+        assert "_ng_failure_events" not in outcome.raw
+
+
+class TestEpisodeReplyFailureReports:
+    """An environment server's episode reply carries its failure report in its body, beside the failure it names."""
+
+    @pytest.mark.parametrize(
+        "body_report, attribution, http_status",
+        [
+            # The body selects a model server's 503: the evaluation's failure, though the kind alone is the model's.
+            (
+                failure_report_for(
+                    NgFailureEvent(
+                        boundary="model", failure_kind="model_request_error", failure_reason="503", http_status=503
+                    )
+                ).model_dump(mode="json"),
+                FailureClass.EVALUATION,
+                503,
+            ),
+            (None, FailureClass.MODEL, None),
+        ],
+    )
+    async def test_a_failed_episode_is_classified_from_the_report_in_its_body(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        body_report: dict | None,
+        attribution: FailureClass,
+        http_status: int | None,
+    ) -> None:
+        # The header carries only an observation the reply did not select.
+        observation = _forwarded_report(kind="transport_peer_drop", selected=False)
+
+        async def reply(*_args, **kwargs) -> _ReplyWithHeaders:
+            body = kwargs["json"]
+            failure = {"failure_kind": "model_request_error", "failure_reason": "refused", "stage": "agent"}
+            envelope = {"episode_id": body["episode_id"], "task_id": body["task"]["task_id"], "failure": failure}
+            if body_report is not None:
+                envelope["failure_report"] = body_report
+            return _ReplyWithHeaders(envelope, observation)
+
+        client = install_fake_server_client(monkeypatch, AsyncMock(side_effect=reply))
+        client.global_config_dict = OmegaConf.create(
+            {
+                "resources": {"resources_servers": {"impl": {"allowed_agents": ["impl"]}}},
+                "agent": {
+                    "responses_api_agents": {
+                        "impl": {"resources_server": {"type": "resources_servers", "name": "resources"}}
+                    }
+                },
+                "environment": {
+                    "environment_servers": {
+                        "single_agent": {
+                            "agent_server": {"type": "responses_api_agents", "name": "agent"},
+                            "resources_server": {"type": "resources_servers", "name": "resources"},
+                        }
+                    }
+                },
+                "environment_server_routes": {"bench": "environment"},
+            }
+        )
+        task = {
+            "task_id": {"taskset": "bench", "task_id": "a"},
+            "task_input": {"responses_create_params": {"input": []}, "task_data": {}},
+        }
+        runner = TaskRunner([task], registry_server=HEAD)
+
+        outcome = await runner.run_task("a")
+
+        assert outcome.reward is None
+        assert outcome.failure is not None
+        assert outcome.failure.kind == "model_request_error"
+        assert outcome.failure.attribution == attribution
+        assert outcome.failure.http_status == http_status
 
 
 class TestFailedRuns:
@@ -283,6 +535,35 @@ class TestFailedRuns:
         assert (failure.kind, failure.source, failure.delivery) == (kind, source, delivery)
         assert failure.http_status is None
         assert failure.exception_type is None
+
+    @pytest.mark.parametrize(
+        "record, attribution",
+        [
+            # The `/run` call itself failed (here, the agent never answered): Gym's fault, so retry it.
+            (
+                _record(delivery="possibly_delivered", http_status=None, exception_type="ServerDisconnectedError"),
+                FailureClass.EVALUATION,
+            ),
+            # The environment named the model's own cause in the agent's turn: count it against the model.
+            (
+                _record(source="environment", kind="model_context_limit", stage="agent", http_status=None),
+                FailureClass.MODEL,
+            ),
+            # A model server's 5xx is the evaluation's failure, though the kind alone is the model's.
+            (_record(source="environment", kind="model_request_error", http_status=502), FailureClass.EVALUATION),
+        ],
+    )
+    async def test_a_failed_run_says_whose_failure_it_is(
+        self, monkeypatch: pytest.MonkeyPatch, record: RolloutFailureRecord, attribution: FailureClass
+    ) -> None:
+        runner = TaskRunner([_row("a")], registry_server=HEAD)
+        monkeypatch.setattr(RolloutCollectionHelper, "run_outcomes", _FakeResults(record))
+
+        result = await runner.run_task("a")
+
+        assert result.reward is None
+        assert result.failure is not None
+        assert result.failure.attribution == attribution
 
 
 class TestRolloutMetrics:
@@ -548,7 +829,12 @@ class TestTaskRunner:
 
         await runner.run_task("a")
 
-        assert runs.bounds == {"max_num_tries": 2, "connect_grace_s": 60.0, "looping_assessor": None}
+        assert runs.bounds == {
+            "max_num_tries": 2,
+            "connect_grace_s": 60.0,
+            "looping_assessor": None,
+            "include_failure_report": True,
+        }
 
     async def test_calls_without_a_rollout_id_get_different_ones(self, monkeypatch: pytest.MonkeyPatch) -> None:
         runner = TaskRunner([_row("a"), _row("b")], registry_server=HEAD)
