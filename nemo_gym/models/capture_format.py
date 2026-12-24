@@ -260,8 +260,10 @@ class CaptureReader:
 
     With ``payloads`` the reader returns full exchanges. It keeps each delta line's rebuilt request so later lines
     can extend it, shares the prefix items of a full-format line with the earlier call it continues, and reads each
-    blob once. Without ``payloads`` it returns metadata views: the request keeps only its small fields (no history,
-    tools or instructions) and ``request_raw`` is dropped, so nothing grows with the conversation.
+    blob once. The items are shared, but each kept request holds its own list of them, so those lists grow with the
+    square of a rollout's calls (about 80,000 references, under 1 MB, for 400 calls), on top of the unique content.
+    Without ``payloads`` it returns metadata views: the request keeps only its small fields (no history, tools or
+    instructions), ``request_raw`` is dropped and no request blob is read, so nothing grows with the conversation.
     """
 
     def __init__(self, blob_dir: Path, *, payloads: bool = True) -> None:
@@ -286,7 +288,7 @@ class CaptureReader:
             raise CaptureDecodeError("a delta line needs a request with a history field")
         if not isinstance(inherited, list) or not all(isinstance(name, str) for name in inherited):
             raise CaptureDecodeError("inherited_keys must be a list of field names")
-        skipped = {key, *inherited} if not self._payloads else set()
+        dropped = {key, *inherited}
         blobs = spec.get("blobs") or []
         if not isinstance(blobs, list):
             raise CaptureDecodeError("blobs must be a list of blob references")
@@ -296,11 +298,15 @@ class CaptureReader:
             path, digest = entry
             if not all(isinstance(step, str) or type(step) is int for step in path):
                 raise CaptureDecodeError(f"blob path {path!r} has a step that is neither a key nor an index")
-            if path[:1] == ["request"] and len(path) > 1 and path[1] in skipped:
+            if not self._payloads and path[:1] == ["request"]:
+                # A metadata view drops every request field that holds a blob, so it reads none of them: a missing
+                # blob in such a field (a tool schema's image) leaves the rest of the line readable.
+                if len(path) > 1:
+                    dropped.add(path[1])
                 continue
             _set_path(line, path, self._blob(digest))
         if not self._payloads:
-            return _metadata_view(line, drop={key, *inherited})
+            return _metadata_view(line, drop=dropped)
         if base_id is not None:
             base = self._requests.get(base_id) if isinstance(base_id, str) else None
             if base is None:
