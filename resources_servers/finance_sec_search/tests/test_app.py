@@ -2328,3 +2328,18 @@ class TestRubricReward:
             "coverage/measured_tasks": 0,
             "coverage/fully_masked_tasks": 1,
         }
+
+
+@pytest.mark.parametrize("domains", [[], ["excluded.example", "another.example"]])
+async def test_tavily_exclusions_reach_request(server_config, domains):
+    server_config.tavily_api_key = "dummy-tavily"
+    server_config.tavily_exclude_domains = domains
+    server = FinanceAgentResourcesServer(config=server_config, server_client=MagicMock(spec=ServerClient))
+    with patch("tavily.client.requests.post") as post:
+        post.return_value.status_code = 200
+        post.return_value.json.return_value = {"results": [{"url": "https://ok.example"}]}
+        result = await server.web_search(_mock_request(), WebSearchRequest(search_query="earnings"))
+    payload = post.call_args.kwargs["json"]
+    assert payload.get("exclude_domains") == (domains or None)
+    assert payload["search_depth"] == "fast"
+    assert json.loads(result.results) == [{"url": "https://ok.example"}]
