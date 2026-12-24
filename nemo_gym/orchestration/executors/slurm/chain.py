@@ -310,13 +310,15 @@ def _plan_walltime(
         return plan
     if max_s is None or requested_s <= max_s:
         return plan
+    # The limit is the QoS MaxWall when that is shorter than the partition's MaxTime.
+    bound = f"QoS {limit['qos']} MaxWall" if limit.get("qos") else f"partition {partition} MaxTime"
     bench = config.driver.benchmarks[benchmark]
     recorded = config.compute[cluster].walltime
     if bench.resume_config is None:
         plan["segment"], plan["refused"] = (
             None,
             (
-                f"--max-walltime {max_walltime} exceeds partition {partition} MaxTime {max_time}, and the run does not "
+                f"--max-walltime {max_walltime} exceeds {bound} {max_time}, and the run does not "
                 "continue in segments (no resumable config), so no job can take it"
             ),
         )
@@ -324,14 +326,14 @@ def _plan_walltime(
         plan["segment"], plan["refused"] = (
             None,
             (
-                f"partition {partition} MaxTime {max_time} is below the run's segment walltime {recorded}, so not even one "
+                f"{bound} {max_time} is below the run's segment walltime {recorded}, so not even one "
                 f"segment of the --max-walltime {max_walltime} raise fits"
             ),
         )
     else:
         plan["segment"] = _slurm_duration(max_s)
         plan["note"] = (
-            f"--max-walltime {max_walltime} exceeds partition {partition} MaxTime {max_time}: each segment requests "
+            f"--max-walltime {max_walltime} exceeds {bound} {max_time}: each segment requests "
             f"{plan['segment']} and the chain continues under the {max_walltime} cap"
         )
     return plan
