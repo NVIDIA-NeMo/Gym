@@ -22,7 +22,12 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from nemo_gym.web import WebTask
-from resources_servers.webarena_browser.shared_state import STATE_EPOCHS, STATE_INTENTS, validate_state_identity
+from resources_servers.webarena_browser.shared_state import (
+    STATE_EPOCHS,
+    STATE_INTENTS,
+    STATE_SITES,
+    validate_state_identity,
+)
 
 
 POPULATION_INTENT_SHA256 = (
@@ -187,8 +192,8 @@ def _check_results(
             receipt = (verifier.get("metadata") or {}).get("shared_state") or {}
             if (receipt.get("run_id"), receipt.get("epoch"), receipt.get("task_id")) != (run_id, epoch, task_id):
                 raise RuntimeError("protected rollout is missing its verified initial-state receipt")
-            site = "classifieds" if task_id in {"678", "751"} else "shopping"
-            if state_root is None or receipt.get("site") != site:
+            site = STATE_SITES.get(task_id)
+            if state_root is None or site is None or receipt.get("site") != site:
                 raise RuntimeError("protected rollout receipt has no matching state evidence")
             evidence_dir = state_root / run_id
             recorded = json.loads((evidence_dir / f"epoch-{epoch}-task-{task_id}.json").read_text())

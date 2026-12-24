@@ -41,7 +41,7 @@ def collection_boundary(monkeypatch, tmp_path):
                 "benchmark": "visualwebarena",
                 "task_id": i,
                 "intent": intent,
-                "sites": ["classifieds" if i in {"678", "751"} else "shopping"],
+                "sites": [state.STATE_SITES.get(i, "shopping")],
             }
         }
         for i, intent in {"0": "Read a page", "1": "Write a page", "2": "Read another page", **INTENTS}.items()
@@ -105,12 +105,12 @@ def test_normal_waves_and_six_reset_epochs_reconcile_every_task(collection_bound
         ["336"],
         ["335"],
         ["340"],
-        ["92"],
+        ["92", "602"],
     ]
     assert control.resets == 7
     output = runner._read_jsonl(path)
     assert {r["task_id"] for r in output} == set(rows) and len(output) == len(rows)
-    assert len(list(arguments["state_root"].glob("*/epoch-*-task-*.json"))) == 8
+    assert len(list(arguments["state_root"].glob("*/epoch-*-task-*.json"))) == 9
     assert json.loads((arguments["output_dir"] / "summary.json").read_text())["complete"]
 
 
