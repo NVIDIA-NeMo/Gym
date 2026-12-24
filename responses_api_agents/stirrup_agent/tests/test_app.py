@@ -121,6 +121,7 @@ async def _run_episode(
     execute_error=None,
     artifacts=None,
     tool_access=_TOOL_ACCESS,
+    completion_record_path=None,
 ):
     """Run one episode against a state whose sandbox runner returns ``report`` (or raises); return response, payload, state."""
     sent = []
@@ -144,6 +145,7 @@ async def _run_episode(
         ),
         tool_access=tool_access,
         resources_cookies={},
+        completion_record_path=completion_record_path,
         execute=execute,
     )
     with patch.object(StirrupAgentWrapper, "resolve_model_base_url", return_value="http://policy.invalid/v1"):
@@ -266,6 +268,27 @@ class TestApp:
             await _run_episode(config, body, tool_access=None)
 
         assert refused.value.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_finish_tools_recorded_in_the_sandbox_need_no_tool_access(self) -> None:
+        body = NeMoGymResponseCreateParamsNonStreaming(input="ignored", model="policy", tools=_TOOLS)
+        config = _make_config(
+            web_tools={"base_url": "http://search.test"},
+            finish_tool_names=["finish", "abandon_task_finish"],
+            gdpval_completion_record=True,
+        )
+
+        _, payload, _ = await _run_episode(config, body, tool_access=None, completion_record_path="/tmp/record.json")
+
+        assert payload["tool_access"] is None
+        assert payload["completion_record_path"] == "/tmp/record.json"
+        assert {tool["name"] for tool in payload["tools"]} == {tool["name"] for tool in _TOOLS}
+
+    @pytest.mark.parametrize("finish_tool_names", [None, ["finish"]])
+    def test_gdpval_completion_record_needs_both_finish_tools(self, finish_tool_names) -> None:
+        # Stirrup's own finish, or a missing abandon_task_finish, would end the run without a completion record.
+        with pytest.raises(ValidationError, match="finish_tool_names to include finish and abandon_task_finish"):
+            _make_config(gdpval_completion_record=True, finish_tool_names=finish_tool_names)
 
     @pytest.mark.parametrize("code_exec", [None, False, True])
     @pytest.mark.asyncio
@@ -576,6 +599,7 @@ class TestApp:
             ),
             tool_access=None,
             resources_cookies={},
+            completion_record_path=None,
             execute=execute,
         )
         body = NeMoGymResponseCreateParamsNonStreaming(input="x", model="policy")

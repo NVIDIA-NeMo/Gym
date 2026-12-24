@@ -13,7 +13,8 @@ Stirrup runs only in agent sessions, seeded by an environment server with these 
   version, built on the agent's host, to a directory outside the working directory, and stages `sandbox_runner.py`
   with the modules it imports. The sandbox needs no network access or Python of its own.
 - At most one `direct_http` tool access: the resources server's routes and the session cookies. A request with `tools`
-  needs it, unless its only tools are the web tools the runner answers itself (see [Web tools](#web-tools)).
+  needs it, unless its only tools are ones the runner answers itself: the web tools (see [Web tools](#web-tools)) and,
+  with `gdpval_completion_record`, GDPVal's finish tools (see [GDPVal completion record](#gdpval-completion-record)).
 
 The sandbox must be x86_64 or aarch64 Linux with glibc 2.28 or newer, `bash`, and `tar` with gzip. musl images, such as
 Alpine, and older glibc are not supported: `imageio-ffmpeg` publishes no musllinux wheel, and the Pillow version in
@@ -71,6 +72,7 @@ it writes anything (during the seed, before the activation or while the runner s
 | `session_close_timeout_seconds` | `30` | Bound on each cleanup phase at close. |
 | `model_sidecar` | `null` | Serve the policy model from a sidecar of the task sandbox; see [Model server sidecar](#model-server-sidecar). |
 | `web_tools` | `null` | Answer the request's web search and page fetch tools in the runner over Exa's API shapes; see [Web tools](#web-tools). |
+| `gdpval_completion_record` | `false` | Answer GDPVal's `finish` and `abandon_task_finish` in the runner by writing GDPVal's completion record in the sandbox; see [GDPVal completion record](#gdpval-completion-record). |
 | `completion_token_buffer` | `1000` | Safety margin (in tokens) reserved when sizing `max_completion_tokens` per call. |
 | `image_token_estimate` | `1536` | Prompt tokens counted per image when sizing `max_completion_tokens`; the base64 bytes are not counted. |
 
@@ -110,6 +112,31 @@ web_tools:
 These rules are a guard in the runner, not the enforcement point. With `code_exec` the model's shell can call
 `base_url` itself and bypass them, so an evaluation that must keep pages out enforces the exclusions at the endpoint,
 outside the sandbox.
+
+### GDPVal completion record
+
+For a sandbox with no route to the GDPVal resources server, `gdpval_completion_record: true` makes the runner answer
+`finish` and `abandon_task_finish` itself: it checks the call as the routes do and writes GDPVal's completion record in
+the sandbox, which the resources server reads at `/verify`. It takes both settings together, and `finish_tool_names` must
+include both tools, so the run ends on a recorded call:
+
+```yaml
+gdpval_resources_server:
+  resources_servers:
+    gdpval:
+      sandbox_config:
+        completion_record: true
+gdpval_stirrup_agent:
+  responses_api_agents:
+    stirrup_agent:
+      gdpval_completion_record: true
+      finish_tool_names: [finish, abandon_task_finish]
+```
+
+The sandbox must be one GDPVal lends: the agent refuses to start one itself, since GDPVal would never read its record.
+A call that names missing files, or whose record would be larger than 256 KiB, reaches the model as a failed call it can
+fix. The model's shell can also write the record, so GDPVal scores a record that is missing, malformed, too large or
+names files that are not there as no submission.
 
 ## Viewing images
 
