@@ -1,0 +1,6 @@
+memory_preference_update_resources_server:
+  resources_servers:
+    memory_preference_update:
+      entrypoint: app.py
+      domain: agent
+      verified: false
