@@ -1858,6 +1858,11 @@ class HarborEnvironmentServer(
             raise HTTPException(
                 422, f"Task {task.task_id!r} declares no image; sandbox-less tasks are not supported yet"
             )
+        if task.helm is not None and self._task_provider_name(task) != "k3s_box":
+            # Only k3s_box starts a Helm chart (and refuses any other task itself).
+            raise HTTPException(
+                422, f"Task {task.task_id!r} is a Helm chart task; run it on the k3s_box sandbox provider"
+            )
         # The row's shape against the task's: a multi-step task's row names its steps as turns, in order, and a
         # single-turn task's row has none. Checked here, before anything is provisioned, in both directions: a row
         # with the digest but no `turns` (hand-built, or materialized before the steps were) would otherwise take the

@@ -31,7 +31,12 @@ from nemo_gym.data.tasks.harbor.dockerfile import (
     resolve_dockerfile,
 )
 from nemo_gym.data.tasks.harbor.errors import HarborTaskError
-from nemo_gym.data.tasks.harbor.models import HARBOR_STEP_VERIFIER_TIMEOUT_SEC, HarborTaskConfig, HarborTaskStep
+from nemo_gym.data.tasks.harbor.models import (
+    HARBOR_STEP_VERIFIER_TIMEOUT_SEC,
+    HarborHelm,
+    HarborTaskConfig,
+    HarborTaskStep,
+)
 from nemo_gym.data.tasks.harbor.python_verifier import VERIFIER_FILE, python_verifier_for
 from nemo_gym.data.tasks.harbor.records import (
     BUILT_IMAGES_FILE,
@@ -274,11 +279,14 @@ class HarborTask:
     python_verifier: Path | None = None
     # Harbor's seed trajectory, relative to the task folder, when the task ships one (see the class docstring).
     seed_trajectory: Path | None = None
+    # The task's Helm chart settings when its environment is a chart (``environment/<chart_path>/Chart.yaml``), which
+    # only the ``k3s_box`` sandbox provider runs; ``None`` otherwise.
+    helm: HarborHelm | None = None
 
     @property
     def needs_sandbox(self) -> bool:
-        """A task runs in a sandbox exactly when it declares an image or a Dockerfile."""
-        return self.image is not None or (self.path / DOCKERFILE).is_file()
+        """A task runs in a sandbox exactly when it declares an image, a Dockerfile or a Helm chart."""
+        return self.helm is not None or self.image is not None or (self.path / DOCKERFILE).is_file()
 
     @property
     def needs_compose(self) -> bool:
@@ -540,6 +548,32 @@ def load_task(path: Path, *, root: Path | None = None, image_configs: Mapping[st
     for name, environment in environments:
         if environment is not None and environment.os != "linux":
             raise HarborTaskError(f"{path}: {name} Windows tasks are not supported yet")
+
+    helm = None
+    environment_dir = path / "environment"
+    chart_path = config.environment.kwargs.get("chart_path", "chart")
+    if isinstance(chart_path, str) and (environment_dir / chart_path / "Chart.yaml").is_file():
+        try:
+            helm = HarborHelm.model_validate(config.environment.kwargs)
+        except ValueError as exc:
+            raise HarborTaskError(f"{path / TASK_FILE}: [environment.kwargs]: {exc}") from exc
+        if config.environment.docker_image or (path / DOCKERFILE).is_file() or has_compose_file(path):
+            raise HarborTaskError(f"{path}: a Helm chart task cannot also declare an image, a Dockerfile or Compose")
+        if helm.load_images:
+            raise HarborTaskError(f"{path}: [environment.kwargs] load_images is not supported yet")
+        if config.steps or not config.is_shared_verifier:
+            # The chart's cluster lives in one sandbox, so there is no second sandbox to verify in.
+            raise HarborTaskError(f"{path}: a Helm chart task needs one step and the shared verifier")
+        for name in helm.values_files:
+            values_file = (environment_dir / name).resolve()
+            if not values_file.is_relative_to(environment_dir) or not values_file.is_file():
+                raise HarborTaskError(f"{path}: values file {name!r} is not a file under environment/")
+        if not (environment_dir / chart_path).resolve().is_relative_to(environment_dir):
+            raise HarborTaskError(f"{path}: chart_path {chart_path!r} is not under environment/")
+    elif config.environment.kwargs:
+        logger.warning(
+            "%s: ignoring [environment.kwargs] (no Helm chart at environment/%s)", path / TASK_FILE, chart_path
+        )
 
     instruction_path = path / INSTRUCTION_FILE
     turns = _load_turns(path, config)
@@ -822,6 +856,7 @@ def load_task(path: Path, *, root: Path | None = None, image_configs: Mapping[st
         task_data=task_data,
         python_verifier=python_verifier,
         seed_trajectory=seed_trajectory,
+        helm=helm,
     )
 
 
