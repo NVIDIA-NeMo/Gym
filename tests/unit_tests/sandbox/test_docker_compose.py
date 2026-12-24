@@ -2285,6 +2285,36 @@ class RecordingProvider(Provider):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("main_ttl, helper_ttl", [(None, 10800), (300, 10800), (46080.5, 49680.5)])
+async def test_volume_helper_covers_the_whole_group_until_cleanup(main_ttl: float | None, helper_ttl: float) -> None:
+    """Even a service on another provider without a volume can keep the group alive beyond startup."""
+    from nemo_gym.sandbox.providers.base import SandboxSpec
+
+    main, storage = RecordingProvider("main", 1), RecordingProvider("storage", 2)
+    document = {
+        "services": {
+            "main": {"image": "agent"},
+            "db": {"image": "db", "volumes": [{"type": "volume", "source": "data", "target": "/data"}]},
+        },
+        "volumes": {"data": {}},
+    }
+    async with make_compose(
+        main,
+        document,
+        default_command=["sleep", "1"],
+        timeout_s=7200,
+        poll_interval_s=0.01,
+        service_providers={"db": storage},
+        service_specs={"main": SandboxSpec(ttl_s=main_ttl)},
+    ) as group:
+        helper, seed, db = storage.created
+        assert helper.image == "alpine:3.22" and helper.ttl_s == helper_ttl
+        assert main.created[0].ttl_s == main_ttl
+        assert seed.ttl_s == db.ttl_s == 10800
+    assert ("1", f"rm -rf /tmp/compose-volumes/{group.project}", "root") in storage.execs
+
+
+@pytest.mark.asyncio
 async def test_forwarding_and_volumes_of_a_service_on_its_own_provider_go_through_that_provider():
     """A sidecar on its own provider (a GPU block): its relay runs where its sandbox is, and its named volume is
     initialized, seeded and mounted on that provider's shared storage, never the collection provider's."""
