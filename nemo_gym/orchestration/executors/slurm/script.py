@@ -376,20 +376,26 @@ def _build_vllm_command(service: VllmServiceConfig) -> str:
     return cmd + _kv_transfer_flag(service)
 
 
+# Resources each node offers the Ray cluster. Slurm sets SLURM_GPUS_PER_TASK / SLURM_GPUS_ON_NODE only when the job
+# requests GPUs as gres; on a cluster without GPU gres neither is set, and `ray start --num-gpus=` with an empty
+# value is rejected. The flag is then left out, and Ray counts the node's visible GPUs itself.
+_RAY_RESOURCE_FLAGS = (
+    "--num-cpus=${SLURM_CPUS_PER_TASK:-$SLURM_CPUS_ON_NODE}"
+    ' $(_gym_gpus=${SLURM_GPUS_PER_TASK:-$SLURM_GPUS_ON_NODE}; echo "${_gym_gpus:+--num-gpus=$_gym_gpus}")'
+)
+
+
 def _build_vllm_single_instance_multi_node_command(service: VllmServiceConfig, total_nodes: int) -> str:
     # A single instance's tensor/pipeline-parallel footprint spans nodes. Uses vLLM's own Ray
     # *core* executor (--distributed-executor-backend ray) - not the ray.serve library, no Serve
     # deployment/ingress/HTTP proxy is involved.
     inner_cmd = _build_vllm_command(service) + " --distributed-executor-backend ray"
-    resource_flags = (
-        "--num-cpus=${SLURM_CPUS_PER_TASK:-$SLURM_CPUS_ON_NODE} --num-gpus=${SLURM_GPUS_PER_TASK:-$SLURM_GPUS_ON_NODE}"
-    )
     # Model-serving images (e.g. vllm/vllm-openai) don't necessarily bundle the ray CLI - vLLM only
     # needs ray as a runtime dependency when the ray executor backend is actually selected - so
     # render_vllm_ray_symmetric_run installs it on the fly if it's missing. vLLM's Ray executor
     # blocks on placement-group scheduling until every node's GPUs join, so the fallback path there
     # needs no separate cluster-ready wait.
-    return render_vllm_ray_symmetric_run(inner_cmd, total_nodes, resource_flags)
+    return render_vllm_ray_symmetric_run(inner_cmd, total_nodes, _RAY_RESOURCE_FLAGS)
 
 
 # vLLM refuses `--api-server-count` in headless mode ("no API servers are started in headless
@@ -497,13 +503,10 @@ def _build_vllm_ray_serve_command(
     if total_nodes <= 1:
         # No multi-node Ray cluster to join - the gateway starts its own local Ray instance.
         return f'bash -lc "{_escape_for_double_quoted_bash(fetch_and_run)}"'
-    resource_flags = (
-        "--num-cpus=${SLURM_CPUS_PER_TASK:-$SLURM_CPUS_ON_NODE} --num-gpus=${SLURM_GPUS_PER_TASK:-$SLURM_GPUS_ON_NODE}"
-    )
     # Double-quote escaping keeps the whole &&-chain as one opaque token for ray symmetric-run's
     # entrypoint, immune to the outer bash -lc live-parsing its own && operators.
     return render_vllm_ray_symmetric_run(
-        f'bash -c "{_escape_for_double_quoted_bash(fetch_and_run)}"', total_nodes, resource_flags
+        f'bash -c "{_escape_for_double_quoted_bash(fetch_and_run)}"', total_nodes, _RAY_RESOURCE_FLAGS
     )
 
 
