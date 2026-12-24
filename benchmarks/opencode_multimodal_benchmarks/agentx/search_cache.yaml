@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Add AFTER the Agent-X evaluation or training preset. Retain the benchmark's filter.
+config_paths:
+- resources_servers/opencode_search/configs/web_tools_cache.yaml
+web_tools_cache_sandbox_image: ${visual_agent.responses_api_agents.opencode_agent.sandbox_config.image}
+web_cache:
+  resources_servers:
+    opencode_search:
+      exa_cache_root: ${oc.env:AGENTX_EXA_CACHE_ROOT}
+visual_agent:
+  responses_api_agents:
+    opencode_agent:
+      plugins:
+      - /opt/nemo-gym/web-filter.mjs
+      - /opt/nemo-gym/opencode-web-cache.mjs
+      sandbox_config:
+        env:
+          EXA_API_KEY: ${opencode_web_cache_env.EXA_API_KEY}
+          OPENCODE_ENABLE_EXA: ${opencode_web_cache_env.OPENCODE_ENABLE_EXA}
+          NEMO_GYM_EXA_BASE_URL: ${opencode_web_cache_env.NEMO_GYM_EXA_BASE_URL}
+          NEMO_GYM_CONTAMINATION_GUARD: "0"
+          NEMO_GYM_BASH_GUARD: "0"
+          OPENCODE_WEBSEARCH_EXCLUDE_DOMAINS: ""
+          OPENCODE_WEBSEARCH_TYPE: ""
+        files:
+          /opt/nemo-gym/opencode-web-cache.mjs: ${opencode_web_cache_plugin}
