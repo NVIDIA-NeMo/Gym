@@ -281,13 +281,68 @@ def git_state(output: str, base_commit: Optional[str]) -> Dict[str, Any]:
     }
 
 
-def chat_content(content: Any) -> str:
-    """Message content as the plain string chat completions takes. Content-part
-    lists are joined with newlines, as the reference bridge normalised them."""
-    if isinstance(content, list):
-        parts = [part.get("text") or "" if isinstance(part, dict) else str(part) for part in content]
-        return "\n".join(part for part in parts if part)
-    return content or ""
+def chat_content(content: Any, *, remove_images: bool = False) -> str | List[Dict[str, Any]]:
+    """Message content as chat completions takes it.
+
+    Text-only content becomes one plain string: content-part lists are joined
+    with newlines, as the reference bridge normalised them. Content that carries
+    images (Responses `input_image` parts, as a multimodal row's task statement
+    does) becomes a chat part list, the text parts joined the same way and each
+    image an `image_url` part in the order the row gave them. `remove_images`
+    drops the images and returns the text alone (the image-removed screen).
+    """
+    if not isinstance(content, list):
+        return content or ""
+    texts: List[str] = []
+    images: List[Dict[str, Any]] = []
+    for part in content:
+        if not isinstance(part, dict):
+            texts.append(str(part))
+        elif part.get("type") == "input_image":
+            url = part.get("image_url")
+            if isinstance(url, str) and url:
+                image: Dict[str, Any] = {"url": url}
+                if part.get("detail"):
+                    image["detail"] = part["detail"]
+                images.append({"type": "image_url", "image_url": image})
+        else:
+            texts.append(part.get("text") or "")
+    text = "\n".join(part for part in texts if part)
+    if remove_images or not images:
+        return text
+    return [{"type": "text", "text": text}, *images] if text else images
+
+
+def without_images(content: Any) -> Any:
+    """Responses message content with its `input_image` parts removed (the image-removed screen)."""
+    if not isinstance(content, list):
+        return content
+    return [part for part in content if not (isinstance(part, dict) and part.get("type") == "input_image")]
+
+
+def portable_tool_calls(tool_calls: object) -> object:
+    """The chat tool calls with only the fields every chat endpoint accepts back.
+
+    An endpoint may add fields of its own to the calls it returns. The model server rejects fields outside the chat
+    schema, and a captured turn replayed to another model must not carry the first model's. A call that is not an
+    object is left as it is, for the caller's own parsing to reject.
+    """
+    if not isinstance(tool_calls, list):
+        return tool_calls
+    calls = []
+    for call in tool_calls:
+        function = call.get("function") if isinstance(call, dict) else None
+        if not isinstance(function, dict):
+            calls.append(call)
+            continue
+        calls.append(
+            {
+                "id": call.get("id"),
+                "type": call.get("type") or "function",
+                "function": {"name": function.get("name"), "arguments": function.get("arguments")},
+            }
+        )
+    return calls
 
 
 def tool_call_commands(tool_calls: Optional[List[Dict[str, Any]]]) -> List[tuple]:
@@ -548,6 +603,22 @@ class PrefixPassKAgentConfig(BaseResponsesAPIAgentConfig):
     # localhost and the exec channel keep working.
     offline: bool = False
 
+    # A shell command run once in the lent sandbox, in the task's working
+    # directory, before the starting commit is read and anything is replayed. For
+    # task images whose working tree is not what git has committed: SWE-bench
+    # Multimodal's ship every file with a mode the index does not have and, in 44
+    # of the 100 dev tasks, a regenerated lock file. The SWE-bench server grades a
+    # diff against the starting commit, so that difference rides in every
+    # rollout's patch, and a patch carrying the lock file's fails to apply in the
+    # verifier's fresh image whatever else it fixes. A non-zero exit fails the seed.
+    setup_command: Optional[str] = None
+
+    # Image-removed screen, for rows whose task statement carries images: send
+    # the candidate the same transcript without them. A row whose pass rate does
+    # not fall measures nothing about vision at its handover, whatever its
+    # benchmark is called. Off, the images reach the candidate on both wires.
+    remove_images: bool = False
+
     # Post-trained candidates. The reference sent base checkpoints through its
     # base-model bridge (rendered transcript, steer, prefill), but relayed mini's
     # own request to a post-trained model unchanged. Relay mode does the same:
@@ -570,7 +641,7 @@ class PrefixPassKAgentConfig(BaseResponsesAPIAgentConfig):
                 raise ValueError("tool_executor: resources_server needs wire: function_calling")
             sandbox_only = [
                 name
-                for name in ("commit_worktree", "uncommit_worktree", "record_git_state", "offline")
+                for name in ("commit_worktree", "uncommit_worktree", "record_git_state", "offline", "setup_command")
                 if getattr(self, name)
             ]
             if sandbox_only:
@@ -744,6 +815,8 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
         try:
             if self.config.offline:
                 await self._take_offline(sandbox)
+            if self.config.setup_command:
+                await self._set_up(sandbox)
             initial_head = await self._head(sandbox)
         except BaseException:
             # The seed failed: release the client, then let the Environment Server see why.
@@ -1123,6 +1196,16 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
                 f"prefix_pass_k: could not take the sandbox offline: {(result.stdout or result.stderr or '')[-500:]}"
             )
 
+    async def _set_up(self, sandbox: AsyncSandbox) -> None:
+        """Run `setup_command` in the sandbox, before anything is replayed."""
+        result = await sandbox.exec(self.config.setup_command, timeout_s=300)
+        if result.error_type is not None or result.return_code != 0:
+            # A replay onto a sandbox that was not set up is not the row's; fail the rollout instead.
+            raise RuntimeError(
+                f"prefix_pass_k: setup_command failed (exit={result.return_code}, error={result.error_type}): "
+                f"{(result.stdout or result.stderr or '')[-500:]}"
+            )
+
     async def _generate_chat(
         self,
         request: Request,
@@ -1130,7 +1213,8 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
         body: NeMoGymResponseCreateParamsNonStreaming,
     ) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
         """One model turn over chat completions. Returns (assistant message, finish_reason),
-        or (None, "context_overflow") when the transcript no longer fits the model."""
+        or (None, "context_overflow") when the transcript no longer fits the model. The message
+        carries the token counts the endpoint reported for the turn as `usage`."""
         params: Dict[str, Any] = {"model": body.model or self.config.model_server.name, "messages": messages}
         if self.config.relay and self.config.tool_definitions_json:
             params["tools"] = json.loads(self.config.tool_definitions_json)
@@ -1155,7 +1239,7 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
             raise
         data = await get_response_json(model_response)
         choice = (data.get("choices") or [{}])[0]
-        return choice.get("message") or {}, choice.get("finish_reason")
+        return (choice.get("message") or {}) | {"usage": data.get("usage") or {}}, choice.get("finish_reason")
 
     async def _generate(
         self,
@@ -1264,7 +1348,15 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
         if self.config.wire == "function_calling":
             # Spoken over chat completions, whose schema rejects the extra
             # fields Responses input items carry (`type`, `phase`).
-            messages = [{"role": item.get("role"), "content": chat_content(item.get("content"))} for item in messages]
+            messages = [
+                {
+                    "role": item.get("role"),
+                    "content": chat_content(item.get("content"), remove_images=self.config.remove_images),
+                }
+                for item in messages
+            ]
+        elif self.config.remove_images:
+            messages = [{**item, "content": without_images(item.get("content"))} for item in messages]
         stats: Dict[str, Any] = {
             "target_turn": spec.get("target_turn"),
             "n_prefix_turns": len(spec.get("prefix") or []),
@@ -1282,6 +1374,12 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
             "prefix_observations_identical": 0,
             "submitted": False,
             "replay_through_target": self.config.replay_through_target,
+            "remove_images": self.config.remove_images,
+            # What the endpoint reported for the candidate's turns on the function-calling wire, summed: every
+            # turn resends the transcript, images included, so this is what a rollout costs.
+            "prompt_tokens": 0,
+            "cached_prompt_tokens": 0,
+            "completion_tokens": 0,
             # Every forward's raw output, unparseable ones included. With the
             # row's prefix, the rollout replays without the model -- e.g. to
             # re-grade it under a different verifier.
@@ -1315,12 +1413,19 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
                 for _ in range(budget):
                     message, finish_reason = await self._generate_chat(request, messages, body)
                     stats["forwards"] += 1
+                    usage = (message or {}).get("usage") or {}
+                    stats["prompt_tokens"] += usage.get("prompt_tokens") or 0
+                    stats["completion_tokens"] += usage.get("completion_tokens") or 0
+                    stats["cached_prompt_tokens"] += (usage.get("prompt_tokens_details") or {}).get(
+                        "cached_tokens"
+                    ) or 0
+                    tool_calls = None if message is None else portable_tool_calls(message.get("tool_calls"))
                     stats["candidate_turns"].append(
                         {"context_overflow": True}
                         if message is None
                         else {
                             "content": message.get("content"),
-                            "tool_calls": message.get("tool_calls"),
+                            "tool_calls": tool_calls,
                             "finish_reason": finish_reason,
                         }
                     )
@@ -1332,7 +1437,6 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
                         # at handover, and all five scored 0/32 there.
                         stats["context_overflow"] = True
                         break
-                    tool_calls = message.get("tool_calls")
                     if isinstance(sandbox, ResourcesServerTools):
                         commands = tool_call_requests(tool_calls)
                     else:

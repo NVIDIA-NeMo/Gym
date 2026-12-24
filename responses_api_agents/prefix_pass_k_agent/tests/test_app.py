@@ -212,6 +212,8 @@ def _bare_agent(**config):
         tool_executor="sandbox",
         on_unparsed_forward="resample",
         replay_assistant_text=False,
+        remove_images=False,
+        setup_command=None,
         tool_accesses=[],
         agent_context_root=None,
         debug=False,
@@ -688,6 +690,101 @@ class TestBacktickContextOverflow:
             _sandbox_turn(agent, self._request(), self._body(), sandbox)
 
 
+PNG = "data:image/png;base64,iVBORw0KGgo="
+IMAGE_TASK = [
+    {"type": "input_text", "text": "The chart is wrong."},
+    {"type": "input_image", "image_url": PNG, "detail": "high"},
+    {"type": "input_text", "text": "Fix it."},
+]
+
+
+class TestChatContent:
+    def test_text_only_content_stays_one_string(self):
+        assert AGENT.chat_content("task") == "task"
+        assert AGENT.chat_content(None) == ""
+        parts = [{"type": "input_text", "text": "a"}, {"type": "input_text", "text": ""}, "b"]
+        assert AGENT.chat_content(parts) == "a\nb"
+
+    def test_images_become_chat_image_parts_after_the_joined_text(self):
+        assert AGENT.chat_content(IMAGE_TASK) == [
+            {"type": "text", "text": "The chart is wrong.\nFix it."},
+            {"type": "image_url", "image_url": {"url": PNG, "detail": "high"}},
+        ]
+
+    def test_an_image_without_detail_or_text_is_still_sent(self):
+        assert AGENT.chat_content([{"type": "input_image", "image_url": PNG}]) == [
+            {"type": "image_url", "image_url": {"url": PNG}}
+        ]
+
+    def test_an_image_part_without_a_url_is_dropped(self):
+        assert AGENT.chat_content([{"type": "input_text", "text": "a"}, {"type": "input_image"}]) == "a"
+
+    def test_remove_images_returns_the_text_alone(self):
+        assert AGENT.chat_content(IMAGE_TASK, remove_images=True) == "The chart is wrong.\nFix it."
+
+
+class TestImagesReachTheCandidate:
+    """A row whose task statement carries images, at a handover with nothing to replay."""
+
+    @staticmethod
+    def _request():
+        return SimpleNamespace(
+            session={SESSION_ID_KEY: "s"},
+            cookies={},
+            state=SimpleNamespace(_ng_prefix_pass_k_row={"prefix_pass_k": {"target_turn": 1, "prefix": []}}),
+        )
+
+    @staticmethod
+    def _body():
+        return AGENT.NeMoGymResponseCreateParamsNonStreaming(
+            input=[{"role": "system", "content": "rules"}, {"role": "user", "content": IMAGE_TASK}]
+        )
+
+    def _first_request(self, monkeypatch, **config):
+        agent = _bare_agent(max_forwards=1, **config)
+        posts = []
+
+        async def post(**kwargs):
+            posts.append(copy.deepcopy(kwargs))
+            return SimpleNamespace()
+
+        async def reply(response):
+            if config.get("wire") == "backticks":
+                return _responses_reply("no action", truncated=False)
+            usage = {"prompt_tokens": 900, "completion_tokens": 7, "prompt_tokens_details": {"cached_tokens": 800}}
+            return {"choices": [{"message": {"content": "no call"}, "finish_reason": "stop"}], "usage": usage}
+
+        async def ok(response):
+            return None
+
+        object.__setattr__(agent, "server_client", SimpleNamespace(post=post))
+        object.__setattr__(agent, "url_path_for_request", lambda path, request: path)
+        monkeypatch.setattr(AGENT, "raise_for_status", ok)
+        monkeypatch.setattr(AGENT, "get_response_json", reply)
+        _, stats = _sandbox_turn(agent, self._request(), self._body(), FakeSandbox(_result()))
+        return posts[0], stats
+
+    def test_function_calling_request_carries_the_image(self, monkeypatch):
+        post, stats = self._first_request(monkeypatch, relay=True)
+        system, user = post["json"]["messages"]
+        assert system == {"role": "system", "content": "rules"}
+        assert user["content"][1] == {"type": "image_url", "image_url": {"url": PNG, "detail": "high"}}
+        assert stats["remove_images"] is False
+        assert (stats["prompt_tokens"], stats["cached_prompt_tokens"], stats["completion_tokens"]) == (900, 800, 7)
+
+    def test_image_removed_screen_sends_the_same_text_without_the_image(self, monkeypatch):
+        post, stats = self._first_request(monkeypatch, relay=True, remove_images=True)
+        assert post["json"]["messages"][1] == {"role": "user", "content": "The chart is wrong.\nFix it."}
+        assert stats["remove_images"] is True
+
+    def test_backticks_request_keeps_images_unless_the_screen_removes_them(self, monkeypatch):
+        kept, _ = self._first_request(monkeypatch, wire="backticks")
+        removed, _ = self._first_request(monkeypatch, wire="backticks", remove_images=True)
+        types = lambda post: [part["type"] for part in post["json"].input[1]["content"]]  # noqa: E731
+        assert types(kept) == ["input_text", "input_image", "input_text"]
+        assert types(removed) == ["input_text", "input_text"]
+
+
 class TestHandover:
     """Backticks rows whose prefix is turns 1..T-1 = 5 numbered actions and whose decisive turn T = 6."""
 
@@ -935,6 +1032,41 @@ class TestTakeOffline:
             asyncio.run(_bare_agent()._take_offline(sandbox))
 
 
+@pytest.mark.skipif(shutil.which("git") is None or shutil.which("bash") is None, reason="needs git and bash")
+def test_swebench_multimodal_setup_keeps_the_image_s_own_differences_out_of_the_graded_patch(tmp_path):
+    """A task image whose files differ from the commit (modes, a regenerated lock file), as SWE-bench Multimodal's do."""
+    import yaml
+
+    config = yaml.safe_load(
+        (Path(__file__).parents[3] / "benchmarks/prefix_pass_k/swebench_multimodal.yaml").read_text()
+    )
+    arm = config["prefix_pass_k_agent_swebench_multimodal"]["responses_api_agents"]["prefix_pass_k_agent"]
+    repo = RepoSandbox(tmp_path)
+    (tmp_path / "package-lock.json").write_text("committed\n")
+    (tmp_path / "a.js").write_text("bug\n")
+    assert repo.run("git init -q . && git add -A && git commit -q -m base").returncode == 0
+    base = repo.run("git rev-parse HEAD").stdout.strip()
+    (tmp_path / "package-lock.json").write_text("regenerated by the image build\n")
+    assert repo.run("chmod 777 a.js package-lock.json && git status --porcelain").stdout.count("\n") == 2
+
+    def graded_files():
+        # What the SWE-bench server reads after the agent's uncommit step (resources_servers/swebench).
+        asyncio.run(_bare_agent()._uncommit_worktree(repo, base))
+        return repo.run(f"git add -u; git diff --cached --name-only {base}").stdout.split()
+
+    agent = _bare_agent(setup_command=arm["setup_command"])
+    asyncio.run(agent._set_up(repo))
+    assert repo.run("git status --porcelain").stdout == ""
+    # The image's lock file is still the one its node_modules was installed from.
+    assert (tmp_path / "package-lock.json").read_text() == "regenerated by the image build\n"
+    assert graded_files() == []
+
+    (tmp_path / "a.js").write_text("fix\n")
+    (tmp_path / "new.js").write_text("new\n")
+    assert repo.run("git add -A && git commit -q -m work").returncode == 0
+    assert graded_files() == ["a.js", "new.js"]
+
+
 class TestContextOverflowWording:
     def test_both_vllm_wordings_match(self):
         assert AGENT.CONTEXT_OVERFLOW.search("This model's maximum context length is 128000 tokens. However, ...")
@@ -1068,6 +1200,213 @@ def test_two_pools_in_one_data_directory_each_load_their_own_prefixes(tmp_path):
         spec, _ = agent._seed_prefix(seed)
         assert spec["trial"] == rows[0]["prefix_pass_k"]["trial"]
         assert spec["prefix"] == rows[0]["prefix_pass_k"]["prefix"]
+
+
+def _swebench_multimodal_capture(tmp_path, monkeypatch):
+    """The capture module, reading two SWE-bench Multimodal task rows and writing under `tmp_path`."""
+    from benchmarks.prefix_pass_k import capture_swebench_multimodal as capture
+
+    tasks = tmp_path / "tasks.jsonl"
+    tasks.write_text(
+        "".join(
+            json.dumps(
+                {
+                    "instance_id": instance_id,
+                    "image": f"swebench/{instance_id}",
+                    "responses_create_params": {"input": [{"role": "user", "content": IMAGE_TASK}]},
+                }
+            )
+            + "\n"
+            for instance_id in ("repo__one-1", "repo__two-2")
+        )
+    )
+    monkeypatch.setattr(capture, "TASK_ROWS_FPATH", tasks)
+    return capture
+
+
+def _capture_rollout(instance_id, reward, turns=(), submitted=True, row=0):
+    """A rollout as `gym eval run` writes it: the task's id, its input row's index and the agent's stats."""
+    stats = {"submitted": submitted, "candidate_turns": list(turns)}
+    return {
+        "reward": reward,
+        "instance_id": instance_id,
+        "_ng_task_index": row,
+        "response": {"metadata": {"prefix_pass_k": json.dumps(stats)}},
+    }
+
+
+def _write_rollouts(path, rollouts):
+    path.write_text("".join(json.dumps(rollout) + "\n" for rollout in rollouts))
+    return path
+
+
+def test_swebench_multimodal_capture_rows_hand_the_first_turn_to_the_source_model(tmp_path, monkeypatch):
+    capture = _swebench_multimodal_capture(tmp_path, monkeypatch)
+    output = capture.write_capture_rows(tmp_path / "capture.jsonl", instances={"repo__two-2"})
+
+    (row,) = [json.loads(line) for line in output.read_text().splitlines()]
+    block = _split_block(row, output)
+    assert (block["instance_id"], block["target_turn"], block["prefix"], block["target"]) == ("repo__two-2", 1, [], {})
+    assert AGENT.function_calling_spec_problem(block) is None
+    system, task = row["responses_create_params"]["input"]
+    assert system["role"] == "system" and AGENT.SUBMIT_SENTINEL in system["content"]
+    assert f"{capture.STEP_TIMEOUT} seconds" in system["content"]
+    # The task statement is the SWE-bench Multimodal row's own, its image included, and the row still grades.
+    assert task == {"role": "user", "content": IMAGE_TASK} and row["image"] == "swebench/repo__two-2"
+
+
+def test_swebench_multimodal_decisive_turn_is_found_by_replay_and_becomes_the_row(tmp_path, monkeypatch):
+    from benchmarks.prefix_pass_k import prepare_swebench_multimodal as prepare_multimodal
+
+    capture = _swebench_multimodal_capture(tmp_path, monkeypatch)
+    trajectories = tmp_path / "trajectories.jsonl"
+    turns = [
+        {"content": f"step {i}", "tool_calls": [_call(f"c{i}", "bash", json.dumps({"command": f"echo {i}"}))]}
+        for i in range(1, 6)
+    ]
+    overflow = {"context_overflow": True}
+    rollouts = _write_rollouts(
+        tmp_path / "capture_rollouts.jsonl",
+        [
+            _capture_rollout("repo__one-1", 1.0, turns + [overflow]),
+            _capture_rollout("repo__two-2", 0.0, turns),
+            # Resolved by running out of turns: no turn the trajectory itself ends on.
+            _capture_rollout("repo__two-2", 1.0, turns, submitted=False),
+        ],
+    )
+    capture.collect(rollouts, "provider/source-model", trajectories)
+    capture.collect(rollouts, "provider/source-model", trajectories)  # a second pass adds nothing
+    (trajectory,) = capture.load_trajectories(trajectories)
+    assert (trajectory["trial"], trajectory["low"], trajectory["high"]) == ("repo__one-1__source-model", 0, 5)
+    assert trajectory["turns"] == turns
+
+    # The task resolves from turn 4 on. Each round replays turns 1..probe and reads whether that resolved.
+    probed = []
+    while True:
+        probe_rows = capture.write_probe_rows(tmp_path / "probe.jsonl", trajectories)
+        rows = [json.loads(line) for line in probe_rows.read_text().splitlines()]
+        if not rows:
+            break
+        (row,) = rows
+        block = _split_block(row, probe_rows)
+        turn = block["probe_turn"]
+        probed.append(turn)
+        # A gold check of this row replays exactly turns 1..probe.
+        assert [step["turn"] for step in block["prefix"]] + [block["target"]["turn"]] == list(range(1, turn + 1))
+        results = _write_rollouts(
+            tmp_path / "probe_rollouts.jsonl", [_capture_rollout("repo__one-1", float(turn >= 4))]
+        )
+        capture.narrow(results, trajectories)
+        capture.narrow(results, trajectories)  # reading a round twice changes nothing
+    assert probed == [2, 3, 4]
+    (trajectory,) = capture.load_trajectories(trajectories)
+    assert (trajectory["low"], trajectory["high"]) == (3, 4)
+
+    output = tmp_path / "benchmark.jsonl"
+    prepare_multimodal.build(trajectories, output)
+    (row,) = [json.loads(line) for line in output.read_text().splitlines()]
+    block = _split_block(row, output)
+    assert (block["target_turn"], block["n_prefix_turns"], block["n_turns"]) == (4, 3, 5)
+    assert (block["trial"], block["source_model"]) == ("repo__one-1__source-model", "provider/source-model")
+    assert [step["tool_calls"] for step in block["prefix"]] == [turn["tool_calls"] for turn in turns[:3]]
+    assert block["target"]["tool_calls"] == turns[3]["tool_calls"] and block["target"]["content"] == "step 4"
+    assert AGENT.function_calling_spec_problem(block) is None
+    assert row["responses_create_params"]["input"][1]["content"] == IMAGE_TASK
+
+
+def test_swebench_multimodal_rows_need_an_image_in_the_task_statement(tmp_path, monkeypatch, capsys):
+    from benchmarks.prefix_pass_k import prepare_swebench_multimodal as prepare_multimodal
+
+    capture = _swebench_multimodal_capture(tmp_path, monkeypatch)
+    tasks = [json.loads(line) for line in capture.TASK_ROWS_FPATH.read_text().splitlines()]
+    tasks[1]["responses_create_params"]["input"][0]["content"] = [{"type": "input_text", "text": "no picture"}]
+    capture.TASK_ROWS_FPATH.write_text("".join(json.dumps(task) + "\n" for task in tasks))
+    turns = [{"content": "", "tool_calls": [_call("c", "bash", '{"command": "true"}')]}] * 3
+    trajectories = tmp_path / "trajectories.jsonl"
+    trajectories.write_text(
+        "".join(
+            json.dumps(
+                {
+                    "trial": f"{task['instance_id']}__m",
+                    "instance_id": task["instance_id"],
+                    "source_model": "m",
+                    "turns": turns,
+                    "low": 1,
+                    "high": 2,
+                }
+            )
+            + "\n"
+            for task in tasks
+        )
+    )
+    output = tmp_path / "benchmark.jsonl"
+    prepare_multimodal.build(trajectories, output)
+    assert [json.loads(line)["instance_id"] for line in output.read_text().splitlines()] == ["repo__one-1"]
+    assert "task_statement_has_no_image: 1" in capsys.readouterr().out
+
+
+def test_swebench_multimodal_probe_that_was_not_graded_leaves_the_search_where_it_was(tmp_path, monkeypatch):
+    capture = _swebench_multimodal_capture(tmp_path, monkeypatch)
+    trajectories = tmp_path / "trajectories.jsonl"
+    turns = [{"content": "", "tool_calls": [_call("c", "bash", '{"command": "true"}')]}] * 8
+    state = {"trial": "repo__one-1__m", "instance_id": "repo__one-1", "source_model": "m", "turns": turns}
+    trajectories.write_text(json.dumps(state | {"low": 0, "high": 8}) + "\n")
+    capture.write_probe_rows(tmp_path / "probe.jsonl", trajectories)
+    masked = _capture_rollout("repo__one-1", 0.0) | {"mask_sample": True}
+    ungraded = _capture_rollout("repo__one-1", None)
+    capture.narrow(_write_rollouts(tmp_path / "probe_rollouts.jsonl", [masked, ungraded]), trajectories)
+    (trajectory,) = capture.load_trajectories(trajectories)
+    assert (trajectory["low"], trajectory["high"], trajectory["probing"]) == (0, 8, {"turn": 4, "row": 0})
+    # Results of some other round's rows are refused, not folded in.
+    other = _write_rollouts(tmp_path / "other_rollouts.jsonl", [_capture_rollout("repo__two-2", 1.0)])
+    with pytest.raises(SystemExit, match="not a run of the current probe rows"):
+        capture.narrow(other, trajectories)
+
+
+def test_swebench_multimodal_task_keeps_one_trial_per_source_model_and_each_is_searched_alone(tmp_path, monkeypatch):
+    from benchmarks.prefix_pass_k import prepare_swebench_multimodal as prepare_multimodal
+
+    capture = _swebench_multimodal_capture(tmp_path, monkeypatch)
+    trajectories = tmp_path / "trajectories.jsonl"
+
+    def turns(model, n):
+        return [
+            {"content": "", "tool_calls": [_call(f"{model}{i}", "bash", json.dumps({"command": f"echo {model} {i}"}))]}
+            for i in range(1, n + 1)
+        ]
+
+    for model, n in (("alpha", 4), ("beta", 6)):
+        rollouts = _write_rollouts(
+            tmp_path / f"{model}.jsonl", [_capture_rollout("repo__one-1", 1.0, turns(model, n))]
+        )
+        capture.collect(rollouts, f"provider/{model}", trajectories)
+    assert [t["trial"] for t in capture.load_trajectories(trajectories)] == ["repo__one-1__alpha", "repo__one-1__beta"]
+
+    # alpha resolves from turn 2 on, beta only at its last turn; both rows of a round name the same task.
+    decisive = {"repo__one-1__alpha": 2, "repo__one-1__beta": 6}
+    while True:
+        probe_rows = capture.write_probe_rows(tmp_path / "probe.jsonl", trajectories)
+        rows = [json.loads(line) for line in probe_rows.read_text().splitlines()]
+        if not rows:
+            break
+        results = [
+            _capture_rollout(
+                "repo__one-1",
+                float(row["prefix_pass_k"]["probe_turn"] >= decisive[row["prefix_pass_k"]["trial"]]),
+                row=index,
+            )
+            for index, row in enumerate(rows)
+        ]
+        capture.narrow(_write_rollouts(tmp_path / "probe_rollouts.jsonl", list(reversed(results))), trajectories)
+    assert {t["trial"]: t["high"] for t in capture.load_trajectories(trajectories)} == decisive
+
+    output = tmp_path / "benchmark.jsonl"
+    prepare_multimodal.build(trajectories, output)
+    rows = [json.loads(line) for line in output.read_text().splitlines()]
+    assert [(row["prefix_pass_k"]["trial"], row["prefix_pass_k"]["target_turn"]) for row in rows] == list(
+        decisive.items()
+    )
+    assert _split_block(rows[1], output)["prefix"][0]["tool_calls"] == turns("beta", 1)[0]["tool_calls"]
 
 
 def _write_decisive_capture(root, batch, bisect, traces):
@@ -1245,6 +1584,26 @@ class TestSandboxReplayKeepsCapturedTextWhenAsked:
         agent = _bare_agent(replay_assistant_text=asked)
         asyncio.run(agent._replay_step(FakeSandbox(_result(stdout="ok\n")), messages, self.STEP))
         assert messages[0] == {"role": "assistant", "content": content, "tool_calls": self.STEP["tool_calls"]}
+
+
+class TestPortableToolCalls:
+    def test_drops_fields_outside_the_chat_schema(self) -> None:
+        calls = [
+            {
+                "index": 0,
+                "id": "call_1",
+                "type": "function",
+                "provider_specific_fields": {"thought_signature": "abc"},
+                "function": {"name": "bash", "arguments": '{"command": "ls"}', "provider_specific_fields": {"x": 1}},
+            }
+        ]
+        assert AGENT.portable_tool_calls(calls) == [
+            {"id": "call_1", "type": "function", "function": {"name": "bash", "arguments": '{"command": "ls"}'}}
+        ]
+
+    def test_leaves_what_it_cannot_read_for_the_parser(self) -> None:
+        assert AGENT.portable_tool_calls(None) is None
+        assert AGENT.portable_tool_calls(["bash ls", {"id": "call_2"}]) == ["bash ls", {"id": "call_2"}]
 
 
 class TestToolCallRequests:
@@ -1692,6 +2051,10 @@ class TestToolExecutorConfig:
         with pytest.raises(ValueError, match=option):
             _executor_config(tool_executor="resources_server", wire="function_calling", **{option: True})
 
+    def test_a_setup_command_is_refused_without_a_sandbox(self):
+        with pytest.raises(ValueError, match="setup_command need tool_executor: sandbox"):
+            _executor_config(tool_executor="resources_server", wire="function_calling", setup_command="true")
+
     def test_a_resources_server_config_validates(self):
         config = _executor_config(tool_executor="resources_server", wire="function_calling", max_forwards=None)
         assert (config.tool_executor, config.max_forwards, config.on_unparsed_forward) == (
@@ -1836,6 +2199,27 @@ class TestSandboxSession:
         state = _seed_sandbox_session(agent)
         assert AGENT.RESOLV_CONF in sandbox.commands[0] and sandbox.commands[1] == "git rev-parse HEAD"
         assert state.initial_head == "abc"
+
+    def test_setup_command_runs_before_the_head_is_read(self, monkeypatch, sandbox_prefix_root):
+        sandbox = LentSandbox(_result(), _result("abc\n"))
+        agent, _ = _sandbox_agent(
+            monkeypatch, sandbox_prefix_root, sandbox, setup_command="git config core.fileMode false"
+        )
+        state = _seed_sandbox_session(agent)
+        assert sandbox.commands == ["git config core.fileMode false", "git rev-parse HEAD"]
+        assert state.initial_head == "abc"
+
+    @pytest.mark.parametrize(
+        "result", [_result(stdout="fatal: not a git repository", return_code=128), _result(error_type="timeout")]
+    )
+    def test_a_failed_setup_command_fails_the_seed_and_releases_the_sandbox(
+        self, monkeypatch, sandbox_prefix_root, result
+    ):
+        sandbox = LentSandbox(result)
+        agent, _ = _sandbox_agent(monkeypatch, sandbox_prefix_root, sandbox, setup_command="git config x y")
+        with pytest.raises(RuntimeError, match="setup_command failed"):
+            _seed_sandbox_session(agent)
+        assert sandbox.commands == ["git config x y"] and sandbox.disconnects == 1
 
     def test_a_seed_that_fails_after_borrowing_releases_the_sandbox(self, monkeypatch, sandbox_prefix_root):
         sandbox = LentSandbox(_result(stderr="read-only file system", return_code=1))
