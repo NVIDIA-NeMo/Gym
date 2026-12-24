@@ -1,0 +1,39 @@
+name: vs_bench_gameplay
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: external-agent-loop
+domain: other
+description: VS-Bench interactive gameplay with raw terminal returns and approximate per-game normalization.
+modality: multimodal
+licensing: Apache-2.0
+authors:
+- VS-Bench authors
+reward:
+  range:
+  - -10000.0
+  - 10000.0
+  higher_is_better: true
+determinism: unknown
+resources_server: vs_bench_reference
+agent_server: vs_bench_gameplay
+datasets:
+- name: vs_bench_gameplay
+  type: benchmark
+  jsonl_fpath: benchmarks/vs_bench_gameplay/data/vs_bench_gameplay.jsonl
+  prepare_script: benchmarks/vs_bench_gameplay/prepare.py
+  num_repeats: 1
+model_server: policy_model
+canonical_split: benchmark
+prompt_source: prepared
+lifecycle: active
+maintainers:
+- aroshanghias-nvd
+capabilities:
+- reasoning
+domains:
+- media_entertainment
+requirements:
+  gpu: false
+  network: no-network
+primary_metric: vs_bench/gameplay/normalized_equal_game_mean_approx
