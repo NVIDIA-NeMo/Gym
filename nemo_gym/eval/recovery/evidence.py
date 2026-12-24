@@ -116,6 +116,9 @@ COLLECT_SCRIPT = (
     + r"""
 import hashlib, json, math, os, re, sys
 d = sys.argv[1]
+# Internal accounting refresh after CPU continuation admission. No outcome is selected in this mode.
+accounting_only = len(sys.argv) > 4 and sys.argv[4] == "--admission-accounting"
+outcome_files = ("rollouts.jsonl", "rollouts_failures.jsonl", "rollouts_materialized_inputs.jsonl")
 def job_identity():
     try:
         stat = os.stat(d)
@@ -729,6 +732,8 @@ def lines(fh, digest):
         yield number, line
         number += 1
 def rows(name, skip=0):
+    if accounting_only and name in outcome_files:
+        return None
     p = os.path.join(a, name)
     if not os.path.exists(p):
         return None
@@ -944,6 +949,8 @@ def sha256(path):
     # One bounded pass with stable stat identity. A same-size in-place rewrite within one timestamp tick keeps the
     # identity: the opening and closing snapshots compare bytes, and rows() checks the bytes it parses against the
     # opening snapshot, so such a rewrite of a parsed source is caught even when it is undone before closing.
+    if accounting_only and os.path.basename(path) in outcome_files:
+        return None
     identity = lambda stat: (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
     try:
         source = open(path, "rb")
@@ -1399,6 +1406,8 @@ class CollectedEvidence(BaseModel):
     accounting_snapshot: dict[str, str | None] | None = None
     source_job_identity: tuple[str, int, int] | None = None
     managed_selection: list[ManagedRecoveryFact] | None = None
+    # Coverage from the same authoritative Store read as managed_selection, not the producer's coverage sidecar.
+    managed_coverage: dict[str, Any] | None = None
     managed_reader_error: str | None = None
     # Rollouts with an admitted re-judgment and no saved outcome: its row is still the selected judge failure.
     unresolved_rejudgments: list[str] = Field(default_factory=list)
@@ -1659,6 +1668,7 @@ def select_managed_evidence(collected: CollectedEvidence, job_dir: Path) -> Coll
                 "results": results,
                 "failures": failures,
                 "managed_selection": facts,
+                "managed_coverage": coverage,
                 "checkpoint_enabled": checkpoint_enabled,
                 "unresolved_rejudgments": unresolved_rejudgments,
                 "attempt_extension_applied": store.attempt_extension,

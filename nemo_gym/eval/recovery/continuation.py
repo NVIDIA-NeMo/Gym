@@ -58,6 +58,8 @@ def continuation_admission(
     previous_job_id: str,
     previous_state: str = "FAILED",
     outcome_policy: str | None = None,
+    *,
+    prepared_evidence: bool = False,
 ) -> str:
     """Read saved state in the driver's installed runtime before a terminal allocation continues.
 
@@ -72,7 +74,9 @@ def continuation_admission(
 
     job = Path(job_dir)
     if previous_state == REQUEUE_RECONCILE_STATE:
-        return _requeue_continuation(job, max_retries, max_walltime_s)
+        return _requeue_continuation(
+            job, max_retries, max_walltime_s, prepared_parent=previous_job_id if prepared_evidence else None
+        )
     if exit_code == "76:0":
         print(
             f"{CONTINUATION_REASON_PREFIX}the previous driver exited 76: none of its saved failures is eligible for "
@@ -80,13 +84,19 @@ def continuation_admission(
         )
         return "stop"
     try:
-        raw = subprocess.run(
-            [sys.executable, "-I", "-S", "-c", COLLECT_SCRIPT, str(job)],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        collected = CollectedEvidence.model_validate_json(raw.stdout)
+        prepared_coverage = None
+        if prepared_evidence:
+            from nemo_gym.eval.recovery.admission import read_prepared_continuation
+
+            collected, prepared_coverage = read_prepared_continuation(job, previous_job_id)
+        else:
+            raw = subprocess.run(
+                [sys.executable, "-I", "-S", "-c", COLLECT_SCRIPT, str(job)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            collected = CollectedEvidence.model_validate_json(raw.stdout)
         if not collected.managed_store:
             driver = _rollout_collection_driver(job)
             marker = job / f"{DRIVER_FAILURE_NAME}.{previous_job_id}"
@@ -108,7 +118,8 @@ def continuation_admission(
             # This allocation deferred a journaled answer and the driver revalidates it on resume.
             print(f"{CONTINUATION_REASON_PREFIX}rollout_collection_driver {driver} resumes from its own journal")
             return "retry"
-        collected = select_managed_evidence(collected, job)
+        if not prepared_evidence:
+            collected = select_managed_evidence(collected, job)
         # The marker holds this allocation's own provisional line until it queues its follow-up. It says nothing about
         # the run: quoted into a stop, it would read as this allocation dying before its guard, so its sentinel would
         # run the same stop again.
@@ -133,19 +144,24 @@ def continuation_admission(
                 "rollouts_coverage.json"
             ) == _managed_source_digest(report_path):
                 report = json.loads(report_path.read_text())
-                store = RolloutStore.read(
-                    job / "artifacts" / "rollouts.jsonl", import_legacy=False, skip_keys=STORE_SKIP_KEYS
+                store = (
+                    None
+                    if prepared_evidence
+                    else RolloutStore.read(
+                        job / "artifacts" / "rollouts.jsonl", import_legacy=False, skip_keys=STORE_SKIP_KEYS
+                    )
                 )
+                coverage = prepared_coverage if prepared_evidence else store.coverage() if store is not None else None
                 progress = report.get("progress_outcomes_recorded")
                 segment = (
-                    store is not None
+                    coverage is not None
                     and report.get("allocation_id") == previous_job_id
                     and bool(previous_job_id)
                     and type(progress) is int
                     and progress > 0
                     and type(report.get("outcomes_recorded")) is int
                     and progress <= report["outcomes_recorded"]
-                    and all(report.get(key) == value for key, value in store.coverage().items())
+                    and all(report.get(key) == value for key, value in coverage.items())
                 )
         # The selection above verified the snapshot and read the Store once; a second read only hashes it again.
         if collected.managed_selection is None and collected.managed_reader_unavailable:
@@ -193,7 +209,9 @@ def _rollout_collection_driver(job: Path) -> str | None:
     return driver if isinstance(driver, str) and driver and "${" not in driver else None
 
 
-def _requeue_continuation(job: Path, max_retries: int, max_walltime_s: float | None) -> str:
+def _requeue_continuation(
+    job: Path, max_retries: int, max_walltime_s: float | None, *, prepared_parent: str | None = None
+) -> str:
     """In a sentinel: reconcile a requeued chain from the terminal records in ``CHAIN_ACCOUNTING_ENV`` and decide.
 
     The same reconcile and decision as ``gym eval resubmit --recover``: nothing else of the chain runs or waits (the
@@ -204,10 +222,18 @@ def _requeue_continuation(job: Path, max_retries: int, max_walltime_s: float | N
 
     try:
         rows = chain_accounting(os.environ.get(CHAIN_ACCOUNTING_ENV, ""))
-        raw = subprocess.run(
-            [sys.executable, "-I", "-S", "-c", COLLECT_SCRIPT, str(job)], capture_output=True, text=True, check=True
-        )
-        collected = CollectedEvidence.model_validate_json(raw.stdout)
+        if prepared_parent is not None:
+            from nemo_gym.eval.recovery.admission import read_prepared_continuation
+
+            collected, _ = read_prepared_continuation(job, prepared_parent)
+        else:
+            raw = subprocess.run(
+                [sys.executable, "-I", "-S", "-c", COLLECT_SCRIPT, str(job)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            collected = CollectedEvidence.model_validate_json(raw.stdout)
         if collected.accounting_unknown_reason != REQUEUE_UNKNOWN_REASON:
             print(f"{CONTINUATION_REASON_PREFIX}the chain's accounting is not the requeue marker")
             return "stop"
@@ -217,7 +243,8 @@ def _requeue_continuation(job: Path, max_retries: int, max_walltime_s: float | N
         if not collected.managed_store:
             print(f"{CONTINUATION_REASON_PREFIX}the saved artifacts have no rollout store manifest to continue from")
             return "stop"
-        collected = select_managed_evidence(collected, job)
+        if prepared_parent is None:
+            collected = select_managed_evidence(collected, job)
         if collected.managed_selection is None:
             print(
                 f"{CONTINUATION_REASON_PREFIX}the Store could not verify the saved artifacts: "
