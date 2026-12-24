@@ -87,6 +87,32 @@ def test_list_value():
     ]
 
 
+@pytest.mark.parametrize(
+    "items",
+    [
+        ["pkg==1.0"],
+        ["pkg>=0.3,<1", "other"],
+        ["pkg[extra]"],
+        ["1", "007"],
+        [None, "None"],
+    ],
+)
+def test_a_run_list_reaches_the_job_as_the_same_items(items):
+    """A version pin, a comma, a bracket, a string that reads as a number or null keeps its value; written as
+    plain text, Hydra refuses the first three and turns the others into other values."""
+    [arg] = _flatten_run_args({"packages": items})
+    override = OverridesParser.create().parse_overrides([shlex.split(arg)[0]])[0]
+
+    assert override.value() == items
+
+
+def test_a_plain_run_list_renders_as_before():
+    assert _flatten_run_args({"names": ["a", "b.yaml", "dir/c"], "ids": [1, 2]}) == [
+        "'+names=[a,b.yaml,dir/c]'",
+        "'+ids=[1,2]'",
+    ]
+
+
 def test_list_of_mappings_is_written_in_hydra_syntax():
     stages = [{"num_tasks": 4}, {"num_tasks": 24, "name": "full run"}]
     (arg,) = _flatten_run_args({"run": stages})
