@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from nemo_gym.core import NeMoGymResponse, recorded_mcp_tool_identities
 from nemo_gym.server_runtime import MCPToolAccess
 from responses_api_agents.opencode_agent.tests.test_sandbox_sessions import close_body, seed, setup  # noqa: F401
 
@@ -336,3 +337,30 @@ def test_plugin_replaces_a_staged_status_it_cannot_write(tmp_path):
     assert result.stdout.strip() == "ok"
     assert json.loads(staged.read_text()) == {"task_tools": {"status": "connected"}}
     assert sorted(path.name for path in tmp_path.glob("mcp-status.json*")) == ["mcp-status.json"]
+
+
+def test_mcp_grant_tool_calls_keep_their_names_and_record_their_mcp_tools(setup):  # noqa: F811
+    """OpenCode's model calls a grant's tool as <grant>_<tool>; the response keeps that and records the tool."""
+    agent, sandbox = setup
+    body = seed().model_dump(mode="json")
+    body["tool_accesses"] = [grant("task.tools", required=True)]
+    assert '"tool": "bash"' in sandbox.events
+    sandbox.events = sandbox.events.replace('"tool": "bash"', '"tool": "task_tools_email_reply_email"')
+    wait_exit = sandbox.wait_exit
+
+    async def run_plugin_then_exit():
+        sandbox.files[f"{sandbox.directory}/mcp-status.json"] = json.dumps({"task.tools": {"status": "connected"}})
+        return await wait_exit()
+
+    sandbox.wait_exit = run_plugin_then_exit
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=body)
+        assert created.status_code == 200, created.text
+        result = client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "task"})
+        assert result.status_code == 200, result.text
+        client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
+    response = NeMoGymResponse.model_validate(result.json())
+    assert [item.name for item in response.output if item.type == "function_call"] == ["task_tools_email_reply_email"]
+    assert recorded_mcp_tool_identities(response) == {
+        "task_tools_email_reply_email": ("task.tools", "email_reply_email")
+    }

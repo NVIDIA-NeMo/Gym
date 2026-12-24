@@ -37,6 +37,7 @@ from nemo_gym.config.global_config import (
     TASK_INDEX_KEY_NAME,
     rollout_agent_label,
 )
+from nemo_gym.core.mcp_tool_identities import recorded_mcp_tool_identities
 from nemo_gym.core.responses_api_types import (
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
@@ -495,6 +496,19 @@ def _live_arguments(
     return {}, {"raw_arguments": call.arguments}
 
 
+def _mcp_tool_name(name: str, identity: tuple[str, str] | None) -> tuple[str, dict[str, str]]:
+    """The ``function_name`` of a call the model emitted as `name`, and what its ``extra.nemo_gym`` adds.
+
+    A call whose MCP server and tool the agent adapter recorded is named by the tool's own name, the one name a
+    verifier can check under every harness; its server and the emitted name go beside it. Any other call keeps
+    the emitted name.
+    """
+    if identity is None:
+        return name, {}
+    server, tool = identity
+    return tool, {"mcp_server": server, "emitted_name": name}
+
+
 def _tool_record_extra(record: Any, *, source_item_id: str | None = None) -> dict[str, Any] | None:
     source = record.model_dump(
         mode="json",
@@ -518,7 +532,9 @@ def _source_item_ids(group: _AgentGroup) -> dict[str, Any]:
     return source_items
 
 
-def _build_groups(trajectory: TrajectoryRecord, invocation: Any) -> tuple[list[AtifStep], list[_AgentGroup]]:
+def _build_groups(
+    trajectory: TrajectoryRecord, invocation: Any, mcp_tool_identities: Mapping[str, tuple[str, str]]
+) -> tuple[list[AtifStep], list[_AgentGroup]]:
     steps: list[AtifStep] = []
     groups: list[_AgentGroup] = []
     conversation = invocation.conversation
@@ -634,12 +650,16 @@ def _build_groups(trajectory: TrajectoryRecord, invocation: Any) -> tuple[list[A
                     raise _path_error(item_path, f"tool execution {call.call_id!r} has a different recorded output")
                 records_by_id[call.call_id] = record
                 results_by_id[call.call_id] = result_content
+                # A 2.0 record names its MCP server and tool; a 1.0 record cannot, and the response's record does.
+                recorded = (record.mcp_server, record.mcp_tool) if record.mcp_server and record.mcp_tool else None
+                function_name, mcp_extra = _mcp_tool_name(call.name, recorded or mcp_tool_identities.get(call.name))
+                call_extra = ({"source_item_id": call.id} if call.id is not None else {}) | mcp_extra
                 atif_calls.append(
                     AtifToolCall(
                         tool_call_id=call.call_id,
-                        function_name=call.name,
+                        function_name=function_name,
                         arguments=_parse_arguments(call, path=f"{item_path}.tool_calls[{call_index}]"),
-                        extra=({"nemo_gym": {"source_item_id": call.id}} if call.id is not None else None),
+                        extra={"nemo_gym": call_extra} if call_extra else None,
                     )
                 )
             results = [
@@ -999,7 +1019,7 @@ def gym_rollout_to_atif(rollout: dict[str, Any], *, session_id: str, agent_versi
     task_index = _index(rollout, TASK_INDEX_KEY_NAME, path=TASK_INDEX_KEY_NAME)
     rollout_index = _index(rollout, ROLLOUT_INDEX_KEY_NAME, path=ROLLOUT_INDEX_KEY_NAME)
 
-    steps, groups = _build_groups(trajectory, invocation)
+    steps, groups = _build_groups(trajectory, invocation, recorded_mcp_tool_identities(rollout.get("response")))
     used_model_call_indices = _apply_turns(trajectory, groups)
     surplus_model_calls = [
         call.model_dump(mode="json", exclude_none=True)
@@ -1249,6 +1269,7 @@ def transcript_to_atif(
     agent_version: str,
     model_name: str | None = None,
     usage: Mapping[str, Any] | None = None,
+    mcp_tool_identities: Mapping[str, tuple[str, str]] | None = None,
 ) -> AtifTrajectoryV1_7:
     """Convert a live Responses API transcript into an ATIF v1.7 trajectory.
 
@@ -1259,6 +1280,10 @@ def transcript_to_atif(
     partial``, ``reasons``); raises :class:`AtifExportError` only for what the mapping cannot represent at
     all (a copied assistant turn, a later system turn, a result for no call or a second
     ``function_call_output`` for the same ``call_id``, item types ATIF has no place for).
+
+    ``mcp_tool_identities`` is the (server, tool) of each emitted tool name, as the agent adapter recorded them
+    on its response (``recorded_mcp_tool_identities``). A call of such a name has the tool's own name as its
+    ``function_name``, with ``mcp_server`` and ``emitted_name`` under ``extra.nemo_gym``.
     """
     if not isinstance(session_id, str) or not session_id.strip():
         raise _path_error("session_id", "expected a non-empty string")
@@ -1339,11 +1364,14 @@ def transcript_to_atif(
                 if call.call_id in open_calls or any(call.call_id == c.tool_call_id for c in atif_calls):
                     raise _path_error(call_path, f"duplicate function call ID {call.call_id!r}")
                 arguments, argument_extra = _live_arguments(call, reasons=reasons)
-                extra = ({"source_item_id": call.id} if call.id is not None else {}) | (argument_extra or {})
+                function_name, mcp_extra = _mcp_tool_name(call.name, (mcp_tool_identities or {}).get(call.name))
+                extra = (
+                    ({"source_item_id": call.id} if call.id is not None else {}) | (argument_extra or {}) | mcp_extra
+                )
                 atif_calls.append(
                     AtifToolCall(
                         tool_call_id=call.call_id,
-                        function_name=call.name,
+                        function_name=function_name,
                         arguments=arguments,
                         extra={"nemo_gym": extra} if extra else None,
                     )

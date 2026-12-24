@@ -32,6 +32,12 @@ from nemo_gym.core.episode_context import maybe_rollout_id_from_run_body
 from nemo_gym.core.episode_types import TaskId, is_materialized_task_row
 from nemo_gym.core.failure_records import FailureEvent
 from nemo_gym.core.failure_transport import FailureReportRow
+from nemo_gym.core.mcp_tool_identities import (
+    match_mcp_tool_name,
+    recorded_mcp_tool_identities,
+    recorded_mcp_tool_name_prefixes,
+    unresolved_mcp_tool_names,
+)
 from nemo_gym.data.task_materialization import TASK_ID_FIELDS
 from nemo_gym.trajectory.tool_timing import normalize_tool_calls, tool_snapshot_advances, tool_snapshot_output
 from nemo_gym.trajectory.trajectory_format import project_result_v1, project_trajectory_v1, validate_failure_events
@@ -561,6 +567,26 @@ def _build_trajectory_record(
         observation_gaps=observation_gaps,
         observation_invocations=observed_invocations,
     )
+    # The agent adapter recorded on the response which MCP server and tool each emitted name stands for, and the
+    # name prefix of each MCP server the harness ran with. The observations also hold tool calls that no response
+    # lists (a subagent's, an earlier activation's); their names resolve by the prefixes. `tool_name` stays the
+    # emitted name.
+    response = result.get("response")
+    mcp_tool_identities = recorded_mcp_tool_identities(response)
+    mcp_prefixes, mcp_max_length = recorded_mcp_tool_name_prefixes(response)
+    unresolved_names = list(unresolved_mcp_tool_names(response))
+    for tool in tools if mcp_tool_identities or mcp_prefixes else []:
+        if tool.mcp_tool is not None or not tool.tool_name or tool.tool_name in unresolved_names:
+            continue
+        identity = mcp_tool_identities.get(tool.tool_name)
+        if identity is None:
+            identity, known = match_mcp_tool_name(tool.tool_name, mcp_prefixes, mcp_max_length)
+            if known and identity is None:
+                unresolved_names.append(tool.tool_name)
+        if identity is not None:
+            tool.mcp_server, tool.mcp_tool = identity
+    # A call under such a name is not found by a verifier that checks for the tool's own name.
+    gaps.extend(ObservationGap(code="mcp_tool_name_unresolved", detail=name) for name in unresolved_names)
     # A retained invocation may precede the bundle's newer tool snapshot. Keep its
     # typed result coherent with the accepted attempt without replacing unrelated
     # conversation text or any independently captured model request/response.
