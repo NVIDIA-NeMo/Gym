@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from pathlib import Path
 from time import monotonic
@@ -2728,7 +2729,11 @@ def test_optional_diagnostics_preserve_valid_terminal_result(setup, diagnostics)
     "budget,expected", [(None, 1800), ("900.0", 900), ("12.5", 12.5), ("0.5", 0.5), ("3600", 1800), ("nan", 1800)]
 )
 def test_task_timeout_metadata_reaches_sandbox_supervisor(
-    setup: tuple[OpenClawAgent, Sandbox], tmp_path: Path, budget: str | None, expected: float
+    setup: tuple[OpenClawAgent, Sandbox],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    budget: str | None,
+    expected: float,
 ) -> None:
     agent, sandbox = setup
     agent.config.timeout = 1800
@@ -2738,20 +2743,30 @@ def test_task_timeout_metadata_reaches_sandbox_supervisor(
     body = materialize_task(load_task(tmp_path), "timeout-test").task_input.responses_create_params
     if budget != "900.0":
         body.metadata = None if budget is None else {"agent_timeout_sec": budget}
+    clock = [1000.0]
+    seen_deadlines: list[float | None] = []
+
+    @asynccontextmanager
+    async def record_staging_deadline(deadline: float | None):
+        seen_deadlines.append(deadline)
+        yield
+        clock[0] += 0.05
+
+    monkeypatch.setattr(openclaw_sandbox, "monotonic", lambda: clock[0])
+    monkeypatch.setattr("nemo_gym.agents.utils.sandbox_session.monotonic", lambda: clock[0])
+    monkeypatch.setattr("nemo_gym.agents.utils.sandbox_session.monotonic_timeout", record_staging_deadline)
     with TestClient(agent.setup_webserver()) as client:
         created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
         assert created.status_code == 200, created.text
         session_id = created.json()["agent_session_id"]
-        started = monotonic()
         response = client.post(
             "/ng-rollout/openclaw-smoke-a2/v1/responses", json=body.model_dump(mode="json", exclude_unset=True)
         )
-        elapsed = monotonic() - started
         assert response.status_code == 200, response.text
         command = shlex.split(sandbox.launch.await_args.kwargs["command"])
         remaining = float(command[command.index("--timeout") + 1])
-        assert 0 < remaining <= expected
-        assert remaining >= expected - elapsed
+        assert seen_deadlines == [1000.0 + expected]
+        assert remaining == pytest.approx(expected - 0.05)
         assert agent.config.timeout == 1800
         assert response.json()["metadata"]["agent_timeout_sec"] == str(float(expected))
         payload = staged(sandbox)
