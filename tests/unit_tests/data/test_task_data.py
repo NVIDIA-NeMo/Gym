@@ -161,6 +161,29 @@ class TestTaskDataValidator:
 
         return TaskDataValidator(server_name="s", adapter=TypeAdapter(_Schema), dataset_fpath="d.jsonl")
 
+    def test_validation_context_is_scoped_to_the_validator(self):
+        from pydantic import TypeAdapter, ValidationInfo, field_validator
+
+        class Answer(BaseModel):
+            answer: int
+
+            @field_validator("answer")
+            @classmethod
+            def check_maximum(cls, value: int, info: ValidationInfo) -> int:
+                if info.context and value > info.context["maximum"]:
+                    raise ValueError("answer exceeds maximum")
+                return value
+
+        adapter = TypeAdapter(Answer)
+        bounded = TaskDataValidator("s", adapter, "d.jsonl", validation_context={"maximum": 3})
+        ordinary = TaskDataValidator("s", adapter, "d.jsonl")
+        for validator in (bounded, ordinary):
+            validator.validate_row(0, {"answer": 2})
+            validator.validate_row(1, {"answer": 4})
+        assert bounded.report.error_rows == 1
+        assert "answer exceeds maximum" in bounded.report.errors[0]
+        assert ordinary.report.clean and ordinary.report.rows == 2
+
     def test_clean_rows(self):
         v = self._validator()
         v.validate_row(0, {"responses_create_params": {}, "question": "q", "expected_answer": "a"})
