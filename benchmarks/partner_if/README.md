@@ -167,7 +167,7 @@ The full-release route-coverage test stays enabled as a readiness gate.
    `vllm_model`: its `sampling_overrides` carry the run's sampling, and the benchmark's copy adds the null caps:
 
    ```bash
-   gym eval run --benchmark partner_if --model-type vllm_model \
+   gym eval run --benchmark partner_if --model-type vllm_model --split benchmark \
      --config nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml \
      --output <run dir>/rollouts.jsonl ++use_absolute_ip=true
    ```
