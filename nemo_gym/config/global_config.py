@@ -165,6 +165,7 @@ TOKEN_IDS_IN_ALL_TRAJECTORY_FIELDS_KEY_NAME = "token_ids_in_all_trajectory_field
 # How capture files store each call (``full`` or ``delta``) and where rollout rows keep requests
 # (``inline``, ``reference`` or ``none``). See ``nemo_gym/models/model_call_capture.py``.
 MODEL_CALL_CAPTURE_FORMAT_KEY_NAME = "model_call_capture_format"
+MODEL_CALL_CAPTURE_DELTA_OMIT_RESPONSE_RAW_KEY_NAME = "model_call_capture_delta_omit_response_raw"
 MODEL_CALL_PAYLOADS_KEY_NAME = "model_call_payloads"
 # Whether written rollout rows keep large ``data:`` URLs inline (``inline``) or store each once and reference it
 # (``reference``). See ``nemo_gym/trajectory/row_media.py``.
@@ -241,6 +242,7 @@ NEMO_GYM_RESERVED_TOP_LEVEL_KEYS = [
     MODEL_CALL_CAPTURE_DIR_KEY_NAME,
     TOKEN_IDS_IN_ALL_TRAJECTORY_FIELDS_KEY_NAME,
     MODEL_CALL_CAPTURE_FORMAT_KEY_NAME,
+    MODEL_CALL_CAPTURE_DELTA_OMIT_RESPONSE_RAW_KEY_NAME,
     MODEL_CALL_PAYLOADS_KEY_NAME,
     ROW_MEDIA_KEY_NAME,
     TOKEN_CAPTURE_BLOCK,

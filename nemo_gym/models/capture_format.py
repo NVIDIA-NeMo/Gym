@@ -65,6 +65,11 @@ HISTORY_KEYS = ("input", "messages")
 # Earlier calls of one rollout a writer compares a new request against. Calls interleave (subagents,
 # judges, user simulators), so the base is the best prefix match among these, not just the last call.
 _RECENT_CALLS_PER_ROLLOUT = 6
+# A rollout may interleave many conversations (a lead plus dozens of subagents); remember the latest call
+# for each conversation keyed by its first two history items (with a fallback to its first item while a
+# conversation has only one), in a bounded index of _RECENT_CONVERSATIONS_PER_ROLLOUT * 2 keys per rollout.
+_RECENT_CONVERSATIONS_PER_ROLLOUT = 128
+_CONVERSATION_KEY_PREFIXES = (2, 1)
 # Rollouts whose recent calls a writer remembers. Past this the least recently written rollout is forgotten,
 # and its next call is stored in full: a model-server process serving more rollouts at once stores every line in
 # full. A forgotten rollout that writes again is logged once per writer.
@@ -120,6 +125,14 @@ class _WrittenCall:
 
 
 @dataclass(slots=True)
+class _RecentCalls:
+    """What a writer remembers of one rollout: its last calls and the latest call of each conversation."""
+
+    recent: deque[_WrittenCall]
+    conversations: OrderedDict[tuple[str, bytes], _WrittenCall]
+
+
+@dataclass(slots=True)
 class PreparedExchange:
     """Digests of one exchange's request, computed before the file lock is taken."""
 
@@ -137,10 +150,11 @@ class DeltaCaptureWriter:
     between, never resolves to the wrong line. Without a usable base the line stores the whole history.
     """
 
-    def __init__(self, blob_root: Path) -> None:
+    def __init__(self, blob_root: Path, *, omit_response_raw: bool = False) -> None:
         self._blob_root = blob_root
+        self._omit_response_raw = omit_response_raw
         self._lock = threading.Lock()
-        self._recent: OrderedDict[str, deque[_WrittenCall]] = OrderedDict()
+        self._recent: OrderedDict[str, _RecentCalls] = OrderedDict()
         # Recently forgotten rollouts, to notice when one is still active; bounded like ``_recent``.
         self._forgotten: OrderedDict[str, None] = OrderedDict()
         self._warned_forgotten = False
@@ -165,6 +179,8 @@ class DeltaCaptureWriter:
         exchange = prepared.exchange
         spec: dict[str, Any] = {"version": DELTA_FORMAT_VERSION}
         line: dict[str, Any] = dict(exchange)
+        if self._omit_response_raw:
+            line.pop("response_raw", None)
         if base is not None:
             key = prepared.history_key
             assert key is not None
@@ -203,9 +219,12 @@ class DeltaCaptureWriter:
             value_digests=prepared.value_digests,
         )
         with self._lock:
-            recent = self._recent.pop(rollout_id, None)
-            if recent is None:
-                recent = deque(maxlen=_RECENT_CALLS_PER_ROLLOUT)
+            state = self._recent.pop(rollout_id, None)
+            if state is None:
+                state = _RecentCalls(
+                    recent=deque(maxlen=_RECENT_CALLS_PER_ROLLOUT),
+                    conversations=OrderedDict(),
+                )
                 was_forgotten = rollout_id in self._forgotten
                 self._forgotten.pop(rollout_id, None)
                 if was_forgotten and not self._warned_forgotten:
@@ -216,8 +235,15 @@ class DeltaCaptureWriter:
                         rollout_id,
                         _RECENT_ROLLOUTS,
                     )
-            recent.append(written)
-            self._recent[rollout_id] = recent
+            state.recent.append(written)
+            if written.item_digests:
+                for prefix in _CONVERSATION_KEY_PREFIXES:
+                    key = (written.history_key, written.item_digests[: _DIGEST_SIZE * prefix])
+                    state.conversations.pop(key, None)
+                    state.conversations[key] = written
+                while len(state.conversations) > _RECENT_CONVERSATIONS_PER_ROLLOUT * len(_CONVERSATION_KEY_PREFIXES):
+                    state.conversations.popitem(last=False)
+            self._recent[rollout_id] = state
             while len(self._recent) > _RECENT_ROLLOUTS:
                 forgotten, _ = self._recent.popitem(last=False)
                 self._forgotten[forgotten] = None
@@ -228,16 +254,31 @@ class DeltaCaptureWriter:
         if prepared.history_key is None:
             return None, 0
         with self._lock:
-            recent = list(self._recent.get(rollout_id, ()))
-        candidates = sorted(
-            (
+            state = self._recent.get(rollout_id)
+            recent = list(state.recent) if state is not None else []
+            candidates: list[tuple[int, int, _WrittenCall]] = [
                 (_common_prefix_items(prepared.item_digests, call.item_digests), position, call)
                 for position, call in enumerate(recent)
                 if call.history_key == prepared.history_key
-            ),
-            key=lambda candidate: (candidate[0], candidate[1]),
-            reverse=True,
-        )
+            ]
+            if state is not None and prepared.item_digests:
+                for priority, prefix in enumerate(_CONVERSATION_KEY_PREFIXES):
+                    if len(prepared.item_digests) < _DIGEST_SIZE * prefix:
+                        continue
+                    key = (
+                        prepared.history_key,
+                        prepared.item_digests[: _DIGEST_SIZE * prefix],
+                    )
+                    conversation = state.conversations.get(key)
+                    if conversation is not None and all(call is not conversation for _, _, call in candidates):
+                        candidates.append(
+                            (
+                                _common_prefix_items(prepared.item_digests, conversation.item_digests),
+                                len(recent) + len(_CONVERSATION_KEY_PREFIXES) - priority,
+                                conversation,
+                            )
+                        )
+        candidates.sort(key=lambda candidate: (candidate[0], candidate[1]), reverse=True)
         for shared, _, call in candidates:
             if shared == 0:
                 break
