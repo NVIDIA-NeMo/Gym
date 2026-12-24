@@ -1225,8 +1225,8 @@ def _reverify_with_receipt(global_config_dict: DictConfig | Mapping[str, Any], c
     from nemo_gym.eval.rollout_reverification import RolloutReverificationHelper, write_settle_receipt
 
     started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    helper = RolloutReverificationHelper()
     receipt = Path(config.settle_receipt_fpath) if config.settle_receipt_fpath else None
+    helper = RolloutReverificationHelper(retain_results_in_memory=receipt is None)
     source = str(config.rollouts_jsonl_fpath) if config.rollouts_jsonl_fpath else None
     job_id = os.environ.get("SLURM_JOB_ID")
     try:
