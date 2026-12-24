@@ -293,7 +293,7 @@ class TestApp:
         assert local.get_instruction_args_keys() == upstream.get_instruction_args_keys()
 
     def test_only_local_checkers_replace_upstream(self):
-        """Only the two local count: checkers are overridden; every other instruction uses the upstream checker."""
+        """Only the explicitly listed checkers replace upstream classes."""
         from verifiable_instructions import instructions_registry
 
         from resources_servers.instruction_following.app import INSTRUCTION_DICT
@@ -303,11 +303,54 @@ class TestApp:
         upstream = instructions_registry.INSTRUCTION_DICT
         assert INSTRUCTION_DICT.keys() == upstream.keys()
         assert {key for key, cls in INSTRUCTION_DICT.items() if cls is not upstream[key]} == {
+            "count:count_increment_word",
             "count:counting_composition",
             "count:count_unique",
+            "keywords:frequency",
+            "keywords:word_count_different_numbers",
         }
         assert INSTRUCTION_DICT["count:counting_composition"] is CountingCompositionChecker
         assert INSTRUCTION_DICT["count:count_unique"] is CountUniqueChecker
+
+    @pytest.mark.parametrize("rule", ["keywords:frequency", "keywords:word_count_different_numbers"])
+    @pytest.mark.parametrize(
+        ("keyword", "frequency", "relation", "response", "expected"),
+        [
+            pytest.param("neat", 1, "at least", "(NEAT).", True, id="case-and-punctuation"),
+            pytest.param("neat", 1, "at least", "neatness and neatly.", False, id="exclude-longer-words"),
+            pytest.param("neat", 1, "less than", "neatness.", True, id="upper-bound-excludes-substring"),
+            pytest.param("neat", 2, "at least", "neat, neat.", True, id="count-repeated-word"),
+            pytest.param("a.b", 1, "at least", "acb.", False, id="literal-keyword"),
+        ],
+    )
+    def test_keyword_frequency_counts_whole_words(
+        self, rule: str, keyword: str, frequency: int, relation: str, response: str, expected: bool
+    ) -> None:
+        request = self._create_real_request(
+            instruction_ids=[rule],
+            prompt=f"In your response, the word {keyword} should appear {relation} {frequency} times.",
+            kwargs=[{"keyword": keyword, "frequency": frequency, "relation": relation}],
+            response_content=response,
+        )
+        self._run_verify_test(request, expected, float(expected), [expected])
+
+    @pytest.mark.parametrize(
+        ("response", "expected"),
+        [
+            pytest.param("NEAT. Psychology, psychology.", True, id="correct-counts"),
+            pytest.param("Neatness. Psychology, psychology.", False, id="first-keyword-is-a-substring"),
+            pytest.param("Neat. Psychology, psychologys.", False, id="second-keyword-is-a-substring"),
+            pytest.param("Neat, neat. Psychology, psychology.", False, id="too-many-first-keyword"),
+        ],
+    )
+    def test_increment_word_counts_whole_words(self, response: str, expected: bool) -> None:
+        request = self._create_real_request(
+            instruction_ids=["count:count_increment_word"],
+            prompt="Include keyword neat once in your response, keyword psychology twice in your response.",
+            kwargs=[{"keyword1": "neat", "keyword2": "psychology"}],
+            response_content=response,
+        )
+        self._run_verify_test(request, expected, float(expected), [expected])
 
     def test_multiple_constraints_positive(self):
         """Test multiple constraints together - should pass both."""
