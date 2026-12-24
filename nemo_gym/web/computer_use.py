@@ -239,6 +239,9 @@ def nano_omni_tools(
     amount = action["properties"]["scroll_parameters"]["anyOf"][0]["properties"]["scroll_amount"]
     if max_scroll_amount is None:
         amount.pop("maximum")
+        amount["description"] = (
+            "Number of mouse wheel clicks to scroll in the requested direction. This value is uncapped."
+        )
     else:
         amount["maximum"] = max_scroll_amount
     if limits is None:
