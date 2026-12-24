@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
@@ -69,8 +70,59 @@ def _read(base: str | None, path: Path) -> bytes:
     return subprocess.check_output(["git", "show", f"{base or ''}:{path}"])
 
 
-def _pins(base: str | None) -> dict[str, tuple[str, object, object, Path]]:
-    pins: dict[str, tuple[str, object, object, Path]] = {}
+@dataclass
+class _Entry:
+    path: Path
+    version: str
+    inputs: tuple
+    index: dict | None
+    removed_task_ids: dict[str, str]
+
+    def task_folders(self) -> dict[str, str]:
+        """Look up folders by ID so moving a task does not count as removing it."""
+        if self.index is None:
+            return {}
+        tasks = self.index.get("tasks")
+        if not isinstance(tasks, list) or not tasks:
+            raise ValueError(f"{self.path}: expected a nonempty task list in taskset-index.json")
+        folders = {}
+        for row in tasks:
+            task_id = row.get("task_id") if isinstance(row, dict) else None
+            if not isinstance(task_id, str) or not task_id.strip() or task_id in folders:
+                raise ValueError(f"{self.path}: missing or duplicate task ID {task_id!r}")
+            folder = row.get("folder", task_id)
+            if not isinstance(folder, str) or not folder.strip():
+                raise ValueError(f"{self.path}: invalid folder for {task_id!r}")
+            folders[task_id] = folder
+        return folders
+
+
+def _check_removals(entry: _Entry, previous: _Entry | None) -> None:
+    current = entry.task_folders()
+    if active := current.keys() & entry.removed_task_ids.keys():
+        raise ValueError(f"{entry.path}: remove active IDs from removed_task_ids: {sorted(active)}")
+    if previous is None:
+        return
+    prior = previous.task_folders()
+    missing = prior.keys() - current.keys() - entry.removed_task_ids.keys()
+    if not missing:
+        return
+
+    by_folder = {folder: task_id for task_id, folder in current.items()}
+    changes = []
+    for task_id in sorted(missing):
+        folder = prior[task_id]
+        replacement = by_folder.get(folder)
+        hint = f" (possible rename to {replacement!r} in {folder}/)" if replacement else ""
+        changes.append(f"{task_id!r}{hint}")
+    raise ValueError(
+        f"{entry.path}: task IDs disappeared: {', '.join(changes)}. Keep the ID for the same task, or explain "
+        "each intentional removal in removed_task_ids in taskset.yaml"
+    )
+
+
+def _pins(base: str | None) -> dict[str, _Entry]:
+    pins: dict[str, _Entry] = {}
     for root, files in _entries(base).items():
         if Path("taskset.yaml") not in files:
             continue
@@ -96,20 +148,27 @@ def _pins(base: str | None) -> dict[str, tuple[str, object, object, Path]]:
             not isinstance(index, dict) or (index.get("taskset_id"), index.get("taskset_version")) != (name, version)
         ):
             raise ValueError(f"{path}: taskset-index.json belongs to a different name or version")
-        pins[name] = (version, inputs, index, path)
+        reasons = fields.get("removed_task_ids", {})
+        if not isinstance(reasons, dict) or any(
+            not isinstance(reason, str) or not reason.strip() for reason in reasons.values()
+        ):
+            raise ValueError(f"{path}: removed_task_ids must map task IDs to nonempty reasons")
+        pins[name] = _Entry(path, version, inputs, index, reasons)
     return pins
 
 
 def check_versions(base: str) -> None:
     """Compare tracked entries by catalog name, including entries moved between directories."""
     previous = _pins(base)
-    for name, (version, inputs, index, path) in _pins(None).items():
-        if name not in previous:
-            continue
-        old_version, old_inputs, old_index, _ = previous[name]
-        # An owner may record an existing version's first index without claiming a change to its inputs.
-        if version == old_version and (inputs != old_inputs or (old_index is not None and index != old_index)):
-            raise ValueError(f"{path}: task inputs or index changed for {name}@{version}. Set a new taskset version")
+    for name, entry in _pins(None).items():
+        old = previous.get(name)
+        if old and entry.version == old.version:
+            # An owner may record an existing version's first index without changing its inputs.
+            if entry.inputs != old.inputs or (old.index is not None and entry.index != old.index):
+                raise ValueError(
+                    f"{entry.path}: task inputs or index changed for {name}@{entry.version}. Set a new taskset version"
+                )
+        _check_removals(entry, old)
 
 
 if __name__ == "__main__":
