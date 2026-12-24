@@ -1202,12 +1202,14 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 )
             )
         elif "direct_http" in resources_tool_transports:
-            # With checkpointing on, the Resources Server refuses a tool call that does not name its attempt,
-            # so the grant carries this attempt's rollout prefix.
-            # An agent that continues the session after a restore sends its calls under the replacement's prefix.
+            # The grant carries this attempt's rollout prefix whenever this server's own Resources Server calls do
+            # (`ServerClient.rollout_path_prefix_enabled`: observability or checkpointing on), so the agent's tool
+            # calls are attributed to the rollout as well, including the telemetry of work done in them. With
+            # checkpointing on, the Resources Server also refuses a tool call that does not name its attempt; an
+            # agent that continues the session after a restore sends its calls under the replacement's prefix.
             tools_base_url = (
                 f"{resources_base_url}{rollout_path_prefix(request.episode_id.capture_key)}"
-                if self._checkpoint is not None
+                if self.server_client.rollout_path_prefix_enabled()
                 else resources_base_url
             )
             tool_accesses.append(
