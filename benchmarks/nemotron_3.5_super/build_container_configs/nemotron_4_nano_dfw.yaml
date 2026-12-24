@@ -64,6 +64,8 @@ flashinfer:
 shared_run_warmup_env_vars:
   MODEL: /lustre/fsw/portfolios/nemotron/projects/nemotron_agents_dev/users/bxyu/Gym/results/n4-nano-glm53-effort-high-step-5300
   VLLM_CONFIG: benchmarks/nemotron_3.5_super/vllm_configs/nemotron_4_nano_dfw.sh
+  # Shared by prefill/decode and OpenCode's context/output budgets.
+  VLLM_MAX_MODEL_LEN: 1048576
   # Request-level chat-template setting; override run.env.REASONING_EFFORT for evaluation.
   REASONING_EFFORT: high
   # Nano uses dense attention without the Super checkpoint's SDSA indexer.

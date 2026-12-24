@@ -10,6 +10,7 @@ NUM_SPECULATIVE_TOKENS="${NUM_SPECULATIVE_TOKENS:-7}"
 # Eight local ranks per node: DP8 stays on one node; DP16 spans two.
 VLLM_PREFILL_DP_SIZE="${VLLM_PREFILL_DP_SIZE:-8}"
 VLLM_DECODE_DP_SIZE="${VLLM_DECODE_DP_SIZE:-8}"
+VLLM_MAX_MODEL_LEN="${VLLM_MAX_MODEL_LEN:-1048576}"
 
 # Preserve an attention override only with an explicit opt-in.
 unset RAY_ADDRESS VLLM_AGGREGATED_ARGS
@@ -49,7 +50,7 @@ VLLM_COMMON_ARGS=(
     --distributed-executor-backend mp
     --data-parallel-backend mp
     --dtype bfloat16
-    --max-model-len 262144
+    --max-model-len "$VLLM_MAX_MODEL_LEN"
     --enable-chunked-prefill
     --enable-prefix-caching
     --chat-template "$MODEL/chat_template.jinja"
