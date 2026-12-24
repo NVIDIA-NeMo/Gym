@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
+import logging
 import os
 import sys
 from collections.abc import Callable
@@ -25,6 +26,7 @@ import pytest
 import yaml
 from fastapi.testclient import TestClient
 from omegaconf import OmegaConf
+from pydantic import ValidationError
 
 from nemo_gym.client import ServerClient
 from nemo_gym.config import (
@@ -273,9 +275,12 @@ def assert_run_mini_swe_called(
     subset: str = "gym",
     split: str = "train",
     instance_id: str = "test_instance_123",
+    num_cpus: float = 0.25,
 ):
-    mock_runner_ray_remote.remote.assert_called_once()
-    params = mock_runner_ray_remote.remote.call_args.args[1]
+    mock_runner_ray_remote.options.assert_called_once()
+    assert mock_runner_ray_remote.options.call_args.kwargs["num_cpus"] == num_cpus
+    mock_runner_ray_remote.options.return_value.remote.assert_called_once()
+    params = mock_runner_ray_remote.options.return_value.remote.call_args.args[1]
     assert params["subset"] == subset
     assert params["split"] == split
     assert params["instance_id"] == instance_id
@@ -882,9 +887,16 @@ class TestApp:
 
             def __init__(self) -> None:
                 self.runtime_env: dict[str, Any] = {}
+                self.num_cpus: float | None = None
 
-            def options(self, *, runtime_env: dict[str, Any]) -> "RayTransport":
-                self.runtime_env = runtime_env
+            def options(
+                self,
+                *,
+                num_cpus: float | None = None,
+                runtime_env: dict[str, Any] | None = None,
+            ) -> "RayTransport":
+                self.num_cpus = num_cpus
+                self.runtime_env = runtime_env or {}
                 return self
 
             def remote(self, runner: Callable[..., dict[str, Any]], params: dict[str, Any]) -> FakeObjectRef:
@@ -1044,7 +1056,9 @@ class TestApp:
         assert_run_response(response)
 
         assert_run_mini_swe_called(mock_runner_ray_remote)
-        assert mock_runner_ray_remote.remote.call_args.args[1]["base_url"] == ("http://0.0.0.0:8080/ng-rollout/2-1/v1")
+        assert mock_runner_ray_remote.options.return_value.remote.call_args.args[1]["base_url"] == (
+            "http://0.0.0.0:8080/ng-rollout/2-1/v1"
+        )
 
     @patch("responses_api_agents.mini_swe_agent_2.app.get_first_server_config_dict")
     @patch("responses_api_agents.mini_swe_agent_2.app.get_config_path")
@@ -1210,7 +1224,9 @@ class TestApp:
         setup_config_path_mock(mock_get_config_path)
 
         # Awaiting the Ray result raises, standing in for a failed rollout task.
-        mock_runner_ray_remote.remote.return_value = FakeObjectRef(error=Exception("run_mini_swe failed"))
+        mock_runner_ray_remote.options.return_value.remote.return_value = FakeObjectRef(
+            error=Exception("run_mini_swe failed")
+        )
 
         run_request = create_run_request(instance_id="test_instance_456", temperature=0.3, top_p=0.95)
 
@@ -1253,17 +1269,19 @@ class TestApp:
         server = MiniSWEAgent(config=config, server_client=mock_server_client)
         setup_server_client_mocks(mock_server_client, mock_get_first_server_config_dict)
         setup_config_path_mock(mock_get_config_path)
-        mock_runner_ray_remote.remote.return_value = FakeObjectRef(error=Exception("run_mini_swe failed"))
+        mock_runner_ray_remote.options.return_value.remote.return_value = FakeObjectRef(
+            error=Exception("run_mini_swe failed")
+        )
         run_request = create_run_request(instance_id="cached_instance")
 
         with RequestFailureLog.capture() as first:
             await server.run(run_request)
-        mock_runner_ray_remote.remote.reset_mock()
+        mock_runner_ray_remote.options.return_value.remote.reset_mock()
         with RequestFailureLog.capture() as replay:
             replayed = await server.run(run_request)
 
         # The run is not repeated; the cached result is returned with the event it was first saved with.
-        mock_runner_ray_remote.remote.assert_not_called()
+        mock_runner_ray_remote.options.return_value.remote.assert_not_called()
         assert replayed.reward == 0.0
         assert "ng_saved_failure_report" not in replayed.model_dump()
         original = [e for e in first.report.events.items() if e[1].operation == "scored_despite_failure"]
@@ -1287,7 +1305,9 @@ class TestApp:
         setup_server_client_mocks(mock_server_client, mock_get_first_server_config_dict)
         setup_config_path_mock(mock_get_config_path)
 
-        mock_runner_ray_remote.remote.return_value = FakeObjectRef(error=FileNotFoundError("run_mini_swe not found"))
+        mock_runner_ray_remote.options.return_value.remote.return_value = FakeObjectRef(
+            error=FileNotFoundError("run_mini_swe not found")
+        )
 
         run_request = create_run_request(instance_id="test_instance_789", temperature=0.2, top_p=1.0)
 
@@ -1404,3 +1424,116 @@ class TestApp:
 
         aggregate_response = client.post("/aggregate_metrics", json={"verify_responses": []})
         assert aggregate_response.status_code == 200
+
+    def test_ray_task_num_cpus_default_and_validation(self) -> None:
+        base = create_test_config()
+        assert base.ray_task_num_cpus == 0.25
+
+        for value in (0, 0.0, 0.05, 1.5):
+            cfg = MiniSWEAgentConfig(**(base.model_dump() | {"ray_task_num_cpus": value}))
+            assert cfg.ray_task_num_cpus == value
+
+        for invalid in (-0.1, -1, float("nan"), float("inf"), float("-inf")):
+            with pytest.raises(ValidationError):
+                MiniSWEAgentConfig(**(base.model_dump() | {"ray_task_num_cpus": invalid}))
+
+    @pytest.mark.parametrize("ray_task_num_cpus", [0.0, 0.05, 1.0])
+    @pytest.mark.parametrize("has_env_vars", [False, True])
+    @patch("responses_api_agents.mini_swe_agent_2.app.get_first_server_config_dict")
+    @patch("responses_api_agents.mini_swe_agent_2.app.get_config_path")
+    @patch("responses_api_agents.mini_swe_agent_2.app.runner_ray_remote")
+    async def test_run_passes_ray_task_num_cpus_option(
+        self,
+        mock_runner_ray_remote,
+        mock_get_config_path,
+        mock_get_first_server_config_dict,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        ray_task_num_cpus: float,
+        has_env_vars: bool,
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        config = create_test_config()
+        config.ray_task_num_cpus = ray_task_num_cpus
+        if has_env_vars:
+            config.sandbox_provider = {
+                "opensandbox": {
+                    "connection": {
+                        "domain": "sandbox.example",
+                        "api_key": "fixture-value",  # pragma: allowlist secret
+                    }
+                }
+            }
+        mock_server_client = MagicMock(spec=ServerClient)
+        server = MiniSWEAgent(config=config, server_client=mock_server_client)
+
+        setup_server_client_mocks(mock_server_client, mock_get_first_server_config_dict)
+        setup_config_path_mock(mock_get_config_path)
+        setup_run_mini_swe_mock(mock_runner_ray_remote)
+
+        await server.run(create_run_request())
+
+        mock_runner_ray_remote.remote.assert_not_called()
+        mock_runner_ray_remote.options.assert_called_once()
+        options_kwargs = mock_runner_ray_remote.options.call_args.kwargs
+        assert options_kwargs["num_cpus"] == ray_task_num_cpus
+        if has_env_vars:
+            assert options_kwargs["runtime_env"]["env_vars"] == {
+                OPENSANDBOX_API_KEY_ENV: "fixture-value"  # pragma: allowlist secret
+            }
+        else:
+            assert "runtime_env" not in options_kwargs
+        mock_runner_ray_remote.options.return_value.remote.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("cluster_cpus", "concurrency", "ray_task_num_cpus", "expected_cap"),
+        [
+            (8.0, 64, 0.25, 32),
+            (8.0, 32, 0.25, None),
+            (8.0, 64, 0.0, None),
+            (0.0, 4, 0.25, 0),
+        ],
+    )
+    def test_startup_warns_when_ray_cpus_cap_rollouts_below_concurrency(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        cluster_cpus: float,
+        concurrency: int,
+        ray_task_num_cpus: float,
+        expected_cap: int | None,
+    ) -> None:
+        config = create_test_config().model_copy(
+            update={"concurrency": concurrency, "ray_task_num_cpus": ray_task_num_cpus}
+        )
+        monkeypatch.setattr(mini_swe_app_module.ray, "is_initialized", lambda: True)
+        monkeypatch.setattr(mini_swe_app_module.ray, "cluster_resources", lambda: {"CPU": cluster_cpus})
+
+        with caplog.at_level(logging.WARNING, logger=mini_swe_app_module.__name__):
+            MiniSWEAgent(config=config, server_client=MagicMock(spec=ServerClient))
+
+        warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+        if expected_cap is not None:
+            assert len(warnings) == 1
+            message = warnings[0].getMessage()
+            assert f"{cluster_cpus:g} CPU(s)" in message
+            assert f"ray_task_num_cpus={ray_task_num_cpus:g}" in message
+            assert f"caps concurrent rollouts at {expected_cap}" in message
+            assert f"concurrency={concurrency}" in message
+        else:
+            assert warnings == []
+
+    def test_startup_skips_ray_warning_when_ray_not_initialized(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        cluster_resources = MagicMock(return_value={"CPU": 1.0})
+        monkeypatch.setattr(mini_swe_app_module.ray, "is_initialized", lambda: False)
+        monkeypatch.setattr(mini_swe_app_module.ray, "cluster_resources", cluster_resources)
+
+        with caplog.at_level(logging.WARNING, logger=mini_swe_app_module.__name__):
+            MiniSWEAgent(config=create_test_config(), server_client=MagicMock(spec=ServerClient))
+
+        cluster_resources.assert_not_called()
+        assert caplog.records == []

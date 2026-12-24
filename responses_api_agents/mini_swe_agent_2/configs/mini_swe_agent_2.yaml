@@ -20,6 +20,10 @@ mini_swe_agent_2:
         type: responses_api_models
         name: policy_model
       concurrency: 64
+      # Ray CPUs reserved per rollout task. The default (0.25) caps concurrent
+      # rollouts at 4 per advertised Ray CPU; set lower (e.g. 0) when rollouts
+      # wait on remote sandboxes and inference.
+      ray_task_num_cpus: 0.25
       # Declared (empty) so benchmark configs can inherit this server config and
       # fill in their dataset list; the config merge rejects undeclared keys.
       datasets: []
