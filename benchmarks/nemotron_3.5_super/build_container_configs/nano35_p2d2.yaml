@@ -1,0 +1,32 @@
+# Image for the Nano 3.5 Lightning P2D2 setup. Starts from bxyu-nvidia's fixduplicatemambaforward image (router and
+# Mooncake already built) and rebuilds two stages, both pinned:
+# - gym: /opt/Gym_venv and server venvs at the Gym commit below, so they match the Gym code mounted at /opt/Gym
+#   (needs openai 2.45.0). Needs an env.yaml in the directory you run the build from (not committed).
+# - vllm: bxyu/v0.32.0-fixduplicatemambaforward plus skipping already-computed prompt tokens when sending new requests
+#   to workers (VLLM_SKIP_COMPUTED_PROMPT_TOKENS=1, off by default).
+input_container_fpath: results/vllm/vllm-openai:v0.32.0___with_gym_vllmfixes___mooncakemetricstry2___fixduplicatemambaforward.sqsh
+output_container_fpath: results/vllm/vllm-openai:v0.32.0___with_gym_vllmfixes___mooncakemetricstry2___nano35p2d2.sqsh
+
+slurm:
+  account: nemotron_rl_algo
+  partition: batch
+  qos: short
+  gpus-per-node: "4"
+  mem: "0"
+
+gym:
+  repo: https://github.com/NVIDIA-NeMo/Gym
+  branch: fsiino/nano35-tuning-from-bxyu-branch
+  commit: ff20df471cb532e52d6fea41d2b9b1ea008b9baa
+  # Host file mounted only during this build; it is not baked into the image.
+  env_yaml: ${oc.env:PWD}/env.yaml
+  args: |
+    --config responses_api_models/vllm_model/configs/vllm_model.yaml
+    --config benchmarks/swebench/verified/opencode_legacy_agent.yaml
+
+vllm:
+  repo: https://github.com/bxyu-nvidia/vllm.git
+  branch: fsiino/v0.32.0-skip-computed-prompt-tokens-standalone
+  commit: 24907ddb251ccc7a2eb43dbc3ef7a6ee76d829df
+  version: "0.32.0"
+  precompiled_wheel_commit: v0.32.0
