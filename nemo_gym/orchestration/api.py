@@ -17,7 +17,9 @@ import copy
 import os
 import re
 import warnings
+from dataclasses import replace
 from typing import Annotated, Any, Literal
+from urllib.parse import urlparse
 
 from pydantic import (
     BaseModel,
@@ -37,6 +39,12 @@ from pydantic import (
 
 from nemo_gym.config.secret_utils import MASKED_VALUE, mask_url_passwords
 from nemo_gym.orchestration.executors.script_templates import bash_var
+from nemo_gym.orchestration.service_refs import (
+    ServiceAccessors,
+    check_host_var_collisions,
+    resolve_service_refs,
+    service_host_env_var,
+)
 
 
 # Reject unknown fields on all config models so typos in YAML surface immediately.
@@ -183,6 +191,22 @@ class BaseModelServiceConfig(BaseServiceConfig):
     model: str
     port: int = 8000
     served_model_name: str | None = None
+    # Set by SubmitConfig when an unpinned service may answer on a node other than the driver's.
+    _defer_host: bool = PrivateAttr(default=False)
+
+    def accessors(self, name: str) -> ServiceAccessors:
+        """The fields `service:` references can read. Without a node pool the service shares the driver's
+        node, unless the job has several pools; a pinned one is on its pool's first node. The running job
+        knows those hosts."""
+        deferred = self.node_pool is not None or self._defer_host
+        host = f"${{oc.env:{service_host_env_var(name)}}}" if deferred else "localhost"
+        return ServiceAccessors(
+            url=f"http://{host}:{self.port}/v1",
+            host=host,
+            port=str(self.port),
+            model=self.served_model_name or self.model,
+            host_deferred=deferred,
+        )
 
 
 class VllmServiceConfig(BaseModelServiceConfig):
@@ -217,6 +241,14 @@ class VllmServiceConfig(BaseModelServiceConfig):
 
 class VllmNodeServiceConfig(VllmServiceConfig):
     server_per_node: bool = False
+    _node_count: int = PrivateAttr(default=1)
+
+    def accessors(self, name: str) -> ServiceAccessors:
+        """With one server per node, `url` is the list of every node's URL, and `host` the first node's."""
+        accessors = super().accessors(name)
+        if not self.server_per_node:
+            return accessors
+        return replace(accessors, url=self.node_urls(self._node_count))
 
     def node_host_var(self, index: int) -> str:
         """The env var the batch script exports with the host of one node of this service's pool."""
@@ -362,11 +394,52 @@ class RayServiceConfig(BaseServiceConfig):
         return self
 
 
+_HYDRA_UNSAFE_CHARS = frozenset("$,[]{}#?='\"\\")
+
+
+class DeclarativeServiceConfig(_StrictModel):
+    """An OpenAI-compatible endpoint that already exists (a hosted judge, say): nothing is deployed
+    for it, so it has no container, placement or node pool. It is only addressed through `service:` references."""
+
+    type: Literal["openai_compatible"]
+    base_url: str
+    model: str
+
+    @field_validator("base_url", "model")
+    @classmethod
+    def _validate_hydra_safe(cls, v: str) -> str:
+        # Both are written into a Hydra override for `gym eval run`, which rejects or interprets these.
+        bad = sorted(set(v) & _HYDRA_UNSAFE_CHARS)
+        if bad or any(c.isspace() for c in v):
+            raise ValueError(
+                f"{v!r} contains characters that cannot go into a Hydra override: {''.join(bad) or 'whitespace'}"
+            )
+        return v
+
+    def accessors(self, name: str) -> ServiceAccessors:
+        parsed = urlparse(self.base_url)
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        return ServiceAccessors(url=self.base_url, host=parsed.hostname or "", port=str(port), model=self.model)
+
+    @field_validator("base_url")
+    @classmethod
+    def _validate_base_url(cls, v: str) -> str:
+        parsed = urlparse(v)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError(f"base_url must be an http(s) URL with a host, like 'https://host/v1', got {v!r}")
+        try:
+            parsed.port
+        except ValueError:
+            raise ValueError(f"base_url has an invalid port: {v!r}") from None
+        return v
+
+
 # Discriminated union keyed on `type`; Pydantic rejects unknown type values at parse time.
 ServiceConfig = Annotated[
     Annotated[VllmNodeServiceConfig, Tag("vllm")]
     | Annotated[RayServiceConfig, Tag("ray")]
-    | Annotated[VllmPDServiceConfig, Tag("vllm_pd")],
+    | Annotated[VllmPDServiceConfig, Tag("vllm_pd")]
+    | Annotated[DeclarativeServiceConfig, Tag("openai_compatible")],
     Discriminator("type"),
 ]
 
@@ -564,6 +637,10 @@ class BenchmarkRunConfig(_StrictModel):
     # Hydra overrides forwarded to `gym eval run`. policy_model wiring is injected here at
     # validation time so all executors see it uniformly via flatten_run_args.
     run: dict[str, Any] = {}
+    # The services whose pinned hosts this benchmark's `service:` references use. Submit derives it, and a saved config
+    # keeps it, because the references are already resolved when the config is read back and the resolved URL cannot
+    # tell `a-b` from `a_b`.
+    deferred_hosts: list[str] = []
     # A Harbor task TARGET (a task folder, a folder of task folders, or a `harbor:<dataset>` reference) with the
     # harness (`agent`) and sandbox provider that run it. `gym eval run` receives them as its TARGET, `--agent` and
     # `--sandbox`, ahead of the `run` overrides, which are `+key=value` tokens and can carry neither a positional
@@ -587,6 +664,13 @@ class BenchmarkRunConfig(_StrictModel):
     # Reverify steps over this benchmark's rollouts, by step name, run after `gym eval run` succeeds and before
     # the exports (see ReverifyStepConfig).
     reverify: dict[str, ReverifyStepConfig] = {}
+
+    @field_validator("deferred_hosts")
+    @classmethod
+    def _deferred_hosts_are_derived(cls, v: list[str], info: ValidationInfo) -> list[str]:
+        if v and not (info.context and info.context.get(SAVED_CONFIG)):
+            raise ValueError("deferred_hosts is set by submit from the benchmark's `service:` references")
+        return v
 
     @model_validator(mode="after")
     def _validate_command(self, info: ValidationInfo) -> "BenchmarkRunConfig":
@@ -805,9 +889,11 @@ class SubmitConfig(_StrictModel):
 
     @property
     def deployed_services(self) -> dict[str, ServiceConfig]:
-        """`services` with each vllm_pd service expanded into its two tiers and its router."""
+        """`services` that run in the job, with each vllm_pd service expanded into its two tiers and its router."""
         deployed: dict[str, ServiceConfig] = {}
         for name, service in self.services.items():
+            if isinstance(service, DeclarativeServiceConfig):
+                continue
             if isinstance(service, VllmPDServiceConfig):
                 deployed.update(service.tiers(name))
             deployed[name] = service
@@ -905,6 +991,7 @@ class SubmitConfig(_StrictModel):
                         "instances for the Ray Serve gateway to route; drop use_ray_serve."
                     )
                 service_nodes = 1
+                service._node_count = compute.node_pools[service.node_pool].nodes
             if isinstance(compute, SlurmComputeConfig):
                 service_gpus = [p.gpus_per_node for p in service_pools.values() if p.gpus_per_node is not None]
             else:
@@ -978,6 +1065,22 @@ class SubmitConfig(_StrictModel):
                         )
                     benchmark.run.update(copy.deepcopy(policy_run))
 
+        if isinstance(compute, SlurmComputeConfig) and len(compute.node_pools) > 1:
+            for service in self.services.values():
+                if isinstance(service, VllmServiceConfig) and service.node_pool is None:
+                    service._defer_host = True
+        for bench_name, benchmark in self.driver.benchmarks.items():
+            try:
+                benchmark.run, deferred = resolve_service_refs(benchmark.run, self.services)
+            except ValueError as e:
+                raise ValueError(f"Benchmark '{bench_name}' run config: {e}") from None
+            if not saved_config:
+                benchmark.deferred_hosts = sorted(deferred)
+            unknown = [name for name in benchmark.deferred_hosts if name not in self.services]
+            if unknown:
+                raise ValueError(f"Benchmark '{bench_name}' deferred_hosts names no service: {', '.join(unknown)}.")
+        check_host_var_collisions(set(self.deferred_host_services))
+
         return self
 
     @model_validator(mode="after")
@@ -986,6 +1089,12 @@ class SubmitConfig(_StrictModel):
 
         validate_exports(self)
         return self
+
+    @property
+    def deferred_host_services(self) -> list[str]:
+        """Pinned services whose hostname a `service:` reference needs; the executor exports each one's
+        `service_host_env_var` to the driver."""
+        return sorted({name for benchmark in self.driver.benchmarks.values() for name in benchmark.deferred_hosts})
 
     def _validate_pd_services(self, compute: "ComputeConfig") -> None:
         pools = list(compute.node_pools) if isinstance(compute, SlurmComputeConfig) else []
