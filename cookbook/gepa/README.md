@@ -2,71 +2,87 @@
 
 ## What it shows
 
-- Use GEPA, a prompt optimizer that uses model-generated reflection on scored attempts,
-  to improve an agent's prompt without changing model weights.
-- Run [optimize.py](optimize.py) to propose a system prompt for the
-  [house-style dates benchmark](../../benchmarks/house_style_dates/README.md).
-  The task is to normalize dates using a hidden day-first convention.
-- Evaluate candidates through NeMo Gym, give GEPA the verifier's reward and attempt
-  feedback, and export the selected prompt as a reusable `best_prompt.yaml`.
+Use [GEPA](https://gepa.dev/), an optimizer that uses model-generated reflection on
+scored attempts, to improve an agent's instructions without changing model weights.
+GEPA can optimize text such as prompts, skills, and configurations. This recipe
+optimizes a single system prompt and saves it as a reusable prompt config.
+
+GEPA manages prompt search and selection. NeMo Gym executes the tasks, verifies
+the answers, and provides model server access for evaluation and reflection.
+
+The [house-style dates benchmark](../../benchmarks/house_style_dates/README.md)
+provides a small example: normalize dates using a hidden day-first convention.
+The baseline prompt specifies the output format but omits that convention. GEPA
+uses feedback from attempts to propose clearer instructions, then compares their
+validation scores.
 
 ## When to use it
 
-- Use this approach when you can change the prompt, have representative tasks and a
-  meaningful verifier, and want to search for instructions that improve the score.
-  It also works when you cannot update the model's weights, such as with a hosted model.
-- Compare prompts by hand when you have only a few known alternatives to evaluate.
-  GEPA is useful when you want a reflection model to propose revisions from feedback.
-- Consider training when you can update model weights and need behavior that prompt
-  changes alone do not achieve. Keep a held-out evaluation for either approach.
+Use this pattern when you can edit the agent's instructions and have representative
+tasks with a meaningful verifier. [GEPA's guide](https://gepa.dev/guides/#when-to-use-gepa)
+highlights these use cases:
+
+- **Expensive or slow rollouts:** use feedback from attempts to guide prompt revisions
+when evaluating many alternatives is costly.
+- **Limited data:** search with a small task set when you lack enough examples for
+fine-tuning. This recipe still requires tasks and feedback for optimization, plus
+separate validation and test tasks to assess the result.
+- **API-only model access:** improve instructions when model weights are unavailable.
+- **Readable changes:** inspect the revised instructions and reflection feedback
+alongside measured scores.
+- **Before or alongside training:** improve the prompt first, then consider supervised
+fine-tuning or reinforcement learning for further gains when you can update weights.
+
+Compare prompts by hand when you already have a few alternatives to test. Consider
+training when prompt changes are insufficient and you have the data, compute, and
+weight access it requires. These approaches can complement prompt optimization.
 
 ## How it works
 
-- `plan_benchmark("house_style_dates/search")` prepares train and validation tasks.
-  GEPA's `optimize_anything` evaluates the baseline, requests one candidate proposal
-  from `reflection_model`, and selects a prompt using validation scores.
-- `place_candidate` replaces the planned task's system message while preserving its
-  identity, other inputs, and verifier settings. The test split stays held out.
-- Graded rewards pass through unchanged. Model failures score zero with error feedback
-  for reflection. Masked outcomes and other ungraded results are attempted up to three
-  times, then raise so infrastructure failures do not become scores.
-- Evaluation and reflection run sequentially (`parallel=False`). Both use NeMo Gym's
-  model servers; the reflection client and HTTP pools close on success or failure.
+The recipe connects GEPA to NeMo Gym through an evaluator in [optimize.py](optimize.py):
 
-## Files
+1. **Setup.** Load a baseline prompt and separate train and validation
 
-- [optimize.py](optimize.py): candidate placement, evaluation, reflection, and prompt export.
-- [config.yaml](config.yaml): benchmark configuration plus the reflection model server.
-- [House-style dates](../../benchmarks/house_style_dates/README.md): data preparation,
-  baseline prompt, task wiring, and scoring contract.
-- [best_prompt.yaml](best_prompt.yaml): frozen reference prompt from a historical run.
-- [test_recipe.py](test_recipe.py): CPU checks of the optimizer and client integration.
+   tasks with `plan_benchmark`. Test tasks stay held out.
+2. In a loop:
+   1. **Evaluate a candidate prompt** Place the candidate in each task's system message and submit
+
+      it through `TaskRunner`. The agent server calls the policy model, and the resources
+        server verifies the answer. Return the reward, input, and output to GEPA as
+        Actionable Side Information (ASI), its term for diagnostic feedback.
+   2. **Reflect and select.** GEPA uses that feedback to request a revised prompt through
+
+      `ModelServerClient` and the `reflection_model` model server. This recipe allows up to three
+        proposals; GEPA selects the result using validation scores.
+3. **Save the selection.** Export `best_prompt.yaml` and the search history for inspection
+
+   and a separate held-out comparison.
+
+To reuse the pattern, supply an evaluator that places candidates in your task input
+and returns scores and useful feedback. NeMo Gym runs the tasks; GEPA controls the search.
+
+Graded rewards pass through unchanged. Model failures score zero with error feedback.
+Masked outcomes from NeMo Gym (not included in scores) and other ungraded results are attempted up to three times, then
+raise an exception so infrastructure failures do not become scores.
 
 ## Run
 
-Run these commands from the repository root with the environment containing NeMo Gym
-activated. This recipe depends on
-[PR #7450](https://github.com/NVIDIA-NeMo/Gym/pull/7450), which provides
-`ModelServerClient`; use a checkout that includes it until it merges.
+From the repository root, activate your NeMo Gym environment.
+Choose a policy model to answer tasks and a reflection model to propose prompt
+revisions. They can use the same model or different providers supported by Gym's
+model servers. The commands below use OpenAI as an example; for this configuration,
+set `openai_api_key` in local `env.yaml` with access to `gpt-6.1-terra` (policy) and
+`gpt-6.1-sol` (reflection). To use another provider, update the policy CLI flags and
+the reflection model configuration in [config.yaml](config.yaml).
 
-Install the recipe dependency:
+Install GEPA and prepare the [date benchmark](../../benchmarks/house_style_dates/README.md):
 
 ```sh
 uv pip install 'gepa==0.1.4'
-```
-
-Prepare the [date benchmark](../../benchmarks/house_style_dates/README.md):
-
-```sh
 gym eval prepare --benchmark house_style_dates
 ```
 
-Start Gym in terminal 1:
-
-<details>
-<summary>Model server setup</summary>
-
-Put your API key in local `env.yaml` as `openai_api_key`, then run:
+In terminal 1, start NeMo Gym using [config.yaml](config.yaml):
 
 ```sh
 gym env start --config cookbook/gepa/config.yaml \
@@ -74,37 +90,17 @@ gym env start --config cookbook/gepa/config.yaml \
   --model-api-key '${openai_api_key}'
 ```
 
-These model flags override `env.yaml` defaults. Check the head server's unprefixed
-`Uvicorn running on ...` line for its address; 11000 is the default, but can change.
+The flags configure the policy model; change the reflection model in `config.yaml`.
+If the head server starts on an address other than `127.0.0.1:11000`, update
+`registry_server` at the bottom of [optimize.py](optimize.py) to match.
 
-</details>
-
-The policy model is Terra (`gpt-6.1-terra`). The recipe's `config.yaml` also starts
-`reflection_model` with Sol (`gpt-6.1-sol`) and the same key. Both use the model
-server's default sampling and output budget. Your API key needs access to both aliases.
-Change the reflection server's model, endpoint or key in Gym config as needed;
-the policy model flags above apply to `policy_model`.
-
-Match `registry_server` at the bottom of `optimize.py` to that running server.
 In terminal 2, run the optimizer:
 
 ```sh
 python -m cookbook.gepa.optimize
 ```
 
-Stop NeMo Gym with Ctrl-C in terminal 1 when finished.
-
-## Cost and budget
-
-- Preparation and the CPU tests below make no paid model calls. Optimization and
-  held-out rollout collection make model calls and can incur provider charges.
-- The script permits one candidate proposal with `max_candidate_proposals=1` in
-  `optimize.py`. This limits proposals, not total model calls or spend: evaluating
-  prompts runs policy calls over tasks, reflection makes additional calls, and retries
-  can add calls. Held-out collection below requests 192 rollout outcomes.
-- For an independent search, choose a fresh `output_dir`. To resume an interrupted
-  search, rerun with the same directory and unchanged benchmark, policy, prompt, and
-  search settings. GEPA saves checkpoints and caches completed evaluations there.
+Results go to `results/gepa-house-style-dates/search/`.
 
 ## Check the result
 
@@ -116,22 +112,15 @@ The run writes to `results/gepa-house-style-dates/search/`:
 The command prints the path to `best_prompt.yaml`. A successful search may select
 the baseline; the output files alone do not establish an improvement.
 
-Run the CPU checks:
+### Compare on held-out tasks
 
-```sh
-python -m pytest --pyargs cookbook.gepa -q -o addopts=''
-```
+Compare the baseline prompt and GEPA's selected best prompt on the same held-out
+test tasks. Keep NeMo Gym running.
 
-These CPU tests use real GEPA, synthetic policy answers, and local reflection fixtures;
-they make no paid calls. They check integration behavior rather than model quality.
-For a separate held-out comparison, render each prompt into the flat test rows before
-calling `materialize_task`. The taskset routes these tasks to `single_agent_turn`;
-`plan_benchmark` already performs materialization for the optimizer, so `place_candidate`
-updates its planned inputs directly. Avoid `--prompt-config` on materialized rows:
-[#7445](https://github.com/NVIDIA-NeMo/Gym/issues/7445) tracks its failure to find
-template fields nested under `task_input`.
-
-After preparation and optimization, create both held-out inputs without model calls:
+The Python block below prepares both versions. It works around
+[#7445](https://github.com/NVIDIA-NeMo/Gym/issues/7445) by inserting the prompts
+before building episode requests. Once fixed, `gym eval run --prompt-config`
+should handle prompt insertion during evaluation.
 
 ```sh
 python - <<'PY'
@@ -154,14 +143,25 @@ for name, prompt_path in prompts.items():
 PY
 ```
 
-Then collect each input against the running deployment (these commands make model calls):
+Evaluate the baseline prompt on the held-out test tasks (this makes model calls):
 
 ```sh
-for name in baseline candidate; do
-  gym eval run --no-serve --agent house_style_dates_simple_agent \
-    --input "results/gepa-house-style-dates/$name/input.jsonl" \
-    --output "results/gepa-house-style-dates/$name/rollouts.jsonl" --num-repeats 2
-done
+gym eval run --no-serve --agent house_style_dates_simple_agent \
+  --input results/gepa-house-style-dates/baseline/input.jsonl \
+  --output results/gepa-house-style-dates/baseline/rollouts.jsonl --num-repeats 2
+```
+
+Evaluate GEPA's selected best prompt on the same tasks (this also makes model calls):
+
+```sh
+gym eval run --no-serve --agent house_style_dates_simple_agent \
+  --input results/gepa-house-style-dates/candidate/input.jsonl \
+  --output results/gepa-house-style-dates/candidate/rollouts.jsonl --num-repeats 2
+```
+
+Compare their scores:
+
+```sh
 gym eval compare \
   --baseline results/gepa-house-style-dates/baseline/rollouts.jsonl \
   --candidates results/gepa-house-style-dates/candidate/rollouts.jsonl \
@@ -170,12 +170,61 @@ gym eval compare \
 
 If the registry address is nondefault, append
 `++head_server.host=<host> ++head_server.port=<port>` to both collections.
-See Gym's [comparison guide](https://github.com/NVIDIA-NeMo/Gym/blob/main/fern/versions/latest/pages/evaluation/compare-results.mdx)
+See NeMo Gym's [comparison guide](https://github.com/NVIDIA-NeMo/Gym/blob/main/fern/versions/latest/pages/evaluation/compare-results.mdx)
 for interpreting the report and choosing repeat counts.
+
+<details>
+<summary>After #7445 is fixed (expected workflow; not yet validated)</summary>
+
+Once [#7445](https://github.com/NVIDIA-NeMo/Gym/issues/7445) is fixed, the
+benchmark-aware commands below should replace the Python preparation block and the
+current evaluation commands. Gym will prepare the held-out test tasks, apply each
+prompt, and manage the evaluation servers. Stop the deployment from the earlier
+Run section first; this version starts its own. These commands use the same OpenAI
+policy example as above.
+
+Evaluate the baseline prompt on the held-out test tasks:
+
+```sh
+gym eval run --benchmark house_style_dates --split benchmark \
+  --model-type openai_model --model gpt-6.1-terra \
+  --model-url https://api.openai.com/v1 --model-api-key '${openai_api_key}' \
+  --prompt-config benchmarks/house_style_dates/prompt.yaml --num-repeats 2 \
+  --output results/gepa-house-style-dates/baseline/rollouts.jsonl
+```
+
+Evaluate GEPA's selected best prompt on the same tasks:
+
+```sh
+gym eval run --benchmark house_style_dates --split benchmark \
+  --model-type openai_model --model gpt-6.1-terra \
+  --model-url https://api.openai.com/v1 --model-api-key '${openai_api_key}' \
+  --prompt-config results/gepa-house-style-dates/search/best_prompt.yaml --num-repeats 2 \
+  --output results/gepa-house-style-dates/candidate/rollouts.jsonl
+```
+
+Compare their scores:
+
+```sh
+gym eval compare \
+  --baseline results/gepa-house-style-dates/baseline/rollouts.jsonl \
+  --candidates results/gepa-house-style-dates/candidate/rollouts.jsonl \
+  --output-dir results/gepa-house-style-dates/comparison
+```
+
+</details>
+
+### Recorded results
 
 With Terra as the policy and Sol as the reflector, one proposal improved held-out
 test accuracy from **12/48 (25%)** for the baseline to **48/48 (100%)** for the selected
 prompt: a **75 percentage point** gain.
+
+This is a deliberately constructed synthetic example: the baseline prompt omits
+the day-first rule used by the verifier, and 36 of the 48 test tasks are ambiguous
+slash dates. Recovering that missing convention can therefore produce a large
+gain. This demonstrates the optimization workflow; it's for a reliable recipe rather than a representative workflow.
+
 There were zero failed, masked, unscored or missing outcomes. This run used 48 test
 tasks and one repeat per prompt; the commands above request two repeats for a fresh
 comparison. GEPA reused three train-cache entries during validation; those validation
@@ -191,30 +240,8 @@ Sample flips: 36 fail→pass, 0 pass→fail over 48 common tasks
 ```
 
 Confidence intervals were unavailable with one repeat. Both collections had 48 healthy
-rollout verdicts, zero unhealthy and zero unobserved. Raw artifacts remain local.
+rollout verdicts, zero unhealthy and zero unobserved.
 
-In a historical held-out comparison, the bundled [reference prompt](best_prompt.yaml)
-scored **95/96**, versus **29/96** for the baseline with GPT-4.1 mini (48 tasks,
-two repeats per prompt).
-That comparison predates the updated recipe and does not validate its reflection/client
-integration. A fresh search may retain the baseline; results vary.
+## Next steps
 
-## Adapt it
-
-- Select your benchmark with `plan_benchmark(...)`, load its baseline prompt, and
-  partition its tasks into separate train, validation, and held-out test sets.
-- This recipe covers JSONL rows today. Its `place_candidate` assumes a system message
-  at `task_input.responses_create_params.input`. Task folders need the candidate
-  placed in each task's input instead; changing only the benchmark name does not
-  implement that adaptation. See [#7448](https://github.com/NVIDIA-NeMo/Gym/issues/7448).
-- Change candidate placement and feedback to match your task input and verifier.
-  Preserve task identity and verifier settings, keep expected answers out of the
-  policy model's input, and leave GEPA's example rows unchanged for cache reuse.
-- Configure the policy and reflection model servers in NeMo Gym config. Adjust the
-  proposal budget in `optimize.py` and use a fresh output directory when changing the
-  benchmark or search settings.
-- Check your candidate-placement and scoring behavior with CPU tests, then evaluate
-  the baseline and frozen selection on the same held-out tasks. Inspect failures,
-  masks, and coverage alongside reward before claiming a gain.
-
-Code and fixture data: Apache-2.0.
+TODO: Add links to related cookbook recipes as more recipes become available.
