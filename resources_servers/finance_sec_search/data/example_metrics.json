@@ -17,9 +17,9 @@
     },
     "Json-dumped number of words (proxy for token count)": {
         "Total # non-null values": 5,
-        "Average": 965.8,
-        "Min": 964.0,
-        "Max": 968.0,
+        "Average": 971.8,
+        "Min": 970.0,
+        "Max": 974.0,
         "Standard deviation": 1.48
     },
     "Number of turns": {
