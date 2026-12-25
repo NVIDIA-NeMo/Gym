@@ -195,7 +195,9 @@ class WideSearchServer(SimpleResourcesServer):
 
         required = body.evaluation["required"]
         unique = body.evaluation["unique_columns"]
-        gold = pd.DataFrame(body.gold_answer)
+        # Read gold cells as extract_dataframe reads response cells, so "NA", "N/A", "None" and empty cells are
+        # missing values on both sides.
+        gold = pd.read_csv(StringIO(pd.DataFrame(body.gold_answer).to_csv(index=False)), dtype=str)
         gold.columns = [norm_column(column) for column in gold.columns]
         response_frame.columns = [norm_column(column) for column in response_frame.columns]
         if set(response_frame.columns) != set(required):
