@@ -228,6 +228,11 @@ def _mock_api_sequence(response_specs: list):
     return mock_request, [request_patch]
 
 
+def _start_verify(server: CritPtResourcesServer, problem_id: str, code: str = "x=1") -> asyncio.Task:
+    body = _make_verify_request(f"```python\n{code}\n```", problem_id=problem_id)
+    return asyncio.create_task(server.verify(body))
+
+
 def _stop_patches(patches):
     for p in patches:
         p.stop()
@@ -338,6 +343,8 @@ class TestApp:
                 task = asyncio.create_task(server.verify(_make_verify_request("```python\nx=1\n```", problem_id="p1")))
                 with pytest.raises(asyncio.TimeoutError):
                     await asyncio.wait_for(asyncio.shield(task), timeout=0.05)
+                resp = client.get("/status")
+                assert resp.json() == {"pending_batches": [1], "batch_size": 3}
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await task
@@ -345,8 +352,51 @@ class TestApp:
                 _stop_patches(patches)
 
         await add_one()
+        # Nobody waits for the batch any more, so it is gone.
         resp = client.get("/status")
-        assert resp.json() == {"pending_batches": [1], "batch_size": 3}
+        assert resp.json() == {"pending_batches": [], "batch_size": 3}
+
+    @pytest.mark.asyncio
+    async def test_a_stopped_run_leaves_no_submissions_for_the_next_run(self):
+        """A run is stopped while its submissions wait for a full batch; the next run on the server is graded alone."""
+        server = _make_server(_make_config(batch_size=3, verify_timeout_seconds=1.0))
+        mock_request, patches = _mock_api({"accuracy": 0.5, "timeout_rate": 0.0})
+        try:
+            stopped_run = [_start_verify(server, f"p{i}", code=f"stopped_run={i}") for i in (1, 2)]
+            await asyncio.sleep(0)
+            assert [list(batch["submissions"]) for batch in server._batches] == [["p1", "p2"]]
+            for request in stopped_run:
+                request.cancel()  # Gym cancels a request whose client disconnected.
+            await asyncio.gather(*stopped_run, return_exceptions=True)
+
+            next_run = [_start_verify(server, f"p{i}", code=f"next_run={i}") for i in (1, 2, 3)]
+            results = await asyncio.gather(*next_run, return_exceptions=True)
+        finally:
+            _stop_patches(patches)
+
+        batches = [call.kwargs["json"]["submissions"] for call in mock_request.call_args_list]
+        graded = [[submission["generated_code"].split("\n")[1] for submission in batch] for batch in batches]
+        assert graded == [["next_run=1", "next_run=2", "next_run=3"]]
+        assert [result.reward for result in results] == [0.5, 0.5, 0.5]
+
+    @pytest.mark.asyncio
+    async def test_the_submission_of_a_cancelled_request_counts_while_others_wait(self):
+        """One request of a run is cancelled: the others need its submission to fill their batch."""
+        server = _make_server(_make_config(batch_size=3, verify_timeout_seconds=1.0))
+        mock_request, patches = _mock_api({"accuracy": 0.5, "timeout_rate": 0.0})
+        try:
+            cancelled, waiting = _start_verify(server, "p1"), _start_verify(server, "p2")
+            await asyncio.sleep(0)
+            cancelled.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancelled
+            results = await asyncio.gather(waiting, _start_verify(server, "p3"))
+        finally:
+            _stop_patches(patches)
+
+        (call,) = mock_request.call_args_list
+        assert [submission["problem_id"] for submission in call.kwargs["json"]["submissions"]] == ["p1", "p2", "p3"]
+        assert [result.reward for result in results] == [0.5, 0.5]
 
     @pytest.mark.asyncio
     async def test_num_repeats_two_routes_duplicates_to_separate_batches(self):
