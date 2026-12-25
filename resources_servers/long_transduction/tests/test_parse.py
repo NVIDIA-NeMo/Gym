@@ -494,6 +494,21 @@ class TestParseCsvGrid:
         grid = _parse_csv_grid("", 2, 3)
         assert grid == [["", "", ""], ["", "", ""]]
 
+    @pytest.mark.parametrize("opening", ["```", "```csv", "~~~", "  ```csv  "])
+    def test_code_fence_does_not_shift_rows(self, opening):
+        closing = opening.strip()[:3]
+        grid = _parse_csv_grid(f"{opening}\n{CSV_EXPECTED_IDENTITY}\n{closing}", 2, 3)
+        assert grid == [["aa", "bb", "cc"], ["dd", "ee", "ff"]]
+
+    def test_code_fence_without_header_row(self):
+        grid = _parse_csv_grid("```\n[R0],aa,bb,cc\n[R1],dd,ee,ff\n```", 2, 3)
+        assert grid == [["aa", "bb", "cc"], ["dd", "ee", "ff"]]
+
+    def test_closing_fence_is_not_a_data_row(self):
+        # The model stopped one row early: the missing row is padded, not read from the fence.
+        grid = _parse_csv_grid("```csv\n,[C0],[C1],[C2]\n[R0],aa,bb,cc\n```", 2, 3)
+        assert grid == [["aa", "bb", "cc"], ["", "", ""]]
+
 
 class TestScoreCsvPermutation:
     def test_perfect_match(self):
@@ -643,6 +658,19 @@ class TestScoreVarExpandUnnumbered:
 
     def test_empty_output(self):
         assert score_var_expand_unnumbered("", VAR_EXPRS) == [(False, False, False)] * 3
+
+    def test_code_fence_does_not_shift_lines(self):
+        out = "```text\nbig dog\nblack cat\nred fox\n```"
+        assert score_var_expand_unnumbered(out, VAR_EXPRS) == [(True, True, True)] * 3
+
+    def test_line_with_inline_backticks_is_still_an_answer_line(self):
+        # Only a line that is a fence and nothing else is dropped, so this wrong answer keeps its position.
+        out = "```big dog```\nblack cat\nred fox"
+        assert score_var_expand_unnumbered(out, VAR_EXPRS) == [
+            (False, False, False),
+            (True, True, True),
+            (True, True, True),
+        ]
 
 
 @pytest.mark.parametrize("output", ["1+2=..", "1+2=1.2.3"])
