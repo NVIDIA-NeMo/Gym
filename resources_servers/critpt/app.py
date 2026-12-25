@@ -357,6 +357,7 @@ class CritPtResourcesServer(SimpleResourcesServer):
         }
 
     async def _await_batch(self, future: "asyncio.Future", problem_id: str, batch: Dict) -> Dict:
+        batch["waiters"] += 1
         try:
             # Shielded: a waiter's timeout must not cancel the batch's future for its siblings.
             return await asyncio.wait_for(asyncio.shield(future), timeout=self.config.verify_timeout_seconds)
@@ -387,6 +388,17 @@ class CritPtResourcesServer(SimpleResourcesServer):
                 problem_id,
             )
             raise
+        finally:
+            batch["waiters"] -= 1
+            if not batch["waiters"] and batch in self._batches:
+                # Every request for this batch was cancelled, as when a run is stopped. Left here, its submissions
+                # would be graded together with those of the next run.
+                LOG.warning(
+                    "CritPt dropped a batch at %d/%d submissions: every request waiting for it was cancelled.",
+                    len(batch["submissions"]),
+                    self.config.batch_size,
+                )
+                self._batches.remove(batch)
 
     async def verify(self, body: CritPtVerifyRequest) -> CritPtVerifyResponse:
         code = _extract_code(_extract_output_text(body))
@@ -413,6 +425,7 @@ class CritPtResourcesServer(SimpleResourcesServer):
                     "future": asyncio.get_running_loop().create_future(),
                     "submissions": {},
                     "submission_ids": {},
+                    "waiters": 0,
                 }
                 self._batches.append(target_batch)
 

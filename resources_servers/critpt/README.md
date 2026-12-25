@@ -43,6 +43,12 @@ already has it. With `num_repeats=N` and 70 problems, this produces N independen
 70 unique `problem_id`s — N AA API calls total, each scored as a separate run. Assumes
 uniform `num_repeats` across problems (which `gym eval run --no-serve` enforces).
 
+**Stopped runs**: a pending batch lasts only as long as a request waits for it. When the last one is
+cancelled, as when `gym eval run` is stopped, the server drops the batch, so the next run against the
+same servers is not graded together with leftover submissions. While other requests still wait, the
+submission of a cancelled one stays and counts towards the full batch. A cache directory keeps the
+dropped submissions too, and `replay` can still combine them with those of a later run.
+
 ## Grading errors
 
 Real runs send full batches of 70 real submissions only; a smoke run never calls AA (see below).
