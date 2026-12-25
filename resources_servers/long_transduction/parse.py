@@ -34,6 +34,18 @@ from pathlib import Path
 from typing import List, Optional
 
 
+# A line that only opens or closes a Markdown code fence, such as "```", "```csv" or "~~~".
+_CODE_FENCE_RE = re.compile(r"\s*(?:`{3,}|~{3,})\s*[\w+-]*\s*")
+
+
+def _positional_lines(text: str) -> list[str]:
+    """Return the lines that count toward positional matching: no blank lines and no code fence markers.
+
+    A fence marker is never an answer, so counting it would shift every answer line after it.
+    """
+    return [line for line in text.split("\n") if line.strip() and not _CODE_FENCE_RE.fullmatch(line)]
+
+
 def _normalize_expr(expr: str) -> str:
     """Strip all whitespace: '5 + 6 - 3' and '5+6-3' both become '5+6-3'."""
     return re.sub(r"\s+", "", expr.strip())
@@ -381,12 +393,12 @@ def score_var_expand_unnumbered(
 ) -> list[tuple[bool, bool, bool]]:
     """Score the unnumbered variable-expansion task by positional line matching.
 
-    Each non-empty model-output line is matched positionally to the expected
-    items. Returns one (copy_correct, answer_correct, self_consistent) per
-    expected item — the three signals are identical (see
+    Each non-empty model-output line that is not a code fence marker is matched
+    positionally to the expected items. Returns one (copy_correct, answer_correct,
+    self_consistent) per expected item — the three signals are identical (see
     score_var_expand_numbered). All-False for a missing line.
     """
-    parsed = [line.strip() for line in model_output.split("\n") if line.strip()]
+    parsed = _positional_lines(model_output)
     scores: list[tuple[bool, bool, bool]] = []
     for i, expected in enumerate(expressions):
         if i >= len(parsed):
@@ -400,11 +412,12 @@ def score_var_expand_unnumbered(
 def _parse_csv_grid(text: str, n_rows: int, n_cols: int) -> list[list[str]]:
     """Parse a CSV with optional row/col headers into an n_rows × n_cols cell grid.
 
-    The first line is treated as a header and skipped when it starts with ','.
+    Blank lines and code fence markers are skipped. The first remaining line is
+    treated as a header and skipped when it starts with ','.
     Each data line's first comma-separated token is the row label and is skipped.
     Missing cells are padded with empty strings.
     """
-    lines = [line for line in text.split("\n") if line.strip()]
+    lines = _positional_lines(text)
     start = 1 if (lines and lines[0].startswith(",")) else 0
     grid: list[list[str]] = []
     for line in lines[start : start + n_rows]:
