@@ -1,0 +1,27 @@
+config_paths:
+- resources_servers/geobenchx/configs/geobenchx.yaml
+
+geobenchx_agent:
+  _inherit_from: geobenchx_simple_agent
+  responses_api_agents:
+    simple_agent:
+      resources_server:
+        type: resources_servers
+        name: geobenchx_resources_server
+      model_server:
+        type: responses_api_models
+        name: policy_model
+      datasets:
+      - name: geobenchx
+        type: benchmark
+        jsonl_fpath: benchmarks/geobenchx/data/geobenchx_benchmark.jsonl
+        prompt_config: null
+        prepare_script: benchmarks/geobenchx/prepare.py
+        num_repeats: 1
+
+geobenchx_catalog_environment_server:
+  _inherit_from: geobenchx_environment_server
+  environment_servers:
+    legacy_agent:
+      agent_server:
+        name: geobenchx_agent
