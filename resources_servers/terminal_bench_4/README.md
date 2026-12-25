@@ -66,11 +66,13 @@ ephemeral-storage-limit eviction.
 Setup failures, node-pressure evictions, sandbox losses outside the agent's run, and a
 verifier that fails to start retain their existing infrastructure-error handling.
 
-A sandbox that stops answering while mini-SWE runs, with no such report, is often the
+A sandbox that gives no command status until the provider's recovery deadline
+(`provider_status_unavailable`) while mini-SWE runs, with no such report, is often the
 agent's own doing, so the official grade of what the agent left stands. The row keeps
 the failure events as observations and sets `sandbox_lost_mid_run: true`. A trial stays
-an infrastructure failure when the agent had already ended, when no saved trajectory
-shows that it ever started, or when the verifier could not grade it.
+an infrastructure failure after any other failed request (refused credentials, an
+invalid response, a single timeout), when the agent had already ended, when no saved
+trajectory shows that it ever started, or when the verifier could not grade it.
 
 `retry_lost_sandbox: true` on this server runs such a trial again instead, up to the
 run's attempt limit; use it only when the cause is known to be infrastructure. Every

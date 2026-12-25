@@ -21,6 +21,7 @@ from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
     AGENT_ROUTE_FAILED,
     HARNESS_TERMINATION_UNCONFIRMED,
+    PROVIDER_STATUS_UNAVAILABLE,
     FailureBoundary,
     FailureReportRow,
     NeMoGymFunctionCallOutput,
@@ -389,6 +390,7 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
         run_result = None
         cleanup_failure = cleanup_termination = None
         execution_failure = None
+        sandbox_lost = False
         try:
             await self.sandbox.upload(local_config, f"{remote}/config.yaml")
             await self.sandbox.upload(
@@ -429,6 +431,7 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
             termination = HarnessOutcome(reason="infrastructure_error", detail=f"{type(error).__name__}: {error}")
             execution_failure = agent_route_failure(error, operation="harness.run", stage="agent")
             execution_failure.__cause__ = error
+            sandbox_lost = isinstance(error, NgFailureEvent) and error.failure_kind == PROVIDER_STATUS_UNAVAILABLE
         finally:
             try:
                 await self.close()
@@ -485,9 +488,10 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
                 termination = HarnessOutcome(
                     reason="infrastructure_error", detail=status or "mini-SWE produced no trajectory"
                 )
-        # The sandbox stopped answering while mini-SWE was working: it records an exit status whenever its loop ends, a
-        # model-server error included. Without a saved trajectory it may never have started.
-        lost_mid_run = execution_failure is not None and native_trajectory is not None and not info.get("exit_status")
+        # The sandbox gave no command status until the provider's recovery deadline, while mini-SWE was working: it
+        # records an exit status whenever its loop ends, a model-server error included. Without a saved trajectory it
+        # may never have started. Any other failed request (credentials, protocol, one timeout) is no such evidence.
+        lost_mid_run = sandbox_lost and native_trajectory is not None and not info.get("exit_status")
         if cleanup_termination is not None and termination.reason != "nonzero_exit":
             # Only a native limit or format stop settles the run without a submitted answer; otherwise, a submission
             # included, the failed cleanup is the run's failure.

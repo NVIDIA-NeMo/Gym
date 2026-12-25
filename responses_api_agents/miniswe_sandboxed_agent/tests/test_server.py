@@ -1419,16 +1419,36 @@ async def test_real_harness_cleanup_failure_reaches_verify_and_recovery(
     assert _policy_replay_is_unsupported(row)
 
 
+def _sandbox_error(error):
+    from nemo_gym.core.failure_kinds import PROVIDER_COMMAND_OUTCOME_UNKNOWN, PROVIDER_STATUS_UNAVAILABLE
+    from nemo_gym.sandbox.providers.opensandbox.failures import opensandbox_failure
+
+    details = {
+        "lost": {"failure_kind": PROVIDER_STATUS_UNAVAILABLE},
+        "credentials": {"http_status": 403},
+        "protocol": {"failure_kind": PROVIDER_COMMAND_OUTCOME_UNKNOWN},
+        "one_timeout": {"cause": TimeoutError()},
+    }
+    if error == "untyped":
+        return TimeoutError("early request timeout")
+    return opensandbox_failure(operation="command status", sandbox_id="test", **details[error])
+
+
 @pytest.mark.parametrize("cleanup_fails", [True, False])
 @pytest.mark.parametrize("retry", [False, True])
-@pytest.mark.parametrize("agent", ["working", "Submitted", "ServiceUnavailableError", "unknown"])
+@pytest.mark.parametrize(
+    "agent,error",
+    [(agent, "lost") for agent in ("working", "Submitted", "ServiceUnavailableError", "unknown")]
+    + [("working", error) for error in ("credentials", "protocol", "one_timeout", "untyped")],
+)
 async def test_a_trial_that_lost_its_sandbox_is_graded_as_left_unless_the_run_retries_it(
-    fixture, monkeypatch, tmp_path, agent, retry, cleanup_fails
+    fixture, monkeypatch, tmp_path, agent, error, retry, cleanup_fails
 ):
     """The agent's command is lost, and the verifier still grades what is in the sandbox.
 
     For an agent that was still working that grade is the result, unless the run asks for a retry. An agent that had
-    ended (on a model-server error, say) or that may never have started leaves an infrastructure failure.
+    ended (on a model-server error, say) or that may never have started leaves an infrastructure failure, and so does
+    a failed request that does not show the sandbox was lost.
     """
     from nemo_gym.core import FailureReportRow
     from responses_api_agents.miniswe_sandboxed_agent.harness import MiniSWEHarness
@@ -1454,7 +1474,7 @@ async def test_a_trial_that_lost_its_sandbox_is_graded_as_left_unless_the_run_re
         actual._download_artifact = AsyncMock(
             return_value=trajectory, side_effect=OSError("no trajectory") if agent == "unknown" else None
         )
-        actual.sandbox.exec = AsyncMock(side_effect=OSError("command status unavailable beyond recovery deadline"))
+        actual.sandbox.exec = AsyncMock(side_effect=_sandbox_error(error))
         return actual
 
     monkeypatch.setattr(module, "MiniSWEHarness", harness)
@@ -1464,9 +1484,11 @@ async def test_a_trial_that_lost_its_sandbox_is_graded_as_left_unless_the_run_re
     assert row["reward"] == 0.75 and row["termination"]["reason"] == "infrastructure_error"
     operations = {event["operation"] for event in row[FailureReportRow.EVENTS].values()}
     assert "harness.run" in operations, "the lost sandbox stays on the row"
-    if agent != "working":
+    if agent != "working" or error != "lost":
         assert "sandbox_lost_mid_run" not in row and row["_ng_failure_class"] == "infrastructure_error"
+        assert row[FailureReportRow.FAILURE_ID] in row[FailureReportRow.EVENTS]
         assert decision.action.value == "stop" and len(store.failures()) == 1
+        assert "scored" not in decision.counts and store.selected("success") == []
         return
     assert row["sandbox_lost_mid_run"] is True
     if retry:
