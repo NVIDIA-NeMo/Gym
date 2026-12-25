@@ -691,6 +691,44 @@ class TestLiteLLMModelServer:
 
         assert exc_info.value is provider_error
 
+    @pytest.mark.parametrize("api", ["responses", "chat/completions"])
+    def test_http_routes_return_an_opted_in_provider_refusal(self, api) -> None:
+        server = _make_server(provider_refusal_codes=["bio_policy"])
+        error = ClientResponseError(SimpleNamespace(real_url="https://litellm.example/v1"), (), status=400)
+        error.response_content = b'{"error":{"code":"bio_policy","message":"Declined."}}'
+        server._client = MagicMock(spec=NeMoGymAsyncOpenAI)
+        server._client.create_response = AsyncMock(side_effect=error)
+        server._client.create_chat_completion = AsyncMock(side_effect=error)
+        app = server.setup_webserver()
+        server.setup_exception_middleware(app)
+        body = {"input": "hello"} if api == "responses" else {"messages": [{"role": "user", "content": "hello"}]}
+
+        response = TestClient(app).post(f"/v1/{api}", json=body)
+
+        assert response.status_code == 200
+        payload = response.json()
+        if api == "responses":
+            assert payload["output"][0]["content"] == [{"type": "refusal", "refusal": "Declined."}]
+            assert payload["usage"] is None
+        else:
+            assert payload["choices"][0]["message"]["refusal"] == "Declined."
+        assert payload["metrics"]["provider_http_refusal"]["error_code"] == "bio_policy"
+
+    @pytest.mark.parametrize("codes,code", [([], "bio_policy"), (["bio_policy"], "content_filter")])
+    async def test_responses_raises_a_refusal_that_is_not_opted_in(self, codes, code) -> None:
+        provider_error = ClientResponseError(
+            SimpleNamespace(real_url="https://litellm.example.com/v1/responses"), (), status=400
+        )
+        provider_error.response_content = f'{{"error":{{"code":"{code}","message":"Declined."}}}}'.encode()
+        server = _make_server(provider_refusal_codes=codes)
+        server._client = MagicMock(spec=NeMoGymAsyncOpenAI)
+        server._client.create_response = AsyncMock(side_effect=provider_error)
+
+        with pytest.raises(ClientResponseError) as exc_info:
+            await server.responses(body=NeMoGymResponseCreateParamsNonStreaming(input="hello"))
+
+        assert exc_info.value is provider_error
+
     @pytest.mark.parametrize("allowed,expected", [([], 500), ([429], 500), ([400], 400)])
     @pytest.mark.parametrize("api", ["responses", "chat/completions"])
     @pytest.mark.parametrize("stream", [False, True])

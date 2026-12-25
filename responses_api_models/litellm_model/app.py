@@ -32,6 +32,7 @@ from contextlib import asynccontextmanager
 from typing import Any, Dict, Optional
 from uuid import uuid4
 
+from aiohttp import ClientResponseError
 from fastapi import FastAPI
 
 from nemo_gym.client import request
@@ -43,6 +44,7 @@ from nemo_gym.models import Body, ChatCompletionsConverter
 from nemo_gym.models.chat_completions_converter import _usage_detail
 from nemo_gym.trajectory import extract_cache_write_tokens
 from responses_api_models.openai_model.app import SimpleModelServer, SimpleModelServerConfig
+from responses_api_models.openai_model.provider_refusals import provider_refusal, refusal_response
 
 
 logger = logging.getLogger(__name__)
@@ -369,6 +371,15 @@ class LiteLLMModelServer(SimpleModelServer):
         async def create_and_validate() -> NeMoGymResponse:
             try:
                 openai_response_dict = await self._client.create_response(**body_dict)
+            except ClientResponseError as error:
+                raw_body = getattr(error, "response_content", None)
+                refusal = provider_refusal(error.status, raw_body, self.config.provider_refusal_codes)
+                if refusal is None:
+                    logger.error("LiteLLM API call failed: %s", _sanitize_error(error))
+                    raise
+                return NeMoGymResponse.model_validate(
+                    refusal_response(self.config.openai_model, refusal, raw_body, request=body_dict)
+                )
             except Exception as e:
                 logger.error("LiteLLM API call failed: %s", _sanitize_error(e))
                 raise
