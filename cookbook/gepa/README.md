@@ -61,9 +61,12 @@ The recipe connects GEPA to NeMo Gym through an evaluator in [optimize.py](optim
 To reuse the pattern, supply an evaluator that places candidates in your task input
 and returns scores and useful feedback. NeMo Gym runs the tasks; GEPA controls the search.
 
-Graded rewards pass through unchanged. Model failures score zero with error feedback.
-Masked outcomes from NeMo Gym (not included in scores) and other ungraded results are attempted up to three times, then
-raise an exception so infrastructure failures do not become scores.
+Graded rewards pass through unchanged, including zero for wrong answers. Masked, ungraded, nonfinite,
+and failed outcomes (including model failures) abort with diagnostics; this small
+recipe does not retry them or turn them into scores. GEPA's evaluation cache is
+disabled because version 0.1.4 can reuse train entries during validation. Use a
+fresh output directory for each search; resuming a partial search is not supported.
+An aborted search does not export `best_prompt.yaml` or `search_history.json`.
 
 ## Run
 
@@ -146,7 +149,10 @@ PY
 Evaluate the baseline prompt on the held-out test tasks (this makes model calls):
 
 ```sh
-gym eval run --no-serve --agent house_style_dates_simple_agent \
+gym eval run --no-serve --config cookbook/gepa/config.yaml \
+  --model-type openai_model --model gpt-6.1-terra \
+  --model-url https://api.openai.com/v1 --model-api-key '${openai_api_key}' \
+  --agent house_style_dates_simple_agent \
   --input results/gepa-house-style-dates/baseline/input.jsonl \
   --output results/gepa-house-style-dates/baseline/rollouts.jsonl --num-repeats 2
 ```
@@ -154,7 +160,10 @@ gym eval run --no-serve --agent house_style_dates_simple_agent \
 Evaluate GEPA's selected best prompt on the same tasks (this also makes model calls):
 
 ```sh
-gym eval run --no-serve --agent house_style_dates_simple_agent \
+gym eval run --no-serve --config cookbook/gepa/config.yaml \
+  --model-type openai_model --model gpt-6.1-terra \
+  --model-url https://api.openai.com/v1 --model-api-key '${openai_api_key}' \
+  --agent house_style_dates_simple_agent \
   --input results/gepa-house-style-dates/candidate/input.jsonl \
   --output results/gepa-house-style-dates/candidate/rollouts.jsonl --num-repeats 2
 ```
@@ -216,22 +225,19 @@ gym eval compare \
 
 ### Recorded results
 
-With Terra as the policy and Sol as the reflector, one proposal improved held-out
-test accuracy from **12/48 (25%)** for the baseline to **48/48 (100%)** for the selected
-prompt: a **75 percentage point** gain.
+A fresh run of the current cache-disabled recipe used `gpt-6.1-terra` as the
+policy and `gpt-6.1-sol` for reflection, with GEPA 0.1.4. Search used the full
+48-task train and 48-task validation sets. GEPA made three proposals and 114
+evaluator calls: two full 48-task validation evaluations and 18 train evaluations
+in three-task minibatches (nine distinct train tasks, each evaluated for the
+parent and proposal). It selected the first proposal, which explicitly adds the
+day-first rule; validation accuracy rose from 25% to 100%.
 
-This is a deliberately constructed synthetic example: the baseline prompt omits
-the day-first rule used by the verifier, and 36 of the 48 test tasks are ambiguous
-slash dates. Recovering that missing convention can therefore produce a large
-gain. This demonstrates the optimization workflow; it's for a reliable recipe rather than a representative workflow.
-
-There were zero failed, masked, unscored or missing outcomes. This run used 48 test
-tasks and one repeat per prompt; the commands above request two repeats for a fresh
-comparison. GEPA reused three train-cache entries during validation; those validation
-tasks were checked separately and all passed. The held-out collections used fresh
-calls throughout. A single run on this synthetic task does not establish general performance.
-
-The saved `gym eval compare` output for that one-repeat run was:
+The selected prompt was frozen before comparing both prompts on the same 48
+held-out test tasks, with two repeats each (96 outcomes per prompt). Baseline
+accuracy was **24/96 (25%)**, versus **96/96 (100%)** for the selection: a
+**75 percentage point** gain. Both arms used the same deployment and default
+sampling settings. The saved `gym eval compare` output was:
 
 ```text
 Metric        Baseline  Candidate  Delta
@@ -239,8 +245,23 @@ mean/reward   0.2500    1.0000     +0.7500 (+300.0%)
 Sample flips: 36 fail→pass, 0 pass→fail over 48 common tasks
 ```
 
-Confidence intervals were unavailable with one repeat. Both collections had 48 healthy
-rollout verdicts, zero unhealthy and zero unobserved.
+The comparison reported a 95% interval of [0.7500, 0.7500] for the reward delta:
+both repeats had identical accuracy. This degenerate interval describes repeat
+variation on these fixed tasks, not uncertainty over other tasks; SciPy also
+warned about precision loss for nearly identical values. Each collection had 96
+healthy rollout verdicts, zero unhealthy and zero unobserved, with no failed,
+masked, unscored or missing outcomes.
+
+An initial search was interrupted to enable model-call capture explicitly;
+its partial state was not resumed or used for selection. The shorter held-out
+commands failed before model calls because collection needed the complete config
+and policy definition. The commands above include the flags used successfully.
+
+This is a deliberately constructed synthetic example: the baseline prompt omits
+the day-first rule used by the verifier, and 36 of the 48 test tasks are ambiguous
+slash dates. Recovering that missing convention can therefore produce a large
+gain. This run demonstrates the current optimization workflow; it does not
+establish general performance.
 
 ## Next steps
 

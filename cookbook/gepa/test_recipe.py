@@ -6,6 +6,7 @@
 import asyncio
 import json
 from collections.abc import Iterator
+from contextlib import nullcontext
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -89,7 +90,8 @@ def test_optimizer_separates_train_validation_and_excludes_held_out_tasks(
     def runner(selected: list[dict[str, object]], *, registry_server: BaseServerConfig) -> SimpleNamespace:
         assert registry_server == registry
         by_id = {row["task_id"]["task_id"]: row for row in selected}
-        assert set(by_id) == expected["train"] | expected["validation"]
+        assert len(by_id) == 1
+        assert set(by_id) <= expected["train"] | expected["validation"]
 
         async def run_task(task_id: str) -> RolloutOutcome:
             assert task_id in by_id
@@ -99,6 +101,8 @@ def test_optimizer_separates_train_validation_and_excludes_held_out_tasks(
         return SimpleNamespace(run_task=run_task)
 
     def search(*, dataset, valset, evaluator, **kwargs) -> SimpleNamespace:
+        assert kwargs["config"].engine.max_candidate_proposals == 3
+        assert kwargs["config"].engine.cache_evaluation is False
         assert {row["task_id"]["task_id"] for row in dataset} == expected["train"]
         assert {row["task_id"]["task_id"] for row in valset} == expected["validation"]
         for example in dataset + valset:
@@ -108,9 +112,8 @@ def test_optimizer_separates_train_validation_and_excludes_held_out_tasks(
     monkeypatch.setattr(optimizer_module, "plan_benchmark", plan)
     monkeypatch.setattr(optimizer_module, "TaskRunner", runner)
     monkeypatch.setattr(optimizer_module, "optimize_anything", search)
-    optimizer_module.optimize(
-        reflection_lm=lambda prompt: "unused", output_dir=tmp_path / "search", registry_server=registry
-    )
+    monkeypatch.setattr(optimizer_module, "ModelServerClient", lambda *args, **kwargs: nullcontext(lambda p: "unused"))
+    optimizer_module.optimize(output_dir=tmp_path / "search", registry_server=registry)
     assert planned_names == ["house_style_dates/search"]
     assert set(evaluated) == expected["train"] | expected["validation"]
     assert set(evaluated).isdisjoint(expected["test"] | expected["example"])
@@ -160,8 +163,13 @@ def reflection_server() -> Iterator[SimpleNamespace]:
     state = SimpleNamespace(body=response("proposed prompt"), status=200, paths=[], inputs=[])
 
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def do_GET(self) -> None:
             state.paths.append(self.path)
+            if self.path == "/":
+                self.reply(200, {})
+                return
             assert self.path == "/global_config_dict_yaml"
             config = {
                 "reflection_model": {
@@ -207,6 +215,7 @@ def test_reflection_uses_model_server_client_and_closes_both_event_loops(
     optimizer_module: ModuleType,
     reflection_server: SimpleNamespace,
     failure: str | None,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     from aiohttp import ClientResponseError
 
@@ -218,6 +227,10 @@ def test_reflection_uses_model_server_client_and_closes_both_event_loops(
             sessions.append(get_global_aiohttp_client())
             loops.append(asyncio.get_running_loop())
             assert not sessions[-1].closed
+            # Keep a real pooled connection: an unused session misses aiohttp's loop-bound close Future.
+            registry = reflection_server.registry
+            async with sessions[-1].get(f"http://{registry.host}:{registry.port}/") as response:
+                await response.read()
             if fail_evaluation:
                 raise RuntimeError("evaluation failed")
             return RolloutOutcome(reward=0.5)
@@ -276,6 +289,8 @@ def test_reflection_uses_model_server_client_and_closes_both_event_loops(
     assert sessions[0] is not reflection_sessions[0]
     if failure is None:
         assert sessions[0] is not sessions[3] and loops[0] is not loops[3]
+    assert "Task exception was never retrieved" not in caplog.text
+    assert "attached to a different loop" not in caplog.text
     assert reflection_server.paths.count("/global_config_dict_yaml") == (2 if failure is None else 1)
     assert reflection_server.inputs == [
         {"input": prompt} for prompt in ("first reflection", "second reflection") * (2 if failure is None else 1)
@@ -336,13 +351,20 @@ def test_real_gepa_selects_and_exports_the_prompt(
         return SimpleNamespace(run_task=run_task)
 
     monkeypatch.setattr(optimizer_module, "TaskRunner", runner)
+    # One revision suffices to check selection, export, and both clients' cleanup.
+    engine_config = optimizer_module.EngineConfig
+    monkeypatch.setattr(
+        optimizer_module,
+        "EngineConfig",
+        lambda **kwargs: engine_config(**{**kwargs, "max_candidate_proposals": 1}),
+    )
     best = optimizer_module.optimize(output_dir=tmp_path / "search", registry_server=registry)
     (reflection_input,) = reflection_server.inputs
     reflection_prompt = reflection_input["input"]
     assert "wrong" in reflection_prompt and "reward" in reflection_prompt
     assert {row["task_input"]["split"] for row in planned.rows} == {"train", "validation"}
     assert {split for split, _ in calls} == {"train", "validation"}
-    assert len({id(session) for session in sessions}) == 2
+    assert len({id(session) for session in sessions}) == len(sessions)
     assert all(session.closed for session in sessions)
     history = json.loads((best.parent / "search_history.json").read_text())
     assert history["val_aggregate_scores"] == [0.0, 1.0]
@@ -357,10 +379,19 @@ def test_real_gepa_selects_and_exports_the_prompt(
 @pytest.mark.parametrize(
     "outcome,diagnostic",
     [
-        (RolloutOutcome(reward=None), "score=None"),
-        (RolloutOutcome(reward=float("nan")), "score=nan"),
-        (RolloutOutcome(reward=float("inf")), "score=inf"),
-        (RolloutOutcome(reward=float("-inf")), "score=-inf"),
+        (RolloutOutcome(reward=None), "reward=None"),
+        (
+            RolloutOutcome(
+                reward=0.0,
+                failure=TaskFailure(
+                    kind="model_context_limit", source="environment", delivery="delivered", reason="model failed"
+                ),
+            ),
+            "model failed",
+        ),
+        (RolloutOutcome(reward=float("nan")), "reward=nan"),
+        (RolloutOutcome(reward=float("inf")), "reward=inf"),
+        (RolloutOutcome(reward=float("-inf")), "reward=-inf"),
         (RolloutOutcome(reward=0.0, masked=True), "masked=True"),
         (
             RolloutOutcome(
@@ -411,14 +442,14 @@ def test_ungraded_scores_abort_and_close_the_client(
     )
     monkeypatch.setattr(optimizer_module, "TaskRunner", runner)
     output = tmp_path / "search"
+    monkeypatch.setattr(optimizer_module, "ModelServerClient", lambda *args, **kwargs: nullcontext(reflect))
     with pytest.raises(RuntimeError, match="no valid score") as raised:
         optimizer_module.optimize(
-            reflection_lm=reflect,
             output_dir=output,
             registry_server=BaseServerConfig(host="127.0.0.1", port=11000),
         )
     assert diagnostic in str(raised.value)
-    assert len(sessions) == 3 and all(session.closed for session in sessions)
+    assert len(sessions) == 1 and all(session.closed for session in sessions)
     assert not (output / "best_prompt.yaml").exists()
 
 
@@ -438,7 +469,7 @@ def small_plan(monkeypatch: pytest.MonkeyPatch, optimizer_module: ModuleType) ->
 
 
 @pytest.mark.usefixtures("small_plan")
-def test_one_runner_reuses_config_and_replaces_candidates_by_stable_task_id(
+def test_fresh_runners_place_candidates_without_mutating_tasks(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, optimizer_module: ModuleType
 ) -> None:
     planned = optimizer_module.plan_benchmark("house_style_dates/search")
@@ -485,13 +516,12 @@ def test_one_runner_reuses_config_and_replaces_candidates_by_stable_task_id(
     monkeypatch.setattr(optimizer_module, "optimize_anything", search)
     monkeypatch.setattr("nemo_gym.rollouts.rollout_collection.setup_server_client_utils", setup_server_client)
     monkeypatch.setattr(RolloutCollectionHelper, "run_outcomes", run_outcomes)
-    optimizer_module.optimize(
-        reflection_lm=lambda prompt: "unused", output_dir=tmp_path / "search", registry_server=registry
-    )
+    monkeypatch.setattr(optimizer_module, "ModelServerClient", lambda *args, **kwargs: nullcontext(lambda p: "unused"))
+    optimizer_module.optimize(output_dir=tmp_path / "search", registry_server=registry)
 
-    assert len(runners) == 1
-    assert set(runners[0].task_ids()) == {"0", "1", "2"}
-    assert config_reads == [registry]
+    assert len(runners) == 3
+    assert [runner.task_ids() for runner in runners] == [["2"], ["0"], ["2"]]
+    assert config_reads == [registry] * 3
     assert [row["task_id"]["task_id"] for row in dispatched] == ["2", "0", "2"]
     assert [row["task_input"]["responses_create_params"]["input"][0]["content"] for row in dispatched] == [
         candidate,
@@ -500,131 +530,6 @@ def test_one_runner_reuses_config_and_replaces_candidates_by_stable_task_id(
     ]
     assert len({row["_ng_rollout_id"] for row in dispatched}) == 3
     assert planned.rows == original
-
-
-@pytest.mark.usefixtures("small_plan")
-@pytest.mark.parametrize(
-    "outcomes,expected_score,error",
-    [
-        ([RolloutOutcome(reward=0.375)], 0.375, None),
-        ([RolloutOutcome(reward=0.0)], 0.0, None),
-        ([RolloutOutcome(reward=None), RolloutOutcome(reward=0.75)], 0.75, None),
-        ([RolloutOutcome(reward=1.0, masked=True), RolloutOutcome(reward=0.5)], 0.5, None),
-        *[
-            (
-                [
-                    RolloutOutcome(
-                        reward=None,
-                        failure=TaskFailure(
-                            kind=kind, source="environment", delivery="delivered", reason="model diagnostic"
-                        ),
-                    )
-                ],
-                0.0,
-                "model diagnostic",
-            )
-            for kind in ("model_context_limit", "model_policy_response_timeout", "agent_invalid_output")
-        ],
-        (
-            [
-                RolloutOutcome(
-                    reward=None,
-                    failure=TaskFailure(
-                        kind="model_context_limit", source="collector", delivery="delivered", http_status=503
-                    ),
-                ),
-                RolloutOutcome(reward=0.25),
-            ],
-            0.25,
-            None,
-        ),
-        (
-            [
-                RolloutOutcome(
-                    reward=0.0,
-                    masked=True,
-                    failure=TaskFailure(kind="model_context_limit", source="environment", delivery="delivered"),
-                ),
-                RolloutOutcome(reward=0.5),
-            ],
-            0.5,
-            None,
-        ),
-    ],
-)
-def test_evaluator_handles_outcomes_by_cause(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    optimizer_module: ModuleType,
-    outcomes: list[RolloutOutcome],
-    expected_score: float,
-    error: str | None,
-) -> None:
-    calls = []
-
-    def runner(rows: list[dict[str, object]], *, registry_server: BaseServerConfig) -> SimpleNamespace:
-        async def run_task(task_id: str) -> RolloutOutcome:
-            calls.append(task_id)
-            return outcomes[len(calls) - 1]
-
-        return SimpleNamespace(task_ids=lambda: ["task"], run_task=run_task)
-
-    def search(*, evaluator, valset, **kwargs) -> SimpleNamespace:
-        score, feedback = evaluator("candidate", valset[0])
-        assert score == expected_score
-        assert feedback["reward"] == expected_score
-        assert feedback.get("error") == error
-        return SimpleNamespace(best_candidate="candidate", to_dict=lambda: {})
-
-    monkeypatch.setattr(optimizer_module, "TaskRunner", runner)
-    monkeypatch.setattr(optimizer_module, "optimize_anything", search)
-    optimizer_module.optimize(
-        reflection_lm=lambda prompt: "unused",
-        output_dir=tmp_path / "search",
-        registry_server=BaseServerConfig(host="127.0.0.1", port=11000),
-    )
-    assert calls == ["0"] * len(outcomes)
-
-
-@pytest.mark.usefixtures("small_plan")
-def test_real_gepa_resumes_completed_evaluations_after_abort(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, optimizer_module: ModuleType
-) -> None:
-    calls = []
-    abort = True
-
-    def runner(rows: list[dict[str, object]], *, registry_server: BaseServerConfig) -> SimpleNamespace:
-        task_ids = {row["task_id"]["task_id"] for row in rows}
-
-        async def run_task(selected_id: str) -> RolloutOutcome:
-            assert selected_id in task_ids
-            calls.append(selected_id)
-            get_global_aiohttp_client()
-            if abort and selected_id == "1":
-                return RolloutOutcome(reward=None)
-            return RolloutOutcome(reward=1.0)
-
-        return SimpleNamespace(run_task=run_task)
-
-    def reflect(prompt: str) -> str:
-        return f"```\n{load_prompt_config(str(optimizer_module._PROMPT)).system}\n```"
-
-    monkeypatch.setattr(optimizer_module, "TaskRunner", runner)
-    output = tmp_path / "search"
-    registry = BaseServerConfig(host="127.0.0.1", port=11000)
-    with pytest.raises(RuntimeError, match="after 3 tries"):
-        optimizer_module.optimize(reflection_lm=reflect, output_dir=output, registry_server=registry)
-    assert calls == ["0", "1", "1", "1"]
-    assert list((output / "fitness_cache").glob("*.pkl"))
-
-    abort = False
-    best = optimizer_module.optimize(reflection_lm=reflect, output_dir=output, registry_server=registry)
-    assert calls.count("0") == 1
-    assert calls.count("1") == 4
-    assert best.exists() and (output / "gepa_state.bin").exists()
-    completed_calls = list(calls)
-    optimizer_module.optimize(reflection_lm=reflect, output_dir=output, registry_server=registry)
-    assert calls == completed_calls
 
 
 def test_candidate_placement_preserves_identity_and_inputs(optimizer_module: ModuleType) -> None:

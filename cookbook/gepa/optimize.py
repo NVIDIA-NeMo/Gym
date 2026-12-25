@@ -6,8 +6,6 @@
 import asyncio
 import json
 import math
-from collections.abc import Callable
-from contextlib import ExitStack
 from copy import deepcopy
 from pathlib import Path
 
@@ -16,7 +14,6 @@ from gepa.optimize_anything import EngineConfig, GEPAConfig, ReflectionConfig, o
 
 from nemo_gym.client import ModelServerClient, close_global_aiohttp_client
 from nemo_gym.config import BaseServerConfig
-from nemo_gym.core import FailureClass, classify_failure
 from nemo_gym.data import load_prompt_config
 from nemo_gym.environment import TaskRunner, plan_benchmark
 
@@ -33,13 +30,10 @@ def place_candidate(candidate: str, row: dict[str, object]) -> dict[str, object]
     return placed
 
 
-def optimize(
-    *, output_dir: Path, registry_server: BaseServerConfig, reflection_lm: Callable[[str], str] | None = None
-) -> Path:
-    """Run one GEPA proposal and save the selected prompt and search result.
+def optimize(*, output_dir: Path, registry_server: BaseServerConfig) -> Path:
+    """Run up to three GEPA proposals and save the selected prompt and search result.
 
     Policy and reflection calls use the running Gym deployment at ``registry_server``.
-    Tests can supply a callable reflector without making model calls.
     """
     prompt = load_prompt_config(str(_PROMPT))
     if prompt.system is None:
@@ -47,45 +41,25 @@ def optimize(
     planned = plan_benchmark("house_style_dates/search")
     train = [row for row in planned.rows if row["task_input"]["split"] == "train"]
     validation = [row for row in planned.rows if row["task_input"]["split"] == "validation"]
-    runner_rows = deepcopy(train + validation)
-    task = TaskRunner(runner_rows, registry_server=registry_server)
-    rows_by_id = {row["task_id"]["task_id"]: row for row in runner_rows}
-    output_dir.mkdir(parents=True, exist_ok=True)
+    output_dir.mkdir(parents=True)  # A fresh search avoids accidentally resuming GEPA state.
 
     with asyncio.Runner() as loop:
 
         def evaluate(candidate: str, example: dict[str, object]) -> tuple[float, dict[str, object]]:
-            task_id = example["task_id"]["task_id"]
-            # TaskRunner retains these row mappings. Only sequential evaluations may replace their inputs;
-            # keep GEPA's examples unchanged so its evaluation cache remains keyed by the original task.
-            rows_by_id[task_id]["task_input"] = place_candidate(candidate, example)["task_input"]
-            for _ in range(3):
-                outcome = loop.run(task.run_task(task_id))
-                score = outcome.reward
-                feedback = {"input": outcome.prompt, "output": outcome.output, "reward": score}
-                if outcome.masked:
-                    continue
-                failure = outcome.failure
-                if failure is None and score is not None and math.isfinite(score):
-                    return score, feedback
-                if (
-                    failure is not None
-                    and classify_failure(
-                        failure_kind=failure.kind, stage=failure.stage, http_status=failure.http_status
-                    )
-                    is FailureClass.MODEL
-                ):
-                    return 0.0, {**feedback, "reward": 0.0, "error": failure.reason or failure.kind}
-            raise RuntimeError(
-                f"Task {task_id} has no valid score after 3 tries: "
-                f"score={score!r}, masked={outcome.masked}, failure={outcome.failure!r}"
-            )
+            row = place_candidate(candidate, example)
+            task = TaskRunner([row], registry_server=registry_server)
+            try:
+                outcome = loop.run(task.run_task(row["task_id"]["task_id"]))
+            finally:
+                # Close policy HTTP pools on their owner loop before GEPA can call the reflector.
+                loop.run(close_global_aiohttp_client())
+            score = outcome.reward
+            if outcome.masked or outcome.failure or score is None or not math.isfinite(score):
+                raise RuntimeError(f"Task {row['task_id']} has no valid score: {outcome!r}")
+            return score, {"input": outcome.prompt, "output": outcome.output, "reward": score}
 
         try:
-            with ExitStack() as clients:
-                reflect = reflection_lm
-                if reflect is None:
-                    reflect = clients.enter_context(ModelServerClient("reflection_model", head_server=registry_server))
+            with ModelServerClient("reflection_model", head_server=registry_server) as reflect:
                 result = optimize_anything(
                     seed_candidate=prompt.system,
                     evaluator=evaluate,
@@ -96,9 +70,10 @@ def optimize(
                         # Keep evaluations and reflection sequential: aiohttp pools rebind on loop changes.
                         engine=EngineConfig(
                             parallel=False,
-                            max_candidate_proposals=1,
+                            max_candidate_proposals=3,
                             run_dir=str(output_dir),
-                            cache_evaluation=True,
+                            # GEPA 0.1.4 cache IDs collide across train and validation.
+                            cache_evaluation=False,
                         ),
                         reflection=ReflectionConfig(reflection_lm=reflect),
                     ),
