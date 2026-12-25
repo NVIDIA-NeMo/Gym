@@ -63,8 +63,21 @@ container's OOM death, including its sandbox and pod identity. Historical,
 init-container, sidecar, and mismatched-identity reports stay ungraded. A generic
 unavailable-sandbox report counts only when it carries the pod's own
 ephemeral-storage-limit eviction.
-Setup failures, node-pressure evictions, unrelated sandbox losses, and a
+Setup failures, node-pressure evictions, sandbox losses outside the agent's run, and a
 verifier that fails to start retain their existing infrastructure-error handling.
+
+A sandbox that gives no command status until the provider's recovery deadline
+(`provider_status_unavailable`) while mini-SWE runs, with no such report, is often the
+agent's own doing, so the official grade of what the agent left stands. The row keeps
+the failure events as observations and sets `sandbox_lost_mid_run: true`. A trial stays
+an infrastructure failure after any other failed request (refused credentials, an
+invalid response, a single timeout), when the agent had already ended, when no saved
+trajectory shows that it ever started, or when the verifier could not grade it.
+
+`retry_lost_sandbox: true` on this server runs such a trial again instead, up to the
+run's attempt limit; use it only when the cause is known to be infrastructure. Every
+failed attempt is a row in the run's `*_failures.jsonl`, and `_ng_attempt_index` on a
+trial's row counts the attempts before it, from 0.
 
 An agent whose process was killed before it finished (`termination.reason:
 killed`) also records a completed `reward: 0.0` without starting a verifier, with

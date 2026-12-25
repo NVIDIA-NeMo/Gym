@@ -1419,6 +1419,90 @@ async def test_real_harness_cleanup_failure_reaches_verify_and_recovery(
     assert _policy_replay_is_unsupported(row)
 
 
+def _sandbox_error(error):
+    from nemo_gym.core.failure_kinds import PROVIDER_COMMAND_OUTCOME_UNKNOWN, PROVIDER_STATUS_UNAVAILABLE
+    from nemo_gym.sandbox.providers.opensandbox.failures import opensandbox_failure
+
+    details = {
+        "lost": {"failure_kind": PROVIDER_STATUS_UNAVAILABLE},
+        "credentials": {"http_status": 403},
+        "protocol": {"failure_kind": PROVIDER_COMMAND_OUTCOME_UNKNOWN},
+        "one_timeout": {"cause": TimeoutError()},
+    }
+    if error == "untyped":
+        return TimeoutError("early request timeout")
+    return opensandbox_failure(operation="command status", sandbox_id="test", **details[error])
+
+
+@pytest.mark.parametrize("cleanup_fails", [True, False])
+@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.parametrize(
+    "agent,error",
+    [(agent, "lost") for agent in ("working", "Submitted", "ServiceUnavailableError", "unknown")]
+    + [("working", error) for error in ("credentials", "protocol", "one_timeout", "untyped")],
+)
+async def test_a_trial_that_lost_its_sandbox_is_graded_as_left_unless_the_run_retries_it(
+    fixture, monkeypatch, tmp_path, agent, error, retry, cleanup_fails
+):
+    """The agent's command is lost, and the verifier still grades what is in the sandbox.
+
+    For an agent that was still working that grade is the result, unless the run asks for a retry. An agent that had
+    ended (on a model-server error, say) or that may never have started leaves an infrastructure failure, and so does
+    a failed request that does not show the sandbox was lost.
+    """
+    from nemo_gym.core import FailureReportRow
+    from responses_api_agents.miniswe_sandboxed_agent.harness import MiniSWEHarness
+    from tests.unit_tests.eval.recovery.test_recovery_saved_generation import persist_producer_result
+
+    f = fixture
+    f.server.config.retry_lost_sandbox = retry
+    output = {"type": "message", "id": "m", "role": "assistant", "status": "completed", "content": []}
+    turn = {"id": "r", "object": "response", "created_at": 0, "model": "model", "output": [output], "tools": []}
+    turn |= {"tool_choice": "auto", "parallel_tool_calls": False}
+    trajectory = {
+        "info": {} if agent == "working" else {"exit_status": agent},
+        "messages": [{"role": "user", "content": "work"}, turn],
+    }
+
+    def harness(**kwargs):
+        actual = MiniSWEHarness(**kwargs)
+        actual.directory.mkdir(parents=True, exist_ok=True)
+        actual.setup = AsyncMock()
+        actual.close = AsyncMock(side_effect=TimeoutError("cleanup timed out after 70s") if cleanup_fails else None)
+        actual.sandbox.upload = AsyncMock()
+        actual.sandbox.download = AsyncMock()
+        actual._download_artifact = AsyncMock(
+            return_value=trajectory, side_effect=OSError("no trajectory") if agent == "unknown" else None
+        )
+        actual.sandbox.exec = AsyncMock(side_effect=_sandbox_error(error))
+        return actual
+
+    monkeypatch.setattr(module, "MiniSWEHarness", harness)
+    row = (await f.agent.run(f.request, f.body)).model_dump(mode="json")
+    decision, store, _ = await persist_producer_result(tmp_path / "persisted", monkeypatch, row)
+
+    assert row["reward"] == 0.75 and row["termination"]["reason"] == "infrastructure_error"
+    operations = {event["operation"] for event in row[FailureReportRow.EVENTS].values()}
+    assert "harness.run" in operations, "the lost sandbox stays on the row"
+    if agent != "working" or error != "lost":
+        assert "sandbox_lost_mid_run" not in row and row["_ng_failure_class"] == "infrastructure_error"
+        assert row[FailureReportRow.FAILURE_ID] in row[FailureReportRow.EVENTS]
+        assert decision.action.value == "stop" and len(store.failures()) == 1
+        assert "scored" not in decision.counts and store.selected("success") == []
+        return
+    assert row["sandbox_lost_mid_run"] is True
+    if retry:
+        assert row["evaluation_completed"] is False and row["response"]["status"] == "failed"
+        assert "failed while the agent was working" in row["failure_reason"]
+        assert decision.action.value == "resubmit" and len(store.pending()) == 1
+        assert store.failures()[0]["_ng_attempt_index"] == 0, "each failed attempt is saved with its number"
+        return
+    assert row["evaluation_completed"] is True and row["mask_sample"] is False
+    assert row["infrastructure_error"] is None and "_ng_failure_class" not in row
+    assert FailureReportRow.FAILURE_ID not in row
+    assert (decision.action.value, store.pending(), store.failures()) == ("noop", [], [])
+
+
 @pytest.mark.parametrize("evicted", [True, False], ids=["storage_eviction", "container_exit_143"])
 async def test_a_storage_eviction_found_by_process_cleanup_is_a_settled_zero_through_collection(
     fixture, monkeypatch, tmp_path, evicted
