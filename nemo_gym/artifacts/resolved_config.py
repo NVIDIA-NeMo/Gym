@@ -40,6 +40,14 @@ def write_resolved_config(global_config_dict: Mapping[str, Any], output_fpath: P
         else dict(global_config_dict)
     )
     masked = hide_secrets_in_container(container)
+    # The snapshot precedes server startup. Record the InferenceProviderConfig
+    # defaults here without resolving interpolations or changing the live config.
+    for server in masked.values():
+        models = server.get("responses_api_models") if isinstance(server, dict) else None
+        provider = models.get("inference_provider") if isinstance(models, dict) else None
+        if isinstance(provider, dict):
+            provider.setdefault("uses_reasoning_parser", False)
+            provider.setdefault("uses_interleaved_reasoning", True)
     text = OmegaConf.to_yaml(OmegaConf.create(masked))
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
