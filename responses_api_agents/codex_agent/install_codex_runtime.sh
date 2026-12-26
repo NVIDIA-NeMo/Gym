@@ -48,11 +48,19 @@ has_gnu_wget() {
   return 1
 }
 
-# Fetch a URL into a file. An image with GNU wget and no curl uses wget, so it needs no package; curl is installed
-# only when that wget cannot fetch the URL.
+# Python's urllib checks the server's certificate against the system's certificates.
+python_download() {
+  python3 -c 'import shutil, sys, urllib.request
+with urllib.request.urlopen(sys.argv[1], timeout=120) as response, open(sys.argv[2], "wb") as file:
+    shutil.copyfileobj(response, file)' "$1" "$2"
+}
+
+# Fetch a URL into a file. An image without curl uses GNU wget, or else Python 3, so it needs no package: an image
+# that runs as another user than root cannot install one. curl is installed only when neither can fetch the URL.
 download() {
   if ! command -v curl >/dev/null 2>&1; then
     if has_gnu_wget && wget -nv -t 3 -O "$2" "$1"; then return 0; fi
+    if command -v python3 >/dev/null 2>&1 && python_download "$1" "$2"; then return 0; fi
     install_packages curl ca-certificates
   fi
   curl -fsSL --retry 3 "$1" -o "$2"
@@ -78,7 +86,9 @@ if [ ! -f "$runtime/ready" ]; then
   for command in tar gzip sha256sum awk; do
     if ! command -v "$command" >/dev/null 2>&1; then missing=1; fi
   done
-  if ! command -v curl >/dev/null 2>&1 && ! has_gnu_wget; then missing=1; fi
+  if ! command -v curl >/dev/null 2>&1 && ! has_gnu_wget && ! command -v python3 >/dev/null 2>&1; then
+    missing=1
+  fi
   if [ ! -s /etc/ssl/certs/ca-certificates.crt ] && [ ! -s /etc/pki/tls/certs/ca-bundle.crt ]; then missing=1; fi
   if [ "$missing" = 1 ]; then
     install_packages curl ca-certificates tar gzip coreutils gawk

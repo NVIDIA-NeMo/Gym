@@ -145,6 +145,41 @@ def test_curl_is_installed_when_wget_is_not_gnu_wget(sandbox: tuple[Path, dict[s
 
 
 @pytest.mark.parametrize("missing", ["root", "apt-get"])
+def add_python(root: Path, exit_code: int) -> None:
+    """Add a python3 that logs the URL and the file of every download it is asked for and exits with exit_code."""
+    python = root / "bin/python3"
+    python.write_text(f'#!/bin/bash\necho "$3 $4" >> "$TEST_ROOT/python.log"\nexit {exit_code}\n')
+    python.chmod(0o755)
+
+
+def test_python_downloads_node_in_an_image_without_curl_and_wget(sandbox: tuple[Path, dict[str, str]]) -> None:
+    """An image that runs as another user than root, with Python and neither curl nor wget, installs no package."""
+    root, env = sandbox
+    add_python(root, 0)
+    result = run_installer(root, env | {"TEST_UID": "65534"})
+    # The stub python3 writes no file, so the installer stops at the checksum, after both downloads.
+    assert result.returncode != 0
+    archive, checksums = (root / "python.log").read_text().splitlines()
+    assert archive.startswith("https://nodejs.org/dist/v22.19.0/node-v22.19.0-linux-")
+    assert checksums == "https://nodejs.org/dist/v22.19.0/SHASUMS256.txt SHASUMS256.txt"
+    assert "preinstall them or use a root image" not in result.stderr
+    assert not (root / "packages.log").exists()
+    assert not (root / "download.log").exists()
+
+
+def test_curl_is_installed_when_python_cannot_fetch(sandbox: tuple[Path, dict[str, str]]) -> None:
+    root, env = sandbox
+    add_python(root, 1)
+    result = run_installer(root, env)
+    assert result.returncode == 19, result.stderr
+    assert len((root / "python.log").read_text().splitlines()) == 1
+    assert (root / "packages.log").read_text().splitlines() == [
+        "update",
+        "install -y --no-install-recommends curl ca-certificates",
+    ]
+    assert "https://nodejs.org/dist/v22.19.0/node-v22.19.0-linux-" in (root / "download.log").read_text()
+
+
 def test_missing_curl_without_bootstrap_support_explains_remedy(
     sandbox: tuple[Path, dict[str, str]], missing: str
 ) -> None:
