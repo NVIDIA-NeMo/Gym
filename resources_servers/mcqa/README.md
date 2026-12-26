@@ -33,7 +33,7 @@ Notes:
   - Does NOT match bare option text without a leading letter (that is `lenient_boxed`'s job), so `\boxed{A polygenic risk score...}` is not treated as answer A
 - `lenient_boxed`
   - First tries strict boxed letter.
-  - If none, it looks ONLY inside the last `\boxed{...}` and tries to match the option text (normalized, case/whitespace-insensitive). Returns the corresponding letter only if exactly one option matches.
+  - If none, it looks ONLY inside the last `\boxed{...}` and tries to match the option text (normalized, case/whitespace-insensitive). An option equal to the whole box wins; otherwise the option text must stand in the box as whole words or numbers. Returns the corresponding letter only if exactly one option matches.
   - Example: `options = [{"A": "Circle"}, {"B": "Square}]`. This will match either `\boxed{Square}` or `\boxed{B}`
 - `lenient_answer_colon`
   - Extracts content after `Answer:` (case-insensitive).
