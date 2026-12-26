@@ -145,7 +145,8 @@ task at seed with a terminal failure that names the grant and its transport, rat
 
 A task whose MCP servers are all granted and that has no `skills_dir` runs on any harness that takes the grants.
 A `skills_dir` is not a grant: Claude Code and Codex take it by copying the folder into their CLI's skills folder at
-seed (they declare `supports_task_skills`), so a task with skills and granted MCP servers runs on both.
+seed (they declare `supports_task_skills`), so a task with skills runs on each of the two that also takes the
+task's MCP servers as grants.
 
 The server also writes the list to `/tmp/.nemo-gym/task.json` in the agent's sandbox. An entry that is not granted and
 `skills_dir` reach the agent only there. A harness that starts task tool servers itself, such as
