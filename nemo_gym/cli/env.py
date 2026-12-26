@@ -56,6 +56,7 @@ from nemo_gym.config.global_config import (
     ENVIRONMENT_SERVER_TYPE_KEY_NAME,
     JSON_OUTPUT_KEY_NAME,
     NEMO_GYM_RESERVED_TOP_LEVEL_KEYS,
+    POLICY_MODEL_KEY_NAME,
     QUERY_KEY_NAME,
     SERVER_TYPE_KEYS,
     GlobalConfigDictParser,
@@ -791,6 +792,13 @@ def validate_server_configs(global_config_dict: DictConfig, server_types: Iterab
     for server in _configured_servers(global_config_dict):
         if server.server_type not in wanted:
             continue
+        if (
+            server.top_level_path == POLICY_MODEL_KEY_NAME
+            and server.server_type == "responses_api_models"
+            and server.name == "dummy_model"
+            and not (server.dir_path / server.entrypoint_fpath).exists()
+        ):
+            continue
         block_path = f"{server.top_level_path}.{server.server_type}.{server.name}"
         module_name = ".".join(
             ["nemo_gym_server_config_check", server.server_type, server.name]
@@ -1056,6 +1064,8 @@ def validate() -> None:
     BaseNeMoGymCLIConfig.model_validate(global_config_dict)
     for warning in _check_environment_server_configs(global_config_dict):
         rich.print(f"[yellow]Warning:[/yellow] {escape(warning)}", file=sys.stderr)
+    if command_dict.get("strict", False):
+        _strict_check_server_configs(global_config_dict)
     if incomplete_config_error is not None:
         rich.print(
             "[yellow]Warning:[/yellow] this config does not define model server configuration "
@@ -1064,6 +1074,30 @@ def validate() -> None:
             file=sys.stderr,
         )
     rich.print("[green]✓[/green] Config is valid.")
+
+
+def _strict_check_server_configs(global_config_dict: DictConfig) -> None:
+    """Validate non-environment server blocks against their config classes under `--strict`."""
+    previous_dont_write_bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        other_types = tuple(t for t in SERVER_TYPE_KEYS if t != ENVIRONMENT_SERVER_TYPE_KEY_NAME)
+        problems = validate_server_configs(global_config_dict, other_types)
+    finally:
+        sys.dont_write_bytecode = previous_dont_write_bytecode
+
+    invalid = [problem for problem in problems if problem.config_class is not None]
+    for problem in problems:
+        if problem.config_class is None:
+            rich.print(
+                f"[yellow]Warning:[/yellow] Could not check {escape(problem.path)}: {escape(problem.message)}",
+                file=sys.stderr,
+            )
+    if invalid:
+        lines = [f"  {problem.path}: {problem.message} ({problem.config_class})" for problem in invalid]
+        raise ConfigError(
+            "Server config is invalid, so `gym env start` would fail when the server launches.\n" + "\n".join(lines)
+        )
 
 
 @exit_cleanly_on_config_error
