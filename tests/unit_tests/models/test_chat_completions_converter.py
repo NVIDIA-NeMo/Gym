@@ -723,16 +723,19 @@ def test_responses_to_chat_completion_renders_a_function_output_image_as_a_place
     assert [r.levelno for r in image_records] == [logging.DEBUG]
 
 
-def test_responses_to_chat_completion_still_rejects_other_function_output_parts_when_dropping(
+def test_responses_to_chat_completion_replaces_a_file_in_a_function_output_only_when_dropping(
     converter: ChatCompletionsConverter,
 ):
-    """The switch covers image parts only; every other part type still fails the conversion."""
+    """A file a tool returned has no chat tool-message part: refused by default, a text placeholder when dropping."""
     responses_params = NeMoGymResponseCreateParamsNonStreaming(
         input=[
             {
                 "type": "function_call_output",
                 "call_id": "call_1",
-                "output": [{"type": "input_file", "file_id": "file_123"}],
+                "output": [
+                    {"type": "input_text", "text": "PDF file read: /app/score.pdf"},
+                    {"type": "input_file", "file_data": "data:application/pdf;base64,JVBERi0=", "filename": "score"},
+                ],
             }
         ]
     )
@@ -741,9 +744,16 @@ def test_responses_to_chat_completion_still_rejects_other_function_output_parts_
         NotImplementedError,
         match=r"Chat tool messages cannot represent content part type\(s\) 'input_file'",
     ):
-        converter.responses_to_chat_completion_create_params(
-            responses_params, drop_unrepresentable_request_fields=True
-        )
+        converter.responses_to_chat_completion_create_params(responses_params)
+
+    params = converter.responses_to_chat_completion_create_params(
+        responses_params, drop_unrepresentable_request_fields=True
+    )
+    (tool_message,) = params.messages
+    assert tool_message["content"] == [
+        {"type": "text", "text": "PDF file read: /app/score.pdf"},
+        {"type": "text", "text": "[file omitted from tool output]"},
+    ]
 
 
 PNG_URL = "data:image/png;base64,iVBORw0KGgo="

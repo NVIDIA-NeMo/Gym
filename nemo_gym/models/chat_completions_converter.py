@@ -83,6 +83,8 @@ logger = logging.getLogger(__name__)
 # returned becomes this text instead of failing the conversion. The wording is neutral on purpose:
 # it replaces part of the prompt, and it must not teach the model anything about its own inputs.
 _IMAGE_OUTPUT_PLACEHOLDER = "[image omitted from tool output]"
+# The same for a file a tool returned, such as a PDF: chat has no part that carries a file in a tool message.
+_FILE_OUTPUT_PLACEHOLDER = "[file omitted from tool output]"
 
 # Responses reasoning fields that only select what the provider reports back (a reasoning
 # summary, under its current and its deprecated name), so a Chat Completions backend answers the
@@ -473,7 +475,8 @@ class ChatCompletionsConverter(BaseModel):
         ``reasoning.generate_summary``, a ``reasoning.context`` of ``auto`` or ``all_turns`` (see
         ``_DROPPABLE_REASONING_CONTEXTS``), and a message ``phase``. An image part in a tool's output
         becomes the text placeholder ``_IMAGE_OUTPUT_PLACEHOLDER``, which does replace that part
-        of the prompt, unless ``inline_tool_output_images`` keeps it as an image. A tool result
+        of the prompt, unless ``inline_tool_output_images`` keeps it as an image, and a file part
+        becomes ``_FILE_OUTPUT_PLACEHOLDER``. A tool result
         batch containing a video retains its media in the corresponding tool messages. Every other
         unrepresentable field, a ``current_turn`` reasoning context included, is still refused.
         """
@@ -767,6 +770,8 @@ class ChatCompletionsConverter(BaseModel):
             representable_types = {"input_text", "input_video"}
             if inline_images or drop_unrepresentable_request_fields:
                 representable_types.add("input_image")
+            if drop_unrepresentable_request_fields:
+                representable_types.add("input_file")
             unsupported_types = sorted(
                 {part.get("type", "<missing>") for part in output if part.get("type") not in representable_types}
             )
@@ -800,6 +805,8 @@ class ChatCompletionsConverter(BaseModel):
                             )
                         else:
                             content.append({"type": "text", "text": _IMAGE_OUTPUT_PLACEHOLDER})
+                    case "input_file":
+                        content.append({"type": "text", "text": _FILE_OUTPUT_PLACEHOLDER})
         else:  # pragma: no cover - guarded by NeMoGymFunctionCallOutput validation
             raise TypeError(
                 "Responses function_call_output must be a string or a list of structured content parts, "
