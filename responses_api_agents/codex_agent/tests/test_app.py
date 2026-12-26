@@ -131,6 +131,10 @@ class TestSanity:
         with pytest.raises(ValidationError, match="model_catalog_json"):
             _config(model_catalog_json="catalog.json")
 
+    def test_model_catalog_content_and_path_cannot_both_be_set(self) -> None:
+        with pytest.raises(ValidationError, match="cannot both be set"):
+            _config(model_catalog={"models": []}, model_catalog_json="/opt/models/catalog.json")
+
     @pytest.mark.parametrize(
         "codex_version, enabled",
         [("0.144.4", False), ("0.144.4", True), ("0.99.0", False)],
@@ -344,6 +348,47 @@ class TestSetupCodexHome:
             import shutil as _shutil
 
             _shutil.rmtree(codex_home, ignore_errors=True)
+
+    def test_writes_the_model_catalog_and_names_it_in_the_config(self, tmp_path: Path) -> None:
+        catalog = {"models": [{"slug": "served-model", "max_context_window": 1048576}]}
+        agent = _make_agent(model_catalog=catalog)
+        with patch("responses_api_agents.codex_agent.app.Path.home", return_value=tmp_path):
+            codex_home = agent._setup_codex_home(agent._build_config("http://x/v1"))
+        try:
+            parsed = tomllib.loads((codex_home / "config.toml").read_text())
+            assert parsed["model_catalog_json"] == str(codex_home / "model_catalog.json")
+            assert json.loads((codex_home / "model_catalog.json").read_text()) == catalog
+        finally:
+            import shutil as _shutil
+
+            _shutil.rmtree(codex_home, ignore_errors=True)
+
+    def test_unlisted_model_catalog_file_names_the_served_model_and_states_no_window_limit(self) -> None:
+        # Codex lowers model_context_window to an entry's max_context_window, so the entry must not state one.
+        path = Path(__file__).parents[1] / "configs" / "unlisted_model_catalog.yaml"
+        settings = yaml.safe_load(path.read_text())["codex_agent"]["responses_api_agents"]["codex_agent"]
+        (entry,) = settings["model_catalog"]["models"]
+        assert entry["slug"] == "${policy_model_name}"
+        assert "max_context_window" not in entry
+        assert entry["base_instructions"].startswith("You are a coding agent running in the Codex CLI")
+        # The fields that Codex 0.144.4 refuses a catalog entry without.
+        required = {
+            "slug",
+            "display_name",
+            "supported_reasoning_levels",
+            "shell_type",
+            "visibility",
+            "supported_in_api",
+            "priority",
+            "base_instructions",
+            "supports_reasoning_summaries",
+            "support_verbosity",
+            "truncation_policy",
+            "supports_parallel_tool_calls",
+            "experimental_supported_tools",
+        }
+        assert required <= set(entry)
+        assert _config(model_catalog=settings["model_catalog"]).model_catalog["models"] == [entry]
 
     def test_stages_skills_into_home(self, tmp_path: Path) -> None:
         skills_dir = _write_skill_dir(tmp_path)

@@ -123,6 +123,8 @@ _SANDBOX_SESSION_KEY = "nemo_gym_codex_sandbox_session"
 # Codex's environment, so a Gym name, unlike OPENAI_API_KEY, leaves a task's own OPENAI_API_KEY to its commands.
 # The provider keeps a key variable: without one, Codex 0.144.4 sends CODEX_API_KEY from the inherited environment.
 MODEL_API_KEY_ENV = "NEMO_GYM_CODEX_API_KEY"
+# The catalog file the adapter writes into CODEX_HOME for the `model_catalog` setting.
+MODEL_CATALOG_FILE = "model_catalog.json"
 _MODEL_CALL_JOIN_GAP = "model_call_join_key_unavailable"
 _PROVIDER_ERROR = "provider_error"
 _CONTEXT_LIMIT = "context_limit"
@@ -743,6 +745,12 @@ class CodexAgentConfig(BaseResponsesAPIAgentConfig):
     # because Codex resolves a relative path against the per-run CODEX_HOME. None leaves the key out.
     # Unlike extra_config, this also applies to sandbox sessions.
     model_catalog_json: str | None = Field(default=None, pattern=r"^/")
+    # A model catalog that the adapter writes into the per-run CODEX_HOME and names as `model_catalog_json`,
+    # for where no catalog file exists, such as a task sandbox. The content is that file's:
+    # {"models": [...]} in the format of `codex_version`. Codex caps `model_context_window` at the
+    # `max_context_window` of the model's catalog entry, and at 272,000 tokens for a model that no entry
+    # names, so a served model with a larger window needs an entry. Not together with model_catalog_json.
+    model_catalog: dict[str, Any] | None = None
     # The `enabled` key of the base config's [agents] table; false removes Codex's subagent tools.
     # None leaves the table out, so the CLI applies its own default. Refused for a codex_version up to
     # the newest one known to reject the key (see validate_agents_enabled_version). Unlike extra_config,
@@ -796,6 +804,13 @@ class CodexAgentConfig(BaseResponsesAPIAgentConfig):
             and self.model_auto_compact_token_limit > self.model_context_window * 9 // 10
         ):
             raise ValueError("model_auto_compact_token_limit must not exceed 90% of model_context_window")
+        return self
+
+    @model_validator(mode="after")
+    def validate_one_model_catalog(self) -> "CodexAgentConfig":
+        """Codex reads one catalog file: the one a path names, or the one the adapter writes."""
+        if self.model_catalog is not None and self.model_catalog_json is not None:
+            raise ValueError("model_catalog and model_catalog_json cannot both be set")
         return self
 
     @model_validator(mode="after")
@@ -1240,6 +1255,10 @@ class CodexAgent(SimpleResponsesAPIAgent):
         config = self._build_config(base_url, developer_instructions=system, mcp_servers=mcp_servers or None)
         config["model_providers"]["gym"]["http_headers"] = {"x-session-id": invocation_id}
         config["model_providers"]["gym"]["env_key"] = MODEL_API_KEY_ENV
+        codex_home_files = {}
+        if self.config.model_catalog is not None:
+            config["model_catalog_json"] = f"{state.session.session_dir}/home/.codex/{MODEL_CATALOG_FILE}"
+            codex_home_files[f"home/.codex/{MODEL_CATALOG_FILE}"] = json.dumps(self.config.model_catalog)
         timeout = resolve_agent_timeout(body.metadata, ceiling=self.config.timeout)
         if self.config.tool_pid_namespace:
             config = _deep_merge(config, codex_config_overrides())
@@ -1284,6 +1303,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
                     close_timeout=self.config.session_close_timeout_seconds,
                     files={
                         "home/.codex/config.toml": toml_dumps(config),
+                        **codex_home_files,
                         **(
                             {"home/.codex/environments.toml": environments_toml(state.session.session_dir)}
                             if self.config.tool_pid_namespace
@@ -1882,6 +1902,10 @@ class CodexAgent(SimpleResponsesAPIAgent):
         codex_home = Path.home() / ".codex_agent" / uuid4().hex
         codex_home.mkdir(parents=True)
         try:
+            if self.config.model_catalog is not None:
+                catalog = codex_home / MODEL_CATALOG_FILE
+                catalog.write_text(json.dumps(self.config.model_catalog))
+                config = config | {"model_catalog_json": str(catalog)}
             (codex_home / "config.toml").write_text(toml_dumps(config))
             if skills_path:
                 stage_skills(skills_path, codex_home / "skills")
