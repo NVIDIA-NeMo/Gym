@@ -1,0 +1,63 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# SWE tool swap over swemer_v1: harness A's history, then harness B's tools. The unchanged simple_agent (/run) posts
+# each tool call to this resources server, which runs it with B's executor in the swemer_v1 task sandbox. The reward
+# is swemer_v1's grade; the verify response also lists the calls to tools or arguments the row does not offer.
+# Rows: swemer_v1 task rows whose responses_create_params hold B's system message, A's history and B's tools, with
+# metadata.toolswap (JSON) naming profile_a and profile_b. See the README.
+swe_toolswap_swemer_v1:
+  resources_servers:
+    swe_toolswap:
+      entrypoint: swemer_v1.py
+      allowed_agents: [simple_agent]
+      domain: coding
+      verified: false
+      description: SWE tasks whose tool list changes mid-episode, from harness A's history to harness B's tools
+      value: Keep calling only the offered tools after a change of agent harness
+      tool_timeout_s: 600
+      replay_timeout_s: 300
+      # swemer_v1 settings, as resources_servers/swemer_v1/configs/swemer_v1.yaml
+      verification_log_dir: null
+      evaluation_timeout: 1800
+      is_verifying_golden_patch: false
+      apply_anti_cheating: true
+      sandbox_provider: sandbox
+      enforce_agent_no_network: false
+      sandbox_model_server: null
+      sandbox_config:
+        ttl_s: 18000
+        ready_timeout_s: 1200
+        resources:
+          cpu: 8
+          memory_mib: 30720
+          disk_gib: 30
+        provider_options:
+          resource_requests:
+            cpu: 1
+            memory_mib: 4096
+            disk_gib: 30
+        metadata:
+          benchmark: swemer-v1-toolswap
+swe_toolswap_swemer_v1_simple_agent:
+  responses_api_agents:
+    simple_agent:
+      entrypoint: app.py
+      resources_server:
+        type: resources_servers
+        name: swe_toolswap_swemer_v1
+      model_server:
+        type: responses_api_models
+        name: policy_model
+      max_steps: 150
+swe_toolswap_swemer_v1_environment_server:
+  environment_servers:
+    single_agent_turn_legacy:
+      entrypoint: app.py
+      resources_server:
+        type: resources_servers
+        name: swe_toolswap_swemer_v1
+      agent_server:
+        type: responses_api_agents
+        name: swe_toolswap_swemer_v1_simple_agent
+      resources_tool_transports: [direct_http]

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
 // Gradle init script that redirects Maven Central lookups to the Google mirror.
 // Loaded automatically by Gradle when placed at $GRADLE_USER_HOME/init.d/*.gradle.
 //

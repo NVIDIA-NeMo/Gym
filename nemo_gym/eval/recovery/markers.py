@@ -29,6 +29,7 @@ from nemo_gym.core.failure_kinds import (
     DRIVER_INSTALL_FAILED,
     ENVIRONMENT_PREPARE_FAILED,
     ENVIRONMENT_PROTOCOL_VIOLATION,
+    PROVIDER_CREATE_UNRECORDED,
     PROVIDER_CREDENTIALS_REJECTED,
     PROVIDER_QUOTA_EXHAUSTED,
     SERVER_SPINUP_TIMEOUT,
@@ -65,6 +66,7 @@ ACCUMULATED_WALLTIME_NAME = ".gym_accumulated_walltime"
 RETRY_EXTENSION_NAME = ".gym_infra_retry_extension"
 # The driver step's environment names the file, <job dir>/.gym_driver_failure.<allocation>, where a driver failure
 # that the next segment would repeat leaves its registered kind (see the guard in executors/slurm/resume_script.py).
+DRIVER_FAILURE_NAME = ".gym_driver_failure"
 DRIVER_FAILURE_ENV = "GYM_DRIVER_FAILURE_FILE"
 # The driver failure kinds the next segment's prologue turns into its own stop and remedy (its guard). A segment whose
 # driver exits 76 with one of them keeps its follow-up for that stop; the guard handles each (see the prologue's case).
@@ -76,6 +78,7 @@ GUARDED_DRIVER_FAILURE_KINDS = (
     ENVIRONMENT_PREPARE_FAILED,
     PROVIDER_QUOTA_EXHAUSTED,
     ENVIRONMENT_PROTOCOL_VIOLATION,
+    PROVIDER_CREATE_UNRECORDED,
 )
 
 

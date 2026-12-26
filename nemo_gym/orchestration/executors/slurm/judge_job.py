@@ -240,9 +240,6 @@ class JudgeJobs:
             # The receipt makes the job recompute the run's aggregate metrics and quality summary from the settled
             # rows (``_reverify_with_receipt``), as the judge-only job of a GPU run does.
             receipt = output.parent / "receipt.json"
-            # The receipt makes the job recompute the run's aggregate metrics and quality summary from the settled
-            # rows (``_reverify_with_receipt``), as the judge-only job of a GPU run does.
-            receipt = output.parent / "receipt.json"
             # Observability is on by default, and it needs a capture directory: the job's own folder, as a submitted
             # evaluation captures into its benchmark directory.
             run = _with_default_capture_dir(run, output.parent)
@@ -266,8 +263,9 @@ class JudgeJobs:
                     *flatten_run_args(run),
                 ]
             )
-            # No preparation, fresh model run, reset prologue, or afternotok successor.
-            bench = original.model_copy(update={"prepare": {}, "run": {}, "command": command, "resumable": False})
+            # The run's own preparation, since a server can read a prepared file at start; no fresh model run, reset
+            # prologue, or afternotok successor.
+            bench = original.model_copy(update={"run": {}, "command": command, "resumable": False})
             bounded_compute = compute.model_copy(
                 update={"walltime": f"{remaining // 3600:02}:{remaining % 3600 // 60:02}:{remaining % 60:02}"}
             )

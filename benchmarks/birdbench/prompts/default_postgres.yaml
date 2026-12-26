@@ -52,6 +52,6 @@ user: |-
   -- Your SQL query
   ```
 
-  Only put a single SQL query inside a code block. You can, however, generate many SQL code during your reasoning. We will only use the final one.
+  Only put a single SQL query inside a code block. You can, however, generate many SQL code during your reasoning. However, the final answer after reasoning must contain only one code block. We will use this code block in the final answer to evaluate your response. A response with more than one code block outside the reasoning, will be considered invalid.
 
   Take a deep breath and think step by step to find the correct SQL query.

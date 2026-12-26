@@ -163,6 +163,9 @@ class TestJudgeNameCollision:
                 max_image_base64_bytes=None,
                 max_total_image_base64_bytes=None,
                 max_video_files=None,
+                input_usd_per_mtok=None,
+                cached_input_usd_per_mtok=None,
+                output_usd_per_mtok=None,
                 model_server=SimpleNamespace(name="judge_server"),
             )
 

@@ -225,6 +225,9 @@ def build_eval_script(inputs: VerificationInputs) -> str:
     )
 
     return f"""#!/bin/bash
+# Test runners report on stderr as often as on stdout. One ordered stream keeps the graded region between the
+# markers whole on every provider: E2B returns a command's stdout and stderr apart.
+exec 2>&1
 cd {shlex.quote(inputs.workdir)} || exit 97
 
 # Checkout and history scrub, from the dataset. Non-fatal: a partial setup that still reaches
@@ -309,7 +312,9 @@ async def run_verification(
 
         await asyncio.to_thread(_persist)
 
-    if result.return_code == 97:
+    # The script exits 97 only before it prints the begin marker. After it, the exit status is pytest's own, which code
+    # from the patch can choose.
+    if result.return_code == 97 and TEST_OUTPUT_BEGIN not in output:
         return VerificationResult(
             completed=False,
             resolved=False,

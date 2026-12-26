@@ -192,19 +192,20 @@ class _ObservedDependencies(_Client):
             return await super().post(server_name, url_path, **kwargs)
 
         if self.verifier is not None:
-            from resources_servers.opencode_string_match_tool_rewards.app import (
+            from resources_servers.string_match.app import StringMatchResourcesServer, StringMatchResourcesServerConfig
+            from resources_servers.string_match_tool_rewards.app import (
                 ToolRewardConfig,
                 ToolRewardServer,
             )
-            from resources_servers.string_match.app import StringMatchResourcesServer, StringMatchResourcesServerConfig
 
             if self.verifier == "math_tool_rewards":
-                from resources_servers.opencode_math_tool_rewards.app import (
+                from resources_servers.math_tool_rewards.app import (
                     ToolRewardConfig as MathConfig,
                 )
-                from resources_servers.opencode_math_tool_rewards.app import (
+                from resources_servers.math_tool_rewards.app import (
                     ToolRewardServer as MathServer,
                 )
+                from resources_servers.math_with_judge.tests.sandbox_fixtures import TEST_VERIFIER_ACCESS
 
                 server = MathServer(
                     config=MathConfig(
@@ -246,7 +247,11 @@ class _ObservedDependencies(_Client):
                     f"/ng-rollout/{current_rollout_id()}/verify",
                     json=kwargs["json"]
                     | (
-                        {"expected_answer": "3", "question": "Solve the task"}
+                        {
+                            "expected_answer": "3",
+                            "question": "Solve the task",
+                            "ng_sandbox_access": TEST_VERIFIER_ACCESS.model_dump(mode="json"),
+                        }
                         if self.verifier == "math_tool_rewards"
                         else {"expected_answer": "A" if self.reward else "B", "extraction_mode": "full_response"}
                     ),

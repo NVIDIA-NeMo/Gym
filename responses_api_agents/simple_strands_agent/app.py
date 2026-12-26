@@ -31,6 +31,7 @@ from nemo_gym.agents import (
     BaseResponsesAPIAgentConfig,
     Body,
     SimpleResponsesAPIAgent,
+    check_sandbox_access_env,
 )
 from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
@@ -424,6 +425,7 @@ class SimpleStrandsAgent(SimpleResponsesAPIAgent):
                 raise AgentSeedRejectedError("Simple Strands Agent requires direct SandboxAccess")
             if access.user is not None:
                 raise AgentSeedRejectedError("Simple Strands Agent does not support a SandboxAccess user override")
+            check_sandbox_access_env(access, harness="Simple Strands Agent")
             provider_ref = access.connection.provider_config_ref
             workdir = access.workdir
         path = PurePosixPath(workdir) if isinstance(workdir, str) else None
@@ -489,8 +491,12 @@ class SimpleStrandsAgent(SimpleResponsesAPIAgent):
         if state.task is not None:
             await asyncio.gather(state.task, return_exceptions=True)
         if not state.released:
-            async with asyncio.timeout(self.config.session_close_timeout_seconds):
-                await (state.sandbox.stop() if state.owns_sandbox else state.sandbox.disconnect())
+            limit = self.config.session_close_timeout_seconds
+            await (
+                state.sandbox.stop(timeout_s=limit)
+                if state.owns_sandbox
+                else state.sandbox.disconnect(timeout_s=limit)
+            )
             state.released = True
 
     async def _close_agent_session_state(self, state: AgentSessionState) -> AgentCloseSessionResponse:

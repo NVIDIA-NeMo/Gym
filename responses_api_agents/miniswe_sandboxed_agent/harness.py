@@ -133,6 +133,10 @@ def project_native_trajectory(trajectory: dict) -> tuple[list[dict], list[dict]]
     return history, tools
 
 
+# How the mini-SWE that runs differs from the published ``harness_version``; every result records it.
+HARNESS_PATCHES = ("command_limit_holds_for_detached_processes",)
+
+
 class MiniSWEConfig(BaseModel):
     step_limit: int = Field(default=0, ge=0)
     step_timeout_sec: int = Field(default=600, gt=0)
@@ -182,11 +186,15 @@ class MiniSWEHarness:
         self.observability_enabled = observability_enabled
         self.extra_instruction = ""
         self.result = None
+        # Set once the runtime is installed. After that a missing interpreter means the agent removed it, not that
+        # setup stopped early, so cleanup must fail rather than skip the process scan.
+        self._runtime_installed = False
         self.remote_directory = f"/tmp/nemo-gym-miniswe-{uuid4().hex}"
 
     async def setup(self) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
         await self._install_miniswe()
+        self._runtime_installed = True
         result = await self.sandbox.exec("command -v setsid", user=self.context.user, cwd=self.context.workdir)
         if result.return_code:
             raise RuntimeError("mini-SWE requires setsid for process cleanup")
@@ -308,8 +316,14 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
     time.sleep(0.2)
 """.replace("MARKER", repr(f"MSWEA_GLOBAL_CONFIG_DIR={self.remote_directory}/config".encode()))
         registry = f"{self.remote_directory}/processes"
+        python = quote(self.remote_directory + "/venv/bin/python")
+        scan = f"{python} -c {quote(script)}"
+        if not self._runtime_installed:
+            # Setup that stopped before the venv was installed has started no mini-SWE process to find, and a missing
+            # interpreter would only replace setup's own error with this one.
+            scan = f"{{ [ ! -x {python} ] || {scan}; }}"
         result = await self.sandbox.exec(
-            f"{quote(self.remote_directory + '/venv/bin/python')} -c {quote(script)} && "
+            f"{scan} && "
             f"if [ -f {quote(registry)} ]; then "
             f"while read pid; do kill -TERM -- -$pid 2>/dev/null || true; done < {quote(registry)}; "
             "sleep 0.2; "
@@ -386,13 +400,18 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
             )
             # --wait keeps this single exec open until mini-SWE exits. There is
             # no host-side request loop or sandbox polling between model calls.
+            run_started = monotonic()
             run_result = await self.sandbox.exec(
                 f"setsid --fork --wait bash -c {quote(command)}",
                 user=self.context.user,
                 cwd=self.context.workdir,
                 timeout_s=budget,
             )
-            if run_result.error_type:
+            if run_result.error_type == "timeout" and monotonic() - run_started >= budget - min(1, budget / 10):
+                # The provider stopped the command at ``budget``: the agent used up its own time and is graded. A
+                # timeout reported earlier is the provider's own (a failed request), not the agent's.
+                termination = HarnessOutcome(reason="timeout")
+            elif run_result.error_type:
                 termination = HarnessOutcome(reason="infrastructure_error", detail=run_result.error_type)
                 execution_failure = NgFailureEvent(
                     boundary="agent",
@@ -409,9 +428,8 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
                 )
         except asyncio.CancelledError:
             termination = HarnessOutcome(reason="cancelled")
-        except TimeoutError:
-            termination = HarnessOutcome(reason="timeout")
         except Exception as error:
+            # A raised TimeoutError included: providers return the command's own timeout and raise only failed requests.
             termination = HarnessOutcome(reason="infrastructure_error", detail=f"{type(error).__name__}: {error}")
             execution_failure = agent_route_failure(error, operation="harness.run", stage="agent")
             execution_failure.__cause__ = error
@@ -507,7 +525,7 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
             if responses and all(r.usage is not None for r in responses)
             else None,
         )
-        extra = {"harness_version": info.get("mini_version")}
+        extra = {"harness_version": info.get("mini_version"), "harness_patches": list(HARNESS_PATCHES)}
         if execution_failure is not None:
             report = report_for_current_request(execution_failure)
             if termination.reason != "infrastructure_error" or termination is cleanup_termination:

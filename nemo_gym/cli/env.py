@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import sys
 import traceback
 from functools import cache
@@ -27,6 +28,7 @@ from shutil import rmtree
 from subprocess import Popen
 from tempfile import TemporaryDirectory
 from time import time
+from types import FrameType
 from typing import Dict, Iterable, List, NamedTuple, Optional, Tuple
 
 import rich
@@ -60,6 +62,7 @@ from nemo_gym.config.global_config import (
     GlobalConfigDictParserConfig,
     get_global_config_dict,
 )
+from nemo_gym.environment.catalog_renames import renamed_catalog_name
 from nemo_gym.environment.manifest import EnvironmentKind, IntegrationProfile
 from nemo_gym.environment.onboarding import (
     EnvironmentOnboardingError,
@@ -242,8 +245,29 @@ def run(
     BaseNeMoGymCLIConfig.model_validate(global_config_dict)
 
     supervisor = ServerSupervisor()
-    supervisor.start(global_config_dict_parser_config)
-    supervisor.run_forever()
+    terminated = False
+
+    def _on_sigterm(signum: int, frame: FrameType | None) -> None:
+        nonlocal terminated
+        terminated = True
+        raise KeyboardInterrupt
+
+    # Slurm ends a job with SIGTERM (scancel, the time limit). Python's default action exits without unwinding,
+    # which leaves the servers running and the config file, with its API keys, on disk. Here and not in
+    # `ServerSupervisor.start()`: a trainer calls that off the main thread, where a handler cannot be set.
+    signal.signal(signal.SIGTERM, _on_sigterm)
+    try:
+        supervisor.start(global_config_dict_parser_config)
+        # When a server uses Ray, the start runs Ray's init, which replaces the handler with one that exits with
+        # status 15. That one unwinds too, so a SIGTERM during the rest of the start still shuts everything down.
+        signal.signal(signal.SIGTERM, _on_sigterm)
+        supervisor.run_forever()
+    except KeyboardInterrupt:
+        if not terminated:
+            raise
+    if terminated:
+        # As a SIGTERM kill would, so a stopped job never looks successful: `run_forever` returns after Ctrl-C.
+        sys.exit(128 + signal.SIGTERM)
 
 
 def _validate_data_single(test_config: TestConfig) -> None:  # pragma: no cover
@@ -1073,6 +1097,8 @@ def publish_environment_manifest() -> None:
         raise ConfigError(f"'{entry.name}' has no manifest and cannot be published.")
 
     validation = validate_environment(entry.manifest_path, entry.config_path)
+    for warning in validation.warnings:
+        rich.print(f"[yellow]Warning:[/yellow] {warning}", file=sys.stderr)
     verifier = _run_manifest_verifier(entry, update_expected=False, validation=validation)
     report = finalize_publication(entry, validation, verifier)
     if command_dict.get(JSON_OUTPUT_KEY_NAME, False):
@@ -1156,6 +1182,8 @@ def _inspect_environment(
         raise RegistryError(f"Unknown catalog kind '{kind}'.")
     # Scope the did-you-mean pool to the requested kind so it never suggests the kind the user did not ask for.
     matching_names = {entry.name: entry for entry in entries if kind is None or entry.kind == kind}
+    if name not in matching_names and renamed_catalog_name(name, kind) in matching_names:
+        name = resolve_catalog_entry(name, kind, entries=entries).name  # follows the rename, with a warning
     if name not in matching_names:
         # A `kind` is always set here when the name exists at all, since an unset one matches everything.
         known = next((entry for entry in entries if entry.name == name), None)
@@ -1177,7 +1205,7 @@ def _inspect_environment(
     for label, value in (
         ("version", entry.version),
         ("profile", entry.integration_profile),
-        ("modality", entry.modality),
+        ("modality", ", ".join(entry.modality or ())),
         ("licensing", entry.licensing),
         ("lifecycle", entry.lifecycle),
     ):
@@ -1299,7 +1327,11 @@ def list_environments() -> None:
                 f"{attribute} metadata and could not be matched.",
                 file=sys.stderr,
             )
-        entries = [entry for entry in entries if getattr(entry, attribute) == expected]
+        if field == "modality":
+            # A manifest lists every kind of input; the filter keeps entries whose list includes the one asked for.
+            entries = [entry for entry in entries if expected in (entry.modality or ())]
+        else:
+            entries = [entry for entry in entries if getattr(entry, attribute) == expected]
 
     if global_config_dict.get(JSON_OUTPUT_KEY_NAME, False):
         print(json.dumps([_catalog_payload(entry) for entry in entries]))

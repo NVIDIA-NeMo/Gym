@@ -14,6 +14,7 @@ from scripts.harness_conformance.registry import HARNESSES
 
 @pytest.mark.parametrize("harness", HARNESSES)
 def test_install_uses_locked_adapter_project(monkeypatch, harness):
+    monkeypatch.delenv("GYM_OPENCODE_PLUGIN_ARCHIVE", raising=False)
     calls = []
     monkeypatch.setattr(subprocess, "run", lambda command, **kwargs: calls.append((command, kwargs)))
     monkeypatch.setattr(ci, "_build_crewai_sandbox_runtime", lambda: None)

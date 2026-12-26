@@ -24,6 +24,10 @@ uv venv --python 3.13.14 && source .venv/bin/activate
 uv pip install nemo-gym
 ```
 
+<Note>
+Installing the published package with `pip install` or `uv pip install` may still pull upstream `orjson` through dependencies. The meteorjson compatibility shim handles existing `orjson` imports under normal Python startup, but does not remove that distribution. To exclude upstream `orjson`, use the Git installation below with `uv sync --locked` in a fresh virtual environment.
+</Note>
+
 The package includes built-in environments and CLI commands. Config and data paths resolve against the package install location automatically. To pin a release: `python3.13 -m pip install nemo-gym==0.7.0`.
 
 Ray isn't included by default. To run environments that use Ray, such as `local_vllm_model` or the SWE agents, install the `ray` extra: `python3.13 -m pip install "nemo-gym[ray]"`.

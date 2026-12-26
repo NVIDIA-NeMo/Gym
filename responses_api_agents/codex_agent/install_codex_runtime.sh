@@ -70,7 +70,8 @@ if [ ! -f "$runtime/ready" ]; then
   curl -fsSL --retry 3 "${node_dist}/SHASUMS256.txt" -o SHASUMS256.txt
   awk -v archive="$archive" '$2 == archive' SHASUMS256.txt | sha256sum -c -
   mkdir -p node
-  tar -xzf "$archive" --strip-components=1 -C node
+  # A root in a user namespace (rootless Podman) cannot take the archive's owner, uid 1000.
+  tar --no-same-owner -xzf "$archive" --strip-components=1 -C node
   if [ "$platform" = linux-x64-musl ] && ! node_probe=$("$runtime/node/bin/node" --version 2>&1); then
     printf '%s\n' "$node_probe" >&2
     # Let musl resolve its configured search paths. Missing runtime libraries need packages;
@@ -99,5 +100,13 @@ if [ ! -f "$runtime/ready" ]; then
 fi
 actual=$("$runtime/node/bin/node" "$runtime/codex/node_modules/@openai/codex/bin/codex.js" --version)
 [ "$actual" = "codex-cli $codex_version" ] || { echo "Codex version mismatch: $actual" >&2; exit 1; }
+
+# Codex skips its shell helpers when CODEX_HOME is under /tmp. Put apply_patch beside rg.
+for tools in "$runtime/codex/node_modules/@openai/codex-linux-$arch"/vendor/*/codex-path
+do
+  [[ -d "$tools" && -x "$tools/../bin/codex" ]] || continue
+  [[ -e "$tools/apply_patch" || -L "$tools/apply_patch" ]] || ln -s ../bin/codex "$tools/apply_patch"
+done
+
 touch "$runtime/ready"
 printf '%s\n' "$actual"

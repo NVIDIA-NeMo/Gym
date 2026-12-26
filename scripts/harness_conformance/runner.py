@@ -19,6 +19,7 @@ from nemo_gym.rollouts.harness_capabilities import (
     NAMES,
     EvidenceScope,
     PriorityTier,
+    Results,
     digest_file,
     gate_passes,
     inspect_behavior,
@@ -30,7 +31,7 @@ from nemo_gym.rollouts.harness_capabilities import (
     render_matrices,
 )
 
-from .episode import HARNESSES
+from .episode import HARNESSES, _settings
 from .scenarios import SCENARIOS, SUITE, Scenario, suite_manifest
 
 
@@ -145,6 +146,73 @@ def inspect_episode(scenario: Scenario, directory: Path, execution: dict) -> dic
     }
 
 
+def _unsupported_result(scenario: Scenario, reason: str) -> dict:
+    """Fail a declared capability requirement without claiming an episode was exercised."""
+    checks = Results()
+    checks.add("scenario.supported", "behavioral", "fail", tier=scenario.tier, reason=reason)
+    return {
+        "scenario": scenario.name,
+        "tier": scenario.tier,
+        "unsupported_reason": reason,
+        "exercised": False,
+        "verdict": "not_fulfilled",
+        "issues": [reason],
+        "checks": checks.dump(),
+        "execution": {"skipped": True},
+        "model_attempts": 0,
+        "evidence": {},
+        "artifact_report": None,
+    }
+
+
+def _combine_runs(scenario: Scenario, runs: dict[str, dict]) -> dict:
+    """One scenario passes only when every prescribed run demonstrates its checks."""
+    checks = Results()
+    for name, result in runs.items():
+        for check in result["checks"]:
+            checks.add(
+                check["id"],
+                check["kind"],
+                check["status"],
+                tier=check["tier"],
+                evidence=tuple(check.get("evidence", ())),
+                location=f"{name}: " + "; ".join(check.get("locations", [])),
+                reason=f"{name}: " + "; ".join(check["reasons"]) if check.get("reasons") else "",
+                blocked_by=check.get("blocked_by", ()),
+            )
+        if result.get("checker_error"):
+            checks.add(
+                "scenario.inspection",
+                "behavioral",
+                "fail",
+                tier=scenario.tier,
+                reason=f"{name}: could not inspect the run's artifacts",
+            )
+    evidence = {}
+    for key in scenario.evidence:
+        verdict = (
+            "fulfilled"
+            if all(result["evidence"].get(key, {}).get("verdict") == "fulfilled" for result in runs.values())
+            else "not_fulfilled"
+        )
+        evidence[key] = {"verdict": verdict, "artifact_verdict": verdict}
+    return {
+        "scenario": scenario.name,
+        "tier": scenario.tier,
+        "exercised": all(result["exercised"] for result in runs.values()),
+        "verdict": "fulfilled"
+        if all(result["verdict"] == "fulfilled" for result in runs.values())
+        else "not_fulfilled",
+        "p0_verdict": "fulfilled"
+        if all(gate_passes(result["checks"]) for result in runs.values())
+        else "not_fulfilled",
+        "checks": checks.dump(),
+        "issues": [f"{name}: {issue}" for name, result in runs.items() for issue in result.get("issues", [])],
+        "evidence": evidence,
+        "runs": runs,
+    }
+
+
 def run_suite(
     *,
     harnesses: list[str],
@@ -183,44 +251,61 @@ def run_suite(
     for harness in harnesses:
         results = []
         for scenario in scenarios:
-            directory = output / harness / scenario.name
-            directory.mkdir(parents=True)
-            print(f"{harness}: {scenario.name}", flush=True)
-            command = [
-                sys.executable,
-                "-m",
-                "scripts.harness_conformance.episode",
-                "--harness",
-                harness,
-                "--scenario",
-                scenario.name,
-                "--directory",
-                str(directory),
-                "--timeout",
-                str(timeout),
-            ]
-            execution = run_process(command, directory=directory, timeout=timeout + 30)
-            execution_error |= scenario.tier <= gate_tier and (execution["returncode"] != 0 or execution["timed_out"])
-            try:
-                result = inspect_episode(scenario, directory, execution)
-            except (ConfigError, OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
-                execution_error |= scenario.tier <= gate_tier
-                result = {
-                    "scenario": scenario.name,
-                    "tier": scenario.tier,
-                    "exercised": False,
-                    "verdict": "not_fulfilled",
-                    "execution": execution,
-                    "checker_error": type(exc).__name__,
-                    "checks": [],
-                    "issues": ["could not inspect this episode's artifacts"],
-                    "artifact_report": None,
-                    "evidence": {
-                        key: {"verdict": "not_fulfilled", "artifact_verdict": "not_fulfilled"}
-                        for key in scenario.evidence
-                    },
-                }
-            (directory / "scenario_result.json").write_text(_json(result))
+            scenario_directory = output / harness / scenario.name
+            configured_runs = _settings(harness, scenario_directory, timeout, scenario).get("runs")
+            runs = {}
+            for run in configured_runs or [None]:
+                directory = scenario_directory / run if run is not None else scenario_directory
+                directory.mkdir(parents=True)
+                print(f"{harness}: {scenario.name}" + (f" ({run})" if run is not None else ""), flush=True)
+                if reason := _settings(harness, directory, timeout, scenario, run=run).get("unsupported_reason"):
+                    print(f"Declared unsupported (not run): {reason}", flush=True)
+                    result = _unsupported_result(scenario, reason)
+                    (directory / "scenario_result.json").write_text(_json(result))
+                    runs[run] = result
+                    continue
+                command = [
+                    sys.executable,
+                    "-m",
+                    "scripts.harness_conformance.episode",
+                    "--harness",
+                    harness,
+                    "--scenario",
+                    scenario.name,
+                    "--directory",
+                    str(directory),
+                    "--timeout",
+                    str(timeout),
+                ]
+                if run is not None:
+                    command += ["--run", run]
+                execution = run_process(command, directory=directory, timeout=timeout + 30)
+                execution_error |= scenario.tier <= gate_tier and (
+                    execution["returncode"] != 0 or execution["timed_out"]
+                )
+                try:
+                    result = inspect_episode(scenario, directory, execution)
+                except (ConfigError, OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
+                    execution_error |= scenario.tier <= gate_tier
+                    result = {
+                        "scenario": scenario.name,
+                        "tier": scenario.tier,
+                        "exercised": False,
+                        "verdict": "not_fulfilled",
+                        "execution": execution,
+                        "checker_error": type(exc).__name__,
+                        "checks": [],
+                        "issues": ["could not inspect this episode's artifacts"],
+                        "artifact_report": None,
+                        "evidence": {
+                            key: {"verdict": "not_fulfilled", "artifact_verdict": "not_fulfilled"}
+                            for key in scenario.evidence
+                        },
+                    }
+                (directory / "scenario_result.json").write_text(_json(result))
+                runs[run] = result
+            result = _combine_runs(scenario, runs) if configured_runs else runs[None]
+            (scenario_directory / "scenario_result.json").write_text(_json(result))
             results.append(result)
         counts = {}
         for key in NAMES:
@@ -248,7 +333,7 @@ def run_suite(
         "suite_sha256": digest_file(output / "suite.json"),
         "harnesses": rows,
         "limits": [
-            "local harness runtime and controlled Chat/Responses model only; no remote sandbox qualification",
+            "local harness runtime and controlled Chat/Responses/Messages model only; no remote sandbox qualification",
             "existing general checks stay P0; compaction scenarios and their new checks are P1",
             "compaction trigger support depends on the selected harness runtime and configuration",
             "context before/after measurements are outside this fixture",

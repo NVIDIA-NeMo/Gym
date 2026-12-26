@@ -9,6 +9,7 @@ from omegaconf import DictConfig, OmegaConf
 from nemo_gym.config import GlobalConfigDictParser, GlobalConfigDictParserConfig, get_first_server_config_dict
 from nemo_gym.environment import discover_agents
 from responses_api_agents.opencode_agent.app import OpenCodeAgentConfig, _session_opencode_config_error
+from responses_api_agents.opencode_agent.runtime import OPENCODE_VERSION
 from responses_api_agents.opencode_sandboxed_agent.app import OpenCodeSandboxedAgentConfig
 
 
@@ -61,7 +62,7 @@ def test_permission_profile_loads_with_cli_override(override: bool, monkeypatch:
     # OpenCode applies the last matching rule, so the denials must follow "*"; a `tools` map would be placed before it.
     assert list(permissions).index("*") < list(permissions).index("webfetch")
     assert "tools" not in settings.opencode_config
-    assert "opencode_version" not in settings
+    assert settings.opencode_version == OPENCODE_VERSION
 
 
 @pytest.mark.parametrize("recipe", ["opencode", "opencode_server_tools"])
@@ -154,16 +155,18 @@ def test_deepswe_runs_opencode_sessions_in_the_resources_sandbox(monkeypatch: py
     # Resources lends its no-network task sandbox; the agent never creates one.
     assert agent_config.sandbox_provider is None
     assert agent_config.opencode_config["permission"]["bash"]["*git fetch*"] == "deny"
-    settings = get_first_server_config_dict(config, "deepswe_opencode_agent")
-    assert [(dataset.name, dataset.num_repeats) for dataset in settings.datasets] == [("deepswe_v1_1", 10)]
     resources = get_first_server_config_dict(config, "deepswe_opencode_resources_server")
-    assert agent_config.resources_server.name == "deepswe_opencode_resources_server"
-    assert list(resources.allowed_agents) == ["opencode_agent"]
+    assert [(dataset.name, dataset.num_repeats) for dataset in resources.datasets] == [("deepswe_v1_1", 10)]
+    # The Environment Server routes the deepswe taskset to the resources server; the agent has no binding of its own.
+    assert agent_config.resources_server is None
+    assert config.environment_server_routes == {"deepswe": "deepswe_environment_server"}
+    # The harness presets' agents are listed too (resources_servers/deepswe tests that); OpenCode needs only its own.
+    assert "opencode_agent" in resources.allowed_agents
     assert resources.enforce_agent_no_network is True
     assert resources.sandbox_model_server.name == agent_config.model_server.name
     environment = config.deepswe_environment_server.environment_servers
-    assert list(environment) == ["single_agent_turn_legacy"]
-    episode = environment.single_agent_turn_legacy
+    assert list(environment) == ["single_agent_turn"]
+    episode = environment.single_agent_turn
     assert episode.agent_server.name == "deepswe_opencode_agent"
     assert episode.resources_server.name == "deepswe_opencode_resources_server"
     # An episode ends before the provider reclaims its agent sandbox.
@@ -181,9 +184,20 @@ def test_nemotron_overlays_bind_deepswe_opencode_sessions(staged: bool, monkeypa
     assert agent_config.sandbox_executable_sha256 == (
         "0254a429cd0e6cf0ba53fc01672cf98e4a8dc728f7fa94be88f1e4b3645e6ded"  # pragma: allowlist secret
     )
-    settings = get_first_server_config_dict(config, "deepswe_opencode_agent")
-    assert [(dataset.name, dataset.num_repeats) for dataset in settings.datasets] == (
+    resources = get_first_server_config_dict(config, "deepswe_opencode_resources_server")
+    assert [(dataset.name, dataset.num_repeats) for dataset in resources.datasets] == (
         [("deepswe_v1_1", 5)] if staged else []
     )
     environment = get_first_server_config_dict(config, "deepswe_environment_server")
     assert environment.agent_server.name == "deepswe_opencode_agent"
+
+
+def test_the_agentenv_recipe_runs_opencode_sessions_on_agentenv(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _resolve_config("benchmarks/swebench/verified/opencode_agentenv.yaml", monkeypatch)
+
+    assert config.sandbox.default_metadata["sandbox-api"] == "e2b"
+    assert config.sandbox.e2b.create.auto_resume is False and config.sandbox.e2b.create.renew_ttl_s > 0
+    resources = get_first_server_config_dict(config, "swebench_verified_opencode_agent_resources_server")
+    assert resources.sandbox_checkpoint.parallelism == 64
+    environment = get_first_server_config_dict(config, "swebench_verified_opencode_single_agent_turn")
+    assert environment.agent_server.name == "swebench_verified_opencode_agent"

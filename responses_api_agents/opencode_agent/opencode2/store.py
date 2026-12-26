@@ -26,9 +26,11 @@ conversion read, so every reader is shared between the two versions:
 - ``system`` messages (instruction updates, which OpenCode 1 did not store either), ``idle`` and ``agent-switched``
   messages are left out.
 
-Anything else (another message type, content item type, tool or compaction status, or a user message's skill text)
-is not translated, and ``translate_store`` returns a description of it so the adapter can report an observation gap
-instead of losing a turn without a trace. The list matches the 2.2.7 schema (``packages/schema/src/session-message.ts``).
+Anything else (another message type, content item type, tool or compaction status, a text or reasoning item whose
+text is not a string, or a user message's skill text) is not translated, and ``translate_store`` returns a description of it so the adapter can report an observation gap
+instead of losing a turn without a trace. An assistant message that held content the translation did not carry over
+is marked ``untranslatedContent: true``, so a reader does not take it for a reply without content. The list matches the 2.2.7 and 2.3.2 schema
+(``packages/schema/src/session-message.ts``; 2.3.2 adds only the optional ``time.firstToken``).
 """
 
 import json
@@ -150,7 +152,11 @@ def _tool_part(item: Mapping[str, Any], untranslated: Counter[str]) -> dict[str,
 def _content_part(item: Mapping[str, Any], untranslated: Counter[str]) -> dict[str, Any] | None:
     kind = item.get("type")
     if kind in ("text", "reasoning"):
-        return {"type": kind, "text": item.get("text") if isinstance(item.get("text"), str) else ""}
+        if not isinstance(item.get("text"), str):
+            # Not an empty reply: the text is missing or malformed, so the item is reported, not written as "".
+            untranslated[f"assistant {kind} content without text"] += 1
+            return None
+        return {"type": kind, "text": item["text"]}
     if kind == "tool":
         return _tool_part(item, untranslated)
     untranslated[f"assistant content type {kind!r}"] += 1
@@ -282,11 +288,13 @@ def translate_store(source: Path, target: Path, *, labels: Mapping[tuple[str, st
                 }
                 content = data.get("content") or part_rows.get(message_id) or []
                 parts = [{"type": "step-start"}]
-                parts.extend(
-                    part
-                    for item in content
-                    if isinstance(item, Mapping) and (part := _content_part(item, untranslated)) is not None
-                )
+                for item in content:
+                    part = _content_part(item, untranslated) if isinstance(item, Mapping) else None
+                    if part is None:
+                        # The reply held content the tables below do not; readers must not take it for an empty one.
+                        info["untranslatedContent"] = True
+                    else:
+                        parts.append(part)
                 if finish is not None and finish != "error":
                     parts.append({"type": "step-finish", "reason": finish, **_usage(data)})
                 writer.message(
@@ -339,8 +347,8 @@ def reached_step_limit(export: Mapping[str, Any], steps: int | None) -> bool:
     OpenCode 2 numbers each model step of a prompt from 1 and, from the step at the limit on, adds its maximum-steps
     note to the request and sets ``toolChoice: "none"`` (packages/core/src/session/runner/llm.ts). Each step saves
     one assistant message; a compaction runs inside a step and does not count, and the count restarts with the next
-    prompt. Synthetic user messages (a continuation after an interrupted stream) and compaction records do not
-    start a prompt.
+    prompt. Synthetic user messages (a continuation after an interrupted stream on 2.2.7, a subagent's report from
+    2.3.0) and compaction records do not start a prompt.
     """
     if steps is None:
         return False

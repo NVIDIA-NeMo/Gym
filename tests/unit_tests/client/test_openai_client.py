@@ -374,6 +374,19 @@ class TestOpenAIUtils:
         request.assert_awaited_once()
         sleep.assert_not_awaited()
 
+    async def test_a_400_budget_reply_stays_a_per_call_error(self, monkeypatch):
+        # Some providers send it for a short budget window that resets, so it must not stop the client.
+        body = b'{"error":{"type":"budget_exceeded"}}'
+        response = SimpleNamespace(status=400, content=SimpleNamespace(read=AsyncMock(return_value=body)))
+        request = AsyncMock(return_value=response)
+        monkeypatch.setattr("nemo_gym.client.openai_client.request", request)
+        monkeypatch.setattr("nemo_gym.client.openai_client.sleep", AsyncMock())
+        client = NeMoGymAsyncOpenAI(api_key=["k0", "k1"], base_url="https://example.com/v1")
+
+        assert await client._request_with_retry(url="https://example.com/v1/responses") is response
+        assert await client._request_with_retry(url="https://example.com/v1/responses") is response
+        assert request.await_count == 2 and client.current_api_key == "k0"
+
     @pytest.mark.parametrize("status", [404, 408])
     @pytest.mark.parametrize("attempts", [1, 3, 5])
     @pytest.mark.parametrize("internal", [False, True])
@@ -435,15 +448,17 @@ class TestOpenAIUtils:
         assert _error_body_is_permanent_auth(body) is expected
 
     @pytest.mark.parametrize(
-        "status,body",
+        "status,body,raised",
         [
-            (429, b'{"error":{"code":"budget_exceeded"}}'),
-            (429, b'{"error":{"type":"insufficient_quota"}}'),
-            (401, b'{"error":{"code":"invalid_api_key"}}'),
-            (403, b'{"error":{"type":"authentication_error"}}'),
+            (429, b'{"error":{"code":"budget_exceeded"}}', 429),
+            (429, b'{"error":{"type":"insufficient_quota"}}', 429),
+            # A LiteLLM proxy's spent key; raised as 429 so callers treat it as quota, not as a graded model error.
+            (422, b'{"error":{"message":"Budget has been exceeded!","type":"budget_exceeded","code":"422"}}', 429),
+            (401, b'{"error":{"code":"invalid_api_key"}}', 401),
+            (403, b'{"error":{"type":"authentication_error"}}', 403),
         ],
     )
-    async def test_permanent_quota_and_auth_errors_fail_fast(self, monkeypatch, status, body):
+    async def test_permanent_quota_and_auth_errors_fail_fast(self, monkeypatch, status, body, raised):
         response = SimpleNamespace(status=status, content=SimpleNamespace(read=AsyncMock(return_value=body)))
         request = AsyncMock(return_value=response)
         sleep = AsyncMock()
@@ -457,7 +472,7 @@ class TestOpenAIUtils:
             await client._request_with_retry(url="https://example.com/v1/responses")
 
         assert first.value is not second.value
-        assert first.value.status == status
+        assert first.value.status == raised
         assert first.value.response_content == body
         request.assert_awaited_once()
         sleep.assert_not_awaited()
@@ -564,6 +579,77 @@ class TestOpenAIUtils:
             await client._request(method="POST", url="https://example.com/v1/responses")
 
         request.assert_awaited_once()
+
+    @pytest.mark.parametrize(
+        "status,body",
+        [
+            (429, b'{"error":{"code":"budget_exceeded"}}'),
+            (422, b'{"error":{"type":"budget_exceeded","code":"422"}}'),
+            (401, b'{"error":{"code":"invalid_api_key"}}'),
+        ],
+    )
+    async def test_a_spent_key_fails_over_to_the_next_key(self, monkeypatch, status, body):
+        spent = SimpleNamespace(status=status, content=SimpleNamespace(read=AsyncMock(return_value=body)))
+        ok = SimpleNamespace(status=200)
+        request = AsyncMock(side_effect=[spent, ok, ok])
+        sleep = AsyncMock()
+        monkeypatch.setattr("nemo_gym.client.openai_client.request", request)
+        monkeypatch.setattr("nemo_gym.client.openai_client.sleep", sleep)
+        client = NeMoGymAsyncOpenAI(api_key=["first", "second"], base_url="https://example.com/v1", max_num_tries=1)
+
+        assert await client._request(method="POST", url="https://example.com/v1/responses") is ok
+        assert await client._request(method="POST", url="https://example.com/v1/responses") is ok
+
+        sent = [call.kwargs["headers"]["Authorization"] for call in request.await_args_list]
+        assert sent == ["Bearer first", "Bearer second", "Bearer second"]
+        sleep.assert_not_awaited()
+
+    async def test_the_client_trips_once_every_key_is_spent(self, monkeypatch):
+        spent = SimpleNamespace(
+            status=429, content=SimpleNamespace(read=AsyncMock(return_value=b'{"error":{"code":"budget_exceeded"}}'))
+        )
+        request = AsyncMock(return_value=spent)
+        monkeypatch.setattr("nemo_gym.client.openai_client.request", request)
+        monkeypatch.setattr("nemo_gym.client.openai_client.sleep", AsyncMock())
+        client = NeMoGymAsyncOpenAI(api_key=["k0", "k1", "k2"], base_url="https://example.com/v1")
+
+        with pytest.raises(PermanentEndpointError):
+            await client._request(method="POST", url="https://example.com/v1/responses")
+        with pytest.raises(PermanentEndpointError):
+            await client._request(method="POST", url="https://example.com/v1/responses")
+
+        sent = [call.kwargs["headers"]["Authorization"] for call in request.await_args_list]
+        assert sent == ["Bearer k0", "Bearer k1", "Bearer k2"]
+
+    async def test_a_request_that_failed_on_a_retired_key_resends_without_skipping_a_key(self, monkeypatch):
+        import asyncio
+
+        spent = SimpleNamespace(
+            status=429, content=SimpleNamespace(read=AsyncMock(return_value=b'{"error":{"code":"budget_exceeded"}}'))
+        )
+        ok = SimpleNamespace(status=200)
+        both_sent = asyncio.Event()
+        sent: list[str] = []
+
+        async def fake_request(**kwargs):
+            sent.append(kwargs["headers"]["Authorization"])
+            if len(sent) == 2:
+                both_sent.set()
+            await both_sent.wait()
+            return spent if kwargs["headers"]["Authorization"] == "Bearer k0" else ok
+
+        monkeypatch.setattr("nemo_gym.client.openai_client.request", fake_request)
+        monkeypatch.setattr("nemo_gym.client.openai_client.sleep", AsyncMock())
+        client = NeMoGymAsyncOpenAI(api_key=["k0", "k1", "k2"], base_url="https://example.com/v1")
+
+        results = await asyncio.gather(
+            client._request(method="POST", url="https://example.com/v1/responses"),
+            client._request(method="POST", url="https://example.com/v1/responses"),
+        )
+
+        assert results == [ok, ok]
+        assert sent == ["Bearer k0", "Bearer k0", "Bearer k1", "Bearer k1"]
+        assert client.current_api_key == "k1"
 
     async def test_in_flight_retry_stops_after_sibling_trips(self, monkeypatch):
         import asyncio
@@ -984,6 +1070,67 @@ async def test_a_forwarded_permanent_failure_is_the_cause_of_only_the_call_it_en
         with pytest.raises(PermanentEndpointError) as later:
             await client.create_chat_completion(**call)
         assert hits == 1 and later.value.__cause__ is None
+    finally:
+        await session.close()
+        await runner.cleanup()
+
+
+def test_with_reported_cost_copies_a_header_only_cost_into_the_usage() -> None:
+    from nemo_gym.client.openai_client import with_reported_cost
+
+    body = {"id": "c", "usage": {"prompt_tokens": 10, "completion_tokens": 2}}
+    priced = with_reported_cost(body, {"X-LiteLLM-Response-Cost": "0.25"})
+    assert priced["usage"] == {"prompt_tokens": 10, "completion_tokens": 2, "cost": 0.25}
+    assert "cost" not in body["usage"]
+    # The body's own cost wins, and a header that is no cost changes nothing.
+    reported = {"usage": {"prompt_tokens": 10, "cost": 0.1}}
+    assert with_reported_cost(reported, {"x-litellm-response-cost": "0.25"}) is reported
+    for headers in (None, {}, {"x-litellm-response-cost": "n/a"}, {"x-litellm-response-cost": "-1"}):
+        assert with_reported_cost(body, headers) is body
+    # Nowhere to put it: a body without usage is returned as it came.
+    assert with_reported_cost({"id": "c"}, {"x-litellm-response-cost": "0.25"}) == {"id": "c"}
+
+
+async def test_a_cost_the_provider_reports_only_in_a_header_reaches_the_chat_completion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Over real HTTP: the caller of a Gym model server never sees the provider's headers, so the client
+    carries a header-only cost in the body it returns."""
+    import socket
+
+    import aiohttp
+    from aiohttp import web
+
+    import nemo_gym.client.http_client
+    from nemo_gym.client.openai_client import NeMoGymAsyncOpenAI
+
+    completion = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "m",
+        "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "hi"}}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+    }
+
+    async def handler(request: web.Request) -> web.Response:
+        await request.read()
+        return web.json_response(completion, headers={"x-litellm-response-cost": "0.25"})
+
+    app = web.Application()
+    app.router.add_post("/v1/chat/completions", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    await web.TCPSite(runner, "127.0.0.1", port).start()
+    session = aiohttp.ClientSession()  # a real HTTP client owned by this test's event loop
+    monkeypatch.setattr(nemo_gym.client.http_client, "get_global_aiohttp_client", lambda: session)
+    try:
+        client = NeMoGymAsyncOpenAI(base_url=f"http://127.0.0.1:{port}/v1", api_key="k")
+        body = await client.create_chat_completion(model="m", messages=[{"role": "user", "content": "hi"}])
+        assert body["usage"] == {**completion["usage"], "cost": 0.25}
     finally:
         await session.close()
         await runner.cleanup()

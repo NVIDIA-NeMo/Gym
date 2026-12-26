@@ -24,6 +24,8 @@ traffic hit them. Writing the same tests here from the start is cheaper than re-
 same two bugs on a second dataset.
 """
 
+import shutil
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -321,6 +323,15 @@ class TestRunVerification:
         assert "not present in the image" in result.error
 
     @pytest.mark.asyncio
+    async def test_a_test_run_that_exits_97_is_still_graded(self) -> None:
+        """Code from the patch can make pytest exit 97. After the begin marker, that is not a missing workdir, so the
+        run is a completed 0."""
+        log = f"{TEST_OUTPUT_BEGIN}\nFAILED {F2P_SCRIPT_NAME}::test_thing\n{TEST_OUTPUT_END}"
+        result = await run_verification(sandbox=_FakeSandbox(log, return_code=97), inputs=_inputs())
+        assert result.completed is True
+        assert result.resolved is False
+
+    @pytest.mark.asyncio
     async def test_only_the_marked_region_reaches_the_parser(self) -> None:
         log = (
             f"pip: FAILED to fetch\n{TEST_OUTPUT_BEGIN}\n"
@@ -502,3 +513,21 @@ class TestMultiWorkerEntrypoint:
                 assert "is_nemo_gym_fastapi_entrypoint(__file__)" in self._source(), (
                     f"{name} sets num_workers={workers} but the entrypoint has no module-level app"
                 )
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash is not installed")
+def test_the_eval_script_reports_its_stderr_on_stdout_in_order(tmp_path) -> None:
+    """Providers return a command's stdout and stderr apart: the script's redirect puts both on stdout, in order."""
+    header, found, _ = build_eval_script(_inputs()).partition("\ncd ")
+    assert found, "the eval script no longer begins its work with a cd line; update this split"
+    # Only the redirect may run here: never the real script, which resets a checkout.
+    assert [line for line in header.splitlines() if line and not line.startswith("#")] == ["exec 2>&1"]
+    result = subprocess.run(
+        ["bash", "-c", header + "\necho first\necho second >&2\necho third\n"],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        timeout=30,
+    )
+    assert result.stdout.splitlines() == ["first", "second", "third"]
+    assert result.stderr == ""

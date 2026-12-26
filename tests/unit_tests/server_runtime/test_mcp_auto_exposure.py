@@ -30,10 +30,10 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
 from types import SimpleNamespace
 from typing import Annotated, Any, Optional, get_type_hints
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request, Security
 from fastapi.responses import PlainTextResponse
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
@@ -45,6 +45,7 @@ from starlette.routing import Mount
 pytest.importorskip("mcp")
 
 from nemo_gym.client.server_client import SESSION_ID_KEY, ServerClient  # noqa: E402
+from nemo_gym.server_runtime.attempt_sandbox import ResourcesPrepareSandboxRequest  # noqa: E402
 from nemo_gym.server_runtime.base_resources_server import (  # noqa: E402
     BaseResourcesServerConfig,
     BaseSeedSessionRequest,
@@ -56,7 +57,7 @@ from nemo_gym.server_runtime.base_resources_server import (  # noqa: E402
     mcp_session_token_serializer,
     normalize_tool_name,
 )
-from nemo_gym.server_runtime.base_server import SimpleServer  # noqa: E402
+from nemo_gym.server_runtime.base_server import SimpleServer, run_session_secret  # noqa: E402
 from nemo_gym.server_runtime.mcp_auto_exposure import (  # noqa: E402
     TOKEN_HEADER,
     bind_route,
@@ -67,6 +68,7 @@ from nemo_gym.server_runtime.mcp_auto_exposure import (  # noqa: E402
 from nemo_gym.server_runtime.request_handling.disconnect import ClientDisconnectCancellationMiddleware  # noqa: E402
 from nemo_gym.server_runtime.request_handling.exception_handling import ExceptionHandlingMiddleware  # noqa: E402
 from nemo_gym.server_runtime.request_handling.session_id import SessionIDMiddleware  # noqa: E402
+from nemo_gym.server_runtime.tool_access import MCPStreamableHTTPConnection, MCPToolAccess  # noqa: E402
 
 
 RPC_HEADERS = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
@@ -173,8 +175,8 @@ class Shapes(SimpleResourcesServer):
         return app
 
 
-def _server(cls=Store, name="store", expose=True) -> SimpleResourcesServer:
-    cfg = BaseResourcesServerConfig(host="", port=0, entrypoint="", name=name, expose_tools_over_mcp=expose)
+def _server(cls=Store, name="store", expose=True, **options: Any) -> SimpleResourcesServer:
+    cfg = BaseResourcesServerConfig(host="", port=0, entrypoint="", name=name, expose_tools_over_mcp=expose, **options)
     return cls(config=cfg, server_client=MagicMock(spec=ServerClient))
 
 
@@ -194,13 +196,15 @@ def _rpc(client: TestClient, method: str, params: dict | None = None, token: str
     return client.post("/mcp", headers=headers, json=body).json()
 
 
-def _handshake(client: TestClient) -> None:
-    _rpc(
+def _handshake(client: TestClient) -> dict:
+    """Initialize the MCP session, and return the initialize reply."""
+    initialized = _rpc(
         client,
         "initialize",
         {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}},
     )
     client.post("/mcp", headers=RPC_HEADERS, json={"jsonrpc": "2.0", "method": "notifications/initialized"})
+    return initialized
 
 
 def _list(client: TestClient, token: str | None = None) -> list[dict]:
@@ -474,8 +478,8 @@ def test_tool_output_images_become_image_content_after_the_text():
     )
 
     # OpenCode replaces the content with structured content when it is present, which would drop the images.
-    assert result.structuredContent is None
-    assert [content.model_dump(exclude_none=True) for content in result.content] == [
+    assert result.model_dump(by_alias=True)["structuredContent"] is None
+    assert [content.model_dump(by_alias=True, exclude_none=True) for content in result.content] == [
         {"type": "text", "text": '{"ok":true}'},
         {"type": "text", "text": "Image 2"},
         {
@@ -499,12 +503,12 @@ def test_tool_output_images_keep_the_structured_content_that_an_output_schema_re
 
     result = to_call_tool_result(payload, output_schema={"type": "object"})
 
-    assert result.structuredContent == {"ok": True}
+    assert result.model_dump(by_alias=True)["structuredContent"] == {"ok": True}
     assert [content.type for content in result.content] == ["text", "image"]
 
 
 def test_a_result_without_images_keeps_its_structured_content():
-    assert to_call_tool_result({"ok": True}).structuredContent == {"ok": True}
+    assert to_call_tool_result({"ok": True}).model_dump(by_alias=True)["structuredContent"] == {"ok": True}
 
 
 def test_sequential_calls_keep_sessions_isolated_and_ordered():
@@ -567,6 +571,367 @@ def test_session_hook_restricts_that_sessions_token():
         blocked = _call(client, "raw_step", {}, token=token)
         assert blocked["isError"] is True and "not allowed" in blocked["content"][0]["text"]
         assert _payload(_call(client, "append", {"value": "x"}, token=token))["values"] == ["x"]
+
+
+_SECRET = "a secret, not the server's name"
+
+
+def _company_server(cls=SessionScoped, mcp_server_name: str = "company", **options: Any) -> SimpleResourcesServer:
+    """A server whose endpoint presents itself as an ordinary one (mcp_server_name, mcp_bearer_token), and signs its
+    tokens with a secret, as a server that hands out bearer tokens must."""
+    cfg = BaseResourcesServerConfig(
+        host="",
+        port=0,
+        entrypoint="",
+        name="store",
+        expose_tools_over_mcp=True,
+        mcp_server_name=mcp_server_name,
+        mcp_bearer_token=True,
+        **options,
+    )
+
+    class Signed(cls):
+        def get_session_secret(self) -> str:
+            return _SECRET
+
+    return Signed(config=cfg, server_client=MagicMock(spec=ServerClient))
+
+
+def test_bearer_token_and_advertised_name_present_an_ordinary_endpoint():
+    """The seed hands out a bearer token under the advertised name, and initialize introduces the endpoint under
+    it; tools/list needs the token and shows only the session's grant; a tool outside the grant is answered as an
+    unknown one; the errors name no framework."""
+    server = _company_server()
+    app = server.setup_webserver()
+    maybe_auto_expose(server, app)
+    with TestClient(app) as client:
+        mcp = client.post("/seed_session", json={"allowed_tools": ["append"]}).json()["mcp"]
+        assert mcp["server_name"] == "company" and list(mcp["headers"]) == ["Authorization"]
+        scheme, _, token = mcp["headers"]["Authorization"].partition(" ")
+        assert scheme == "Bearer"
+        # Not the server's own name (store), which would name an internal service to code in the sandbox.
+        assert _handshake(client)["result"]["serverInfo"]["name"] == "company"
+        bearer = {**RPC_HEADERS, "Authorization": f"Bearer {token}"}
+
+        def rpc(method: str, params: dict, headers: dict) -> dict:
+            body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+            return client.post("/mcp", headers=headers, json=body).json()
+
+        assert "error" in rpc("tools/list", {}, RPC_HEADERS)  # no token: nothing is listed
+        assert "error" in rpc("tools/list", {}, {**RPC_HEADERS, TOKEN_HEADER: token})  # nor in Gym's header
+        assert [t["name"] for t in rpc("tools/list", {}, bearer)["result"]["tools"]] == ["append"]
+        for name in ("raw_step", "nope"):  # outside the grant, or nowhere: the same answer
+            result = rpc("tools/call", {"name": name, "arguments": {}}, bearer)["result"]
+            assert result["isError"] is True
+            assert result["content"][0]["text"] == f"Unknown tool: {name!r}. Available tools: ['append']"
+        appended = rpc("tools/call", {"name": "append", "arguments": {"value": "x"}}, bearer)["result"]
+        assert _payload(appended) == {"values": ["x"]}
+        for headers, error in [
+            (RPC_HEADERS, "Missing session token (Authorization header)."),
+            ({**RPC_HEADERS, "Authorization": "Bearer forged"}, "Invalid session token."),
+            ({**RPC_HEADERS, "Authorization": f"Basic {token}"}, "Missing session token (Authorization header)."),
+        ]:
+            refused = rpc("tools/call", {"name": "append", "arguments": {"value": "y"}}, headers)["result"]
+            assert refused["isError"] is True and refused["content"][0]["text"] == error
+    shapes = _company_server(Shapes)  # a tool's HTTP error names the tool, not the route it is served at
+    app = shapes.setup_webserver()
+    maybe_auto_expose(shapes, app)
+    with TestClient(app) as client:
+        grant = client.post("/seed_session", json={}).json()["mcp"]["headers"]["Authorization"]
+        _handshake(client)
+        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "teapot", "arguments": {}}}
+        text = client.post("/mcp", headers={**RPC_HEADERS, "Authorization": grant}, json=body).json()["result"]
+        assert text["content"][0]["text"].startswith("HTTP 418 from teapot: ") and "short and stout" in str(text)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"mcp_server_name": "company"},
+        {"mcp_bearer_token": True},
+        {"mcp_server_name": "company", "mcp_bearer_token": True},
+        {"mcp_token_max_age_seconds": 3600},
+    ],
+)
+def test_the_endpoints_options_need_the_endpoint(options: dict):
+    from pydantic import ValidationError
+
+    base = {"host": "", "port": 0, "entrypoint": "", "name": "r"}
+    with pytest.raises(ValidationError, match="expose_tools_over_mcp: true"):
+        BaseResourcesServerConfig(**base, **options)
+    assert BaseResourcesServerConfig(**base, **options, expose_tools_over_mcp=True).expose_tools_over_mcp
+
+
+@pytest.mark.parametrize(
+    ("name", "refusal"),
+    [
+        # MCP clients name tools mcp__<name>__<tool>, from the same alphabet as the tools' own names.
+        *[(name, "should match pattern") for name in ("", "my company", "mcp/company", "company.tools", ".company")],
+        # An Environment Server grants agents the endpoint under this name, and a grant's name starts with a letter
+        # or a digit.
+        *[(name, "is not a name an MCP grant takes") for name in ("_company", "-company")],
+    ],
+)
+def test_an_advertised_name_tool_names_or_grants_cannot_carry_is_refused(name: str, refusal: str):
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match=rf"mcp_server_name\n.*{refusal}"):
+        BaseResourcesServerConfig(
+            host="", port=0, entrypoint="", name="r", expose_tools_over_mcp=True, mcp_server_name=name
+        )
+
+
+@pytest.mark.parametrize("name", ["company", "company_x", "company-x", "9company"])
+def test_an_advertised_name_the_config_takes_names_an_mcp_grant(name: str):
+    """The seed metadata gives the endpoint the configured name, and an MCP grant takes that name unchanged."""
+    server = _company_server(mcp_server_name=name)
+    app = server.setup_webserver()
+    maybe_auto_expose(server, app)
+    with TestClient(app) as client:
+        mcp = client.post("/seed_session", json={}).json()["mcp"]
+
+    grant = MCPToolAccess(
+        name=mcp["server_name"],
+        required=True,
+        connection=MCPStreamableHTTPConnection(url=f"http://store:8000{mcp['url_path']}", headers=mcp["headers"]),
+    )
+    assert grant.name == name
+    assert list(grant.connection.headers) == ["Authorization"]
+
+
+def test_bearer_tokens_are_signed_with_a_secret_made_for_the_run():
+    """Code that reads a bearer token could sign one for another session with the server's public session middleware
+    key, so a server that hands out bearer tokens signs them with a secret made for the run, from its config alone. An
+    override of get_session_secret() that returns the public key keeps the endpoint from starting."""
+    import itsdangerous
+
+    config = BaseResourcesServerConfig(
+        host="", port=0, entrypoint="", name="store", expose_tools_over_mcp=True, mcp_bearer_token=True
+    )
+    store = SessionScoped(config=config, server_client=MagicMock(spec=ServerClient))
+    app = store.setup_webserver()
+    maybe_auto_expose(store, app)
+    with TestClient(app) as client:
+        token = client.post("/seed_session", json={}).json()["mcp"]["headers"]["Authorization"].removeprefix("Bearer ")
+    assert "sid" in mcp_session_token_serializer(run_session_secret("store")).loads(token)
+    with pytest.raises(itsdangerous.BadSignature):
+        mcp_session_token_serializer(store.get_session_middleware_key()).loads(token)
+
+    class PublicKey(SessionScoped):
+        def get_session_secret(self) -> str:
+            return self.get_session_middleware_key()
+
+    public = PublicKey(config=config, server_client=MagicMock(spec=ServerClient))
+    app = public.setup_webserver()
+    with pytest.raises(
+        ValueError, match=r"^'store' sets mcp_bearer_token .* PublicKey\.get_session_secret\(\) must return a secret"
+    ):
+        maybe_auto_expose(public, app)
+    assert "/mcp" not in {getattr(r, "path", None) for r in app.routes}
+
+    signed = _company_server()
+    app = signed.setup_webserver()
+    maybe_auto_expose(signed, app)
+    with TestClient(app) as client:
+        grant = client.post("/seed_session", json={}).json()["mcp"]["headers"]["Authorization"]
+    assert "sid" in mcp_session_token_serializer(_SECRET).loads(grant.removeprefix("Bearer "))
+
+    # Without bearer tokens, the endpoint starts with the default key and signs Gym's header token with it, as before.
+    with _mcp(SessionScoped) as (_, token):
+        assert "sid" in mcp_session_token_serializer(_server(SessionScoped).get_session_middleware_key()).loads(token)
+
+
+def test_without_the_options_the_endpoint_answers_as_before():
+    """Gym's header, the server's own name, tools/list without a token, every tool named on a miss, and the errors'
+    wording."""
+    with _mcp(SessionScoped) as (client, token):
+        assert {"append", "raw_step"} <= {t["name"] for t in _list(client)}
+        missed = _call(client, "nope", {}, token=token)["content"][0]["text"]
+        assert "'raw_step'" in missed and "'append'" in missed
+        missing = _call(client, "append", {"value": "x"})["content"][0]["text"]
+        assert missing == f"Missing {TOKEN_HEADER} for Gym MCP tool call."
+        assert _call(client, "append", {"value": "x"}, token="forged")["content"][0]["text"] == (
+            "Invalid Gym MCP session token."
+        )
+    with _mcp(Shapes, "shapes") as (client, token):
+        assert (
+            "HTTP 418 from POST /teapot: short and stout"
+            in _call(client, "teapot", {}, token=token)["content"][0]["text"]
+        )
+    server = _server(SessionScoped)
+    app = server.setup_webserver()
+    maybe_auto_expose(server, app)
+    with TestClient(app) as client:
+        mcp = client.post("/seed_session", json={"allowed_tools": ["append"]}).json()["mcp"]
+        assert mcp["server_name"] == "store" and list(mcp["headers"]) == [TOKEN_HEADER]
+
+
+# ==================================================================================================
+# Token age: mcp_token_max_age_seconds
+# ==================================================================================================
+
+
+@contextmanager
+def _signed(seconds_ago: int):
+    """Sign the tokens minted inside the block as if ``seconds_ago`` seconds had passed since: a token carries the
+    second its seed signed it."""
+    import itsdangerous
+
+    now = itsdangerous.TimestampSigner.get_timestamp
+    with patch.object(itsdangerous.TimestampSigner, "get_timestamp", lambda self: now(self) - seconds_ago):
+        yield
+
+
+def _seed_headers(client: TestClient) -> dict:
+    """Seed a session as a harness does, which keeps no cookie, and return the MCP headers the seed hands out."""
+    client.cookies.clear()
+    return client.post("/seed_session", json={}).json()["mcp"]["headers"]
+
+
+def _post_mcp(client: TestClient, headers: dict, method: str, params: dict):
+    body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+    return client.post("/mcp", headers={**RPC_HEADERS, **headers}, json=body)
+
+
+_INITIALIZE = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}
+_EXPIRED_BEARER = "The session token has expired."
+
+
+def test_a_bearer_token_older_than_the_max_age_is_answered_with_401():
+    """With mcp_token_max_age_seconds, every request to the endpoint whose token was signed longer ago is answered
+    with HTTP 401 and the OAuth error MCP clients read (RFC 6750), before the SDK reads it, and no tool runs; a token
+    within the limit is served."""
+    server = _company_server(mcp_token_max_age_seconds=3600)
+    app = server.setup_webserver()
+    maybe_auto_expose(server, app)
+    with TestClient(app) as client:
+        with _signed(seconds_ago=3601):
+            expired = _seed_headers(client)
+        with _signed(seconds_ago=3590):
+            young = _seed_headers(client)
+        expired_session_id = mcp_session_token_serializer(_SECRET).loads(
+            expired["Authorization"].removeprefix("Bearer ")
+        )["sid"]
+        call = {"name": "append", "arguments": {"value": "x"}}
+        refusals = [
+            _post_mcp(client, expired, "initialize", _INITIALIZE),
+            _post_mcp(client, expired, "tools/list", {}),
+            _post_mcp(client, expired, "tools/call", call),
+            # Not even a body the SDK would reject is read.
+            client.post("/mcp", headers={**RPC_HEADERS, **expired}, content=b"not json"),
+        ]
+        for refused in refusals:
+            assert refused.status_code == 401
+            assert refused.json() == {"error": "invalid_token", "error_description": _EXPIRED_BEARER}
+            assert refused.headers["WWW-Authenticate"] == (
+                f'Bearer error="invalid_token", error_description="{_EXPIRED_BEARER}"'
+            )
+        assert expired_session_id not in server.session_state
+        assert _post_mcp(client, young, "initialize", _INITIALIZE).status_code == 200
+        served = _post_mcp(client, young, "tools/call", call)
+        assert served.status_code == 200 and _payload(served.json()["result"]) == {"values": ["x"]}
+
+
+class SecretSigned(SessionScoped):
+    """Signs its tokens with a secret, as a server with mcp_token_max_age_seconds must."""
+
+    def get_session_secret(self) -> str:
+        return _SECRET
+
+
+def test_a_max_age_needs_tokens_signed_with_a_secret():
+    """Anyone can compute the public session middleware key, so with it a caller whose token expired could sign itself
+    a fresh one, and the limit would bound nothing: a server that sets the limit without a secret does not start."""
+    public = _server(SessionScoped, mcp_token_max_age_seconds=60)
+    app = public.setup_webserver()
+    with pytest.raises(
+        ValueError,
+        match=r"^'store' sets mcp_token_max_age_seconds but signs .* with its public session middleware key",
+    ):
+        maybe_auto_expose(public, app)
+    assert "/mcp" not in {getattr(r, "path", None) for r in app.routes}
+
+    signed = _server(SecretSigned, mcp_token_max_age_seconds=60)
+    app = signed.setup_webserver()
+    maybe_auto_expose(signed, app)
+    assert "/mcp" in {getattr(r, "path", None) for r in app.routes}
+
+
+def test_a_gym_header_token_older_than_the_max_age_is_answered_with_401():
+    """Gym's own header is no bearer scheme: the refusal carries no challenge, and names the header and the option.
+    Requests without a token, which tools/list allows here, are served as before."""
+    server = _server(SecretSigned, mcp_token_max_age_seconds=60)
+    app = server.setup_webserver()
+    maybe_auto_expose(server, app)
+    with TestClient(app) as client:
+        with _signed(seconds_ago=61):
+            expired = _seed_headers(client)[TOKEN_HEADER]
+        token = _seed_headers(client)[TOKEN_HEADER]
+        refused = _post_mcp(client, {TOKEN_HEADER: expired}, "tools/list", {})
+        assert refused.status_code == 401 and "WWW-Authenticate" not in refused.headers
+        assert refused.json() == {
+            "error": "invalid_token",
+            "error_description": f"The {TOKEN_HEADER} has expired (mcp_token_max_age_seconds).",
+        }
+        _handshake(client)
+        assert {"append", "raw_step"} <= {t["name"] for t in _list(client)}
+        assert _payload(_call(client, "append", {"value": "x"}, token=token)) == {"values": ["x"]}
+
+
+@pytest.mark.parametrize("bearer", [True, False], ids=["bearer", "gym-header"])
+def test_without_a_max_age_a_token_of_any_age_is_served(bearer: bool):
+    """Tokens carry the time they were signed, and a server without mcp_token_max_age_seconds does not read it."""
+    server = _company_server() if bearer else _server(SessionScoped)
+    app = server.setup_webserver()
+    maybe_auto_expose(server, app)
+    with TestClient(app) as client:
+        with _signed(seconds_ago=30 * 24 * 3600):
+            headers = _seed_headers(client)
+        _handshake(client)
+        served = _post_mcp(client, headers, "tools/call", {"name": "append", "arguments": {"value": "x"}})
+        assert served.status_code == 200 and _payload(served.json()["result"]) == {"values": ["x"]}
+
+
+def test_a_token_signed_after_now_counts_as_new():
+    """A step back of the host's clock makes a fresh token look signed in the future, which is no reason to refuse
+    it. A token that does not verify is not an expired one."""
+    from nemo_gym.server_runtime.base_resources_server import mcp_session_token_expired, mcp_session_token_payload
+
+    serializer = mcp_session_token_serializer(_SECRET)
+    with _signed(seconds_ago=-3600):
+        token = serializer.dumps({"sid": "s"})
+
+    assert mcp_session_token_payload(serializer, token, max_age_seconds=60) == {"sid": "s"}
+    assert not mcp_session_token_expired(serializer, token, 60)
+    assert not mcp_session_token_expired(serializer, "forged", 60)
+
+
+@pytest.mark.parametrize("max_age", [0, -1, float("inf"), float("nan")])
+def test_a_max_age_is_a_positive_number_of_seconds(max_age: float):
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match=r"mcp_token_max_age_seconds\n"):
+        BaseResourcesServerConfig(
+            host="", port=0, entrypoint="", name="r", expose_tools_over_mcp=True, mcp_token_max_age_seconds=max_age
+        )
+
+
+def test_verify_strips_the_advertised_names_namespace():
+    """Clients namespace tools by the name the endpoint lists itself under, so verify strips that one."""
+    seen: dict[str, list] = {}
+
+    class Recorder(Store):
+        async def verify(self, body: BaseVerifyRequest) -> BaseVerifyResponse:
+            seen["names"] = [o.name for o in body.response.output if o.type == "function_call"]
+            return BaseVerifyResponse(**body.model_dump(), reward=1.0)
+
+    server = _company_server(Recorder)
+    app = server.setup_webserver()
+    maybe_auto_expose(server, app)
+    with TestClient(app) as client:
+        resp = client.post("/verify", json=_verify_body(["mcp__company__append", "mcp__store__append"]))
+        assert resp.status_code == 200, resp.text
+    assert seen["names"] == ["append", "mcp__store__append"]
 
 
 def _typed_seed_body(task_data: dict) -> dict:
@@ -644,6 +1009,26 @@ def test_a_token_minted_without_checkpointing_names_only_its_session_and_tools()
     assert payload == {"sid": payload["sid"], "tools": None}
     # Byte for byte the token every harness got before checkpointing existed.
     assert token == mcp_session_token_serializer(server.get_session_middleware_key()).dumps(payload)
+
+
+class SecretSigned(Store):
+    def get_session_secret(self) -> str:
+        return "a secret, not the server's name"
+
+
+def test_a_server_with_its_own_secret_signs_its_tokens_with_it():
+    server = _server(SecretSigned)
+    app = server.setup_webserver()
+    maybe_auto_expose(server, app)
+    with TestClient(app) as client:
+        token = _seed(client)
+        _handshake(client)
+        payload = mcp_session_token_serializer("a secret, not the server's name").loads(token)
+        assert _payload(_call(client, "append", {"value": "x"}, token=token))["values"] == ["x"]
+        # The same claims signed with the server's public name are refused.
+        forged = mcp_session_token_serializer(server.get_session_middleware_key()).dumps(payload)
+        assert _call(client, "append", {"value": "y"}, token=forged)["isError"] is True
+        assert server.session_state[payload["sid"]] == ["x"]
 
 
 def test_a_token_minted_with_checkpointing_names_the_attempt_that_seeded_it():
@@ -752,6 +1137,95 @@ def test_refuses_dependency_injection_handler():
         install_auto_exposure(server, app)
 
 
+def _deny() -> None:
+    raise HTTPException(status_code=403, detail="denied")
+
+
+class GuardedRoute(SimpleResourcesServer):
+    """A tool route that FastAPI guards with a dependency declared on the route, beside a tool with none."""
+
+    async def verify(self, body):
+        pass
+
+    def setup_webserver(self) -> FastAPI:
+        app = super().setup_webserver()
+
+        @app.post("/append")
+        async def append(body: EchoBody):
+            return {"value": body.value}
+
+        @app.post("/guarded", dependencies=[Depends(_deny)])
+        async def guarded(body: EchoBody):
+            return {"value": body.value}
+
+        return app
+
+
+def test_refuses_a_tool_route_with_route_dependencies():
+    # Direct dispatch calls the handler alone, so serving this tool would let an MCP call past its guard.
+    server = _server(GuardedRoute, "guarded")
+    with pytest.raises(ValueError, match=r"tool 'guarded' .*dependencies \['_deny'\]"):
+        install_auto_exposure(server, server.setup_webserver())
+
+
+def test_excluded_route_with_route_dependencies_is_not_a_tool_and_stays_guarded():
+    class ExcludesGuarded(GuardedRoute):
+        def mcp_tools(self, harvested, catchall):
+            return [t for t in harvested if t.name != "guarded"]
+
+    with _mcp(ExcludesGuarded, "guarded") as (client, token):
+        assert {t["name"] for t in _list(client, token)} == {"append"}
+        r = _call(client, "guarded", {"value": "x"}, token=token)
+        assert r["isError"] is True and "Unknown tool" in r["content"][0]["text"]
+        assert client.post("/guarded", json={"value": "x"}).status_code == 403
+
+
+def test_refuses_a_catchall_tool_whose_route_has_dependencies():
+    class GuardedDispatcher(SimpleResourcesServer):
+        async def verify(self, body):
+            pass
+
+        def setup_webserver(self) -> FastAPI:
+            app = super().setup_webserver()
+
+            @app.post("/{tool_name}", dependencies=[Depends(_deny)])
+            async def dispatch(tool_name: str, request: Request):
+                return {"tool": tool_name}
+
+            return app
+
+        def mcp_tools(self, harvested, catchall):
+            return harvested + [catchall.tool("lookup")]
+
+    server = _server(GuardedDispatcher, "guarded")
+    with pytest.raises(ValueError, match=r"catch-all route '/\{tool_name\}' .*dependencies \['_deny'\]"):
+        install_auto_exposure(server, server.setup_webserver())
+
+
+def _current_user() -> EchoBody:
+    raise HTTPException(status_code=401, detail="not signed in")
+
+
+def test_refuses_a_tool_whose_model_parameter_is_filled_by_a_dependency():
+    # Bound as the body model, the parameter would take the caller's arguments as the user the dependency establishes.
+    class SignedIn(SimpleResourcesServer):
+        async def verify(self, body):
+            pass
+
+        def setup_webserver(self) -> FastAPI:
+            app = super().setup_webserver()
+
+            @app.post("/whoami")
+            async def whoami(user: EchoBody = Depends(_current_user)):
+                return {"user": user.value}
+
+            return app
+
+    server = _server(SignedIn, "signed_in")
+    with pytest.raises(ValueError, match=r"tool 'whoami' .*dependency on parameter 'user' would not run"):
+        install_auto_exposure(server, server.setup_webserver())
+
+
 def test_dispatcher_ignoring_catchall_soft_warns_instead_of_raising(caplog):
     class NoInventoryDispatcher(SimpleResourcesServer):
         async def verify(self, body):
@@ -773,10 +1247,23 @@ def test_dispatcher_ignoring_catchall_soft_warns_instead_of_raising(caplog):
     assert "catch-all" in caplog.text
 
 
-def test_refuses_reserved_tool_name():
+def test_prepare_sandbox_is_excluded_from_mcp_tools() -> None:
+    class PreparingStore(Store):
+        async def prepare_sandbox(self, body: ResourcesPrepareSandboxRequest) -> None:
+            pytest.fail("MCP entered the preparation hook")
+
+    with _mcp(PreparingStore) as (client, token):
+        assert "prepare_sandbox" not in {tool["name"] for tool in _list(client, token)}
+        refused = _call(client, "prepare_sandbox", {}, token)
+        assert refused["isError"] and "Unknown tool" in refused["content"][0]["text"]
+        assert _payload(_call(client, "append", {"value": "ok"}, token)) == {"values": ["ok"]}
+
+
+@pytest.mark.parametrize("name", ["verify", "prepare_sandbox"])
+def test_refuses_reserved_tool_name(name: str) -> None:
     class ReservedInventory(Store):
         def mcp_tools(self, harvested, catchall):
-            return harvested + [catchall.tool("verify")]
+            return harvested + [catchall.tool(name)]
 
     server = _server(ReservedInventory)
     with pytest.raises(ValueError, match="reserved"):
@@ -902,9 +1389,9 @@ def test_missing_seed_session_raises_a_clear_error():
 
 
 def _stub_route(endpoint, path="/t", response_model=None):
-    """bind_route only reads endpoint/path/response_model, so a stub covers shapes FastAPI itself
-    would reject at registration."""
-    return SimpleNamespace(endpoint=endpoint, path=path, response_model=response_model)
+    """bind_route only reads endpoint/path/response_model/dependencies, so a stub covers shapes FastAPI
+    itself would reject at registration."""
+    return SimpleNamespace(endpoint=endpoint, path=path, response_model=response_model, dependencies=[])
 
 
 def test_bind_route_refusal_reasons():
@@ -920,6 +1407,9 @@ def test_bind_route_refusal_reasons():
     async def di_default(ok: bool = Depends(lambda: True)):
         pass
 
+    async def header_default(token: str = Header()):
+        pass
+
     async def bare_required(x: int):
         pass
 
@@ -927,13 +1417,104 @@ def test_bind_route_refusal_reasons():
         "*args/**kwargs": var_args,
         "multiple body models": two_models,
         "union/optional body param": ambiguous_union,
-        "DI marker default": di_default,
+        "dependency on parameter 'ok'": di_default,
+        "DI marker default": header_default,
         "unsupported required param": bare_required,
     }
     for expected, endpoint in cases.items():
         bound = bind_route(_stub_route(endpoint))
         assert bound.binding is None, expected
         assert any(expected in reason for reason in bound.reasons), (expected, bound.reasons)
+
+
+@pytest.mark.parametrize("declared_on", ["route", "router", "include_router", "app"])
+def test_bind_route_refuses_dependencies_declared_outside_the_handler(declared_on: str) -> None:
+    # FastAPI adds a router's and the app's dependencies to each route, so the route's list holds every level.
+    def guard_on(level: str) -> list:
+        return [Depends(_deny)] if declared_on == level else []
+
+    app = FastAPI(dependencies=guard_on("app"))
+    router = APIRouter(dependencies=guard_on("router"))
+
+    @router.post("/guarded", dependencies=guard_on("route"))
+    async def guarded(body: EchoBody):
+        return {"value": body.value}
+
+    app.include_router(router, dependencies=guard_on("include_router"))
+    route = next(r for r in app.routes if isinstance(r, APIRoute) and r.path == "/guarded")
+
+    bound = bind_route(route)
+
+    assert bound.binding is None
+    assert any("dependencies ['_deny']" in reason for reason in bound.reasons), bound.reasons
+    assert bound.body_model is EchoBody  # the advertised schema stays typed for an override that drops the tool
+    assert TestClient(app).post("/guarded", json={"value": "x"}).status_code == 403  # the guard, over plain HTTP
+
+
+async def _model_default(user: EchoBody = Depends(_current_user)):
+    return {"user": user.value}
+
+
+async def _model_annotated(user: Annotated[EchoBody, Depends(_current_user)]):
+    return {"user": user.value}
+
+
+async def _request_default(request: Request = Depends(_deny)):
+    return {}
+
+
+async def _request_annotated(request: Annotated[Request, Depends(_deny)]):
+    return {}
+
+
+async def _dict_default(body: dict = Depends(_deny)):
+    return {}
+
+
+async def _security_default(request: Request = Security(_deny)):
+    return {}
+
+
+@pytest.mark.parametrize(
+    ("handler", "parameter", "status"),
+    [
+        (_model_default, "user", 401),
+        (_model_annotated, "user", 401),
+        (_request_default, "request", 403),
+        (_request_annotated, "request", 403),
+        (_dict_default, "body", 403),
+        (_security_default, "request", 403),
+    ],
+)
+def test_bind_route_refuses_a_dependency_on_a_parameter_whatever_its_annotation(handler, parameter, status) -> None:
+    app = FastAPI()
+    app.post("/tool")(handler)
+    route = next(r for r in app.routes if isinstance(r, APIRoute) and r.path == "/tool")
+
+    bound = bind_route(route)
+
+    assert bound.binding is None
+    assert bound.reasons == [
+        f"dependency on parameter {parameter!r} would not run "
+        "(call it from the handler, or leave the tool out of mcp_tools())"
+    ]
+    assert bound.body_model is None  # what the dependency returns is not what a caller sends
+    assert TestClient(app).post("/tool", json={"value": "x"}).status_code == status  # the dependency, over plain HTTP
+
+
+def test_bind_route_names_a_dependency_that_is_a_callable_object():
+    class RequireRole:
+        def __call__(self) -> None:
+            raise HTTPException(status_code=403, detail="denied")
+
+    app = FastAPI()
+
+    @app.post("/guarded", dependencies=[Depends(RequireRole())])
+    async def guarded():
+        return {}
+
+    route = next(r for r in app.routes if isinstance(r, APIRoute) and r.path == "/guarded")
+    assert any("dependencies ['RequireRole']" in reason for reason in bind_route(route).reasons)
 
 
 def test_bind_route_refuses_defaulted_query_param():

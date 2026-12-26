@@ -23,6 +23,11 @@ class TaskData(BaseModel):
         description="Identifier of the document set this question is drawn from; echo-only.",
         json_schema_extra={"consumed_by": ["provenance"]},
     )
+    task_id: str | None = Field(
+        default=None,
+        description="Stable string form of the question ID used by evaluation planners. Historical rows may omit it.",
+        json_schema_extra={"consumed_by": ["provenance"]},
+    )
     question_id: int = Field(
         description="Numeric question identifier within the document set; echo-only.",
         json_schema_extra={"consumed_by": ["provenance"]},

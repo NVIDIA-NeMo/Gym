@@ -124,7 +124,7 @@ class LocalSandbox:
                 await process.wait()
         return SandboxExecResult(stdout.decode(errors="replace"), stderr.decode(errors="replace"), process.returncode)
 
-    async def disconnect(self):
+    async def disconnect(self, **_):
         self.events.append("disconnect")
         self.disconnected = True
 
@@ -302,6 +302,42 @@ def test_network_access_refusals(network_access, borrowed, reason):
     assert check_agent_seed_rejected(server.setup_webserver(), seed(borrowed=borrowed)) == reason
 
 
+@pytest.mark.parametrize(
+    ("env", "rejected"),
+    [
+        ({"HOME": "/task-home", "OPENAI_BASE_URL": "http://model.invalid"}, ["OPENAI_BASE_URL"]),
+        ({"KIMI_CODE_HOME": "/kimi-home-value"}, ["KIMI_CODE_HOME"]),
+        ({"MOONSHOT_BASE_URL": "http://model.invalid"}, ["MOONSHOT_BASE_URL"]),
+        ({"NEMO_GYM_SUPERVISOR": "supervisor-value"}, ["NEMO_GYM_SUPERVISOR"]),
+        ({"HOME": "/task-home", "BAD-NAME": "task-value"}, ["BAD-NAME"]),
+        ({"TASK_TOKEN": "secret\0token"}, ["TASK_TOKEN"]),
+    ],
+    ids=["allowed_and_reserved", "kimi", "moonshot", "nemo_gym", "invalid_name", "nul_value"],
+)
+def test_sandbox_access_env_that_kimi_code_cannot_take_is_rejected_before_connecting(monkeypatch, env, rejected):
+    import responses_api_agents.kimi_code_agent.app as module
+
+    # The sandbox would accept the setup, so a seed that is not refused answers HTTP 200.
+    create_provider = MagicMock()
+    connect = AsyncMock(return_value=MagicMock(sandbox_id="task"))
+    monkeypatch.setattr(module, "create_provider", create_provider)
+    monkeypatch.setattr(module, "AsyncSandbox", MagicMock(connect=connect))
+    monkeypatch.setattr(module, "resolve_provider_config", lambda *args: {})
+    monkeypatch.setattr(module, "get_global_config_dict", lambda: {})
+    monkeypatch.setattr(KimiSession, "install", AsyncMock())
+    server = agent()
+    request = seed()
+    request.sandbox_access.env = env
+    detail = check_agent_seed_rejected(server.setup_webserver(), request)
+    # The refusal names only the rejected entries, and no part of a value.
+    assert detail.startswith("Kimi Code does not accept these SandboxAccess.env entries: ")
+    assert detail.endswith(f": {rejected}")
+    assert not any(part in detail for value in env.values() for part in value.split("\0"))
+    create_provider.assert_not_called()
+    connect.assert_not_awaited()
+    assert not server._session_records
+
+
 @pytest.fixture
 def owned_sandbox(monkeypatch):
     import responses_api_agents.kimi_code_agent.app as module
@@ -433,7 +469,6 @@ async def activate(tmp_path: Path, mode: str, *, timeout: float = 20, stop_befor
         "TEST_MODE": mode,
         "TASK_TEST": "task-value",
         "HOME": str(tmp_path / "task-home"),
-        "KIMI_CODE_HOME": "must-not-inherit",
     }
     sandbox = LocalSandbox()
     state = KimiSession(
@@ -486,6 +521,8 @@ async def test_real_run_maps_output_usage_and_subagents(tmp_path):
     assert seen["env"]["KIMI_CODE_HOME"] == state.home
     assert seen["env"]["KIMI_CODE_AGENT_SWARM_MAX_CONCURRENCY"] == "4"
     assert seen["env"]["KIMI_CODE_CACHE_DIR"] == f"{state.runtime}/cache"
+    # Staging leaves the entries of the session's request as the seed accepted them.
+    assert sorted(state.request.sandbox_access.env) == ["HOME", "TASK_TEST", "TEST_MODE"]
     assert (Path(state.session.workdir) / "proof.txt").read_text().splitlines() == [
         str(tmp_path / "task-home"),
         "task-value",

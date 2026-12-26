@@ -585,6 +585,13 @@ def test_capture_based_modes_need_observability(tmp_path: Path) -> None:
         _server(_config(tmp_path, review_schedule="per_turn"))
 
 
+@pytest.mark.parametrize("review_schedule", ["final", "per_turn"])
+def test_the_monitor_refuses_delta_capture_lines_it_cannot_read(tmp_path: Path, review_schedule: str) -> None:
+    delta = {**_capture(tmp_path), "model_call_capture_format": "delta"}
+    with pytest.raises(ValueError, match="model_call_capture_format: full"):
+        _server(_config(tmp_path, review_schedule=review_schedule), global_config=delta)
+
+
 ########################################
 # Outputs
 ########################################
@@ -924,7 +931,8 @@ def test_a_one_character_cap_does_not_duplicate_the_whole_text() -> None:
 
 
 async def test_a_runaway_search_times_out_without_blocking_the_monitor(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr(app, "_SEARCH_TIMEOUT_S", 0.3, raising=False)
+    # regex counts this timeout in CPU time, so on a busy runner it can take many times longer in wall time.
+    monkeypatch.setattr(app, "_SEARCH_TIMEOUT_S", 0.1)
     server = _server(_config(tmp_path))
     started = time.monotonic()
     # (a|aa)+$ backtracks without end on a long run of a's that does not reach the end of the line.
@@ -936,7 +944,8 @@ async def test_a_runaway_search_times_out_without_blocking_the_monitor(tmp_path:
 
     assert status["backlog"] == 0
     assert result.startswith("tool error: TimeoutError"), result
-    assert time.monotonic() - started < 3
+    # Without the timeout, this search backtracks for tens of seconds.
+    assert time.monotonic() - started < 10
 
 
 async def test_replay_labels_and_earlier_predictions_never_reach_the_judge(tmp_path: Path) -> None:

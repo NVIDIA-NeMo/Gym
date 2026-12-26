@@ -10,6 +10,7 @@ ether0_simple_agent:
       datasets:
       - name: ether0
         type: benchmark
+        taskset: ether0
         jsonl_fpath: benchmarks/ether0/data/test.jsonl
         prepare_script: benchmarks/ether0/prepare.py
         num_repeats: 1

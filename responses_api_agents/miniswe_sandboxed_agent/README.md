@@ -42,7 +42,9 @@ run's model and sandbox provider, and the Harbor environment server drives the s
 
 1. `/v1/agent_sessions` seeds the session with `sandbox_access` (the sandbox the
    environment server provisioned and its working directory). The agent connects to it
-   and provisions nothing itself.
+   and provisions nothing itself. A required tool grant is accepted only for an MCP server
+   that `task.json` lists, which mini-SWE starts itself (the Harbor environment server grants a task's MCP servers as required);
+   any other required grant, such as a Resources Server's own tool, is refused with HTTP 422.
 2. `/v1/responses` receives the task instruction as the input. The in-sandbox tool
    grants (`mcp_servers`, `skills_dir`) come from the `task.json` the environment server
    left in the sandbox, and are read before the turn is bound, so an overlapping retry
@@ -99,6 +101,14 @@ package's first/last 5,000-character bounds and preserve raw output in trajector
 There is no context compaction. Native format-error recovery and exception names
 are retained, including `RepeatedFormatError` and `ContextWindowExceededError`.
 Gym disables extra SDK/model retries; the model server retains its retry policy.
+
+One behavior departs from published mini-SWE 2.4.6. There, a process that a command
+detached (`setsid`) and that keeps the command's output open holds the command past
+its timeout, up to the whole agent budget. Here the command returns at its timeout,
+at most 5 seconds late, and the detached process keeps running. Every result records
+this in `harness_patches`, next to `harness_version` (on an episode session, in the
+response metadata as `miniswe_patches` and `miniswe_version`). `timed_environment.py` refuses
+to start on a mini-SWE version where the change would not take effect.
 
 `trajectory.json` is the unmodified native transcript; `agent.log` contains CLI
 stdout/stderr. With `observability_enabled: true`, Gym projects saved decisions,

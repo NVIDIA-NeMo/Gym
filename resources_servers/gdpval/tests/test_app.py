@@ -24,7 +24,10 @@ from pydantic import ValidationError
 
 from nemo_gym.client import ServerClient
 from nemo_gym.core import (
+    AGENT_LIMIT,
     JUDGE_FAILED,
+    MODEL_CONTEXT_LIMIT,
+    SESSION_LOST,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseOutputMessage,
@@ -34,11 +37,14 @@ from nemo_gym.core import (
 from nemo_gym.verification import judge_failsafe
 from resources_servers.gdpval import persisted_layout
 from resources_servers.gdpval.app import (
+    _NO_READABLE_SUBMISSION_TEXT,
     GDPValResourcesServer,
     GDPValResourcesServerConfig,
     GDPValVerifyRequest,
+    _judge_usage_metrics,
     _strict_comparison_trial_failure,
 )
+from resources_servers.gdpval.judge_usage import empty_usage, merge_usage
 from resources_servers.gdpval.scoring import SCORING_ERROR_KEY
 
 
@@ -102,6 +108,114 @@ def _verify_request(**fields) -> GDPValVerifyRequest:
         rubric_pretty=fields.pop("rubric_pretty", ""),
         **fields,
     )
+
+
+class TestRubricEmptyCollectedSubmission:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["structured", "binary"])
+    @pytest.mark.parametrize("finish", [None, {"paths": []}, {"reason": "cannot complete"}])
+    async def test_completed_collection_without_output_is_zero(self, tmp_path, mode, finish) -> None:
+        (tmp_path / persisted_layout.FINISH_PARAMS_FILE).write_text(json.dumps(finish))
+        (tmp_path / "metadata.json").write_text('{"status": "completed"}')
+        references = tmp_path / "reference_files"
+        references.mkdir()
+        (references / "input.txt").write_text("Reference material is not an agent submission.")
+        body = _verify_request(
+            deliverables_dir=str(tmp_path),
+            deliverable_text="I created Sample.xlsx with all required analysis.",
+            rubric_json=[{"criterion": "Submit the completed workbook", "score": 1}],
+        )
+        server = _server(rubric_scoring_mode=mode)
+        scorer = AsyncMock(return_value=(1.0, {}))
+        with (
+            patch("resources_servers.gdpval.scoring.score_with_rubric_structured", new=scorer),
+            patch("resources_servers.gdpval.scoring.score_with_rubric", new=scorer),
+            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+        ):
+            response = await server.verify(_NO_SESSION, body)
+
+        assert response.reward == 0.0
+        assert response.mask_sample is False
+        assert response.failure_kind is None
+        assert response.judge_response == {"manual_imputation": "no_deliverable_as_zero"}
+        scorer.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("stop_reason", "kind"), [("max_turns", AGENT_LIMIT), ("context_limit", MODEL_CONTEXT_LIMIT)]
+    )
+    async def test_model_stop_without_output_keeps_its_failure_kind(self, tmp_path, stop_reason, kind) -> None:
+        (tmp_path / persisted_layout.FINISH_PARAMS_FILE).write_text("null")
+        body = _verify_request(deliverables_dir=str(tmp_path), rubric_json=[{"criterion": "Submit it", "score": 1}])
+        body.response.metadata = {"stop_reason": stop_reason}
+
+        response = await _server().verify(_NO_SESSION, body)
+
+        assert response.reward == 0.0
+        assert response.mask_sample is False
+        assert response.failure_kind == kind
+        assert response.judge_response == {"manual_imputation": "no_deliverable_as_zero"}
+
+    @pytest.mark.asyncio
+    async def test_missing_deliverables_dir_is_masked_not_judged_on_the_message(self, tmp_path) -> None:
+        body = _verify_request(
+            deliverables_dir=str(tmp_path / "gone"),
+            deliverable_text="I created Sample.xlsx with all required analysis.",
+            rubric_json=[{"criterion": "Submit the completed workbook", "score": 1}],
+        )
+        scorer = AsyncMock(return_value=(1.0, {}))
+        with patch("resources_servers.gdpval.scoring.score_with_rubric_structured", new=scorer):
+            response = await _server(rubric_scoring_mode="structured").verify(_NO_SESSION, body)
+
+        assert response.mask_sample is True
+        assert response.failure_kind == SESSION_LOST
+        assert response.reward == 0.0
+        scorer.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_collected_file_without_text_is_not_replaced_by_the_message(self, tmp_path) -> None:
+        openpyxl = pytest.importorskip("openpyxl")
+        (tmp_path / persisted_layout.FINISH_PARAMS_FILE).write_text('{"paths": ["Sample.xlsx"]}')
+        openpyxl.Workbook().save(tmp_path / "Sample.xlsx")
+        claim = "I created Sample.xlsx with all required analysis."
+        body = _verify_request(
+            deliverables_dir=str(tmp_path),
+            deliverable_text=claim,
+            rubric_json=[{"criterion": "Submit the completed workbook", "score": 1}],
+        )
+        scorer = AsyncMock(return_value=(0.0, {}))
+        with (
+            patch("resources_servers.gdpval.scoring.score_with_rubric_structured", new=scorer),
+            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+        ):
+            await _server(rubric_scoring_mode="structured").verify(_NO_SESSION, body)
+
+        scorer.assert_awaited_once()
+        assert scorer.call_args.kwargs["deliverable_text"] == _NO_READABLE_SUBMISSION_TEXT
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("collected", [False, True])
+    async def test_submitted_file_and_unmarked_text_reach_judge(self, tmp_path, collected) -> None:
+        text = "Submitted policy content." if collected else "Text deliverable."
+        if collected:
+            (tmp_path / persisted_layout.FINISH_PARAMS_FILE).write_text('{"paths": ["policy.txt"]}')
+            (tmp_path / "policy.txt").write_text(text)
+        body = _verify_request(
+            deliverables_dir=str(tmp_path),
+            deliverable_text="I wrote a policy." if collected else text,
+            rubric_json=[{"criterion": "Write the policy", "score": 1}],
+        )
+        server = _server(rubric_scoring_mode="structured")
+        scorer = AsyncMock(return_value=(0.5, {}))
+        with (
+            patch("resources_servers.gdpval.scoring.score_with_rubric_structured", new=scorer),
+            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+        ):
+            response = await server.verify(_NO_SESSION, body)
+
+        assert response.reward == 0.5
+        scorer.assert_awaited_once()
+        assert text in scorer.call_args.kwargs["deliverable_text"]
 
 
 class TestStrictComparisonTrials:
@@ -1007,7 +1121,7 @@ class TestApp:
         server = _server(
             reward_mode="comparison",
             reference_deliverables_dir=str(ref_root),
-            judge_reference_files_recursive=True,
+            # Nested task inputs reach the judges by default.
             strict_comparison_trials=True,
             judge_panel=[{"name": "video", "handles_video": True, "media_mode": media_mode}],
             **extra,
@@ -1202,7 +1316,8 @@ class TestApp:
     async def test_verify_comparison_panel_metadata_and_per_judge(self, tmp_path) -> None:
         """Comparison mode passes the resolved panel to ``run_trials`` and folds
         each matchup's ``per_judge`` counts into eval-perspective panel totals,
-        surfacing ``judge_panel`` + ``per_judge`` on the response."""
+        surfacing ``judge_panel`` + ``per_judge`` on the response, and sums each
+        judge's token usage with its estimated cost when the member has prices."""
         ref_root = tmp_path / "ref"
         task_dir = ref_root / "task_task-1"
         for i in range(2):
@@ -1219,15 +1334,45 @@ class TestApp:
             preconvert_office_to_pdf=False,
             num_comparison_trials=2,
             judge_panel=[
-                {"name": "gpt-5.5", "model": "openai/gpt-5.5"},
+                {
+                    "name": "gpt-5.5",
+                    "model": "openai/gpt-5.5",
+                    "input_usd_per_mtok": 5.0,
+                    "cached_input_usd_per_mtok": 0.5,
+                    "output_usd_per_mtok": 30.0,
+                },
                 {"name": "gemini-3.1-pro", "model": "gcp/google/gemini-3.1-pro-preview"},
             ],
         )
 
         captured: dict = {}
+        billed = {
+            "gpt-5.5": {
+                "calls": 2,
+                "input_tokens": 1000,
+                "cached_input_tokens": 200,
+                "output_tokens": 100,
+                "reasoning_tokens": 50,
+                "token_usage_calls": 2,
+                "reported_cost_calls": 0,
+                "reported_cost_usd": 0.0,
+            },
+            "gemini-3.1-pro": {
+                "calls": 1,
+                "input_tokens": 500,
+                "cached_input_tokens": 0,
+                "output_tokens": 40,
+                "reasoning_tokens": 0,
+                "token_usage_calls": 1,
+                "reported_cost_calls": 1,
+                "reported_cost_usd": 0.25,
+            },
+        }
 
         def fake_run_trials(**kwargs):
             captured.update(kwargs)
+            for name, usage in billed.items():
+                merge_usage(kwargs["usage_by_judge"].setdefault(name, empty_usage()), usage)
             # eval (B) wins both trials; attribute one to each panel member.
             return {
                 "winner": "[[B]]",
@@ -1284,6 +1429,76 @@ class TestApp:
         assert resp.total_wins == 4
         assert resp.reward == 1.0
         assert resp.judge_response["av_routed"] is False
+        # Usage is summed over both ref repeats; only gpt-5.5 has prices, so only it
+        # (and not the total) carries an estimated cost.
+        usage = resp.judge_response["judge_usage"]
+        assert usage["per_judge"]["gpt-5.5"]["input_tokens"] == 2000
+        assert usage["per_judge"]["gpt-5.5"]["estimated_cost_usd"] == pytest.approx(
+            (1600 * 5.0 + 400 * 0.5 + 200 * 30.0) / 1_000_000
+        )
+        assert "estimated_cost_usd" not in usage["per_judge"]["gemini-3.1-pro"]
+        assert usage["total"]["calls"] == 6
+        assert usage["total"]["reported_cost_usd"] == pytest.approx(0.5)
+        assert usage["total"]["reported_cost_calls"] == 2
+        assert "estimated_cost_usd" not in usage["total"]
+
+    @pytest.mark.asyncio
+    async def test_verify_comparison_keeps_the_usage_of_a_failed_matchup(self, tmp_path) -> None:
+        """A matchup whose responses were all invalid is dropped from the votes, but the API billed its
+        responses: they stay in the rollout's judge usage and in the aggregate metrics."""
+        ref_root = tmp_path / "ref"
+        task_dir = ref_root / "task_task-1"
+        for i in range(2):
+            r = task_dir / f"repeat_{i}"
+            r.mkdir(parents=True)
+            (r / "finish_params.json").write_text("{}")
+        eval_dir = tmp_path / "eval" / "task_task-1" / "repeat_0"
+        eval_dir.mkdir(parents=True)
+        (eval_dir / "finish_params.json").write_text("{}")
+        server = _server(
+            reward_mode="comparison",
+            reference_deliverables_dir=str(ref_root),
+            preconvert_office_to_pdf=False,
+            num_comparison_trials=2,
+        )
+        matchups = iter(["all invalid", "judged"])
+
+        def fake_run_trials(**kwargs):
+            (judge,) = kwargs["judges"]
+            billed = {**empty_usage(), "calls": 2, "input_tokens": 200, "token_usage_calls": 2}
+            billed.update(reported_cost_calls=2, reported_cost_usd=0.2)
+            merge_usage(kwargs["usage_by_judge"].setdefault(judge.name, empty_usage()), billed)
+            if next(matchups) == "all invalid":
+                raise ValueError("All 2 pairwise judge responses were invalid")
+            return {
+                "winner": "[[B]]",
+                "win_count_a": 0,
+                "win_count_b": 2,
+                "tie_count": 0,
+                "task_count": 2,
+                "invalid_count": 0,
+                "per_judge": {
+                    judge.name: {"win_count_a": 0, "win_count_b": 2, "tie_count": 0, "trials": 2, "invalid_count": 0}
+                },
+                "trial_judges": [judge.name, judge.name],
+            }
+
+        with (
+            patch("resources_servers.gdpval.comparison.run_trials", side_effect=fake_run_trials),
+            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+            patch("resources_servers.gdpval.comparison.build_file_section", return_value=[]),
+            patch("openai.OpenAI", return_value=MagicMock()),
+        ):
+            resp = await server.verify(_NO_SESSION, _verify_request(deliverables_dir=str(eval_dir)))
+
+        # Only the judged repeat votes.
+        assert (resp.total_wins, resp.judge_response["ref_repeat_count"]) == (2, 1)
+        total = resp.judge_response["judge_usage"]["total"]
+        assert (total["calls"], total["input_tokens"], total["reported_cost_calls"]) == (4, 400, 4)
+        assert total["reported_cost_usd"] == pytest.approx(0.4)
+        metrics = _judge_usage_metrics([resp.model_dump()])
+        assert metrics["comparison/judge_usage/total/calls"] == 4
+        assert metrics["comparison/judge_usage/total/reported_cost_usd"] == pytest.approx(0.4)
 
     @pytest.mark.asyncio
     async def test_verify_comparison_routes_audio_video_to_capable_judge(self, tmp_path) -> None:

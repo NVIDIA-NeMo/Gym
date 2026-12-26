@@ -5,7 +5,9 @@
     "prepare_script": "benchmarks/gpqa/prepare.py",
     "prompt_config": "benchmarks/prompts/eval/aai/mcq-4choices.yaml",
     "num_repeats": 8,
-    "Number of examples": 0,
+    "prepare_project": null,
+    "prepare_dependencies": [],
+    "Number of examples": 1584,
     "Number of tools": {
         "Total # non-null values": 0,
         "Average": 0.0,
@@ -33,5 +35,29 @@
         "Min": 0.0,
         "Max": 0.0,
         "Standard deviation": 0.0
+    },
+    "question": {
+        "unique_count": 198,
+        "total_count": 1584
+    },
+    "options_text": {
+        "unique_count": 198,
+        "total_count": 1584
+    },
+    "problem": {
+        "unique_count": 198,
+        "total_count": 1584
+    },
+    "expected_answer": {
+        "unique_count": 4,
+        "total_count": 1584
+    },
+    "uuid": {
+        "unique_count": 198,
+        "total_count": 1584
+    },
+    "task_id": {
+        "unique_count": 198,
+        "total_count": 1584
     }
 }

@@ -91,3 +91,18 @@ class TestServerLaunchCommand:
         result = subprocess.run(["bash", "-c", stamp_fragment], capture_output=True, text=True, check=True)
 
         assert before_ns <= int(result.stdout) <= time.time_ns()
+
+
+def test_configured_servers_skip_external() -> None:
+    """A server marked `external: true` is started elsewhere, so `gym env start` does not spawn it."""
+    from omegaconf import OmegaConf
+
+    from nemo_gym.server_runtime.supervisor.server_supervisor import _configured_servers
+
+    config = OmegaConf.create(
+        {
+            "local_model": {"responses_api_models": {"vllm_model": {"entrypoint": "app.py"}}},
+            "remote_agent": {"responses_api_agents": {"nooa_agent": {"entrypoint": "app.py", "external": True}}},
+        }
+    )
+    assert [server.top_level_path for server in _configured_servers(config)] == ["local_model"]

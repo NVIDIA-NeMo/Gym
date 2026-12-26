@@ -26,7 +26,9 @@ its existing non-streaming backend call and re-emitting it as an SSE stream. Thi
 - the request-side sanitizer that maps the streaming wire body onto the strict params shape
   (drops ``stream``/``stream_options``, remembers whether usage was requested);
 - the response-side synthesizer that re-emits a complete ``NeMoGymChatCompletion`` as the
-  ``chat.completion.chunk`` SSE sequence a streaming client expects, terminated by ``data: [DONE]``.
+  ``chat.completion.chunk`` SSE sequence a streaming client expects, terminated by ``data: [DONE]``;
+- the message of the SSE error that reports a backend failure after the stream starts, and the reader of the HTTP
+  status that the message states.
 
 Only the SSE envelope is synthesized -- there is no true token-by-token streaming. The dispatch
 sends keepalive comments while the backend computes, then emits the complete answer. Backend
@@ -38,6 +40,7 @@ dispatch hands the backend's usage to model-call capture directly.
 
 import json
 import logging
+import re
 from copy import deepcopy
 from typing import Any, Iterator
 
@@ -174,6 +177,26 @@ def synthesize_chat_completion_sse(completion: dict[str, Any], include_usage: bo
         yield _sse_data(_chunk(completion, [], usage=usage))
 
     yield "data: [DONE]\n\n"
+
+
+# The status of a failed request is one from 400 to 599.
+_STREAM_ERROR_STATUS = re.compile(r"HTTP ([45]\d{2}): ")
+
+
+def chat_stream_error_message(status: int, detail: object) -> str:
+    """The message of the SSE error for a backend request that failed with HTTP ``status`` after the stream started."""
+    return f"HTTP {status}: {detail}"
+
+
+def chat_stream_error_status(message: str) -> int | None:
+    """The HTTP status, from 400 to 599, that ``chat_stream_error_message`` wrote at the start of ``message``.
+
+    Any other message gives ``None``. A streaming client can keep the message of an SSE error and drop its other
+    fields. An agent adapter then reads the status of the failed backend request from the message that the client
+    recorded.
+    """
+    match = _STREAM_ERROR_STATUS.match(message)
+    return int(match[1]) if match else None
 
 
 # Names that moved to other modules stay importable from here until their removal release; see nemo_gym/_moved_paths.py.

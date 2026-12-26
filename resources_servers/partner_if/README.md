@@ -27,6 +27,19 @@ needs; omit it to require all), `text_contains_v1` (`source`: `answer` or
 `artifact:<name>`; `literal`) and `text_no_uuid_v1` (fails if the answer or any assistant
 message contains a UUID; tool calls, tool results and context are not checked).
 
+`single_advertised_tool_call_v1` takes no parameters and requires exactly one new
+function call to a name in the request's advertised function registry, with JSON-object
+arguments satisfying that function's parameter schema. Use `tool_call_response` to
+grade an unexecuted next call. Supplied history stays context; prose and reasoning
+mentions do not count as calls. No call, multiple calls, an unlisted name, or malformed
+arguments fail. Python syntax, `await` usage and execution are not assessed. An invalid
+or missing registry, unresolved schema reference, or incomplete trajectory is
+unscorable. Schema references are resolved locally without network retrieval. This
+checker measures the one-call reproduction contract, not every IF-TOOLGROUND scenario.
+Every advertised schema is checked before scoring, including uncalled functions
+and unused schema branches. Reference-shaped values inside instance data such as
+`const`, `default`, or `examples` are not treated as schema references.
+
 The fixed output checks in `fixed_checks.py` take no parameters. They parse the answer as
 CommonMark with `markdown-it-py`, so code blocks, code spans and quotes don't count as the
 answer's own structure:
@@ -156,8 +169,11 @@ Running the sandboxed mode outside `gym` needs Gym's `sandbox` extra (`uv sync -
   - Verify extracts the actor's patch, stops its sandbox and runs Scale-SWE's native tests as a diagnostic, kept
     in `task_outcome`. That takes up to two more sandboxes of up to `evaluation_timeout` (1200 s) each, since an
     inconclusive result is retried once on a fresh sandbox. The native verdict never changes the reward.
-  - A run `opencode_agent` reports as `completed` is graded. One its deadline stopped (`incomplete`) or that
-    broke (`failed`) is masked as `partner_if:unscorable`.
+  - A run `opencode_agent` reports as `completed` is graded. One whose last reply was cut off at the output-token
+    limit (`incomplete` with `incomplete_details.reason: max_output_tokens`) fails every item as
+    `partner_if:truncated`, without a judge call. With `benchmarks/partner_if/config.yaml`, whose policy model server
+    sets no output cap, that is a reply that ran out of a vLLM endpoint's context window. Another `incomplete` run,
+    such as one its deadline stopped, or one that broke (`failed`) is masked as `partner_if:unscorable`.
   - Close, retire and shutdown stop any sandbox that verify did not, and `sandbox_config.ttl_s` is the backstop.
     Sandboxes live in the server's memory, so it requires `num_workers: 1`.
   - `VERIFIER_FIXTURE` grades `tests/swe_verifier_cases.jsonl` through `grade_if`, without the native tests.
@@ -169,6 +185,15 @@ Running the sandboxed mode outside `gym` needs Gym's `sandbox` extra (`uv sync -
   actor was given, its documents and artifact capture receipts). With
   `accept_verification_input: true`, the server grades it with the response's visible
   trajectory; rows never carry it.
+- `recorded_context_app.py` implements the Gymnasium Resources API for frozen
+  recorded-context tasks. Gym's stock `gymnasium_agent` uses `/reset` and `/step`;
+  optional `/close` handles cancellation. This implementation owns simulator state,
+  Explore, shared semantic judging, six parent turns and an eight-call policy budget.
+  It stops at the first decisive ordering result and masks technical exclusions.
+  The dispatcher retains its canonical terminal report, including terminal tool outputs,
+  full fresh usage and verifier history. There is no private review endpoint or disk
+  receipt protocol. Sessions are in memory and interrupted process-level runs restart.
+  See `benchmarks/partner_if/recorded-context.md` for inputs, scoring and release status.
 - `responses_api_agents/partner_if_dispatcher` routes each task of a mixed benchmark to
   its environment; its config runs both examples below under one score.
 
@@ -207,3 +232,20 @@ Data: Apache 2.0
 
 Dependencies
 - nemo_gym: Apache 2.0
+
+## Prime child repository episodes
+
+`prime_app.py` owns a sandbox containing a pinned repository and supplies it to
+Prime's SDK child entrypoint. The agent closes and the supervisor confirms termination
+before verification reads its capture. A successful native IPython tool result must
+contain a parent-send receipt whose ID also appears in the receiving controller's
+delivery log. Only those delivered messages become `artifact:parent_reports`; the
+unscored delivery prerequisite reads `artifact:parent_send`. Drafts and final chat
+text do not count as delivery. The shared verifier registry, rubric judge, receipt
+format, and IF aggregation then apply unchanged.
+
+A complete run or exhausted turn budget without delivery is a scored failure.
+Missing captures, provider errors without delivery evidence, and judge errors are
+unscorable. This server reports reverify unsupported because its sandbox capture
+is not in the registry row. Its resource sessions are process-local and restart on
+checkpoint recovery; they cannot resume a partially executed child.

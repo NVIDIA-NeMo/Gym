@@ -38,9 +38,11 @@ score, which is their sum, and the result names them as ``reward_components`` (k
 ``failure_kind``. Only a Gym-side failure (sandbox lost, transfer failed) masks the sample. A
 failed agent response whose harness classified the cause (``ng_agent_outcome``) goes through
 ``agent_outcome_policy`` before verification, as on ``single_agent_turn``: by default a
-transport or unknown cause is retried ungraded instead of scoring 0. A task that cannot be set up is a handled episode failure:
-terminal when the task itself is at fault (unknown task, changed folder, unsupported
-settings), retryable when the sandbox provider failed.
+transport or unknown cause is retried ungraded instead of scoring 0, and a request the endpoint refused for
+invalid run settings fails as ``model_request_rejected``. A single-turn episode whose sandbox the provider confirms
+killed at its memory limit during the agent's turn scores 0 without a verifier (``candidate_oom_outcome``). A task
+that cannot be set up is a handled episode failure: terminal when the task itself is at fault (unknown task, changed
+folder, unsupported settings), retryable when the sandbox provider failed.
 """
 
 import asyncio
@@ -56,7 +58,7 @@ from uuid import uuid4
 
 from aiohttp import ClientResponseError
 from fastapi import Body, FastAPI, HTTPException
-from pydantic import BaseModel, ConfigDict, Field, PositiveFloat, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PositiveFloat, ValidationError, model_validator
 
 from environment_servers.harbor.entrypoint import (
     ENTRYPOINT_FAILED_KIND,
@@ -90,12 +92,16 @@ from nemo_gym.agents import (
     AgentCloseSessionRequest,
     AgentCloseSessionResponse,
     AgentContinuationRequirements,
+    AgentOutcome,
     AgentOutcomePolicyConfig,
     AgentSeedSessionRequest,
     AgentSeedSessionResponse,
     AgentSessionCapabilitiesResponse,
+    ModelSidecarConfig,
     OutcomeAction,
+    agent_outcome_credentials_rejected,
     agent_outcome_policy,
+    reported_agent_outcome,
 )
 from nemo_gym.client import get_response_json, raise_boundary_failure, raise_for_status
 from nemo_gym.config import (
@@ -109,9 +115,14 @@ from nemo_gym.config import (
 )
 from nemo_gym.core import (
     EPISODE_FAILED,
+    MODEL_REQUEST_REJECTED,
+    PROVIDER_OOM_KILLED,
     BaseEpisodeRequest,
     BaseEpisodeResponse,
     FailureBoundary,
+    FailureClass,
+    FailureReport,
+    ModelCallSampling,
     NeMoGymResponse,
     NgFailureEvent,
     TaskId,
@@ -142,7 +153,13 @@ from nemo_gym.data.tasks.harbor import (
     wrap_first_instruction,
 )
 from nemo_gym.metrics import AggregateMetricsMixin, compute_aggregate_metrics
-from nemo_gym.sandbox import AsyncSandbox, AsyncSandboxCompose, SandboxAccess, sandbox_credentials_rejected
+from nemo_gym.sandbox import (
+    AsyncSandbox,
+    AsyncSandboxCompose,
+    SandboxAccess,
+    sandbox_credentials_rejected,
+    sandbox_request_rejected,
+)
 from nemo_gym.server_runtime import (
     BaseEnvironmentServer,
     BaseEnvironmentServerConfig,
@@ -157,8 +174,10 @@ from nemo_gym.server_runtime import (
     is_handled_episode_failure,
 )
 from nemo_gym.trajectory import (
+    NG_AGENT_SANDBOX_OBSERVATION_KEY,
     AgentObservationBundle,
     AtifExportError,
+    SandboxObservation,
     TrajectoryRecord,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
@@ -340,6 +359,7 @@ class HarborEnvironmentServerConfig(BaseEnvironmentServerConfig):
     tasksets: dict[str, HarborTasksetConfig] = Field(default_factory=dict)
     # Name of the top-level sandbox provider block in the merged config.
     sandbox_provider: str = "sandbox"
+    model_sidecar: ModelSidecarConfig | None = None
     sandbox_ready_timeout_s: float = Field(default=900, gt=0)
     # The sandbox outlives the episode's full budget (setup, queued agent work, verification) and the
     # final cleanup, so both must be finite here.
@@ -374,6 +394,7 @@ class HarborEnvironmentServerConfig(BaseEnvironmentServerConfig):
     # against it; the sandbox lifetime covers both. Off ignores task timeouts.
     enforce_task_timeouts: bool = True
     # Seconds a harness may spend setting itself up in the sandbox before the task's `[agent].timeout_sec` starts.
+    # With `model_sidecar` set, the episode budget adds its `start_timeout_s`: the harness starts the sidecar then.
     harness_setup_allowance_s: float = Field(default=300, ge=0)
     # Seconds a step's `workdir/setup.sh` may run before the step fails (Harbor bounds it by nothing but the trial's
     # own timeout). Unset: the step's agent budget, `[steps.agent].timeout_sec` else `[agent].timeout_sec`, the
@@ -386,15 +407,18 @@ class HarborEnvironmentServerConfig(BaseEnvironmentServerConfig):
     # Verify tasks that declare `artifacts` in a fresh sandbox even when `task.toml` keeps Harbor's shared
     # mode: the agent cannot tamper with the grader. Tasks without artifacts keep their declared mode.
     separate_verifier_for_artifacts: bool = False
-    # Grant the task's `[[environment.mcp_servers]]` URL entries to the agent as MCP tool accesses. "off" keeps
-    # them in /tmp/.nemo-gym/task.json only; "required" makes an agent that cannot connect fail its seed or its
-    # first turn, so a harness without supports_task_tool_context can take a task whose MCP servers are all granted.
-    task_mcp_grants: Literal["off", "optional", "required"] = "off"
     # How a multi-step task's turns reach the harness. "fresh": one agent session per step (Harbor's default,
     # `resume_trajectory = false`). "continue": one continuation session for the episode, each step an activation
     # of it, so the agent keeps its conversation across steps (Harbor's `--resume-trajectory`); refused before any
     # sandbox for a harness without multi-turn continuation, as Harbor refuses an agent without SUPPORTS_RESUME.
     turn_sessions: Literal["fresh", "continue"] = "fresh"
+    # For a training framework that writes its sampling values into each row's request instead of sending them with
+    # the rollout (`_ng_model_sampling`). On: a turn's `temperature`, `top_p` and `max_output_tokens` leave the
+    # request the harness receives and become the sampling values of the turn's model calls, exactly as values the
+    # episode carries do. Sandbox harnesses refuse those request fields, because a harness cannot put them on every
+    # model call it makes; the model server can. An episode that carries sampling values keeps them, and its
+    # requests are sent as they are. Off: requests are sent as they are.
+    request_sampling_to_model_calls: bool = False
     # Values for the `${NAME}` references a task's Compose file leaves to the deployment, such as a sidecar's
     # model endpoint and key. Resolved at seed; the task and Harbor's own variables take precedence.
     compose_variables: dict[str, ComposeVariable] = Field(default_factory=dict)
@@ -734,9 +758,9 @@ class HarborEnvironmentServer(
     def _post_seed_budget_s(self, task: HarborTask) -> float:
         """What an episode may take once its sandbox is ready: the per-task deadline.
 
-        The harness's setup, `[agent].timeout_sec`, the `[[verifier.collect]]` hooks (run one after the
-        other in both verifier modes, each within its own `timeout_sec` plus the exec grace), then
-        `[verifier].timeout_sec` with its grace, plus a second sandbox start (and overlay) for a separate
+        The harness's setup (:meth:`_harness_setup_budget_s`), `[agent].timeout_sec`, the `[[verifier.collect]]`
+        hooks (run one after the other in both verifier modes, each within its own `timeout_sec` plus the exec
+        grace), then `[verifier].timeout_sec` with its grace, plus a second sandbox start (and overlay) for a separate
         verifier. A multi-step task sums that per step, plus the bound of each step's `setup.sh` when it ships
         one (:meth:`_step_setup_budget_s`) and the worst case of its `[steps.healthcheck]` when it declares one
         (:meth:`_step_healthcheck_budget_s`). The seed is not counted: its own bounds are the sandbox ready timeout
@@ -749,7 +773,7 @@ class HarborEnvironmentServer(
             # has them, the task's hooks and the step's own, and the step's verifier, plus a verifier sandbox start
             # (and overlay) for every turn that verifies separately.
             budget = sum(
-                self.config.harness_setup_allowance_s
+                self._harness_setup_budget_s()
                 + self._step_setup_budget_s(task, turn)
                 + self._step_healthcheck_budget_s(turn)
                 + task.config.step_agent_timeout_sec(turn.config)
@@ -766,7 +790,7 @@ class HarborEnvironmentServer(
                         budget += task.config.environment.build_timeout_sec
             return budget
         budget = (
-            self.config.harness_setup_allowance_s
+            self._harness_setup_budget_s()
             + task.config.agent.timeout_sec
             + hooks
             + task.config.verifier.timeout_sec
@@ -778,6 +802,11 @@ class HarborEnvironmentServer(
             if _verifier_gets_overlay(task, separate):
                 budget += task.config.environment.build_timeout_sec
         return budget
+
+    def _harness_setup_budget_s(self) -> float:
+        """The harness's setup allowance, plus the model sidecar's start window when the agent's sandbox has one."""
+        sidecar = self.config.model_sidecar
+        return self.config.harness_setup_allowance_s + (sidecar.start_timeout_s if sidecar else 0.0)
 
     def _seed_bound_s(self, task: HarborTask) -> float:
         """The most the seed may take before the task's own deadline opens: every sandbox start it may make
@@ -890,9 +919,14 @@ class HarborEnvironmentServer(
             await self._seed_solution(session)
             access = await self._sandbox_access(session)
         except HTTPException as error:
-            # 4xx: the task or row is at fault and a retry would fail the same way. 5xx: the provider failed.
+            # 4xx: the task or row is at fault and a retry would fail the same way. 5xx: the provider failed, unless
+            # it refused the sandbox request itself, which it refuses again.
+            rejected = sandbox_request_rejected(error.__cause__) if error.__cause__ is not None else None
             raise self._failure(
-                stage="seed", failure_reason=str(error.detail), terminal=error.status_code < 500
+                stage="seed",
+                failure_reason=str(error.detail),
+                terminal=error.status_code < 500 or rejected is not None,
+                failure_kind=rejected.failure_kind if rejected is not None else None,
             ) from error
         except Exception as error:
             # The sandbox exists but cannot be described to the harness (serialize failed): a provider-side
@@ -909,6 +943,7 @@ class HarborEnvironmentServer(
         # when the harness did not honour the `[agent].timeout_sec` it was handed.
         budget = self._post_seed_budget_s(session.task) if self.config.enforce_task_timeouts else None
         task_deadline = asyncio.timeout(budget) if budget is not None else None
+        session.deadline = task_deadline.when() if task_deadline is not None else None
         progress = _TurnProgress()
         try:
             async with task_deadline if task_deadline is not None else nullcontext():
@@ -926,7 +961,9 @@ class HarborEnvironmentServer(
                 )
                 progress.stage = "verification"
                 try:
-                    outcome = await self._verified_outcome(session, request, agent_response)
+                    outcome = candidate_oom_outcome(agent_response) or await self._verified_outcome(
+                        session, request, agent_response
+                    )
                 except HTTPException as error:
                     raise self._failure(
                         stage="verification",
@@ -1199,9 +1236,8 @@ class HarborEnvironmentServer(
 
         # One source for the task's MCP declarations: what is granted and what the refusal below checks.
         mcp_servers = self._task_mcp_servers(task)
+        tool_accesses = self._task_tool_accesses(task, mcp_servers)
         try:
-            # Inside the try: a declaration the grant schema rejects is a staged terminal agent failure, not a 500.
-            tool_accesses = self._task_tool_accesses(task, mcp_servers)
             agent_create_http_response = await self.server_client.post(
                 server_name=self.config.agent_server.name,
                 url_path="/v1/agent_sessions",
@@ -1225,23 +1261,11 @@ class HarborEnvironmentServer(
             unreached = self._unreached_task_tools(task, mcp_servers, tool_accesses)
             if unreached and not agent_session.supports_task_tool_context:
                 # The task's tools would never reach this harness, and the run would score a silent zero.
-                # Advice only when following it would clear the refusal: every unreached entry is a grantable
-                # streamable-http server and grants are not already required.
-                grantable = "skills_dir" not in unreached and all(
-                    server.transport == "streamable-http" and bool(server.url)
-                    for server in mcp_servers
-                    if f"MCP server {server.name!r}" in unreached
-                )
-                hint = (
-                    ", or grant its streamable-http MCP servers with task_mcp_grants: required"
-                    if grantable and self.config.task_mcp_grants != "required"
-                    else ""
-                )
                 raise HTTPException(
                     422,
                     f"Task {task.task_id!r} declares MCP servers or a skills directory, which the agent "
                     f"{self.config.agent_server.name!r} does not support ({', '.join(unreached)}); run it with a "
-                    f"harness that declares supports_task_tool_context in its seed response{hint}",
+                    "harness that declares supports_task_tool_context in its seed response",
                 )
         except HTTPException as error:
             # The configured harness cannot take this task; a retry would be refused the same way.
@@ -1268,11 +1292,21 @@ class HarborEnvironmentServer(
         of a continuation session, named in the header the agent-session contract requires. A failed activation
         closes the session for its evidence and raises the staged episode failure."""
         progress.stage, progress.response = "agent", None
+        turn_sampling = None
+        if self.config.request_sampling_to_model_calls and request.model_sampling is None:
+            try:
+                responses_create_params, turn_sampling = _split_request_sampling(responses_create_params)
+            except ValueError as error:
+                raise self._failure(
+                    stage="agent",
+                    failure_reason=f"The request's sampling values cannot be carried on model calls: {error}",
+                    terminal=True,
+                ) from error
         headers = {AGENT_ACTIVATION_HEADER: str(activation)} if activation is not None else None
         try:
             agent_http_response = await self.server_client.post(
                 server_name=self.config.agent_server.name,
-                url_path=self._agent_responses_path(request),
+                url_path=self._agent_responses_path(request, turn_sampling),
                 json=_harness_params(responses_create_params),
                 cookies=handle.cookies,
                 **({"headers": headers} if headers else {}),
@@ -1355,9 +1389,14 @@ class HarborEnvironmentServer(
         """A failed response whose harness classified the cause is routed by the deployment's policy before any
         grading: a transport or unknown cause is retried ungraded, as on ``single_agent_turn``, instead of
         handing test.sh a half-finished sandbox and recording a real 0. In a multi-step task this ends the
-        episode at the turn that failed; a verify cause is graded as before."""
+        episode at the turn that failed; a verify cause is graded as before.
+
+        A request the endpoint refused for invalid run settings names ``model_request_rejected`` as its failure kind,
+        so the run summary and the dropped-rollout line say why the episode was not graded; any other cause stays
+        the environment-side failure it always was."""
         action = agent_outcome_policy(agent_response, config=self.config.agent_outcome_policy)
         if action != OutcomeAction.VERIFY:
+            cause = _reported_cause(agent_response)
             raise self._failure(
                 stage="agent",
                 failure_reason=agent_response.error.message if agent_response.error else "Agent reported failure",
@@ -1365,6 +1404,13 @@ class HarborEnvironmentServer(
                 partial_response=agent_response,
                 agent_observations=handle.observations,
                 trajectory=handle.trajectory,
+                failure_kind=(
+                    failure_kinds.PROVIDER_CREDENTIALS_REJECTED
+                    if agent_outcome_credentials_rejected(agent_response)
+                    else MODEL_REQUEST_REJECTED
+                    if cause is not None and cause.failure_kind == MODEL_REQUEST_REJECTED
+                    else None
+                ),
             )
 
     async def _require_turn_continuation(self) -> None:
@@ -1691,55 +1737,63 @@ class HarborEnvironmentServer(
         """The task's tool declarations a harness reaches only through ``/tmp/.nemo-gym/task.json``.
 
         ``mcp_servers`` is the list the grants were built from, so both sides of the check see the same servers.
-        An MCP server granted as required reaches any harness that accepted the grant: by the tool-access contract
-        a harness that cannot establish a required server fails its seed or its first turn (Hermes and Pi connect
-        at the first activation) rather than running without it. Optional grants may be skipped, and a skills
-        directory has no grant at all, so those stay unreached.
+        An MCP server is granted as required, so it reaches any harness that accepted the grant: by the tool-access
+        contract a harness that cannot establish a required server fails its seed or its first turn (Hermes and Pi
+        connect at the first activation) rather than running without it. An entry that cannot be granted (see
+        :meth:`_task_tool_accesses`) and a skills directory, which has no grant at all, stay unreached.
         """
-        granted = {access.name for access in tool_accesses if isinstance(access, MCPToolAccess) and access.required}
+        granted = {access.name for access in tool_accesses}
         unreached = [f"MCP server {server.name!r}" for server in mcp_servers if server.name not in granted]
         if task.config.environment.skills_dir:
             unreached.append("skills_dir")
         return unreached
 
     def _task_tool_accesses(self, task: HarborTask, mcp_servers: list[HarborMCPServer]) -> list[ToolAccess]:
-        """``mcp_servers`` (the task's, the job-level overlay's merged in by name) as agent tool grants, when
-        ``task_mcp_grants`` asks for them: one grant list, as Harbor hands its agent one ``mcp_servers`` list.
+        """``mcp_servers`` (the task's, the job-level overlay's merged in by name) as required agent tool grants:
+        one grant list, as Harbor hands its agent one ``mcp_servers`` list. A harness that cannot connect to a
+        granted server fails its seed or its first turn, and one that cannot take required grants refuses the seed,
+        so a task's tools never go missing without a failure.
 
-        Only URL entries reached over streamable HTTP can be granted; a Compose sidecar's URL names its
-        service host, which resolves inside the task's sandbox group, where the harness runs. An entry that cannot
-        be granted still reaches the harness in ``/tmp/.nemo-gym/task.json``; a task's own such entry is warned about
-        at every seed (the task author's signal), the job-level overlay's once per run, by name (the operator's
-        choice, the memory team's Redis stack being ``sse`` by design, which would otherwise print one line per turn
-        of every episode of the run).
+        Only URL entries reached over streamable HTTP, with a name and an absolute http(s) URL the tool-access schema
+        accepts, can be granted; a Compose sidecar's URL names its service host, which resolves inside the task's
+        sandbox group, where the harness runs. An entry that cannot be granted still reaches the harness in
+        ``/tmp/.nemo-gym/task.json``; a task's own such entry is warned about at every seed (the task author's
+        signal), the job-level overlay's once per run, by name (the operator's choice, the memory team's Redis stack
+        being ``sse`` by design, which would otherwise print one line per turn of every episode of the run).
         """
-        if self.config.task_mcp_grants == "off":
-            return []
         overlay = self.config.compose_overlay
         job_entries = {server.name for server in overlay.mcp_servers} if overlay is not None else set()
         accesses: list[ToolAccess] = []
         for server in mcp_servers:
             if server.transport != "streamable-http" or not server.url:
-                if server.name not in job_entries:
-                    LOGGER.warning(
-                        f"{task.task_id}: MCP server {server.name!r} ({server.transport}) cannot be granted; "
-                        "only streamable-http URL entries can"
+                reason = "only streamable-http URL entries can"
+            else:
+                try:
+                    access = MCPToolAccess(
+                        name=server.name,
+                        required=True,
+                        connection=MCPStreamableHTTPConnection(url=server.url),
                     )
-                elif server.name not in self._ungrantable_overlay_servers:
-                    self._ungrantable_overlay_servers.add(server.name)
-                    LOGGER.warning(
-                        f"compose_overlay: MCP server {server.name!r} ({server.transport}) cannot be granted; only "
-                        "streamable-http URL entries can; it reaches the harness in /tmp/.nemo-gym/task.json "
-                        "(said once per run)"
-                    )
-                continue
-            accesses.append(
-                MCPToolAccess(
-                    name=server.name,
-                    required=self.config.task_mcp_grants == "required",
-                    connection=MCPStreamableHTTPConnection(url=server.url),
+                except ValidationError as error:
+                    # Harbor takes any name and any URL string, the grant schema only a name an agent session can
+                    # address and an absolute http(s) URL. Such an entry is treated as an SSE one is: it stays in
+                    # task.json and a harness that cannot read it is refused, while the oracle and the harnesses
+                    # that read it still take the task.
+                    problems = "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in error.errors())
+                    reason = f"the tool grant schema rejects it ({problems})"
+                else:
+                    accesses.append(access)
+                    continue
+            if server.name not in job_entries:
+                LOGGER.warning(
+                    f"{task.task_id}: MCP server {server.name!r} ({server.transport}) cannot be granted; {reason}"
                 )
-            )
+            elif server.name not in self._ungrantable_overlay_servers:
+                self._ungrantable_overlay_servers.add(server.name)
+                LOGGER.warning(
+                    f"compose_overlay: MCP server {server.name!r} ({server.transport}) cannot be granted; {reason}; "
+                    "it reaches the harness in /tmp/.nemo-gym/task.json (said once per run)"
+                )
         return accesses
 
     def _check_seed_trajectory(self, task: HarborTask) -> None:
@@ -2057,25 +2111,32 @@ class HarborEnvironmentServer(
             except Exception:
                 LOGGER.exception("Failed to stop Harbor sandbox after failed seed")
             LOGGER.exception("Sandbox setup failed for %s", task.task_id)
-            setup_failure = sandbox_credentials_rejected(
-                exc,
-                operation="sandbox.setup",
-                stage="seed",
-                sdk_message=_opensandbox_message(exc),
-            ) or NgFailureEvent(
-                boundary=FailureBoundary.ENVIRONMENT,
-                failure_kind=EPISODE_FAILED,
-                failure_reason="Sandbox setup failed",
-                operation="sandbox.setup",
-                stage="seed",
-                foreign_error=sdk_error_details(exc, message=_opensandbox_message(exc)),
-            )
-            setup_failure.__cause__ = exc
+            # A provider's typed refusal of the request is already the failure event; it is its own cause.
+            setup_failure = sandbox_request_rejected(exc)
+            if setup_failure is None:
+                setup_failure = sandbox_credentials_rejected(
+                    exc,
+                    operation="sandbox.setup",
+                    stage="seed",
+                    sdk_message=_opensandbox_message(exc),
+                ) or NgFailureEvent(
+                    boundary=FailureBoundary.ENVIRONMENT,
+                    failure_kind=EPISODE_FAILED,
+                    failure_reason="Sandbox setup failed",
+                    operation="sandbox.setup",
+                    stage="seed",
+                    foreign_error=sdk_error_details(exc, message=_opensandbox_message(exc)),
+                )
+                setup_failure.__cause__ = exc
             raise HTTPException(503, f"Could not set up sandbox for {task.task_id!r}: {exc}") from setup_failure
         self._sessions[episode_key] = session
         return session
 
-    def _agent_responses_path(self, request: HarborEpisodeRequest) -> str:
+    def _agent_responses_path(
+        self, request: HarborEpisodeRequest, turn_sampling: ModelCallSampling | None = None
+    ) -> str:
+        """The agent's activation path for one turn. ``turn_sampling`` is the sampling values taken from the turn's
+        request (``request_sampling_to_model_calls``), used when the episode carries none."""
         block = self.server_client.global_config_dict.get(TOKEN_CAPTURE_BLOCK) or {}
         agent_config = get_first_server_config_dict(
             self.server_client.global_config_dict,
@@ -2089,6 +2150,8 @@ class HarborEnvironmentServer(
         )
         capture_segment = f"/{TOKEN_CAPTURE_PATH_SEGMENT}" if token_capture else ""
         # The agent is the one the training framework trains, so its model calls carry the episode's values.
+        if request.model_sampling is None and turn_sampling is not None:
+            request = request.model_copy(update={"model_sampling": turn_sampling})
         sampling_segment = model_sampling_path_segment(self.model_sampling_segment(request, trained=True))
         return f"/ng-rollout/{request.episode_id.capture_key}{capture_segment}{sampling_segment}/v1/responses"
 
@@ -2120,6 +2183,57 @@ class HarborEnvironmentServer(
         )
 
 
+def _reported_cause(response: NeMoGymResponse) -> AgentOutcome | None:
+    """The registered cause a failed response's harness reported (``ng_agent_outcome``), or ``None`` when it
+    reported none, an ``unknown`` one, or malformed metadata."""
+    outcome = reported_agent_outcome(response)
+    return outcome if outcome is not None and failure_kinds.is_registered(outcome.failure_kind) else None
+
+
+def candidate_oom_outcome(response: NeMoGymResponse) -> dict[str, Any] | None:
+    """The reward fields of an agent turn whose own commands ran the task's sandbox out of memory, else ``None``.
+
+    The harness reports such a turn (``report_agent_sandbox_oom`` on the agent) as a ``failed`` response of the failure
+    kind ``provider_oom_killed``. It counts only when the response confirms the kill as the candidate's: its sandbox
+    observation is the agent's, at the agent stage, with the outcome ``oom``, and its ``failure_report`` holds that
+    observation's failure as the sandbox provider's ``provider_oom_killed``, observed and not selected, with nothing
+    omitted. The sandbox is gone, so ``test.sh`` cannot run in it; the turn is the model's result under the task's
+    memory limit: 0, unmasked, with the ``count_as_zero`` decision attributed to the model, so it is neither retried
+    nor left ungraded. An OOM kill at the seed, of a separate verifier's sandbox or during the harness's setup, and a
+    report that does not confirm it, keep their existing handling.
+    """
+    outcome = reported_agent_outcome(response)
+    if response.status != "failed" or outcome is None or outcome.failure_kind != PROVIDER_OOM_KILLED:
+        return None
+    try:
+        observation = SandboxObservation.model_validate_json(
+            (response.metadata or {}).get(NG_AGENT_SANDBOX_OBSERVATION_KEY, "")
+        )
+        report = FailureReport.model_validate((response.model_extra or {}).get("failure_report"))
+    except ValidationError:
+        return None
+    event = report.events.get(observation.failure_id) if observation.failure_id is not None else None
+    if not (
+        observation.role == "agent"
+        and observation.stage == "agent"
+        and observation.outcome == "oom"
+        and event is not None
+        and event.boundary == FailureBoundary.SANDBOX
+        and event.failure_kind == PROVIDER_OOM_KILLED
+        and not report.omitted
+        and report.failure_id is None
+    ):
+        return None
+    return {
+        "reward": 0.0,
+        "mask_sample": False,
+        "failure_kind": PROVIDER_OOM_KILLED,
+        "failure_reason": "The sandbox provider killed the task's sandbox at its memory limit during the agent's turn",
+        "failure_outcome_action": OutcomeAction.COUNT_AS_ZERO,
+        "failure_outcome_attribution": FailureClass.MODEL,
+    }
+
+
 def _opensandbox_message(exc: Exception) -> str | None:
     """The message an OpenSandbox SDK error was constructed with, or ``None`` to use the SDK's ``message``.
 
@@ -2136,6 +2250,39 @@ def _turns_verifier_mode(turns: list[HarborTurnResult]) -> Literal["shared", "se
     if not modes:
         return None
     return next(iter(modes)) if len(modes) == 1 else "mixed"
+
+
+# The request fields a training framework's sampling values cover (``ModelCallSampling``).
+_REQUEST_SAMPLING_FIELDS = ("temperature", "top_p", "max_output_tokens")
+
+
+def _split_request_sampling(responses_create_params: Any) -> tuple[Any, ModelCallSampling | None]:
+    """A turn's request without its sampling fields, and those fields as the sampling values of its model calls.
+
+    Returns the request unchanged and ``None`` when it sets none of them. The row's request is not modified: the
+    result records it as the row gave it. Raises ``ValueError`` for values a model call cannot carry.
+    """
+    is_mapping = isinstance(responses_create_params, dict)
+    found = {
+        name: value
+        for name in _REQUEST_SAMPLING_FIELDS
+        if (value := responses_create_params.get(name) if is_mapping else getattr(responses_create_params, name, None))
+        is not None
+    }
+    if not found:
+        return responses_create_params, None
+    # ModelCallSampling is strict; a row written from YAML or JSON may give a whole number for a float field.
+    for name in ("temperature", "top_p"):
+        if isinstance(found.get(name), int) and not isinstance(found[name], bool):
+            found[name] = float(found[name])
+    sampling = ModelCallSampling.model_validate(found)
+    if is_mapping:
+        stripped = {key: value for key, value in responses_create_params.items() if key not in found}
+    else:
+        stripped = responses_create_params.model_copy(update=dict.fromkeys(found))
+        # Unset, not null: the request is serialized with only the fields the row set.
+        stripped.model_fields_set.difference_update(found)
+    return stripped, sampling
 
 
 def _harness_params(responses_create_params: Any) -> Any:

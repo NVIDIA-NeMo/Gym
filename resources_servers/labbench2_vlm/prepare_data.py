@@ -50,6 +50,8 @@ from datasets import load_dataset
 
 
 LABBENCH2_HF_DATASET = "EdisonScientific/labbench2"
+# The dataset commit prepare downloads, so a later upstream edit cannot change the task set unnoticed.
+LABBENCH2_HF_REVISION = "3678e7e38748477d0606407468db9cd7e2f2e667"
 GCS_BUCKET = "labbench2-data-public"
 GCS_API_URL = "https://storage.googleapis.com/storage/v1/b/{bucket}/o"
 GCS_DOWNLOAD_URL = "https://storage.googleapis.com/{bucket}/{path}"
@@ -243,7 +245,7 @@ def prepare_tag(tag: str, output_path: Path, media_dir: Path, limit: int | None 
     Returns the list of written rows (useful for building example.jsonl).
     """
     print(f"[{tag}] Loading from HuggingFace...")
-    hf_dataset = load_dataset(LABBENCH2_HF_DATASET, tag, split="train")
+    hf_dataset = load_dataset(LABBENCH2_HF_DATASET, tag, split="train", revision=LABBENCH2_HF_REVISION)
     questions = [row for row in hf_dataset if row["tag"] == tag]
 
     if limit is not None:

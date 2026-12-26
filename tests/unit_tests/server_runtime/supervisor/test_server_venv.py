@@ -32,7 +32,11 @@ from pytest import MonkeyPatch, raises
 import nemo_gym.server_runtime.supervisor.server_venv
 import nemo_gym.utils.venv_setup
 from nemo_gym import PARENT_DIR
-from nemo_gym.config.global_config import UV_VENV_DIR_KEY_NAME
+from nemo_gym.config.global_config import (
+    HEAD_SERVER_CONSTRAINTS_KEY_NAME,
+    HEAD_SERVER_DEPS_KEY_NAME,
+    UV_VENV_DIR_KEY_NAME,
+)
 from nemo_gym.server_runtime.supervisor.server_venv import (
     _NEMO_GYM_REQUIREMENT_ERE,
     _NEMO_GYM_REQUIREMENT_RE,
@@ -47,6 +51,7 @@ from nemo_gym.server_runtime.supervisor.server_venv import (
 )
 from nemo_gym.utils.venv_setup import SETUP_COMPLETE_MARKER, setup_environment
 from tests.unit_tests.config.test_global_config import TestGlobalConfig as _TestGlobalConfig
+from tests.unit_tests.server_runtime.supervisor.test_component_compatibility import _wheel
 
 
 # The filter for a server outside the install root: only its Gym requirement lines are replaced.
@@ -802,7 +807,7 @@ class TestLegacySetupContract:
                 global_config_dict=self._debug_global_config_dict(tmp_path),
                 prefix="my server name",
             )
-        expected_command = f"cd {server_dir} && uv venv --seed --allow-existing --python 'test python version' {server_dir}/.venv > >(sed 's/^/(my server name) /') 2> >(sed 's/^/(my server name) /' >&2) && source {server_dir}/.venv/bin/activate && (echo 'nemo-gym=={version}' && {{ grep -v -i -E {_OUTSIDE_FILTER} requirements.txt || [ $? -eq 1 ]; }}) | uv pip install --overrides <(printf '%s\\n' 'ray==test ray version') -c <(printf '%s\\n' 'ray==test ray version') -r /dev/stdin 'openai==test openai version' > >(sed 's/^/(my server name) /') 2> >(sed 's/^/(my server name) /' >&2)"
+        expected_command = f"cd {server_dir} && uv venv --seed --allow-existing --python 'test python version' {server_dir}/.venv > >(sed 's/^/(my server name) /') 2> >(sed 's/^/(my server name) /' >&2) && source {server_dir}/.venv/bin/activate && (echo nemo-gym=={version} && {{ grep -v -i -E {_OUTSIDE_FILTER} requirements.txt || [ $? -eq 1 ]; }}) | uv pip install --overrides <(printf '%s\\n' 'ray==test ray version') -c <(printf '%s\\n' 'ray==test ray version') -r /dev/stdin 'openai==test openai version' > >(sed 's/^/(my server name) /') 2> >(sed 's/^/(my server name) /' >&2)"
         assert expected_command == self._installation_command(actual_command)
 
     @pytest.mark.parametrize("version", ["0.3.0", "0.3.0rc0", "1.0.0", "2.1.3rc1"])
@@ -824,7 +829,7 @@ class TestLegacySetupContract:
                 global_config_dict=self._debug_global_config_dict(tmp_path),
                 prefix="my server name",
             )
-        expected_command = f"cd {server_dir} && uv venv --seed --allow-existing --python 'test python version' {server_dir}/.venv > >(sed 's/^/(my server name) /') 2> >(sed 's/^/(my server name) /' >&2) && source {server_dir}/.venv/bin/activate && uv pip install --overrides <(printf '%s\\n' 'ray==test ray version') -c <(printf '%s\\n' 'ray==test ray version') 'nemo-gym=={version}' && uv pip install --overrides <(printf '%s\\n' 'ray==test ray version') -c <(printf '%s\\n' 'ray==test ray version') --no-sources-package nemo-gym --overrides <(printf '%s\\n' nemo-gym=={version}) '-e .' 'openai==test openai version' > >(sed 's/^/(my server name) /') 2> >(sed 's/^/(my server name) /' >&2)"
+        expected_command = f"cd {server_dir} && uv venv --seed --allow-existing --python 'test python version' {server_dir}/.venv > >(sed 's/^/(my server name) /') 2> >(sed 's/^/(my server name) /' >&2) && source {server_dir}/.venv/bin/activate && uv pip install --overrides <(printf '%s\\n' 'ray==test ray version') -c <(printf '%s\\n' 'ray==test ray version') nemo-gym=={version} && uv pip install --overrides <(printf '%s\\n' 'ray==test ray version') -c <(printf '%s\\n' 'ray==test ray version') --no-sources-package nemo-gym --overrides <(printf '%s\\n' nemo-gym=={version}) '-e .' 'openai==test openai version' > >(sed 's/^/(my server name) /') 2> >(sed 's/^/(my server name) /' >&2)"
         assert expected_command == self._installation_command(actual_command)
 
     def test_installs_from_pypi_keeps_requested_extras(self, tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
@@ -1129,7 +1134,7 @@ class TestIsGymCheckout:
             command = self._install_command(server_dir, tmp_path)
         assert "_locked_env.py" not in command
         assert (f"{shlex.quote(f'-e {PARENT_DIR}')} && " in command) is editable
-        assert ("'nemo-gym==0.9.0' && " in command) is not editable
+        assert ("nemo-gym==0.9.0 && " in command) is not editable
         assert "--no-sources-package nemo-gym --overrides <(printf '%s\\n' nemo-gym==0.9.0) '-e .'" in command
 
     @pytest.mark.parametrize("editable", [True, False])
@@ -1153,7 +1158,7 @@ class TestIsGymCheckout:
         )
         assert "--no-sources " not in command
         assert (f"{shlex.quote(f'-e {PARENT_DIR}')} && " in command) is editable
-        assert ("'nemo-gym==0.9.0' && " in command) is not editable
+        assert ("nemo-gym==0.9.0 && " in command) is not editable
 
     @staticmethod
     def _piped_requirements(command: str, server_dir: Path) -> list[str]:
@@ -1176,6 +1181,130 @@ class TestIsGymCheckout:
         with patch("importlib.metadata.version", return_value="0.8.0"):
             command = self._install_command(server_dir, tmp_path)
         assert self._piped_requirements(command, server_dir) == ["nemo-gym==0.8.0", "-e ../..", "pytest"]
+
+    @pytest.mark.parametrize("manifest", ["requirements.txt", "pyproject.toml"])
+    def test_an_external_server_uses_the_parents_git_commit(
+        self, tmp_path: Path, monkeypatch: MonkeyPatch, manifest: str
+    ) -> None:
+        server_dir = tmp_path / "resources_servers" / "sample"
+        server_dir.mkdir(parents=True)
+        if manifest == "requirements.txt":
+            (server_dir / manifest).write_text("nemo-gym[sandbox]==0.7.0\n-e ../..\n")
+            (server_dir / "overrides.txt").write_text("pytest==9.0.0\n")
+        else:
+            (server_dir / manifest).write_text(
+                '[project]\nname = "sample"\nversion = "1"\ndependencies = ["nemo-gym[sandbox]==0.7.0"]\n'
+            )
+        monkeypatch.setattr(nemo_gym, "_is_editable_install", False)
+        url = "ssh://git@github.com/example/Gym.git"
+        commit = "1" * 40
+        source = {
+            "url": url,
+            "vcs_info": {"vcs": "git", "requested_revision": "main", "commit_id": commit},
+            "subdirectory": "gym+subdir",
+        }
+        with (
+            patch("importlib.metadata.distribution") as distribution,
+            patch("importlib.metadata.version", return_value="0.7.0rc0"),
+        ):
+            distribution.return_value.read_text.return_value = json.dumps(source)
+            command = self._install_command(server_dir, tmp_path)
+        requirement = f"nemo-gym[sandbox] @ git+{url}@{commit}#subdirectory=gym+subdir"
+        if manifest == "requirements.txt":
+            assert self._piped_requirements(command, server_dir) == [requirement, "-e ../.."]
+            assert "--override overrides.txt" in command
+        else:
+            quoted = shlex.quote(requirement)
+            constraint = shlex.quote(requirement.replace("[sandbox]", "", 1))
+            assert f"{quoted} && uv pip install" in command
+            assert (
+                "--no-sources-package nemo-gym --overrides <(printf '%s\\n' 'nemo-gym[sandbox]==0.7.0rc0')" in command
+            )
+            assert f"--constraint <(printf '%s\\n' {constraint}) '-e .'" in command
+
+    @pytest.mark.skipif(not shutil.which("uv") or not shutil.which("git"), reason="needs uv and git")
+    @pytest.mark.parametrize("constrained", [False, True])
+    def test_git_parent_respects_server_url_override_and_user_constraints(
+        self, tmp_path: Path, monkeypatch: MonkeyPatch, constrained: bool
+    ) -> None:
+        server_dir = tmp_path / "resources_servers" / "sample"
+        server_dir.mkdir(parents=True)
+        helper = _wheel(tmp_path, "helper", "1")
+        override = _wheel(tmp_path, "nemo-gym", "0.7.0rc0")
+        git_source = tmp_path / "gym"
+        git_source.mkdir()
+        gym_wheel = _wheel(git_source, "nemo-gym", "0.7.0rc0")
+        (git_source / "pyproject.toml").write_text(
+            '[project]\nname = "nemo-gym"\nversion = "0.7.0rc0"\n'
+            '[build-system]\nrequires = []\nbackend-path = ["."]\nbuild-backend = "backend"\n'
+        )
+        (git_source / "backend.py").write_text(
+            "from pathlib import Path\nfrom shutil import copyfile\n"
+            "def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):\n"
+            f"    filename = {gym_wheel.name!r}\n"
+            "    copyfile(Path(__file__).with_name(filename), Path(wheel_directory) / filename)\n"
+            "    return filename\n"
+        )
+        subprocess.run(["git", "init", "-q", str(git_source)], check=True)
+        subprocess.run(["git", "add", "."], cwd=git_source, check=True)
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=Gym Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "Gym source",
+            ],
+            cwd=git_source,
+            check=True,
+        )
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=git_source, text=True).strip()
+        (server_dir / "pyproject.toml").write_text(
+            '[project]\nname = "sample"\nversion = "1"\n'
+            f'dependencies = ["nemo-gym==0.7.0", "helper @ {helper.as_uri()}"]\n'
+            f'[tool.uv]\npackage = false\noverride-dependencies = ["nemo-gym @ {override.as_uri()}"]\n'
+        )
+        constraints = tmp_path / "constraints.txt"
+        constraints.write_text("helper==2\n" if constrained else "")
+        monkeypatch.setenv("UV_CONSTRAINT", str(constraints))
+        monkeypatch.setenv("UV_NO_INDEX", "1")
+        monkeypatch.setattr(nemo_gym, "_is_editable_install", False)
+        source = {
+            "url": git_source.as_uri(),
+            "vcs_info": {"vcs": "git", "commit_id": commit},
+        }
+        config = _TestGlobalConfig._default_global_config_dict_values.fget(None) | {
+            HEAD_SERVER_CONSTRAINTS_KEY_NAME: [],
+            HEAD_SERVER_DEPS_KEY_NAME: [],
+            UV_VENV_DIR_KEY_NAME: str(tmp_path),
+        }
+        with (
+            patch("importlib.metadata.distribution") as distribution,
+            patch("importlib.metadata.version", return_value="0.7.0rc0"),
+        ):
+            distribution.return_value.read_text.return_value = json.dumps(source)
+            command = shlex.split(setup_env_command(server_dir, config, "sample"))
+        install = command[command.index("--command") + 1].rsplit(" && uv pip install ", 1)[1]
+        venv = tmp_path / "venv"
+        subprocess.run(["uv", "venv", "--python", sys.executable, str(venv)], cwd=server_dir, check=True)
+        result = subprocess.run(
+            ["bash", "-c", f"uv pip install --python {shlex.quote(str(venv / 'bin/python'))} {install}"],
+            cwd=server_dir,
+            capture_output=True,
+            text=True,
+        )
+        if constrained:
+            assert result.returncode != 0
+            assert "helper==2" in result.stderr
+        else:
+            assert result.returncode == 0, result.stderr
+            [provenance] = venv.glob("lib/python*/site-packages/nemo_gym-*.dist-info/direct_url.json")
+            assert json.loads(provenance.read_text())["url"] == override.as_uri()
 
     def test_a_built_in_server_in_a_wheel_install_still_drops_every_parent_path(
         self, tmp_path: Path, monkeypatch: MonkeyPatch

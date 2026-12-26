@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # 03 - Run one sweep across N jobs, watch them, resubmit failures, then merge and split.
 # Each shard's own job profiles itself; run 05_profile.sh afterwards for the whole sweep.
 #

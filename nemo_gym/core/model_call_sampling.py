@@ -17,8 +17,7 @@
 A training framework that serves the policy samples the calls of the agents it trains with its own values: its
 training values, or its validation values for a validation rollout. It sets them on each rollout's row under
 ``_ng_model_sampling``, next to ``_ng_rollout_id``. Gym carries them into the URL of every model call the rollout's
-agent makes, as ``/ng-sampling/<values>`` after any other prefix, and the Model Server writes them into the request.
-Gym never interprets them.
+agent makes, as ``/ng-sampling/<values>`` after any other prefix. The model server applies them when serving the call.
 
 In such a run, a call from a caller the framework does not train, such as a verifier's LLM judge, carries
 ``/ng-sampling/null``: it keeps the sampling its caller chose, and its own Model Server's ``sampling_overrides``.
@@ -33,12 +32,17 @@ import re
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from nemo_gym._moved_paths import moved_names_getattr
 from nemo_gym.config.config_types import MODEL_SAMPLING_PATH_SEGMENT
 from nemo_gym.core.correlation import CorrelationContext, CorrelationPathError, encode, parse_path
+
+
+if TYPE_CHECKING:
+    from nemo_gym.core.responses_api_types import NeMoGymResponseCreateParamsNonStreaming
 
 
 class ModelCallSampling(BaseModel):
@@ -54,6 +58,8 @@ class ModelCallSampling(BaseModel):
     temperature: Optional[float] = Field(default=None, ge=0, le=2, allow_inf_nan=False)
     # vLLM requires 0 < top_p <= 1.
     top_p: Optional[float] = Field(default=None, gt=0, le=1, allow_inf_nan=False)
+    # The trained model's chat-template effort when the call does not select one of its own.
+    reasoning_effort: Literal["none", "low", "medium", "high", "max"] | None = None
     # The largest integer that JSON readers using doubles represent exactly.
     max_output_tokens: Optional[int] = Field(default=None, gt=0, le=2**53 - 1)
 
@@ -66,6 +72,37 @@ MODEL_SAMPLING_HEADER = "x-ng-sampling"
 # Room for every field, and well within the URL lengths that servers and proxies accept.
 _MAX_ENCODED_LENGTH = 1024
 _ENCODED = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def task_model_call_sampling(
+    params: "NeMoGymResponseCreateParamsNonStreaming", sampling: ModelCallSampling
+) -> tuple["NeMoGymResponseCreateParamsNonStreaming", ModelCallSampling]:
+    """Return a harness activation and the sampling values for its model calls.
+
+    The task can lower the framework's per-call cap and supply the solver's effort.
+    Keep the original task intact for verification or a later activation.
+    """
+    values = sampling.model_dump(exclude_none=True)
+    activation = {}
+    if params.max_output_tokens is not None:
+        cap = params.max_output_tokens
+        values["max_output_tokens"] = min(cap, values.get("max_output_tokens", cap))
+        activation["max_output_tokens"] = None
+    metadata = dict(params.metadata or {})
+    if "chat_template_kwargs" in metadata:
+        kwargs = json.loads(metadata["chat_template_kwargs"])
+        if not isinstance(kwargs, dict):
+            raise ValueError("metadata.chat_template_kwargs must encode a JSON object")
+        if "reasoning_effort" in kwargs:
+            effort = kwargs.pop("reasoning_effort")
+            if effort is not None:
+                values["reasoning_effort"] = effort
+            if kwargs:
+                metadata["chat_template_kwargs"] = json.dumps(kwargs)
+            else:
+                del metadata["chat_template_kwargs"]
+            activation["metadata"] = metadata or None
+    return params.model_copy(update=activation), ModelCallSampling.model_validate(values)
 
 
 def encode_model_sampling(sampling: Optional[ModelCallSampling]) -> str:
@@ -127,6 +164,18 @@ def current_model_sampling_segment() -> Optional[str]:
     return _MODEL_SAMPLING_SEGMENT.get()
 
 
+def current_model_call_sampling() -> ModelCallSampling | None:
+    """Return the active rollout's sampling values, or None for calls outside its policy."""
+    segment = current_model_sampling_segment()
+    return decode_model_sampling(segment) if segment is not None else None
+
+
+def current_model_call_reasoning_effort() -> str | None:
+    """The trained agent's per-call template effort; untrained calls and ordinary runs have none."""
+    sampling = current_model_call_sampling()
+    return sampling.reasoning_effort if sampling is not None else None
+
+
 @contextmanager
 def model_sampling_context(segment: Optional[str]) -> Iterator[None]:
     """Give the model calls made inside the block the segment value ``segment``."""
@@ -144,63 +193,40 @@ def model_sampling_path_segment(segment: Optional[str]) -> str:
 
 # The Model Server generation APIs that a sampling segment applies to.
 _GENERATION_API_PATHS = frozenset({"/v1/chat/completions", "/v1/responses", "/v1/messages"})
+# Measurement renders the same prompt, but must not be attributed as a generation.
+_SAMPLING_API_PATHS = _GENERATION_API_PATHS | {"/context/measure"}
+
+
+def _parse_model_path(path: str, routes: frozenset[str]) -> tuple[CorrelationContext, str] | None:
+    try:
+        parsed = parse_path(path)
+    except CorrelationPathError:
+        return None
+    context, api_path = parsed if parsed is not None else (CorrelationContext(), path)
+    return (context, api_path) if api_path in routes else None
+
+
+def parse_generation_path(path: str) -> tuple[CorrelationContext, str] | None:
+    """Return the correlation context and API route of a valid model generation path."""
+    return _parse_model_path(path, _GENERATION_API_PATHS)
 
 
 def with_model_sampling_segment(url_path: str, segment: Optional[str]) -> str:
-    """Insert ``/ng-sampling/<segment>`` into a Model Server generation path, where its correlation prefix puts it.
+    """Insert ``/ng-sampling/<segment>`` into a generation or context measurement path.
 
     Other paths, and paths that already carry a segment or a malformed prefix, are returned unchanged.
     """
     if segment is None:
         return url_path
     path, separator, query = url_path.partition("?")
-    try:
-        parsed = parse_path(path)
-    except CorrelationPathError:
+    parsed = _parse_model_path(path, _SAMPLING_API_PATHS)
+    if parsed is None:
         return url_path
-    context, api_path = parsed if parsed is not None else (CorrelationContext(), path)
-    if context.model_sampling is not None or api_path not in _GENERATION_API_PATHS:
+    context, api_path = parsed
+    if context.model_sampling is not None:
         return url_path
     return f"{encode(dataclasses.replace(context, model_sampling=segment))}{api_path}{separator}{query}"
 
 
-class ModelCallSamplingConfig(BaseModel):
-    """The global ``model_call_sampling`` block. A training framework sets it when its rows carry values.
-
-    Its presence marks the run: resources servers then send ``null`` with the model calls they make through Gym's
-    server client while handling a request, so their judges keep their own sampling.
-    """
-
-    model_config = ConfigDict(extra="forbid")
-
-    # Model Servers of the agents the framework trains. A generation call without a segment fails on them, so a path
-    # that drops the values fails instead of sampling with others. They cannot also pin sampling with
-    # ``sampling_overrides``; they may pin only ``logprobs`` and ``top_logprobs``, which change what the engine reports.
-    required_model_servers: list[str] = Field(default_factory=list)
-
-
-def model_call_sampling_config(global_config_dict: Optional[Mapping[str, Any]]) -> Optional[ModelCallSamplingConfig]:
-    """Return the run's ``model_call_sampling`` block, or ``None`` when the run sets none.
-
-    Raises ``ValueError`` when ``required_model_servers`` names a server that is not a Model Server of the run: a
-    misspelled name would otherwise leave the trained agent's Model Server unenforced, without an error.
-    """
-    from nemo_gym.config.global_config import MODEL_CALL_SAMPLING_BLOCK, MODEL_SERVER_TYPE_KEY_NAME
-
-    if not isinstance(global_config_dict, Mapping):
-        return None
-    block = global_config_dict.get(MODEL_CALL_SAMPLING_BLOCK)
-    if block is None:
-        return None
-    config = ModelCallSamplingConfig.model_validate(block)
-    model_servers = {
-        name
-        for name, value in global_config_dict.items()
-        if isinstance(value, Mapping) and MODEL_SERVER_TYPE_KEY_NAME in value
-    }
-    if unknown := sorted(set(config.required_model_servers) - model_servers):
-        raise ValueError(
-            f"{MODEL_CALL_SAMPLING_BLOCK}.required_model_servers names servers that are not Model Servers in this "
-            f"run: {unknown}"
-        )
-    return config
+# The run's ``model_call_sampling`` block moved to ``nemo_gym.config.global_config``.
+__getattr__ = moved_names_getattr(__name__)

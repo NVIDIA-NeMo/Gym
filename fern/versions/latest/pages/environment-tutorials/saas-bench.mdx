@@ -1,0 +1,19 @@
+---
+title: SaaS Bench v1.1
+description: "SaaS evaluation and captured browser rollouts through Gym"
+position: 12
+---
+
+SaaS Bench evaluates browser agents against isolated applications and supports
+captured rollouts for training. The OpenCode and Browser-Use harness runs through
+agent sessions, Gym's existing single-agent-turn environment server, and a
+stateless SaaS resources server. Evaluation verifies live application state;
+training judges saved actor evidence.
+
+Prepare the pinned task and application assets, install the separate worker
+runtime, and configure independent policy and image-capable judge endpoints.
+Keep judge credentials out of datasets and committed configs.
+
+The [benchmark guide](https://github.com/NVIDIA-NeMo/Gym/tree/main/benchmarks/saas_bench_v11)
+contains asset preparation, evaluation and GRPO presets, token budgets, failure
+handling, scoring corrections and qualification requirements.

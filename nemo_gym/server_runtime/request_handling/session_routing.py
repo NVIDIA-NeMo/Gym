@@ -97,7 +97,7 @@ import os
 import re
 import secrets
 from base64 import b64decode
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from time import monotonic
@@ -220,10 +220,24 @@ def cookie_session(cookie: str, *, signer: itsdangerous.TimestampSigner) -> Opti
     return session if isinstance(session, dict) else None
 
 
-def mcp_token_session_id(token: str, *, serializer: itsdangerous.URLSafeSerializer) -> Optional[str]:
+def mcp_session_token(headers: Mapping[str, str], header: str) -> Optional[str]:
+    """Return the MCP session token a request carries in ``header``, or None.
+
+    In ``Authorization`` (a server with ``mcp_bearer_token``) the token is the credentials of a ``Bearer`` scheme;
+    in any other header it is the value.
+    """
+    value = headers.get(header)
+    if value is None or header.lower() != "authorization":
+        return value
+    scheme, _, token = value.partition(" ")
+    return (token.strip() or None) if scheme.lower() == "bearer" else None
+
+
+def mcp_token_session_id(token: str, *, serializer: itsdangerous.URLSafeTimedSerializer) -> Optional[str]:
     """Return the session ID in an MCP session token, or None for a token with a bad signature.
 
     A rejected token is handled locally, where the MCP endpoint's own token check refuses it.
+    A token of any age names its session: the endpoint of the session's worker refuses one past the server's max age.
     """
     try:
         payload = serializer.loads(token)
@@ -658,7 +672,7 @@ class SessionRoutingMiddleware:
         owners: Optional[SessionOwners] = None,
         lifetimes: Optional[SessionLifetimes] = None,
         mcp_token_header: Optional[str] = None,
-        mcp_token_serializer: Optional[itsdangerous.URLSafeSerializer] = None,
+        mcp_token_serializer: Optional[itsdangerous.URLSafeTimedSerializer] = None,
         mcp_path: str = "/mcp",
         session_header: Optional[str] = None,
         session_from_header: Optional[Callable[[str], Optional[str]]] = None,
@@ -821,7 +835,11 @@ class SessionRoutingMiddleware:
                     return None
         # A kind without a cookie key never names its session in the cookie.
         cookie = connection.cookies.get(self.session_cookie) if self.kind.cookie_key is not None else None
-        token = connection.headers.get(self.mcp_token_header) if self.mcp_token_serializer is not None else None
+        token = (
+            mcp_session_token(connection.headers, self.mcp_token_header)
+            if self.mcp_token_serializer is not None
+            else None
+        )
         path = connection.scope["path"]
         is_mcp = path == self.mcp_path or path.startswith(self.mcp_path + "/")
         # MCP tool calls name their session by the token, never by a cookie.
@@ -1034,7 +1052,7 @@ def install_session_routing(
     session_cookie: str,
     secret_key: str,
     mcp_token_header: Optional[str] = None,
-    mcp_token_serializer: Optional[itsdangerous.URLSafeSerializer] = None,
+    mcp_token_serializer: Optional[itsdangerous.URLSafeTimedSerializer] = None,
     session_header: Optional[str] = None,
     session_from_header: Optional[Callable[[str], Optional[str]]] = None,
     agent_sessions: Optional[AgentSessionHolder] = None,

@@ -157,6 +157,10 @@ invocation's conversation, not in the response output, and a gap records that.
 | exit 0 without a `completion` event | `failed`, with `ng_agent_outcome` `unknown`: a cut or lost stream is not graded |
 | an `error` event, or a nonzero exit | `failed`, with `ng_agent_outcome` |
 
+`SimpleResponsesAPIAgent` writes `ng_agent_outcome`: `report_context_limit` for a context overflow and
+`report_outcome` for a failed response. See
+[Report a cause; let the environment decide](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#report-a-cause-let-the-environment-decide).
+
 Every response's metadata carries the deadline that applied, in seconds, as `agent_timeout_sec`.
 A failed response's `error.message` is Droid's error message, or what ended the run without one
 (`result_missing`, `process_exit_<code>`), cut to 2,000 characters; the Environment Server saves it
