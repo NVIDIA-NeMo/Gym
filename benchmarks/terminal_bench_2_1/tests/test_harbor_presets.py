@@ -4,6 +4,7 @@
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -27,6 +28,7 @@ ROOT = BENCHMARK_DIR.parents[1]
     [
         ("terminus_2", "terminus_2_agent"),
         ("opencode", "opencode_agent"),
+        ("claude_code", "claude_code_agent"),
         ("nooa", "nooa_agent"),
         ("atom", "nooa_agent"),
     ],
@@ -43,6 +45,7 @@ def test_preset_runs_the_entry_with_its_harness(preset: str, harness: str) -> No
         ("terminus_2", "terminus_2_agent"),
         ("opencode", "opencode_agent"),
         ("openclaw", "openclaw_agent"),
+        ("claude_code", "claude_code_agent"),
         ("nooa", "nooa_agent"),
         ("atom", "nooa_agent"),
     ],
@@ -54,6 +57,21 @@ def test_preset_reports_a_sandbox_oom_kill_for_the_environment_to_score(preset: 
     merged = OmegaConf.merge(*configs)
     assert merged[harness]["responses_api_agents"][harness]["report_agent_sandbox_oom"] is True
     assert harbor_benchmark(BENCHMARK_DIR / f"{preset}.yaml").agent.instance_name == harness
+
+
+def test_claude_code_preset_runs_the_policy_model_for_the_tasks_own_budget() -> None:
+    """Claude Code must call the model under evaluation through the policy model server, not the agent's default
+    Anthropic model, and a sandbox session refuses a version that is not exact. The agent's shipped 300 seconds and
+    30 turns would end a run before its task's budget (the longest allows 12,000 seconds), so the preset lifts both."""
+    _, configs = GlobalConfigDictParser().load_extra_config_paths([str(BENCHMARK_DIR / "claude_code.yaml")])
+    merged = OmegaConf.merge(*configs)
+    agent = merged["claude_code_agent"]["responses_api_agents"]["claude_code_agent"]
+    assert OmegaConf.to_container(agent["model_server"]) == {"type": "responses_api_models", "name": "policy_model"}
+    assert OmegaConf.to_container(agent)["model"] == "${policy_model_name}"
+    assert re.fullmatch(r"\d+\.\d+\.\d+", str(agent["claude_code_version"]))
+    assert agent["timeout"] == 10800 and agent["max_turns"] is None
+    assert agent["instruction_on_stdin"] is True
+    assert merged["num_repeats"] == 8
 
 
 @pytest.mark.parametrize("harness", ["terminus_2_agent", "opencode_agent"])

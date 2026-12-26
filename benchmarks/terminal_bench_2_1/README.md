@@ -7,6 +7,7 @@ Terminal-Bench 2.1 evaluates agents on 89 terminal tasks, each in its own contai
 | `terminal_bench_2_1` (`terminus_2.yaml`) | Harbor's Terminus 2 (`terminus_2_agent` agent sessions) | Harbor environment server |
 | `terminal_bench_2_1/opencode` | OpenCode (`opencode_agent`) | Harbor environment server |
 | `terminal_bench_2_1/openclaw` | OpenClaw 2026.6.11 (`openclaw_agent`) | Harbor environment server |
+| `terminal_bench_2_1/claude_code` | Claude Code (`claude_code_agent`) | Harbor environment server |
 | `terminal_bench_2_1/nooa` | NOOA's BenchAgent (`nooa_agent`) | Harbor environment server |
 | `terminal_bench_2_1/atom` | NOOA's Atom (`nooa_agent`) | Harbor environment server |
 | `terminal_bench_2_1/nooa_single_agent_turn`, `terminal_bench_2_1/atom_single_agent_turn` | the previous NOOA recipes | `single_agent_turn` on the `terminal_bench_2_1` resources server |
@@ -15,14 +16,17 @@ Terminal-Bench 2.1 evaluates agents on 89 terminal tasks, each in its own contai
 
 ## Run
 
-`terminal_bench_2_1`, `terminal_bench_2_1/opencode` and `terminal_bench_2_1/openclaw` run the published task folders of
+`terminal_bench_2_1`, `terminal_bench_2_1/opencode`, `terminal_bench_2_1/openclaw` and `terminal_bench_2_1/claude_code`
+run the published task folders of
 [`environments/harbor/terminal_bench_2_1`](../../environments/harbor/terminal_bench_2_1/README.md), pinned by content
 hash, through the [`harbor` environment server](../../environment_servers/harbor/README.md). The server starts each
 task's prebuilt image as the sandbox, lends it to the harness's agent session, and then grades the episode with the
 task's own `tests/test.sh`; resources and time budgets come from each task's `task.toml`. Each preset takes eight
 rollouts per task. `terminal_bench_2_1/openclaw` keeps OpenClaw 2026.6.11: the `exec` tool of the adapter's default
 2026.11.5 needs glibc 2.33, and the `qemu-alpine-ssh` and `qemu-startup` images ship glibc 2.31, so session setup
-would refuse those two tasks.
+would refuse those two tasks. `terminal_bench_2_1/claude_code` points Claude Code at the policy model through Gym's
+model server, lifts the agent's shipped 300 seconds and 30 turns so that the task's budget ends a run, and passes the
+instruction on stdin, as Harbor's own claude-code agent does.
 
 ```bash
 gym dataset pull terminal_bench_2_1
@@ -34,7 +38,9 @@ gym eval run --benchmark terminal_bench_2_1 --sandbox opensandbox --model-type v
 - `--agent-type <harness>` runs another session-capable harness (for example `opencode_agent`, `pi_agent`,
   `codex_agent` or `mini_swe_agent/mini_swe_agent_sandboxed`) on the same tasks; it uses that harness's shipped
   settings. For OpenClaw, use `terminal_bench_2_1/openclaw`: `--agent-type openclaw_agent` runs the shipped 2026.11.5,
-  which refuses the two glibc 2.31 tasks.
+  which refuses the two glibc 2.31 tasks. For Claude Code, use `terminal_bench_2_1/claude_code`:
+  `--agent-type claude_code_agent` runs the shipped settings, which name an Anthropic model and end a run after
+  300 seconds.
 - `gym dataset validate terminal_bench_2_1 --sandbox opensandbox` runs each task's reference solution.
 - These presets need no `gym eval prepare`, and refuse `--no-serve` and `gym eval plan`. Results land where
   `gym eval run` writes them for a Harbor target; the
