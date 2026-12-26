@@ -408,8 +408,8 @@ writes its stream-json `init` event with each server's status, then sends its fi
 of the servers that connected. A server still connecting is `pending` and its tools are missing. How long the CLI
 waits depends on its version: 2.1.292 waits up to `MCP_TIMEOUT` (30 seconds by default), while 2.1.108 waits
 about 5 seconds and has no setting to wait longer. A required server that takes longer to connect than the
-session's CLI version waits fails the activation as described below, which real runs confirmed on both versions. When a session has required grants, the CLI therefore runs under
-`require_mcp_servers.sh`, which reads the `init` event as it is written and stops the CLI when a required server's
+session's CLI version waits fails the activation as described below, which real runs confirmed on both versions.
+When a session has required grants, the CLI therefore runs under `require_mcp_servers.sh`, which reads the `init` event as it is written and stops the CLI when a required server's
 status is not `connected`, so the run ends at its first model request. After the run, the agent server checks the `init` event
 itself: a required grant that it does not list as `connected`, or a run without an `init` event, fails the
 activation with HTTP 502 and an `agent_startup_failed` gap that names the servers and their status, so the turn is
