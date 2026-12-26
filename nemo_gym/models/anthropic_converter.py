@@ -547,11 +547,29 @@ class AnthropicConverter:
                 parts.append({"type": "input_text", "text": block.get("text", "")})
             elif block.get("type") == "image":
                 parts.append(self._anthropic_image_to_input_part(block))
+            elif block.get("type") == "document":
+                parts.append(self._anthropic_document_to_input_part(block))
             else:
                 raise NotImplementedError(
                     f"Unsupported Anthropic tool_result content block for ingress: {block.get('type')}"
                 )
         return parts
+
+    def _anthropic_document_to_input_part(self, block: Dict[str, Any]) -> Dict[str, Any]:
+        """A document a tool returned, such as the PDF a harness's file-reading tool read.
+
+        A plain-text document becomes a text part and a base64 one a file part, which keeps the file's bytes for a
+        backend that takes files.
+        """
+        source = block.get("source") or {}
+        if source.get("type") == "text":
+            return {"type": "input_text", "text": source.get("data", "")}
+        if source.get("type") != "base64":
+            raise NotImplementedError("Anthropic ingress supports base64 and text document sources only.")
+        part = {"type": "input_file", "file_data": f"data:{source['media_type']};base64,{source['data']}"}
+        if block.get("title"):
+            part["filename"] = block["title"]
+        return part
 
     def _anthropic_tools_to_responses(self, tools: Any) -> List[Dict[str, Any]]:
         if not tools:

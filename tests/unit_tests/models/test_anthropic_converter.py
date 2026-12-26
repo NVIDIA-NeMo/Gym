@@ -447,6 +447,50 @@ class TestAnthropicRequestToResponses:
                 {"source": {"type": "base64", "media_type": "image/tiff", "data": "x"}}
             )
 
+    def test_tool_result_document_becomes_a_file_part_and_a_text_document_a_text_part(self) -> None:
+        params = _converter().anthropic_request_to_responses(
+            {
+                "max_tokens": 10,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "toolu_1",
+                                "content": [
+                                    {"type": "text", "text": "PDF file read: /app/score.pdf"},
+                                    {
+                                        "type": "document",
+                                        "title": "score",
+                                        "source": {
+                                            "type": "base64",
+                                            "media_type": "application/pdf",
+                                            "data": "JVBERi0=",
+                                        },
+                                    },
+                                    {
+                                        "type": "document",
+                                        "source": {"type": "text", "media_type": "text/plain", "data": "notes"},
+                                    },
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+        (output,) = [item for item in params.input if item.type == "function_call_output"]
+        assert output.output == [
+            {"type": "input_text", "text": "PDF file read: /app/score.pdf"},
+            {"type": "input_file", "file_data": "data:application/pdf;base64,JVBERi0=", "filename": "score"},
+            {"type": "input_text", "text": "notes"},
+        ]
+
+    def test_tool_result_document_from_a_url_is_refused(self) -> None:
+        with pytest.raises(NotImplementedError, match="base64 and text document sources only"):
+            _converter()._anthropic_document_to_input_part({"source": {"type": "url", "url": "https://x/y.pdf"}})
+
     def test_tool_result_image_content_is_preserved(self) -> None:
         params = _converter().anthropic_request_to_responses(
             {
