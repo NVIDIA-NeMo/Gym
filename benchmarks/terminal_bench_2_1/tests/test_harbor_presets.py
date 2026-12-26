@@ -27,6 +27,7 @@ ROOT = BENCHMARK_DIR.parents[1]
     [
         ("terminus_2", "terminus_2_agent"),
         ("opencode", "opencode_agent"),
+        ("codex", "codex_agent"),
         ("nooa", "nooa_agent"),
         ("atom", "nooa_agent"),
     ],
@@ -43,6 +44,7 @@ def test_preset_runs_the_entry_with_its_harness(preset: str, harness: str) -> No
         ("terminus_2", "terminus_2_agent"),
         ("opencode", "opencode_agent"),
         ("openclaw", "openclaw_agent"),
+        ("codex", "codex_agent"),
         ("nooa", "nooa_agent"),
         ("atom", "nooa_agent"),
     ],
@@ -89,13 +91,28 @@ def _merged_num_repeats(tmp_path: Path, preset: str, agent_type: str | None, ove
     return OmegaConf.merge(*configs, OmegaConf.from_dotlist(dotlist)).num_repeats
 
 
-@pytest.mark.parametrize("preset", ["terminus_2", "opencode"])
+@pytest.mark.parametrize("preset", ["terminus_2", "opencode", "codex"])
 @pytest.mark.parametrize("agent_type", [None, "pi_agent"])
 def test_preset_keeps_eight_repeats_over_the_entrys_default(tmp_path: Path, preset: str, agent_type) -> None:
     """The run config's `num_repeats` is the entry's default (1); the preset's 8 follows it, for its own harness and
     a swapped-in one, and the command line still wins."""
     assert _merged_num_repeats(tmp_path / "default", preset, agent_type, []) == 8
     assert _merged_num_repeats(tmp_path / "override", preset, agent_type, ["+num_repeats=1"]) == 1
+
+
+def test_codex_preset_raises_the_run_limit_and_grades_a_failed_run() -> None:
+    """The Harbor environment server gives a harness the task's agent budget capped by the harness's own `timeout`.
+    codex_agent ships 600 seconds, which would cut every longer task; the preset raises the cap to the 10,800 seconds
+    of the Terminus 2 and OpenCode presets. It also grades a run whose Codex process exits with an error, as Harbor
+    grades after any agent exit, and gives Codex the task image's environment."""
+    _, configs = GlobalConfigDictParser().load_extra_config_paths([str(BENCHMARK_DIR / "codex.yaml")])
+    agent = OmegaConf.merge(*configs)["codex_agent"]["responses_api_agents"]["codex_agent"]
+    assert agent["timeout"] == 10800
+    assert agent["verify_after_agent_error"] is True
+    assert agent["inherit_sandbox_environment"] is True
+    # Codex calls the model under evaluation through the policy model server, never an endpoint of its own.
+    assert OmegaConf.to_container(agent["model_server"]) == {"type": "responses_api_models", "name": "policy_model"}
+    assert agent["openai_base_url"] is None
 
 
 @pytest.mark.parametrize(

@@ -530,6 +530,22 @@ def test_model_catalog_and_agents_table_reach_sandbox_config_only_when_set(setup
     assert {key: config[key] for key in ("model_catalog_json", "agents") if key in config} == expected
 
 
+def test_model_catalog_content_is_written_into_the_sandbox_codex_home(setup) -> None:
+    # A task sandbox holds no catalog file, so the adapter writes the catalog next to config.toml and names it there.
+    agent, sandbox = setup
+    catalog = {"models": [{"slug": "served-model", "max_context_window": 1048576}]}
+    agent.config = CodexAgentConfig(**(agent.config.model_dump() | {"model_catalog": catalog}))
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        result = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "Fix multiply"})
+        assert result.status_code == 200, result.text
+        config = tomllib.loads(sandbox.files[f"{sandbox.directory}/home/.codex/config.toml"])
+        written = json.loads(sandbox.files[f"{sandbox.directory}/home/.codex/model_catalog.json"])
+        assert client.post("/v1/agent_sessions/close", json=close_body(session_id)).status_code == 200
+    assert config["model_catalog_json"] == f"{sandbox.directory}/home/.codex/model_catalog.json"
+    assert written == catalog
+
+
 def test_direct_run_without_resources_rejected_before_execution(setup):
     agent, sandbox = setup
     with TestClient(agent.setup_webserver()) as client:

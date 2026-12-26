@@ -40,6 +40,24 @@ install_packages() {
   fi
 }
 
+# BusyBox wget is not used: its built-in TLS does not verify the server's certificate.
+has_gnu_wget() {
+  case "$(wget --version 2>/dev/null || true)" in
+    *'GNU Wget'*) return 0 ;;
+  esac
+  return 1
+}
+
+# Fetch a URL into a file. An image with GNU wget and no curl uses wget, so it needs no package; curl is installed
+# only when that wget cannot fetch the URL.
+download() {
+  if ! command -v curl >/dev/null 2>&1; then
+    if has_gnu_wget && wget -nv -t 3 -O "$2" "$1"; then return 0; fi
+    install_packages curl ca-certificates
+  fi
+  curl -fsSL --retry 3 "$1" -o "$2"
+}
+
 # Serialize cache population for sessions borrowing the same sandbox/runtime.
 if ! command -v flock >/dev/null 2>&1; then
   install_packages util-linux
@@ -57,17 +75,18 @@ export HOME="$runtime/home" XDG_CACHE_HOME="$runtime/cache" npm_config_cache="$r
 if [ ! -f "$runtime/ready" ]; then
   # gzip and sha256sum -c also work with Alpine's BusyBox.
   missing=0
-  for command in curl tar gzip sha256sum awk; do
+  for command in tar gzip sha256sum awk; do
     if ! command -v "$command" >/dev/null 2>&1; then missing=1; fi
   done
+  if ! command -v curl >/dev/null 2>&1 && ! has_gnu_wget; then missing=1; fi
   if [ ! -s /etc/ssl/certs/ca-certificates.crt ] && [ ! -s /etc/pki/tls/certs/ca-bundle.crt ]; then missing=1; fi
   if [ "$missing" = 1 ]; then
     install_packages curl ca-certificates tar gzip coreutils gawk
   fi
   cd "$runtime"
   archive="node-v${node_version}-${platform}.tar.gz"
-  curl -fsSL --retry 3 "${node_dist}/${archive}" -o "$archive"
-  curl -fsSL --retry 3 "${node_dist}/SHASUMS256.txt" -o SHASUMS256.txt
+  download "${node_dist}/${archive}" "$archive"
+  download "${node_dist}/SHASUMS256.txt" SHASUMS256.txt
   awk -v archive="$archive" '$2 == archive' SHASUMS256.txt | sha256sum -c -
   mkdir -p node
   # A root in a user namespace (rootless Podman) cannot take the archive's owner, uid 1000.
@@ -84,9 +103,8 @@ if [ ! -f "$runtime/ready" ]; then
       # Old Alpine's C++ runtime lacks symbols required by Node 22. Only the private
       # Node binary sees this pinned library; task libraries and LD_LIBRARY_PATH stay intact.
       command -v patchelf >/dev/null 2>&1 || install_packages patchelf
-      curl -fsSL --retry 3 \
-        'https://dl-cdn.alpinelinux.org/alpine/v3.19/main/x86_64/libstdc++-13.2.1_git20231014-r0.apk' \
-        -o libstdc++.apk
+      download 'https://dl-cdn.alpinelinux.org/alpine/v3.19/main/x86_64/libstdc++-13.2.1_git20231014-r0.apk' \
+        libstdc++.apk
       echo '3cf66a7164240ef590106496d3c75f486bac46cba9cf2198c0c3b318c53ad027  libstdc++.apk' | sha256sum -c -
       mkdir -p libstdcpp
       tar -xzf libstdc++.apk -C libstdcpp usr/lib
