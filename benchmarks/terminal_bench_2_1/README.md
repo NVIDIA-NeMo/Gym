@@ -28,10 +28,15 @@ would refuse those two tasks. `terminal_bench_2_1/claude_code` points Claude Cod
 model server, lifts the agent's shipped 300 seconds and 30 turns so that the task's budget ends a run, and passes the
 instruction on stdin, as Harbor's own claude-code agent does. It runs Claude Code with its own system prompt and
 tools instead of the agent's default bare mode, which leaves the model three tools. Claude Code assumes a context
-window of 200,000 tokens for a model name it does not know and compacts the session below that; for a model that
-serves a larger window, add
-`"++claude_code_agent.responses_api_agents.claude_code_agent.model='\${policy_model_name}[1m]'"` to the command:
-with the `[1m]` suffix Claude Code assumes 1,000,000 tokens, and the model server sends the engine its own model name.
+window of 200,000 tokens for a model name it does not know and compacts the session below that. For a model that
+serves another window, take the served window less one call's output tokens. If that difference is 1,000,000 or
+more, add `"++claude_code_agent.responses_api_agents.claude_code_agent.model='\${policy_model_name}[1m]'"` to the
+command: with the `[1m]` suffix Claude Code assumes 1,000,000 tokens, and the model server replaces the model name
+in every request with its configured one, so the suffix never reaches the served model. Otherwise set
+`claude_code_agent.responses_api_agents.claude_code_agent.extra_env.CLAUDE_CODE_AUTO_COMPACT_WINDOW` to that
+difference, for example `'131072'` for a model that serves 163,840 tokens and answers with at most 32,768. When the
+difference is above 200,000, add the `[1m]` suffix as well: the setting can only lower the window Claude Code
+assumes, and without the suffix that is 200,000.
 
 ```bash
 gym dataset pull terminal_bench_2_1

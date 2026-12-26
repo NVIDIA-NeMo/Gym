@@ -62,7 +62,8 @@ def test_preset_reports_a_sandbox_oom_kill_for_the_environment_to_score(preset: 
 def test_claude_code_preset_runs_the_policy_model_for_the_tasks_own_budget() -> None:
     """Claude Code must call the model under evaluation through the policy model server, not the agent's default
     Anthropic model, and a sandbox session refuses a version that is not exact. The agent's shipped 300 seconds and
-    30 turns would end a run before its task's budget (the longest allows 12,000 seconds), so the preset lifts both.
+    30 turns would end a run before its task's budget, so the preset lifts both; the one task that allows 12,000
+    seconds is cut at 10,800, as under Terminus 2 and OpenCode.
     The agent's default bare mode leaves the model three tools; the preset runs Claude Code with its own tools, each
     sent with its schema, and without the one tool that only the Anthropic API can run."""
     _, configs = GlobalConfigDictParser().load_extra_config_paths([str(BENCHMARK_DIR / "claude_code.yaml")])

@@ -18,14 +18,14 @@ claude_code_agent:
         name: policy_model
       model: ${policy_model_name}
       # The task's agent budget ends a run, as under the other presets: the shipped 300 seconds and 30 turns would
-      # end it first. 10,800 seconds is the ceiling the other harnesses run under on this benchmark.
+      # end it first. 10,800 seconds is the ceiling Terminus 2 and OpenCode run under on this benchmark.
       timeout: 10800
       max_turns: null
       # Pass the instruction on stdin, as Harbor's own claude-code agent does. As a command-line argument it is
       # matched by a `pkill -f <word from the task>` that the model runs, which then ends Claude Code itself.
       instruction_on_stdin: true
       # Run Claude Code as its users run it. The agent's default passes --bare, which leaves the model three tools
-      # (Bash, Edit and Read) and a system prompt of one sentence.
+      # (Bash, Edit and Read) and a system prompt of about 360 characters.
       bare: false
       extra_env:
         # Send every tool with its schema. Otherwise Claude Code sends most tools by name only and loads a schema
