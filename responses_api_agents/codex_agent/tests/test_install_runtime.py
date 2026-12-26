@@ -144,7 +144,6 @@ def test_curl_is_installed_when_wget_is_not_gnu_wget(sandbox: tuple[Path, dict[s
     assert "https://nodejs.org/dist/v22.19.0/node-v22.19.0-linux-" in (root / "download.log").read_text()
 
 
-@pytest.mark.parametrize("missing", ["root", "apt-get"])
 def add_python(root: Path, exit_code: int) -> None:
     """Add a python3 that logs the URL and the file of every download it is asked for and exits with exit_code."""
     python = root / "bin/python3"
@@ -180,6 +179,7 @@ def test_curl_is_installed_when_python_cannot_fetch(sandbox: tuple[Path, dict[st
     assert "https://nodejs.org/dist/v22.19.0/node-v22.19.0-linux-" in (root / "download.log").read_text()
 
 
+@pytest.mark.parametrize("missing", ["root", "apt-get"])
 def test_missing_curl_without_bootstrap_support_explains_remedy(
     sandbox: tuple[Path, dict[str, str]], missing: str
 ) -> None:
