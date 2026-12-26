@@ -199,6 +199,44 @@ async def test_a_none_row_lets_health_compare_conversations_through_the_capture(
     assert "rollout_ended_on_failed_model_call" in without.unobserved
 
 
+async def test_a_row_merged_without_payloads_leaves_the_comparison_unobserved(tmp_path: Path) -> None:
+    """An overflow after the model answered in the same conversation is the model's own end. A row merged without
+    payloads keeps neither request nor ``payload_ref``, so health cannot compare the two conversations: the check is
+    unobserved, never a finding."""
+    from nemo_gym.rollouts.rollout_health import run_health_checks
+
+    captures = tmp_path / "model-calls"
+    store = CaptureStore(captures, capture_format="delta")
+    history = [{"role": "user", "content": "Solve the task."}]
+    store.record("0-0", _exchange("c0", history, "step 0"))
+    overflow = _exchange("c1", history + [{"type": "function_call_output", "call_id": "t0", "output": "o"}], "")
+    overflow.update(
+        status_code=400,
+        upstream_status_code=400,
+        upstream_attempted=True,
+        error_category="context_length_exceeded",
+        response_source="upstream",
+        response={"error": {"code": "context_length_exceeded"}},
+    )
+    store.record("0-0", overflow)
+    record = _record(2)
+    await enrich_run_result(
+        _row(), record, capture_dirs=[captures], observability_enabled=True, include_payloads=False
+    )
+    assert all(
+        call.get("request") is None and call.get("payload_ref") is None
+        for call in record["ng_trajectory"]["model_calls"]
+    )
+    rollout_path = tmp_path / "rollouts.jsonl"
+    rollout_path.write_bytes(orjson.dumps(record, option=orjson.OPT_APPEND_NEWLINE))
+
+    [digest] = run_health_checks(rollout_path, workers=1, model_call_capture_dirs=[captures]).rollouts
+
+    assert "rollout_ended_on_failed_model_call" not in {finding.check for finding in digest.findings}
+    assert "rollout_ended_on_failed_model_call" in digest.unobserved
+    assert digest.ended_on_error is False
+
+
 @pytest.mark.parametrize("schema_version", ["1.0", "2.0"])
 async def test_referenced_rows_resolve_to_the_inline_rows(tmp_path: Path, schema_version: str) -> None:
     """A row that references its requests carries everything else, and the helper restores the rest exactly."""
