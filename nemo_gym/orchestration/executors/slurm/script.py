@@ -515,7 +515,12 @@ NODE_LIST_PRELUDE = 'gym_nodes=($(scontrol show hostnames "$SLURM_JOB_NODELIST")
 
 
 def _pool_head(offset: int) -> str:
-    """Shell expansion for the first hostname of the pool starting at `offset`."""
+    """Shell expansion for the first hostname of the pool starting at `offset`.
+
+    Valid only in the batch script itself: `gym_nodes` is a Bash array, and arrays
+    are not exported, so a shell a step starts expands it to nothing. Use
+    `_pool_head_in_step` for text that a step's own shell expands.
+    """
     return f"${{gym_nodes[{offset}]}}"
 
 
@@ -605,6 +610,15 @@ _NODE_ARRAY = NODE_LIST_PRELUDE
 def pool_nodes_var(pool: str) -> str:
     """The env var build_sbatch_script exports with a node pool's comma-separated hosts."""
     return f"GYM_POOL_{bash_var(pool)}_NODES"
+
+
+def _pool_head_in_step(pool: str) -> str:
+    """Shell expansion for a node pool's first hostname, read from the pool's exported env var.
+
+    For commands that a step's own shell expands, such as the `bash -lc '...'` block
+    of a multi-node data-parallel vLLM service, where `gym_nodes` does not exist.
+    """
+    return f'"${{{pool_nodes_var(pool)}%%,*}}"'
 
 
 def _places_services(config: SubmitConfig, is_multi_node: bool) -> bool:
@@ -771,7 +785,7 @@ def _build_service_command(
         # of a prefill/decode pair try to coordinate through the same rank 0.
         head = None
         if service.node_pool is not None and offsets is not None:
-            head = _pool_head(offsets[service.node_pool][0])
+            head = _pool_head_in_step(service.node_pool)
         return _build_vllm_ray_command(service, total_nodes, head)
     return _BUILDERS[type(service)](service)
 
