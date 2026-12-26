@@ -35,7 +35,7 @@ def test_dfw_rl_build_uses_cuda13_and_refit_runtime_pins(monkeypatch: pytest.Mon
     config = GlobalConfigDictParser().parse(GlobalConfigDictParserConfig(skip_load_from_dotenv=True))
     resolved = BuildContainerConfig.model_validate(config)
     assert resolved.vllm.torch_backend == "cu130"
-    assert {"torch==2.13.0", "nvidia-nccl-cu13==2.32.6", "nccl4py==0.5.0"} <= set(resolved.vllm.dependency_overrides)
+    assert {"torch==2.13.0", "nvidia-nccl-cu13==2.30.7", "nccl4py==0.5.0"} <= set(resolved.vllm.dependency_overrides)
     assert resolved.vllm.branch == "bxyu/v0.32.0-nt4-h100"
     assert resolved.flashinfer.branch == "bxyu/v0.7.0.post1-nt4-h100"
     assert not resolved.skip_container_copy
