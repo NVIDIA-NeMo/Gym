@@ -1016,6 +1016,7 @@ async def test_a_stdio_grant_is_a_command_server_gym_mcp_starts(setup):
             "args": ["/opt/magic/server.py"],
             "env": {"A": "1"},
             "timeout": 300000,
+            "discovery_timeout": 30000,
             "required": True,
             "terminal_tools": [],
         }
