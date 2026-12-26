@@ -365,6 +365,16 @@ name, or when its value holds a NUL character: see
 [Check the environment variables of a borrowed sandbox](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#check-the-environment-variables-of-a-borrowed-sandbox).
 Client settings belong in `extra_env`.
 
+A Harbor task that declares `skills_dir` is taken, and the seed response declares `supports_task_skills`. At seed, for
+a borrowed task sandbox, the adapter reads `skills_dir` from `/tmp/.nemo-gym/task.json` inside the sandbox and copies
+that folder to the session's `CLAUDE_CONFIG_DIR/skills`, so Claude Code finds the skills through its own skill
+mechanism; the activation then runs without `--bare`, as it does for `skills.path`. A task that declares no
+`skills_dir` keeps `--bare`, so a with-skill run and a no-skill run of one benchmark differ in more than the skills
+unless you set `bare: false` for both. The server makes a relative `skills_dir` absolute; a `skills_dir` only a shell
+resolves (starting with `~` or containing `$`) or one that is not a folder in the sandbox fails the seed with a
+terminal message. The seed stages no MCP servers: a task that also declares MCP servers is refused for them, since
+this adapter rejects required grants.
+
 Sandbox requests accept one user text prompt (a string or a single user message),
 optionally preceded by one system message. Assistant/developer messages, multiple
 user turns, and request `instructions` are rejected with HTTP 422 so history or
