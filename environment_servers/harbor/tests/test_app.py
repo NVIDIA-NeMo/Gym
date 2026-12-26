@@ -1520,13 +1520,16 @@ class TestAgentStage:
 
     @pytest.mark.parametrize(
         ("declaration", "unreached"),
-        [("mcp_servers", "MCP server 'playwright'"), ("stdio_mcp_server", "MCP server 'hello-tools'")],
+        [
+            ("mcp_server_name_with_a_space", "MCP server 'user server'"),
+            ("mcp_server_url_without_a_scheme", "MCP server 'tools'"),
+        ],
     )
     async def test_a_task_with_skills_and_mcp_servers_is_judged_per_part(
         self, tmp_path, monkeypatch, declaration, unreached
     ):
-        """A harness that stages skills reaches the skills, and the grant reaches the streamable-http server, but an
-        SSE or stdio server reaches only a harness that reads task.json: the refusal names that server alone."""
+        """A harness that stages skills reaches the skills, and the grant reaches the streamable-http server, but a
+        server the grant schema rejects reaches only a harness that reads task.json: the refusal names it alone."""
         toml = (
             TASK_TOML
             + TASK_TOOL_CONTEXT_DECLARATIONS["skills_dir"]

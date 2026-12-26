@@ -250,6 +250,8 @@ def activation_state(tool_accesses, *, timed_out=False, return_code=0):
             workdir="/app",
             artifacts=None,
             cleanup={"timed_out": timed_out, "return_code": return_code, "cleanup_confirmed": True},
+            cleanup_receipt_missing=False,
+            launch_return_code=0,
             # No rollout stop ended the activation: a timeout here is the agent's own deadline.
             expired=False,
         ),
