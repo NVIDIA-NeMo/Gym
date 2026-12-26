@@ -151,8 +151,8 @@ context-management controls, not generation budgets.
 
 A served model with a larger window therefore needs a catalog entry. For example, with
 `model_context_window: 1048576` and no entry, Codex 0.144.4 runs with a 272,000-token window and
-compacts the session at 244,800 tokens or earlier. Add `configs/unlisted_model_catalog.yaml` after
-`configs/codex_agent.yaml`: it sets `model_catalog` to one entry for `${policy_model_name}` that
+compacts the session at 244,800 tokens or earlier. Add `configs/unlisted_model_catalog.yaml` to the run's
+`config_paths`: it sets `model_catalog` to one entry for `${policy_model_name}` that
 repeats Codex's unknown-model metadata without the limit, so the same tools and instructions run
 with the window that `model_context_window` states.
 

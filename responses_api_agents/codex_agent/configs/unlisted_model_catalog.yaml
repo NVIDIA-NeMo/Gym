@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # A model catalog with one entry, for a served model that Codex's bundled catalog does not list and whose
-# context window is above 272,000 tokens. Add this file after codex_agent.yaml and set model_context_window.
+# context window is above 272,000 tokens. Add this file to the run's config_paths and set model_context_window.
 #
 # Codex 0.144.4 gives a model without a catalog entry its fallback metadata, which holds
 # `max_context_window: 272000`, and it lowers `model_context_window` to that value. So a window of 1,048,576 tokens
