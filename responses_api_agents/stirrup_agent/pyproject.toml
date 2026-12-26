@@ -9,6 +9,8 @@ dependencies = [
     "nemo-gym[dev,sandbox]",
     "stirrup>=0.1.12,<0.2",
     "httpx>=0.27",
+    "mcp==2.3.0",
+    "httpx-aiohttp[httpx2]==0.2.0",
     "Pillow==12.3.0",
 ]
 

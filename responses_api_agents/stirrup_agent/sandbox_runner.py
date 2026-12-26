@@ -3,9 +3,9 @@
 """Run one Stirrup conversation inside the task sandbox.
 
 The agent server stages this file and the Stirrup modules it imports in the sandbox and launches it with the
-sandbox's Stirrup runtime. Shell commands run locally in the working directory; task tools are the resources
-server's routes, called over HTTP with the episode's cookies, except the web search and page fetch tools when
-``web_tools`` is set: the runner answers those itself over an API with Exa's request shapes.
+sandbox's Stirrup runtime. Shell commands run locally in the working directory. Task tools use the episode's
+direct HTTP or streamable HTTP MCP connections. When ``web_tools`` is set, the runner answers web search
+and page fetch over an API with Exa's request shapes.
 """
 
 from __future__ import annotations
@@ -23,10 +23,11 @@ import sys
 import tempfile
 import time
 import traceback
+from collections.abc import Awaitable, Callable, Sequence
 from enum import StrEnum
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, ClassVar
+from typing import TYPE_CHECKING, Any
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -36,9 +37,10 @@ import httpx  # noqa: E402
 from openai import APIStatusError  # noqa: E402
 from openai.types.responses import FunctionToolParam  # noqa: E402
 from PIL import Image  # noqa: E402
-from pydantic import BaseModel, ConfigDict, ValidationError, create_model  # noqa: E402
+from pydantic import BaseModel, ValidationError  # noqa: E402
 from stirrup.core.exceptions import ContextOverflowError  # noqa: E402
 from stirrup.core.models import (  # noqa: E402
+    AssistantMessage,
     ImageContentBlock,
     Tool,
     ToolMessage,
@@ -59,6 +61,7 @@ from responses_api_agents.stirrup_agent.web_tools import (  # noqa: E402
 if TYPE_CHECKING:
     from responses_api_agents.stirrup_agent.nemo_agent import NeMoAgent
     from responses_api_agents.stirrup_agent.nemo_client import DynamicMaxTokensChatCompletionsClient
+    from responses_api_agents.stirrup_agent.stirrup_utils import RemoteParams
 
 
 # Web fetches can take minutes; the runner's own deadline still bounds a hung call.
@@ -116,6 +119,7 @@ class LocalShell(CodeExecToolProvider):
         # The Apptainer backend's end marker left every output ending in a newline.
         if not stdout.endswith("\n"):
             stdout += "\n"
+        assert process.returncode is not None  # Both paths awaited the process.
         self.last_exit_code = process.returncode
         self.last_timed_out = process.returncode in (124, 137, -signal.SIGKILL)
         if self.last_timed_out:
@@ -157,24 +161,15 @@ class InvalidArguments(Exception):
         self.detail = detail
 
 
-class _RemoteParams(BaseModel):
-    model_config = ConfigDict(extra="allow")
-    schema_: ClassVar[dict[str, Any]]
-
-    @classmethod
-    def model_json_schema(cls, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        return cls.schema_
-
-
-def _row_parameters(spec: FunctionToolParam) -> type[_RemoteParams]:
+def _row_parameters(spec: FunctionToolParam) -> type[RemoteParams]:
     """A parameter model with the schema the row declares, which accepts any JSON object.
 
     It takes the schema's title, which Pydantic names in the error for a non-object argument.
     """
+    from responses_api_agents.stirrup_agent.stirrup_utils import remote_parameters
+
     schema = spec.get("parameters") or {"type": "object", "properties": {}}
-    params = create_model(schema.get("title", "Params"), __base__=_RemoteParams)
-    params.schema_ = schema
-    return params
+    return remote_parameters(schema)
 
 
 def remote_tool(spec: FunctionToolParam, client: httpx.AsyncClient) -> Tool:
@@ -185,7 +180,7 @@ def remote_tool(spec: FunctionToolParam, client: httpx.AsyncClient) -> Tool:
     params = _row_parameters(spec)
     name = spec["name"]
 
-    async def executor(arguments: _RemoteParams) -> ToolResult:
+    async def executor(arguments: RemoteParams) -> ToolResult:
         response = await client.post(f"/{name}", json=arguments.model_dump())
         # A 422 (FastAPI's validation error) and a 400 (a call the route refused, e.g. finish without the files)
         # are mistakes the model can fix, so it sees them and the episode goes on.
@@ -216,7 +211,7 @@ def local_tool(
     route's 422 does.
     """
 
-    async def executor(raw: _RemoteParams) -> ToolResult:
+    async def executor(raw: RemoteParams) -> ToolResult:
         try:
             parsed = arguments.model_validate(raw.model_dump())
         except ValidationError as error:
@@ -244,10 +239,13 @@ def task_tool(
     async def reply(text: Awaitable[str]) -> ToolResult:
         return ToolResult(content=await text, metadata=ToolUseCountMetadata())
 
-    if web is not None and name == web_settings.search_tool:
+    if web is None:
+        return remote_tool(spec, client)
+    assert web_settings is not None
+    if name == web_settings.search_tool:
         spec = {**spec, "description": web_settings.search_description}
         return local_tool(spec, SearchArguments, lambda call: reply(web.search(call.query)))
-    if web is not None and name == web_settings.fetch_tool:
+    if name == web_settings.fetch_tool:
         spec = {**spec, "description": web_settings.fetch_description}
         return local_tool(spec, FetchArguments, lambda call: reply(web.fetch(call.url)))
     return remote_tool(spec, client)
@@ -476,7 +474,7 @@ def _report_invalid_arguments() -> None:
                 tool_end_time=time.perf_counter(),
             )
 
-    stirrup_agent.Agent.run_tool = run_tool_reporting_invalid_arguments
+    stirrup_agent.Agent.run_tool = run_tool_reporting_invalid_arguments  # type: ignore[method-assign]
 
 
 # The episode's one agent invocation. Gym's agents name their top-level invocation "root"; the model-call capture
@@ -503,6 +501,7 @@ class Observer:
 
     def __init__(self) -> None:
         self.compactions: list[dict[str, Any]] = []
+        self.skipped_mcp_servers: list[str] = []
         self.response_ids: list[str] = []
         self.usages: list[dict[str, Any]] = []
         self.shell: LocalShell | None = None
@@ -531,21 +530,21 @@ class Observer:
                 self.usages.append(response.usage.model_dump())
             return response
 
-        completions.create = observed_create
+        completions.create = observed_create  # type: ignore[method-assign]
 
     def watch_compaction(self, agent: NeMoAgent) -> None:
         summarize = agent.summarize_messages
         report_summary = agent._logger.context_summarization_complete
-        summary = None
+        summary_text = None
 
-        def completed(content: str, bridge: str) -> None:
-            nonlocal summary
-            summary = content
-            report_summary(content, bridge)
+        def completed(summary: str, bridge: str) -> None:
+            nonlocal summary_text
+            summary_text = summary
+            report_summary(summary, bridge)
 
         async def observed_summarize(*args: Any, **kwargs: Any) -> Any:
-            nonlocal summary
-            summary = None
+            nonlocal summary_text
+            summary_text = None
             first = len(self.response_ids)
             outcome = "failed"
             try:
@@ -559,19 +558,20 @@ class Observer:
                         "trigger": "automatic",
                         "outcome": outcome,
                         "observed_at": time.time(),
-                        "summary": summary,
+                        "summary": summary_text,
                         "model_calls": [{"response_id": value} for value in self.response_ids[first:]],
                     }
                 )
 
-        agent._logger.context_summarization_complete = completed
-        agent.summarize_messages = observed_summarize
+        agent._logger.context_summarization_complete = completed  # type: ignore[method-assign]
+        agent.summarize_messages = observed_summarize  # type: ignore[method-assign]
 
     def watch_tool_calls(self, agent_class: type[NeMoAgent]) -> None:
         run_tool = agent_class.run_tool
 
         async def observed_run_tool(agent: Any, tool_call: Any, run_metadata: Any) -> Any:
             shell = self.shell
+            assert shell is not None
             shell.last_exit_code, shell.last_timed_out = None, False
             message = await run_tool(agent, tool_call, run_metadata)
             if message.success and tool_call.name in self.finish_names:
@@ -583,6 +583,7 @@ class Observer:
             else:
                 status = ToolStatus.COMPLETED
             started, completed = message.tool_start_time, message.tool_end_time
+            assert started is not None and completed is not None
             self._tools[id(message)] = {
                 "kind": "tool_call",
                 "invocation_id": INVOCATION_ID,
@@ -597,7 +598,7 @@ class Observer:
             self._observed.append(message)
             return message
 
-        agent_class.run_tool = observed_run_tool
+        agent_class.run_tool = observed_run_tool  # type: ignore[method-assign,assignment]
 
     def tool_calls(self, history: list[list[Any]] | None, output_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """The tool observations, under the call IDs the conversation uses for them."""
@@ -623,7 +624,7 @@ class Observer:
         self,
         status: InvocationStatus,
         history: list[list[Any]] | None = None,
-        output_items: list[dict[str, Any]] = (),
+        output_items: Sequence[dict[str, Any]] = (),
     ) -> dict:
         return {
             "observations": {
@@ -632,12 +633,19 @@ class Observer:
                 "model_response_ids": self.response_ids,
                 "tool_calls": self.tool_calls(history, list(output_items)),
                 "compactions": self.compactions,
+                **({"skipped_mcp_servers": self.skipped_mcp_servers} if self.skipped_mcp_servers else {}),
             },
             "usages": self.usages,
         }
 
 
-async def run(payload: dict[str, Any], scratch: Path, observer: Observer) -> dict[str, Any]:
+async def run(
+    payload: dict[str, Any],
+    scratch: Path,
+    observer: Observer,
+    *,
+    save_report: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
     from responses_api_agents.stirrup_agent.nemo_agent import CompactionSummaryError, NeMoAgent
     from responses_api_agents.stirrup_agent.nemo_client import DynamicMaxTokensChatCompletionsClient
     from responses_api_agents.stirrup_agent.stirrup_utils import (
@@ -660,6 +668,7 @@ async def run(payload: dict[str, Any], scratch: Path, observer: Observer) -> dic
     # A web API outside the resources server gets its own client, without the tool access's cookies and headers.
     own_web_client = web_settings is not None and not web_settings.base_url.startswith("/")
     async with (
+        contextlib.AsyncExitStack() as stack,
         httpx.AsyncClient(
             base_url=access["base_url"].rstrip("/"),
             cookies=access["cookies"],
@@ -676,7 +685,18 @@ async def run(payload: dict[str, Any], scratch: Path, observer: Observer) -> dic
         finish_names = payload["finish_tool_names"]
         observer.finish_names = set(finish_names or [])
         web = WebTools(web_settings, web_http or http, web_settings.base_url) if web_settings is not None else None
-        task_tools = [task_tool(spec, http, web=web, web_settings=web_settings) for spec in payload["tools"]]
+        task_tools = [task_tool(spec, http, web=web, web_settings=web_settings) for spec in payload["tools"] or []]
+        if grants := payload.get("mcp_accesses"):
+            from responses_api_agents.stirrup_agent.mcp_tools import connect_mcp_tools
+
+            reserved = {tool.name for tool in task_tools} | set(finish_names or ["finish"])
+            if payload["code_exec"]:
+                reserved.add("code_exec")
+            if payload.get("view_image"):
+                reserved.add("view_image")
+            discovered, skipped = await connect_mcp_tools(stack, grants, reserved=reserved, timeout=_TOOL_TIMEOUT_S)
+            observer.skipped_mcp_servers = skipped
+            task_tools.extend(discovered)
         client = DynamicMaxTokensChatCompletionsClient(api_key="gym", **payload["client"])
         shell = LocalShell(payload["workdir"], scratch, image_directories=images)
         observer.watch_model_calls(client)
@@ -718,7 +738,8 @@ async def run(payload: dict[str, Any], scratch: Path, observer: Observer) -> dic
                 # conversation, which holds the turns that answered and, while a turn's tool calls run, that turn's
                 # reply, whose calls have no answers. A stop once the task has ended lands so: the call that ended the
                 # task waits for its answer until the run is over, and that call is the run's last.
-                asyncio.current_task().uncancel()
+                if task := asyncio.current_task():
+                    task.uncancel()
                 finish_params = None
                 history = turn.history(_completed_turns(session, messages))
                 stop_reason = _stop_reason(payload)
@@ -750,8 +771,11 @@ async def run(payload: dict[str, Any], scratch: Path, observer: Observer) -> dic
             status = InvocationStatus.FAILED
         else:
             status = InvocationStatus.COMPLETED if finish_params is not None else InvocationStatus.INCOMPLETE
+        # Some verifiers read only the final assistant text. Keep the accepted tool call and its result too.
+        if payload.get("finish_reason_as_answer") and finish_params is not None:
+            history = [*history, [AssistantMessage.model_validate({"content": finish_params.reason})]]
         input_items, output_items = convert_stirrup_history_to_output_items(history)
-        return {
+        report = {
             "input_items": input_items,
             "output_items": output_items,
             "elapsed_seconds": time.time() - started,
@@ -764,6 +788,15 @@ async def run(payload: dict[str, Any], scratch: Path, observer: Observer) -> dic
             "finish_accepted": finish_params is None and observer.finish_accepted,
             **observer.report(status, history, output_items),
         }
+        # The supervisor can kill the runner during teardown. Publish the trajectory before the first disconnect.
+        if save_report is not None:
+            save_report(report)
+        try:
+            await stack.aclose()
+        except asyncio.CancelledError:
+            if task := asyncio.current_task():
+                task.uncancel()
+        return report
 
 
 def _completed_turns(session: Any, messages: list[Any]) -> list[list[Any]]:
@@ -831,23 +864,40 @@ def _stop_reason(payload: dict[str, Any]) -> str:
     return "cancelled" if marker and Path(marker).exists() else "wall_time"
 
 
-async def _run_until_terminated(payload: dict[str, Any], scratch: Path, observer: Observer) -> dict[str, Any]:
-    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
-    return await run(payload, scratch, observer)
+async def _run_until_terminated(
+    payload: dict[str, Any], scratch: Path, observer: Observer, save_report: Callable[[dict[str, Any]], None]
+) -> None:
+    task = asyncio.current_task()
+    assert task is not None
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
+    await run(payload, scratch, observer, save_report=save_report)
 
 
 def main(input_path: str, output_path: str) -> None:
     payload = json.loads(Path(input_path).read_text())
     observer = Observer()
+    output = Path(output_path)
+    saved = False
+
+    def save_report(report: dict[str, Any]) -> None:
+        nonlocal saved
+        with tempfile.TemporaryDirectory(dir=output.parent) as directory:
+            pending = Path(directory) / "report.json"
+            pending.write_text(json.dumps(report))
+            pending.replace(output)
+            saved = True
+
     try:
-        output = asyncio.run(_run_until_terminated(payload, Path(input_path).parent, observer))
+        asyncio.run(_run_until_terminated(payload, Path(input_path).parent, observer, save_report))
     except BaseException as error:
-        output = {
-            "error": repr(error),
-            "traceback": traceback.format_exc(),
-            **observer.report(InvocationStatus.FAILED),
-        }
-    Path(output_path).write_text(json.dumps(output))
+        if not saved:
+            save_report(
+                {
+                    "error": repr(error),
+                    "traceback": traceback.format_exc(),
+                    **observer.report(InvocationStatus.FAILED),
+                }
+            )
 
 
 if __name__ == "__main__":
