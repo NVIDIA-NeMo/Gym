@@ -24,6 +24,15 @@ claude_code_agent:
       # Pass the instruction on stdin, as Harbor's own claude-code agent does. As a command-line argument it is
       # matched by a `pkill -f <word from the task>` that the model runs, which then ends Claude Code itself.
       instruction_on_stdin: true
+      # Run Claude Code as its users run it. The agent's default passes --bare, which leaves the model three tools
+      # (Bash, Edit and Read) and a system prompt of one sentence.
+      bare: false
+      extra_env:
+        # Send every tool with its schema. Otherwise Claude Code sends most tools by name only and loads a schema
+        # through the Anthropic API's tool search, which a model behind Gym's model server does not get.
+        ENABLE_TOOL_SEARCH: "false"
+      # The Anthropic API runs WebSearch, not Claude Code, so through Gym's model server the tool cannot run.
+      disallowed_tools: WebSearch
       # Answer a sandbox that the provider kills at its memory limit during the agent's turn with a failed
       # response, which the Harbor environment server scores 0 (provider_oom_killed, count_as_zero) instead
       # of retrying it: the task's memory limit is part of the benchmark.

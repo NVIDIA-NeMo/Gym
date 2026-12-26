@@ -26,7 +26,12 @@ rollouts per task. `terminal_bench_2_1/openclaw` keeps OpenClaw 2026.6.11: the `
 2026.11.5 needs glibc 2.33, and the `qemu-alpine-ssh` and `qemu-startup` images ship glibc 2.31, so session setup
 would refuse those two tasks. `terminal_bench_2_1/claude_code` points Claude Code at the policy model through Gym's
 model server, lifts the agent's shipped 300 seconds and 30 turns so that the task's budget ends a run, and passes the
-instruction on stdin, as Harbor's own claude-code agent does.
+instruction on stdin, as Harbor's own claude-code agent does. It runs Claude Code with its own system prompt and
+tools instead of the agent's default bare mode, which leaves the model three tools. Claude Code assumes a context
+window of 200,000 tokens for a model name it does not know and compacts the session below that; for a model that
+serves a larger window, add
+`"++claude_code_agent.responses_api_agents.claude_code_agent.model='\${policy_model_name}[1m]'"` to the command:
+with the `[1m]` suffix Claude Code assumes 1,000,000 tokens, and the model server sends the engine its own model name.
 
 ```bash
 gym dataset pull terminal_bench_2_1
