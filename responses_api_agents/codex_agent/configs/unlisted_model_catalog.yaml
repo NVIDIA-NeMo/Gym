@@ -11,9 +11,12 @@
 # rust-v0.144.4) and leaves `max_context_window` out, so Codex takes `model_context_window` as it is set. The tools
 # and the instructions stay those of a model Codex does not know.
 #
-# `base_instructions` is codex-rs/models-manager/prompt.md of that tag (Apache-2.0, OpenAI), with the trailing
-# space of one line removed. The catalog is in the format of codex_version 0.144.4; check it against another version
-# before using it there.
+# `base_instructions` is copied from codex-rs/models-manager/prompt.md of that tag, with the trailing space of one
+# line removed, and the other fields repeat the values of model_info_from_slug in the file named above.
+# Source: https://github.com/openai/codex at commit 8c68d4c87dc54d38861f5114e920c3de2efa5876 (tag rust-v0.144.4),
+# Apache-2.0, Copyright OpenAI.
+#
+# The catalog is in the format of codex_version 0.144.4; check it against another version before using it there.
 codex_agent:
   responses_api_agents:
     codex_agent:
