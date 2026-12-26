@@ -100,6 +100,11 @@ With several agent workers, session routing sends each session's requests to the
 The installer accepts Linux x86_64/aarch64 glibc and x86_64 musl/Alpine images; the task image needs bash
 but no Python. POSIX sh installs a missing bash using apt-get or apk when running as root,
 before invoking the Bash runtime installer; otherwise the image must provide it.
+The installer downloads with curl or, in an image that has GNU wget and no curl, with wget; it installs curl with
+apt-get or apk only when the image has neither or its wget cannot fetch the files. BusyBox wget is not used, because
+its built-in TLS does not verify the server's certificate. An image that ships curl or GNU wget, tar, gzip,
+sha256sum, awk, flock and a CA bundle therefore needs no package, and gets the runtime even when its package index
+is unreachable or stale.
 The pinned Node 22.19.0 build has no arm64 musl binary.
 Older Alpine images use a checksum-verified private C++ library for Node. Runtime files live
 under `/tmp/nemo-gym-codex-node-*`, and private `CODEX_HOME` configuration lives under

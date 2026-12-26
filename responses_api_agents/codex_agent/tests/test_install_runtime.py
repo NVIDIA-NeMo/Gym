@@ -94,6 +94,56 @@ def test_existing_curl_does_not_install_packages(sandbox: tuple[Path, dict[str, 
     assert not (root / "packages.log").exists()
 
 
+def add_wget(root: Path, exit_code: int, version: str = "GNU Wget 1.21") -> None:
+    """Add a wget that answers --version, logs every download it is asked for and exits with exit_code."""
+    wget = root / "bin/wget"
+    wget.write_text(
+        "#!/bin/bash\n"
+        f'if [ "$1" = --version ]; then echo "{version}"; exit 0; fi\n'
+        'echo "$*" >> "$TEST_ROOT/wget.log"\n'
+        f"exit {exit_code}\n"
+    )
+    wget.chmod(0o755)
+
+
+def test_wget_downloads_node_in_an_image_without_curl(sandbox: tuple[Path, dict[str, str]]) -> None:
+    """An image with GNU wget and no curl installs no package: its package index may be unreachable or stale."""
+    root, env = sandbox
+    add_wget(root, 0)
+    result = run_installer(root, env | {"TEST_UID": "1000"})
+    # The stub wget writes no file, so the installer stops at the checksum, after both downloads.
+    assert result.returncode != 0
+    archive, checksums = (root / "wget.log").read_text().splitlines()
+    assert " -O node-v22.19.0-linux-" in archive and "https://nodejs.org/dist/v22.19.0/node-v22.19.0-linux-" in archive
+    assert checksums.endswith("-O SHASUMS256.txt https://nodejs.org/dist/v22.19.0/SHASUMS256.txt")
+    assert not (root / "packages.log").exists()
+    assert not (root / "download.log").exists()
+
+
+def test_curl_is_installed_when_wget_cannot_fetch(sandbox: tuple[Path, dict[str, str]]) -> None:
+    root, env = sandbox
+    add_wget(root, 4)
+    result = run_installer(root, env)
+    assert result.returncode == 19, result.stderr
+    assert len((root / "wget.log").read_text().splitlines()) == 1
+    assert (root / "packages.log").read_text().splitlines() == [
+        "update",
+        "install -y --no-install-recommends curl ca-certificates",
+    ]
+    assert "https://nodejs.org/dist/v22.19.0/node-v22.19.0-linux-" in (root / "download.log").read_text()
+
+
+def test_curl_is_installed_when_wget_is_not_gnu_wget(sandbox: tuple[Path, dict[str, str]]) -> None:
+    """BusyBox wget may fetch without verifying the server's certificate, so it is never used."""
+    root, env = sandbox
+    add_wget(root, 0, version="BusyBox v1.36.1 multi-call binary.")
+    result = run_installer(root, env)
+    assert result.returncode == 19, result.stderr
+    assert not (root / "wget.log").exists()
+    assert "curl" in (root / "packages.log").read_text()
+    assert "https://nodejs.org/dist/v22.19.0/node-v22.19.0-linux-" in (root / "download.log").read_text()
+
+
 @pytest.mark.parametrize("missing", ["root", "apt-get"])
 def test_missing_curl_without_bootstrap_support_explains_remedy(
     sandbox: tuple[Path, dict[str, str]], missing: str
