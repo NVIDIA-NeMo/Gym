@@ -171,10 +171,32 @@ def test_task_mcp_servers_and_skills_reach_openclaw(setup):  # noqa: F811
         assert closed.status_code == 200, closed.text
 
 
-def test_a_task_server_the_environment_also_grants_is_one_server(setup):  # noqa: F811
-    """A Harbor environment server writes the task's servers to the task file and grants those it can."""
+@pytest.mark.parametrize(
+    ("server", "added", "entry"),
+    [
+        (
+            {"transport": "streamable-http", "url": GRANT_URL},
+            {"headers": {"x-session": "token"}},
+            {"url": GRANT_URL, "transport": "streamable-http", "headers": {"x-session": "token"}},
+        ),
+        (
+            {"transport": "sse", "url": "http://playwright-mcp:3080/sse"},
+            {"headers": {"x-session": "token"}},
+            {"url": "http://playwright-mcp:3080/sse", "headers": {"x-session": "token"}},
+        ),
+        (
+            {"transport": "stdio", "command": "npx", "args": ["-y", "file-tools"]},
+            {"env": {"FILE_ROOT": "/app"}},
+            {"command": "npx", "args": ["-y", "file-tools"], "env": {"FILE_ROOT": "/app"}},
+        ),
+    ],
+    ids=["streamable-http", "sse", "stdio"],
+)
+def test_a_task_server_the_environment_also_grants_is_one_server(setup, server, added, entry):  # noqa: F811
+    """A Harbor environment server writes the task's servers to the task file and grants each over its own
+    transport."""
     harbor = SimpleNamespace(config=SimpleNamespace(compose_overlay=None))
-    declared = [HarborMCPServer(name="task_tools", transport="streamable-http", url=GRANT_URL)]
+    declared = [HarborMCPServer(name="task_tools", **server)]
     # The environment server's own conversion of the declaration into a grant.
     granted = HarborEnvironmentServer._task_tool_accesses(harbor, SimpleNamespace(task_id="task"), declared)
     assert [(access.name, access.required) for access in granted] == [("task_tools", True)]
@@ -184,8 +206,8 @@ def test_a_task_server_the_environment_also_grants_is_one_server(setup):  # noqa
     declare(sandbox, {"mcp_servers": [server.model_dump(mode="json") for server in declared], "skills_dir": None})
     body = seed().model_dump(mode="json")
     body["tool_accesses"] = [access.model_dump(mode="json") for access in granted]
-    # The grant carries what the declaration cannot: the headers of the session it was made for.
-    body["tool_accesses"][0]["connection"]["headers"] = {"x-session": "token"}
+    # The grant carries what the declaration cannot: the headers of the session it was made for, or an environment.
+    body["tool_accesses"][0]["connection"] |= added
     probes = install_probe_fake(sandbox, set(), "exit")
     with TestClient(agent.setup_webserver()) as client:
         created = client.post("/v1/agent_sessions", json=body)
@@ -195,13 +217,7 @@ def test_a_task_server_the_environment_also_grants_is_one_server(setup):  # noqa
         assert result.status_code == 200, result.text
         assert [probe["name"] for probe in probes] == ["task_tools"]
         config = json.loads(sandbox.files[f"{state.session.session_dir}/home/.openclaw/openclaw.json"])
-        entry = {
-            "url": GRANT_URL,
-            "transport": "streamable-http",
-            "headers": {"x-session": "token"},
-            "requestTimeoutMs": 900_000,
-        }
-        assert config["mcp"]["servers"] == {"task_tools": entry}
+        assert config["mcp"]["servers"] == {"task_tools": {**entry, "requestTimeoutMs": 900_000}}
         client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
 
 
@@ -347,6 +363,35 @@ def test_a_seed_openclaw_cannot_serve_is_refused(setup, context, grants, reason)
         created = client.post("/v1/agent_sessions", json=body)
     assert created.status_code == 422, created.text
     assert reason in created.text
+
+
+@pytest.mark.parametrize(
+    ("server", "connection"),
+    [
+        # Another command, or other arguments, is another stdio server.
+        ({"transport": "stdio", "command": "npx"}, {"transport": "stdio", "command": "uvx"}),
+        (
+            {"transport": "stdio", "command": "npx", "args": ["-y", "a"]},
+            {"transport": "stdio", "command": "npx", "args": ["-y", "b"]},
+        ),
+        # Another URL, or the same URL over the other transport.
+        ({"transport": "sse", "url": "http://a:1/sse"}, {"transport": "sse", "url": "http://b:1/sse"}),
+        ({"transport": "streamable-http", "url": "http://a:1/mcp"}, {"transport": "sse", "url": "http://a:1/mcp"}),
+        # A command under the name of a server the task reaches by URL, and a URL under a stdio server's name.
+        ({"transport": "streamable-http", "url": "http://a:1/mcp"}, {"transport": "stdio", "command": "npx"}),
+        ({"transport": "stdio", "command": "npx"}, {"transport": "sse", "url": "http://a:1/sse"}),
+    ],
+    ids=["command", "args", "url", "transport", "stdio_for_url", "url_for_stdio"],
+)
+def test_a_grant_for_another_server_than_the_task_declares_is_refused(setup, server, connection):  # noqa: F811
+    agent, sandbox = setup
+    declare(sandbox, {"mcp_servers": [{"name": "task_tools", **server}]})
+    body = seed().model_dump(mode="json")
+    body["tool_accesses"] = [{"kind": "mcp", "name": "task_tools", "required": True, "connection": connection}]
+    with TestClient(agent.setup_webserver(), raise_server_exceptions=False) as client:
+        created = client.post("/v1/agent_sessions", json=body)
+    assert created.status_code == 422, created.text
+    assert "MCP tool grants for another endpoint: task_tools" in created.text
 
 
 @pytest.mark.parametrize("failure", [{"return_code": 1}, {"error_type": "sandbox"}])
