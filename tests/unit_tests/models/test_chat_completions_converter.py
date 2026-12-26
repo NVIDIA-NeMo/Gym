@@ -723,27 +723,36 @@ def test_responses_to_chat_completion_renders_a_function_output_image_as_a_place
     assert [r.levelno for r in image_records] == [logging.DEBUG]
 
 
-def test_responses_to_chat_completion_still_rejects_other_function_output_parts_when_dropping(
-    converter: ChatCompletionsConverter,
+def test_responses_to_chat_completion_renders_a_function_output_file_as_a_placeholder(
+    converter: ChatCompletionsConverter, caplog
 ):
-    """The switch covers image parts only; every other part type still fails the conversion."""
+    """With the switch on, a file a tool returned becomes a text placeholder and the text beside it stays."""
     responses_params = NeMoGymResponseCreateParamsNonStreaming(
         input=[
             {
                 "type": "function_call_output",
                 "call_id": "call_1",
-                "output": [{"type": "input_file", "file_id": "file_123"}],
+                "output": [
+                    {"type": "input_text", "text": "PDF file read: /app/report.pdf (1.6KB)"},
+                    {"type": "input_file", "file_data": "data:application/pdf;base64,JVBERi0="},
+                ],
             }
         ]
     )
 
-    with pytest.raises(
-        NotImplementedError,
-        match=r"Chat tool messages cannot represent content part type\(s\) 'input_file'",
-    ):
-        converter.responses_to_chat_completion_create_params(
+    with caplog.at_level(logging.DEBUG, logger="nemo_gym.models.chat_completions_converter"):
+        params = converter.responses_to_chat_completion_create_params(
             responses_params, drop_unrepresentable_request_fields=True
         )
+
+    (tool_message,) = params.messages
+    assert tool_message["tool_call_id"] == "call_1"
+    assert tool_message["content"] == [
+        {"type": "text", "text": "PDF file read: /app/report.pdf (1.6KB)"},
+        {"type": "text", "text": "[file omitted from tool output]"},
+    ]
+    file_records = [r for r in caplog.records if "file output" in r.getMessage()]
+    assert [r.levelno for r in file_records] == [logging.DEBUG]
 
 
 PNG_URL = "data:image/png;base64,iVBORw0KGgo="

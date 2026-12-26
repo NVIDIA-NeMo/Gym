@@ -26,6 +26,7 @@ _CACHE_LOCKS: dict[Path, asyncio.Lock] = {}
 _HASH_LOCKS: dict[Path, asyncio.Lock] = {}
 _VERIFIED: dict[Path, tuple[tuple[int, ...], str]] = {}
 _UPLOAD_SLOTS = asyncio.Semaphore(4)
+_HASH_ATTEMPTS = 5
 
 
 def sha256_file(path: Path) -> str:
@@ -53,15 +54,19 @@ def _fingerprint(path: Path) -> tuple[int, ...]:
 async def _verified_sha256(path: Path) -> str:
     # Rehash replacements or edits, but share verification across warm concurrent seeds.
     async with _HASH_LOCKS.setdefault(path, asyncio.Lock()):
-        identity = _fingerprint(path)
-        cached = _VERIFIED.get(path)
-        if cached is not None and cached[0] == identity:
-            return cached[1]
-        digest = await asyncio.to_thread(sha256_file, path)
-        if _fingerprint(path) != identity:
-            raise ValueError(f"Claude artifact changed during checksum verification: {path}")
-        _VERIFIED[path] = (identity, digest)
-        return digest
+        # The locks above are per process. With `num_workers > 1` and an empty cache, every worker downloads the
+        # artifact and moves its own verified copy into place, so the file can be replaced while another worker
+        # hashes it. A replacement is a whole file, so hash again, a few times, until the file holds still.
+        for _ in range(_HASH_ATTEMPTS):
+            identity = _fingerprint(path)
+            cached = _VERIFIED.get(path)
+            if cached is not None and cached[0] == identity:
+                return cached[1]
+            digest = await asyncio.to_thread(sha256_file, path)
+            if _fingerprint(path) == identity:
+                _VERIFIED[path] = (identity, digest)
+                return digest
+        raise ValueError(f"Claude artifact changed during checksum verification: {path}")
 
 
 def _target(probe: str) -> str:

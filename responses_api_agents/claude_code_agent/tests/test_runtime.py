@@ -218,6 +218,41 @@ async def test_warm_seeds_share_hashes_and_detect_same_size_replacements(tmp_pat
     assert digest.call_count > initial_hashes
 
 
+def _replace_while_hashing(monkeypatch, path: Path, replacements: list[bytes]) -> None:
+    """Make each hash of ``path`` coincide with another worker moving its own copy into place, while any remain."""
+    hash_file = runtime.sha256_file
+
+    def hash_then_replace(hashed: Path) -> str:
+        digest = hash_file(hashed)
+        if hashed == path and replacements:
+            replacement = path.with_name("replacement")
+            replacement.write_bytes(replacements.pop(0))
+            replacement.replace(path)
+        return digest
+
+    monkeypatch.setattr(runtime, "sha256_file", hash_then_replace)
+
+
+@pytest.mark.asyncio
+async def test_hash_survives_another_worker_replacing_the_artifact(tmp_path, monkeypatch):
+    path = tmp_path / "claude"
+    path.write_bytes(b"this worker's download")
+    _replace_while_hashing(monkeypatch, path, [b"another worker's download"])
+
+    assert await runtime._verified_sha256(path) == hashlib.sha256(b"another worker's download").hexdigest()
+    assert path.read_bytes() == b"another worker's download"
+
+
+@pytest.mark.asyncio
+async def test_hash_refuses_an_artifact_that_never_holds_still(tmp_path, monkeypatch):
+    path = tmp_path / "claude"
+    path.write_bytes(b"0")
+    _replace_while_hashing(monkeypatch, path, [str(n).encode() for n in range(1, runtime._HASH_ATTEMPTS + 1)])
+
+    with pytest.raises(ValueError, match="changed during checksum verification"):
+        await runtime._verified_sha256(path)
+
+
 @pytest.mark.asyncio
 async def test_host_cache_is_private_and_rejects_foreign_ownership(tmp_path, monkeypatch):
     cache = tmp_path / "cache"

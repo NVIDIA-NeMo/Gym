@@ -816,6 +816,7 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             "engine and leaves what is rendered to its chat template. An image part in a tool's output is "
             "replaced with the text placeholder `[image omitted from tool output]`, so the model does not "
             "see that image, unless `inline_tool_output_images` is on or the tool results include a video. "
+            "A file part in a tool's output, such as a PDF, is replaced with `[file omitted from tool output]`. "
             "Every other unrepresentable field, a "
             "`current_turn` reasoning context included, "
             "is still refused. The setting has no effect when `is_responses_native` is on, because that path "

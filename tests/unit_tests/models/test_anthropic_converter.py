@@ -481,6 +481,29 @@ class TestAnthropicRequestToResponses:
             {"type": "input_image", "image_url": PNG_DATA_URL, "detail": "auto"},
         ]
 
+    @staticmethod
+    def _document_tool_result(source: dict) -> dict:
+        content = [{"type": "text", "text": "PDF file read: /app/report.pdf (1.6KB)"}]
+        content.append({"type": "document", "source": source})
+        result = {"type": "tool_result", "tool_use_id": "toolu_1", "content": content}
+        return {"max_tokens": 10, "messages": [{"role": "user", "content": [result]}]}
+
+    def test_tool_result_document_content_becomes_a_file_part(self) -> None:
+        params = _converter().anthropic_request_to_responses(
+            self._document_tool_result({"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="})
+        )
+
+        assert params.input[0].output == [
+            {"type": "input_text", "text": "PDF file read: /app/report.pdf (1.6KB)"},
+            {"type": "input_file", "file_data": "data:application/pdf;base64,JVBERi0="},
+        ]
+
+    def test_tool_result_document_that_is_not_base64_raises(self) -> None:
+        with pytest.raises(NotImplementedError, match="base64 document sources only"):
+            _converter().anthropic_request_to_responses(
+                self._document_tool_result({"type": "url", "url": "https://example.com/report.pdf"})
+            )
+
 
 class TestResponsesToAnthropicResponse:
     def _response_from_anthropic(self, anthropic_response: dict):
