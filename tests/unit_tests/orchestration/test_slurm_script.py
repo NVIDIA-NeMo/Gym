@@ -2479,8 +2479,44 @@ def test_each_tier_coordinates_on_its_own_head(tmp_path):
     # Pointing both tiers at the allocation's head node would make prefill rank 0 and
     # decode rank 0 try to coordinate through the same address and port.
     script = _pd_script(tmp_path)
-    assert "--data-parallel-address ${gym_nodes[0]} --data-parallel-rpc-port 13345" in _step(script, "policy-prefill")
-    assert "--data-parallel-address ${gym_nodes[4]} --data-parallel-rpc-port 13346" in _step(script, "policy-decode")
+    prefill_head = '--data-parallel-address "${GYM_POOL_PREFILL_NODES%%,*}" --data-parallel-rpc-port 13345'
+    decode_head = '--data-parallel-address "${GYM_POOL_DECODE_NODES%%,*}" --data-parallel-rpc-port 13346'
+    assert prefill_head in _step(script, "policy-prefill")
+    assert decode_head in _step(script, "policy-decode")
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+@pytest.mark.parametrize("node_id", [0, 1])
+def test_a_pinned_data_parallel_service_finds_its_head_inside_the_step_shell(tmp_path, node_id):
+    # The data-parallel command runs in its own `bash -lc '...'`. The batch script's
+    # gym_nodes array does not reach that shell (Bash cannot export arrays), so the
+    # head has to come from the pool's exported env var. Issue #7424: with
+    # ${gym_nodes[0]} every rank got an empty --data-parallel-address.
+    service = VllmServiceConfig(
+        type="vllm", container="vllm:latest", model="org/model", number_of_instances=8, node_pool="gpu"
+    )
+    command = _build_service_command(service, 2, [4], {"gpu": (0, 2)})
+    argv_file = tmp_path / "argv"
+    script = (
+        # Stands in for vllm and records the arguments it was given.
+        'vllm() { printf "%s\\0" "$@" > "$GYM_TEST_ARGV"; }\n'
+        "export -f vllm\n"
+        # What the batch script sets up before it starts the step.
+        "gym_nodes=(leader.example worker.example)\n"
+        'export GYM_POOL_GPU_NODES="$(IFS=,; echo "${gym_nodes[*]:0:2}")"\n'
+        f"export SLURM_NODEID={node_id}\n"
+        f"{command}\n"
+    )
+    env = {**os.environ, "GYM_TEST_ARGV": str(argv_file)}
+    subprocess.run(["bash", "-c", script], env=env, check=True, timeout=30)
+
+    argv = argv_file.read_bytes().rstrip(b"\0").decode().split("\0")
+    assert argv[argv.index("--data-parallel-address") + 1] == "leader.example"
+    assert argv[argv.index("--data-parallel-size") + 1] == "8"
+    assert argv[argv.index("--data-parallel-size-local") + 1] == "4"
+    assert ("--headless" in argv) == bool(node_id)
+    if node_id:
+        assert argv[argv.index("--data-parallel-start-rank") + 1] == "4"
 
 
 def test_the_tiers_take_separate_node_ranges(tmp_path):
