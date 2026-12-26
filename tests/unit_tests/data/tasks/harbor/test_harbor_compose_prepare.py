@@ -771,3 +771,108 @@ class TestPrepareReportsRefusedFieldsPerTask:
             ),
         }
         assert json.loads((tmp_path / "out" / "ds" / "skipped.json").read_text()) == prepared.skipped
+
+
+class TestPrepareRefusesComposeWithoutNetworkSupport:
+    def _mock_builder(self, monkeypatch):
+        from nemo_gym.data.tasks.harbor.build_tools import ImageBuilder
+        from tests.unit_tests.data.tasks.harbor.harbor_build_helpers import FakeTool
+
+        tool = FakeTool("docker")
+        monkeypatch.setattr(
+            prepare_builds,
+            "ImageBuilder",
+            lambda **kw: ImageBuilder(tool="docker", run=tool, **{k: v for k, v in kw.items() if k != "tool"}),
+        )
+        return tool
+
+    def test_single_compose_task_on_docker_is_refused_before_any_build(self, tmp_path, monkeypatch):
+        task = write_task(tmp_path / "ds", "compose-one", compose=SIDECAR_BUILD, dockerfile=BUILD_DOCKERFILE)
+        tool = self._mock_builder(monkeypatch)
+        with pytest.raises(ValueError, match="No runnable task left"):
+            prepare_target(
+                str(task),
+                output_root=tmp_path / "out",
+                build=BuildOptions(repository="registry.example/r"),
+                sandbox_provider="docker",
+            )
+        assert tool.calls == []
+        skipped = json.loads((tmp_path / "out" / "compose-one" / "skipped.json").read_text())
+        assert set(skipped) == {"compose-one"}
+        assert "'docker'" in skipped["compose-one"]
+        assert "environment/docker-compose.yaml" in skipped["compose-one"]
+        assert "'opensandbox'" in skipped["compose-one"]
+
+    def test_mixed_dataset_skips_compose_tasks_before_build_while_preparing_plain_tasks(self, tmp_path, monkeypatch):
+        folder = tmp_path / "ds"
+        folder.mkdir()
+        compose_task = write_task(folder, "compose-one", compose=SIDECAR_BUILD, dockerfile=BUILD_DOCKERFILE)
+        plain = write_task(folder, "plain", compose=GOOD, dockerfile=PULL_DOCKERFILE)
+        (plain / "environment" / "docker-compose.yaml").unlink()
+        tool = self._mock_builder(monkeypatch)
+
+        prepared = prepare_target(
+            str(folder),
+            output_root=tmp_path / "out",
+            build=BuildOptions(repository="registry.example/r"),
+            sandbox_provider="docker",
+        )
+
+        assert [task.task_id for task in prepared.tasks] == ["plain"]
+        assert set(prepared.skipped) == {"compose-one"}
+        assert "'docker'" in prepared.skipped["compose-one"]
+        assert "'opensandbox'" in prepared.skipped["compose-one"]
+        assert not any(str(compose_task / "environment") in " ".join(call) for call in tool.calls)
+
+    def test_plain_task_with_compose_overlay_on_docker_is_refused_before_any_build(self, tmp_path, monkeypatch):
+        from nemo_gym.data.tasks.harbor import HarborComposeOverlay
+
+        folder = tmp_path / "ds"
+        folder.mkdir()
+        plain = write_task(folder, "plain", compose=GOOD, dockerfile=BUILD_DOCKERFILE)
+        (plain / "environment" / "docker-compose.yaml").unlink()
+        overlay_file = tmp_path / "overlay.yaml"
+        overlay_file.write_text("services:\n  redis:\n    image: redis:8.2-alpine\n")
+        tool = self._mock_builder(monkeypatch)
+
+        with pytest.raises(ValueError, match="No runnable task left"):
+            prepare_target(
+                str(folder),
+                output_root=tmp_path / "out",
+                build=BuildOptions(repository="registry.example/r"),
+                sandbox_provider="docker",
+                compose_overlay=HarborComposeOverlay(files=[overlay_file]),
+            )
+
+        assert tool.calls == []
+        skipped = json.loads((tmp_path / "out" / "ds" / "skipped.json").read_text())
+        assert set(skipped) == {"plain"} and "'docker'" in skipped["plain"] and "'opensandbox'" in skipped["plain"]
+
+    def test_gpu_compose_task_routed_to_network_capable_gpu_provider_prepares(self, tmp_path, monkeypatch):
+        from nemo_gym.data.tasks.harbor import HarborComposeOverlay
+
+        folder = tmp_path / "ds"
+        folder.mkdir()
+        gpu_only = write_task(folder, "gpu-only", compose=GOOD, dockerfile=PULL_DOCKERFILE)
+        (gpu_only / "environment" / "docker-compose.yaml").unlink()
+        (gpu_only / "task.toml").write_text('schema_version = "1.4"\n\n[environment]\ngpus = 1\n')
+        mixed = write_task(folder, "cpu-task-with-gpu-sidecar", compose=SIDECAR_CACHE, dockerfile=PULL_DOCKERFILE)
+        (mixed / "task.toml").write_text('schema_version = "1.4"\n\n[environment]\ncpus = 1\n')
+        overlay_file = tmp_path / "overlay.yaml"
+        overlay_file.write_text(
+            "services:\n  gpu-sidecar:\n    image: redis:8.2-alpine\n"
+            "    deploy:\n      resources:\n        reservations:\n          devices:\n"
+            "            - driver: nvidia\n              count: 1\n              capabilities: [gpu]\n"
+        )
+
+        prepared = prepare_target(
+            str(folder),
+            output_root=tmp_path / "out",
+            build=BuildOptions(enabled=False),
+            sandbox_provider="docker",
+            gpu_sandbox_provider="opensandbox",
+            compose_overlay=HarborComposeOverlay(files=[overlay_file]),
+        )
+
+        assert [task.task_id for task in prepared.tasks] == ["gpu-only"]
+        assert set(prepared.skipped) == {"cpu-task-with-gpu-sidecar"}

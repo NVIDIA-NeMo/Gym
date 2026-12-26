@@ -4119,6 +4119,42 @@ class TestComposeAndRouting:
         ):
             server._compose_document(task)
 
+    async def test_compose_task_on_provider_without_sandbox_network_is_refused_terminally_at_seed(
+        self, tmp_path, monkeypatch
+    ):
+        server, task, compose, documents, _ = self.compose_server(tmp_path, monkeypatch)
+        monkeypatch.setattr(
+            "environment_servers.harbor.sandboxes.get_global_config_dict",
+            lambda: {"sandbox": {"docker": {}}},
+        )
+        response = await run_episode(server, task)
+        assert response.result is None and response.failure.stage == "seed" and response.failure.terminal
+        assert "'docker'" in response.failure.failure_reason
+        assert "environment/docker-compose.yaml" in response.failure.failure_reason
+        assert "'opensandbox'" in response.failure.failure_reason
+        assert documents == [] and not compose.stopped and not server._sandboxes
+
+    async def test_compose_gpu_sidecar_on_provider_without_sandbox_network_is_refused_at_seed(
+        self, tmp_path, monkeypatch
+    ):
+        server, task = self.gpu_sidecar_server(tmp_path, monkeypatch)
+        started = []
+
+        async def unexpected_create(*args, **kwargs):
+            started.append((args, kwargs))
+            raise AssertionError("_create_compose should not run")
+
+        monkeypatch.setattr(server, "_create_compose", unexpected_create)
+        monkeypatch.setattr(
+            "environment_servers.harbor.sandboxes.get_global_config_dict",
+            lambda: {"sandbox": {"opensandbox": {}}, "sandbox_gpu": {"docker": {}}},
+        )
+        response = await run_episode(server, task)
+        assert response.result is None and response.failure.stage == "seed" and response.failure.terminal
+        assert "'docker'" in response.failure.failure_reason
+        assert "'opensandbox'" in response.failure.failure_reason
+        assert started == []
+
     async def test_failed_healthcheck_is_a_retryable_seed_failure(self, tmp_path, monkeypatch):
         server, task, compose, _, _ = self.compose_server(tmp_path, monkeypatch)
         compose.services["main"].probes = -100  # never reaches 3 within 3 retries

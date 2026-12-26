@@ -273,12 +273,13 @@ When the `harbor` Environment Server runs [task folders](/main/data/task-folders
   holds while no build repository is set. When `builds.repository` or `NEMO_GYM_BUILD_REPOSITORY` names one, the
   image is built with `builds.tool`, else the first of buildah, podman or docker on `PATH`, and pushed there (see
   [Harbor image builds](/main/reference/configuration#harbor-image-builds)).
-- Compose tasks do not start on Docker, which cannot network a group of sandboxes. A task with a Compose file in
-  `environment/`, or any task when the server's `compose_overlay` names Compose `files`, fails at seed with
-  `Could not set up sandbox for '<task>': Sandbox provider does not support networking between sandboxes`. The
-  failure is reported as retryable, so `--resume` runs these tasks again, and they fail the same way, until each has
-  used its `NEMO_GYM_MAX_ROLLOUT_ATTEMPTS` attempts (3 by default). Leave them
-  out with `--exclude-tasks`, or run them on OpenSandbox (see [Multi-Container Tasks](/main/data/task-folders/compose-tasks)).
+- Compose tasks are refused before any image builds on Docker, which cannot network a group of sandboxes. A task with
+  a Compose file in `environment/`, or any task when the server's `compose_overlay` names Compose `files`, is
+  skipped during preparation (`prepare_target`) before `record_base_images` or image builds run, naming the `'docker'`
+  provider, the Compose source, and a network-capable provider such as `'opensandbox'`; if no runnable tasks remain,
+  preparation stops with `skipped.json` written. At seed time, the server also refuses any Compose task routed to
+  `'docker'` with a terminal `422` failure instead of starting or retrying the sandbox group. Leave them out with
+  `--exclude-tasks`, or run them on OpenSandbox (see [Multi-Container Tasks](/main/data/task-folders/compose-tasks)).
 - Gym holds a running image `ENTRYPOINT` in one `docker exec`. That exec ends at `exec.default_timeout_s` (180
   seconds by default), but the entrypoint keeps running, untracked. If it then exits non-zero during the rollout, the
   sample is still scored, not masked with `harbor:entrypoint_failed`. The exit status is only logged and kept as

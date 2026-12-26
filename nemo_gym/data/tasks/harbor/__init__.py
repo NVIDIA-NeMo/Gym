@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     from nemo_gym.data.tasks.harbor.errors import HarborTaskError
     from nemo_gym.data.tasks.harbor.image_configs import (
         check_task_compose_fields,
+        check_task_compose_network,
         check_task_compose_services,
         check_task_sidecar_extra_hosts,
         load_compose_document,
@@ -131,6 +132,7 @@ _PUBLIC_API = {
     "built_service_images": "task",
     "check_row_matches_folder": "task_data",
     "check_task_compose_fields": "image_configs",
+    "check_task_compose_network": "image_configs",
     "check_task_compose_services": "image_configs",
     "check_task_sidecar_extra_hosts": "image_configs",
     "content_hash": "digest",

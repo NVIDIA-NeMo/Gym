@@ -55,6 +55,7 @@ from nemo_gym.sandbox.providers.base import (
     SupportsSandboxServiceOptions,
     SupportsSandboxSharedStorage,
 )
+from nemo_gym.sandbox.providers.registry import compose_network_error
 from nemo_gym.sandbox.resource_telemetry import record_request
 from nemo_gym.telemetry._fallbacks import is_span_group_enabled
 from nemo_gym.telemetry.span_groups import GymSpanGroup
@@ -453,7 +454,8 @@ class AsyncSandboxCompose:
             raise ValueError("Compose dependency cycle") from error
         for provider in self._providers():
             if not isinstance(provider, SupportsSandboxNetwork):
-                raise NotImplementedError("Sandbox provider does not support networking between sandboxes")
+                provider_name = getattr(provider, "name", None) or type(provider).__name__
+                raise NotImplementedError(compose_network_error(provider_name))
             provider.validate_networking()
         return order
 

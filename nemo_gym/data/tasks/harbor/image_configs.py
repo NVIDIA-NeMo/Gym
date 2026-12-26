@@ -61,6 +61,7 @@ from nemo_gym.data.tasks.harbor.compose_variables import (
 )
 from nemo_gym.data.tasks.harbor.dataset_config import apply_dataset_config, read_dataset_config
 from nemo_gym.data.tasks.harbor.dockerfile import RECORD_VERSION
+from nemo_gym.data.tasks.harbor.errors import HarborTaskError
 from nemo_gym.data.tasks.harbor.models import HarborTaskConfig
 from nemo_gym.data.tasks.harbor.records import (
     IMAGE_CONFIGS_FILE,
@@ -85,9 +86,14 @@ from nemo_gym.sandbox.compose_fields import (
     ComposeFieldError,
     ComposeSubstitutionError,
     check_compose_fields,
+    service_gpus,
 )
 from nemo_gym.sandbox.compose_volumes import ComposeVolumeError
-from nemo_gym.sandbox.providers.registry import provider_service_option_fields
+from nemo_gym.sandbox.providers.registry import (
+    compose_network_error,
+    provider_service_option_fields,
+    provider_supports_network,
+)
 
 
 LOGGER = logging.getLogger(__name__)
@@ -95,21 +101,22 @@ LOGGER = logging.getLogger(__name__)
 COMPOSE_IMAGES_FILE = IMAGE_CONFIGS_FILE
 
 
-def compose_file(task: HarborTask) -> Path | None:
-    """The task's Compose overlay, if it has one."""
+def task_compose_path(task_folder: Path) -> Path | None:
+    """The task folder's Compose file under ``environment/``, if it has one."""
     for name in COMPOSE_FILE_NAMES:
-        path = task.path / "environment" / name
+        path = Path(task_folder) / "environment" / name
         if path.is_file():
             return path
     return None
 
 
-def compose_source(task: HarborTask, overlay: HarborComposeOverlay | None = None) -> str:
-    """What a message about the task's Compose document names as its source: ``environment/<file>`` for the task's own
-    file; with a job-level ``overlay`` that names Compose files, that file ``merged with Compose overlay files [...]``
-    (the files in merge order), or the overlay files alone for a task that declares no Compose file, since a field, a
-    bind source or a service the group cannot run may then come from any of them."""
-    path = compose_file(task)
+def compose_file(task: HarborTask) -> Path | None:
+    """The task's Compose overlay, if it has one."""
+    return task_compose_path(task.path)
+
+
+def compose_source_for_paths(path: Path | None, overlay: HarborComposeOverlay | None = None) -> str:
+    """Format the Compose source location for a task's Compose file path and optional overlay."""
     own = f"environment/{path.name}" if path is not None else None
     extra = overlay_files(overlay)
     if not extra:
@@ -118,6 +125,14 @@ def compose_source(task: HarborTask, overlay: HarborComposeOverlay | None = None
     if own is None:
         return f"Compose overlay files {files} (the task declares no Compose file of its own)"
     return f"{own} merged with Compose overlay files {files}"
+
+
+def compose_source(task: HarborTask, overlay: HarborComposeOverlay | None = None) -> str:
+    """What a message about the task's Compose document names as its source: ``environment/<file>`` for the task's own
+    file; with a job-level ``overlay`` that names Compose files, that file ``merged with Compose overlay files [...]``
+    (the files in merge order), or the overlay files alone for a task that declares no Compose file, since a field, a
+    bind source or a service the group cannot run may then come from any of them."""
+    return compose_source_for_paths(compose_file(task), overlay)
 
 
 # ``(task id, service)`` pairs already warned about: the server loads a task's document twice per episode.
@@ -574,6 +589,111 @@ def task_declares_gpus(task: HarborTask) -> bool:
     """Whether ``task.toml`` asks for GPUs (agent or verifier environment): the task then runs on the GPU block."""
     verifier_environment = task.config.verifier.environment
     return bool(task.config.environment.gpus or (verifier_environment is not None and verifier_environment.gpus))
+
+
+def unsupported_compose_network_provider(
+    task_gpus: bool,
+    document: Mapping[str, Any] | None,
+    *,
+    sandbox_provider: str | None,
+    gpu_sandbox_provider: str | None = None,
+) -> str | None:
+    """Return the first configured provider running any Compose service that lacks :class:`SupportsSandboxNetwork`."""
+    main_provider = gpu_sandbox_provider if (gpu_sandbox_provider and task_gpus) else sandbox_provider
+    providers: list[str] = []
+    if main_provider is not None:
+        providers.append(main_provider)
+    services = (document.get("services") or {}) if isinstance(document, Mapping) else {}
+    for name, service in services.items():
+        if name == MAIN_SERVICE or not isinstance(service, Mapping):
+            continue
+        ref = gpu_sandbox_provider if (gpu_sandbox_provider and service_gpus(service)) else main_provider
+        if ref is not None and ref not in providers:
+            providers.append(ref)
+    for name in providers:
+        if not provider_supports_network(name):
+            return name
+    return None
+
+
+def check_task_compose_network(
+    task: HarborTask,
+    document: Mapping[str, Any],
+    *,
+    provider: str | None,
+    gpu_provider: str | None = None,
+    overlay: HarborComposeOverlay | None = None,
+) -> None:
+    """Raise :class:`ImageConfigError` if any service in ``document`` routes to a provider without sandbox networking."""
+    bad = unsupported_compose_network_provider(
+        task_declares_gpus(task),
+        document,
+        sandbox_provider=provider,
+        gpu_sandbox_provider=gpu_provider,
+    )
+    if bad is not None:
+        raise ImageConfigError(compose_network_error(bad, task_id=task.task_id, source=compose_source(task, overlay)))
+
+
+def _raw_task_declares_gpus(task_folder: Path) -> bool:
+    try:
+        raw = tomllib.loads((task_folder / TASK_FILE).read_text())
+    except (OSError, tomllib.TOMLDecodeError):
+        return False
+    env = raw.get("environment") or {}
+    verifier_env = ((raw.get("verifier") or {}).get("environment")) or {}
+    return bool(env.get("gpus") or verifier_env.get("gpus"))
+
+
+def _raw_compose_document(own_compose: Path | None, overlay: HarborComposeOverlay | None) -> Mapping[str, Any] | None:
+    docs: list[dict[str, Any]] = []
+    try:
+        if own_compose is not None:
+            docs.append(load_overlay_file(own_compose))
+        for path in overlay_files(overlay):
+            docs.append(load_overlay_file(path))
+    except (OSError, ComposeOverlayError):
+        return None
+    if not docs:
+        return None
+    document = docs[0]
+    for extra in docs[1:]:
+        try:
+            document = merge_compose(document, extra)
+        except ComposeOverlayError:
+            return document
+    return document
+
+
+def refused_compose_network_tasks(
+    task_folders: Collection[Path],
+    *,
+    sandbox_provider: str | None,
+    gpu_sandbox_provider: str | None = None,
+    compose_overlay: HarborComposeOverlay | None = None,
+) -> dict[str, HarborTaskError]:
+    """Identify Compose task folders routed to a provider without sandbox networking before any image build runs."""
+    if sandbox_provider is None and gpu_sandbox_provider is None:
+        return {}
+    extra_files = overlay_files(compose_overlay)
+    refused: dict[str, HarborTaskError] = {}
+    for task_folder in task_folders:
+        own_compose = task_compose_path(task_folder)
+        if own_compose is None and not extra_files:
+            continue
+        raw_doc = _raw_compose_document(own_compose, compose_overlay) if gpu_sandbox_provider is not None else None
+        bad = unsupported_compose_network_provider(
+            _raw_task_declares_gpus(task_folder),
+            raw_doc,
+            sandbox_provider=sandbox_provider,
+            gpu_sandbox_provider=gpu_sandbox_provider,
+        )
+        if bad is not None:
+            source = compose_source_for_paths(own_compose, compose_overlay)
+            refused[task_folder.name] = HarborTaskError(
+                compose_network_error(bad, task_id=task_folder.name, source=source)
+            )
+    return refused
 
 
 def _compose_field_error(

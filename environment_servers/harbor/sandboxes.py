@@ -53,6 +53,7 @@ from nemo_gym.data.tasks.harbor import (
     ImageConfigError,
     OverlayRun,
     check_task_compose_fields,
+    check_task_compose_network,
     check_task_compose_services,
     check_task_sidecar_extra_hosts,
     load_compose_document,
@@ -499,7 +500,21 @@ class HarborSandboxMixin:
             raise HTTPException(422, f"Compose file of task {task.task_id!r}: {exc}") from exc
         recorded = self._check_compose_images(task, document)
         try:
-            self._check_compose_group(task, document, recorded)
+            document = self._check_compose_group(task, document, recorded)
+            global_config_dict = get_global_config_dict()
+            default_provider = resolve_provider_config(self.config.sandbox_provider, global_config_dict)
+            gpu_provider = (
+                resolve_provider_config(self.config.gpu_sandbox_provider, global_config_dict)
+                if self.config.gpu_sandbox_provider
+                else None
+            )
+            check_task_compose_network(
+                task,
+                document,
+                provider=_provider_name(default_provider),
+                gpu_provider=_provider_name(gpu_provider),
+                overlay=self.config.compose_overlay,
+            )
         except (ImageConfigError, HarborTaskError) as exc:
             raise HTTPException(422, f"Compose group of task {task.task_id!r}: {exc}") from exc
 

@@ -67,6 +67,7 @@ from nemo_gym.data.tasks.harbor.image_configs import (
     load_compose_document,
     record_base_images,
     record_compose_images,
+    refused_compose_network_tasks,
 )
 from nemo_gym.data.tasks.harbor.manifest import (
     LOCAL_SOURCE,
@@ -353,6 +354,29 @@ def prepare_target(
     # the fetch's source (see _dataset_identity); a task no such manifest holds is held to nothing.
     parent = check_task_manifest(folder, digests=digests) if is_task_folder(folder) else None
 
+    output_dir = Path(output_root) / taskset
+    output_dir.mkdir(parents=True, exist_ok=True)
+    network_skipped: dict[str, HarborTaskError] = {}
+    if folder.is_dir():
+        candidates = [folder] if is_task_folder(folder) else iter_task_folders(folder)
+        selected_candidates = candidates if is_task_folder(folder) else [p for p in candidates if selected(p.name)]
+        network_skipped = refused_compose_network_tasks(
+            selected_candidates,
+            sandbox_provider=sandbox_provider,
+            gpu_sandbox_provider=gpu_sandbox_provider,
+            compose_overlay=compose_overlay,
+        )
+        for task_id, reason in network_skipped.items():
+            logger.warning(f"Skipping task {task_id}: {reason}")
+        if selected_candidates and all(p.name in network_skipped for p in selected_candidates):
+            _write_skipped(output_dir, network_skipped)
+            raise _no_runnable_task(folder, network_skipped)
+
+    def build_selected(task_id: str) -> bool:
+        return selected(task_id) and task_id not in network_skipped
+
+    build_select = None if is_task_folder(folder) else (build_selected if network_skipped else selected)
+
     # Dockerfile ENV, WORKDIR and USER resolve from the base image's configuration, so it is recorded
     # before the tasks load; a base image the registry cannot resolve stops the preparation here. Only
     # the selected tasks' images are recorded, so an image a left-out task uses cannot stop it. A target
@@ -369,9 +393,7 @@ def prepare_target(
         else None
     )
     images = (
-        record_base_images(
-            folder, select=None if is_task_folder(folder) else selected, platform=build.platform, client=client
-        )
+        record_base_images(folder, select=build_select, platform=build.platform, client=client)
         if folder.is_dir()
         else None
     )
@@ -379,14 +401,13 @@ def prepare_target(
         print(f"Base image configurations recorded in {images}")
     unbuilt: dict[str, str] = {}
     if folder.is_dir():
-        unbuilt = _build_dockerfiles(folder, build, select=None if is_task_folder(folder) else selected)
-    output_dir = Path(output_root) / taskset
-    output_dir.mkdir(parents=True, exist_ok=True)
+        unbuilt = _build_dockerfiles(folder, build, select=build_select)
     errors: dict[str, HarborTaskError] = {}
     try:
         loaded = discover_tasks(folder, skipped=errors)
     except HarborTaskError:
         if not unbuilt:
+            errors.update(network_skipped)
             # Keep the omitted IDs and reasons even when no task in the dataset loads.
             _write_skipped(output_dir, errors)
             raise
@@ -396,7 +417,9 @@ def prepare_target(
     # (its Dockerfile needs a build that is not recorded) says less.
     for task_id, reason in unbuilt.items():
         errors[task_id] = HarborTaskError(reason)
-    loaded = [task for task in loaded if task.task_id not in unbuilt]
+    for task_id, reason in network_skipped.items():
+        errors[task_id] = reason
+    loaded = [task for task in loaded if task.task_id not in unbuilt and task.task_id not in network_skipped]
     _write_skipped(output_dir, errors)
     _check_dataset_task_keys(folder, loaded, errors)
     identity = _dataset_identity(folder, loaded, identity, digests, parent=parent)
