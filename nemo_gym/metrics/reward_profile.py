@@ -186,14 +186,9 @@ class RewardProfiler:
 
         return rollout_info
 
-    def histogram(self, data: Series) -> Optional["Histogram"]:
-        import numpy as np
+    _UNSET: Any = object()
 
-        # W&B doesn't accept empty histograms
-        data = data.dropna()
-        if data.empty:
-            return
-
+    def _resolve_wandb_histogram(self, *, stacklevel: int = 2) -> Any | None:
         # wandb is an optional extra (`nemo-gym[wandb]`). This stat is always dropped by
         # prepare_for_serialization before it reaches any JSON output or exporter (it exists
         # only for a wandb-native run that reads group_level_metrics/agent_metrics directly),
@@ -201,35 +196,58 @@ class RewardProfiler:
         try:
             from wandb import Histogram
         except ImportError:
-            # warnings.warn's default filter shows this once per (module, lineno), so it
-            # doesn't spam once per column per describe_dataframe call.
             warnings.warn(
                 "wandb is not installed, so the histogram/* stats are being skipped. "
                 "Install with: pip install nemo-gym[wandb]",
-                stacklevel=2,
+                stacklevel=stacklevel,
             )
             return None
+        return Histogram
 
-        minimum, maximum = float(data.min()), float(data.max())
+    def _build_histogram_from_values(
+        self,
+        values: Any,
+        column_name: Any,
+        histogram_cls: Any,
+        np_module: Any,
+    ) -> Histogram | None:
+        if len(values) == 0:
+            return None
+
+        minimum, maximum = float(values.min()), float(values.max())
         if not math.isfinite(minimum) or not math.isfinite(maximum) or not math.isfinite(maximum - minimum):
             logging.getLogger(__name__).warning(
                 "Skipping histogram for column %r: degenerate float64 range (n=%d, min=%r, max=%r)",
-                data.name,
-                len(data),
+                column_name,
+                len(values),
                 minimum,
                 maximum,
             )
             return None
 
         try:
-            return Histogram(data)
+            return histogram_cls(values)
         except ValueError as error:
             if "Too many bins for data range" not in str(error):
                 raise
-            return Histogram(np_histogram=np.histogram(data, bins=1))
+            return histogram_cls(np_histogram=np_module.histogram(values, bins=1))
+
+    def histogram(self, data: Series) -> Histogram | None:
+        # W&B doesn't accept empty histograms
+        data = data.dropna()
+        if data.empty:
+            return None
+
+        histogram_cls = self._resolve_wandb_histogram(stacklevel=3)
+        if histogram_cls is None:
+            return None
+
+        import numpy as np
+
+        return self._build_histogram_from_values(data, data.name, histogram_cls, np)
 
     def describe_dataframe(self, df: DataFrame) -> DataFrame:
-        from pandas import DataFrame
+        from pandas import DataFrame, Series
 
         stat_index = [
             Stat.MEAN,
@@ -239,16 +257,27 @@ class RewardProfiler:
             Stat.STD,
             Stat.HISTOGRAM,
         ]
-        d: List[Series] = [
+        histogram_cls = self._resolve_wandb_histogram(stacklevel=3) if df.notna().to_numpy().any() else None
+        if histogram_cls is not None:
+            import numpy as np
+
+            histograms = df.apply(
+                lambda col: self._build_histogram_from_values(col.dropna(), col.name, histogram_cls, np),
+                axis=0,
+            )
+        else:
+            histograms = Series([None] * len(df.columns), index=df.columns, dtype=object)
+
+        d: list[Series] = [
             df.mean(),
             df.max(),
             df.min(),
             df.median(),
             df.std(),
-            df.apply(self.histogram, axis=0),
+            histograms,
         ]  # type: ignore
 
-        # Std is nore interpretable using 0 rather than NaN for no std
+        # Std is more interpretable using 0 rather than NaN for no std
         if d[4].isna().all():
             not_na_columns = df.columns[df.notna().all()]
             d[4][not_na_columns] = d[4][not_na_columns].fillna(0)
@@ -259,18 +288,71 @@ class RewardProfiler:
         # dropna must be unspecified with future_stack=True as the new implementation does not introduce rows of NA values. This argument will be removed in a future version of pandas.
         return DataFrame(d, index=stat_index).stack(future_stack=True)
 
-    def calculate_metrics_single_df(self, grouped_df: DataFrameGroupBy) -> List[Dict[str, Any]]:
-        from pandas import notna
+    def _calculate_metrics_single_df(
+        self,
+        grouped_df: DataFrameGroupBy,
+        *,
+        histogram_cls: Any = _UNSET,
+        warning_stacklevel: int = 3,
+    ) -> list[dict[str, Any]]:
+        from pandas import MultiIndex, isna
 
-        grouped_metrics_df: DataFrame = grouped_df.apply(self.describe_dataframe, include_groups=False)
-        grouped_metrics_df.columns = grouped_metrics_df.columns.map("/".join)
-        grouped_metrics_df: DataFrame = grouped_metrics_df.reset_index()
-        grouped_metrics = grouped_metrics_df.to_dict("records")
+        stat_names = (Stat.MEAN, Stat.MAX, Stat.MIN, Stat.MEDIAN, Stat.STD)
+        count_df: DataFrame = grouped_df.count()
+        if count_df.empty:
+            if len(count_df.index) == 0:
+                return []
+            return count_df.reset_index().to_dict("records")
 
-        # Filter for None in the result
-        return [
-            {k: v for k, v in group_metrics.items() if v is not None and notna(v)} for group_metrics in grouped_metrics
-        ]
+        agg_df: DataFrame = grouped_df.agg(list(stat_names))
+        std_df = agg_df.xs(Stat.STD, level=1, axis=1)
+        all_std_na = std_df.isna().all(axis=1)
+        if all_std_na.any():
+            group_sizes = grouped_df.size()
+            fill_mask = std_df.isna() & count_df.eq(group_sizes, axis=0) & all_std_na.to_numpy()[:, None]
+            if fill_mask.to_numpy().any():
+                for col in std_df.columns:
+                    col_mask = fill_mask[col]
+                    if col_mask.any():
+                        agg_df.loc[col_mask, (col, Stat.STD)] = 0.0
+
+        value_cols = list(count_df.columns)
+        ordered_cols = MultiIndex.from_tuples([(col, stat) for stat in stat_names for col in value_cols])
+        stats_df = agg_df[ordered_cols]
+        stats_df.columns = [f"{stat}/{col}" for col, stat in stats_df.columns]
+
+        reset_df: DataFrame = stats_df.reset_index()
+        valid_mask = reset_df.notna().to_numpy()
+        if valid_mask.all():
+            records: list[dict[str, Any]] = reset_df.to_dict("records")
+        else:
+            col_names = list(reset_df.columns)
+            col_lists = [reset_df[col].tolist() for col in col_names]
+            records = [
+                {col_names[j]: col_lists[j][i] for j in range(len(col_names)) if valid_mask[i, j]}
+                for i in range(len(reset_df))
+            ]
+
+        if count_df.to_numpy().any():
+            if histogram_cls is self._UNSET:
+                histogram_cls = self._resolve_wandb_histogram(stacklevel=warning_stacklevel)
+            if histogram_cls is not None:
+                import numpy as np
+
+                col_arrays = {col: grouped_df.obj[col].to_numpy() for col in value_cols}
+                indices = grouped_df.indices
+                for key, record in zip(stats_df.index, records, strict=True):
+                    row_idx = indices[key]
+                    for col in value_cols:
+                        vals = col_arrays[col][row_idx]
+                        histogram = self._build_histogram_from_values(vals[~isna(vals)], col, histogram_cls, np)
+                        if histogram is not None:
+                            record[f"{Stat.HISTOGRAM}/{col}"] = histogram
+
+        return records
+
+    def calculate_metrics_single_df(self, grouped_df: DataFrameGroupBy) -> list[dict[str, Any]]:
+        return self._calculate_metrics_single_df(grouped_df, warning_stacklevel=4)
 
     def _confidence_interval(
         self, mean: float, sem: float, n: int, confidence: float = 0.95
@@ -487,11 +569,17 @@ class RewardProfiler:
 
         df = DataFrame.from_records(filtered_results)
 
+        value_columns = [
+            col for col in df.columns if col not in {ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME, "agent_name"}
+        ]
+        has_values = bool(value_columns) and bool(df[value_columns].notna().to_numpy().any())
+        histogram_cls = self._resolve_wandb_histogram(stacklevel=3) if has_values else None
+
         if per_agent:
             group_level_df = df.drop(columns=[ROLLOUT_INDEX_KEY_NAME]).groupby([TASK_INDEX_KEY_NAME, "agent_name"])
         else:
             group_level_df = df.drop(columns=[ROLLOUT_INDEX_KEY_NAME, "agent_name"]).groupby(TASK_INDEX_KEY_NAME)
-        group_level_metrics = self.calculate_metrics_single_df(group_level_df)
+        group_level_metrics = self._calculate_metrics_single_df(group_level_df, histogram_cls=histogram_cls)
         for group_metrics in group_level_metrics:
             if per_agent:
                 group_metrics[AGENT_REF_KEY_NAME] = {"name": group_metrics.pop("agent_name")}
@@ -540,7 +628,7 @@ class RewardProfiler:
         )
 
         agent_level_df = df.drop(columns=[ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME]).groupby("agent_name")
-        agent_level_metrics = self.calculate_metrics_single_df(agent_level_df)
+        agent_level_metrics = self._calculate_metrics_single_df(agent_level_df, histogram_cls=histogram_cls)
         for agent_metrics in agent_level_metrics:
             agent_metrics[AGENT_REF_KEY_NAME] = {"name": agent_metrics.pop("agent_name")}
 
