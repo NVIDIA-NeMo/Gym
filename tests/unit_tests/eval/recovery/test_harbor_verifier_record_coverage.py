@@ -107,6 +107,28 @@ def test_an_empty_answer_cut_at_the_agents_time_limit_is_graded_by_the_harbor_en
     assert counts["unobserved"] == 0 and counts["verifier_recorded"] == 1
 
 
+@pytest.mark.parametrize(
+    "ending",
+    [
+        # An operator's rollout stop: the agent server marks the response and the invocation ends as stopped.
+        ({"metadata": {"ng_rollout_stop": '{"reason":"budget"}'}}, {"error_type": "cancelled", "stop_reason": "stop"}),
+        # A cancellation of the agent's turn.
+        ({}, {"error_type": "cancelled", "stop_reason": "cancelled"}),
+    ],
+)
+def test_an_empty_answer_ended_by_a_stop_or_cancellation_is_graded_by_the_harbor_environments_record(ending):
+    # The test script grades the sandbox whatever ended the agent's turn, so the record is the grade here too.
+    response_update, invocation_update = ending
+    collected = _cut_at_time_limit(_harbor_run("wrong"))
+    [row] = collected.results
+    row["response"] |= response_update
+    row["ng_trial_observations"]["invocations"][0] |= invocation_update
+    assert _incomplete_answer(row) and _empty_answer(row) and row["reward"] == 0
+    assert _answer_fault(row, collected) is None
+    passed, reason, counts, covered = _gate(collected)
+    assert covered is True and passed is True, reason
+
+
 @pytest.mark.parametrize("verifier", ["simple", "mcqa"])
 def test_an_empty_answer_with_a_record_not_naming_the_harbor_environment_stays_an_empty_answer(verifier):
     collected = _cut_at_time_limit(_harbor_run("wrong", verifier=verifier))
