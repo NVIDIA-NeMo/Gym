@@ -1771,6 +1771,69 @@ class TestRecordImageConfigsUnderTheLock:
         assert (tmp_path / "compose-images.json.lock").is_file()
         assert not [path for path in tmp_path.iterdir() if path.name.endswith(".tmp")]
 
+    def test_entries_of_the_shared_file_are_taken_without_asking_the_registry(self, tmp_path, monkeypatch):
+        """Each node of a multi-node job pulls the dataset into its own folder, and together they exceed the
+        registry's anonymous rate limit. With ``NEMO_GYM_SHARED_IMAGE_CONFIGS`` naming the record an earlier prepare
+        wrote, a fresh folder takes its entries from that file and the registry is asked only for what it lacks."""
+        write_task(tmp_path / "data", "ctr", compose=COMPOSE)
+        # Told apart from the FakeClient's records by the config digest. The file lacks one image the dataset
+        # needs and holds one the dataset does not use.
+        entry = {"architecture": "amd64", "config": {}, "config_digest": "sha256:shared", "os": "linux"}
+        entry["record_version"] = 2
+        shared = tmp_path / "shared.json"
+        shared.write_text(json.dumps({MAIN_IMAGE: entry, SIDECAR_IMAGE: entry, "busybox:1": entry}))
+        monkeypatch.setenv(image_configs.SHARED_IMAGE_CONFIGS_ENV, str(shared))
+
+        client = FakeClient()
+        record_path = record_compose_images(discover_tasks(tmp_path / "data"), tmp_path / "data", client=client)
+
+        assert client.resolved == ["redis:7-alpine"], "only the image the shared file lacks is resolved"
+        recorded = json.loads(record_path.read_text())
+        assert sorted(recorded) == sorted([MAIN_IMAGE, SIDECAR_IMAGE, "redis:7-alpine"])
+        assert recorded[MAIN_IMAGE] == entry and recorded[SIDECAR_IMAGE] == entry
+        assert recorded["redis:7-alpine"]["config_digest"] == "sha256:c"
+
+    def test_an_entry_the_folder_already_has_is_kept_over_the_shared_file(self, tmp_path, monkeypatch):
+        write_task(tmp_path, "ctr", compose=COMPOSE)
+        record_path = record_compose_images(discover_tasks(tmp_path), tmp_path, client=FakeClient())
+        own = json.loads(record_path.read_text())
+        shared = tmp_path / "shared.json"
+        shared.write_text(json.dumps({ref: {**entry, "config_digest": "sha256:shared"} for ref, entry in own.items()}))
+        monkeypatch.setenv(image_configs.SHARED_IMAGE_CONFIGS_ENV, str(shared))
+        (tmp_path / "compose-images.json.lock").unlink()
+
+        client = FakeClient()
+        record_compose_images(discover_tasks(tmp_path), tmp_path, client=client)
+
+        assert client.resolved == [] and json.loads(record_path.read_text()) == own
+        assert not (tmp_path / "compose-images.json.lock").exists(), "a complete folder is not written to"
+
+    def test_a_shared_entry_of_another_platform_is_resolved_again_at_its_pin(self, tmp_path, monkeypatch):
+        write_task(tmp_path / "data", "ctr", compose=COMPOSE)
+        arm64 = {"architecture": "arm64", "config": {}, "image": "library/redis@sha256:pin", "os": "linux"}
+        arm64["record_version"] = 2
+        shared = tmp_path / "shared.json"
+        shared.write_text(json.dumps({"redis:7-alpine": arm64}))
+        monkeypatch.setenv(image_configs.SHARED_IMAGE_CONFIGS_ENV, str(shared))
+
+        client = FakeClient()
+        record_path = record_compose_images(discover_tasks(tmp_path / "data"), tmp_path / "data", client=client)
+
+        assert "library/redis@sha256:pin" in client.resolved and "redis:7-alpine" not in client.resolved
+        assert json.loads(record_path.read_text())["redis:7-alpine"]["architecture"] == "amd64"
+
+    @pytest.mark.parametrize("content", [None, "{}", "[]", '{"redis:7-alpine": {'])
+    def test_a_shared_file_that_holds_no_records_is_reported_by_the_variable(self, tmp_path, monkeypatch, content):
+        write_task(tmp_path / "data", "ctr", compose=COMPOSE)
+        shared = tmp_path / "shared.json"
+        if content is not None:
+            shared.write_text(content)
+        monkeypatch.setenv(image_configs.SHARED_IMAGE_CONFIGS_ENV, str(shared))
+        client = FakeClient()
+        with pytest.raises(ImageConfigError, match="NEMO_GYM_SHARED_IMAGE_CONFIGS.*shared.json"):
+            record_compose_images(discover_tasks(tmp_path / "data"), tmp_path / "data", client=client)
+        assert client.resolved == [] and not (tmp_path / "data" / "compose-images.json").exists()
+
     def test_a_record_file_that_stays_invalid_is_reported_by_name(self, tmp_path):
         write_task(tmp_path, "ctr", compose=COMPOSE)
         (tmp_path / "compose-images.json").write_text('{"redis:7-alpine": {"os": "linux"')

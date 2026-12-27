@@ -26,6 +26,7 @@ the written reference, which is how the task loader and the Compose resolver loo
 
 import json
 import logging
+import os
 import tomllib
 from collections.abc import Collection, Mapping
 from pathlib import Path
@@ -61,11 +62,13 @@ from nemo_gym.data.tasks.harbor.compose_variables import (
 )
 from nemo_gym.data.tasks.harbor.dataset_config import apply_dataset_config, read_dataset_config
 from nemo_gym.data.tasks.harbor.dockerfile import RECORD_VERSION
+from nemo_gym.data.tasks.harbor.errors import HarborTaskError
 from nemo_gym.data.tasks.harbor.models import HarborTaskConfig
 from nemo_gym.data.tasks.harbor.records import (
     IMAGE_CONFIGS_FILE,
     MAIN_SERVICE,
     read_image_configs,
+    read_json_record,
     record_lock,
     write_json_record,
 )
@@ -93,6 +96,9 @@ from nemo_gym.sandbox.providers.registry import provider_service_option_fields
 LOGGER = logging.getLogger(__name__)
 
 COMPOSE_IMAGES_FILE = IMAGE_CONFIGS_FILE
+# Names a file of image records (a ``compose-images.json`` an earlier prepare wrote) that a dataset folder's own
+# record takes missing entries from before the registry is asked (see :func:`copy_shared_image_configs`).
+SHARED_IMAGE_CONFIGS_ENV = "NEMO_GYM_SHARED_IMAGE_CONFIGS"
 
 
 def compose_file(task: HarborTask) -> Path | None:
@@ -738,6 +744,9 @@ def record_image_configs(
     resolves references for, and the one a record must be of to be kept; a ``client`` given carries
     its own.
 
+    When ``NEMO_GYM_SHARED_IMAGE_CONFIGS`` names a file, the references the folder has no entry of are
+    first taken from it (:func:`copy_shared_image_configs`), and only the rest are resolved.
+
     The registry is asked outside the file's sidecar lock (:func:`record_lock`), so a slow
     registry never holds up another process; the file is then read again, merged and replaced
     under the lock, and an entry another process recorded in the meantime is kept over the
@@ -751,6 +760,7 @@ def record_image_configs(
     # The platform a record is kept for: the client's when it says (the default client's is `platform`'s), else
     # `platform`'s, linux/amd64 unless set. A record of another platform is read again at its pin, like a legacy one.
     requested = tuple(getattr(client, "platform", None) or platform_pair(platform))[:2]
+    copy_shared_image_configs(folder, references)
     recorded = read_image_configs(folder)
     missing = [ref for ref in references if not reusable_record(recorded.get(ref), requested)]
     if not missing:
@@ -782,6 +792,39 @@ def record_image_configs(
                 recorded[reference] = record
         write_json_record(path, recorded)
     return path
+
+
+def copy_shared_image_configs(folder: Path, references: Collection[str]) -> None:
+    """Copy into ``folder``'s ``compose-images.json`` the entries the shared file has for ``references``.
+
+    The shared file is the one ``NEMO_GYM_SHARED_IMAGE_CONFIGS`` names: a ``compose-images.json`` an earlier
+    prepare of the same dataset wrote. Processes that each pull the dataset into a folder of their own, such as
+    the nodes of a multi-node job on their local disks, then read the configurations from that one file instead
+    of each asking the registry, whose anonymous rate limit they share. Nothing happens when the variable is
+    unset or empty, or when the file has no entry ``folder`` lacks. An entry ``folder`` already has is kept, as a
+    recorded entry always is, and a copied entry is read like any other afterwards: one of another record
+    version or platform is resolved again at its pin. A file that is missing, holds no entry or does not parse
+    raises :class:`ImageConfigError` naming the variable.
+    """
+    shared = os.environ.get(SHARED_IMAGE_CONFIGS_ENV)
+    if not shared:
+        return
+    try:
+        entries = read_json_record(Path(shared))
+    except HarborTaskError as exc:
+        raise ImageConfigError(f"{SHARED_IMAGE_CONFIGS_ENV}: {exc}") from exc
+    if not entries:
+        raise ImageConfigError(f"{SHARED_IMAGE_CONFIGS_ENV} names {shared}, which is not a file of image records")
+    wanted = {ref: entries[ref] for ref in references if isinstance(entries.get(ref), dict)}
+    if wanted.keys() <= read_image_configs(folder).keys():
+        return
+    path = Path(folder) / IMAGE_CONFIGS_FILE
+    with record_lock(path):
+        recorded = read_image_configs(folder)
+        copied = {ref: entry for ref, entry in wanted.items() if ref not in recorded}
+        if copied:
+            LOGGER.info(f"Taking the configuration of {len(copied)} image(s) from {shared}")
+            write_json_record(path, recorded | copied)
 
 
 def reusable_record(record: Any, platform: tuple[str, ...]) -> bool:

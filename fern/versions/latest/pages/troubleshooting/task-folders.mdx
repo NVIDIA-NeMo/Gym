@@ -44,6 +44,10 @@ one login node shares an address.
 - Before a fan-out of jobs on one dataset, start one job and wait until it prints `Run config written to ...`.
   Later jobs on the same `builds.platform` then read the image records it wrote for its tasks instead of asking the
   registry.
+- When each process pulls the dataset into a folder of its own, such as the nodes of a multi-node job on their
+  local disks, set `NEMO_GYM_SHARED_IMAGE_CONFIGS` to a `compose-images.json` that an earlier prepare of the dataset
+  wrote for the same `builds.platform`. Each prepare copies the entries it needs from that file and asks the registry
+  only for the images the file lacks. Write the file with the variable unset: a file that is missing stops prepare.
 - When sandboxes hit the limit while pulling, point them at a mirror with `images.rewrites` in the
   [OpenSandbox provider block](/main/infrastructure/sandbox/opensandbox#image-policy-and-setup-commands), or add the
   account to `images.auth` under `"library/"` and your images' `"<org>/"`. Both match a prefix of the image as

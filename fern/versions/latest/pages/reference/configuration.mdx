@@ -682,6 +682,7 @@ folders share one image. The tool pulls base images and pushes built ones with i
 | Variable | Description |
 |----------|-------------|
 | `NEMO_GYM_DATASETS_DIR` | Where pulled task-folder datasets live. Default: `environments/harbor/` in the Gym checkout, or under the working directory for a package install. See [Task Folder Files and Storage](/main/reference/task-folder-storage#pulled-datasets). |
+| `NEMO_GYM_SHARED_IMAGE_CONFIGS` | A `compose-images.json` that an earlier prepare of the dataset wrote. Prepare copies the image records it needs from this file into the dataset folder before it asks the registry. See [Docker Hub answers 429](/main/troubleshooting/task-folders#docker-hub-answers-429). |
 | `NEMO_GYM_BUILD_REPOSITORY` | Default for `builds.repository`. |
 | `NEMO_GYM_ALLOW_UNSUPPORTED_PAIRING` | Run a harness that a dataset's `[gym] allowed_agents` does not list, like `--allow-unsupported-pairing`. |
 | `CONTAINERS_CONF_OVERRIDE`, `CONTAINERS_REGISTRIES_CONF` | Your own buildah and podman configuration. When set, Gym leaves them alone instead of supplying its own. |
