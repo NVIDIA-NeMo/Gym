@@ -1420,7 +1420,8 @@ async def test_real_harness_cleanup_failure_reaches_verify_and_recovery(
 
 
 def _sandbox_error(error):
-    from nemo_gym.core.failure_kinds import PROVIDER_COMMAND_OUTCOME_UNKNOWN, PROVIDER_STATUS_UNAVAILABLE
+    from nemo_gym.core import PROVIDER_STATUS_UNAVAILABLE
+    from nemo_gym.core.failure_kinds import PROVIDER_COMMAND_OUTCOME_UNKNOWN
     from nemo_gym.sandbox.providers.opensandbox.failures import opensandbox_failure
 
     details = {
