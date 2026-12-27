@@ -51,6 +51,44 @@ The tree shows the design. This adapter implements the OSWorld branch only.
 Browser and SWE illustrate where other specialists could fit. Codex can
 occupy the same position as OpenCode.
 
+### Inside one OSWorld episode
+
+The diagram expands the OSWorld branch. It shows how an Environment Server
+can own the episode. The operator supplies the VM and process supervisor.
+The adapter and specialist share one process. Each model route is scoped
+to the attempt, with provider credentials kept outside the guest.
+
+```text
+           Eval Driver / Benchmark Runner / RL Trainer
+                            │ RolloutSpec
+                            ▼
+               Environment Server (episode owner)
+                            │ prepare VM and start both processes
+                            ▼
+┌─ Task VM ──────────────────────────────────────────────┐
+│                                                        │
+│                   OpenCode / Codex ◄───────────────────┼──► Parent model
+│                           │                            │
+│         osworld_run(goal) ↓ ↑ status, steps            │
+│                           │ MCP on loopback            │
+│                  Gym Harness Adapter                   │
+│                           │                            │
+│                    OSWorld Agent ◄─────────────────────┼──► Specialist model
+│              K/S compaction, parser, feedback          │
+│                           │                            │
+│                   actions ↓ ↑ screenshots              │
+│                           │                            │
+│                OSWorld guest service                   │
+│                    Task desktop                        │
+└───────────────────────────┬────────────────────────────┘
+                            │ final state after CLI and adapter stop
+                            ▼
+                    External verifier
+                            │ one score per episode
+                            ▼
+           Environment Server → release VM and return score
+```
+
 ### One episode, multiple goals
 
 1. The episode owner prepares a disposable task VM and resets its desktop
