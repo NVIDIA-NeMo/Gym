@@ -32,6 +32,8 @@ async function post(message) {
     method: "POST",
     headers: { ...headers, "content-type": "application/json" },
     body: message,
+    // A redirect would carry the grant's headers to whatever server it names.
+    redirect: "error",
   });
   await response.arrayBuffer();
   if (!response.ok) fail(`the server answered ${response.status} to a posted message`);
@@ -82,13 +84,14 @@ const request = (sseUrl.protocol === "https:" ? https : http).get(
     if (response.statusCode !== 200) fail(`the server answered ${response.statusCode} to the SSE request`);
     response.setEncoding("utf8");
     let buffer = "";
-    let heldReturn = "";
+    let afterReturn = false;
     response.on("data", (chunk) => {
-      // A "\r" that ends a chunk may be the first half of a "\r\n"; it waits for the next chunk.
-      let text = heldReturn + chunk;
-      heldReturn = text.endsWith("\r") ? "\r" : "";
-      text = text.slice(0, text.length - heldReturn.length);
-      buffer += text.replace(/\r\n?/g, "\n");
+      if (chunk === "") return;
+      // A line ends at "\r\n", "\n" or "\r". A "\n" that opens a chunk after a closing "\r" is the second half of
+      // one "\r\n".
+      if (afterReturn && chunk.startsWith("\n")) chunk = chunk.slice(1);
+      afterReturn = chunk.endsWith("\r");
+      buffer += chunk.replace(/\r\n?/g, "\n");
       // A blank line ends an event; its `data:` lines are joined with a newline.
       for (let end = buffer.indexOf("\n\n"); end !== -1; end = buffer.indexOf("\n\n")) {
         let name = "message";
@@ -98,7 +101,7 @@ const request = (sseUrl.protocol === "https:" ? https : http).get(
           else if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
         }
         buffer = buffer.slice(end + 2);
-        if (data.length) onEvent(name, data.join("\n"));
+        if (data.join("").trim()) onEvent(name, data.join("\n"));
       }
     });
     response.on("end", () => fail("the server closed the SSE stream"));

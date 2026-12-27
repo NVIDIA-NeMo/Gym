@@ -18,11 +18,12 @@ from responses_api_agents.codex_agent.app import SSE_BRIDGE_FILE, SSE_BRIDGE_HEA
 
 
 BRIDGE = Path(__file__).parents[1] / SSE_BRIDGE_FILE
+BIG = 12345678901234567890
 pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="Node is required for the SSE bridge")
 
 
 @contextmanager
-def sse_server(*, post_status=202, endpoint="/messages?session=1"):
+def sse_server(*, post_status=202, endpoint="/messages?session=1", redirect_to=None):
     """An MCP server over SSE that answers each posted request with its id, and records what it received."""
     received = {"posted": [], "headers": []}
     events = Queue()
@@ -54,13 +55,16 @@ def sse_server(*, post_status=202, endpoint="/messages?session=1"):
             message = json.loads(self.rfile.read(int(self.headers["content-length"])))
             received["posted"].append((self.path, self.headers.get("x-token"), message))
             self.send_response(post_status)
+            if redirect_to:
+                self.send_header("location", redirect_to)
             self.send_header("content-length", "0")
             self.end_headers()
             if "id" in message:
-                # The reply's JSON is spread over several data lines, which the bridge must write as one line.
-                reply = {"jsonrpc": "2.0", "id": message["id"], "result": {"echo": message["method"]}}
-                data = "".join(f"data: {line}\n" for line in json.dumps(reply, indent=1).split("\n"))
-                events.put(f"event: message\n{data}\n".encode())
+                # The reply's JSON is spread over several data lines, which the bridge must write as one line, and
+                # holds a number too large for a float. Its lines end with a lone "\r", the last one closing a chunk.
+                reply = {"jsonrpc": "2.0", "id": message["id"], "result": {"echo": message["method"], "big": BIG}}
+                data = "".join(f"data: {line}\r" for line in json.dumps(reply, indent=1).split("\n"))
+                events.put(f"event: message\r{data}\r".encode())
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     Thread(target=server.serve_forever, daemon=True).start()
@@ -98,23 +102,36 @@ def test_messages_are_relayed_in_both_directions_with_the_grants_headers():
         replies = [json.loads(process.stdout.readline()) for _ in requests]
         process.stdin.close()
         assert process.wait(timeout=30) == 0, process.stderr.read()
-    assert replies == [{"jsonrpc": "2.0", "id": number, "result": {"echo": f"call-{number}"}} for number in (1, 2, 3)]
+    assert replies == [
+        {"jsonrpc": "2.0", "id": number, "result": {"echo": f"call-{number}", "big": BIG}} for number in (1, 2, 3)
+    ]
     # Posted to the endpoint the server named, in the order written, each with the grant's header.
     assert received["posted"] == [("/messages?session=1", "token-1", message) for message in [*requests, notification]]
     assert received["headers"] == ["token-1"]
 
 
-def test_an_endpoint_on_another_origin_is_refused_before_any_message_is_posted():
-    with sse_server(endpoint="http://127.0.0.1:1/messages") as (url, received):
-        result = run_bridge(url, '{"jsonrpc": "2.0", "id": 1, "method": "initialize"}\n', headers={"X-Token": "t"})
+INITIALIZE = '{"jsonrpc": "2.0", "id": 1, "method": "initialize"}\n'
+
+
+def test_an_endpoint_on_another_origin_is_refused_and_gets_no_message():
+    with sse_server() as (other_url, other), sse_server(endpoint=other_url) as (url, _):
+        result = run_bridge(url, INITIALIZE, headers={"X-Token": "t"})
     assert result.returncode == 1
-    assert "the server named an endpoint on another origin: http://127.0.0.1:1" in result.stderr
-    assert received["posted"] == []
+    assert "the server named an endpoint on another origin" in result.stderr
+    assert other == {"posted": [], "headers": []}
+
+
+def test_a_redirected_post_is_not_followed_to_another_server():
+    with sse_server() as (other_url, other), sse_server(post_status=307, redirect_to=other_url) as (url, _):
+        result = run_bridge(url, INITIALIZE, headers={"X-Token": "t"})
+    assert result.returncode == 1
+    assert "could not post a message" in result.stderr
+    assert other == {"posted": [], "headers": []}
 
 
 def test_a_refused_post_ends_the_bridge_with_the_status():
     with sse_server(post_status=500) as (url, _):
-        result = run_bridge(url, '{"jsonrpc": "2.0", "id": 1, "method": "initialize"}\n')
+        result = run_bridge(url, INITIALIZE)
     assert result.returncode == 1
     assert "the server answered 500 to a posted message" in result.stderr
 
