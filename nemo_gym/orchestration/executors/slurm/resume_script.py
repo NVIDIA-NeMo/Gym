@@ -296,9 +296,10 @@ _gym_stop_if_blocked() {{
 _gym_end_if_complete() {{
     [[ ! -s "$_incomplete_file" ]] || grep -q '^{provisional_marker_prefix}' "$_incomplete_file" 2>/dev/null || return 0
     _gym_run_complete || return 0
-    _gym_stop_if_blocked
-    if _gym_export_required && ! _gym_receipt_current; then
-        _gym_stop_incomplete "{export_receipt_missing_reason}"
+    if _gym_export_required; then
+        # Only the receipt check reads the rollouts of a complete run.
+        _gym_stop_if_blocked
+        _gym_receipt_current || _gym_stop_incomplete "{export_receipt_missing_reason}"
     fi
     rm -f "$_incomplete_file"
     echo "Run complete: the Store covers all $_gym_complete_rollouts expected rollouts and $_gym_export_note; job ${{SLURM_JOB_ID:-}} ends the chain with nothing to recover."

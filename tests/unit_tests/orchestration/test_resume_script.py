@@ -1735,6 +1735,8 @@ def test_a_complete_run_without_a_current_export_receipt_names_the_missing_expor
 )
 def test_a_complete_run_that_exports_nothing_needs_no_receipt(tmp_path, monkeypatch, config, said):
     _finished_run(tmp_path, monkeypatch, config=config, receipt=None)
+    # Nothing reads the rollouts any more, so a read that blocks changes nothing.
+    _block_reads_of_the_results(tmp_path, monkeypatch)
     (tmp_path / ".gym_job_chain").write_text("100\n")
     result = _run_prologue(tmp_path, ResumeConfig(), "TIMEOUT")
 
