@@ -1332,6 +1332,27 @@ def test_messages_ping_events_do_not_count_toward_time_to_first_token(tmp_path):
     assert call.latency_ttft_ms >= 200
 
 
+def test_non_streamed_response_has_no_time_to_first_token(tmp_path):
+    """A JSON body arrives whole, so the time to its first chunk is the whole call, not a time to first token."""
+    import asyncio
+
+    app = FastAPI()
+
+    @app.post("/v1/responses")
+    async def _respond(body: dict = Body()) -> dict:
+        await asyncio.sleep(0.05)
+        return {"id": "resp_1", "object": "response", "status": "completed", "output": []}
+
+    _install_capture(app, tmp_path)
+
+    assert TestClient(app).post("/ng-rollout/whole/v1/responses", json={"input": "x"}).status_code == 200
+
+    [call] = read_model_call_records(CaptureStore(tmp_path), "whole")
+    assert call.error_category is None
+    assert call.latency_total_ms >= 50
+    assert call.latency_ttft_ms is None
+
+
 def test_capture_reassembles_streamed_anthropic_sse(tmp_path):
     """Streamed (SSE) /v1/messages calls are forwarded unchanged AND reassembled into the final
     response, so token stats / tool calls / reasoning are captured like a non-streamed call."""
