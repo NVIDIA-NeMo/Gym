@@ -3,7 +3,7 @@
 
 // Lets Codex, whose MCP client speaks stdio and streamable HTTP only, use an MCP server that speaks the SSE
 // transport. Codex starts this script as a stdio MCP server; the script relays each JSON-RPC message between its own
-// stdin/stdout and the SSE server, and changes none of them.
+// stdin/stdout and the SSE server. A message from the server is written as one line; nothing else in it changes.
 //
 //   node mcp_sse_bridge.mjs <SSE URL>
 //
@@ -52,14 +52,25 @@ function finish() {
   posting.finally(() => process.exit(0));
 }
 
+// A server that never names its endpoint would hold the messages, and the bridge, forever.
+const ENDPOINT_WAIT_MS = 30000;
+const endpointWait = setTimeout(
+  () => fail(`the server named no endpoint within ${ENDPOINT_WAIT_MS / 1000} seconds`),
+  ENDPOINT_WAIT_MS,
+);
+
 function onEvent(name, data) {
   if (name === "endpoint") {
+    clearTimeout(endpointWait);
     postUrl = new URL(data.trim(), sseUrl);
+    // The grant's headers go only to the server the grant names.
+    if (postUrl.origin !== sseUrl.origin) fail(`the server named an endpoint on another origin: ${postUrl.origin}`);
     for (const message of waiting.splice(0)) send(message);
     if (stdinEnded) finish();
   } else if (name === "message") {
-    // Written again as one line: the stdio transport ends a message at a newline.
-    process.stdout.write(JSON.stringify(JSON.parse(data)) + "\n");
+    // The stdio transport ends a message at a newline. JSON holds a raw newline only between its tokens, so a
+    // message spread over several data lines becomes one line without being parsed.
+    process.stdout.write(data.replace(/\n/g, " ") + "\n");
   }
 }
 
@@ -71,8 +82,13 @@ const request = (sseUrl.protocol === "https:" ? https : http).get(
     if (response.statusCode !== 200) fail(`the server answered ${response.statusCode} to the SSE request`);
     response.setEncoding("utf8");
     let buffer = "";
+    let heldReturn = "";
     response.on("data", (chunk) => {
-      buffer = (buffer + chunk).replace(/\r\n?/g, "\n");
+      // A "\r" that ends a chunk may be the first half of a "\r\n"; it waits for the next chunk.
+      let text = heldReturn + chunk;
+      heldReturn = text.endsWith("\r") ? "\r" : "";
+      text = text.slice(0, text.length - heldReturn.length);
+      buffer += text.replace(/\r\n?/g, "\n");
       // A blank line ends an event; its `data:` lines are joined with a newline.
       for (let end = buffer.indexOf("\n\n"); end !== -1; end = buffer.indexOf("\n\n")) {
         let name = "message";
