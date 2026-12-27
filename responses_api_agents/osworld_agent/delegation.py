@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import logging
+import time
+from collections.abc import Callable
 from io import BytesIO
 from typing import Literal, Protocol
 
@@ -13,7 +15,7 @@ from PIL import Image
 from pydantic import BaseModel
 
 from responses_api_agents.osworld_agent.canonical_agent import CanonicalNemotronAgent
-from responses_api_agents.osworld_agent.client import MessagesModelFn
+from responses_api_agents.osworld_agent.client import DesktopLoop, MessagesModelFn, StepRecord
 
 
 _LOG = logging.getLogger(__name__)
@@ -72,47 +74,80 @@ class OSWorldDelegate:
 
         self._agent.call_llm = call_llm
 
-    async def run_on_session(self, goal: str) -> DelegationResult:
-        """Work on the current desktop without resetting, evaluating or releasing it."""
+    def _observe(self) -> dict:
+        anyio.from_thread.check_cancelled()
+        screenshot = self._controller.get_screenshot()
+        if not screenshot:
+            raise RuntimeError("No guest screenshot")
+        # The parser projects normalized coordinates onto the current screen.
+        with Image.open(BytesIO(screenshot)) as image:
+            self._agent.screen_size = image.size
+        return {"screenshot": screenshot}
+
+    def _drive(self, goal: str, loop: DesktopLoop) -> None:
+        """Adapt the live guest to the same step interface as DesktopEnv."""
+        obs = self._observe()
+
+        def step(action: str, delay: float) -> tuple:
+            nonlocal obs
+            # A synchronous prediction can outlive cancellation. Never execute its late reply.
+            anyio.from_thread.check_cancelled()
+            if action in {"DONE", "FAIL"}:
+                return obs, 0.0, True, {}
+            if action != "WAIT":
+                result = self._controller.execute_python_command(action)
+                if result is None:
+                    # A lost reply leaves the action's outcome unknown. Do not replay it.
+                    raise RuntimeError("Missing execution reply")
+                self._agent.record_execution_result(action, result)
+            time.sleep(delay)
+            obs = self._observe()
+            return obs, 0.0, False, {}
+
+        loop.run(
+            instruction=goal,
+            obs=obs,
+            predict=lambda current: self._agent.predict(goal, current),
+            step=step,
+            max_steps=self._agent.max_steps,
+            sleep_after_execution=0.5,
+            python_execution=self._agent.model_protocol.python_execution,
+        )
+
+    async def run_on_session(
+        self, goal: str, *, on_step: Callable[[StepRecord], None] | None = None
+    ) -> DelegationResult:
+        """Run on the current desktop. An optional in-process observer receives private steps on the worker thread."""
         try:
             self._lock.acquire_nowait()
         except anyio.WouldBlock:
             return DelegationResult(status="busy", steps=0)
 
-        steps = 0
+        loop = DesktopLoop(on_step=on_step)
         try:
             with anyio.fail_after(self._timeout_seconds):
-                agent = self._agent
-                for _ in range(agent.max_steps):
-                    screenshot = await anyio.to_thread.run_sync(self._controller.get_screenshot)
-                    if not screenshot:
-                        return DelegationResult(status="desktop_error", steps=steps)
-                    # The parser projects normalized coordinates onto the current screen.
-                    with Image.open(BytesIO(screenshot)) as image:
-                        agent.screen_size = image.size
-                    steps += 1
-                    _, actions, info = await anyio.to_thread.run_sync(agent.predict, goal, {"screenshot": screenshot})
-                    # A synchronous prediction can outlive cancellation. Never execute its late reply.
-                    await anyio.lowlevel.checkpoint()
-                    if info.get("stop_rollout") or info.get("termination_source") == "parser_error":
-                        return DelegationResult(status="agent_stopped", steps=steps)
-                    for action in actions:
-                        if action in {"DONE", "FAIL"}:
-                            return DelegationResult(status="done" if action == "DONE" else "failed", steps=steps)
-                        if action != "WAIT":
-                            result = await anyio.to_thread.run_sync(self._controller.execute_python_command, action)
-                            if result is None:
-                                # A lost reply leaves the action's outcome unknown. Do not replay it.
-                                return DelegationResult(status="desktop_error", steps=steps)
-                            agent.record_execution_result(action, result)
-                        await anyio.sleep(0.5)
-                return DelegationResult(status="step_limit", steps=steps)
+                # Keep the lock until in-flight synchronous guest work has stopped.
+                await anyio.to_thread.run_sync(self._drive, goal, loop)
+                await anyio.lowlevel.checkpoint()
+            steps = loop.step_count
+            info = loop.last_step.info.get("agent", {}) if loop.last_step else {}
+            if loop.timed_out or loop.operation_failure_reason in {"model_timeout", "action_timeout"}:
+                return DelegationResult(status="timeout", steps=steps)
+            if loop.agent_stop_reason or info.get("termination_source") == "parser_error":
+                return DelegationResult(status="agent_stopped", steps=steps)
+            if loop.error:
+                return DelegationResult(status="desktop_error", steps=steps)
+            if loop.agent_terminal_action == "DONE":
+                return DelegationResult(status="done", steps=steps)
+            if loop.agent_terminal_action == "FAIL":
+                return DelegationResult(status="failed", steps=steps)
+            return DelegationResult(status="step_limit", steps=steps)
         except TimeoutError:
-            return DelegationResult(status="timeout", steps=steps)
+            return DelegationResult(status="timeout", steps=loop.step_count)
         except Exception as exc:
             # Controller errors and model payloads can contain private desktop data.
-            _LOG.error("OSWorld delegation failed after %d predictions (%s)", steps, type(exc).__name__)
-            return DelegationResult(status="desktop_error", steps=steps)
+            _LOG.error("OSWorld delegation failed after %d predictions (%s)", loop.step_count, type(exc).__name__)
+            return DelegationResult(status="desktop_error", steps=loop.step_count)
         finally:
             self._agent.reset()
             self._lock.release()

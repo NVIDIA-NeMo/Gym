@@ -1,8 +1,10 @@
 # OSWorld Responses API Agent
 
-The OSWorld agent runs complete desktop-computer tasks through NeMo Gym. The
-agent and benchmark stay in the Gym process; only the OSWorld desktop
-container/VM lifecycle moves into Gym Docker Sandbox. Each `/run` request
+The OSWorld agent runs complete desktop tasks through NeMo Gym. The
+[optional MCP adapter](#delegate-a-desktop-goal-from-opencode-or-codex)
+also lets a parent harness delegate goals inside an existing guest.
+
+On the standard Gym path, each `/run` request
 creates an OSWorld `DesktopEnv`, sends observations to the configured model,
 parses and executes actions, invokes OSWorld's inline evaluator, and returns
 the trajectory and reward in Gym's Responses API shape.
@@ -89,6 +91,41 @@ to the attempt, with provider credentials kept outside the guest.
            Environment Server → release VM and return score
 ```
 
+### Two entry points share the execution loop
+
+**Gym's `/run` endpoint and the MCP tool both use `DesktopLoop.run()`.**
+The loop takes the initial observation and two operations, `predict` and
+`step`. It applies the step budget, dispatches actions, handles stop signals
+and records each prediction as a `StepRecord`.
+
+```text
+   Gym Agent Server                         MCP server
+   OSWorldAgent.run()                     osworld_run(goal)
+           │                                     │
+   run_osworld_task()                   OSWorldDelegate
+           │                                     │
+           └──────────────────┬──────────────────┘
+                              │
+                       DesktopLoop.run()
+                         /            \
+                      predict         step
+                         │              │
+                  Agent policy     Desktop interface
+```
+
+| Entry point | Policy | Desktop interface | Lifecycle and evidence |
+| --- | --- | --- | --- |
+| Gym `/run` | Configured runner | `DesktopEnv.step` | Gym prepares the task, retains the step records, evaluates, decides training eligibility and closes the environment. |
+| MCP `osworld_run` | `CanonicalNemotronAgent` | Live guest controller | The owner supplies the VM and verifies it once. The delegate can report steps to a local observer. The parent gets only `status` and `steps`. |
+
+`CanonicalNemotronAgent` is the policy used by the
+[FlashREINFORCE configuration](../../benchmarks/osworld/configs/osworld_nemo_rl_agentenv_flashreinforce.yaml).
+It builds prompts, compacts screenshot history, parses actions and renders
+execution feedback. The default Gym runner remains `gym_pyautogui`.
+The parent and specialist may use one model endpoint if the model supports
+both the parent's tools and the specialist's image inputs and action format.
+Each role has its own history and incurs its own inference cost.
+
 ### One episode, multiple goals
 
 1. The episode owner prepares a disposable task VM and resets its desktop
@@ -127,13 +164,23 @@ needs to retain.
   separate from a standalone OSWorld policy run.
 - **Training.** For parent-only RL, freeze the specialist, capture the
   parent's policy tokens on its model server route and treat tool replies
-  as observations. Exclude specialist tokens from the parent loss. For
+  as observations. Exclude specialist tokens from the parent loss. A shared
+  live checkpoint changes both policies after an update. Use a frozen
+  snapshot for the specialist if it must remain fixed. For
   specialist or joint training, capture each policy separately. Link the
   episode, tool call and specialist model calls, preserve the exact inputs
   after compaction, sampled tokens, log probabilities and loss masks, and
   define how the final reward is assigned. The short MCP result cannot
   reconstruct those traces. This adapter does not implement joint credit
   assignment or export a training trajectory.
+
+An in-process caller can pass a synchronous callback with
+`await delegate.run_on_session(goal, on_step=records.append)` for a list
+it owns. It runs on the worker thread and can receive sensitive prompts,
+screenshots and model responses. Keep these records private and link them
+to the episode and delegation in the caller. The MCP tool exposes only
+`goal` and never sends these records to the parent. Recording a step does
+not automatically include its tokens in a training loss.
 
 ### Connect the harness
 

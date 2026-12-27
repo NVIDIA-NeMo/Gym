@@ -54,6 +54,7 @@ from responses_api_agents.osworld_agent.rollout_outcome import (
 )
 from responses_api_agents.osworld_agent.runner_registry import (
     MODEL_PROTOCOL_RUNNER_KINDS,
+    RunnerSpec,
     load_attr,
     resolve_runner_spec,
 )
@@ -1968,6 +1969,297 @@ def prepare_osworld_snapshot(
             LOG.exception("env.close() raised")
 
 
+@dataclass
+class DesktopLoop:
+    """Drive one goal on an already prepared desktop and keep the evidence for its owner.
+
+    The caller supplies prediction and step operations. Only the owner of the
+    episode can reset, verify, classify the rollout for training or close the VM.
+    """
+
+    on_step: Callable[[StepRecord], None] | None = None
+    # Pointer's IO context keeps this reference while the step number advances.
+    step_ref: List[int] = field(default_factory=lambda: [0], init=False)
+    last_step: StepRecord | None = field(default=None, init=False, repr=False)
+    error: Optional[str] = None
+    finished: bool = False
+    timed_out: bool = False
+    horizon_reached: bool = False
+    agent_terminal_action: Optional[str] = None
+    agent_forced_terminal: Optional[str] = None
+    agent_stop_reason: Optional[str] = None
+    agent_model_call_completed: Optional[bool] = None
+    operation_failure_reason: Optional[str] = None
+
+    @property
+    def step_count(self) -> int:
+        return self.step_ref[0]
+
+    def _record(self, record: StepRecord) -> None:
+        # The owner decides whether to retain snapshots and model-call evidence.
+        self.last_step = record
+        if self.on_step is not None:
+            self.on_step(record)
+
+    def run(
+        self,
+        *,
+        instruction: str,
+        obs: Dict[str, Any],
+        predict: Callable[[Dict[str, Any]], Any],
+        step: Callable[[Any, float], tuple],
+        max_steps: int,
+        sleep_after_execution: float,
+        task_logger: logging.Logger | None = None,
+        task_artifacts: Optional[_TaskArtifacts] = None,
+        task_start: Optional[float] = None,
+        task_timeout: Optional[float] = None,
+        rollout_timeout_s: Optional[float] = None,
+        runner_spec: Optional[RunnerSpec] = None,
+        python_execution: str = "direct",
+    ) -> None:
+        initial_screenshot = _save_task_screenshot(task_artifacts, 0, obs)
+        _append_task_trajectory(
+            task_artifacts,
+            {
+                "event": "initial_state",
+                "step_num": 0,
+                "instruction": instruction,
+                "screenshot_file": initial_screenshot,
+                **_observation_identity(obs),
+            },
+        )
+
+        loop_start = time.monotonic()
+        for step_idx in range(max_steps):
+            if rollout_timeout_s is not None and time.monotonic() - loop_start > rollout_timeout_s:
+                self.error = f"rollout_timeout_s exceeded ({rollout_timeout_s}s) at step {step_idx}"
+                self.timed_out = True
+                if task_logger is not None:
+                    task_logger.warning(self.error)
+                _append_task_trajectory(
+                    task_artifacts,
+                    {"event": "timeout", "step_num": step_idx + 1, "error": self.error},
+                )
+                break
+            if task_start is not None and task_timeout is not None and time.monotonic() - task_start > task_timeout:
+                self.error = f"task_timeout exceeded ({task_timeout}s) at step {step_idx}"
+                self.timed_out = True
+                if task_logger is not None:
+                    task_logger.warning(self.error)
+                _append_task_trajectory(
+                    task_artifacts,
+                    {"event": "timeout", "step_num": step_idx + 1, "error": self.error},
+                )
+                break
+            self.step_ref[0] = step_idx + 1
+            step_state = _observation_identity(obs)
+            agent_step_info: Dict[str, Any] = {}
+            try:
+                prediction = predict(obs)
+                if not isinstance(prediction, (list, tuple)) or len(prediction) not in {2, 3}:
+                    raise TypeError(
+                        f"Native OSWorld agent returned unsupported prediction shape: {type(prediction).__name__}"
+                    )
+                model_text, actions = prediction[:2]
+                if len(prediction) == 3 and isinstance(prediction[2], dict):
+                    agent_step_info = prediction[2]
+                model_text = strip_thinking(_model_response_content(model_text))
+                actions = _flatten_actions(actions)
+                stop_rollout = agent_step_info.get("stop_rollout", False)
+                if not isinstance(stop_rollout, bool):
+                    raise TypeError("Native OSWorld agent stop_rollout fact must be boolean")
+                if stop_rollout:
+                    raw_outcome = agent_step_info.get("agent_outcome")
+                    if not isinstance(raw_outcome, str) or not raw_outcome:
+                        raise ValueError("Native OSWorld agent stop_rollout requires agent_outcome")
+                    raw_model_call_completed = agent_step_info.get("model_call_completed")
+                    if not isinstance(raw_model_call_completed, bool):
+                        raise TypeError(
+                            "Native OSWorld agent stop_rollout requires boolean model_call_completed evidence"
+                        )
+                    if actions:
+                        raise ValueError("Native OSWorld agent cannot request stop_rollout and return actions")
+                    self.agent_stop_reason = raw_outcome
+                    self.agent_model_call_completed = raw_model_call_completed
+                if runner_spec is not None:
+                    if runner_spec.kind == "qwen3_omni_agent":
+                        actions = _merge_consecutive_pyautogui_actions(actions)
+                    if runner_spec.action_space == "computer_13":
+                        actions = [_normalize_prompt_agent_computer_13_action(action) for action in actions]
+            except (Exception, _PointerRetryDeadline) as exc:  # noqa: BLE001 — record + abort, don't crash the VM.
+                if isinstance(exc, _PointerRetryDeadline) and exc.task_deadline:
+                    self.timed_out = True
+                if isinstance(exc, OSWorldModelTimeoutError):
+                    self.operation_failure_reason = "model_timeout"
+                self.error = f"agent/model call failed at step {step_idx}: {exc}"
+                if task_logger is not None:
+                    task_logger.exception("Agent/model call failed at step %d", step_idx)
+                self._record(
+                    StepRecord(
+                        step=step_idx,
+                        model_text="",
+                        actions=[],
+                        reward=0.0,
+                        done=False,
+                        state=step_state,
+                        next_state=_observation_identity(obs),
+                    )
+                )
+                screenshot_file = _save_task_screenshot(task_artifacts, step_idx + 1, obs)
+                _append_task_trajectory(
+                    task_artifacts,
+                    {
+                        "event": "step",
+                        "step_num": step_idx + 1,
+                        "response": "",
+                        "actions": [],
+                        "reward": 0.0,
+                        "done": False,
+                        "error": self.error,
+                        "screenshot_file": screenshot_file,
+                        **_observation_identity(obs),
+                    },
+                )
+                break
+
+            if task_logger is not None:
+                task_logger.info("Step %d model response:\n%s", step_idx + 1, model_text)
+                task_logger.info("Step %d parsed actions: %r", step_idx + 1, actions)
+            if not actions:
+                # No parseable action — log the step and continue. The model
+                # gets another chance next iteration with a fresh screenshot.
+                self._record(
+                    StepRecord(
+                        step=step_idx,
+                        model_text=model_text,
+                        actions=[],
+                        reward=0.0,
+                        done=False,
+                        info={"agent": agent_step_info} if agent_step_info else {},
+                        state=step_state,
+                        next_state=_observation_identity(obs),
+                    )
+                )
+                screenshot_file = _save_task_screenshot(task_artifacts, step_idx + 1, obs)
+                _append_task_trajectory(
+                    task_artifacts,
+                    {
+                        "event": "step",
+                        "step_num": step_idx + 1,
+                        "response": model_text,
+                        "actions": [],
+                        "reward": 0.0,
+                        "done": False,
+                        "info": {"agent": agent_step_info} if agent_step_info else {},
+                        "screenshot_file": screenshot_file,
+                        **_observation_identity(obs),
+                    },
+                )
+                if self.agent_stop_reason is not None:
+                    if (
+                        self.agent_model_call_completed is False
+                        and self.agent_stop_reason != CONTEXT_LIMIT_STOP_REASON
+                    ):
+                        parse_failure = agent_step_info.get("parse_failure")
+                        failure_message = (
+                            parse_failure.get("last_error") if isinstance(parse_failure, Mapping) else None
+                        )
+                        self.error = f"model call failed at step {step_idx}: {failure_message or model_text}"
+                    break
+                continue
+
+            step_done = False
+            step_reward = 0.0
+            step_info: Dict[str, Any] = {}
+            for action in actions:
+                terminal_action = _terminal_action_name(action)
+                if terminal_action is not None:
+                    self.agent_terminal_action = terminal_action
+                    forced_terminal = agent_step_info.get("forced_terminal")
+                    self.agent_forced_terminal = forced_terminal if isinstance(forced_terminal, str) else None
+                if task_logger is not None:
+                    task_logger.info("Step %d executing action: %r", step_idx + 1, action)
+                execution_action = action
+                if python_execution == "exec" and isinstance(action, str) and action not in {"WAIT", "DONE", "FAIL"}:
+                    # DesktopEnv prepends imports separated by semicolons.
+                    # Execute the unchanged action as its own Python suite so
+                    # compound statements work after that host-owned preamble.
+                    # This wrapper also survives the remote Resources Server
+                    # path; neither the parser nor the model source is edited.
+                    execution_action = f"exec({action!r})"
+                try:
+                    obs, reward, done, info = step(execution_action, sleep_after_execution)
+                except Exception as exc:  # noqa: BLE001 - record bad model/controller actions.
+                    if isinstance(exc, (OSWorldActionTimeoutError, TimeoutError, requests.Timeout)):
+                        self.operation_failure_reason = "action_timeout"
+                    self.error = f"env.step() failed at step {step_idx}: {exc}"
+                    if task_logger is not None:
+                        task_logger.exception("Environment step failed at step %d for action %r", step_idx, action)
+                    break
+                step_reward += float(reward or 0.0)
+                step_info = info if isinstance(info, dict) else {"info": info}
+                if execution_action != action:
+                    step_info = dict(step_info)
+                    step_info["python_execution"] = "exec"
+                    step_info["execution_action"] = execution_action
+                if agent_step_info:
+                    step_info = dict(step_info)
+                    step_info.setdefault("agent", agent_step_info)
+                if done:
+                    step_done = True
+                    break
+                if _is_terminal_action(action):
+                    step_done = True
+                    break
+
+            self._record(
+                StepRecord(
+                    step=step_idx,
+                    model_text=model_text,
+                    actions=actions,
+                    reward=step_reward,
+                    done=step_done,
+                    info=step_info,
+                    state=step_state,
+                    next_state=_observation_identity(obs),
+                )
+            )
+            screenshot_file = _save_task_screenshot(task_artifacts, step_idx + 1, obs)
+            _append_task_trajectory(
+                task_artifacts,
+                {
+                    "event": "step",
+                    "step_num": step_idx + 1,
+                    "response": model_text,
+                    "actions": actions,
+                    "reward": step_reward,
+                    "done": step_done,
+                    "info": step_info,
+                    "error": self.error,
+                    "screenshot_file": screenshot_file,
+                    **_observation_identity(obs),
+                },
+            )
+            if task_logger is not None:
+                task_logger.info(
+                    "Step %d completed: reward=%s done=%s error=%r",
+                    step_idx + 1,
+                    step_reward,
+                    step_done,
+                    self.error,
+                )
+
+            if step_done:
+                self.finished = True
+                break
+            if self.error:
+                break
+
+        else:
+            self.horizon_reached = True
+
+
 def run_osworld_task(
     task_config: Dict[str, Any],
     model_fn: ModelFn,
@@ -2171,18 +2463,9 @@ def run_osworld_task(
 
     env: Optional[Any] = None
     steps: List[StepRecord] = []
-    obs_history: ObservationHistory = []
-    error: Optional[str] = None
-    finished = False
+    loop = DesktopLoop(on_step=steps.append)
     final_score = 0.0
-    timed_out = False
-    horizon_reached = False
     evaluation_completed = False
-    agent_terminal_action: Optional[str] = None
-    agent_forced_terminal: Optional[str] = None
-    agent_stop_reason: Optional[str] = None
-    agent_model_call_completed: Optional[bool] = None
-    operation_failure_reason: Optional[str] = None
     evaluation_error: Optional[str] = None
     proxy_setup_error = False
     sandbox_start_failure: Optional[Dict[str, Any]] = None
@@ -2250,7 +2533,6 @@ def run_osworld_task(
     # ${OSWORLD_RECORD_VIDEO_DIR}/{task_id}.mp4.
     _record_dir = os.environ.get("OSWORLD_RECORD_VIDEO_DIR", "")
     _recording_started = False
-    _current_step = [0]
     pointer_io_context_token: Optional[contextvars.Token[_PointerModelIOContext | None]] = None
 
     try:
@@ -2519,7 +2801,7 @@ def run_osworld_task(
                 event_context,
                 endpoint=anthropic_base_url,
                 served_model=policy_model_name,
-                step_ref=_current_step,
+                step_ref=loop.step_ref,
             )
             if pointer_io_context is not None:
                 pointer_io_context_token = _POINTER_MODEL_IO_CONTEXT.set(pointer_io_context)
@@ -2575,7 +2857,7 @@ def run_osworld_task(
                             "schema_version": 2,
                             "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                             "task_id": _safe_task_id(task_config),
-                            "step": _current_step[0],
+                            "step": loop.step_count,
                             "call_idx": idx,
                             "command": command or "",
                             "response": result if isinstance(result, dict) else {"_repr": repr(result)},
@@ -2624,261 +2906,41 @@ def run_osworld_task(
                 len(obs.get("screenshot") or b""),
             )
 
-        initial_screenshot = _save_task_screenshot(task_artifacts, 0, obs)
-        _append_task_trajectory(
-            task_artifacts,
-            {
-                "event": "initial_state",
-                "step_num": 0,
-                "instruction": instruction,
-                "screenshot_file": initial_screenshot,
-                **_observation_identity(obs),
-            },
-        )
+        obs_history: ObservationHistory = []
 
-        loop_start = time.monotonic()
-        for step_idx in range(max_steps):
-            if rollout_timeout_s is not None and time.monotonic() - loop_start > rollout_timeout_s:
-                error = f"rollout_timeout_s exceeded ({rollout_timeout_s}s) at step {step_idx}"
-                timed_out = True
-                task_logger.warning(error)
-                _append_task_trajectory(
-                    task_artifacts,
-                    {"event": "timeout", "step_num": step_idx + 1, "error": error},
-                )
-                break
-            if time.monotonic() - task_start > task_timeout:
-                error = f"task_timeout exceeded ({task_timeout}s) at step {step_idx}"
-                timed_out = True
-                task_logger.warning(error)
-                _append_task_trajectory(
-                    task_artifacts,
-                    {"event": "timeout", "step_num": step_idx + 1, "error": error},
-                )
-                break
-            _current_step[0] = step_idx + 1
-            step_state = _observation_identity(obs)
-            obs_entry = {
-                "screenshot_b64": _b64(obs.get("screenshot")),
-                "accessibility_tree": obs.get("accessibility_tree"),
+        def predict(observation: Dict[str, Any]):
+            if pointer_agent is not None:
+                return pointer_agent.predict(observation)
+            if native_agent is not None:
+                return native_agent.predict(instruction, observation)
+            entry = {
+                "screenshot_b64": _b64(observation.get("screenshot")),
+                "accessibility_tree": observation.get("accessibility_tree"),
             }
-            history_window = obs_history[-max_trajectory_length:] if max_trajectory_length else []
+            history = obs_history[-max_trajectory_length:] if max_trajectory_length else []
+            model_text = strip_thinking(model_fn(system_prompt, instruction, history + [entry]) or "")
+            obs_history.append(entry)
+            return model_text, parse_actions(model_text)
 
-            agent_step_info: Dict[str, Any] = {}
-            try:
-                if pointer_agent is not None:
-                    model_text, actions = pointer_agent.predict(obs)
-                    model_text = strip_thinking(model_text or "")
-                    actions = _flatten_actions(actions)
-                elif native_agent is not None:
-                    prediction = native_agent.predict(instruction, obs)
-                    if not isinstance(prediction, (list, tuple)) or len(prediction) not in {2, 3}:
-                        raise TypeError(
-                            f"Native OSWorld agent returned unsupported prediction shape: {type(prediction).__name__}"
-                        )
-                    model_text, actions = prediction[:2]
-                    if len(prediction) == 3 and isinstance(prediction[2], dict):
-                        agent_step_info = prediction[2]
-                    model_text = strip_thinking(_model_response_content(model_text))
-                    actions = _flatten_actions(actions)
-                    stop_rollout = agent_step_info.get("stop_rollout", False)
-                    if not isinstance(stop_rollout, bool):
-                        raise TypeError("Native OSWorld agent stop_rollout fact must be boolean")
-                    if stop_rollout:
-                        raw_outcome = agent_step_info.get("agent_outcome")
-                        if not isinstance(raw_outcome, str) or not raw_outcome:
-                            raise ValueError("Native OSWorld agent stop_rollout requires agent_outcome")
-                        raw_model_call_completed = agent_step_info.get("model_call_completed")
-                        if not isinstance(raw_model_call_completed, bool):
-                            raise TypeError(
-                                "Native OSWorld agent stop_rollout requires boolean model_call_completed evidence"
-                            )
-                        if actions:
-                            raise ValueError("Native OSWorld agent cannot request stop_rollout and return actions")
-                        agent_stop_reason = raw_outcome
-                        agent_model_call_completed = raw_model_call_completed
-                    if runner_spec.kind == "qwen3_omni_agent":
-                        actions = _merge_consecutive_pyautogui_actions(actions)
-                    if runner_spec.action_space == "computer_13":
-                        actions = [_normalize_prompt_agent_computer_13_action(action) for action in actions]
-                else:
-                    model_text = model_fn(system_prompt, instruction, history_window + [obs_entry])
-                    model_text = strip_thinking(model_text or "")
-                    actions = parse_actions(model_text)
-            except (Exception, _PointerRetryDeadline) as exc:  # noqa: BLE001 — record + abort, don't crash the VM.
-                if isinstance(exc, _PointerRetryDeadline) and exc.task_deadline:
-                    timed_out = True
-                if isinstance(exc, OSWorldModelTimeoutError):
-                    operation_failure_reason = "model_timeout"
-                error = f"agent/model call failed at step {step_idx}: {exc}"
-                task_logger.exception("Agent/model call failed at step %d", step_idx)
-                steps.append(
-                    StepRecord(
-                        step=step_idx,
-                        model_text="",
-                        actions=[],
-                        reward=0.0,
-                        done=False,
-                        state=step_state,
-                        next_state=_observation_identity(obs),
-                    )
-                )
-                screenshot_file = _save_task_screenshot(task_artifacts, step_idx + 1, obs)
-                _append_task_trajectory(
-                    task_artifacts,
-                    {
-                        "event": "step",
-                        "step_num": step_idx + 1,
-                        "response": "",
-                        "actions": [],
-                        "reward": 0.0,
-                        "done": False,
-                        "error": error,
-                        "screenshot_file": screenshot_file,
-                        **_observation_identity(obs),
-                    },
-                )
-                break
-
-            task_logger.info("Step %d model response:\n%s", step_idx + 1, model_text)
-            task_logger.info("Step %d parsed actions: %r", step_idx + 1, actions)
-            if not actions:
-                # No parseable action — log the step and continue. The model
-                # gets another chance next iteration with a fresh screenshot.
-                steps.append(
-                    StepRecord(
-                        step=step_idx,
-                        model_text=model_text,
-                        actions=[],
-                        reward=0.0,
-                        done=False,
-                        info={"agent": agent_step_info} if agent_step_info else {},
-                        state=step_state,
-                        next_state=_observation_identity(obs),
-                    )
-                )
-                obs_history.append(obs_entry)
-                screenshot_file = _save_task_screenshot(task_artifacts, step_idx + 1, obs)
-                _append_task_trajectory(
-                    task_artifacts,
-                    {
-                        "event": "step",
-                        "step_num": step_idx + 1,
-                        "response": model_text,
-                        "actions": [],
-                        "reward": 0.0,
-                        "done": False,
-                        "info": {"agent": agent_step_info} if agent_step_info else {},
-                        "screenshot_file": screenshot_file,
-                        **_observation_identity(obs),
-                    },
-                )
-                if agent_stop_reason is not None:
-                    if agent_model_call_completed is False and agent_stop_reason != CONTEXT_LIMIT_STOP_REASON:
-                        parse_failure = agent_step_info.get("parse_failure")
-                        failure_message = (
-                            parse_failure.get("last_error") if isinstance(parse_failure, Mapping) else None
-                        )
-                        error = f"model call failed at step {step_idx}: {failure_message or model_text}"
-                    break
-                continue
-
-            step_done = False
-            step_reward = 0.0
-            step_info: Dict[str, Any] = {}
-            for action in actions:
-                terminal_action = _terminal_action_name(action)
-                if terminal_action is not None:
-                    agent_terminal_action = terminal_action
-                    forced_terminal = agent_step_info.get("forced_terminal")
-                    agent_forced_terminal = forced_terminal if isinstance(forced_terminal, str) else None
-                task_logger.info("Step %d executing action: %r", step_idx + 1, action)
-                execution_action = action
-                protocol = getattr(native_agent, "model_protocol", None)
-                if (
-                    getattr(protocol, "python_execution", "direct") == "exec"
-                    and isinstance(action, str)
-                    and action not in {"WAIT", "DONE", "FAIL"}
-                ):
-                    # DesktopEnv prepends imports separated by semicolons.
-                    # Execute the unchanged action as its own Python suite so
-                    # compound statements work after that host-owned preamble.
-                    # This wrapper also survives the remote Resources Server
-                    # path; neither the parser nor the model source is edited.
-                    execution_action = f"exec({action!r})"
-                try:
-                    obs, reward, done, info = env.step(execution_action, sleep_after_execution)
-                except Exception as exc:  # noqa: BLE001 - record bad model/controller actions.
-                    if isinstance(exc, (OSWorldActionTimeoutError, TimeoutError, requests.Timeout)):
-                        operation_failure_reason = "action_timeout"
-                    error = f"env.step() failed at step {step_idx}: {exc}"
-                    task_logger.exception("Environment step failed at step %d for action %r", step_idx, action)
-                    break
-                step_reward += float(reward or 0.0)
-                step_info = info if isinstance(info, dict) else {"info": info}
-                if execution_action != action:
-                    step_info = dict(step_info)
-                    step_info["python_execution"] = "exec"
-                    step_info["execution_action"] = execution_action
-                if agent_step_info:
-                    step_info = dict(step_info)
-                    step_info.setdefault("agent", agent_step_info)
-                if done:
-                    step_done = True
-                    break
-                if _is_terminal_action(action):
-                    step_done = True
-                    break
-
-            steps.append(
-                StepRecord(
-                    step=step_idx,
-                    model_text=model_text,
-                    actions=actions,
-                    reward=step_reward,
-                    done=step_done,
-                    info=step_info,
-                    state=step_state,
-                    next_state=_observation_identity(obs),
-                )
-            )
-            obs_history.append(obs_entry)
-            screenshot_file = _save_task_screenshot(task_artifacts, step_idx + 1, obs)
-            _append_task_trajectory(
-                task_artifacts,
-                {
-                    "event": "step",
-                    "step_num": step_idx + 1,
-                    "response": model_text,
-                    "actions": actions,
-                    "reward": step_reward,
-                    "done": step_done,
-                    "info": step_info,
-                    "error": error,
-                    "screenshot_file": screenshot_file,
-                    **_observation_identity(obs),
-                },
-            )
-            task_logger.info(
-                "Step %d completed: reward=%s done=%s error=%r",
-                step_idx + 1,
-                step_reward,
-                step_done,
-                error,
-            )
-
-            if step_done:
-                finished = True
-                break
-            if error:
-                break
-
-        else:
-            horizon_reached = True
+        loop.run(
+            instruction=instruction,
+            obs=obs,
+            predict=predict,
+            step=env.step,
+            max_steps=max_steps,
+            sleep_after_execution=sleep_after_execution,
+            task_logger=task_logger,
+            task_artifacts=task_artifacts,
+            task_start=task_start,
+            task_timeout=task_timeout,
+            rollout_timeout_s=rollout_timeout_s,
+            runner_spec=runner_spec if native_agent is not None else None,
+            python_execution=getattr(getattr(native_agent, "model_protocol", None), "python_execution", "direct"),
+        )
 
         # Let the VM settle before scoring, mirroring lib_run_single.py.
         time.sleep(2)
-        rollout_error_before_evaluation = error
+        rollout_error_before_evaluation = loop.error
         try:
             eval_logger = pointer_logger if pointer_agent is not None else task_logger
             final_score = _evaluate_osworld_env(env, eval_logger, disable_gpu=evaluator_disable_gpu)
@@ -2887,7 +2949,7 @@ def run_osworld_task(
             evaluation_completed = True
         except Exception as exc:  # noqa: BLE001
             evaluation_error = f"env.evaluate() failed: {exc}"
-            error = evaluation_error
+            loop.error = evaluation_error
             task_logger.exception("Evaluator failed")
             final_score = 0.0
         try:
@@ -2904,12 +2966,12 @@ def run_osworld_task(
                 "score": final_score,
                 "status": "error" if evaluation_error else "completed",
                 "evaluator_func": evaluator_func,
-                "agent_terminal_action": agent_terminal_action,
-                "agent_declared_success": agent_terminal_action == "DONE",
+                "agent_terminal_action": loop.agent_terminal_action,
+                "agent_declared_success": loop.agent_terminal_action == "DONE",
                 "rollout_error_before_evaluation": rollout_error_before_evaluation,
                 "evaluation_error": evaluation_error,
                 "result_artifacts": result_artifacts,
-                "error": error,
+                "error": loop.error,
             },
         )
         if pointer_agent is not None and hasattr(pointer_agent, "log_usage"):
@@ -2919,12 +2981,12 @@ def run_osworld_task(
                 LOG.exception("PointerAgent.log_usage() failed")
 
     except _PointerRetryDeadline as exc:
-        timed_out = exc.task_deadline
-        error = f"{type(exc).__name__}: {exc}"
+        loop.timed_out = exc.task_deadline
+        loop.error = f"{type(exc).__name__}: {exc}"
         task_logger.exception("Pointer provider retry stopped outside an agent step")
     except Exception as exc:  # noqa: BLE001 — top-level guard so caller sees error not crash.
         proxy_setup_error = bool(requires_proxy and enable_proxy and rollout_phase == "environment_reset")
-        error = f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
+        loop.error = f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
         start_timeout = _guest_start_timeout(exc)
         if start_timeout is not None and start_timeout.is_infrastructure_failure:
             sandbox_start_failure = {
@@ -2966,23 +3028,23 @@ def run_osworld_task(
             clear_task_plugins()
             clear_frozen_evaluators()
 
-    reward = reward_from_score(reward_mode, final_score, agent_terminal_action)
+    reward = reward_from_score(reward_mode, final_score, loop.agent_terminal_action)
 
-    if timed_out:
+    if loop.timed_out:
         infrastructure_failure_reason = "timeout"
-    elif operation_failure_reason is not None:
-        infrastructure_failure_reason = operation_failure_reason
+    elif loop.operation_failure_reason is not None:
+        infrastructure_failure_reason = loop.operation_failure_reason
     elif evaluation_error:
         infrastructure_failure_reason = "evaluator_error"
     elif proxy_setup_error:
         infrastructure_failure_reason = "proxy_setup_error"
     elif (
-        agent_stop_reason is not None
-        and agent_model_call_completed is False
-        and agent_stop_reason != CONTEXT_LIMIT_STOP_REASON
+        loop.agent_stop_reason is not None
+        and loop.agent_model_call_completed is False
+        and loop.agent_stop_reason != CONTEXT_LIMIT_STOP_REASON
     ):
         infrastructure_failure_reason = "model_call_failed"
-    elif error:
+    elif loop.error:
         infrastructure_failure_reason = "rollout_error"
     else:
         infrastructure_failure_reason = None
@@ -2991,15 +3053,15 @@ def run_osworld_task(
         RolloutOutcomeFacts(
             evaluation_completed=evaluation_completed,
             infrastructure_failure_reason=infrastructure_failure_reason,
-            terminal_action=agent_terminal_action,
-            environment_done=finished and agent_terminal_action is None,
-            horizon_reached=horizon_reached,
-            policy_stop_reason=agent_stop_reason,
+            terminal_action=loop.agent_terminal_action,
+            environment_done=loop.finished and loop.agent_terminal_action is None,
+            horizon_reached=loop.horizon_reached,
+            policy_stop_reason=loop.agent_stop_reason,
             mask_unterminated=(
                 runner_spec.agent_kwargs.get("unterminated_episode_policy") == "mask"
                 or (
                     bool(runner_spec.agent_kwargs.get("mask_context_limit"))
-                    and agent_stop_reason == CONTEXT_LIMIT_STOP_REASON
+                    and loop.agent_stop_reason == CONTEXT_LIMIT_STOP_REASON
                 )
             ),
         )
@@ -3010,8 +3072,8 @@ def run_osworld_task(
             "OSWORLD_RUNTIME_ADMISSION|eligible=false|reason=%s|termination=%s|finished=%s|error=%r",
             outcome.runtime_admission_reason,
             outcome.termination_reason,
-            finished,
-            error,
+            loop.finished,
+            loop.error,
         )
     else:
         task_logger.info(
@@ -3021,14 +3083,14 @@ def run_osworld_task(
             outcome.horizon_reached,
         )
 
-    episode_end = _episode_end_kind(agent_terminal_action, agent_forced_terminal)
+    episode_end = _episode_end_kind(loop.agent_terminal_action, loop.agent_forced_terminal)
     if episode_end == "unterminated" and infrastructure_failure_reason is not None:
         episode_end = "aborted"
     print(
         "OSWORLD_EPISODE_END|"
         f"rollout_id={event_context.get('rollout_id', 'none')}|"
         f"episode_end={episode_end}|"
-        f"forced_terminal={agent_forced_terminal or 'none'}|"
+        f"forced_terminal={loop.agent_forced_terminal or 'none'}|"
         f"termination={outcome.termination_reason}|"
         f"steps={len(steps)}|"
         f"reward={reward}|"
@@ -3040,8 +3102,8 @@ def run_osworld_task(
         reward=reward,
         score=final_score,
         steps=steps,
-        error=error,
-        finished=finished,
+        error=loop.error,
+        finished=loop.finished,
         horizon_reached=outcome.horizon_reached,
         evaluation_completed=outcome.evaluation_completed,
         runtime_eligible=outcome.runtime_eligible,

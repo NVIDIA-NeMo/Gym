@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from responses_api_agents.osworld_agent import client as osworld_client
 from responses_api_agents.osworld_agent.delegation import DelegationResult, OSWorldDelegate
 from responses_api_agents.osworld_agent.harness_mcp import create_app
 
@@ -138,4 +139,93 @@ async def test_rejects_concurrent_writer_and_drops_a_late_prediction() -> None:
     finally:
         release.set()
     assert await task == DelegationResult(status="timeout", steps=1)
+    assert desktop.commands == []
+
+
+async def test_rollout_and_delegation_share_the_same_desktop_steps(monkeypatch, tmp_path) -> None:
+    """Same inputs and replies must yield the same observations, decisions and execution feedback."""
+    owner_events = []
+    owned = Desktop()
+    attached = Desktop()
+
+    class TaskEnv:
+        def __init__(self, **_kwargs):
+            self.controller = owned
+
+        def reset(self, task_config):
+            owner_events.append("reset")
+
+        def _get_obs(self):
+            return {"screenshot": self.controller.get_screenshot()}
+
+        def step(self, action, delay):
+            if action not in {"DONE", "FAIL", "WAIT"}:
+                self.controller.execute_python_command(action)
+            return self._get_obs(), 0.0, action in {"DONE", "FAIL"}, {}
+
+        def evaluate(self):
+            owner_events.append("evaluate")
+            return 1.0
+
+        def close(self):
+            owner_events.append("close")
+
+    load = osworld_client.load_attr
+    monkeypatch.setattr(osworld_client, "load_attr", lambda path: TaskEnv if path == "test.TaskEnv" else load(path))
+    monkeypatch.setenv("OSWORLD_COLD_BOOT_MIN_PNG_BYTES", "1")
+    prompts = []
+    replies = iter([_CLICK, _CLICK, _DONE] * 2)
+
+    def model(messages, payload):
+        prompts.append(messages)
+        return {"content": next(replies), "finish_reason": "stop"}
+
+    goal = "Click the corner twice"
+    rollout = osworld_client.run_osworld_task(
+        {"id": "shared", "instruction": goal},
+        model_fn=lambda *_: pytest.fail("unexpected text policy"),
+        messages_model_fn=model,
+        policy_model_name="specialist",
+        runner_name="nemotron_v3_nano_omni_agent",
+        env_class_path="test.TaskEnv",
+        agent_class_path="responses_api_agents.osworld_agent.canonical_agent.CanonicalNemotronAgent",
+        agent_kwargs={
+            "assistant_history_replay": "raw_full",
+            "context_overflow_policy": "stop",
+            "legacy_response_parser": True,
+            "canonical_harness": {"execution_feedback": True, "image_block_k": 2, "image_boundary_s": 1},
+        },
+        screen_size=(80, 60),
+        cache_dir=str(tmp_path),
+        max_steps=4,
+    )
+    assert rollout.error is None
+    assert rollout.evaluation_completed and rollout.score == 1
+    assert rollout.episode_end == "done"
+    records = []
+    delegated = await _delegate(attached, model).run_on_session(goal, on_step=records.append)
+    assert delegated == DelegationResult(status="done", steps=3)
+    assert owner_events == ["reset", "evaluate", "close"]
+    assert owned.commands == attached.commands == ["pyautogui.click(79, 59)"] * 2
+    assert len(prompts) == 6 and prompts[:3] == prompts[3:]
+    assert "private feedback" in json.dumps(prompts[1])
+    assert "[Image omitted for text cleaning]" in json.dumps(prompts[2])
+    assert len(rollout.steps) == len(records) == 3
+    assert records == rollout.steps
+    assert all(record.info["agent"]["model_calls"] for record in records)
+
+
+async def test_model_timeout_is_private_and_leaves_the_desktop_available() -> None:
+    desktop = Desktop()
+    replies = iter([osworld_client.OSWorldModelTimeoutError("private endpoint"), _DONE])
+
+    def model(*_args):
+        reply = next(replies)
+        if isinstance(reply, Exception):
+            raise reply
+        return {"content": reply}
+
+    delegate = _delegate(desktop, model)
+    assert await delegate.run_on_session("First") == DelegationResult(status="timeout", steps=1)
+    assert await delegate.run_on_session("Next") == DelegationResult(status="done", steps=1)
     assert desktop.commands == []
