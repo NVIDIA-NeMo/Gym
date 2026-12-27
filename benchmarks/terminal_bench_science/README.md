@@ -325,7 +325,7 @@ does not report `mean/partial_credit`.
 
 ## Profile
 
-`terminal_bench_science` (`miniswe.yaml`) runs mini-SWE 2.4.6 through the
+`terminal_bench_science` (`miniswe.yaml`) runs mini-SWE 3.1.0 through the
 [Harbor environment server](../../environment_servers/harbor/README.md) on the task folders of
 [`environments/harbor/terminal_bench_science`](../../environments/harbor/terminal_bench_science/README.md)
 (`gym dataset pull terminal_bench_science` fetches them). The server owns each task sandbox, its
@@ -342,6 +342,8 @@ The defaults follow Harbor's built-in `mini-swe-agent`:
 - No step limit.
 - No cost limit.
 - The package's `mini.yaml` prompts.
+- [Automatic compaction](../../responses_api_agents/mini_swe_agent/README.md#context-compaction) at 90% of the
+  served context window. Set `++miniswe_context_window` to vLLM's `--max-model-len` for a local model.
 - mini-SWE's 30-second `LocalEnvironment` command timeout.
 - An 8-hour wall-clock limit, every task's own budget.
 
@@ -523,7 +525,7 @@ gym eval run --benchmark terminal_bench_science --sandbox opensandbox \
   --exclude-tasks inverse-lithography,noisy-blackbox-optimization,protein-active-learning \
   --model-type vllm_model --model-url http://MODEL_HOST:8000/v1 \
   --model MODEL_NAME --output results/tbsci/rollouts.jsonl --concurrency 8 \
-  ++default_host=GYM_HOST_IP
+  ++default_host=GYM_HOST_IP ++miniswe_context_window=MODEL_CONTEXT_TOKENS
 ```
 
 The run prepares the pulled task folders first: it builds each task's agent, verifier and
