@@ -62,7 +62,7 @@ from nemo_gym.core import (
     agent_route_failure,
     failure_report_for,
 )
-from nemo_gym.core.failure_kinds import CANCELLED
+from nemo_gym.core.failure_kinds import AGENT_TIMEOUT, CANCELLED
 from nemo_gym.data.tasks.harbor import AGENT_TIMEOUT_METADATA_KEY
 from nemo_gym.sandbox import AsyncSandbox, DirectSandboxConnection, create_provider, resolve_provider_config
 from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyRequest, BaseVerifyResponse
@@ -907,7 +907,19 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
                 "terminus2_completed": str(terminus2_completed).lower(),
                 **({"terminus2_error_type": error_type} if error_type else {}),
                 **({"terminus2_error": error[-500:]} if error else {}),
+                # The agent's own deadline ended the run: named where the other harnesses name it (``report_outcome``)
+                # so a reader of the results, such as recovery's deadline check, finds it.
+                **(
+                    {
+                        AGENT_OUTCOME_METADATA_KEY: AgentOutcome(failure_kind=AGENT_TIMEOUT).model_dump_json(
+                            exclude_none=True
+                        )
+                    }
+                    if outcome == "timeout"
+                    else {}
+                ),
             },
+            **({"status": "incomplete"} if outcome == "timeout" else {}),
         )
 
         total_time = perf_counter() - start_time

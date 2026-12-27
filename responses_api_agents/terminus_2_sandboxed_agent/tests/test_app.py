@@ -1329,6 +1329,9 @@ class TestHarnessOutcomes:
         assert response.metadata["terminus2_completed"] == "false"
         assert response.metadata["terminus2_error_type"] == "TimeoutError"
         assert metrics["terminus2_completed"] is False
+        # Named as the other harnesses name their deadline, so recovery can read the faults of its window.
+        assert response.status == "incomplete"
+        assert response.metadata["ng_agent_outcome"] == '{"failure_kind":"agent_timeout"}'
 
     @pytest.mark.asyncio
     async def test_step_limit_is_verified(self, monkeypatch):
