@@ -5,6 +5,7 @@
 import json
 import shutil
 import subprocess
+import time
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -21,7 +22,7 @@ pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="Node is re
 
 
 @contextmanager
-def sse_server(*, post_status=202):
+def sse_server(*, post_status=202, endpoint="/messages?session=1"):
     """An MCP server over SSE that answers each posted request with its id, and records what it received."""
     received = {"posted": [], "headers": []}
     events = Queue()
@@ -37,8 +38,12 @@ def sse_server(*, post_status=202):
             self.send_response(200)
             self.send_header("content-type", "text/event-stream")
             self.end_headers()
-            # A relative endpoint, a comment line and CRLF line ends, as servers send them.
-            self.wfile.write(b": ping\r\n\r\nevent: endpoint\r\ndata: /messages?session=1\r\n\r\n")
+            # A comment line and CRLF line ends, as servers send them. The first chunk ends between a "\r" and its
+            # "\n", inside the endpoint event.
+            self.wfile.write(b": ping\r\n\r\nevent: endpoint\r")
+            self.wfile.flush()
+            time.sleep(0.2)
+            self.wfile.write(f"\ndata: {endpoint}\r\n\r\n".encode())
             self.wfile.flush()
             while (event := events.get()) is not None:
                 self.wfile.write(event)
@@ -97,6 +102,14 @@ def test_messages_are_relayed_in_both_directions_with_the_grants_headers():
     # Posted to the endpoint the server named, in the order written, each with the grant's header.
     assert received["posted"] == [("/messages?session=1", "token-1", message) for message in [*requests, notification]]
     assert received["headers"] == ["token-1"]
+
+
+def test_an_endpoint_on_another_origin_is_refused_before_any_message_is_posted():
+    with sse_server(endpoint="http://127.0.0.1:1/messages") as (url, received):
+        result = run_bridge(url, '{"jsonrpc": "2.0", "id": 1, "method": "initialize"}\n', headers={"X-Token": "t"})
+    assert result.returncode == 1
+    assert "the server named an endpoint on another origin: http://127.0.0.1:1" in result.stderr
+    assert received["posted"] == []
 
 
 def test_a_refused_post_ends_the_bridge_with_the_status():
