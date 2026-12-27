@@ -877,10 +877,7 @@ class OpenShellProvider:
                 timeout_seconds=timeout_seconds,
             )
         except Exception as e:
-            if _is_grpc_timeout(e):
-                return SandboxExecResult(
-                    stdout=None, stderr=str(e), return_code=SANDBOX_RUNTIME_RETURN_CODE, error_type="timeout"
-                )
+            # Includes the request's own deadline, which is past the command's timeout: the gateway did not answer.
             if _is_runtime_failure(e):
                 return SandboxExecResult(
                     stdout=None, stderr=str(e), return_code=SANDBOX_RUNTIME_RETURN_CODE, error_type="sandbox"

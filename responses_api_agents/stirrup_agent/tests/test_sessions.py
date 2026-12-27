@@ -8,13 +8,18 @@ import os
 import sys
 import threading
 import time
+from collections.abc import Awaitable, Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.testclient import TestClient
+from mcp.server import MCPServer
+from starlette.middleware.base import RequestResponseEndpoint
 
 from nemo_gym.agents import (
     ROLLOUT_STOP_METADATA_KEY,
@@ -27,7 +32,7 @@ from nemo_gym.agents import (
 )
 from nemo_gym.agents.utils.model_sidecar import ModelSidecar, ModelSidecarError
 from nemo_gym.client import ServerClient
-from nemo_gym.config import ModelServerRef, ResourcesServerRef
+from nemo_gym.config import ModelServerRef
 from nemo_gym.core import EpisodeId, TaskId
 from nemo_gym.sandbox import (
     AsyncSandbox,
@@ -40,14 +45,20 @@ from nemo_gym.sandbox import (
     python_runtime,
 )
 from nemo_gym.server_runtime import DirectHTTPToolAccess, MCPStreamableHTTPConnection, MCPToolAccess
+from nemo_gym.trajectory import transcript_to_atif
 from responses_api_agents.stirrup_agent import app, sandbox
 from responses_api_agents.stirrup_agent.app import StirrupAgentWrapper, StirrupAgentWrapperConfig
 from responses_api_agents.stirrup_agent.tests.fakes import _TOOLS, _call, _ModelServer, _Resources, _resources_app
 
 
 _EPISODE = EpisodeId(rollout_id="rollout", attempt=0)
-_TOOL_ACCESS = DirectHTTPToolAccess(
-    name="gdpval.direct_http", required=True, base_url="http://resources:8000", cookies={"session": "seeded"}
+_TOOL_ACCESS = DirectHTTPToolAccess.model_validate(
+    {
+        "name": "gdpval.direct_http",
+        "required": True,
+        "base_url": "http://resources:8000",
+        "cookies": {"session": "seeded"},
+    }
 )
 
 
@@ -64,7 +75,6 @@ def agent() -> StirrupAgentWrapper:
         port=8080,
         entrypoint="",
         name="stirrup_agent",
-        resources_server=ResourcesServerRef(type="resources_servers", name="gdpval_resources_server"),
         model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
         finish_tool_names=["finish", "abandon_task_finish"],
     )
@@ -650,15 +660,246 @@ def test_a_request_that_can_never_run_is_a_422_before_the_runner_starts(
     assert started == [], "nothing runs in the sandbox for a request that cannot succeed"
 
 
-def test_a_session_requiring_mcp_tools_is_rejected(client):
+def test_a_session_requiring_mcp_tools_is_rejected_when_mcp_is_disabled(client: TestClient) -> None:
     mcp = MCPToolAccess(
-        name="gdpval.mcp", required=True, connection=MCPStreamableHTTPConnection(url="http://resources:8000/mcp")
+        name="gdpval.mcp",
+        required=True,
+        connection=MCPStreamableHTTPConnection.model_validate({"url": "http://resources:8000/mcp"}),
     )
 
     response = _seed(client, sandbox_access=_sandbox_access(), tool_accesses=[_TOOL_ACCESS, mcp])
 
     assert response.status_code == 422
     assert "Stirrup does not support required MCP tool access: gdpval.mcp" in response.json()["detail"]
+
+
+_MCP_TOKEN = "test-filesystem-credential"
+type _Filesystem = tuple[MCPToolAccess, list[str], list[str]]
+
+
+@contextmanager
+def _serve_filesystem(*, delay_delete: Callable[[str], Awaitable[None]] | None = None) -> Iterator[_Filesystem]:
+    """Serve one authenticated, stateful MCP tool and record its calls and session closure."""
+    calls, terminated = [], []
+    server = MCPServer("filesystem")
+
+    @server.tool(structured_output=False)
+    def list_files(path: str) -> str:
+        """List the files in a directory."""
+        calls.append(path)
+        return "quarterly.csv"
+
+    web = FastAPI(lifespan=lambda _: server.session_manager.run())
+    web.mount("/", server.streamable_http_app())
+
+    @web.middleware("http")
+    async def authenticate(request: Request, call_next: RequestResponseEndpoint) -> Response:
+        token = request.headers.get("authorization")
+        if token != f"Bearer {_MCP_TOKEN}":
+            return Response(f"Invalid credential: {token}", status_code=403)
+        if request.method == "DELETE" and delay_delete is not None:
+            await delay_delete(request.headers["mcp-session-id"])
+        response = await call_next(request)
+        if request.method == "DELETE" and 200 <= response.status_code < 300:
+            terminated.append(request.headers["mcp-session-id"])
+        return response
+
+    with closing(_Resources(web)) as resources:
+        connection = MCPStreamableHTTPConnection.model_validate(
+            {"url": f"{resources.base_url}/mcp", "headers": {"Authorization": f"Bearer {_MCP_TOKEN}"}}
+        )
+        yield MCPToolAccess(name="filesystem", required=True, connection=connection), calls, terminated
+
+
+@pytest.fixture
+def filesystem() -> Iterator[_Filesystem]:
+    with _serve_filesystem() as server:
+        yield server
+
+
+@pytest.fixture
+def mcp_model(supervised_mcp_model: _ModelServer, monkeypatch: pytest.MonkeyPatch) -> _ModelServer:
+    # The Linux supervisor reads /proc. These sessions only run a foreground Python runner, so on
+    # other hosts the local provider can launch the staged command directly and wait for its exit.
+    if not Path("/proc/uptime").exists():
+
+        async def execute(session, *, stage_activation, collect, **kwargs):
+            command = await stage_activation()
+            result = await session.sandbox.exec(command.argv, cwd=session.workdir, timeout_s=60)
+            assert result.error_type is None and result.return_code == 0, result.stderr
+            session.artifacts = await collect()
+            return session.artifacts
+
+        monkeypatch.setattr(SandboxSession, "execute", execute)
+    return supervised_mcp_model
+
+
+@pytest.fixture
+def supervised_mcp_model(agent: StirrupAgentWrapper, monkeypatch: pytest.MonkeyPatch) -> Iterator[_ModelServer]:
+    agent.config.mcp_tools = True
+    agent.config.finish_tool_names = None
+    agent.config.finish_reason_as_answer = True
+    agent.config.code_exec = False
+    replies: list[dict | int | None] = [
+        _call("filesystem_list_files", json.dumps({"path": "/filesystem"})),
+        _call("finish", json.dumps({"reason": "The report is ready.", "paths": []})),
+    ]
+    with closing(_ModelServer(replies)) as model:
+        monkeypatch.setattr(StirrupAgentWrapper, "resolve_model_base_url", lambda *_: model.base_url)
+        yield model
+
+
+@pytest.mark.parametrize("borrowed", [True, False], ids=["borrowed", "owned"])
+def test_mcp_tool_reaches_the_model_and_finish_reaches_harbor(
+    agent: StirrupAgentWrapper,
+    client: TestClient,
+    root: Path,
+    filesystem: _Filesystem,
+    mcp_model: _ModelServer,
+    borrowed: bool,
+) -> None:
+    grant, calls, terminated = filesystem
+    if not borrowed:
+        agent.config.sandbox_provider = "sandbox"
+        agent.config.sandbox_config = {"workdir": str(root)}
+    access = _sandbox_access(str(root)) if borrowed else None
+    # Two grants can expose identically named tools and must keep independent sessions.
+    pdfs = grant.model_copy(update={"name": "pdfs"})
+    seeded = _seed(client, sandbox_access=access, tool_accesses=[grant, pdfs])
+    assert seeded.status_code == 200, seeded.text
+    try:
+        response = _respond(client)
+    finally:
+        closed = _close(client)
+
+    assert response.status_code == 200, response.text
+    assert closed.status_code == 200, closed.text
+    assert calls == ["/filesystem"]
+    assert len(set(terminated)) == 2
+    first, second = mcp_model.requests
+    tools = {tool["function"]["name"]: tool["function"] for tool in first["tools"]}
+    assert set(tools) == {"filesystem_list_files", "pdfs_list_files", "finish"}
+    assert tools["filesystem_list_files"]["parameters"]["required"] == ["path"]
+    result = second["messages"][-1]
+    assert result["role"] == "tool" and result["tool_call_id"] == "call-filesystem_list_files"
+    assert result["content"] == [{"type": "text", "text": "quarterly.csv"}]
+    assert _MCP_TOKEN not in json.dumps(mcp_model.requests) + response.text + closed.text
+    assert closed.json()["agent_observations"]["gaps"] == []
+    body = response.json()
+    assert body["status"] == "completed"
+    trajectory = transcript_to_atif(
+        "Write the report.", body["output"], session_id="session", agent_name="stirrup_agent", agent_version="1"
+    )
+    assert [call.function_name for step in trajectory.steps for call in step.tool_calls or []] == [
+        "filesystem_list_files",
+        "finish",
+    ]
+    last = trajectory.steps[-1]
+    assert (last.source, last.message) == ("agent", "The report is ready.")
+
+
+def test_stop_during_slow_mcp_disconnect_preserves_the_completed_report(
+    agent: StirrupAgentWrapper, root: Path, supervised_mcp_model: _ModelServer
+) -> None:
+    first_delete: Future[tuple[float, str]] = Future()
+    disconnecting: set[str] = set()
+    release = threading.Event()
+
+    async def delay_delete(session_id: str) -> None:
+        disconnecting.add(session_id)
+        # Snapshot the report before the server handles the first DELETE or the supervisor sends SIGTERM.
+        if not first_delete.done():
+            first_delete.set_result((time.monotonic(), output.read_text() if output.exists() else ""))
+        await asyncio.to_thread(release.wait, 30)
+
+    with (
+        _serve_filesystem(delay_delete=delay_delete) as (grant, calls, _),
+        TestClient(agent.setup_webserver()) as client,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        grants = [grant.model_copy(update={"name": name}) for name in ("filesystem", "pdfs", "docs", "sheets")]
+        seeded = _seed(client, sandbox_access=_sandbox_access(str(root)), tool_accesses=grants)
+        assert seeded.status_code == 200, seeded.text
+        state = agent._require_agent_session("agent-session")
+        assert isinstance(state, sandbox.StirrupSessionState)
+        output = Path(state.session.session_dir) / "output.json"
+        activation = pool.submit(_respond, client)
+        try:
+            started, before_stop = first_delete.result(timeout=60)
+            stop = client.post(f"/rollouts/{_EPISODE.capture_key}/stop", json={"reason": "budget"})
+            assert stop.status_code == 200 and stop.json()["stopped"], stop.text
+            assert before_stop, "The runner started disconnecting before it saved the report"
+            response = activation.result(timeout=5)
+            assert time.monotonic() - started < 5
+            assert len(disconnecting) == 4
+            assert state.session.expired
+            assert state.session.cleanup and state.session.cleanup["return_code"] == 0
+            assert json.loads(before_stop) == state.session.artifacts
+        finally:
+            release.set()
+            closed = _close(client)
+
+    assert calls == ["/filesystem"] and len(supervised_mcp_model.requests) == 2
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "completed" and ROLLOUT_STOP_METADATA_KEY not in body["metadata"]
+    finish, result, answer = body["output"][-3:]
+    assert finish["name"] == "finish" and finish["call_id"] == result["call_id"]
+    assert result["type"] == "function_call_output"
+    assert answer["role"] == "assistant" and answer["content"][0]["text"] == "The report is ready."
+    assert closed.status_code == 200, closed.text
+    assert closed.json()["agent_observations"]["records"][0]["status"] == "completed"
+
+
+@pytest.mark.parametrize("required", [True, False], ids=["required", "optional"])
+def test_an_unavailable_mcp_server_fails_before_inference_or_reports_a_gap(
+    client: TestClient, root: Path, filesystem: _Filesystem, mcp_model: _ModelServer, required: bool
+) -> None:
+    grant, calls, terminated = filesystem
+    unavailable = grant.model_copy(deep=True, update={"name": "pdfs", "required": required})
+    unavailable.connection.headers = {"Authorization": f"Bearer {_MCP_TOKEN}-expired"}
+    seeded = _seed(client, sandbox_access=_sandbox_access(str(root)), tool_accesses=[grant, unavailable])
+    assert seeded.status_code == 200, seeded.text
+    try:
+        if required:
+            with raises_agent_failure(RuntimeError, match="pdfs") as failure:
+                _respond(client)
+            assert _MCP_TOKEN not in str(failure.value)
+            assert mcp_model.requests == []
+            assert calls == []
+        else:
+            response = _respond(client)
+            assert response.status_code == 200, response.text
+            assert calls == ["/filesystem"]
+            offered = {tool["function"]["name"] for tool in mcp_model.requests[0]["tools"]}
+            assert offered == {"finish", "filesystem_list_files"}
+            assert _MCP_TOKEN not in response.text + json.dumps(mcp_model.requests)
+    finally:
+        closed = _close(client)
+    assert closed.status_code == 200, closed.text
+    assert len(terminated) == 1
+    assert _MCP_TOKEN not in closed.text
+    if not required:
+        (gap,) = closed.json()["agent_observations"]["gaps"]
+        assert gap["code"] == "mcp_server_skipped" and "pdfs" in gap["detail"]
+
+
+def test_a_required_mcp_tool_cannot_replace_a_direct_http_tool(
+    client: TestClient, root: Path, filesystem: _Filesystem, mcp_model: _ModelServer
+) -> None:
+    grant, calls, terminated = filesystem
+    direct = _TOOL_ACCESS.model_copy(update={"base_url": grant.connection.url})
+    seeded = _seed(client, sandbox_access=_sandbox_access(str(root)), tool_accesses=[direct, grant])
+    assert seeded.status_code == 200, seeded.text
+    tool = {"name": "filesystem_list_files", "type": "function", "parameters": {"type": "object"}, "strict": None}
+    try:
+        with raises_agent_failure(RuntimeError, match="filesystem"):
+            _respond(client, {"input": "List files.", "model": "policy", "tools": [tool]})
+    finally:
+        closed = _close(client)
+    assert closed.status_code == 200, closed.text
+    assert len(terminated) == 1
+    assert calls == mcp_model.requests == []
 
 
 async def test_a_missing_runtime_is_installed_with_the_seed_timeout(monkeypatch):
@@ -671,7 +912,7 @@ async def test_a_missing_runtime_is_installed_with_the_seed_timeout(monkeypatch)
     await sandbox.StirrupSessionState.install_runtime(state, timeout=60)
 
     install.assert_awaited_once_with(fake_sandbox, timeout_s=60)
-    assert sandbox.RUNTIME.requirements == (sandbox.STIRRUP_REQUIREMENT,)
+    assert sandbox.RUNTIME.requirements == (sandbox.STIRRUP_REQUIREMENT, "mcp==2.3.0", "httpx-aiohttp[httpx2]==0.2.0")
     # The runtime resolves with the overrides this server's own environment is installed with.
     assert sandbox.RUNTIME.overrides == ("pillow==12.3.0",)
     assert sandbox.SANDBOX_PYTHON == f"{sandbox.RUNTIME_DIR}/python/bin/python3"

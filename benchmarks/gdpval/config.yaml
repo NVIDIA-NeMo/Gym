@@ -229,6 +229,9 @@ gdpval_stirrup_agent:
       # agents leave this off so their rollouts stay unsteered.
       truncation_recovery: true
       finish_tool_names: [finish, abandon_task_finish]
+      # GDPVal's time limit per task, the same in every preset: the run after Stirrup's install, inside the
+      # environment server's default_episode_timeout_seconds (18,000), which also covers the install and judging.
+      sandbox_runner_timeout_seconds: 12600
       model_server:
         type: responses_api_models
         name: policy_model

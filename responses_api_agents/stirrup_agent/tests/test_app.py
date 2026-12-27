@@ -143,6 +143,7 @@ async def _run_episode(
             model_sidecar=None,
         ),
         tool_access=tool_access,
+        mcp_accesses=[],
         resources_cookies={},
         execute=execute,
     )
@@ -170,6 +171,16 @@ class TestApp:
         assert config.prompt_estimator_truncate_history_thinking is None
         assert config.min_compaction_summary_words == 1
         assert config.truncation_recovery is False
+        assert not config.mcp_tools and not config.finish_reason_as_answer
+
+    def test_custom_finish_tools_cannot_supply_a_builtin_finish_reason(self) -> None:
+        with pytest.raises(ValidationError, match="requires Stirrup's built-in finish tool"):
+            _make_config(finish_tool_names=["submit"], finish_reason_as_answer=True)
+
+    async def test_prompt_preserves_request_instructions(self) -> None:
+        request = NeMoGymResponseCreateParamsNonStreaming(input="Task", instructions="Request")
+        payload = await _runner_payload(_make_config(system_prompt="Preset"), request)
+        assert payload["instructions"] == "Preset\n\nRequest"
 
     @pytest.mark.asyncio
     async def test_request_output_cap_does_not_replace_model_context_window(self) -> None:
@@ -277,6 +288,23 @@ class TestApp:
 
         # Unset keeps the shell, as before the option existed.
         assert payload["code_exec"] is (code_exec is not False)
+
+    @pytest.mark.parametrize("roots", [None, ["/tmp"], ["/"]])
+    @pytest.mark.asyncio
+    async def test_view_image_roots_are_forwarded_to_the_rollout(self, roots) -> None:
+        fields = {} if roots is None else {"view_image_roots": roots}
+        body = NeMoGymResponseCreateParamsNonStreaming(input="ignored", model="policy")
+
+        payload = await _runner_payload(_make_config(view_image=True, **fields), body)
+
+        # Unset keeps view_image to the working directory.
+        assert payload["view_image_roots"] == (roots or [])
+
+    @pytest.mark.parametrize("roots", [["tmp"], ["/tmp", "renders"], [""]])
+    def test_view_image_roots_are_absolute_paths(self, roots) -> None:
+        # A relative directory would depend on where the runner starts, not on the working directory.
+        with pytest.raises(ValidationError, match="view_image_roots must be absolute paths"):
+            _make_config(view_image_roots=roots)
 
     @pytest.mark.parametrize("training", [False, True])
     @pytest.mark.asyncio
@@ -558,6 +586,7 @@ class TestApp:
                 model_sidecar=None,
             ),
             tool_access=None,
+            mcp_accesses=[],
             resources_cookies={},
             execute=execute,
         )

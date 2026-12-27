@@ -200,6 +200,7 @@ def test_the_defaults_are_benchagent_in_the_sandbox_with_traces_kept():
         ({"sandbox_runner_timeout_seconds": 600}, "set `timeout`"),
         ({"runtime_wheelhouse": "/wheels"}, "built on this host"),
         ({"runtime_wheelhouse_required": True}, "built on this host"),
+        ({"embedded_local_shell": True}, "embedded execution mode, which was removed"),
     ],
 )
 def test_a_setting_this_agent_no_longer_takes_is_refused_with_its_replacement(setting, advice):
@@ -207,6 +208,15 @@ def test_a_setting_this_agent_no_longer_takes_is_refused_with_its_replacement(se
     with pytest.raises(ValueError, match="no longer takes these settings") as refused:
         NOOAAgentConfig(**POLICY_MODEL, **_SERVER, **setting)
     assert advice in str(refused.value) and next(iter(setting)) in str(refused.value)
+
+
+def test_the_embedded_execution_mode_is_refused_with_what_to_do_instead():
+    """A config that asks for the removed mode does not start as if it had asked for the sandbox."""
+    with pytest.raises(ValueError, match="`execution_mode: embedded` was removed") as refused:
+        NOOAAgentConfig(**POLICY_MODEL, **_SERVER, execution_mode="embedded")
+    assert "execution_mode: sandboxed" in str(refused.value) and "sandbox_provider" in str(refused.value)
+    # The name the benchmark configs set still loads.
+    assert NOOAAgentConfig(**POLICY_MODEL, **_SERVER, execution_mode="sandboxed").execution_mode == "sandboxed"
 
 
 def test_a_setting_the_agent_does_not_know_is_refused():
@@ -451,7 +461,7 @@ class _Sandbox:
             raise ConnectionError("provider gone")
         self.disconnected = True
 
-    async def stop(self):
+    async def stop(self, timeout_s=None):
         if self.fail_stop:
             raise ConnectionError("provider gone")
         self.stopped = True
@@ -736,6 +746,83 @@ def test_a_timed_out_worker_that_checkpointed_is_graded_as_incomplete(monkeypatc
     assert invocations and all(i.status == "incomplete" and i.error_type == "timeout" for i in invocations)
 
 
+def _receipt(verdict: str, *codes: str) -> str:
+    return json.dumps({"phase": "pending", "verdict": verdict, "violations": [{"code": code} for code in codes]})
+
+
+@pytest.mark.parametrize(
+    ("stop_reason", "receipt", "refused"),
+    [
+        # No rule broken up to the stop: the work so far is graded, as without a policy.
+        ("timeout_exceeded", _receipt("incomplete"), None),
+        ("checkpoint", _receipt("incomplete"), None),
+        # The worker was killed before it could take back a result that knows nothing of a broken rule.
+        ("timeout_exceeded", _receipt("fail", "title_mutation"), "names a broken rule \\(title_mutation\\)"),
+        ("checkpoint", _receipt("fail", "title_mutation"), "names a broken rule \\(title_mutation\\)"),
+        ("checkpoint", _receipt("fail"), "names a broken rule \\(verdict fail\\)"),
+        ("checkpoint", "not json", "receipt is not JSON"),
+        ("checkpoint", None, "policy receipt cannot be read"),
+    ],
+)
+def test_a_stopped_run_under_a_policy_is_graded_only_if_its_receipt_names_no_broken_rule(
+    monkeypatch, stop_reason, receipt, refused
+):
+    """A killed worker can leave a result that was written before a rule was broken. The policy guard
+    writes its receipt at once when a rule is broken, so Gym reads the receipt before it grades."""
+    left = _episode(stop_reason=stop_reason, calls=1, error="the agent was stopped before it finished")
+    left.runtime["benchmark_policy_required"] = "true"
+    read: list[str] = []
+
+    async def upload_text(sandbox, *, path, text):
+        pass
+
+    async def read_text(sandbox, *, path):
+        read.append(path)
+        if not path.endswith(".atom-policy.json"):
+            return left.to_json()
+        if receipt is None:
+            raise FileNotFoundError(path)
+        return receipt
+
+    monkeypatch.setattr(app_module, "upload_text", upload_text)
+    monkeypatch.setattr(app_module, "read_text", read_text)
+    monkeypatch.setattr(
+        NOOAAgent, "resolve_model_base_url", lambda self, name, rollout_id=None, **kwargs: "http://h:1/v1"
+    )
+    state = _sandboxed_state(_Session(_Sandbox(), timed_out=True))
+    run = _agent()._execute(state, "task", _body(), "/ng-rollout/r-0/v1/responses")
+    if refused is None:
+        response = asyncio.run(run)
+        assert response.status == "incomplete" and state.failure is None
+    else:
+        with pytest.raises(RuntimeError, match=refused):
+            asyncio.run(run)
+        assert state.episode is None and "not graded" in state.failure
+    # The receipt is the file beside the result.
+    assert read[1] == read[0] + ".atom-policy.json"
+
+
+def test_a_stopped_run_without_a_policy_reads_no_receipt(monkeypatch):
+    left = _episode(stop_reason="timeout_exceeded", calls=1, error="the agent was stopped before it finished")
+    read: list[str] = []
+
+    async def upload_text(sandbox, *, path, text):
+        pass
+
+    async def read_text(sandbox, *, path):
+        read.append(path)
+        return left.to_json()
+
+    monkeypatch.setattr(app_module, "upload_text", upload_text)
+    monkeypatch.setattr(app_module, "read_text", read_text)
+    monkeypatch.setattr(
+        NOOAAgent, "resolve_model_base_url", lambda self, name, rollout_id=None, **kwargs: "http://h:1/v1"
+    )
+    state = _sandboxed_state(_Session(_Sandbox(), timed_out=True))
+    response = asyncio.run(_agent()._execute(state, "task", _body(), "/ng-rollout/r-0/v1/responses"))
+    assert response.status == "incomplete" and len(read) == 1
+
+
 def test_a_crashed_worker_surfaces_its_log_and_is_recorded_as_the_failure(worker_without_result):
     state = _sandboxed_state(_Session(_Sandbox(), timed_out=False))
     with pytest.raises(RuntimeError, match="without a result.*ModuleNotFoundError"):
@@ -751,7 +838,8 @@ def test_close_reports_the_supervisors_confirmation():
     assert response.cleanup_confirmed is False and session.closed and state.closing
 
 
-def test_embedded_close_reports_no_confirmation():
+def test_closing_a_session_whose_seed_never_opened_the_workers_session_reports_no_confirmation():
+    # The state a failed seed hands to the base server: a sandbox, and no harness process to confirm.
     sandbox = _Sandbox()
     state = NOOASession(request=_seed_request(), sandbox=sandbox, workdir="/app")
     response = asyncio.run(_agent()._close_agent_session_state(state))
@@ -928,6 +1016,58 @@ def test_a_slow_trace_copy_is_given_up_and_recorded_without_losing_the_result(tm
     assert state.artifact_failure.startswith("TimeoutError")
     state.episode = _episode()
     assert [gap.code for gap in agent._evidence(state).gaps] == ["trace_artifacts_unavailable"]
+
+
+@pytest.mark.parametrize(
+    ("episode", "task_context", "copy_fails", "refused"),
+    [
+        (_episode(), None, False, None),
+        (_episode(), {"skills_dir": "/task/skills"}, False, "did not hand it to the agent"),
+        (_episode(stop_reason="timeout_exceeded", calls=1), None, False, "supervisor did not stop it at the budget"),
+        (_episode(stop_reason="loop_detected", calls=1), None, False, "could not confirm"),
+        # A copy that fails is a gap of its own: the refusal is still what the run reports.
+        (_episode(), {"skills_dir": "/task/skills"}, True, "did not hand it to the agent"),
+    ],
+    ids=["graded", "skills-not-bound", "unvouched-budget-stop", "unconfirmed-close", "refused-and-copy-failed"],
+)
+def test_a_refused_run_keeps_its_trace(worker, tmp_path, episode, task_context, copy_fails, refused):
+    """The trace is what explains a run that is not graded, so it is copied out before the checks that refuse
+    a result, once, and a refusal is raised whatever the copy did."""
+    import io
+    import tarfile
+
+    downloads: list[str] = []
+
+    class Sandbox(_Sandbox):
+        async def download(self, remote_path, local_path):
+            downloads.append(remote_path)
+            if copy_fails:
+                raise ConnectionError("provider gone")
+            with tarfile.open(local_path, "w:gz") as bundle:
+                data = b'{"span": 1}\n'
+                member = tarfile.TarInfo("traces/run.jsonl")
+                member.size = len(data)
+                bundle.addfile(member, io.BytesIO(data))
+
+    if episode.stop_reason == "loop_detected":
+        episode.runtime["cleanup_unconfirmed"] = CLOSE_FAILED
+    worker.result = episode.to_json()
+    state = _sandboxed_state(_Session(Sandbox()))
+    state.task_context = task_context
+    run = _artifact_agent(tmp_path)._execute(state, "task", _body(), "/ng-rollout/r-0/v1/responses")
+    if refused is None:
+        asyncio.run(run)
+        assert state.failure is None
+    else:
+        with pytest.raises(RuntimeError, match=refused):
+            asyncio.run(run)
+        assert state.episode is None and refused in state.failure
+    assert downloads == ["/tmp/nemo-gym-nooa/x/artifacts.tar.gz"]
+    trace = tmp_path / "artifacts" / "r-0" / "traces" / "run.jsonl"
+    if copy_fails:
+        assert not trace.exists() and state.artifact_failure == "ConnectionError: provider gone"
+    else:
+        assert trace.read_text() == '{"span": 1}\n' and state.artifact_failure is None
 
 
 def test_the_response_id_is_the_root_agents_last_model_response():
@@ -1340,9 +1480,9 @@ def test_a_network_restriction_that_cannot_be_enforced_refuses_the_seed_before_a
 
 def test_closing_stops_a_sandbox_the_agent_created(seeding):
     agent, provider, sandbox, _, monkeypatch = seeding
-    agent.config.execution_mode = "embedded"
+    monkeypatch.setattr(app_module, "stage_runtime", _python)
     state = asyncio.run(agent._seed_agent_session_state(_seed_request(borrowed=False)))
-    assert state.sandbox is sandbox and state.session is None
+    assert state.sandbox is sandbox and state.session.owns_sandbox
     asyncio.run(agent._close_agent_session_state(state))
     assert sandbox.stopped and not sandbox.disconnected
 
@@ -1363,40 +1503,6 @@ def test_the_close_receipt_carries_the_episodes_resource_cookies_or_else_the_gra
     assert close(grant=True, episode=None) == {"sid": "granted"}
     # Without a grant the agent called no resources server: there are no cookies to hand back.
     assert close(grant=False, episode=ran) is None
-
-
-async def test_close_does_not_succeed_while_an_embedded_activation_still_runs():
-    """A task that delays its cancellation may still act in the sandbox: no receipt, no released sandbox."""
-    agent = _agent()
-    agent.config.close_timeout = 0.05
-    release = asyncio.Event()
-
-    async def stubborn():
-        while True:
-            try:
-                await release.wait()
-                return
-            except asyncio.CancelledError:
-                continue  # keeps working past the cancellation, as a blocked call would
-
-    sandbox = _Sandbox()
-    state = NOOASession(request=_seed_request(), sandbox=sandbox, workdir="/app")
-    state.execution = asyncio.create_task(stubborn())
-    await asyncio.sleep(0)  # the task is running, as an activation is by the time a close arrives
-    with pytest.raises(HTTPException) as refused:
-        await agent._close_agent_session_state(state)
-    assert refused.value.status_code == 503 and "retry the close" in refused.value.detail
-    assert not sandbox.disconnected and not sandbox.stopped
-    assert not state.execution.done()
-    # Still pending: a second close is refused the same way and does not report success.
-    with pytest.raises(HTTPException):
-        await agent._close_agent_session_state(state)
-    assert not sandbox.disconnected
-    # Once the task ends, the close finishes the cleanup.
-    release.set()
-    await asyncio.sleep(0.01)
-    receipt = await agent._close_agent_session_state(state)
-    assert sandbox.disconnected and receipt.agent_session_id == "s"
 
 
 async def test_closing_a_sandboxed_session_does_not_wait_for_its_activation_task():
@@ -1623,11 +1729,180 @@ def test_the_worker_is_sent_the_model_the_limits_and_the_tools_of_the_run(worker
             "cookies": {"sid": "granted"},
         },
         "mcp_servers": {"docs": {"url": "http://docs.internal/mcp", "transport": "streamable-http"}},
+        # No task context was left in this sandbox, and the task row carries no metadata.
+        "task_context": None,
+        "task_metadata": None,
         # The worker's own trace goes where this server copies it from.
         "artifacts_dir": "/tmp/nemo-gym-nooa/x/artifacts",
         "trace_jsonl": True,
         "atif": False,
     }
+
+
+BOUND = json.dumps([{"source": "/task/skills/pdf-forms", "declared": "pdf-forms", "attribute": "pdf_forms"}])
+
+
+@pytest.mark.parametrize(
+    ("task_context", "runtime", "refused"),
+    [
+        ({"skills_dir": "/task/skills"}, {"task_information": "skills_dir", "task_skill_bindings": BOUND}, None),
+        # A worker from before the hand-over reports nothing; one that handed over other things does not count.
+        ({"skills_dir": "/task/skills"}, {}, "did not hand it to the agent"),
+        ({"skills_dir": "/task/skills"}, {"task_information": "task_metadata"}, "did not hand it to the agent"),
+        # Handed over is not bound: the agent's own record of the skills it bound is needed too.
+        ({"skills_dir": "/task/skills"}, {"task_information": "skills_dir"}, "no record of a skill the agent bound"),
+        (
+            {"skills_dir": "/task/skills"},
+            {"task_information": "skills_dir", "task_skill_bindings": "[]"},
+            "no record of a skill the agent bound",
+        ),
+        (
+            {"skills_dir": "/task/skills"},
+            {"task_information": "skills_dir", "task_skill_bindings": "not json"},
+            "no record of a skill the agent bound",
+        ),
+        ({"mcp_servers": []}, {}, None),  # a task without skills needs no report
+        (None, {}, None),
+    ],
+)
+def test_a_result_of_a_task_with_skills_needs_the_record_that_the_agent_bound_them(
+    worker, task_context, runtime, refused
+):
+    """A NOOA from before task information reached the agent ignores the task's skills folder. That it
+    accepted the payload is no evidence of delivery: its result would be a normal episode of a task that ran
+    without its skills, so the run fails and says why."""
+    episode = _episode()
+    episode.runtime.update(runtime)
+    worker.result = episode.to_json()
+    state = _sandboxed_state(_Session(_Sandbox()))
+    # What the environment server left about the task in the sandbox, as the seed read it.
+    state.task_context = task_context
+    run = _agent()._execute(state, "task", _body(), "/ng-rollout/r-0/v1/responses")
+    if refused is None:
+        asyncio.run(run)
+        assert state.episode is not None and state.failure is None
+        return
+    with pytest.raises(RuntimeError, match=refused):
+        asyncio.run(run)
+    assert state.episode is None and refused in state.failure
+
+
+NO_SKILL_FILE = "the task's skills_dir '/task/skills' holds no folder with a SKILL.md"
+
+
+@pytest.mark.parametrize(
+    ("calls", "runtime"),
+    [
+        # The worker could not read the skills folder: it never named the folder as handed to the agent.
+        (0, {"task_skill_error": NO_SKILL_FILE}),
+        # The folder was handed over and building the agent failed before a skill was bound.
+        (0, {"task_information": "skills_dir"}),
+        # The agent broke after model calls, in a result of a worker that reports nothing about skills.
+        (2, {}),
+    ],
+    ids=["unreadable-folder", "nothing-bound", "failed-after-model-calls"],
+)
+def test_a_failed_run_of_a_task_with_skills_keeps_the_workers_own_error(worker, calls, runtime):
+    """The worker's result is already a failure that is not graded, so the missing record of the skills must
+    not replace the reason the worker gave."""
+    episode = _episode(stop_reason="error", calls=calls, error=NO_SKILL_FILE)
+    episode.runtime.update(runtime)
+    worker.result = episode.to_json()
+    state = _sandboxed_state(_Session(_Sandbox()))
+    state.task_context = {"skills_dir": "/task/skills"}
+    response = asyncio.run(_agent()._execute(state, "task", _body(), "/ng-rollout/r-0/v1/responses"))
+    assert response.status == "failed" and response.error.message == NO_SKILL_FILE
+    assert state.failure is None and state.episode.error == NO_SKILL_FILE
+    assert agent_outcome_policy(response) is not OutcomeAction.VERIFY
+
+
+@pytest.mark.parametrize(
+    ("status_code", "action"),
+    [(400, OutcomeAction.VERIFY), (413, OutcomeAction.VERIFY), (422, OutcomeAction.VERIFY), (500, None)],
+)
+def test_a_run_that_ended_on_a_refused_model_request_still_needs_the_record_of_the_skills(worker, status_code, action):
+    """Gym grades a failed run whose last model request was refused as too large or invalid, so such a result
+    is held to the same rule as a finished one: with the record it is passed on, without it it is refused."""
+    state = _sandboxed_state(_Session(_Sandbox()))
+    state.task_context = {"skills_dir": "/task/skills"}
+    episode = _rejected(status_code, {"error": {"message": "the request is too large"}})
+    worker.result = episode.to_json()
+    with pytest.raises(RuntimeError, match="did not hand it to the agent"):
+        asyncio.run(_agent()._execute(state, "task", _body(), "/ng-rollout/r-0/v1/responses"))
+    assert state.episode is None
+
+    episode.runtime.update(task_information="skills_dir", task_skill_bindings=BOUND)
+    worker.result = episode.to_json()
+    state = _sandboxed_state(_Session(_Sandbox()))
+    state.task_context = {"skills_dir": "/task/skills"}
+    response = asyncio.run(_agent()._execute(state, "task", _body(), "/ng-rollout/r-0/v1/responses"))
+    assert response.status == "failed" and state.failure is None
+    if action is not None:
+        assert agent_outcome_policy(response) is action
+
+
+CLOSE_FAILED = "RuntimeError: the shell did not stop"
+
+
+@pytest.mark.parametrize(
+    ("stop_reason", "timed_out", "runtime", "refused"),
+    [
+        # A stop that Gym grades, and a close the worker confirmed: graded as before.
+        ("timeout_exceeded", True, {}, None),
+        ("policy_budget_exceeded", False, {}, None),
+        # The same stops with a close that failed: what the agent started may still be running.
+        ("timeout_exceeded", True, {"cleanup_unconfirmed": CLOSE_FAILED}, "run stopped (timeout_exceeded)"),
+        (
+            "policy_budget_exceeded",
+            False,
+            {"cleanup_unconfirmed": CLOSE_FAILED},
+            "run stopped (policy_budget_exceeded)",
+        ),
+        ("loop_detected", False, {"cleanup_unconfirmed": CLOSE_FAILED}, "run stopped (loop_detected)"),
+        # A checkpoint of a worker killed at its budget is settled as a budget stop first, then checked.
+        ("checkpoint", True, {"cleanup_unconfirmed": CLOSE_FAILED}, "run stopped (timeout_exceeded)"),
+        # A finished run is not affected: the worker turns a failed close after a finished turn into an error.
+        ("completed", False, {"cleanup_unconfirmed": CLOSE_FAILED}, None),
+    ],
+)
+def test_a_stopped_run_is_graded_only_if_the_worker_confirmed_that_the_harness_was_closed(
+    worker, stop_reason, timed_out, runtime, refused
+):
+    """A stopped run is graded on the sandbox's state. When closing the harness failed after the stop, what
+    the agent started may still be running there, so the run fails and says why, quoting the worker's record."""
+    episode = _episode(stop_reason=stop_reason, calls=1)
+    episode.runtime.update(runtime)
+    worker.result = episode.to_json()
+    state = _sandboxed_state(_Session(_Sandbox(), timed_out=timed_out))
+    run = _agent()._execute(state, "task", _body(), "/ng-rollout/r-0/v1/responses")
+    if refused is None:
+        response = asyncio.run(run)
+        assert response.status == ("completed" if stop_reason == "completed" else "incomplete")
+        assert state.failure is None
+        assert agent_outcome_policy(response) is OutcomeAction.VERIFY
+        # The worker's record stays readable on the response of a run that is not refused.
+        assert response.metadata.get("harness_cleanup_unconfirmed") == runtime.get("cleanup_unconfirmed")
+        return
+    with pytest.raises(RuntimeError) as info:
+        asyncio.run(run)
+    message = str(info.value)
+    assert refused in message and f"runtime.cleanup_unconfirmed: {CLOSE_FAILED}" in message
+    assert "so the run is not graded" in message
+    # The activation failed: there is no episode to grade, and the close reports the reason as a gap.
+    assert state.episode is None and state.failure == f"RuntimeError: {message}"
+    assert _agent()._evidence(state).gaps[0].detail == state.failure
+
+
+def test_a_failed_run_with_an_unconfirmed_close_stays_a_failed_run_and_keeps_the_workers_record(worker):
+    """A run that failed is not graded anyway; the record of the close reaches the response's metadata."""
+    episode = _episode(stop_reason="error", calls=1, error="the agent raised")
+    episode.runtime["cleanup_unconfirmed"] = CLOSE_FAILED
+    worker.result = episode.to_json()
+    state = _sandboxed_state(_Session(_Sandbox()))
+    response = asyncio.run(_agent()._execute(state, "task", _body(), "/ng-rollout/r-0/v1/responses"))
+    assert response.status == "failed" and response.error.message == "the agent raised"
+    assert response.metadata["harness_cleanup_unconfirmed"] == CLOSE_FAILED
+    assert agent_outcome_policy(response) is not OutcomeAction.VERIFY
 
 
 def test_a_run_without_grants_sends_the_worker_no_tool_access_and_no_mcp_servers():
@@ -1669,58 +1944,3 @@ def test_a_checkpoint_the_supervisor_did_not_stop_at_the_budget_is_a_failed_run_
         ("agent_invocation", "failed"),
         ("tool_call", "completed"),
     ]
-
-
-# -- embedded mode --------------------------------------------------------------------------------
-
-
-def test_an_embedded_run_past_its_time_budget_is_a_504(monkeypatch):
-    async def never(self, state, task, model_url, body):
-        await asyncio.sleep(30)
-
-    monkeypatch.setattr(NOOAAgent, "_run_embedded", never)
-    monkeypatch.setattr(
-        NOOAAgent, "resolve_model_base_url", lambda self, name, rollout_id=None, **kwargs: "http://h:1/v1"
-    )
-    agent = _agent()
-    agent.config.timeout = 0.05
-    state = NOOASession(request=_seed_request(), sandbox=_Sandbox(), workdir="/app")
-    with pytest.raises(HTTPException) as info:
-        asyncio.run(agent._execute(state, "task", _body(), "/ng-rollout/r-0/v1/responses"))
-    assert info.value.status_code == 504 and "time budget" in info.value.detail
-    assert state.failure == "timeout_exceeded" and state.episode is None
-
-
-def test_an_embedded_shell_command_runs_in_the_workdir_and_a_failing_one_raises_with_its_output(monkeypatch):
-    """NOOA's shell tool gets the output and the exit code either way: returned on success, raised on failure."""
-    results = {
-        "ls": SimpleNamespace(return_code=0, stdout="a.txt\n", stderr="", error_type=None),
-        "make": SimpleNamespace(return_code=2, stdout="cc main.c", stderr="main.c:1: error", error_type=None),
-        "sleep 999": SimpleNamespace(return_code=None, stdout=None, stderr=None, error_type="timeout"),
-    }
-    calls = []
-
-    class Sandbox(_Sandbox):
-        async def exec(self, command, *, cwd=None, timeout_s=None):
-            calls.append((command, cwd, timeout_s))
-            return results[command]
-
-    outcomes = {}
-
-    async def run_payload(payload, result, *, run_command, handle_sigterm, allow_local_shell):
-        for command in results:
-            try:
-                outcomes[command] = await run_command(command)
-            except RuntimeError as error:
-                outcomes[command] = error
-        return _episode()
-
-    monkeypatch.setattr(app_module, "run_payload", run_payload)
-    state = NOOASession(request=_seed_request(), sandbox=Sandbox(), workdir="/work")
-    asyncio.run(_agent()._run_embedded(state, "task", "http://model/v1", _body()))
-    assert calls == [("ls", "/work", 180), ("make", "/work", 180), ("sleep 999", "/work", 180)]
-    assert outcomes["ls"] == "a.txt\n[exit 0]"
-    assert isinstance(outcomes["make"], RuntimeError)
-    assert str(outcomes["make"]) == "cc main.c\nmain.c:1: error\n[exit 2]"
-    # A command the sandbox could not report an exit code for (a timeout) is a failure too.
-    assert isinstance(outcomes["sleep 999"], RuntimeError)

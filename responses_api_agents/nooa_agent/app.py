@@ -2,17 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Thin NOOA agent server for NeMo Gym.
 
-Two execution modes share one evidence path:
+NOOA runs inside the task sandbox as ``python -m nooa_bench.gym_worker`` under
+Gym's shared ``SandboxSession``. The sandbox is the one an environment server
+lends, or one this agent creates through ``sandbox_provider``.
 
-* ``embedded``: NOOA runs in this process and shells into the task sandbox
-  through ``AsyncSandbox.exec``.
-* ``sandboxed``: NOOA runs inside the task sandbox as ``python -m
-  nooa_bench.gym_worker`` under Gym's shared ``SandboxSession``.
-
-Either way the model seam is NOOA's own Responses client pointed at the
-rollout-prefixed Gym model server, and the agent returns the verbatim wire
-record that ``nooa_bench.gym.run_gym_episode`` produced. Gym's model server
-holds the authoritative capture, so a lost worker loses no training evidence.
+The model seam is NOOA's own Responses client pointed at the rollout-prefixed
+Gym model server, and the agent returns the verbatim wire record that
+``nooa_bench.gym.run_gym_episode`` produced. Gym's model server holds the
+authoritative capture, so a lost worker loses no training evidence.
 """
 
 from __future__ import annotations
@@ -39,7 +36,6 @@ from uuid import uuid4
 
 from fastapi import Body, HTTPException, Request
 from nooa_bench.gym import CompactionRecord, GymEpisode, ModelCallRecord, ToolCallRecord
-from nooa_bench.gym_worker import run_payload
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from nemo_gym.agents import (
@@ -148,18 +144,26 @@ class AgentSource(BaseModel):
         return self
 
 
-# Settings this agent took before it ran NOOA's own worker, and what replaces each. A config that still sets
+# Settings this agent no longer takes, and what replaces each. A config that still sets
 # one is refused with this text: ignoring it would run another agent, or another limit, than the one asked for.
 _REPLACED_SETTINGS = {
     "nooa": (
-        "set `agent` (was nooa.agent_class), `agent_kwargs` (was nooa.init_kwargs) and `execution_mode` "
-        "(was nooa.execution_mode); nooa.invocation_adapter has no replacement, the agent's `solve` is called"
+        "set `agent` (was nooa.agent_class) and `agent_kwargs` (was nooa.init_kwargs); nooa.execution_mode "
+        "and nooa.invocation_adapter have no replacement: NOOA runs in the task sandbox, and the agent's "
+        "`solve` is called"
     ),
     "sandbox_runner_timeout_seconds": "set `timeout`",
     "runtime_wheelhouse": "remove it: the runtime is built on this host and copied into the sandbox",
     "runtime_wheelhouse_musl": "remove it: the runtime is built on this host and copied into the sandbox",
     "runtime_wheelhouse_required": "remove it: the runtime is built on this host and copied into the sandbox",
+    "embedded_local_shell": "remove it: it applied to the embedded execution mode, which was removed",
 }
+# The answer to `execution_mode: embedded`. That mode ran NOOA in this server's process; it was removed.
+_EMBEDDED_MODE_REMOVED = (
+    "`execution_mode: embedded` was removed: NOOA always runs in the task sandbox. Remove the setting or set "
+    "`execution_mode: sandboxed`; the sandbox is the one the environment server lends, or one this agent "
+    "creates when `sandbox_provider` is set"
+)
 
 
 class NOOAAgentConfig(BaseResponsesAPIAgentConfig):
@@ -169,9 +173,10 @@ class NOOAAgentConfig(BaseResponsesAPIAgentConfig):
     model_server: ModelServerRef
     # Rows rollout collection reads for this agent, such as a Harbor taskset's; this server does not.
     datasets: list[DatasetConfig | BenchmarkDatasetConfig] | None = None
-    # The NOOA agent to run, as module:Class with a `solve(task)` method. The default is NOOA's BenchAgent.
+    # The NOOA agent to run, as module:Class: a harness class of NOOA's harness protocol, or a plain agent
+    # class with a `solve(task)` method. The default is the harness of NOOA's BenchAgent.
     agent: str = "nooa_bench.gym:BenchAgentHarness"
-    # Extra constructor arguments for the agent class (for AtomHarness: turn_method).
+    # The run's settings for the agent class, as keyword arguments (for AtomHarness: its benchmark policy).
     agent_kwargs: dict[str, Any] = Field(default_factory=dict)
     # The policy model as NOOA must know it. All six are required and have no default: a run evaluates a
     # model it has described, never one this agent guesses at. Same names and meanings as nooa_agent's.
@@ -193,32 +198,30 @@ class NOOAAgentConfig(BaseResponsesAPIAgentConfig):
     # chat-backed servers downconvert to image_url parts; tool outputs stay text.
     # The Responses API takes no audio or video, so neither can be declared.
     media_inputs: tuple[Literal["image", "pdf"], ...]
-    execution_mode: Literal["embedded", "sandboxed"] = "sandboxed"
-    # Embedded mode only. An agent with a shell of its own (Atom, BenchAgent) does not use this server's
-    # shell into the sandbox: its commands run in this server's process, with this host's files and
-    # environment. NOOA refuses that unless this is true. Set it only where this host is the place the task
-    # may act in, such as a test or a server that itself runs inside the task sandbox.
-    embedded_local_shell: bool = False
+    # Where NOOA runs: in the task sandbox, the only way. The setting stays so that a config that names
+    # it still loads; `embedded`, the mode that was removed, is refused with what to do instead.
+    execution_mode: Literal["sandboxed"] = "sandboxed"
     # Interpreter inside the sandbox that already has NOOA installed. None builds NOOA's private
     # runtime for the sandbox's platform on this host and installs it at seed (see stage_runtime).
     runtime_python: str | None = None
     runtime_install_timeout: float = Field(default=1800, gt=0)
-    # Sandboxed mode only. The NOOA to run, as a repository and commit; None runs the NOOA this server has
-    # installed. The commit must hold NOOA's Gym worker and read this agent's payload version.
+    # The NOOA to run, as a repository and commit; None runs the NOOA this server has installed. The
+    # commit must hold NOOA's Gym worker and read this agent's payload version.
     nooa_source: NOOASource | None = None
-    # Sandboxed mode only. Other repositories that hold the agent named by `agent`, each at one commit.
+    # Other repositories that hold the agent named by `agent`, each at one commit.
     agent_sources: tuple[AgentSource, ...] = ()
     # Versions the sandbox runtime's packages are held to when `nooa_source` or `agent_sources` is set, as
     # requirement lines (for example a `uv pip compile` lock). None resolves them when the runtime is built.
     runtime_constraints: tuple[str, ...] | None = None
-    # Host directory for NOOA's own trace of each sandboxed rollout, as <artifacts_dir>/<rollout_id>/.
+    # Host directory for NOOA's own trace of each rollout, as <artifacts_dir>/<rollout_id>/.
     # None collects nothing. Gym's model-call capture is the record either way; this is for debugging.
     artifacts_dir: Path | None = Path("nooa-artifacts")
     artifact_trace_jsonl: bool = True
     artifact_atif: bool = False
     # Keep the agent's own session records with the artifacts, as <artifacts_dir>/<rollout_id>/sessions/.
-    # For an agent whose constructor takes `sessions_dir` (Atom's harness): without it Atom keeps its
-    # session database in a temporary folder of the sandbox and removes it when the task ends.
+    # NOOA's worker gives the folder to the agent's harness. BenchAgent's and Atom's harnesses keep their
+    # session databases there. Without it BenchAgent keeps no session records, and Atom keeps its database
+    # in a temporary folder of the sandbox and removes it when the task ends.
     artifact_sessions: bool = False
     # The agent's time for one task, in seconds; a task's own `agent_timeout_sec` can shorten it.
     timeout: float = Field(default=21420, gt=0)
@@ -254,16 +257,17 @@ class NOOAAgentConfig(BaseResponsesAPIAgentConfig):
             replaced = [f"`{name}`: {advice}" for name, advice in _REPLACED_SETTINGS.items() if name in values]
             if replaced:
                 raise ValueError("nooa_agent no longer takes these settings. " + "; ".join(replaced))
+            if values.get("execution_mode") == "embedded":
+                raise ValueError(f"nooa_agent: {_EMBEDDED_MODE_REMOVED}")
         return values
 
     @model_validator(mode="after")
     def _session_records_need_somewhere_to_go(self) -> "NOOAAgentConfig":
         if not self.artifact_sessions:
             return self
-        if self.artifacts_dir is None or self.execution_mode != "sandboxed":
+        if self.artifacts_dir is None:
             raise ValueError(
-                "artifact_sessions keeps the agent's session records with a sandboxed rollout's artifacts: "
-                "set artifacts_dir, and run in sandboxed mode"
+                "artifact_sessions keeps the agent's session records with the rollout's artifacts: set artifacts_dir"
             )
         if "sessions_dir" in self.agent_kwargs:
             raise ValueError(
@@ -276,11 +280,6 @@ class NOOAAgentConfig(BaseResponsesAPIAgentConfig):
     def _sources_need_a_runtime_of_their_own(self) -> "NOOAAgentConfig":
         if not (self.nooa_source or self.agent_sources):
             return self
-        if self.execution_mode != "sandboxed":
-            raise ValueError(
-                "nooa_source and agent_sources choose the code that runs in the sandbox; embedded mode runs "
-                "the NOOA this server has installed"
-            )
         if self.runtime_python is not None:
             raise ValueError(
                 "runtime_python names an interpreter the sandbox already has; nooa_source and agent_sources "
@@ -301,8 +300,10 @@ class NOOASession(AgentSessionState):
     # MCP servers granted to the rollout, in the worker's format: name -> definition.
     mcp_servers: dict[str, dict[str, Any]] = field(default_factory=dict)
     runtime_python: str | None = None
-    # The folder of skills a Harbor task brings, as the task declares it; named in the task text.
-    skills_dir: str | None = None
+    # What the environment server left about the task in the sandbox (a Harbor server: the task's MCP
+    # servers and skills folder), as it was read. Handed to NOOA's worker whole: what a field means for
+    # the agent is NOOA's to decide, so a new field needs no change here.
+    task_context: dict[str, Any] | None = None
     # Sandbox folders of the configured agent sources that the worker imports from.
     import_paths: list[str] = field(default_factory=list)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -474,6 +475,33 @@ def _settle_checkpoint(episode: GymEpisode, *, timed_out: bool) -> GymEpisode:
     return episode
 
 
+def _under_a_benchmark_policy(episode: GymEpisode) -> bool:
+    return str((episode.runtime or {}).get("benchmark_policy_required", "")).lower() == "true"
+
+
+def _check_policy_receipt(text: str) -> None:
+    """Refuse to grade a stopped run whose benchmark-policy receipt names a broken rule.
+
+    The worker saves a result that Gym may grade when it is stopped at its budget, and a checkpoint after every
+    model call. Either can be the last thing a killed worker left, written before a rule was broken or before
+    the worker could replace it. The policy guard writes its receipt itself, at once, when a rule is broken, so
+    the receipt is the record to trust: a failed verdict or a named violation means the run is not graded,
+    whatever the result says. A receipt that cannot be read as one is refused too.
+    """
+    try:
+        receipt = json.loads(text)
+    except ValueError as error:
+        raise RuntimeError(f"the benchmark-policy receipt is not JSON ({error}), so the run is not graded") from error
+    if not isinstance(receipt, dict):
+        raise RuntimeError("the benchmark-policy receipt is not a JSON object, so the run is not graded")
+    violations = sorted({str(v.get("code")) for v in receipt.get("violations") or [] if isinstance(v, dict)})
+    if receipt.get("verdict") == "fail" or violations:
+        raise RuntimeError(
+            "the benchmark-policy receipt of a stopped run names a broken rule "
+            f"({', '.join(violations) or 'verdict fail'}), so the run is not graded"
+        )
+
+
 def _check_payload_version(episode: GymEpisode) -> None:
     """Refuse a result written in another version of the format. A worker from before versions wrote none."""
     written = (episode.runtime or {}).get("payload_version")
@@ -481,6 +509,71 @@ def _check_payload_version(episode: GymEpisode) -> None:
         raise RuntimeError(
             f"NOOA's worker wrote result version {written}, but this agent reads version {PAYLOAD_VERSION}: "
             "the NOOA in the sandbox and this agent do not match"
+        )
+
+
+def _is_a_failure_gym_does_not_grade(episode: GymEpisode) -> bool:
+    """Whether the worker's result is a failure whose response states the outcome ``unknown``.
+
+    Such a run is never verified, and its ``error`` is the worker's own reason. A finished run, a stop at a
+    limit and a checkpoint are not failures. A failure whose last model request the endpoint refused is one
+    Gym may grade: its response names the upstream status, and the outcome policy verifies some of them.
+    """
+    if episode.stop_reason in ("completed", "checkpoint") or episode.stop_reason in _INCOMPLETE_STOP_REASONS:
+        return False
+    last_call = episode.model_calls[-1] if episode.model_calls else None
+    return last_call is None or (last_call.status_code or 0) < 400
+
+
+def _check_task_skills_reached_the_agent(episode: GymEpisode, task_context: dict[str, Any] | None) -> None:
+    """Refuse a result of a task that brought skills unless the worker says the agent bound them.
+
+    Two records of the result are needed. ``runtime["task_information"]`` names what the worker handed to the
+    agent's constructor, and must name ``skills_dir``. ``runtime["task_skill_bindings"]`` is the agent's own
+    record of the skills it bound (a JSON list, one entry per skill with its folder and the name it got), and
+    must hold at least one. A NOOA from before this hand-over reads the payload and ignores the task's skills
+    folder: that it accepted the payload is no evidence that the skills were delivered, and its result would be
+    a normal episode of a task that ran without them. Such a run fails here and says why.
+
+    A result that is a failure Gym does not grade is left alone: it carries the worker's own reason, for
+    example a skills folder it could not read, and that reason is the one to report.
+    """
+    if not (task_context or {}).get("skills_dir") or _is_a_failure_gym_does_not_grade(episode):
+        return
+    runtime = episode.runtime or {}
+    handed = str(runtime.get("task_information") or "").split(",")
+    if "skills_dir" not in handed:
+        raise RuntimeError(
+            "the task brings a skills folder, but NOOA's worker did not hand it to the agent: the NOOA in the "
+            "sandbox is from before task information reached the agent. Name a later NOOA commit (nooa_source)"
+        )
+    try:
+        bindings = json.loads(runtime.get("task_skill_bindings") or "null")
+    except ValueError:
+        bindings = None
+    if not isinstance(bindings, list) or not bindings:
+        raise RuntimeError(
+            "the task brings a skills folder and the agent was handed it, but the result holds no record of a "
+            "skill the agent bound (runtime.task_skill_bindings): an agent that takes a task's skills must "
+            "report the ones it bound"
+        )
+
+
+def _check_cleanup_of_a_stopped_run(episode: GymEpisode) -> None:
+    """Refuse to grade a stopped run when the worker could not confirm that the agent's harness was closed.
+
+    A stopped run is graded on what the sandbox holds. NOOA's worker writes ``runtime["cleanup_unconfirmed"]``,
+    the failure as text, when closing the harness failed after a turn that had already failed or been stopped:
+    what the agent started may still be running in the sandbox and changing it, so the sandbox is not the state
+    the agent left. A completed run needs no check: the worker turns a failed close after a finished turn into
+    an error itself.
+    """
+    unconfirmed = (episode.runtime or {}).get("cleanup_unconfirmed")
+    if episode.stop_reason in _INCOMPLETE_STOP_REASONS and unconfirmed:
+        raise RuntimeError(
+            f"the run stopped ({episode.stop_reason}) and NOOA's worker could not confirm that the agent's "
+            f"harness was closed (runtime.cleanup_unconfirmed: {unconfirmed}): what the agent started may still "
+            "be running in the sandbox, so the run is not graded"
         )
 
 
@@ -523,15 +616,18 @@ def task_tool_context(
     context: dict[str, Any],
     *,
     transports: tuple[str, ...] = _TASK_MCP_TRANSPORTS,
-) -> tuple[dict[str, dict[str, Any]], str | None]:
-    """The MCP servers the worker connects (the episode's grants, then the task's own) and the task's skills folder.
+) -> dict[str, dict[str, Any]]:
+    """The MCP servers the worker connects: the episode's grants, then the task's own.
 
     A task server is required: the task declares it for its tools. One the environment server also granted
     keeps the grant, under the same name. A declaration NOOA cannot be given refuses the seed: no name, a name
     that cannot be an attribute or that two servers would share, no address or command, a transport that is not
-    one of ``transports`` (what the NOOA worker of this run accepts), or a skills folder that is not an absolute
-    path. The worker would otherwise refuse the declaration itself, after the sandbox is taken and before the
-    first model request, and the rollout would end as an agent failure instead of a refused task.
+    one of ``transports`` (what the NOOA worker of this run accepts). The worker would otherwise refuse the
+    declaration itself, after the sandbox is taken and before the first model request, and the rollout would end
+    as an agent failure instead of a refused task.
+
+    Only the servers are read here, because they are merged with the environment server's grants, which only
+    Gym knows. Everything else in the task's context goes to the worker as it is (``task_context``).
     """
     servers = dict(granted)
     attributes = {name.replace("-", "_"): name for name in servers}
@@ -576,17 +672,7 @@ def task_tool_context(
             servers[name] = {"url": url, "transport": transport, "required": True}
         else:
             raise AgentSeedRejectedError(f"The task's MCP server {name!r} has an unknown transport")
-    skills_dir = context.get("skills_dir")
-    if skills_dir is not None and not (isinstance(skills_dir, str) and skills_dir.startswith("/")):
-        raise AgentSeedRejectedError("The task's skills_dir is not an absolute path in the sandbox")
-    return servers, skills_dir or None
-
-
-def _with_skills(task: str, skills_dir: str | None) -> str:
-    """The task text, naming the folder of skills the task brings: NOOA has no loader for SKILL.md folders."""
-    if not skills_dir:
-        return task
-    return f"{task}\nTask skills are in {skills_dir}. Read the relevant SKILL.md files.\n"
+    return servers
 
 
 def _zero_usage() -> NeMoGymResponseUsage:
@@ -603,18 +689,16 @@ def _zero_usage() -> NeMoGymResponseUsage:
 
 class NOOAAgent(SimpleResponsesAPIAgent):
     config: NOOAAgentConfig
-    # In sandboxed mode the worker inside the task container calls the model server itself.
+    # The worker inside the task container calls the model server itself.
     calls_model_from_sandbox: ClassVar[bool] = True
 
     def supports_task_tool_context(self) -> bool:
         """Whether a Harbor task's own MCP servers and skills folder reach the agent.
 
-        In sandboxed mode NOOA's worker runs inside the task sandbox: it connects to the task's servers
-        there, starting the ones the task gives as a command. In embedded mode NOOA runs in this server's
-        process, where such a command would run on this host, so the capability is not declared and an
-        environment server refuses such a task to this agent.
+        NOOA's worker runs inside the task sandbox: it connects to the task's servers there, starting the
+        ones the task gives as a command.
         """
-        return self.config.execution_mode == "sandboxed"
+        return True
 
     # -- sessions ---------------------------------------------------------------------------------
 
@@ -653,16 +737,15 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             raise HTTPException(422, "NOOA supports at most one direct HTTP tool grant")
         mcp_servers = _mcp_grants([a for a in accesses if isinstance(a, MCPToolAccess)])
         provider_config = resolve_provider_config(provider_ref, get_global_config_dict())
-        if self.config.execution_mode == "sandboxed":
-            # The worker in the container dials the model server: a loopback URL would make every
-            # call fail inside a remote sandbox and the episode score 0 without a visible error.
-            try:
-                assert_model_url_reachable_from_sandbox(
-                    self.resolve_model_base_url(self.config.model_server.name),
-                    provider_name=next(iter(provider_config), None),
-                )
-            except ValueError as error:
-                raise HTTPException(422, str(error)) from error
+        # The worker in the container dials the model server: a loopback URL would make every
+        # call fail inside a remote sandbox and the episode score 0 without a visible error.
+        try:
+            assert_model_url_reachable_from_sandbox(
+                self.resolve_model_base_url(self.config.model_server.name),
+                provider_name=next(iter(provider_config), None),
+            )
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
         provider = create_provider(provider_config)
         if owns:
             try:
@@ -730,8 +813,6 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         assert sandbox is not None
         if state.owns_sandbox:
             await sandbox.exec(f"mkdir -p -- {shlex.quote(state.workdir)}", cwd="/", timeout_s=30)
-        if self.config.execution_mode != "sandboxed":
-            return
         if self.config.runtime_python is None:
             state.runtime_python = await stage_runtime(
                 sandbox, self.config, timeout_s=self.config.runtime_install_timeout
@@ -749,34 +830,25 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         )
         if not state.owns_sandbox:
             # A sandbox an environment server seeded may hold the task's own tool declarations.
-            state.mcp_servers, state.skills_dir = task_tool_context(
-                state.mcp_servers,
-                await read_task_context(sandbox),
-                transports=self.config.task_mcp_transports,
+            context = await read_task_context(sandbox)
+            state.mcp_servers = task_tool_context(
+                state.mcp_servers, context, transports=self.config.task_mcp_transports
             )
+            state.task_context = context or None
 
     async def _release(self, state: NOOASession) -> None:
         """Stop the harness if one ran, then stop an owned sandbox or disconnect a borrowed one."""
         if state.execution is not None and not state.execution.done():
+            # The activation is given `close_timeout` to end. The close does not depend on it: closing the
+            # session below stops the worker's process group.
             state.execution.cancel()
             await asyncio.wait({state.execution}, timeout=self.config.close_timeout)
-            if state.session is None and not state.execution.done():
-                # An embedded activation is this process's own task, and nothing but its own cooperation ends
-                # it. While it runs it may still act in the sandbox, so the sandbox is not released and the
-                # close does not report success: the caller retries, and this session stays as it is until a
-                # close finds the task ended. A sandboxed activation needs no such wait: closing its session
-                # below stops the worker's process group.
-                raise HTTPException(
-                    503,
-                    f"NOOA's embedded activation has not stopped {self.config.close_timeout:g} s after it was "
-                    "cancelled; the session is kept, retry the close",
-                    headers={"Retry-After": "1"},
-                )
         if state.session is not None:
             await state.session.close(timeout=self.config.close_timeout)
             if state.episode is None and isinstance(state.session.artifacts, GymEpisode):
                 state.episode = state.session.artifacts
         elif state.sandbox is not None:
+            # A seed that failed before the worker's session was opened: there is only the sandbox to release.
             await (state.sandbox.stop() if state.owns_sandbox else state.sandbox.disconnect())
 
     async def _close_agent_session_state(self, state: AgentSessionState) -> AgentCloseSessionResponse:
@@ -793,7 +865,8 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             agent_session_id=state.request.agent_session_id,
             agent_observations=self._evidence(state),
             resources_cookies=cookies,
-            # Embedded mode tracks no harness process, so it reports nothing rather than a guess.
+            # A seed that failed before the worker's session was opened started no harness process to
+            # confirm, so the close reports nothing rather than a guess.
             cleanup_confirmed=state.session.cleanup_confirmed if state.session is not None else None,
         )
 
@@ -824,9 +897,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             if state.execution is None:
                 state.activation_key = key
                 state.task_media = media
-                state.execution = asyncio.create_task(
-                    self._execute(state, _with_skills(task, state.skills_dir), body, route)
-                )
+                state.execution = asyncio.create_task(self._execute(state, task, body, route))
             execution = state.execution
         return await asyncio.shield(execution)
 
@@ -845,11 +916,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
     ) -> NeMoGymResponse:
         budget = resolve_agent_timeout(body.metadata, ceiling=self.config.timeout)
         try:
-            if state.session is not None:
-                state.episode = await self._run_sandboxed(state, task, self._model_url(route), budget, body)
-            else:
-                async with asyncio.timeout(budget):
-                    state.episode = await self._run_embedded(state, task, self._model_url(route), body)
+            state.episode = await self._run_sandboxed(state, task, self._model_url(route), budget, body)
         except TimeoutError as error:
             state.failure = "timeout_exceeded"
             raise HTTPException(504, f"NOOA agent exceeded its time budget: {error}") from error
@@ -858,37 +925,6 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             raise
         captured = f"/{TOKEN_CAPTURE_PATH_SEGMENT}/" in route
         return self._response(state.episode, body, state.request.episode_id.capture_key, captured=captured)
-
-    async def _run_embedded(
-        self, state: NOOASession, task: str, model_url: str, body: NeMoGymResponseCreateParamsNonStreaming
-    ) -> GymEpisode:
-        assert state.sandbox is not None
-        sandbox, workdir = state.sandbox, state.workdir
-
-        async def run_command(command: str) -> str:
-            result = await sandbox.exec(command, cwd=workdir, timeout_s=self.config.shell_timeout_seconds)
-            text = ((result.stdout or "") + (("\n" + result.stderr) if result.stderr else "")).rstrip()
-            if result.error_type or result.return_code != 0:
-                raise RuntimeError(f"{text}\n[exit {result.return_code}]")
-            return f"{text}\n[exit 0]"
-
-        # The same payload and the same NOOA code as the sandboxed worker; only the shell differs.
-        with tempfile.TemporaryDirectory(prefix="nemo-gym-nooa-") as directory:
-            payload = self._payload(state, task, model_url, body)
-            # The worker runs in this process: the task's media go into its own temporary directory.
-            staged = []
-            for index, file in enumerate(state.task_media, start=1):
-                path = Path(directory) / f"task-media-{index}.{file.extension}"
-                path.write_bytes(file.data)
-                staged.append({"path": str(path), "media_type": file.media_type})
-            payload["task_media"] = staged
-            return await run_payload(
-                payload,
-                Path(directory) / "result.json",
-                run_command=run_command,
-                handle_sigterm=False,
-                allow_local_shell=self.config.embedded_local_shell,
-            )
 
     def _check_media(self, media: list[MediaFile]) -> None:
         """Refuse a task with images for a model that was not declared to take them: it would be a different task."""
@@ -914,7 +950,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
     def _payload(
         self, state: NOOASession, task: str, model_url: str, body: NeMoGymResponseCreateParamsNonStreaming
     ) -> dict[str, Any]:
-        """What ``nooa_bench.gym_worker`` needs for one episode, in either execution mode."""
+        """What ``nooa_bench.gym_worker`` needs for one episode."""
         return {
             "payload_version": PAYLOAD_VERSION,
             "task": task,
@@ -944,6 +980,10 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             if state.tool_access
             else None,
             "mcp_servers": state.mcp_servers or None,
+            # Task information, whole and uninterpreted: what the environment server left in the sandbox, and
+            # the task row's own metadata. NOOA's worker decides what each field means for the agent.
+            "task_context": state.task_context,
+            "task_metadata": dict(body.metadata) if body.metadata else None,
         }
 
     async def _run_sandboxed(
@@ -993,16 +1033,33 @@ class NOOAAgent(SimpleResponsesAPIAgent):
                     ) from error
                 raise RuntimeError(f"NOOA worker exited without a result; output log tail: {log}") from error
             _check_payload_version(episode)
+            # Copied out before the checks below, which refuse a result by raising: the trace and the session
+            # records are what explain a run that is not graded. The copy records its own failure and never
+            # raises, so it cannot stand in for a refusal.
+            if artifacts:
+                await self._collect_artifacts(state, artifacts)
+            _check_task_skills_reached_the_agent(episode, state.task_context)
             # The supervisor's receipt is the authority on budget stops: a `timeout_exceeded` result it
             # does not vouch for (a stop the worker was not asked for, or a forged file) is not gradable.
             if episode.stop_reason == "timeout_exceeded" and not session.cleanup["timed_out"]:
                 raise RuntimeError(
                     "NOOA worker reported a budget stop, but the supervisor did not stop it at the budget"
                 )
+            # A result of a worker that was stopped or killed under a benchmark policy never reached the
+            # policy's final check. The policy's own receipt is read before such a result is graded.
+            if episode.stop_reason in ("checkpoint", "timeout_exceeded") and _under_a_benchmark_policy(episode):
+                try:
+                    receipt = await read_text(state.sandbox, path=f"{result}.atom-policy.json")
+                except Exception as error:
+                    raise RuntimeError(
+                        "NOOA's worker was stopped under a benchmark policy and its policy receipt cannot be read "
+                        f"({type(error).__name__}: {error}), so the run is not graded"
+                    ) from error
+                _check_policy_receipt(receipt)
             # A checkpoint that was never replaced: the worker was killed without warning.
             episode = _settle_checkpoint(episode, timed_out=bool(session.cleanup["timed_out"]))
-            if artifacts:
-                await self._collect_artifacts(state, artifacts)
+            # Checked once the stop is settled, so a checkpoint that became a budget stop is covered too.
+            _check_cleanup_of_a_stopped_run(episode)
             return episode
 
         return await session.execute(

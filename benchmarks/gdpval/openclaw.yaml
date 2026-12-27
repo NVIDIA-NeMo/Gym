@@ -37,8 +37,9 @@ gdpval_openclaw_agent:
       context_window: 262144
       # Per model call (OpenClaw's maxTokens); OpenClaw requests less when the input leaves less room.
       max_output_tokens: 32768
-      # The OpenClaw process, inside the environment server's default_episode_timeout_seconds.
-      timeout: 10800
+      # GDPVal's time limit per task, the same in every preset: the OpenClaw process, inside the environment server's
+      # default_episode_timeout_seconds (18,000), which also covers the install and judging.
+      timeout: 12600
       # One model call; a 32,768-token reply can take longer than the 600 s default.
       model_timeout_seconds: 1800
       session_close_timeout_seconds: 90

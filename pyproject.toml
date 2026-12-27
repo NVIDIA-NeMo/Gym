@@ -713,6 +713,9 @@ include = [
 # SWE harnesses create mutable runtime trees inside their package directory.
 # Package discovery must never race or ship those caches and rollout outputs.
 exclude = [
+    # Downloaded APEX-Agents Pro task code and staged images are runtime inputs, outside the Gym distribution.
+    "benchmarks.apex_agents_pro.data",
+    "benchmarks.apex_agents_pro.data.*",
     "responses_api_agents.swe_agents.results",
     "responses_api_agents.swe_agents.results.*",
     "responses_api_agents.swe_agents.swe_openhands_setup",
