@@ -173,6 +173,8 @@ def parse_stream_json(
 
     output_items: list[Any] = []
     pending_calls: dict[str, NeMoGymResponseFunctionToolCall] = {}
+    # The result already recorded for each call ID: a call has one result in the transcript.
+    call_results: dict[str, NeMoGymFunctionCallOutput] = {}
     buffered_think: str | None = None
     # Token usage. The result event carries the run's cumulative usage, so it is the total when present.
     # Without one (the CLI was killed or timed out) and without transcripts, sum the stream's assistant messages
@@ -308,14 +310,21 @@ def parse_stream_json(
                     result_text = _extract_text(result_content)
                 else:
                     result_text = str(result_content)
-                output_items.append(
-                    NeMoGymFunctionCallOutput(
-                        type="function_call_output",
-                        call_id=tool_id,
-                        output=result_text,
-                        status="completed",
-                    )
+                earlier = call_results.get(tool_id) if tool_id else None
+                if earlier is not None:
+                    # Claude Code can report one call twice: the call that forks a subagent is answered when the
+                    # fork starts and again with the fork's report. A second result item for the same call ID
+                    # would match no pending call, so its text joins the call's first result.
+                    earlier.output = f"{earlier.output}\n\n{result_text}"
+                    continue
+                result = NeMoGymFunctionCallOutput(
+                    type="function_call_output",
+                    call_id=tool_id,
+                    output=result_text,
+                    status="completed",
                 )
+                call_results[tool_id] = result
+                output_items.append(result)
 
         elif etype == "system" and event.get("subtype") == "init" and mcp_servers is None:
             # Written once Claude Code has tried each configured MCP server, before its first model request.

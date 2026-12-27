@@ -45,7 +45,7 @@ from nemo_gym.core import (
 )
 from nemo_gym.models import AnthropicConverter
 from nemo_gym.models.token_capture import TokenEntry, resolve_terminal, stamp_continuation
-from nemo_gym.trajectory import AgentInvocation, ContextCompactionObservation
+from nemo_gym.trajectory import AgentInvocation, ContextCompactionObservation, transcript_to_atif
 from responses_api_agents.claude_code_agent import sandbox as adapter
 from responses_api_agents.claude_code_agent.app import (
     ClaudeCodeAgent,
@@ -1064,6 +1064,30 @@ class TestParseStreamJson:
         assert items[0].name == "Bash"
         assert isinstance(items[1], NeMoGymFunctionCallOutput)
         assert "file.txt" in items[1].output
+
+    def test_second_result_of_a_call_joins_the_first(self) -> None:
+        # The call that forks a subagent is answered when the fork starts and again with the fork's report.
+        lines = [
+            self._assistant([{"type": "tool_use", "id": "fork", "name": "Agent", "input": {"prompt": "look"}}]),
+            self._user_tool_result("fork", "Fork started"),
+            self._assistant([{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}]),
+            self._user_tool_result("t1", "file.txt"),
+            self._user_tool_result("fork", "the fork's report"),
+        ]
+        items, _ = parse_stream_json("\n".join(lines))
+        results = [item for item in items if isinstance(item, NeMoGymFunctionCallOutput)]
+        assert [(result.call_id, result.output) for result in results] == [
+            ("fork", "Fork started\n\nthe fork's report"),
+            ("t1", "file.txt"),
+        ]
+        # The transcript exports: every result item matches one pending call.
+        transcript_to_atif(
+            [NeMoGymEasyInputMessage(role="user", content="task")],
+            items,
+            session_id="s",
+            agent_name="claude-code",
+            agent_version="1",
+        )
 
     def test_text_then_tool_call(self) -> None:
         assistant_line = self._assistant(
