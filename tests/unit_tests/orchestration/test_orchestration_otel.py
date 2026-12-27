@@ -1013,15 +1013,23 @@ def test_two_jobs_whose_ids_pick_the_same_ports_each_start_a_collector_of_their_
 
 @_NEEDS_SHELL_TOOLS
 def test_a_collector_that_cannot_bind_its_ports_starts_again_on_other_ports(tmp_path):
-    # A socket bound to the first-choice port without listening: no probe sees it, but the collector's bind fails.
+    # Take the port after the probe and before the collector binds, regardless of how /proc exposes bound sockets.
     first = _picked_collector_ports(_script(_config()), 852300)
+    barrier = tmp_path / "bind"
     holder = socket.socket()
-    holder.bind(("0.0.0.0", first[0]))
+    job = _start_collector(_fake_slurm_tools(tmp_path), tmp_path / "job", 852300, FAKE_OTELCOL_BARRIER=str(barrier))
     try:
-        job = _start_collector(_fake_slurm_tools(tmp_path), tmp_path / "job", 852300)
-        output = _finish({852300: job})[852300]
+        deadline = time.monotonic() + 30
+        while not Path(f"{barrier}.852300").exists():
+            assert time.monotonic() < deadline, "the collector never reached its bind barrier"
+            time.sleep(0.05)
+        holder.bind(("0.0.0.0", first[0]))
     finally:
-        holder.close()
+        barrier.touch()
+        try:
+            output = _finish({852300: job})[852300]
+        finally:
+            holder.close()
     assert job.returncode == 0, output
     assert f"otel_collector exited on ports {first[0]}-{first[2]}. The end of its log:" in output
     assert "address already in use" in output.lower()

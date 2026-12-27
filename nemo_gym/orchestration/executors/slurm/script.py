@@ -1093,7 +1093,8 @@ def _render_collector_service(
         http=COLLECTOR_HTTP_PORT_ENV,
         health=COLLECTOR_HEALTH_PORT_ENV,
         starts=_COLLECTOR_STARTS,
-        service="\n".join(f"    {line}" for line in service.splitlines()),
+        # Shell indentation would also alter the quoted task loader program.
+        service=service,
         name=COLLECTOR_SERVICE_NAME,
         # The collector runs beside the driver, which the batch host reaches as _probe_host says.
         url=f"http://{_probe_host(driver_node or 0)}:${{{COLLECTOR_HEALTH_PORT_ENV}}}",

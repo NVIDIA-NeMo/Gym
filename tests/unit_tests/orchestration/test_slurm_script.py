@@ -16,6 +16,7 @@
 import ast
 import base64
 import contextlib
+import json
 import os
 import re
 import shlex
@@ -34,6 +35,7 @@ from omegaconf import OmegaConf
 
 from nemo_gym.orchestration.api import NodePool, RayServiceConfig, SubmitConfig, VllmPDTierConfig
 from nemo_gym.orchestration.executors.otel import COLLECTOR_SERVICE_NAME
+from nemo_gym.orchestration.executors.private_environment import stage_commands
 from nemo_gym.orchestration.executors.script_templates import (
     RAY_SYMMETRIC_RUN_CLUSTER_WAIT_TIMEOUT_S,
     render_driver_entrypoint,
@@ -2245,6 +2247,40 @@ def test_a_command_replaces_the_gym_run_invocation(tmp_path):
     assert "run-the-harness --flag" in script
 
 
+def _command_environment(tmp_path, config):
+    bench_dir = tmp_path / "jobs" / "x" / "osworld"
+    compute = config.compute["hsg"]
+    LocalConnection().run(stage_commands(config, task_environments(config, "osworld", compute, bench_dir), bench_dir))
+    script = build_sbatch_script(config, "osworld", config.driver.benchmarks["osworld"], compute, bench_dir)
+    lines = iter(script.splitlines(keepends=True))
+    command = next(line for line in lines if "--output=logs/driver-$SLURM_JOB_ID.log" in line)
+    while True:
+        try:
+            arguments = shlex.split(command)
+        except ValueError:
+            command += next(lines)
+            continue
+        break
+    start = arguments.index("python3")
+    assert arguments[start + 1] == "-c"
+    assert arguments[-1] == "&"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    harness = bin_dir / "harness"
+    harness.write_text(f"#!{sys.executable}\nimport json, os\nprint(json.dumps(dict(os.environ)))\n")
+    harness.chmod(0o755)
+    result = subprocess.run(
+        arguments[start:-1],
+        env={"PATH": f"{bin_dir}:{Path(sys.executable).parent}:/usr/bin:/bin", "HOME": str(tmp_path)},
+        text=True,
+        capture_output=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
 def test_a_command_is_told_where_to_write_and_how_to_reach_the_policy(tmp_path):
     # These replace the run arguments the command no longer receives; without them
     # the script has no way to find the served model or the job directory.
@@ -2255,6 +2291,13 @@ def test_a_command_is_told_where_to_write_and_how_to_reach_the_policy(tmp_path):
     assert environment["NEMO_GYM_POLICY_BASE_URL"] == "http://localhost:8000/v1"
     assert environment["NEMO_GYM_POLICY_MODEL_NAME"] == "super"
     assert environment["NEMO_GYM_POLICY_API_KEY"] == "dummy"
+    delivered = _command_environment(tmp_path, config)
+    assert f"NEMO_GYM_BENCH_DIR={bench_dir}" in [f"{name}={value}" for name, value in delivered.items()]
+    assert "NEMO_GYM_POLICY_BASE_URL=http://localhost:8000/v1" in [
+        f"{name}={value}" for name, value in delivered.items()
+    ]
+    assert delivered["NEMO_GYM_POLICY_MODEL_NAME"] == "super"
+    assert delivered["NEMO_GYM_POLICY_API_KEY"] == "dummy"
 
 
 def test_a_command_keeps_the_driver_env_the_config_declared(tmp_path):
@@ -2262,6 +2305,8 @@ def test_a_command_keeps_the_driver_env_the_config_declared(tmp_path):
 
     assert "AKIAFAKE" not in script
     assert " driver bash -c " in script
+    config = _command_config(tmp_path, "harness", env={"AWS_ACCESS_KEY_ID": "lit:AKIAFAKE"})
+    assert _command_environment(tmp_path, config)["AWS_ACCESS_KEY_ID"] == "AKIAFAKE"
 
 
 @pytest.mark.parametrize("command", [None, "harness"])
