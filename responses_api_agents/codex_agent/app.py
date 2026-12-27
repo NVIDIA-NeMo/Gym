@@ -156,8 +156,12 @@ _CONTEXT_LIMIT_ERROR = (
 _STDERR_TAIL_CHARS = 2000
 # Codex 0.144.4 rejects MCP server names with other characters.
 _CODEX_MCP_SERVER_NAME = re.compile(r"[A-Za-z0-9_-]+")
-# The MCP transports Codex's client speaks (stdio and streamable HTTP; it has no SSE client).
-CODEX_MCP_TRANSPORTS = frozenset({"stdio", "streamable_http"})
+# The MCP transports a session's Codex reaches. Its own client speaks stdio and streamable HTTP; it has no SSE
+# client, so the session starts SSE_BRIDGE_FILE as a stdio server, which relays to the SSE server.
+CODEX_MCP_TRANSPORTS = frozenset({"stdio", "streamable_http", "sse"})
+SSE_BRIDGE_FILE = "mcp_sse_bridge.mjs"
+# The bridge reads the SSE server's request headers from this variable, as a JSON object.
+SSE_BRIDGE_HEADERS_ENV = "NEMO_GYM_MCP_SSE_HEADERS"
 # An exact Codex version names one release; a tag or a range such as `latest` does not.
 _EXACT_CODEX_VERSION = re.compile(r"\d+\.\d+\.\d+")
 # Codex 0.144.4 stops on the `enabled` key of the [agents] table with a configuration error
@@ -995,8 +999,8 @@ class CodexAgent(SimpleResponsesAPIAgent):
         unsupported = unusable_required_grants(tool_accesses, CODEX_MCP_TRANSPORTS)
         if unsupported:
             raise AgentSeedRejectedError(
-                "Codex in the task sandbox supports only stdio and streamable HTTP MCP tool grants (Codex has no SSE "
-                "MCP client); required grants it cannot use: " + ", ".join(unsupported)
+                "Codex in the task sandbox supports only MCP tool grants; required grants it cannot use: "
+                + ", ".join(unsupported)
             )
         # Codex cannot start an MCP server whose name has other characters; _granted_mcp_servers skips optional ones.
         invalid = [
@@ -1144,6 +1148,8 @@ class CodexAgent(SimpleResponsesAPIAgent):
                 await stage_task_skills(sandbox, f"{directory}/home/.codex/skills")
             await sandbox.upload(HARNESS_RUNNER_SCRIPT, f"{directory}/{HARNESS_RUNNER_FILE}")
             await sandbox.upload(Path(__file__).with_name(LAUNCHER_FILE), f"{directory}/{LAUNCHER_FILE}")
+            if mcp_grants_over(tool_accesses, {"sse"}):
+                await sandbox.upload(Path(__file__).with_name(SSE_BRIDGE_FILE), f"{directory}/{SSE_BRIDGE_FILE}")
             if tool_bwrap is not None:
                 await self._prepare_tool_host(sandbox, directory=directory, runtime=runtime, bwrap=tool_bwrap)
         except BaseException as error:
@@ -1295,7 +1301,10 @@ class CodexAgent(SimpleResponsesAPIAgent):
         system: str,
         media: Sequence[MediaFile] = (),
     ) -> NeMoGymResponse:
-        mcp_servers, skipped_grants = self._granted_mcp_servers(state.request)
+        mcp_servers, skipped_grants = self._granted_mcp_servers(
+            state.request,
+            sse_bridge=(f"{state.runtime}/node/bin/node", f"{state.session.session_dir}/{SSE_BRIDGE_FILE}"),
+        )
         invocation_id = state.request.episode_id.capture_key
         base_url = self._resolve_call_base_url(invocation_id)
         config = self._build_config(base_url, developer_instructions=system, mcp_servers=mcp_servers or None)
@@ -2109,12 +2118,16 @@ class CodexAgent(SimpleResponsesAPIAgent):
         url = f"{self._resources_server_base_url().rstrip('/')}/{url_path.lstrip('/')}"
         return {server_name: self._mcp_server_entry(url, headers)}
 
-    def _granted_mcp_servers(self, request: AgentSeedSessionRequest) -> tuple[dict[str, Any], list[tuple[str, str]]]:
+    def _granted_mcp_servers(
+        self, request: AgentSeedSessionRequest, *, sse_bridge: Sequence[str]
+    ) -> tuple[dict[str, Any], list[tuple[str, str]]]:
         """``mcp_servers`` config.toml entries for a session's MCP tool grants, and the optional grants left out,
         each with the reason.
 
         Codex connects when the activation starts, and starts a stdio grant's command in the sandbox as the user it
-        runs as. A required server that does not connect fails the activation before the first model call; an
+        runs as. An SSE grant is a stdio entry too: ``sse_bridge`` (Node and the bridge script, as paths in the
+        sandbox) followed by the server's URL, with the grant's headers in the bridge's environment.
+        A required server that does not connect fails the activation before the first model call; an
         optional one is left out of the tool list. Codex runs no other tool while an MCP call is in flight, and a
         call that times out keeps running on the server, so ``mcp_tool_timeout_seconds`` should exceed the slowest
         call the server can make.
@@ -2124,18 +2137,19 @@ class CodexAgent(SimpleResponsesAPIAgent):
         for access in self.effective_tool_accesses(request):
             if not isinstance(access, MCPToolAccess):
                 continue
-            # Seeding refuses a required grant Codex cannot use.
-            if access.connection.transport not in CODEX_MCP_TRANSPORTS:
-                skipped.append((access.name, "Codex has no SSE MCP client"))
-                continue
             if not _codex_mcp_server_name(access.name):
                 skipped.append((access.name, "its name is not letters, digits, '-' and '_'"))
                 continue
             connection = access.connection
-            if isinstance(connection, MCPStdioConnection):
-                entry: dict[str, Any] = {"command": connection.command, "args": list(connection.args)}
-                if connection.env:
-                    entry["env"] = dict(connection.env)
+            if connection.transport != "streamable_http":
+                if isinstance(connection, MCPStdioConnection):
+                    command, env = [connection.command, *connection.args], dict(connection.env)
+                else:
+                    command = [*sse_bridge, str(connection.url)]
+                    env = {SSE_BRIDGE_HEADERS_ENV: json.dumps(connection.headers)} if connection.headers else {}
+                entry: dict[str, Any] = {"command": command[0], "args": command[1:]}
+                if env:
+                    entry["env"] = env
                 if access.required:
                     entry["required"] = True
                 if self.config.mcp_tool_timeout_seconds is not None:

@@ -68,6 +68,7 @@ from nemo_gym.trajectory import NG_AGENT_SANDBOX_OBSERVATION_KEY, SandboxObserva
 from responses_api_agents.codex_agent.app import (
     _SANDBOX_SESSION_KEY,
     MODEL_API_KEY_ENV,
+    SSE_BRIDGE_FILE,
     CodexAgent,
     CodexAgentConfig,
     _model_endpoint_error,
@@ -734,18 +735,42 @@ def test_a_stdio_grant_reaches_the_codex_config_whatever_text_it_holds(setup):
     assert "required" not in entry
 
 
-def test_an_optional_sse_grant_is_left_out_with_a_gap(setup):
+def test_an_sse_grant_reaches_the_codex_config_as_the_bridge_codex_starts(setup):
+    """Codex has no SSE client, so an SSE grant is a stdio entry: the session's Node runs the bridge script, which
+    the seed uploads, with the server's URL as its argument and the grant's headers in its environment."""
     agent, sandbox = setup
     body = seed().model_dump(mode="json")
-    body["tool_accesses"] = [mcp_grant(), sse_grant("memory", required=False)]
+    grant = sse_grant("memory")
+    grant["connection"]["headers"] = {"X-Token": "token-memory"}
+    body["tool_accesses"] = [grant, sse_grant("notes", required=False, url="http://notes.example:9000/sse")]
     with TestClient(agent.setup_webserver()) as client:
         session_id = client.post("/v1/agent_sessions", json=body).json()["agent_session_id"]
         assert client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "task"}).status_code == 200
         config = tomllib.loads(sandbox.files[f"{sandbox.directory}/home/.codex/config.toml"])
         closed = client.post("/v1/agent_sessions/close", json=close_body(session_id)).json()
-    assert list(config["mcp_servers"]) == ["gdpval_resources_server"]
-    gaps = [(gap["code"], gap["detail"]) for gap in closed["agent_observations"]["gaps"]]
-    assert ("mcp_server_skipped", "memory: Codex has no SSE MCP client") in gaps
+    bridge = f"{sandbox.directory}/{SSE_BRIDGE_FILE}"
+    node = "/tmp/nemo-gym-codex-node-22.19.0-0.144.4/node/bin/node"
+    assert config["mcp_servers"] == {
+        "memory": {
+            "command": node,
+            "args": [bridge, "http://memory.example:9000/sse"],
+            "env": {"NEMO_GYM_MCP_SSE_HEADERS": '{"X-Token": "token-memory"}'},
+            "required": True,
+        },
+        "notes": {"command": node, "args": [bridge, "http://notes.example:9000/sse"]},
+    }
+    assert sandbox.files[bridge] == (Path(__file__).parents[1] / SSE_BRIDGE_FILE).read_text()
+    assert "mcp_server_skipped" not in [gap["code"] for gap in closed["agent_observations"]["gaps"]]
+
+
+def test_the_bridge_is_not_uploaded_without_an_sse_grant(setup):
+    agent, sandbox = setup
+    body = seed().model_dump(mode="json")
+    body["tool_accesses"] = [mcp_grant()]
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=body).json()["agent_session_id"]
+        client.post("/v1/agent_sessions/close", json=close_body(session_id))
+    assert not [path for path in sandbox.files if path.endswith(SSE_BRIDGE_FILE)]
 
 
 def test_mcp_grants_reach_the_sandbox_codex_config(setup):
@@ -821,12 +846,6 @@ def test_mcp_grants_reach_the_sandbox_codex_config(setup):
             "required grants it cannot use: resources.direct_http",
         ),
         (mcp_grant("resources.mcp"), "letters, digits, '-' and '_': resources.mcp"),
-        # Codex 0.144.4's MCP client speaks stdio and streamable HTTP only.
-        (
-            sse_grant("memory"),
-            "supports only stdio and streamable HTTP MCP tool grants (Codex has no SSE MCP client); required grants "
-            "it cannot use: memory (sse)",
-        ),
     ],
 )
 def test_unusable_required_tool_grants_are_rejected_before_connection(setup, grant, message):
