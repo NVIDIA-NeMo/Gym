@@ -29,6 +29,7 @@ from pydantic import BaseModel, Field
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.config.global_config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME
 from nemo_gym.core.failure_kinds import (
+    AGENT_TIMEOUT,
     DRIVER_INSTALL_FAILED,
     ENVIRONMENT_PROTOCOL_VIOLATION,
     JUDGE_SKIPPED,
@@ -110,6 +111,7 @@ COLLECT_SCRIPT = (
     + "\n"
     + f"WALL_TIME_STOP_REASON = {WALL_TIME_STOP_REASON!r}\n"
     + f"ROLLOUT_STOP_MARKER = {ROLLOUT_STOP_MARKER!r}\n"
+    + f"AGENT_TIMEOUT = {AGENT_TIMEOUT!r}\n"
     + f"UNOBSERVED_CLAIM_REASON = {UNOBSERVED_CLAIM_REASON!r}\n"
     + f"EPISODE_DEADLINE_REASON = {EPISODE_DEADLINE_REASON!r}\n"
     + f"UNREADABLE_CLAIM_REASON = {UNREADABLE_CLAIM_REASON!r}\n"
@@ -848,6 +850,9 @@ def rows(name, skip=0):
                             if (isinstance(value, dict) and set(value) == {"failure_kind", "status_code"}
                                 and value["failure_kind"] == "model_request_error"
                                 and type(value["status_code"]) is int and 400 <= value["status_code"] <= 599):
+                                outcome = json.dumps(value)
+                            # The agent's own deadline (is_graded_agent_deadline reads it), not an operator's stop.
+                            if value == {"failure_kind": AGENT_TIMEOUT} and ROLLOUT_STOP_MARKER not in metadata:
                                 outcome = json.dumps(value)
                         except (TypeError, ValueError, RecursionError):
                             pass

@@ -190,6 +190,7 @@ AGENT_TIMEOUT_FAULT_SHARE = 0.25
 # ``nemo_gym.agents.base_responses_api_agent``, spelled here because that module loads the agent server).
 WALL_TIME_STOP_REASON = "wall_time"
 ROLLOUT_STOP_MARKER = "ng_rollout_stop"
+AGENT_OUTCOME_MARKER = "ng_agent_outcome"
 # Capture error categories of a server-side failure: a 5xx class reply or an upstream error event, and a connection
 # that failed. ``timeout``, ``cancelled``, ``stream_truncated`` and client errors are not: a slow model is the model's
 # result under its time limit, and the agent's own deadline cancels the call it was waiting on.
@@ -416,13 +417,25 @@ def _sandbox_or_tool_fault(
     return False
 
 
+def _reports_agent_deadline(metadata: Mapping[str, Any]) -> bool:
+    """Whether response metadata names the agent's own deadline: ``stop_reason: wall_time`` (Terminus 2), or an
+    ``ng_agent_outcome`` of ``agent_timeout`` (harnesses that report their limit through ``report_outcome``)."""
+    if metadata.get("stop_reason") == WALL_TIME_STOP_REASON:
+        return True
+    try:
+        outcome = json.loads(metadata.get(AGENT_OUTCOME_MARKER) or "null")
+    except (TypeError, ValueError, RecursionError):
+        return False
+    return isinstance(outcome, Mapping) and outcome.get("failure_kind") == AGENT_TIMEOUT
+
+
 def is_graded_agent_deadline(row: Mapping[str, Any]) -> bool:
     """Whether a graded Harbor result is what an agent left when its own deadline cut it.
 
     Harbor's verifier grades the sandbox such a run left and writes a valid reward with no ``failure_kind``, so only
-    the response tells: it is ``incomplete`` and its ``metadata.stop_reason`` is ``wall_time`` (Terminus 2 reports its
-    deadline there), with no operator's rollout stop marked beside it (``ROLLOUT_STOP_METADATA_KEY``), which ends a
-    run the same way but on purpose. The row is unmasked, graded and names no failure: no selected failure event, no
+    the response tells: it is ``incomplete`` and its metadata names the deadline (``_reports_agent_deadline``), with
+    no operator's rollout stop marked beside it (``ROLLOUT_STOP_METADATA_KEY``), which ends a run the same way but on
+    purpose. The row is unmasked, graded and names no failure: no selected failure event, no
     failure kind and no applied decision.
     """
     reward, response = row.get("reward"), row.get("response")
@@ -437,7 +450,7 @@ def is_graded_agent_deadline(row: Mapping[str, Any]) -> bool:
         and applied_failure_class(row) is None
         and isinstance(metadata, Mapping)
         and response.get("status") == "incomplete"
-        and metadata.get("stop_reason") == WALL_TIME_STOP_REASON
+        and _reports_agent_deadline(metadata)
         and ROLLOUT_STOP_MARKER not in metadata
     )
 

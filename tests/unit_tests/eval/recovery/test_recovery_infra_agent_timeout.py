@@ -419,6 +419,24 @@ def test_only_an_unmasked_graded_harbor_result_the_agents_own_deadline_cut_is_re
     assert not is_infrastructure_agent_timeout(row)
 
 
+def test_a_deadline_reported_as_agent_outcome_reads_the_server_faults(tmp_path) -> None:
+    # OpenCode, OpenClaw and Claude Code name their deadline in ``ng_agent_outcome``; an operator's stop is no deadline.
+    row = harbor_deadline(0, RETRIED_503)
+    row["response"]["metadata"] = {"ng_agent_outcome": '{"failure_kind":"agent_timeout"}'}
+    stopped = json.loads(json.dumps(row)) | {"_ng_task_index": 1}
+    stopped["response"]["metadata"]["ng_rollout_stop"] = '{"reason":"budget"}'
+    assert [is_infrastructure_agent_timeout(r) for r in (row, stopped)] == [True, False]
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    (artifacts / "rollouts_materialized_inputs.jsonl").write_text("".join(json.dumps(r) + "\n" for r in inventory(2)))
+    (artifacts / "rollouts.jsonl").write_text("".join(json.dumps(r) + "\n" for r in (row, stopped)))
+    raw = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", COLLECT_SCRIPT, str(tmp_path)], capture_output=True, text=True, check=True
+    )
+    collected = CollectedEvidence.model_validate_json(raw.stdout)
+    assert [is_infrastructure_agent_timeout(r) for r in collected.results] == [True, False]
+
+
 def test_a_run_without_a_store_counts_a_harbor_deadline_with_server_faults_once_as_infrastructure() -> None:
     results = [harbor_deadline(0, RETRIED_503), harbor_deadline(1, EARLY_RECOVERED, reward=1.0)]
     d = decide_recovery(materialized=inventory(2), results=results, failures=[], budget=OK_BUDGET)
