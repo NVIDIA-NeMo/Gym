@@ -91,38 +91,84 @@ to the attempt, with provider credentials kept outside the guest.
            Environment Server → release VM and return score
 ```
 
-### Two entry points share the execution loop
+### Configure the policy once
 
-**Gym's `/run` endpoint and the MCP tool both use `DesktopLoop.run()`.**
-The loop takes the initial observation and two operations, `predict` and
-`step`. It applies the step budget, dispatches actions, handles stop signals
-and records each prediction as a `StepRecord`.
+**Gym and MCP use the same OSWorld policy configuration, agent builder and
+desktop loop.** The operator selects a policy when starting the service.
+The parent can only delegate a goal. It cannot choose Python classes, a
+model endpoint, an evaluator or a VM.
 
 ```text
-   Gym Agent Server                         MCP server
-   OSWorldAgent.run()                     osworld_run(goal)
-           │                                     │
-   run_osworld_task()                   OSWorldDelegate
-           │                                     │
-           └──────────────────┬──────────────────┘
-                              │
-                       DesktopLoop.run()
-                         /            \
-                      predict         step
-                         │              │
-                  Agent policy     Desktop interface
+  Gym Agent Server                         MCP server
+  OSWorldAgent.run()                     osworld_run(goal)
+          │                                     │
+  run_osworld_task()                   OSWorldDelegate
+          │                                     │
+          └──────────────────┬──────────────────┘
+                             │
+                    OSWorldPolicyConfig ◄── Gym YAML
+                             │
+                    resolve_runner_spec()
+                    resolve_agent_contract()
+                             │
+                    build_protocol_agent() ◄── Model route
+                             │
+                      DesktopLoop.run()
+                        /            \
+                     predict         step
+                        │              │
+               Configured agent   Desktop interface
 ```
 
-| Entry point | Policy | Desktop interface | Lifecycle and evidence |
-| --- | --- | --- | --- |
-| Gym `/run` | Configured runner | `DesktopEnv.step` | Gym prepares the task, retains the step records, evaluates, decides training eligibility and closes the environment. |
-| MCP `osworld_run` | `CanonicalNemotronAgent` | Live guest controller | The owner supplies the VM and verifies it once. The delegate can report steps to a local observer. The parent gets only `status` and `steps`. |
+This shows the shared path for screenshot policies that use Gym's model
+protocols and PyAutoGUI. The loop applies the step budget, dispatches
+actions, handles stop signals and emits a `StepRecord` per prediction.
+Other Gym runners keep their existing policy setup and use the same loop.
 
-`CanonicalNemotronAgent` is the policy used by the
-[FlashREINFORCE configuration](../../benchmarks/osworld/configs/osworld_nemo_rl_agentenv_flashreinforce.yaml).
-It builds prompts, compacts screenshot history, parses actions and renders
-execution feedback. The default Gym runner remains `gym_pyautogui`.
-The parent and specialist may use one model endpoint if the model supports
+| Entry point | Policy selection | Desktop interface | Lifecycle and evidence |
+| --- | --- | --- | --- |
+| Gym `/run` | Gym config, default `gym_pyautogui` | `DesktopEnv.step` | Gym prepares the task, keeps step records, evaluates, decides training eligibility and closes the environment. |
+| MCP `osworld_run` | `--agent-config`, default [canonical.yaml](profiles/canonical.yaml) | Live guest controller | The episode owner supplies the VM and verifies it once. A local observer can receive steps. The parent gets only `status` and `steps`. |
+
+To select the bundled policy in Gym, include these files in order in your
+normal Gym configuration alongside the model server.
+
+```yaml
+config_paths:
+  - responses_api_agents/osworld_agent/configs/osworld_agent.yaml
+  - responses_api_agents/osworld_agent/profiles/canonical.yaml
+```
+
+Pass the second file alone to MCP. The adapter reads one named Gym
+`responses_api_agents.osworld_agent` block with literal policy settings.
+It does not start a Gym server or load a complete deployment config.
+Use a trusted, read-only file because `agent_class_path` selects Python code.
+
+The bundled overlay selects the existing `CanonicalNemotronAgent` and
+sets raw assistant replay, execution feedback and K=10, S=1. The
+[FlashREINFORCE recipe](../../benchmarks/osworld/configs/osworld_nemo_rl_agentenv_flashreinforce.yaml)
+uses the same class with K=8, S=3 and its own sampling and retry settings.
+The class defines the prompt, screenshot window, parser and feedback.
+The serving route determines which model generates the actions.
+
+To use another supported runner, replace the policy file with a separate
+overlay. For example, save the following as `super35.yaml` and use
+`--agent-config super35.yaml` with a model that supports that protocol.
+
+```yaml
+osworld_simple_agent:
+  responses_api_agents:
+    osworld_agent:
+      runner_name: nemotron_super35_agent
+```
+
+Both paths apply Gym's train/eval parity check. Without `--rollout-purpose`
+the adapter uses the base policy. Set it to `training` or `evaluation` to
+select the corresponding overrides and pass the purpose to the model route.
+This selects policy behavior only. The episode owner still controls reward
+and the trainer selects tokens for the loss.
+
+The parent and specialist can share an endpoint if the model supports
 both the parent's tools and the specialist's image inputs and action format.
 Each role has its own history and incurs its own inference cost.
 
@@ -133,12 +179,12 @@ Each role has its own history and incurs its own inference cost.
 2. The parent calls `osworld_run(goal)`, for example `"Open the downloaded
    spreadsheet in LibreOffice Calc"`. The adapter binds the goal to the
    running desktop. Only the goal is a tool argument.
-3. The specialist uses Gym's `CanonicalNemotronAgent`, its own model server
-   route, the K/S screenshot window, raw assistant replay, parser, coordinate
-   projection and execution feedback. It executes through the guest's
-   OSWorld controller. A second goal sees the resulting desktop with fresh
-   specialist history. The parent receives only the stop status and number
-   of prediction steps, for example `{"status":"done","steps":3}`.
+3. The adapter builds a fresh instance of the configured policy for each
+   goal. It sends the specialist's model requests to its scoped route and
+   executes actions through the guest's OSWorld controller. A second goal
+   sees the resulting desktop with fresh specialist history. The parent
+   receives only the stop status and number of prediction steps, for
+   example `{"status":"done","steps":3}`.
 4. Once the parent finishes, the owner stops the adapter, runs the task
    verifier against the final state, then releases the VM. The owner must
    also stop the adapter on cancellation. A tool call never invokes
@@ -189,14 +235,19 @@ installed. The guest must already serve screenshots and execution on
 `127.0.0.1:5000`. From the Gym checkout in that guest, start this process
 under the task supervisor before starting the parent. Supply a Gym model
 server route scoped to this attempt, ending in `/v1`, and a model that
-speaks the canonical Nemotron desktop protocol.
+supports the selected policy's desktop protocol.
 
 ```bash
 python -m responses_api_agents.osworld_agent.harness_mcp \
+  --agent-config responses_api_agents/osworld_agent/profiles/canonical.yaml \
   --model "$OSWORLD_MODEL" --model-base-url "$OSWORLD_MODEL_BASE_URL" \
-  --guest-port 5000 --port 8767 --max-steps 20 --timeout-seconds 600 \
-  --image-block-k 10 --image-boundary-s 1
+  --guest-port 5000 --port 8767 --timeout-seconds 600
 ```
+
+`--max-steps` overrides the prediction budget in the file. For a policy
+that defines `canonical_harness`, `--image-block-k` and `--image-boundary-s`
+can override its base screenshot window. For a controlled comparison, use
+the same effective policy settings in both entry points.
 
 The adapter listens only on `127.0.0.1`. Any client with access to that
 endpoint can request actions that run Python in the guest. Keep the VM and

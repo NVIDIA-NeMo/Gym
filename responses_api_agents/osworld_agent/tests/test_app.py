@@ -811,6 +811,21 @@ def test_resolve_run_rollout_purpose_rejects_carrier_conflict() -> None:
         _resolve_run_rollout_purpose(request)
 
 
+def test_gym_and_delegate_resolve_the_same_policy_overlay() -> None:
+    from responses_api_agents.osworld_agent.harness_mcp import DEFAULT_AGENT_CONFIG, load_agent_config
+
+    base = Path(__file__).resolve().parents[1] / "configs" / "osworld_agent.yaml"
+    merged = OmegaConf.merge(OmegaConf.load(base), OmegaConf.load(DEFAULT_AGENT_CONFIG))
+    settings = merged.osworld_simple_agent.responses_api_agents.osworld_agent
+    gym = OSWorldAgentConfig(name="osworld_simple_agent", host="127.0.0.1", port=8080, **settings)
+    policy = load_agent_config()
+    for purpose in (None, "training", "evaluation"):
+        resolved = _resolve_configured_agent_contract(gym, purpose)
+        assert resolved == policy.resolve(purpose, screen_size=(gym.screen_width, gym.screen_height))
+    assert (gym.max_tokens, gym.temperature, gym.top_p) == (policy.max_tokens, policy.temperature, policy.top_p)
+    assert gym.sleep_after_execution == policy.sleep_after_execution
+
+
 def test_strict_agent_contract_rejects_train_eval_history_drift() -> None:
     config = make_config(
         runner_name="nemotron_v3_nano_omni_agent",

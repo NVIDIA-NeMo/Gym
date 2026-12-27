@@ -11,8 +11,10 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from responses_api_agents.osworld_agent import client as osworld_client
+from responses_api_agents.osworld_agent.agent_contract import OSWorldPolicyConfig
 from responses_api_agents.osworld_agent.delegation import DelegationResult, OSWorldDelegate
-from responses_api_agents.osworld_agent.harness_mcp import create_app
+from responses_api_agents.osworld_agent.harness_mcp import create_app, load_agent_config
+from responses_api_agents.osworld_agent.super35_protocol import SUPER35_TOOLS
 
 
 _CLICK = (
@@ -46,10 +48,8 @@ def _delegate(desktop: Desktop, model, *, steps: int = 4, timeout: float = 10) -
         desktop,
         model="specialist",
         messages_model_fn=model,
-        max_steps=steps,
+        policy=load_agent_config(max_steps=steps, image_block_k=2, image_boundary_s=1),
         timeout_seconds=timeout,
-        image_block_k=2,
-        image_boundary_s=1,
     )
 
 
@@ -175,29 +175,34 @@ async def test_rollout_and_delegation_share_the_same_desktop_steps(monkeypatch, 
     monkeypatch.setenv("OSWORLD_COLD_BOOT_MIN_PNG_BYTES", "1")
     prompts = []
     replies = iter([_CLICK, _CLICK, _DONE] * 2)
+    payloads = []
 
     def model(messages, payload):
         prompts.append(messages)
+        payloads.append(payload)
         return {"content": next(replies), "finish_reason": "stop"}
 
     goal = "Click the corner twice"
+    policy = load_agent_config(max_steps=4, image_block_k=2, image_boundary_s=1)
+    resolved = policy.resolve(None, screen_size=(80, 60))
     rollout = osworld_client.run_osworld_task(
         {"id": "shared", "instruction": goal},
         model_fn=lambda *_: pytest.fail("unexpected text policy"),
         messages_model_fn=model,
         policy_model_name="specialist",
-        runner_name="nemotron_v3_nano_omni_agent",
+        runner_name=policy.runner_name,
         env_class_path="test.TaskEnv",
-        agent_class_path="responses_api_agents.osworld_agent.canonical_agent.CanonicalNemotronAgent",
-        agent_kwargs={
-            "assistant_history_replay": "raw_full",
-            "context_overflow_policy": "stop",
-            "legacy_response_parser": True,
-            "canonical_harness": {"execution_feedback": True, "image_block_k": 2, "image_boundary_s": 1},
-        },
+        agent_class_path=policy.agent_class_path,
+        agent_kwargs=resolved.agent_kwargs,
+        history_policy=resolved.history_policy.to_config(),
+        model_protocol_id=resolved.model_protocol_id,
+        agent_contract=resolved.contract,
+        policy_max_tokens=policy.max_tokens,
+        policy_temperature=policy.temperature,
+        policy_top_p=policy.top_p,
         screen_size=(80, 60),
         cache_dir=str(tmp_path),
-        max_steps=4,
+        max_steps=policy.max_steps,
     )
     assert rollout.error is None
     assert rollout.evaluation_completed and rollout.score == 1
@@ -208,6 +213,12 @@ async def test_rollout_and_delegation_share_the_same_desktop_steps(monkeypatch, 
     assert owner_events == ["reset", "evaluate", "close"]
     assert owned.commands == attached.commands == ["pyautogui.click(79, 59)"] * 2
     assert len(prompts) == 6 and prompts[:3] == prompts[3:]
+    for gym, mcp in zip(payloads[:3], payloads[3:], strict=True):
+        # Gym also logs the task identity locally. The transport never forwards those two fields.
+        assert gym == {
+            **mcp,
+            "_osworld_log_context": {**mcp["_osworld_log_context"], "adapter": "gym", "task_id": "shared"},
+        }
     assert "private feedback" in json.dumps(prompts[1])
     assert "[Image omitted for text cleaning]" in json.dumps(prompts[2])
     assert len(rollout.steps) == len(records) == 3
@@ -229,3 +240,50 @@ async def test_model_timeout_is_private_and_leaves_the_desktop_available() -> No
     assert await delegate.run_on_session("First") == DelegationResult(status="timeout", steps=1)
     assert await delegate.run_on_session("Next") == DelegationResult(status="done", steps=1)
     assert desktop.commands == []
+
+
+async def test_policy_overlay_switches_protocol_without_changing_the_tool(tmp_path) -> None:
+    profile = tmp_path / "super35.yaml"
+    profile.write_text(
+        "osworld_simple_agent:\n  responses_api_agents:\n    osworld_agent:\n      runner_name: nemotron_super35_agent\n"
+    )
+    desktop = Desktop()
+    payloads = []
+    replies = iter([_CLICK.replace("1.0, 1.0", "0.5, 0.25"), _DONE])
+
+    def model(messages, payload):
+        payloads.append(payload)
+        return {"content": next(replies), "finish_reason": "stop"}
+
+    policy = load_agent_config(profile)
+    delegate = OSWorldDelegate(desktop, model="specialist", messages_model_fn=model, policy=policy, timeout_seconds=10)
+    assert await delegate.run_on_session("Click once") == DelegationResult(status="done", steps=2)
+    assert payloads[0]["tools"] == list(SUPER35_TOOLS)
+    assert desktop.commands == ["exec('pyautogui.click(40, 15)')"]
+    with pytest.raises(ValueError, match="canonical_harness"):
+        load_agent_config(profile, image_block_k=2)
+
+
+def test_delegation_checks_policy_contract_and_guest_compatibility() -> None:
+    def create(policy):
+        return OSWorldDelegate(
+            Desktop(), model="specialist", messages_model_fn=lambda *_: None, policy=policy, timeout_seconds=10
+        )
+
+    policy = load_agent_config()
+    policy.agent_kwargs_by_rollout_purpose = {"training": {"parse_retries": 1}}
+    with pytest.raises(ValueError, match="contracts differ"):
+        create(policy)
+    with pytest.raises(ValueError, match="screenshot/pyautogui"):
+        create(OSWorldPolicyConfig(runner_name="prompt_agent"))
+    with pytest.raises(ValueError, match="image_block_k"):
+        create(load_agent_config(image_block_k=1, image_boundary_s=2))
+
+
+def test_mcp_profile_cannot_override_desktop_lifecycle(tmp_path) -> None:
+    profile = tmp_path / "bad.yaml"
+    profile.write_text(
+        "osworld_simple_agent:\n  responses_api_agents:\n    osworld_agent:\n      provider_name: docker\n"
+    )
+    with pytest.raises(ValueError, match="provider_name"):
+        load_agent_config(profile)

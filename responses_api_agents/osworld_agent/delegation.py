@@ -14,8 +14,9 @@ import anyio
 from PIL import Image
 from pydantic import BaseModel
 
-from responses_api_agents.osworld_agent.canonical_agent import CanonicalNemotronAgent
-from responses_api_agents.osworld_agent.client import DesktopLoop, MessagesModelFn, StepRecord
+from responses_api_agents.osworld_agent.agent_contract import OSWorldPolicyConfig, RolloutPurpose
+from responses_api_agents.osworld_agent.client import DesktopLoop, MessagesModelFn, StepRecord, build_protocol_agent
+from responses_api_agents.osworld_agent.runner_registry import MODEL_PROTOCOL_RUNNER_KINDS
 
 
 _LOG = logging.getLogger(__name__)
@@ -45,48 +46,64 @@ class OSWorldDelegate:
         *,
         model: str,
         messages_model_fn: MessagesModelFn,
-        max_steps: int,
+        policy: OSWorldPolicyConfig,
         timeout_seconds: float,
-        image_block_k: int,
-        image_boundary_s: int,
+        rollout_purpose: RolloutPurpose | None = None,
     ) -> None:
-        if max_steps < 1 or timeout_seconds <= 0:
-            raise ValueError("Step and time limits must be positive")
+        if policy.max_steps < 1 or timeout_seconds <= 0 or policy.sleep_after_execution < 0:
+            raise ValueError("Step and time limits must be positive and the action delay nonnegative")
+        # Validate both profiles before serving any tool calls. The actual screen size
+        # is read from the live guest when a goal starts.
+        policy.validate_parity()
+        runner = policy.resolve_runner(rollout_purpose)
+        if (
+            runner.kind not in MODEL_PROTOCOL_RUNNER_KINDS
+            or runner.observation_type != "screenshot"
+            or runner.action_space != "pyautogui"
+            or policy.env_class_path is not None
+        ):
+            raise ValueError("A live guest requires a screenshot/pyautogui model-protocol runner and no env override")
         self._controller = controller
         self._timeout_seconds = timeout_seconds
         self._lock = anyio.Lock()
-        self._agent = CanonicalNemotronAgent(
-            model=model,
-            max_steps=max_steps,
-            assistant_history_replay="raw_full",
-            context_overflow_policy="stop",
-            legacy_response_parser=True,
-            canonical_harness={
-                "execution_feedback": True,
-                "image_block_k": image_block_k,
-                "image_boundary_s": image_boundary_s,
-            },
-        )
+        self._policy = policy
+        self._purpose = rollout_purpose
+        self._model = model
+        self._messages_model_fn = messages_model_fn
 
-        def call_llm(payload: dict, _model: str | None = None) -> object:
-            anyio.from_thread.check_cancelled()
-            return messages_model_fn(payload["messages"], payload)
-
-        self._agent.call_llm = call_llm
-
-    def _observe(self) -> dict:
+    def _observe(self) -> tuple[dict, tuple[int, int]]:
         anyio.from_thread.check_cancelled()
         screenshot = self._controller.get_screenshot()
         if not screenshot:
             raise RuntimeError("No guest screenshot")
-        # The parser projects normalized coordinates onto the current screen.
         with Image.open(BytesIO(screenshot)) as image:
-            self._agent.screen_size = image.size
-        return {"screenshot": screenshot}
+            return {"screenshot": screenshot}, image.size
 
     def _drive(self, goal: str, loop: DesktopLoop) -> None:
         """Adapt the live guest to the same step interface as DesktopEnv."""
-        obs = self._observe()
+        obs, screen_size = self._observe()
+        policy = self._policy
+        resolved = policy.resolve(self._purpose, screen_size=screen_size)
+
+        def call_model(messages: list[dict], payload: dict) -> object:
+            anyio.from_thread.check_cancelled()
+            return self._messages_model_fn(messages, payload)
+
+        agent, _ = build_protocol_agent(
+            resolved.runner_spec,
+            messages_model_fn=call_model,
+            model=self._model,
+            max_steps=policy.max_steps,
+            max_tokens=policy.max_tokens,
+            top_p=policy.top_p,
+            temperature=policy.temperature,
+            screen_size=screen_size,
+            max_trajectory_length=policy.max_trajectory_length,
+            history_policy=resolved.history_policy.to_config() if resolved.history_policy else None,
+            model_protocol_id=resolved.model_protocol_id,
+            agent_contract=resolved.contract,
+        )
+        record_execution_result = getattr(agent, "record_execution_result", None)
 
         def step(action: str, delay: float) -> tuple:
             nonlocal obs
@@ -99,19 +116,21 @@ class OSWorldDelegate:
                 if result is None:
                     # A lost reply leaves the action's outcome unknown. Do not replay it.
                     raise RuntimeError("Missing execution reply")
-                self._agent.record_execution_result(action, result)
+                if callable(record_execution_result):
+                    record_execution_result(action, result)
             time.sleep(delay)
-            obs = self._observe()
+            obs, agent.screen_size = self._observe()
             return obs, 0.0, False, {}
 
         loop.run(
             instruction=goal,
             obs=obs,
-            predict=lambda current: self._agent.predict(goal, current),
+            predict=lambda current: agent.predict(goal, current),
             step=step,
-            max_steps=self._agent.max_steps,
-            sleep_after_execution=0.5,
-            python_execution=self._agent.model_protocol.python_execution,
+            max_steps=policy.max_steps,
+            sleep_after_execution=policy.sleep_after_execution,
+            runner_spec=resolved.runner_spec,
+            python_execution=agent.model_protocol.python_execution,
         )
 
     async def run_on_session(
@@ -149,5 +168,4 @@ class OSWorldDelegate:
             _LOG.error("OSWorld delegation failed after %d predictions (%s)", loop.step_count, type(exc).__name__)
             return DelegationResult(status="desktop_error", steps=loop.step_count)
         finally:
-            self._agent.reset()
             self._lock.release()

@@ -1969,6 +1969,72 @@ def prepare_osworld_snapshot(
             LOG.exception("env.close() raised")
 
 
+def build_protocol_agent(
+    runner_spec: RunnerSpec,
+    *,
+    messages_model_fn: MessagesModelFn | None,
+    model: str,
+    max_steps: int,
+    max_tokens: int,
+    top_p: float | None,
+    temperature: float,
+    screen_size: tuple[int, int],
+    max_trajectory_length: int,
+    history_policy: Mapping[str, Any] | None,
+    model_protocol_id: str | None,
+    agent_contract: dict[str, Any] | None,
+    client_password: str = "password",  # pragma: allowlist secret
+    log_context: Mapping[str, Any] | None = None,
+    task_logger: logging.Logger | None = None,
+) -> tuple[Any, dict[str, Any] | None]:
+    """Bind a configured screenshot policy to a model without assuming who owns the guest."""
+    if not runner_spec.agent_class_path:
+        raise ValueError(f"runner {runner_spec.name!r} requires agent_class_path")
+    if messages_model_fn is None:
+        raise ValueError(f"runner {runner_spec.name!r} requires messages_model_fn")
+    agent_cls = load_attr(runner_spec.agent_class_path)
+    kwargs: Dict[str, Any] = {
+        "platform": "ubuntu",
+        "model": model or "policy_model",
+        "max_steps": max_steps,
+        "max_tokens": max_tokens,
+        "top_p": top_p,
+        "temperature": temperature,
+        "action_space": runner_spec.action_space,
+        "observation_type": runner_spec.observation_type,
+        "screen_size": screen_size,
+        "client_password": client_password,
+    }
+    if history_policy is None:
+        kwargs["max_image_history_length"] = max_trajectory_length
+    else:
+        kwargs["history_policy"] = dict(history_policy)
+    effective_protocol_id = model_protocol_id or runner_spec.model_protocol_id
+    if effective_protocol_id is not None:
+        kwargs["model_protocol_id"] = effective_protocol_id
+    kwargs.update(runner_spec.agent_kwargs)
+    kwargs["log_context"] = log_context
+    agent = agent_cls(**kwargs)
+    observed_agent_contract = getattr(agent, "agent_contract", None)
+    if agent_contract is not None:
+        if not isinstance(observed_agent_contract, Mapping):
+            raise ValueError(
+                "Configured OSWorld agent contract requires the instantiated adapter to expose agent_contract evidence"
+            )
+        _assert_observed_agent_contract(agent_contract, observed_agent_contract)
+    elif isinstance(observed_agent_contract, Mapping):
+        # Direct library callers do not need to construct the outer
+        # app contract merely to use the adapter.
+        agent_contract = dict(observed_agent_contract)
+
+    def call_llm(payload: Dict[str, Any], _model: Optional[str] = None) -> Any:
+        return messages_model_fn(payload["messages"], payload)
+
+    agent.call_llm = call_llm
+    agent.reset(task_logger)
+    return agent, agent_contract
+
+
 @dataclass
 class DesktopLoop:
     """Drive one goal on an already prepared desktop and keep the evidence for its owner.
@@ -2644,51 +2710,23 @@ def run_osworld_task(
             except TypeError:
                 native_agent.reset(task_logger)
         elif runner_spec.kind in MODEL_PROTOCOL_RUNNER_KINDS:
-            if not runner_spec.agent_class_path:
-                raise ValueError(f"runner {runner_spec.name!r} requires agent_class_path")
-            if messages_model_fn is None:
-                raise ValueError(f"runner {runner_spec.name!r} requires messages_model_fn")
-            agent_cls = load_attr(runner_spec.agent_class_path)
-            nemotron_kwargs: Dict[str, Any] = {
-                "platform": "ubuntu",
-                "model": policy_model_name or "policy_model",
-                "max_steps": max_steps,
-                "max_tokens": policy_max_tokens,
-                "top_p": policy_top_p,
-                "temperature": policy_temperature,
-                "action_space": runner_spec.action_space,
-                "observation_type": runner_spec.observation_type,
-                "screen_size": screen_size,
-                "client_password": client_password,
-            }
-            if history_policy is None:
-                nemotron_kwargs["max_image_history_length"] = max_trajectory_length
-            else:
-                nemotron_kwargs["history_policy"] = dict(history_policy)
-            effective_protocol_id = model_protocol_id or runner_spec.model_protocol_id
-            if effective_protocol_id is not None:
-                nemotron_kwargs["model_protocol_id"] = effective_protocol_id
-            nemotron_kwargs.update(runner_spec.agent_kwargs)
-            nemotron_kwargs["log_context"] = event_context
-            native_agent = agent_cls(**nemotron_kwargs)
-            observed_agent_contract = getattr(native_agent, "agent_contract", None)
-            if effective_agent_contract is not None:
-                if not isinstance(observed_agent_contract, Mapping):
-                    raise ValueError(
-                        "Configured OSWorld agent contract requires the instantiated adapter "
-                        "to expose agent_contract evidence"
-                    )
-                _assert_observed_agent_contract(effective_agent_contract, observed_agent_contract)
-            elif isinstance(observed_agent_contract, Mapping):
-                # Direct library callers do not need to construct the outer
-                # app contract merely to use the adapter.
-                effective_agent_contract = dict(observed_agent_contract)
-
-            def _call_nemotron_llm(payload: Dict[str, Any], _model: Optional[str] = None) -> Any:
-                return messages_model_fn(payload["messages"], payload)
-
-            native_agent.call_llm = _call_nemotron_llm
-            native_agent.reset(task_logger)
+            native_agent, effective_agent_contract = build_protocol_agent(
+                runner_spec,
+                messages_model_fn=messages_model_fn,
+                model=policy_model_name,
+                max_steps=max_steps,
+                max_tokens=policy_max_tokens,
+                top_p=policy_top_p,
+                temperature=policy_temperature,
+                screen_size=screen_size,
+                max_trajectory_length=max_trajectory_length,
+                history_policy=history_policy,
+                model_protocol_id=model_protocol_id,
+                agent_contract=effective_agent_contract,
+                client_password=client_password,
+                log_context=event_context,
+                task_logger=task_logger,
+            )
             record_execution_result = getattr(native_agent, "record_execution_result", None)
             if callable(record_execution_result):
                 _report_execution_results(env.controller, record_execution_result)
