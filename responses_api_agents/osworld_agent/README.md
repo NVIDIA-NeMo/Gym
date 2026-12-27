@@ -24,6 +24,176 @@ exact patch match. The relaxed mode is only valid within one Python minor and
 must be covered by a real server-registration smoke, not assumed from a
 successful resolver.
 
+## Delegate a desktop goal from OpenCode or Codex
+
+**The parent delegates a goal over MCP and gets a short result. The OSWorld
+subagent owns the desktop loop, including screenshot compaction, model
+calls, action parsing and execution feedback.**
+
+MCP lets OpenCode and Codex use this specialist through their existing tool
+interfaces. Neither harness needs an OSWorld-specific prompt, a custom
+history policy or a particular implementation of nested agents.
+
+```text
+                OpenCode
+                    │
+                   MCP
+                    │
+           Gym Harness Adapter
+                    │
+      ┌─────────────┼─────────────┐
+      │             │             │
+   OSWorld       Browser         SWE
+    Agent         Agent         Agent
+```
+
+The tree shows the design. This adapter implements the OSWorld branch only.
+Browser and SWE illustrate where other specialists could fit. Codex can
+occupy the same position as OpenCode.
+
+### One episode, multiple goals
+
+1. The episode owner prepares a disposable task VM and resets its desktop
+   once. Start the parent harness and one adapter in that same guest.
+2. The parent calls `osworld_run(goal)`, for example `"Open the downloaded
+   spreadsheet in LibreOffice Calc"`. The adapter binds the goal to the
+   running desktop. Only the goal is a tool argument.
+3. The specialist uses Gym's `CanonicalNemotronAgent`, its own model server
+   route, the K/S screenshot window, raw assistant replay, parser, coordinate
+   projection and execution feedback. It executes through the guest's
+   OSWorld controller. A second goal sees the resulting desktop with fresh
+   specialist history. The parent receives only the stop status and number
+   of prediction steps, for example `{"status":"done","steps":3}`.
+4. Once the parent finishes, the owner stops the adapter, runs the task
+   verifier against the final state, then releases the VM. The owner must
+   also stop the adapter on cancellation. A tool call never invokes
+   `run_osworld_task()`, resets the desktop, scores a subgoal or closes the VM.
+
+### Evaluation, benchmarking and training
+
+**One episode can contain several delegations. The outer task verifier
+still owns the final reward.** What changes is the evidence the caller
+needs to retain.
+
+- **Evaluation.** Start one prepared guest per attempt. Run the parent
+  harness in that guest, let it delegate as needed, and verify the final
+  desktop once. Inspect the tool results even if the parent process exits
+  successfully. A cancelled tool call or a lost controller connection
+  needs separate handling from a wrong answer.
+- **Benchmarking.** Report the parent and specialist as a pair. To compare
+  OpenCode with Codex, hold the task set, VM image, reset state, verifier,
+  specialist model and sampling, K/S window, parser and action budgets
+  fixed. Pin both harness versions. Track the number of delegations, total
+  steps, model calls, token usage and elapsed time across both agents.
+  Enforce a total episode budget outside the per-goal limits. Keep results
+  separate from a standalone OSWorld policy run.
+- **Training.** For parent-only RL, freeze the specialist, capture the
+  parent's policy tokens on its model server route and treat tool replies
+  as observations. Exclude specialist tokens from the parent loss. For
+  specialist or joint training, capture each policy separately. Link the
+  episode, tool call and specialist model calls, preserve the exact inputs
+  after compaction, sampled tokens, log probabilities and loss masks, and
+  define how the final reward is assigned. The short MCP result cannot
+  reconstruct those traces. This adapter does not implement joint credit
+  assignment or export a training trajectory.
+
+### Connect the harness
+
+Use a dedicated, isolated OSWorld guest with the OSWorld agent dependencies
+installed. The guest must already serve screenshots and execution on
+`127.0.0.1:5000`. From the Gym checkout in that guest, start this process
+under the task supervisor before starting the parent. Supply a Gym model
+server route scoped to this attempt, ending in `/v1`, and a model that
+speaks the canonical Nemotron desktop protocol.
+
+```bash
+python -m responses_api_agents.osworld_agent.harness_mcp \
+  --model "$OSWORLD_MODEL" --model-base-url "$OSWORLD_MODEL_BASE_URL" \
+  --guest-port 5000 --port 8767 --max-steps 20 --timeout-seconds 600 \
+  --image-block-k 10 --image-boundary-s 1
+```
+
+The adapter listens only on `127.0.0.1`. Any client with access to that
+endpoint can request actions that run Python in the guest. Keep the VM and
+its network namespace private to one attempt. Do not forward the port or
+place provider credentials or evaluator secrets in the guest. Keep the
+model route reachable only for the attempt.
+
+For a standalone OpenCode CLI, add this to `opencode.json`.
+
+```json
+{
+  "mcp": {
+    "gym": {
+      "type": "remote",
+      "url": "http://127.0.0.1:8767/mcp",
+      "oauth": false,
+      "timeout": 900000
+    }
+  }
+}
+```
+
+For a standalone Codex CLI in the same VM, add this to the attempt's
+`config.toml`. The tool can change the desktop. Keep interactive approval
+unless the operator explicitly trusts this tool for unattended execution
+in the isolated guest.
+
+```toml
+[mcp_servers.gym]
+url = "http://127.0.0.1:8767/mcp"
+required = true
+tool_timeout_sec = 900
+```
+
+For that unattended case only, add the following section to the temporary
+configuration for this attempt. Codex 0.144.4 can discover the server but
+cancel the call without per-tool approval, even when `codex exec` exits
+successfully.
+
+```toml
+[mcp_servers.gym.tools.osworld_run]
+approval_mode = "approve"
+```
+
+For Gym's Harbor environment server, a task with the service already
+running in the harness sandbox can grant that endpoint to OpenCode
+through `task.toml`.
+
+```toml
+[[environment.mcp_servers]]
+name = "gym"
+transport = "streamable-http"
+url = "http://127.0.0.1:8767/mcp"
+```
+
+Set `mcp_tool_timeout_seconds` on the Gym harness to cover a full goal
+(for example, 900 seconds). The grant connects to an existing service.
+It does not provision an OSWorld guest, start the adapter or change the
+verifier. Gym's sandboxed Codex harness also accepts the URL grant, but
+its generated configuration does not forward per-tool approval settings.
+For unattended Codex with this tool, use the standalone CLI configuration
+in the VM. This adapter makes no changes to the harness's approval policy.
+
+### Interpreting the result
+
+| Status | Meaning |
+| --- | --- |
+| `done` | The specialist reported completion. Only the task verifier determines success. |
+| `failed` | The specialist explicitly gave up. |
+| `agent_stopped` | The policy or parser stopped without a usable action. |
+| `step_limit` | The goal used its prediction budget. |
+| `timeout` | The goal exceeded its time budget. An in-flight synchronous call can delay the reply. |
+| `busy` | Another goal is using this desktop. The overlapping call made no changes. |
+| `desktop_error` | The desktop could not be observed or driven reliably. Inspect its state before retrying. |
+
+Keep a single desktop writer. A timeout or a missing execution reply may
+leave partial changes. Wait for the call to finish or have the supervisor
+stop the process before verification. This path does not append actions to a
+host-side `DesktopEnv.action_history`. Tasks whose score depends on that
+history, including infeasible tasks, need a separate integration. Use the
+existing full rollout path for those tasks and for exact training traces.
+
 ## Request and response contract
 
 The rollout collector sends the complete upstream task under

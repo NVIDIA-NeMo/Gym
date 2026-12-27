@@ -1,0 +1,141 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+import asyncio
+import json
+import threading
+from io import BytesIO
+
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from responses_api_agents.osworld_agent.delegation import DelegationResult, OSWorldDelegate
+from responses_api_agents.osworld_agent.harness_mcp import create_app
+
+
+_CLICK = (
+    "Click the corner.\n<tool_call><function=exec_py>"
+    "<parameter=code_block>pyautogui.click(1.0, 1.0)</parameter></function></tool_call>"
+)
+_DONE = "Finish.\n<tool_call><function=computer.terminate><parameter=status>success</parameter></function></tool_call>"
+_FAIL = _DONE.replace("success", "failure")
+
+
+class Desktop:
+    """A live desktop with no lifecycle methods. Each action changes the next screenshot."""
+
+    def __init__(self) -> None:
+        self.commands: list[str] = []
+        self.result: object = {"status": "success", "returncode": 0, "output": "private feedback"}
+
+    def get_screenshot(self) -> bytes:
+        image = Image.new("RGB", (80, 60), (len(self.commands), 0, 0))
+        buffer = BytesIO()
+        image.save(buffer, "PNG")
+        return buffer.getvalue()
+
+    def execute_python_command(self, command: str) -> object:
+        self.commands.append(command)
+        return self.result
+
+
+def _delegate(desktop: Desktop, model, *, steps: int = 4, timeout: float = 10) -> OSWorldDelegate:
+    return OSWorldDelegate(
+        desktop,
+        model="specialist",
+        messages_model_fn=model,
+        max_steps=steps,
+        timeout_seconds=timeout,
+        image_block_k=2,
+        image_boundary_s=1,
+    )
+
+
+def _rpc(client: TestClient, method: str, **params: object) -> dict:
+    response = client.post(
+        "/mcp",
+        headers={"Accept": "application/json, text/event-stream"},
+        json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+    )
+    response.raise_for_status()
+    return response.json()["result"]
+
+
+def test_mcp_delegates_goals_and_keeps_history_in_the_specialist() -> None:
+    desktop = Desktop()
+    replies = iter([_CLICK, _CLICK, _DONE, _FAIL])
+    prompts = []
+
+    def model(messages: list[dict], payload: dict) -> dict:
+        prompts.append(messages)
+        return {"content": next(replies), "reasoning_content": "private reasoning", "finish_reason": "stop"}
+
+    with TestClient(create_app(_delegate(desktop, model)), base_url="http://127.0.0.1:8767") as client:
+        (tool,) = _rpc(client, "tools/list")["tools"]
+        assert tool["name"] == "osworld_run"
+        assert list(tool["inputSchema"]["properties"]) == ["goal"]
+        assert tool["inputSchema"]["required"] == ["goal"]
+        for goal in ["   ", "x" * 8193]:
+            assert _rpc(client, "tools/call", name="osworld_run", arguments={"goal": goal})["isError"]
+        first = _rpc(client, "tools/call", name="osworld_run", arguments={"goal": "Open the file"})
+        second = _rpc(client, "tools/call", name="osworld_run", arguments={"goal": "Edit the file"})
+
+    assert first["structuredContent"] == {"status": "done", "steps": 3}
+    assert second["structuredContent"] == {"status": "failed", "steps": 1}
+    assert "private" not in json.dumps([first, second])
+    assert "image_url" not in json.dumps([first, second])
+    assert desktop.commands == ["pyautogui.click(79, 59)"] * 2
+    assert len(prompts) == 4
+    assert "private feedback" in prompts[1][-1]["content"][0]["text"]
+    assert "private reasoning" in json.dumps(prompts[1])
+    # At K=2, S=1 the third turn keeps the first and current images.
+    assert json.dumps(prompts[2]).count("data:image/") == 2
+    assert "[Image omitted for text cleaning]" in json.dumps(prompts[2])
+    assert len(prompts[3]) == 2
+    assert "Edit the file" in json.dumps(prompts[3])
+    assert "Open the file" not in json.dumps(prompts[3])
+    assert prompts[3][1]["content"][1] == prompts[2][-1]["content"][1]
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [(_CLICK, "step_limit"), ("malformed", "agent_stopped"), (_FAIL, "failed"), (_DONE, "done")],
+)
+async def test_stopping_conditions(reply: str, expected: str) -> None:
+    desktop = Desktop()
+    delegate = _delegate(desktop, lambda *_: {"content": reply}, steps=1)
+    result = await delegate.run_on_session("Open the file")
+    assert result.status == expected
+    assert result.steps == 1
+    assert len(desktop.commands) == int(reply == _CLICK)
+
+
+async def test_lost_execution_reply_is_not_retried() -> None:
+    desktop = Desktop()
+    desktop.result = None
+    delegate = _delegate(desktop, lambda *_: {"content": _CLICK})
+    assert await delegate.run_on_session("Click once") == DelegationResult(status="desktop_error", steps=1)
+    assert len(desktop.commands) == 1
+
+
+async def test_rejects_concurrent_writer_and_drops_a_late_prediction() -> None:
+    started = threading.Event()
+    release = threading.Event()
+    desktop = Desktop()
+
+    def model(*_args: object) -> dict:
+        started.set()
+        release.wait(timeout=5)
+        return {"content": _CLICK}
+
+    delegate = _delegate(desktop, model, timeout=0.1)
+    task = asyncio.create_task(delegate.run_on_session("First"))
+    try:
+        assert await asyncio.to_thread(started.wait, 3)
+        assert await delegate.run_on_session("Concurrent") == DelegationResult(status="busy", steps=0)
+        await asyncio.sleep(0.15)
+    finally:
+        release.set()
+    assert await task == DelegationResult(status="timeout", steps=1)
+    assert desktop.commands == []
