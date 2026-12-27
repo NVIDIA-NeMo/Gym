@@ -204,20 +204,23 @@ async def test_a_shared_verifier_records_no_grade_when_a_sidecar_it_can_call_hol
 
 
 @pytest.mark.parametrize(
-    ("provider", "recorded"),
+    ("name", "provider", "recorded"),
     [
-        ({"cluster": "c"}, True),
-        ({"cluster": "c", "extra_env": {"JUDGE_KEY": "marker"}}, False),
+        ("ecs_fargate", {"cluster": "c"}, True),
+        ("ecs_fargate", {"cluster": "c", "extra_env": {"JUDGE_KEY": "marker"}}, False),
         # A base task definition's container environment is inherited and unknown to Gym.
-        ({"cluster": "c", "task_definition": "base:3"}, False),
+        ("ecs_fargate", {"cluster": "c", "task_definition": "base:3"}, False),
+        ("docker", {}, True),
+        # Apptainer starts the container from the server's own environment.
+        ("apptainer", {}, False),
     ],
 )
 @pytest.mark.parametrize("separate", [False, True])
 async def test_a_provider_that_may_add_environment_records_no_grade(
-    tmp_path, monkeypatch, provider, recorded, separate
+    tmp_path, monkeypatch, name, provider, recorded, separate
 ):
     monkeypatch.setattr(
-        "environment_servers.harbor.sandboxes.get_global_config_dict", lambda: {"sandbox": {"ecs_fargate": provider}}
+        "environment_servers.harbor.sandboxes.get_global_config_dict", lambda: {"sandbox": {name: provider}}
     )
     separate_toml = SEPARATE_IN_TASK_IMAGE_TOML + '\n[verifier.environment]\ndocker_image = "org/verifier:1"\n'
     toml = separate_toml if separate else TASK_TOML
