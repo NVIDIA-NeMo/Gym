@@ -2362,6 +2362,54 @@ def test_stalled_allocation_accounting_is_cut_off_and_the_chain_continues(tmp_pa
     ]
 
 
+def _block_reads_of_the_results(tmp_path, monkeypatch) -> None:
+    """Reading the end of rollouts.jsonl blocks, as while a node that died writing it still holds its lock."""
+    monkeypatch.setattr("nemo_gym.orchestration.executors.slurm.resume_script.SAVED_FILE_READ_BOUND_S", 1)
+    tail = tmp_path / "bin" / "tail"
+    tail.parent.mkdir()
+    tail.write_text(
+        '#!/bin/bash\n[[ "$*" != "-c 1 "*/rollouts.jsonl ]] || { trap "" TERM; /bin/sleep 60; }\nexec /usr/bin/tail "$@"\n'
+    )
+    tail.chmod(0o755)
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+def test_a_follow_up_that_cannot_read_the_saved_rollouts_stops_before_anything_reads_them(tmp_path, monkeypatch):
+    _write_inventory(tmp_path)
+    _store(tmp_path, [_RESULT, _FAILED])
+    _block_reads_of_the_results(tmp_path, monkeypatch)
+    (tmp_path / "artifacts" / "rollouts_manifest.json").write_text("{}")
+    (tmp_path / ".gym_job_chain").write_text("100\n")
+
+    started = time.monotonic()
+    result = _run_prologue(
+        tmp_path, ResumeConfig(), "TIMEOUT", elapsed="14400", admission_command=f"touch {tmp_path}/admission_ran"
+    )
+
+    assert result.returncode == 1 and "REACHED_WORK" not in result.stdout, result.stdout + result.stderr
+    assert time.monotonic() - started < 30
+    marker = (tmp_path / INCOMPLETE_MARKER_NAME).read_text()
+    assert marker.startswith("Saved rollouts cannot be read: artifacts/rollouts.jsonl did not answer")
+    assert "gym eval resubmit --recover" in marker and "previous job 100" in marker
+    assert not (tmp_path / "admission_ran").exists()
+    assert _sbatch_calls(tmp_path) == []
+    # The previous segment's time is still accounted.
+    assert (tmp_path / ".gym_accumulated_walltime").read_text().strip() == "14400"
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+def test_a_complete_run_whose_rollouts_cannot_be_read_does_not_claim_a_missing_export(tmp_path, monkeypatch):
+    _finished_run(tmp_path, monkeypatch)
+    _block_reads_of_the_results(tmp_path, monkeypatch)
+    (tmp_path / ".gym_job_chain").write_text("100\n")
+    result = _run_prologue(tmp_path, ResumeConfig(), "TIMEOUT")
+
+    assert result.returncode == 1 and "REACHED_WORK" not in result.stdout, result.stdout + result.stderr
+    marker = (tmp_path / INCOMPLETE_MARKER_NAME).read_text()
+    assert marker.startswith("Saved rollouts cannot be read: artifacts/rollouts.jsonl")
+    assert EXPORT_RECEIPT_MISSING not in marker
+
+
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
 @pytest.mark.skipif(not _timeout_on_job_path(), reason="coreutils timeout not installed")
 def test_stalled_allocation_accounting_does_not_hold_up_the_end_of_the_chain(tmp_path, monkeypatch):

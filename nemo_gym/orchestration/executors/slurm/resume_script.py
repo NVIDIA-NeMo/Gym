@@ -121,6 +121,12 @@ NO_PROGRESS_SEGMENT_REASON = (
     "the segment saved no rollout: its walltime is shorter than this run's setup (Gym install and server start-up)"
     " plus a rollout, so the next segment would repeat it; the chain does not retry it; raise the walltime"
 )
+# How long a one-byte read of a saved rollouts file may take: longer than a storage failover, far below a walltime.
+SAVED_FILE_READ_BOUND_S = 300
+SAVED_FILE_UNREADABLE_REASON = (
+    f"did not answer a read within {SAVED_FILE_READ_BOUND_S}s; the node that wrote it may still hold its lock "
+    "(a drained node with unkillable processes); reboot that node, then continue with gym eval resubmit --recover"
+)
 SPINUP_TIMEOUT_REASON = (
     f"{SERVER_SPINUP_TIMEOUT}: the Gym servers did not become ready within server_spinup_timeout_seconds; "
     "the chain does not retry it; raise the limit with gym eval resubmit --recover --server-spinup-timeout-seconds N --spinup-timeout-reason TEXT"
@@ -217,6 +223,12 @@ _gym_artifacts="$OUTPUT_DIR/artifacts"
 _gym_report_value() {{
     grep -m 1 '^  "'"$1"'": ' "$2" 2>/dev/null | cut -d: -f2- | tr -d ' ,"'
 }}
+# A node that Slurm drained with unkillable processes can keep the lock on the file it was appending to, and every read
+# of the file's end from another node then blocks until that node reboots. The read runs beside the shell, which stops
+# waiting at the bound even when no signal ends the read. An absent file, or a read that fails, does not block.
+_gym_read_blocks() {{
+    ! read -r -t {saved_file_read_bound_s} _ < <(exec 2>/dev/null; [[ ! -e "$1" ]] || tail -c 1 "$1" >/dev/null; echo)
+}}
 # Collection's coverage report says complete only when every rollout of the inventory has a saved result or a settled
 # final zero. The Store writes it from the rows it has already appended, removes it when a run starts fresh and rewrites
 # it whenever it opens, so it must name this run (the manifest's run_id) and its inventory (one line per rollout).
@@ -225,6 +237,7 @@ _gym_run_complete() {{
     [[ "$(_gym_report_value complete "$_report")" == true ]] || return 1
     _expected=$(_gym_report_value expected "$_report")
     [[ "$_expected" =~ ^[0-9]{{1,15}}$ ]] || return 1
+    ! _gym_read_blocks "$_gym_artifacts/rollouts_materialized_inputs.jsonl" || return 1
     _inventory=$(wc -l < "$_gym_artifacts/rollouts_materialized_inputs.jsonl" 2>/dev/null) || return 1
     [[ "$_inventory" =~ ^[0-9]{{1,15}}$ ]] && (( 10#$_expected == 10#$_inventory )) || return 1
     _run=$(_gym_report_value run_id "$_report")
@@ -264,11 +277,26 @@ _gym_receipt_current() {{
     done
     _gym_export_note="its MLflow export receipt is current"
 }}
+# Names the first saved rollouts file whose read blocks.
+_gym_blocked_file() {{
+    local _name
+    for _name in rollouts.jsonl rollouts_failures.jsonl rollouts_materialized_inputs.jsonl; do
+        if _gym_read_blocks "$_gym_artifacts/$_name"; then echo "artifacts/$_name"; return 0; fi
+    done
+    return 1
+}}
+_gym_stop_if_blocked() {{
+    local _file
+    if _file=$(_gym_blocked_file); then
+        _gym_stop_incomplete "Saved rollouts cannot be read: $_file {saved_file_unreadable_reason}${{_prev_slurm_job_id:+ (previous job $_prev_slurm_job_id)}}"
+    fi
+}}
 # Ends the chain of a complete run before any retry or budget decision. A deliberate stop already in the marker says
 # why the chain ended and stays; only a missing marker or a provisional line gives way to the run's completion.
 _gym_end_if_complete() {{
     [[ ! -s "$_incomplete_file" ]] || grep -q '^{provisional_marker_prefix}' "$_incomplete_file" 2>/dev/null || return 0
     _gym_run_complete || return 0
+    _gym_stop_if_blocked
     if _gym_export_required && ! _gym_receipt_current; then
         _gym_stop_incomplete "{export_receipt_missing_reason}"
     fi
@@ -337,6 +365,7 @@ _gym_reconcile_requeue() {{
         _waited=$((_waited + {requeue_settle_poll_s}))
         _gym_requeue_poll
     done
+    if _output=$(_gym_blocked_file); then _gym_requeue_stop "$_output {saved_file_unreadable_reason}"; fi
     # The installed reader decides as a recovery would, on the saved rows and the reconciled budget.
     _prev_state={requeue_reconcile_state}
     _gym_exit_code=""
@@ -758,6 +787,8 @@ if [[ "$_gym_needs_retry" == 1 && $_retries -ge $_gym_max_retries ]]; then
     _gym_stop_incomplete "Infra retry limit ($_gym_max_retries) reached. Stopping."
 fi
 {max_walltime_check}
+# Before anything reads the saved rollouts: the installed reader, the progress count, the driver's resume.
+_gym_stop_if_blocked
 if [[ -n "$_gym_stop_reason" || ( -n "$_prev_slurm_job_id" && -e "$OUTPUT_DIR/artifacts/rollouts_manifest.json" ) ]]; then
     if [[ "$_prev_state" == FAILED || "$_prev_state" == TIMEOUT || "$_prev_state" == PREEMPTED || "$_prev_state" == NODE_FAIL || "$_prev_state" == BOOT_FAIL ]]; then
         _gym_exit_code=$(sacct -X -P -n -j "$_prev_slurm_job_id" --format=ExitCode) || \
@@ -1151,6 +1182,8 @@ def render_resume_prologue(resume: ResumeConfig, *, admission_command: str = "fa
         fresh_restart_command=fresh_restart_command("${_gym_run_dir##*/}", "${OUTPUT_DIR##*/}"),
         driver_failure_name=DRIVER_FAILURE_NAME,
         server_spinup_timeout=SERVER_SPINUP_TIMEOUT,
+        saved_file_read_bound_s=SAVED_FILE_READ_BOUND_S,
+        saved_file_unreadable_reason=SAVED_FILE_UNREADABLE_REASON,
         spinup_timeout_reason=SPINUP_TIMEOUT_REASON,
         driver_install_failed=DRIVER_INSTALL_FAILED,
         install_error_max_chars=INSTALL_ERROR_MAX_CHARS,

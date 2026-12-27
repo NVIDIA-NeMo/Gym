@@ -33,7 +33,11 @@ from nemo_gym.orchestration.executors.slurm.resume_script import (
     render_resume_prologue,
 )
 from tests.helpers.recovery_cut_runs import _cut_run, _digests
-from tests.unit_tests.orchestration.test_resume_script import _run_prologue, _sbatch_calls
+from tests.unit_tests.orchestration.test_resume_script import (
+    _block_reads_of_the_results,
+    _run_prologue,
+    _sbatch_calls,
+)
 
 
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
@@ -202,6 +206,18 @@ def test_records_that_never_settle_leave_the_chain_stopped_as_before(tmp_path):
     assert _chain_polls(tmp_path) == 11
     _assert_stopped_as_before(tmp_path, before)
     assert "did not settle" in result.stdout
+
+
+def test_saved_rollouts_that_cannot_be_read_leave_the_chain_stopped_as_before(tmp_path, monkeypatch):
+    _requeued_chain(tmp_path, _TERMINAL)
+    _block_reads_of_the_results(tmp_path, monkeypatch)
+    before = _budget_files(tmp_path)
+
+    result = _sentinel(tmp_path)
+
+    assert result.returncode == 0 and "REACHED_WORK" not in result.stdout, result.stdout + result.stderr
+    assert "Requeued chain: artifacts/rollouts.jsonl did not answer a read" in result.stdout
+    _assert_stopped_as_before(tmp_path, before)
 
 
 def test_a_budget_exhausted_by_the_reconcile_stops_without_a_submission(tmp_path):
