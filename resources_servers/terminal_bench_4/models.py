@@ -60,6 +60,8 @@ class SandboxedVerifyResponse(BaseVerifyResponse, VerifierTestCounts):
     # (which it equals without usable test counts). Reported beside, never instead
     # of, the official reward; 0 like the reward when the official evaluation did not complete.
     partial_credit: float = 0.0
+    test_output: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    test_results: list[dict[str, Any]] | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class TerminalBench4RunRequest(BaseRunRequest):

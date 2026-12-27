@@ -645,3 +645,27 @@ def test_an_agent_infrastructure_failure_without_a_detail_keeps_the_type_as_the_
     )
 
     assert verified["failure_reason"] == "RuntimeError"
+
+
+def test_verifier_evidence_fields_round_trip_and_omit_when_absent(tmp_path):
+    without = _verified(
+        tmp_path,
+        {"verifier_result": {"rewards": {"reward": 1.0}}},
+        AgentTermination(reason="completed"),
+    )
+    assert "test_output" not in without
+    assert "test_results" not in without
+
+    with_evidence = _verified(
+        tmp_path,
+        {
+            "verifier_result": {
+                "rewards": {"reward": 0.0},
+                "test_output": "FAILED test_x\n",
+                "test_results": [{"name": "test_x", "status": "failed", "message": "bad"}],
+            }
+        },
+        AgentTermination(reason="completed"),
+    )
+    assert with_evidence["test_output"] == "FAILED test_x\n"
+    assert with_evidence["test_results"] == [{"name": "test_x", "status": "failed", "message": "bad"}]

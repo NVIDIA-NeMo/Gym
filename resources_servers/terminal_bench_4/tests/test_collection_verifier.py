@@ -21,6 +21,8 @@ from resources_servers.terminal_bench_4.verifier import (
     VerifierStatusUnknownError,
     parse_reward,
     parse_test_counts,
+    parse_test_results,
+    read_test_output,
     restore,
     run_verifier,
 )
@@ -538,3 +540,64 @@ async def test_restore_file_and_best_effort_collection_errors(tmp_path):
     await restore(verifier, tmp_path / "artifacts")
     assert box.path("/app/output.txt").read_text() == "file-data"
     assert box.path("/evidence/state.txt").read_text() == "sidecar-data"
+
+
+async def test_run_verifier_inlines_bounded_test_output_and_ctrf_test_results(tmp_path):
+    cfg = TaskSettings.model_validate(
+        {"environment": {"docker_image": "a"}, "verifier": {"environment": {"docker_image": "v"}}}
+    )
+    env, main, _ = environment(tmp_path / "verifier", cfg)
+    report = {
+        "results": {
+            "summary": {"tests": 2, "passed": 1, "failed": 1, "skipped": 0},
+            "tests": [
+                {"name": "test_ok", "status": "passed", "message": "ignored on pass"},
+                {
+                    "name": "test_fail",
+                    "status": "failed",
+                    "message": "AssertionError: expected 42",
+                    "trace": "Traceback: line 12",
+                },
+            ],
+        }
+    }
+    main.path("/logs/verifier/ctrf.json").write_text(json.dumps(report))
+    main.path("/tests/test.sh").write_text(
+        f"#!/bin/sh\necho 'FAILED test_fail: expected 42'\necho 0 > {main.path('/logs/verifier/reward.txt')}\nexit 1\n"
+    )
+    result = await run_verifier(env, tmp_path / "result", [])
+    assert result["rewards"] == {"reward": 0.0}
+    assert result["num_tests_passed"] == 1
+    assert result["num_tests_failed"] == 1
+    assert "FAILED test_fail: expected 42" in result["test_output"]
+    assert result["test_results"] == [
+        {
+            "name": "test_fail",
+            "status": "failed",
+            "message": "AssertionError: expected 42",
+            "trace": "Traceback: line 12",
+        },
+        {"name": "test_ok", "status": "passed"},
+    ]
+
+
+def test_read_test_output_truncates_middle_and_skips_blank(tmp_path):
+    assert read_test_output(tmp_path, []) is None
+    (tmp_path / "test-stdout.txt").write_text("   \n\t  ")
+    assert read_test_output(tmp_path, []) is None
+    (tmp_path / "test-stdout.txt").write_text("HEAD" * 100 + "MID" * 100 + "TAIL" * 100)
+    out = read_test_output(tmp_path, [], max_chars=200)
+    assert out is not None
+    assert out.startswith("HEAD")
+    assert out.endswith("TAIL")
+    assert "truncated" in out
+
+
+def test_parse_test_results_prioritizes_failures_under_byte_cap(tmp_path):
+    tests = [{"name": f"test_pass_{i}", "status": "passed"} for i in range(50)]
+    tests.append({"name": "test_critical_failure", "status": "failed", "message": "boom"})
+    (tmp_path / "ctrf.json").write_text(json.dumps({"results": {"tests": tests}}))
+    kept = parse_test_results(tmp_path, [], max_bytes=200)
+    assert kept is not None
+    assert kept[0] == {"name": "test_critical_failure", "status": "failed", "message": "boom"}
+    assert len(kept) < len(tests)

@@ -770,6 +770,8 @@ class TerminalBench4ResourcesServer(SimpleResourcesServer):
             reward=float(rewards.get("reward", 0)),
             partial_credit=partial_credit,
             evaluation_completed=completed,
+            test_output=verifier_result.get("test_output"),
+            test_results=verifier_result.get("test_results"),
             termination=session.termination,
             infrastructure_error=failure,
             failure_reason=failure_reason,
