@@ -3480,8 +3480,8 @@ def test_tool_egress_leaves_out_the_mcp_grants_codex_skips(setup):
     agent.config.network_access = "model_and_tools"
     sandbox.expected_workdir = "/workspace"
     body = owned_seed_with_search_grant()
-    # Codex leaves out an optional grant whose name config.toml cannot hold, and an optional SSE grant; their hosts
-    # must stay closed too. A stdio server runs in the sandbox and opens no host.
+    # Codex leaves out an optional grant whose name config.toml cannot hold; its host must stay closed too. The
+    # bridge reaches an SSE grant's server, so that host opens. A stdio server runs in the sandbox and opens no host.
     body["tool_accesses"].append(mcp_grant("bad.name", required=False, url="http://skipped.example:7000/mcp"))
     body["tool_accesses"].append(sse_grant("memory", required=False, url="http://sse.example:9000/sse"))
     body["tool_accesses"].append(stdio_grant("magic"))
@@ -3491,7 +3491,9 @@ def test_tool_egress_leaves_out_the_mcp_grants_codex_skips(setup):
     assert created.status_code == 200, created.text
     assert spec.provider_options["network_policy"] == {
         "defaultAction": "deny",
-        "egress": [{"action": "allow", "target": host} for host in ["model.example", "resources.example"]],
+        "egress": [
+            {"action": "allow", "target": host} for host in ["model.example", "resources.example", "sse.example"]
+        ],
     }
 
 
