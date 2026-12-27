@@ -376,7 +376,8 @@ def test_pinned_cli_calls_a_granted_gym_mcp_tool(tmp_path: Path, setup) -> None:
         agent, _ = setup
         request = AgentSeedSessionRequest(**(seed().model_dump(mode="json") | {"tool_accesses": [grant]}))
         config = agent._build_config(
-            f"http://127.0.0.1:{model_server.server_port}/v1", mcp_servers=agent._granted_mcp_servers(request)[0]
+            f"http://127.0.0.1:{model_server.server_port}/v1",
+            mcp_servers=agent._granted_mcp_servers(request, sse_bridge=())[0],
         )
         (home / "config.toml").write_text(toml_dumps(config))
         result = subprocess.run(
@@ -441,7 +442,8 @@ def test_pinned_cli_with_an_unreachable_mcp_server(tmp_path: Path, setup, requir
     agent, _ = setup
     request = AgentSeedSessionRequest(**(seed().model_dump(mode="json") | {"tool_accesses": [grant]}))
     config = agent._build_config(
-        f"http://127.0.0.1:{model_server.server_port}/v1", mcp_servers=agent._granted_mcp_servers(request)[0]
+        f"http://127.0.0.1:{model_server.server_port}/v1",
+        mcp_servers=agent._granted_mcp_servers(request, sse_bridge=())[0],
     )
     # The model server always fails; do not wait for Codex's retries.
     config["model_providers"]["gym"].update(request_max_retries=0, stream_max_retries=0)
