@@ -904,6 +904,9 @@ decides from the harness's own evidence that the turn ended this way, and it set
 status and no error. The method adds `model_context_limit` to the response's metadata
 and changes nothing else. `codex_agent`, `claude_code_agent`, `droid_agent`,
 `opencode_agent` and `mini_swe_agent` call it.
+Terminus 2 agent sessions with `collect_rollout_details` on make one exception: they report
+an overflow before the model's first reply as `status="failed"` with `model_context_limit`,
+because there is no agent work to verify.
 
 `report_outcome` and `report_context_limit` write JSON to
 `response.metadata.ng_agent_outcome`; `status_code` is the
@@ -922,7 +925,7 @@ failed responses after closing the agent:
 | Transient sandbox provider failures classified for retry or `model_server_queue_timeout` | No | Yes |
 | `provider_oom_killed` | Yes | No |
 | `model_request_rejected` (on a task-folder run, a 400 that names invalid run settings, such as an output limit above the model's cap) | No | No |
-| Other failures, including 401/403/404 or malformed metadata | No | No |
+| Other failures, including 401/403/404, `model_context_limit` or malformed metadata | No | No |
 
 The environment server classifies and closes one attempt. Failed attempts retain their partial
 response and observations. On `harbor`, an excluded attempt whose cause is `model_request_rejected`
@@ -966,6 +969,10 @@ not reach it; `by_failure_kind: {model_request_rejected: verify}` grades it agai
 
 It applies to `single_agent_turn`, its legacy-response wrapper and `harbor`, not other
 Environment Server implementations or agents' own legacy `/run` methods.
+
+To retry a failed context-limit stop instead, set `by_failure_kind: {model_context_limit: retry}`.
+An overflow on the first model call repeats on every retry until the prompt or the model's
+context length changes.
 
 #### Report a sandbox killed at its memory limit
 
