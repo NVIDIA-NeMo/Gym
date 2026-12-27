@@ -551,6 +551,7 @@ def _xml_tool_call_to_code(
                 "tool_name": tool_name,
                 "status": status,
                 "termination_source": "model_explicit",
+                **({"answer": params["answer"]} if params.get("answer") else {}),
             },
         )
     pyautogui_code = _computer_tool_call_to_pyautogui(tool_name, params)

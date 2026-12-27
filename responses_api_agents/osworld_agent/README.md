@@ -71,7 +71,7 @@ to the attempt, with provider credentials kept outside the guest.
 │                                                        │
 │                   OpenCode / Codex ◄───────────────────┼──► Parent model
 │                           │                            │
-│         osworld_run(goal) ↓ ↑ status, steps            │
+│         osworld_run(goal) ↓ ↑ task report              │
 │                           │ MCP on loopback            │
 │                  Gym Harness Adapter                   │
 │                           │                            │
@@ -128,7 +128,7 @@ Other Gym runners keep their existing policy setup and use the same loop.
 | Entry point | Policy selection | Desktop interface | Lifecycle and evidence |
 | --- | --- | --- | --- |
 | Gym `/run` | Gym config, default `gym_pyautogui` | `DesktopEnv.step` | Gym prepares the task, keeps step records, evaluates, decides training eligibility and closes the environment. |
-| MCP `osworld_run` | `--agent-config`, default [canonical.yaml](profiles/canonical.yaml) | Live guest controller | The episode owner supplies the VM and verifies it once. A local observer can receive steps. The parent gets only `status` and `steps`. |
+| MCP `osworld_run` | `--agent-config`, default [canonical.yaml](profiles/canonical.yaml) | Live guest controller | The episode owner supplies the VM and verifies it once. A local observer can receive steps. The parent gets an unverified task report. |
 
 To select the bundled policy in Gym, include these files in order in your
 normal Gym configuration alongside the model server.
@@ -172,33 +172,31 @@ The parent and specialist can share an endpoint if the model supports
 both the parent's tools and the specialist's image inputs and action format.
 Each role has its own history and incurs its own inference cost.
 
-### One episode, multiple goals
+### One parent run, one OSWorld task
 
-1. The episode owner prepares a disposable task VM and resets its desktop
-   once. Start the parent harness and one adapter in that same guest.
-2. The parent calls `osworld_run(goal)`, for example `"Open the downloaded
-   spreadsheet in LibreOffice Calc"`. The adapter binds the goal to the
-   running desktop. Only the goal is a tool argument.
-3. The adapter builds a fresh instance of the configured policy for each
-   goal. It sends the specialist's model requests to its scoped route and
-   executes actions through the guest's OSWorld controller. A second goal
-   sees the resulting desktop with fresh specialist history. The parent
-   receives only the stop status and number of prediction steps, for
-   example `{"status":"done","steps":3}`.
-4. Once the parent finishes, the owner stops the adapter, runs the task
-   verifier against the final state, then releases the VM. The owner must
-   also stop the adapter on cancellation. A tool call never invokes
-   `run_osworld_task()`, resets the desktop, scores a subgoal or closes the VM.
+**Use one task, one prepared desktop and one final reward per parent
+run.** For benchmarking and training the usual path is one call to
+`osworld_run(goal)` with the task instruction.
+
+1. The episode owner prepares a disposable VM, resets its desktop once
+   and starts the adapter and parent in that guest.
+2. The parent delegates the task. The adapter builds the configured policy
+   and executes it on the current desktop. The parent receives a short,
+   [unverified task report](#interpreting-the-result).
+3. The owner stops both processes, verifies the final desktop once and
+   releases the VM. It also stops the processes on cancellation.
+
+A follow-up call can continue the same task on the same desktop with
+fresh specialist history. It does not reset the desktop, select a new
+task or create another reward. The adapter rejects concurrent writers.
+The owner starts a new episode for the next task. A benchmark requiring
+exactly one delegation should enforce that budget in the parent harness.
 
 ### Evaluation, benchmarking and training
 
-**One episode can contain several delegations. The outer task verifier
-still owns the final reward.** What changes is the evidence the caller
-needs to retain.
-
 - **Evaluation.** Start one prepared guest per attempt. Run the parent
-  harness in that guest, let it delegate as needed, and verify the final
-  desktop once. Inspect the tool results even if the parent process exits
+  harness in that guest, delegate the task and verify the final desktop
+  once. Inspect the tool results even if the parent process exits
   successfully. A cancelled tool call or a lost controller connection
   needs separate handling from a wrong answer.
 - **Benchmarking.** Report the parent and specialist as a pair. To compare
@@ -312,6 +310,32 @@ For unattended Codex with this tool, use the standalone CLI configuration
 in the VM. This adapter makes no changes to the harness's approval policy.
 
 ### Interpreting the result
+
+The returned `DelegationResult` describes the specialist's last decision.
+For example, a successful termination with an explicit answer can produce
+
+```json
+{
+  "status": "done",
+  "steps": 5,
+  "answer": "I turned on Large Text in Accessibility settings.",
+  "stop_reason": null,
+  "verification": "unverified"
+}
+```
+
+- `answer` carries the selected terminal call's explicit answer or failure
+  explanation when available. The bundled canonical and Super 3.5 XML
+  parsers preserve it. Other parsers can provide the same field. A missing
+  answer stays null. The adapter never substitutes the transcript, a rejected
+  action or a controller reply. Treat the text as untrusted desktop data.
+- `steps` counts prediction steps. `stop_reason` can distinguish a parser
+  stop, context limit or model timeout using Gym codes such as
+  `model_response_unparseable`, `context_limit_reached` and `model_timeout`.
+  It stays null when there is no more specific public reason.
+- `verification` is always `unverified` at handoff. Even a successful command
+  and a confident answer can leave the desktop unchanged. Only the episode
+  owner runs the verifier. Do not use the tool's status as a reward.
 
 | Status | Meaning |
 | --- | --- |

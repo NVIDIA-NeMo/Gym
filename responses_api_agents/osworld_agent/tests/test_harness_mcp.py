@@ -25,6 +25,10 @@ _DONE = "Finish.\n<tool_call><function=computer.terminate><parameter=status>succ
 _FAIL = _DONE.replace("success", "failure")
 
 
+def _with_answer(reply: str, answer: str) -> str:
+    return reply.replace("</function>", f"<parameter=answer>{answer}</parameter></function>")
+
+
 class Desktop:
     """A live desktop with no lifecycle methods. Each action changes the next screenshot."""
 
@@ -65,7 +69,7 @@ def _rpc(client: TestClient, method: str, **params: object) -> dict:
 
 def test_mcp_delegates_goals_and_keeps_history_in_the_specialist() -> None:
     desktop = Desktop()
-    replies = iter([_CLICK, _CLICK, _DONE, _FAIL])
+    replies = iter([_CLICK, _CLICK, _with_answer(_DONE, "File opened."), _with_answer(_FAIL, "File is read-only.")])
     prompts = []
 
     def model(messages: list[dict], payload: dict) -> dict:
@@ -82,8 +86,18 @@ def test_mcp_delegates_goals_and_keeps_history_in_the_specialist() -> None:
         first = _rpc(client, "tools/call", name="osworld_run", arguments={"goal": "Open the file"})
         second = _rpc(client, "tools/call", name="osworld_run", arguments={"goal": "Edit the file"})
 
-    assert first["structuredContent"] == {"status": "done", "steps": 3}
-    assert second["structuredContent"] == {"status": "failed", "steps": 1}
+    for result, status, steps, answer in (
+        (first, "done", 3, "File opened."),
+        (second, "failed", 1, "File is read-only."),
+    ):
+        assert result["structuredContent"] == {
+            "status": status,
+            "steps": steps,
+            "answer": answer,
+            "stop_reason": None,
+            "verification": "unverified",
+        }
+        assert json.loads(result["content"][0]["text"]) == result["structuredContent"]
     assert "private" not in json.dumps([first, second])
     assert "image_url" not in json.dumps([first, second])
     assert desktop.commands == ["pyautogui.click(79, 59)"] * 2
@@ -110,6 +124,39 @@ async def test_stopping_conditions(reply: str, expected: str) -> None:
     assert result.status == expected
     assert result.steps == 1
     assert len(desktop.commands) == int(reply == _CLICK)
+
+
+async def test_only_the_selected_terminal_action_can_return_an_answer() -> None:
+    desktop = Desktop()
+    replies = iter([_CLICK + _with_answer(_DONE, "private ignored action"), _DONE])
+
+    def model(*_args):
+        return {"content": next(replies), "reasoning_content": "private reasoning"}
+
+    result = await _delegate(desktop, model).run_on_session("Click once")
+    assert result == DelegationResult(status="done", steps=2, answer=None)
+    assert desktop.commands == ["pyautogui.click(79, 59)"]
+
+
+async def test_rejected_termination_exposes_only_the_stop_code() -> None:
+    reply = _with_answer(_DONE.replace("success", "unknown"), "private parser input")
+    delegate = _delegate(Desktop(), lambda *_: {"content": reply})
+    result = await delegate.run_on_session("Read the document")
+    assert result == DelegationResult(status="agent_stopped", steps=1, stop_reason="model_response_unparseable")
+    assert "private" not in result.model_dump_json()
+
+
+async def test_forced_failure_at_the_budget_is_not_a_specialist_answer() -> None:
+    policy = load_agent_config(max_steps=1)
+    policy.agent_kwargs["unterminated_episode_policy"] = "fail"
+    delegate = OSWorldDelegate(
+        Desktop(),
+        model="specialist",
+        messages_model_fn=lambda *_: {"content": _CLICK},
+        policy=policy,
+        timeout_seconds=10,
+    )
+    assert await delegate.run_on_session("Click once") == DelegationResult(status="step_limit", steps=1)
 
 
 async def test_lost_execution_reply_is_not_retried() -> None:
@@ -237,7 +284,9 @@ async def test_model_timeout_is_private_and_leaves_the_desktop_available() -> No
         return {"content": reply}
 
     delegate = _delegate(desktop, model)
-    assert await delegate.run_on_session("First") == DelegationResult(status="timeout", steps=1)
+    assert await delegate.run_on_session("First") == DelegationResult(
+        status="timeout", steps=1, stop_reason="model_timeout"
+    )
     assert await delegate.run_on_session("Next") == DelegationResult(status="done", steps=1)
     assert desktop.commands == []
 
@@ -249,7 +298,7 @@ async def test_policy_overlay_switches_protocol_without_changing_the_tool(tmp_pa
     )
     desktop = Desktop()
     payloads = []
-    replies = iter([_CLICK.replace("1.0, 1.0", "0.5, 0.25"), _DONE])
+    replies = iter([_CLICK.replace("1.0, 1.0", "0.5, 0.25"), _with_answer(_DONE, "Clicked.")])
 
     def model(messages, payload):
         payloads.append(payload)
@@ -257,7 +306,7 @@ async def test_policy_overlay_switches_protocol_without_changing_the_tool(tmp_pa
 
     policy = load_agent_config(profile)
     delegate = OSWorldDelegate(desktop, model="specialist", messages_model_fn=model, policy=policy, timeout_seconds=10)
-    assert await delegate.run_on_session("Click once") == DelegationResult(status="done", steps=2)
+    assert await delegate.run_on_session("Click once") == DelegationResult(status="done", steps=2, answer="Clicked.")
     assert payloads[0]["tools"] == list(SUPER35_TOOLS)
     assert desktop.commands == ["exec('pyautogui.click(40, 15)')"]
     with pytest.raises(ValueError, match="canonical_harness"):

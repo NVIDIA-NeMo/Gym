@@ -14,12 +14,17 @@ import anyio
 from PIL import Image
 from pydantic import BaseModel
 
+from responses_api_agents.osworld_agent.adapter_agents import MODEL_FAILURE_OUTCOMES
 from responses_api_agents.osworld_agent.agent_contract import OSWorldPolicyConfig, RolloutPurpose
 from responses_api_agents.osworld_agent.client import DesktopLoop, MessagesModelFn, StepRecord, build_protocol_agent
+from responses_api_agents.osworld_agent.rollout_outcome import CONTEXT_LIMIT_STOP_REASON
 from responses_api_agents.osworld_agent.runner_registry import MODEL_PROTOCOL_RUNNER_KINDS
 
 
 _LOG = logging.getLogger(__name__)
+_PUBLIC_STOP_REASONS = frozenset(
+    {*MODEL_FAILURE_OUTCOMES.values(), CONTEXT_LIMIT_STOP_REASON, "model_response_invalid"}
+)
 
 
 class DesktopController(Protocol):
@@ -35,6 +40,9 @@ class DelegationResult(BaseModel):
 
     status: Literal["done", "failed", "agent_stopped", "step_limit", "timeout", "busy", "desktop_error"]
     steps: int
+    answer: str | None = None
+    stop_reason: str | None = None
+    verification: Literal["unverified"] = "unverified"
 
 
 class OSWorldDelegate:
@@ -150,16 +158,32 @@ class OSWorldDelegate:
                 await anyio.lowlevel.checkpoint()
             steps = loop.step_count
             info = loop.last_step.info.get("agent", {}) if loop.last_step else {}
-            if loop.timed_out or loop.operation_failure_reason in {"model_timeout", "action_timeout"}:
+            if loop.operation_failure_reason in {"model_timeout", "action_timeout"}:
+                return DelegationResult(status="timeout", steps=steps, stop_reason=loop.operation_failure_reason)
+            if loop.timed_out:
                 return DelegationResult(status="timeout", steps=steps)
-            if loop.agent_stop_reason or info.get("termination_source") == "parser_error":
-                return DelegationResult(status="agent_stopped", steps=steps)
+            if loop.agent_forced_terminal == "max_steps":
+                return DelegationResult(status="step_limit", steps=steps)
+            # Only expose known outcome codes. Parser errors and exceptions may contain raw model or guest data.
+            reason = loop.agent_stop_reason or loop.agent_forced_terminal
+            if info.get("termination_source") == "parser_error":
+                reason = MODEL_FAILURE_OUTCOMES["unparseable"]
+            if reason:
+                if reason == "context_limit":
+                    reason = CONTEXT_LIMIT_STOP_REASON
+                if reason not in _PUBLIC_STOP_REASONS:
+                    reason = None
+                return DelegationResult(status="agent_stopped", steps=steps, stop_reason=reason)
             if loop.error:
                 return DelegationResult(status="desktop_error", steps=steps)
-            if loop.agent_terminal_action == "DONE":
-                return DelegationResult(status="done", steps=steps)
-            if loop.agent_terminal_action == "FAIL":
-                return DelegationResult(status="failed", steps=steps)
+            if loop.agent_terminal_action in {"DONE", "FAIL"}:
+                # Only the selected terminal action can supply an answer. Never fall back to the transcript.
+                answer = info.get("answer")
+                return DelegationResult(
+                    status="done" if loop.agent_terminal_action == "DONE" else "failed",
+                    steps=steps,
+                    answer=answer if isinstance(answer, str) and answer.strip() else None,
+                )
             return DelegationResult(status="step_limit", steps=steps)
         except TimeoutError:
             return DelegationResult(status="timeout", steps=loop.step_count)

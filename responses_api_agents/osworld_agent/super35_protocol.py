@@ -244,6 +244,7 @@ def parse_super35_response(
             "code": commands[0],
             "original_code": arguments.get("code_block", ""),
             "tool_call_xml": _tool_xml(name, arguments),
+            **({"answer": arguments["answer"]} if name == "computer.terminate" and arguments.get("answer") else {}),
         },
     )
 
