@@ -131,6 +131,12 @@ or `/review-approve <full commit SHA>`, address findings, then click **Ready for
 Without a prior review command, automation returns the PR to draft and explains why.
 Bot approval and a review of the latest commit are not required by the draft gate.
 
+### Reapprove After Conflict Resolution
+
+After conflict resolution dismisses a human approval, members of a team listed in `approval.eligible_teams` in `.github/autobot/review-config.yml` who also have repository write permission can comment `/review-reapprove` for a PR or `/review-reapprove scope=stack` for its entire linear stack.
+The review bot checks that changes are limited to conflict resolutions that preserve approved behavior and declines uncertain cases, using Codex by default or Claude with `model=claude`.
+Each PR receives its own review outcome; required checks and human or CODEOWNER requirements still apply.
+
 ### Build Docs CI Failures
 
 If the build-docs check fails:
