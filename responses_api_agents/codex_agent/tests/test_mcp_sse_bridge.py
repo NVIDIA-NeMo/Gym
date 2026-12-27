@@ -93,13 +93,9 @@ def test_messages_are_relayed_in_both_directions_with_the_grants_headers():
         replies = [json.loads(process.stdout.readline()) for _ in requests]
         process.stdin.close()
         assert process.wait(timeout=30) == 0, process.stderr.read()
-    assert replies == [
-        {"jsonrpc": "2.0", "id": number, "result": {"echo": f"call-{number}"}} for number in (1, 2, 3)
-    ]
+    assert replies == [{"jsonrpc": "2.0", "id": number, "result": {"echo": f"call-{number}"}} for number in (1, 2, 3)]
     # Posted to the endpoint the server named, in the order written, each with the grant's header.
-    assert received["posted"] == [
-        ("/messages?session=1", "token-1", message) for message in [*requests, notification]
-    ]
+    assert received["posted"] == [("/messages?session=1", "token-1", message) for message in [*requests, notification]]
     assert received["headers"] == ["token-1"]
 
 
