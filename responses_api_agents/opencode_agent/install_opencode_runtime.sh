@@ -93,7 +93,7 @@ if [ -n "$source_binary" ]; then
   digest=$(sha256sum "$staged")
   if [ "${digest%% *}" != "$source_sha256" ]; then
     echo 'OpenCode executable digest mismatch' >&2
-    exit 1
+    exit 3
   fi
   chmod 755 "$staged"
   # The probe must exit successfully as well as print the exact version.
@@ -108,6 +108,12 @@ cached=false
 # A cached binary must also exit successfully, not only print the version.
 if [ -x "$runtime/opencode" ] && actual=$("$runtime/opencode" --version) && is_requested_version "$actual"; then
   cached=true
+fi
+if [ -n "$source_binary" ]; then
+  # Never replace a supplied build with a release when its final probe fails.
+  [ "$cached" = true ] || { echo 'Installed OpenCode executable failed its version check' >&2; exit 3; }
+  digest=$(sha256sum < "$runtime/opencode")
+  [ "${digest%% *}" = "$source_sha256" ] || { echo 'Installed OpenCode executable digest mismatch' >&2; exit 3; }
 fi
 expected_digest=
 if [ "$cached" = false ] && [ -n "$release_digests" ]; then

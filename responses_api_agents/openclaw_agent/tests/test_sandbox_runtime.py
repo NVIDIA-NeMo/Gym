@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from nemo_gym.agents import AgentSeedRejectedError
+from nemo_gym.config import HarnessBuild
 from nemo_gym.sandbox import AsyncSandbox, LocalProvider, SandboxPlatform, SandboxSpec
 from responses_api_agents.openclaw_agent import sandbox_runtime
 from responses_api_agents.openclaw_agent.sandbox_runtime import (
@@ -59,6 +60,11 @@ elif args[0].endswith("npm-cli.js") and args[1] == "install":
         del manifest["engines"]
     (package / "package.json").write_text(json.dumps(manifest))
     (package / "openclaw.mjs").write_text("")
+    if args[-1].endswith(".tgz"):
+        import tarfile
+        with tarfile.open(args[-1]) as tar:
+            for member in tar:
+                (package / member.name.removeprefix("package/")).write_bytes(tar.extractfile(member).read())
     if os.environ.get("FAKE_NPM_SHIPS_HELPER"):
         # A release whose exec tool runs commands through the compiled process helper.
         helper = package.parent / "@openclaw/proc-safe"
@@ -69,6 +75,9 @@ elif args[0].endswith("npm-cli.js") and args[1] == "install":
     time.sleep(float(os.environ.get("FAKE_NPM_SLEEP", "0")))
     sys.exit(int(os.environ.get("FAKE_NPM_EXIT", "0")))
 elif args[0].endswith("npm-cli.js"):
+    if args[1] == "rebuild":
+        package = Path(args[args.index("--prefix") + 1]) / "node_modules/openclaw"
+        (package / ".openclaw-lifecycle-pending").unlink(missing_ok=True)
     sys.exit(int(os.environ.get("FAKE_NPM_EXIT", "0")))
 elif args[0] == "-e" and "spawnSync" in args[1]:
     env = {name: value for name, value in os.environ.items() if not name.lower().startswith("npm_config_")}
@@ -626,6 +635,38 @@ async def test_seeding_publishes_the_runtime_and_leaves_the_task_untouched(task)
 
 
 @pytest.mark.sandbox
+async def test_same_version_commits_use_their_own_package_and_recheck_cached_files(task) -> None:
+    async def install(commit: str) -> Path:
+        package = task.root / f"{commit}.tgz"
+        if not package.exists():
+            with tarfile.open(package, "w:gz") as tar:
+                manifest = {"name": "openclaw", "version": VERSION, "engines": {"node": ">=22.19.0"}}
+                _add(tar, "package/package.json", json.dumps(manifest))
+                _add(tar, "package/.openclaw-lifecycle-pending")
+                _add(tar, "package/openclaw.mjs", 'import "./entry.js"')
+                _add(tar, "package/entry.js", commit)
+        build = HarnessBuild(
+            repo="https://github.com/example/openclaw",
+            commit=commit * 40,
+            version=VERSION,
+            path=str(package),
+            sha256=hashlib.sha256(package.read_bytes()).hexdigest(),
+        )
+        runtime = task.root / Path(uploaded_runtime_dir(VERSION, harness_build=build)).name
+        await upload_openclaw_runtime(
+            task.sandbox, runtime_dir=str(runtime), openclaw_version=VERSION, timeout_s=60, harness_build=build
+        )
+        return runtime / "openclaw/node_modules/openclaw/entry.js"
+
+    for commit in ("a", "b", "a"):
+        entry = await install(commit)
+        assert entry.read_text() == commit
+    entry.write_text("b")
+    with pytest.raises(AgentSeedRejectedError, match="checksum"):
+        await install("a")
+
+
+@pytest.mark.sandbox
 @pytest.mark.parametrize("glibc_minor", [31, 36, None])
 async def test_only_a_sandbox_with_an_older_glibc_is_sent_the_newer_one(task, monkeypatch, glibc_minor) -> None:
     """The exec tool's process helper needs glibc 2.34; its Node.js alone gets the newer glibc."""
@@ -823,7 +864,7 @@ async def test_a_sandbox_that_cannot_name_its_platform_stays_retryable(task, mon
 
 
 @pytest.mark.sandbox
-@pytest.mark.parametrize("cached", ["built", "supplied"])
+@pytest.mark.parametrize("cached", ["built", "supplied", "source"])
 async def test_archives_written_under_a_private_umask_are_uploaded_readable(task, monkeypatch, cached) -> None:
     """A provider may upload a file with its host mode and another owner than the user who unpacks it."""
     modes = {}
@@ -842,7 +883,29 @@ async def test_archives_written_under_a_private_umask_are_uploaded_readable(task
             await sandbox_runtime._openclaw_archive(VERSION, X86_64_GLIBC)
         for archive in task.cache.glob("*.tar.gz"):
             archive.chmod(0o600)
-        await _upload(task)
+        if cached == "source":
+            package = task.root / "source.tgz"
+            with tarfile.open(package, "w:gz") as tar:
+                manifest = {"name": "openclaw", "version": VERSION, "engines": {"node": ">=22.19.0"}}
+                _add(tar, "package/package.json", json.dumps(manifest))
+                _add(tar, "package/openclaw.mjs")
+            build = HarnessBuild(
+                repo="https://github.com/example/openclaw",
+                commit="a" * 40,
+                version=VERSION,
+                path=str(package),
+                sha256=hashlib.sha256(package.read_bytes()).hexdigest(),
+            )
+            await upload_openclaw_runtime(
+                task.sandbox,
+                runtime_dir=str(task.runtime),
+                openclaw_version=VERSION,
+                timeout_s=60,
+                harness_build=build,
+            )
+            assert modes["package.sha256"] & 0o044 == 0o044
+        else:
+            await _upload(task)
     finally:
         os.umask(previous)
 

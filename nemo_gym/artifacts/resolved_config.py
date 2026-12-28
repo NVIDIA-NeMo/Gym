@@ -20,7 +20,7 @@ from typing import Any
 from omegaconf import DictConfig, OmegaConf
 
 from nemo_gym.config.global_config import AGENT_SERVER_TYPE_KEY_NAME, GlobalConfigDictParser
-from nemo_gym.config.harness_version import harness_version_location
+from nemo_gym.config.harness_version import harness_commit_source, harness_version_location, harness_version_target
 from nemo_gym.config.secret_utils import hide_secrets_in_container
 from nemo_gym.utils.path_utils import resolved_config_path_for
 
@@ -57,10 +57,31 @@ def record_deployed_harness_versions(
     requested_config: DictConfig, deployed_config: DictConfig, output_fpath: Path
 ) -> None:
     """Refresh the run artifact with the agent versions actually selected by the running supervisor."""
+    write_resolved_config(deployed_harness_config(requested_config, deployed_config), output_fpath)
+
+
+def deployed_harness_config(requested_config: DictConfig, deployed_config: DictConfig) -> dict[str, object]:
+    """Check explicit source pins before opening a run and prepare its shareable deployment snapshot."""
     snapshot = OmegaConf.to_container(requested_config, resolve=False)
     parser = GlobalConfigDictParser()
     requested = {instance.name: instance for instance in parser._agent_instances(requested_config)}
-    for instance in parser._agent_instances(deployed_config):
+    deployed_agents = {instance.name: instance for instance in parser._agent_instances(deployed_config)}
+    # A standalone collector must not silently score a different commit running on an existing head server.
+    for local in requested.values():
+        agent, settings = harness_version_target(local.agent_type, local.server_config)
+        name = agent.removesuffix("_agent")
+        if source := harness_commit_source(name, settings):
+            if agent != local.agent_type:
+                raise ValueError(f"Use {agent} directly for a Git commit. {local.agent_type} installs releases only.")
+            running = deployed_agents.get(local.name)
+            build = (
+                running.server_config.get("harness_build")
+                if running and running.agent_type == local.agent_type
+                else None
+            )
+            if not build or (build.repo, build.commit) != source:
+                raise ValueError(f"Restart {local.name} with the requested {name} build {source[0]}@{source[1]}")
+    for instance in deployed_agents.values():
         local = requested.get(instance.name)
         location = harness_version_location(instance.agent_type, instance.server_config)
         local_location = harness_version_location(local.agent_type, local.server_config) if local else None
@@ -79,9 +100,23 @@ def record_deployed_harness_versions(
             if not deployed and block not in saved:
                 continue
             saved = saved.setdefault(block, {})
-        for field in (f"{name}_version", "hermes_repo") if name == "hermes" else (f"{name}_version",):
+        fields = [f"{name}_version"]
+        if name in {"hermes", "openclaw", "opencode"}:
+            fields.append(f"{name}_repo")
+        if name in {"openclaw", "opencode"}:
+            saved.pop("harness_build", None)
+            if build := deployed.get("harness_build"):
+                saved[f"{name}_version"] = build.commit
+                saved[f"{name}_repo"] = build.repo
+                saved["harness_build"] = {
+                    "commit": build.commit,
+                    "sha256": build.sha256,
+                    "version": build.version,
+                }
+                continue
+        for field in fields:
             if field in deployed:
                 saved[field] = deployed[field]
             else:
                 saved.pop(field, None)
-    write_resolved_config(snapshot, output_fpath)
+    return snapshot

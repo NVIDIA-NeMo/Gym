@@ -6,7 +6,8 @@
 # and needs only bash, tar with gzip, mkdir and rm to install: no network, no root and no package manager. The
 # image must hold the shared libraries the official Node.js build links to, such as libstdc++.so.6.
 #
-# usage: install_uploaded_openclaw_runtime.sh RUNTIME_DIR SETUP_DIR OPENCLAW_VERSION
+# usage: install_uploaded_openclaw_runtime.sh RUNTIME_DIR SETUP_DIR OPENCLAW_VERSION [PACKAGE_MANIFEST_SHA256]
+# Source builds also need sha256sum to check the files listed in SETUP_DIR/package.sha256.
 #
 # SETUP_DIR, a private directory beside RUNTIME_DIR, holds node.tar.gz and openclaw.tar.gz and is removed on exit.
 # For an image whose glibc is older than OpenClaw's exec tool needs, it also holds glibc.tar.gz: a newer glibc and
@@ -19,7 +20,25 @@ set -o errexit -o nounset -o pipefail
 runtime_dir=$1
 setup_dir=$2
 openclaw_version=$3
+manifest_sha256=${4:-}
 trap 'rm -rf "$setup_dir"' EXIT
+
+# Distinct commits can advertise the same version. Check the installed package against the selected tarball,
+# including when another seed has already published a runtime or wins the race to publish one.
+check_package() {
+  if [ -n "$manifest_sha256" ]; then
+    (
+      cd "$setup_dir" &&
+        printf '%s  package.sha256\n' "$manifest_sha256" | sha256sum -c - >/dev/null &&
+        cd "$1/openclaw/node_modules/openclaw" &&
+        sha256sum -c "$setup_dir/package.sha256" >/dev/null
+    ) || exit 78
+  fi
+}
+if [ -n "$manifest_sha256" ] && [ -e "$runtime_dir" ]; then
+  check_package "$runtime_dir"
+  exit 0
+fi
 # npm, OpenClaw's install script and the CLI write under HOME, their caches and the temporary directory; keep them
 # out of the task's files.
 export HOME=$setup_dir/home
@@ -35,6 +54,7 @@ mkdir -p "$HOME" "$TMPDIR" "$fresh/node"
 # Host archive owners may not be mapped in a rootless sandbox's user namespace.
 tar --no-same-owner -xzf "$setup_dir/node.tar.gz" --strip-components=1 -C "$fresh/node"
 tar --no-same-owner -xzf "$setup_dir/openclaw.tar.gz" -C "$fresh"
+check_package "$fresh"
 node=$fresh/node/bin/node
 "$node" --version
 # The host installed the packages for this platform without running their install scripts. Run them here, on the
@@ -53,6 +73,7 @@ PATH="$fresh/node/bin:$PATH" "$node" -e "$without_npm_settings" \
   --prefix "$fresh/openclaw" --ignore-scripts=false --global=false --location=project --offline \
   --cache "$setup_dir/cache/npm" --userconfig "$setup_dir/user-npmrc" --globalconfig "$setup_dir/global-npmrc" \
   --no-update-notifier
+check_package "$fresh"
 declared_version='const declared = require(process.argv[1]).version;
 if (declared !== process.argv[2]) {
   throw Error("OpenClaw version mismatch: the runtime holds " + declared + ", not " + process.argv[2]);
@@ -95,6 +116,7 @@ try {
   if (error.code !== "ENOTEMPTY" && error.code !== "EEXIST") throw error;
 }'
 "${start_node[@]}" -e "$publish" "$fresh" "$runtime_dir"
+check_package "$runtime_dir"
 # Reports why the runtime in place cannot be used, if another seed's or an earlier session's is there instead.
 "$runtime_dir/node/bin/node" -e "$declared_version" "$runtime_dir/openclaw/node_modules/openclaw/package.json" \
   "$openclaw_version"

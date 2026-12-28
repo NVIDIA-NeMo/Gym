@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """OpenClaw's sandbox runtime, prepared on the Agent Server host and uploaded into the task sandbox.
 
-With ``sandbox_runtime_upload`` installing needs only Bash, ``tar`` and ``gzip`` in the sandbox: no network, no
+With ``sandbox_runtime_upload`` installing a release needs only Bash, ``tar`` and ``gzip`` in the sandbox: no network, no
 root, no package manager and no ``curl``. The image must hold the shared libraries the official Node.js build links
 to, such as ``libstdc++.so.6``. For each sandbox platform the host downloads the pinned Node.js build, the release
 ``install_openclaw_runtime.sh`` installs, and checks its SHA-256, then installs ``openclaw`` for that platform with
@@ -11,6 +11,9 @@ that Node.js out is refused. The package tree is not portable: npm selects per-p
 binaries, so
 ``--os``, ``--cpu`` and ``--libc`` name the sandbox, never the host, and no install script runs on the host. Both
 archives are cached on the host under ``openclaw_sandbox_runtime`` in Gym's ``cache_dir``.
+
+Source builds install the supervisor's package instead of a release from npm. The sandbox also needs
+``sha256sum`` to check the installed files against the package.
 
 npm is JavaScript and needs a Node.js that runs on the host. The sandbox's build is used where it runs, a glibc
 Linux host of the sandbox's architecture; otherwise the pinned build for the host is downloaded as well.
@@ -52,7 +55,7 @@ from aiohttp import ClientTimeout
 from nemo_gym import CACHE_DIR
 from nemo_gym.agents import AgentSeedRejectedError
 from nemo_gym.client import request
-from nemo_gym.config import CACHE_DIR_KEY_NAME, maybe_get_global_config_dict
+from nemo_gym.config import CACHE_DIR_KEY_NAME, HarnessBuild, maybe_get_global_config_dict
 from nemo_gym.sandbox import AsyncSandbox, SandboxPlatform, probe_sandbox_platform
 from responses_api_agents.openclaw_agent.setup_openclaw import (
     DEFAULT_NODE_VERSION,
@@ -123,9 +126,10 @@ _INSTALLER = Path(__file__).with_name("install_uploaded_openclaw_runtime.sh")
 _BUILDS: dict[Path, asyncio.Task[None]] = {}
 
 
-def uploaded_runtime_dir(openclaw_version: str) -> str:
+def uploaded_runtime_dir(openclaw_version: str, *, harness_build: HarnessBuild | None = None) -> str:
     """Sandbox directory an uploaded runtime is published to: ``node/`` and ``openclaw/``, whole or absent."""
-    return f"/tmp/nemo-gym-openclaw-runtime-node-{SANDBOX_NODE_VERSION}-openclaw-{openclaw_version}"
+    suffix = f"-{harness_build.cache_key}" if harness_build else ""
+    return f"/tmp/nemo-gym-openclaw-runtime-node-{SANDBOX_NODE_VERSION}-openclaw-{openclaw_version}{suffix}"
 
 
 def sandbox_node_build(platform: SandboxPlatform) -> str:
@@ -385,13 +389,46 @@ def _write_archive(source: Path, archive: Path) -> None:
         tar.add(source, arcname="openclaw")
 
 
-async def _openclaw_archive(openclaw_version: str, platform: SandboxPlatform) -> Path:
+def _package_checksums(build: HarnessBuild) -> str:
+    """Derive the expected installed files from the supervisor's package, independently of the runtime cache."""
+    checksums = {}
+    with Path(build.path).open("rb") as source:
+        if hashlib.file_digest(source, "sha256").hexdigest() != build.sha256:
+            raise AgentSeedRejectedError(f"OpenClaw package checksum mismatch for {build.repo}@{build.commit}")
+        source.seek(0)
+        with tarfile.open(fileobj=source, mode="r:gz") as package:
+            for member in package:
+                if member.isdir():
+                    continue
+                name = member.name.removeprefix("package/")
+                # OpenClaw's postinstall removes this marker when the package is ready to run.
+                if name == ".openclaw-lifecycle-pending":
+                    continue
+                if (
+                    not member.isfile()
+                    or name == member.name
+                    or name.startswith("/")
+                    or ".." in name.split("/")
+                    or any(char in name for char in "\r\n\\")
+                ):
+                    raise AgentSeedRejectedError(f"Unsupported file in OpenClaw package: {member.name!r}")
+                with package.extractfile(member) as stream:
+                    checksums[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+    if not {"package.json", "openclaw.mjs"} <= checksums.keys():
+        raise AgentSeedRejectedError("The OpenClaw package must contain package.json and openclaw.mjs")
+    return "".join(f"{digest}  ./{name}\n" for name, digest in checksums.items())
+
+
+async def _openclaw_archive(
+    openclaw_version: str, platform: SandboxPlatform, *, harness_build: HarnessBuild | None = None
+) -> Path:
     """Return the host-cache path to the ``openclaw`` package tree installed for ``platform``, building it if needed.
 
     The archive unpacks to ``openclaw/``, as ``npm install --prefix`` leaves it in the in-sandbox installer.
     """
     build = sandbox_node_build(platform)
-    path = _cache_dir() / f"openclaw-{openclaw_version}-node-{SANDBOX_NODE_VERSION}-{build}.tar.gz"
+    suffix = f"-{harness_build.cache_key}" if harness_build else ""
+    path = _cache_dir() / f"openclaw-{openclaw_version}-node-{SANDBOX_NODE_VERSION}-{build}{suffix}.tar.gz"
 
     async def install() -> None:
         node_archive = await _node_archive(build)
@@ -429,7 +466,7 @@ async def _openclaw_archive(openclaw_version: str, platform: SandboxPlatform) ->
                 "--no-audit",
                 "--no-fund",
                 "--no-update-notifier",
-                f"openclaw@{openclaw_version}",
+                harness_build.path if harness_build else f"openclaw@{openclaw_version}",
             ]
             await _run(argv, env=_npm_environment(node))
             package = tree / "node_modules/openclaw/package.json"
@@ -503,7 +540,12 @@ async def _discard(sandbox: AsyncSandbox, path: str) -> None:
 
 
 async def upload_openclaw_runtime(
-    sandbox: AsyncSandbox, *, runtime_dir: str, openclaw_version: str, timeout_s: float
+    sandbox: AsyncSandbox,
+    *,
+    runtime_dir: str,
+    openclaw_version: str,
+    timeout_s: float,
+    harness_build: HarnessBuild | None = None,
 ) -> None:
     """Publish the runtime to ``runtime_dir`` in the sandbox unless one is there already.
 
@@ -512,7 +554,8 @@ async def upload_openclaw_runtime(
     release ships that helper. A runtime
     directory that exists was published whole by an earlier seed and is left alone; the caller checks that it runs
     ``openclaw_version`` on a Node.js the release accepts and that the exec tool's compiled process helper loads
-    there. ``timeout_s`` bounds the whole installation, including a build that another seed started.
+    there. For a source build the installer also checks the actual package files on every seed, even on reuse.
+    ``timeout_s`` bounds the whole installation, including a build that another seed started.
 
     Raises ``AgentSeedRejectedError`` when no pinned Node.js build runs on the sandbox's platform or the release
     does not accept the pinned Node.js, ``ExecToolUnavailableError`` when the exec tool's process helper does not
@@ -525,23 +568,27 @@ async def upload_openclaw_runtime(
             present = await sandbox.exec(f"test -e {shlex.quote(runtime_dir)}", cwd="/", timeout_s=30)
             if present.error_type is not None:
                 raise RuntimeError(f"Could not look for an OpenClaw runtime in the sandbox: {present.error_type}")
-            if present.return_code == 0:
+            if present.return_code == 0 and harness_build is None:
                 return
-            if openclaw_version in OPENCLAW_ENGINES_NODE:
-                _refuse_unaccepted_node(openclaw_version, OPENCLAW_ENGINES_NODE[openclaw_version])
-            await _refuse_other_machines(sandbox)
-            platform = await probe_sandbox_platform(sandbox)
-            node_archive = _readable_in_sandbox(await _node_archive(sandbox_node_build(platform)))
-            openclaw_archive = _readable_in_sandbox(await _openclaw_archive(openclaw_version, platform))
-            newer_glibc = None
-            if (
-                platform.glibc_minor is not None
-                and platform.glibc_minor < _HELPER_GLIBC_MINOR
-                # A release without the helper needs no download: a prepopulated host cache then serves it offline.
-                and await asyncio.to_thread(_ships_exec_helper, openclaw_archive)
-            ):
-                # The installer uses it only when the exec tool's process helper does not load.
-                newer_glibc = _readable_in_sandbox(await _newer_glibc_archive(platform))
+            checksums = await asyncio.to_thread(_package_checksums, harness_build) if harness_build else None
+            archives = {}
+            if present.return_code != 0:
+                if harness_build is None and openclaw_version in OPENCLAW_ENGINES_NODE:
+                    _refuse_unaccepted_node(openclaw_version, OPENCLAW_ENGINES_NODE[openclaw_version])
+                await _refuse_other_machines(sandbox)
+                platform = await probe_sandbox_platform(sandbox)
+                archives["node.tar.gz"] = await _node_archive(sandbox_node_build(platform))
+                archives["openclaw.tar.gz"] = await _openclaw_archive(
+                    openclaw_version, platform, harness_build=harness_build
+                )
+                if (
+                    platform.glibc_minor is not None
+                    and platform.glibc_minor < _HELPER_GLIBC_MINOR
+                    # A release without the helper needs no download: a prepopulated host cache serves it offline.
+                    and await asyncio.to_thread(_ships_exec_helper, archives["openclaw.tar.gz"])
+                ):
+                    # The installer uses it only when the exec tool's process helper does not load.
+                    archives["glibc.tar.gz"] = await _newer_glibc_archive(platform)
             # Beside the runtime directory, on its filesystem, so publishing is one rename.
             setup = f"{runtime_dir}.setup-{uuid4().hex}"
             try:
@@ -550,18 +597,23 @@ async def upload_openclaw_runtime(
                     raise RuntimeError(
                         prepared.stderr or prepared.stdout or f"Could not create {setup} in the sandbox"
                     )
-                await sandbox.upload(node_archive, f"{setup}/node.tar.gz")
-                await sandbox.upload(openclaw_archive, f"{setup}/openclaw.tar.gz")
-                if newer_glibc is not None:
-                    await sandbox.upload(newer_glibc, f"{setup}/glibc.tar.gz")
+                for name, archive in archives.items():
+                    await sandbox.upload(_readable_in_sandbox(archive), f"{setup}/{name}")
+                if checksums is not None:
+                    with tempfile.TemporaryDirectory() as directory:
+                        manifest = Path(directory) / "package.sha256"
+                        manifest.write_text(checksums, encoding="utf-8")
+                        await sandbox.upload(_readable_in_sandbox(manifest), f"{setup}/package.sha256")
                 await sandbox.upload(_INSTALLER, f"{setup}/{_INSTALLER.name}")
             except BaseException:
                 await _discard(sandbox, setup)
                 raise
-            command = shlex.join(["bash", f"{setup}/{_INSTALLER.name}", runtime_dir, setup, openclaw_version])
+            argv = ["bash", f"{setup}/{_INSTALLER.name}", runtime_dir, setup, openclaw_version]
+            if checksums is not None:
+                argv.append(hashlib.sha256(checksums.encode()).hexdigest())
             result = None
             try:
-                result = await sandbox.exec(command, cwd="/", timeout_s=timeout_s)
+                result = await sandbox.exec(shlex.join(argv), cwd="/", timeout_s=timeout_s)
             finally:
                 # LocalProvider kills the process group on timeout or cancellation, so the installer's EXIT trap
                 # cannot run; once exec unwinds, no installer remains to use this setup directory. A returned
@@ -574,6 +626,11 @@ async def upload_openclaw_runtime(
                     await _discard(sandbox, setup)
     except TimeoutError as error:
         raise TimeoutError(f"Installing the uploaded OpenClaw runtime took longer than {timeout_s} s") from error
+    if result.error_type is None and result.return_code == 78 and harness_build is not None:
+        raise AgentSeedRejectedError(
+            f"OpenClaw package checksum failed for {harness_build.repo}@{harness_build.commit}: "
+            f"{(result.stderr or '')[-2000:]}"
+        )
     if result.error_type is None and result.return_code == 3 and EXEC_TOOL_UNAVAILABLE in (result.stderr or ""):
         # The installer's own verdict on the image; nothing was published.
         raise ExecToolUnavailableError((result.stderr or "").strip()[-2000:])

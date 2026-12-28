@@ -9,11 +9,36 @@ import shlex
 from collections.abc import Mapping
 
 from omegaconf import DictConfig
+from pydantic import BaseModel, Field
 
 
 HERMES_REPOSITORY = "https://github.com/NousResearch/hermes-agent"
+_REPOSITORIES = {
+    "opencode": "https://github.com/anomalyco/opencode",
+    "openclaw": "https://github.com/openclaw/openclaw",
+}
 _VERSIONED_AGENTS = {"openclaw", "opencode", "hermes", "pi"}
 _MODULE_NAMES = {f"responses_api_agents.{name}_agent.app": name for name in _VERSIONED_AGENTS}
+
+
+class HarnessBuild(BaseModel, frozen=True):
+    """A source build that the supervisor has prepared for delivery to task sandboxes."""
+
+    repo: str
+    commit: str = Field(pattern=r"^[0-9a-f]{40}$")
+    version: str
+    path: str
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @property
+    def response_metadata(self) -> dict[str, str]:
+        """Identify the exact build on each sandbox response, even outside its run directory."""
+        return {"harness_repo": self.repo, "harness_commit": self.commit, "harness_sha256": self.sha256}
+
+    @property
+    def cache_key(self) -> str:
+        """Separate builds even when their package versions or output bytes agree."""
+        return hashlib.sha256(f"{self.repo}@{self.commit}:{self.sha256}".encode()).hexdigest()
 
 
 def harness_version_location(agent: str, config: DictConfig) -> tuple[str, str | None] | None:
@@ -35,6 +60,30 @@ def harness_version_target(agent: str, config: DictConfig) -> tuple[str, DictCon
         if isinstance(settings, DictConfig):
             return f"{name}_agent", settings
     return agent, config
+
+
+def harness_commit_source(name: str, config: Mapping[str, object]) -> tuple[str, str] | None:
+    """Return the repository and full commit requested for a sandbox-built CLI, or None for a release."""
+    if name not in _REPOSITORIES:
+        return None
+    field = f"{name}_version"
+    requested = config.get(field)
+    if not isinstance(requested, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", requested):
+        if config.get(f"{name}_repo") is not None or config.get("harness_build") is not None:
+            raise ValueError(f"{name}_repo requires a full Git commit SHA in {field}")
+        if isinstance(requested, str) and re.fullmatch(r"[0-9a-fA-F]{7,39}", requested):
+            raise ValueError(f"{field} requires a full 40-character Git commit SHA")
+        return None
+    repo_field = f"{name}_repo"
+    repo = config.get(repo_field)
+    if repo is None:
+        repo = _REPOSITORIES[name]
+    if not isinstance(repo, str) or not re.fullmatch(
+        r"https://github\.com/[a-zA-Z0-9-]+/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*", repo
+    ):
+        raise ValueError(f"{repo_field} must be an HTTPS GitHub repository URL")
+    repo = repo.removesuffix(".git")
+    return repo, requested.lower()
 
 
 def hermes_repository(settings: Mapping[str, object]) -> str:

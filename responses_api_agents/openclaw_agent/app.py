@@ -60,7 +60,7 @@ from nemo_gym.agents import (
     shell_assignments,
 )
 from nemo_gym.client import get_response_json, raise_for_status
-from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
+from nemo_gym.config import HarnessBuild, ModelServerRef, ResourcesServerRef, get_global_config_dict
 from nemo_gym.core import (
     AGENT_INVALID_OUTPUT,
     AGENT_ROUTE_FAILED,
@@ -112,6 +112,7 @@ from nemo_gym.trajectory import (
     AgentEpisode,
     AgentObservationBundle,
     ObservationGap,
+    SandboxObservation,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.openclaw_agent.observability import (
@@ -863,6 +864,8 @@ class OpenClawAgentConfig(BaseResponsesAPIAgentConfig):
     )
     # required: every config must pin an explicit version so runs are reproducible and cannot silently drift
     openclaw_version: str
+    openclaw_repo: str | None = None
+    harness_build: HarnessBuild | None = None
     sandbox_provider: str | None = None
     sandbox_config: dict[str, Any] = Field(default_factory=dict)
     network_access: SandboxNetworkAccess = Field(
@@ -886,7 +889,8 @@ class OpenClawAgentConfig(BaseResponsesAPIAgentConfig):
         default=False,
         description=(
             "Prepare the runtime on the agent server host for the sandbox's platform and upload it, instead of "
-            "downloading it inside the sandbox. Installing then needs only `bash`, `tar` and `gzip` in the sandbox: "
+            "downloading it inside the sandbox. Source builds always use upload and require `sha256sum`. "
+            "Installing a release needs only `bash`, `tar` and `gzip` in the sandbox: "
             "no network, no root and no package manager. The image must hold the shared libraries the official "
             "Node.js build links to, such as `libstdc++.so.6`. Cannot be combined with `sandbox_runtime_dir`."
         ),
@@ -896,8 +900,23 @@ class OpenClawAgentConfig(BaseResponsesAPIAgentConfig):
     # mcp.servers.<name>.requestTimeoutMs (2026.6.11 and later read it; 2026.11.5 refuses the retired `timeout`).
     mcp_tool_timeout_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
 
+    @property
+    def _source_selected(self) -> bool:
+        # Before the supervisor builds the package, openclaw_version holds the commit SHA.
+        return self.harness_build is not None or re.fullmatch(r"[0-9a-fA-F]{40}", self.openclaw_version) is not None
+
     @model_validator(mode="after")
     def _one_sandbox_runtime_source(self) -> "OpenClawAgentConfig":
+        if self.harness_build and self.harness_build.repo != self.openclaw_repo:
+            raise ValueError("The OpenClaw build must come from openclaw_repo")
+        if build := self.harness_build:
+            if self.openclaw_version not in (build.commit, build.version):
+                raise ValueError("The build does not match openclaw_version")
+            self.openclaw_version = build.version
+        if self._source_selected:
+            self.sandbox_runtime_upload = True
+        elif self.openclaw_repo is not None:
+            raise ValueError("openclaw_repo requires a full Git commit SHA in openclaw_version")
         if self.sandbox_runtime_upload and self.sandbox_runtime_dir:
             raise ValueError(
                 "sandbox_runtime_upload uploads a runtime and sandbox_runtime_dir names one already in the sandbox; "
@@ -1018,6 +1037,8 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             )
         if self.config.model_server is None:
             raise HTTPException(422, "OpenClaw sandbox execution requires a sandbox-reachable Gym model_server")
+        if self.config._source_selected and self.config.harness_build is None:
+            raise AgentSeedRejectedError("Resolve the OpenClaw commit with the Gym supervisor before session setup")
         if not self.config.openclaw_version or not re.fullmatch(
             r"\d+\.\d+\.\d+(?:-\d+)?", self.config.openclaw_version
         ):
@@ -1077,7 +1098,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         if self.config.sandbox_runtime_dir:
             runtime = self.config.sandbox_runtime_dir
         elif self.config.sandbox_runtime_upload:
-            runtime = uploaded_runtime_dir(self.config.openclaw_version)
+            runtime = uploaded_runtime_dir(self.config.openclaw_version, harness_build=self.config.harness_build)
         else:
             runtime = f"/tmp/nemo-gym-openclaw-node-{DEFAULT_NODE_VERSION}-{self.config.openclaw_version}"
         state = OpenClawSandboxSession(
@@ -1115,6 +1136,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                         runtime_dir=runtime,
                         openclaw_version=self.config.openclaw_version,
                         timeout_s=self.config.sandbox_install_timeout_seconds,
+                        harness_build=self.config.harness_build,
                     )
                 except ExecToolUnavailableError as error:
                     # The installer found the same as the check below does for a published runtime.
@@ -1850,6 +1872,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                 "harness_execution": "sandbox",
                 **({"harness_hostname": runtime.hostname, "harness_pid": str(runtime.pid)} if runtime else {}),
                 "openclaw_version": self.config.openclaw_version,
+                **(self.config.harness_build.response_metadata if self.config.harness_build else {}),
             },
         )
         input_items = [NeMoGymEasyInputMessage(role="system", content=system)] if system else []
@@ -1893,6 +1916,24 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             except Exception:
                 LOG.warning("Could not reconcile OpenClaw captured calls", exc_info=True)
                 state.observations.gaps.append(ObservationGap(code="model_call_reconciliation_failed"))
+        # Keep the CLI process receipt alongside the model and tool observations. The task may be graded
+        # after the sandbox has been released, including when two commits report the same CLI version.
+        if result and (result["timed_out"] or result["error"] or result["return_code"] is not None):
+            timed_out = result["timed_out"]
+            error_type = None
+            if not timed_out and (result["return_code"] or result["error"]):
+                error_type = "server_error" if result["error"] else "process_exit"
+            state.observations.records.append(
+                SandboxObservation(
+                    role="agent",
+                    stage="agent",
+                    provider=state.session.sandbox.provider_name,
+                    sandbox_id=state.session.sandbox.sandbox_id,
+                    outcome="timeout" if timed_out else "failed" if error_type else "completed",
+                    exit_code=None if timed_out else result["return_code"],
+                    error_type=error_type,
+                )
+            )
         if context_error:
             return self.report_outcome(response, context_error)
         if (
@@ -2166,6 +2207,8 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         timeout: float | None = None,
     ) -> tuple[list[Any], dict[str, int], str]:
         """setup and run agent. returns (output_items, usage, model_name)."""
+        if self.config._source_selected:
+            raise HTTPException(422, "OpenClaw source builds require a sandbox session")
         timeout = self.config.timeout if timeout is None else timeout
         self._check_max_effort(local=True)
         # Local callers still get automatic installation. Sandbox sessions never
@@ -2564,6 +2607,8 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             raise HTTPException(
                 422, "Direct OpenClaw /run requires resources_server; use EnvironmentServer /run for sandbox sessions"
             )
+        if self.config._source_selected:
+            raise HTTPException(422, "OpenClaw source builds require a sandbox session")
         self._check_max_effort(local=True)
         self._check_compaction_version(local=True)
         async with self.sem:

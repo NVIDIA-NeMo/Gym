@@ -9,7 +9,8 @@ import re
 import requests
 from omegaconf import DictConfig, open_dict
 
-from nemo_gym.config.harness_version import harness_version_target, hermes_repository
+from nemo_gym.config.harness_version import harness_commit_source, harness_version_target, hermes_repository
+from nemo_gym.server_runtime.supervisor.harness_build import build_harness
 from nemo_gym.utils.release_metadata import GitHubMetadataUnavailable, get_release_metadata
 
 
@@ -52,8 +53,21 @@ def _lookup(url: str, key: str) -> str:
     return value
 
 
-def resolve_harness_version(agent: str, config: DictConfig) -> str | None:
+def _resolve_build(name: str, config: DictConfig, repo: str, commit: str, global_config: DictConfig | None) -> None:
+    if global_config is None:
+        raise ValueError(f"Building {name} requires the supervisor's sandbox configuration")
+    build = build_harness(name, repo, commit, settings=config, global_config=global_config)
+    # Keep the SHA for interpolations and supervisor startup retries. Only the worker needs the CLI version.
+    with open_dict(config):
+        config[f"{name}_version"] = commit
+        config[f"{name}_repo"] = repo
+        config.harness_build = build.model_dump()
+    LOG.info("%s %s@%s built as %s (SHA-256 %s)", name, repo, commit, build.version, build.sha256)
+
+
+def resolve_harness_version(agent: str, config: DictConfig, *, global_config: DictConfig | None = None) -> str | None:
     """Set the installer's concrete version. Return the source to pass to the Hermes worker, if selected."""
+    entrypoint = agent
     agent, config = harness_version_target(agent, config)
     if agent == "hermes_agent":
         field = "hermes_version"
@@ -62,6 +76,12 @@ def resolve_harness_version(agent: str, config: DictConfig) -> str | None:
     else:
         return None
     requested = config.get(field)
+    name = agent.removesuffix("_agent")
+    if source := harness_commit_source(name, config):
+        if entrypoint != agent:
+            raise ValueError(f"Use {agent} directly for a Git commit. {entrypoint} installs releases only.")
+        _resolve_build(name, config, *source, global_config)
+        return None
     if requested is None or (agent != "hermes_agent" and requested != "latest"):
         return None
     if not isinstance(requested, str):

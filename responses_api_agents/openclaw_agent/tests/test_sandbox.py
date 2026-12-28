@@ -142,6 +142,9 @@ def staged(sandbox) -> dict:
 
 
 class Sandbox:
+    provider_name = "test"
+    sandbox_id = "resources-owned"
+
     def __init__(self):
         self.files = {}
         self.result = {
@@ -380,6 +383,9 @@ def test_http_sandbox_flow_runs_openclaw_in_borrowed_sandbox(setup, model_timeou
             assert closed.status_code == 200, closed.text
             observations = closed.json()["agent_observations"]
             assert observations["source"] == "openclaw"
+            [receipt] = [record for record in observations["records"] if record["kind"] == "sandbox"]
+            assert receipt["sandbox_id"] == "resources-owned"
+            assert receipt["outcome"] == "completed" and receipt["exit_code"] == 0
             assert "no_sandbox_runtime" not in [gap["code"] for gap in observations["gaps"]]
             # Interrupted auxiliary calls need not persist a compaction event,
             # so a plain transcript cannot establish full usage coverage either.
@@ -808,7 +814,11 @@ def test_wall_limit_returns_gradable_partial_output(setup, stop_reason):
         assert response.json()["status"] == "incomplete"
         assert json.loads(response.json()["metadata"]["ng_agent_outcome"]) == {"failure_kind": "agent_timeout"}
         assert response.json()["output"][-1]["content"][0]["text"] == "Fixed"
-        assert client.post("/v1/agent_sessions/close", json=close_body(session_id)).status_code == 200
+        closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
+        assert closed.status_code == 200
+        records = closed.json()["agent_observations"]["records"]
+        [receipt] = [record for record in records if record["kind"] == "sandbox"]
+        assert receipt["outcome"] == "timeout" and receipt.get("exit_code") is None
 
 
 @pytest.mark.parametrize("stop_reason", ["stop", "length", "aborted", "error"])
@@ -832,7 +842,11 @@ def test_runtime_failures_cannot_become_successful_responses(setup, failure, sto
         )
         assert expected in response.json()["detail"]
         closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
-        invocation = closed.json()["agent_observations"]["records"][0]
+        records = closed.json()["agent_observations"]["records"]
+        [receipt] = [record for record in records if record["kind"] == "sandbox"]
+        assert receipt["outcome"] == "failed" and receipt["exit_code"] == 1
+        assert receipt["error_type"] == ("server_error" if failure == "runner" else "process_exit")
+        invocation = records[0]
         assert invocation["status"] == "failed"
         assert invocation["conversation"][-1]["content"][0]["text"] == "Fixed"
 
@@ -2489,7 +2503,7 @@ def test_uploaded_runtime_is_published_then_checked_instead_of_installed_in_the_
         _, created = seed_owned(agent, sandbox, owned_seed_with_search_grant(), failure_reports=True)
 
     upload.assert_awaited_once_with(
-        sandbox, runtime_dir=_UPLOADED_RUNTIME, openclaw_version="2026.6.11", timeout_s=600
+        sandbox, runtime_dir=_UPLOADED_RUNTIME, openclaw_version="2026.6.11", timeout_s=600, harness_build=None
     )
     commands = [call.args[0] for call in sandbox.exec.await_args_list]
     # Nothing is downloaded inside the sandbox.
@@ -2524,6 +2538,33 @@ def test_uploaded_runtime_is_published_then_checked_instead_of_installed_in_the_
     else:
         # Another refusal, such as a Node.js outside the release's range, names no harness kind.
         assert "agent_runtime_unsupported" not in kinds
+
+
+def test_seed_rejects_a_changed_source_package_before_running_openclaw(setup, tmp_path: Path) -> None:
+    agent, sandbox = setup
+    package = tmp_path / "openclaw.tgz"
+    package.write_bytes(b"another build")
+    repo = "https://github.com/example/openclaw"
+    agent.config = OpenClawAgentConfig.model_validate(
+        {
+            **agent.config.model_dump(),
+            "sandbox_provider": "agent-provider",
+            "sandbox_config": {"image": "test-image", "workdir": "/workspace"},
+            "openclaw_repo": repo,
+            "harness_build": {
+                "repo": repo,
+                "commit": "a" * 40,
+                "version": agent.config.openclaw_version,
+                "path": str(package),
+                "sha256": "b" * 64,
+            },
+        }
+    )
+    _, created = seed_owned(agent, sandbox, owned_seed_with_search_grant())
+    assert created.status_code == 422, created.text
+    assert "OpenClaw package checksum" in created.json()["detail"]
+    sandbox.launch.assert_not_awaited()
+    sandbox.stop.assert_awaited_once()
 
 
 def test_runtime_is_installed_inside_the_sandbox_unless_upload_is_configured(setup):

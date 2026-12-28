@@ -897,7 +897,9 @@ class ServerSupervisor:  # pragma: no cover
 
         configured_servers = list(_configured_servers(global_config_dict))
         harness_sources = {
-            server.top_level_path: resolve_harness_version(server.name, server.config)
+            server.top_level_path: resolve_harness_version(
+                server.name, server.config, global_config=global_config_dict
+            )
             for server in configured_servers
             if server.server_type == "responses_api_agents"
         }

@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import hashlib
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import requests
@@ -10,6 +11,7 @@ from omegaconf import OmegaConf
 
 from nemo_gym.config.global_config import GlobalConfigDictParser, GlobalConfigDictParserConfig
 from nemo_gym.config.harness_version import agent_bundle_pin
+from nemo_gym.server_runtime.supervisor import harness_build
 from nemo_gym.server_runtime.supervisor import harness_version as versions
 from nemo_gym.utils import release_metadata
 
@@ -272,3 +274,108 @@ def test_cli_version_override_on_inherited_agent(agent, monkeypatch):
         )
     )
     assert OmegaConf.select(config, path) == "latest"
+
+
+@pytest.mark.parametrize(
+    ("name", "repo", "release"),
+    [
+        ("opencode", "https://github.com/anomalyco/opencode", "1.19.6"),
+        ("openclaw", "https://github.com/openclaw/openclaw", "2026.11.5"),
+    ],
+)
+def test_commit_on_shipped_config_selects_verified_build(tmp_path, monkeypatch, name, repo, release):
+    root = Path(__file__).resolve().parents[4]
+    agent = f"{name}_agent"
+    preset = OmegaConf.load(root / f"responses_api_agents/{agent}/configs/{agent}.yaml")
+    preset.cache_dir = str(tmp_path)
+    settings = preset[agent].responses_api_agents[agent]
+    field = f"{name}_version"
+    assert settings[field] == release
+    versions.resolve_harness_version(agent, settings)
+    assert "harness_build" not in settings
+
+    builds = []
+
+    def build(name, repo, commit, destination, **kwargs):
+        builds.append((repo, commit))
+        data = f"{repo}@{commit}".encode()
+        destination.write_bytes(data)
+        return release, hashlib.sha256(data).hexdigest()
+
+    monkeypatch.setattr(harness_build, "_build_in_sandbox", build)
+    first, second = "a" * 40, "b" * 40
+    fork = "https://github.com/example/fork"
+    paths = []
+    for source, revision in [(repo, first), (fork, first), (fork, second), (fork, first)]:
+        agents = OmegaConf.create({"first": settings, "second": {field: "${first." + field + "}"}})
+        config = agents.first
+        config[field] = revision.upper()
+        if source == fork:
+            config[f"{name}_repo"] = fork + ".git"
+        versions.resolve_harness_version(agent, config, global_config=preset)
+        # Restart after a port collision. Other agent instances can still interpolate the same selector.
+        versions.resolve_harness_version(agent, config, global_config=preset)
+        if source == repo:
+            versions.resolve_harness_version(agent, agents.second, global_config=preset)
+            assert agents.second.harness_build == config.harness_build
+        worker = OmegaConf.create(OmegaConf.to_yaml(config))
+        assert worker[field] == revision
+        assert worker.harness_build.version == release
+        assert worker[f"{name}_repo"] == worker.harness_build.repo == source
+        assert worker.harness_build.commit == revision
+        expected = f"{source}@{revision}".encode()
+        assert worker.harness_build.sha256 == hashlib.sha256(expected).hexdigest()
+        paths.append(Path(worker.harness_build.path))
+        assert paths[-1].read_bytes() == expected
+    assert builds == [(repo, first), (fork, first), (fork, second)]
+    assert paths[1] == paths[3]
+    paths[1].write_bytes(paths[2].read_bytes())
+    config = OmegaConf.create({field: first, f"{name}_repo": fork})
+    with pytest.raises(ValueError, match="digest"):
+        versions.resolve_harness_version(agent, config, global_config=preset)
+
+
+@pytest.mark.parametrize(
+    ("repo", "revision"),
+    [
+        ("https://github.com/example/fork", "latest"),
+        ("https://github.com/example/fork", "1.19.6"),
+        ("https://github.com/example/fork", None),
+        ("https://github.com/example/fork", "deadbeef"),
+        ("https://token@github.com/example/fork", "a" * 40),
+        ("https://github.com/../fork", "a" * 40),
+        ("file:///local/repo", "a" * 40),
+        (None, "deadbeef"),
+    ],
+)
+def test_invalid_source_never_falls_back_to_a_release(repo, revision):
+    config = OmegaConf.create({"opencode_version": revision, "opencode_repo": repo})
+    with pytest.raises(ValueError, match="opencode_repo|40-character Git commit SHA"):
+        versions.resolve_harness_version("opencode_agent", config)
+
+
+def test_failed_commit_build_leaves_no_selection_or_cache_and_retries(tmp_path, monkeypatch):
+    sha = "a" * 40
+    settings = OmegaConf.create({"openclaw_version": sha})
+    config = OmegaConf.create({"cache_dir": str(tmp_path), "sandbox": {"docker": {}}})
+    builder = MagicMock()
+    sandbox = builder.return_value.__enter__.return_value
+    sandbox.exec.return_value = Mock(error_type=None, return_code=128, stderr="remote: not our ref")
+    monkeypatch.setattr(harness_build, "Sandbox", builder)
+    with pytest.raises(ValueError, match=f"{sha}.*not our ref"):
+        versions.resolve_harness_version("openclaw_agent", settings, global_config=config)
+    assert dict(settings) == {"openclaw_version": sha}
+    builder.return_value.__exit__.assert_called_once()
+
+    def download(remote, path):
+        if remote.endswith("/artifact"):
+            path.write_bytes(b"different package")
+        else:
+            path.write_text("2026.11.5 " + "0" * 64)
+
+    sandbox.exec.return_value = Mock(error_type=None, return_code=0)
+    sandbox.download.side_effect = download
+    with pytest.raises(ValueError, match="digest mismatch"):
+        versions.resolve_harness_version("openclaw_agent", settings, global_config=config)
+    assert dict(settings) == {"openclaw_version": sha}
+    assert not list(tmp_path.rglob("openclaw.tgz"))

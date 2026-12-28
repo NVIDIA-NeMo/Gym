@@ -54,6 +54,7 @@ from pydantic import BaseModel, Field, PrivateAttr, ValidationError, field_valid
 from nemo_gym import _resolve_under_cwd_or_install
 from nemo_gym.artifacts.exporters import export_metrics, export_rollouts, get_exporters
 from nemo_gym.artifacts.exporters.metrics import flatten_aggregate_metrics
+from nemo_gym.artifacts.resolved_config import deployed_harness_config, write_resolved_config
 from nemo_gym.artifacts.rollout_rows import (
     NG_DISPATCH_DRAINED_KEY,
     NG_FAILURE_CLASS_KEY,
@@ -4169,7 +4170,7 @@ class RolloutCollectionHelper(BaseModel):
     _landed_keys: set = PrivateAttr(default_factory=set)
     # The CLI supplies its signal state; library callers need no CLI import or signal handler.
     _termination_requested: Callable[[], bool] | None = PrivateAttr(default=None)
-    _on_deployment_config: Callable[[DictConfig], None] | None = PrivateAttr(default=None)
+    _requested_config: DictConfig | None = PrivateAttr(default=None)
     _collection_started: bool = PrivateAttr(default=False)
     _store: RolloutStore | None = PrivateAttr(default=None)
 
@@ -4751,8 +4752,11 @@ executions → not run again (left to recovery)
         # With --no-serve, local config may contain only collector options.
         # Fingerprint the running servers, as dispatch does, in every route mode.
         identity_client = environment_server_client or self.setup_server_client()
-        if self._on_deployment_config is not None:
-            self._on_deployment_config(identity_client.global_config_dict)
+        snapshot = None
+        if self._requested_config is not None:
+            snapshot = deployed_harness_config(self._requested_config, identity_client.global_config_dict)
+            if not config.resume_from_cache:
+                write_resolved_config(snapshot, output_fpath)
         global_config = (
             environment_server_client.global_config_dict
             if environment_server_client is not None
@@ -4825,6 +4829,9 @@ executions → not run again (left to recovery)
             return input_rows, manifest
 
         store = _start_or_resume_store(output_fpath, config, prepare_inputs)
+        # A refused resume must not attribute the saved outcomes to the deployment it just rejected.
+        if snapshot is not None and config.resume_from_cache:
+            write_resolved_config(snapshot, output_fpath)
         if store.started_fresh and agent_complete_dir_for(output_fpath).exists():
             # A fresh run must not inherit completion files from an older run that used the same output path.
             shutil.rmtree(agent_complete_dir_for(output_fpath))

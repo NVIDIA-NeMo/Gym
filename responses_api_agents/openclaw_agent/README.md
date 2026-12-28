@@ -120,9 +120,10 @@ Session install/close timeouts default to 600/60 seconds.
   a stopped run's history.
 - `env`: extra env vars for the subprocess (e.g. provider API keys)
 - `openclaw_config`: deep-merged into the generated `openclaw.json` for local calls only.
-- `openclaw_version`: exact OpenClaw release or `"latest"`, resolved once at Gym startup.
+- `openclaw_version`: exact OpenClaw release, `"latest"`, or a [full Git commit SHA](#run-a-commit-in-a-sandbox).
+  Gym resolves the selection once at startup.
   A training row requesting `max` reasoning effort requires OpenClaw 2026.9.5 or later.
-  Wrapped agents accept the setting under `agent_kwargs`. The concrete version reaches the task installer.
+  Wrapped agents accept release settings under `agent_kwargs`. The concrete version reaches the task installer.
   The host installer honors `OPENCLAW_VERSION` and falls back to `setup_openclaw.DEFAULT_OPENCLAW_VERSION`.
   An already-installed `openclaw` is only
   reused when `openclaw --version` reports exactly the resolved version; anything else
@@ -254,6 +255,33 @@ running as root. Other images receive an actionable prerequisite error. Installa
 the failed command, exit status, provider error, stdout, and stderr. Supporting these architectures does not establish
 validation on every task image; record the actual image digest and runtime versions with each run.
 
+### Run a commit in a sandbox
+
+Add this override to a run that uses the OpenClaw agent server. Set `openclaw_version` to a quoted,
+40-character Git commit SHA. Omit `openclaw_repo` to build from `https://github.com/openclaw/openclaw`.
+
+```yaml
+openclaw_agent:
+  responses_api_agents:
+    openclaw_agent:
+      openclaw_version: "e13cf15ece9bbd969b7362927c315362c90c97ff"
+      # openclaw_repo: https://github.com/your-account/openclaw
+```
+
+For a fork, uncomment `openclaw_repo` and supply its HTTPS GitHub URL and commit SHA. To test the next fix,
+change only the SHA, restart Gym and rerun the same task. Remove the repository override when selecting a
+release. Use only trusted commits because the build runs scripts from the repository.
+
+Gym builds the package at startup in a fresh sandbox. Its image needs Git, a compatible Node.js and npm, with
+network access to the repository and package registry. The run's resolved config records the repository, commit
+and package SHA-256.
+At session setup Gym installs that package with the pinned Node.js runtime using
+[runtime upload](#upload-the-runtime-from-the-agent-server-host). Source builds require a sandbox session,
+`sha256sum` in the sandbox and an unset `sandbox_runtime_dir`. Both the host cache and the sandbox runtime
+directory distinguish the repository, commit and package digest. Setup checks the installed files against
+the package on every seed, including when two commits declare the same release version. The package's
+version and Node.js requirements still determine compatibility.
+
 ### Upload the runtime from the Agent Server host
 
 The in-sandbox installer needs `curl`, a CA bundle, `tar`, `gzip`, `sha256sum`, `awk`, `flock` and network access to
@@ -268,7 +296,7 @@ openclaw_agent:
       sandbox_runtime_upload: true
 ```
 
-It is off by default, and the in-sandbox installer stays the default. With it on, installing needs only Bash,
+For releases it is off by default. With it on, installing a release needs only Bash,
 `tar` and `gzip` in the sandbox, and a `/tmp` its user can write: no `curl`, no network, no root and no package
 manager. Running is another matter: the image must hold the shared libraries the official Node.js build links to,
 such as `libstdc++.so.6`, as it must for the in-sandbox installer. Setup cannot add them.

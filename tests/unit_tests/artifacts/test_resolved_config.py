@@ -19,7 +19,7 @@ import pytest
 import yaml
 from omegaconf import OmegaConf
 
-from nemo_gym.artifacts.resolved_config import write_resolved_config
+from nemo_gym.artifacts.resolved_config import record_deployed_harness_versions, write_resolved_config
 from nemo_gym.config.secret_utils import MASKED_VALUE, hide_secrets_in_container
 from nemo_gym.utils.path_utils import resolved_config_path_for
 
@@ -239,3 +239,36 @@ def test_cli_saves_versions_from_the_deployment(tmp_path: Path, monkeypatch, ser
     assert saved["first"] == OmegaConf.to_container(deployed.first)
     assert saved["second"] == OmegaConf.to_container(deployed.second)
     assert saved["stock"] == OmegaConf.to_container(deployed.stock)
+
+
+def test_run_records_the_deployed_commit_and_digest_without_worker_paths(tmp_path: Path) -> None:
+    def config(**fields):
+        return OmegaConf.create({"agent": {"responses_api_agents": {"openclaw_agent": fields}}})
+
+    repo = "https://github.com/example/openclaw"
+    build = {
+        "repo": repo,
+        "commit": "a" * 40,
+        "version": "2026.11.5",
+        "path": "/worker/openclaw.tgz",
+        "sha256": "b" * 64,
+    }
+    deployed = config(openclaw_version=build["commit"], openclaw_repo=repo, harness_build=build)
+    output = tmp_path / "rollouts.jsonl"
+    record_deployed_harness_versions(config(openclaw_version="latest"), deployed, output)
+    saved = yaml.safe_load(resolved_config_path_for(output).read_text())
+    assert saved["agent"]["responses_api_agents"]["openclaw_agent"] == {
+        "openclaw_version": "a" * 40,
+        "openclaw_repo": repo,
+        "harness_build": {"commit": "a" * 40, "sha256": "b" * 64, "version": "2026.11.5"},
+    }
+
+    # Explicit source pins must match an existing deployment even in --no-serve mode.
+    for other in (
+        config(openclaw_version="2026.11.5"),
+        config(openclaw_version="c" * 40, openclaw_repo=repo, harness_build={**build, "commit": "c" * 40}),
+        OmegaConf.create({}),
+    ):
+        with pytest.raises(ValueError, match="Restart agent"):
+            record_deployed_harness_versions(deployed, other, output)
+    assert yaml.safe_load(resolved_config_path_for(output).read_text()) == saved

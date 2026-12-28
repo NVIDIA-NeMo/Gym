@@ -121,6 +121,31 @@ class TestSanity:
         assert agent.sem._value == 4
 
 
+def test_source_build_requires_its_own_sandbox_runtime() -> None:
+    repo = "https://github.com/example/openclaw"
+    build = {"repo": repo, "commit": "a" * 40, "version": "2026.6.11", "path": "/tmp/openclaw.tgz", "sha256": "b" * 64}
+    assert _config(openclaw_repo=repo, openclaw_version=build["commit"]).sandbox_runtime_upload
+    with pytest.raises(ValidationError, match="openclaw_repo"):
+        _config(openclaw_repo=repo)
+    with pytest.raises(ValidationError, match="openclaw_repo"):
+        _config(openclaw_repo="https://github.com/other/openclaw", harness_build=build)
+    with pytest.raises(ValidationError, match="sandbox_runtime_dir"):
+        _config(openclaw_repo=repo, harness_build=build, sandbox_runtime_dir="/opt/openclaw")
+
+    agent = _make_agent(openclaw_repo=repo, openclaw_version=build["commit"], harness_build=build)
+    assert agent.config.openclaw_version == build["version"]
+    assert agent.config.sandbox_runtime_upload
+    with TestClient(agent.setup_webserver()) as client:
+        for route, body in (
+            ("/run", {"responses_create_params": {"input": "task"}}),
+            ("/v1/responses", {"input": "task"}),
+        ):
+            response = client.post(route, json=body)
+            assert response.status_code == 422
+            assert "sandbox" in response.json()["detail"]
+    agent.server_client.post.assert_not_called()
+
+
 @pytest.mark.parametrize("version", ["2026.7.1", "latest"])
 def test_local_run_rejects_unsupported_compaction_before_seed(monkeypatch: pytest.MonkeyPatch, version: str) -> None:
     agent = _make_agent(openclaw_version="2026.11.5", compaction_enabled=False)
