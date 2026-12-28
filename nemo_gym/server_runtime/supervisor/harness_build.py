@@ -11,14 +11,12 @@ import tempfile
 from pathlib import Path
 from uuid import uuid4
 
-from omegaconf import DictConfig
-
-from nemo_gym import CACHE_DIR
-from nemo_gym.config.global_config import CACHE_DIR_KEY_NAME
+from nemo_gym.config.global_config import CACHE_DIR_KEY_NAME, get_global_config_dict
 from nemo_gym.config.harness_version import HarnessBuild
 from nemo_gym.sandbox.api import Sandbox
 from nemo_gym.sandbox.config import resolve_provider_config, resolve_provider_metadata
 from nemo_gym.sandbox.providers.base import SandboxSpec
+from nemo_gym.utils.install_lock import install_lock
 
 
 LOG = logging.getLogger(__name__)
@@ -30,9 +28,9 @@ def _digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def _build_in_sandbox(
-    name: str, repo: str, commit: str, destination: Path, *, provider: str, global_config: DictConfig
-) -> tuple[str, str]:
+def _build_in_sandbox(name: str, repo: str, commit: str, destination: Path, provider: str | None) -> tuple[str, str]:
+    global_config = get_global_config_dict()
+    provider = "harness_build_sandbox" if "harness_build_sandbox" in global_config else provider or "sandbox"
     config = resolve_provider_config(provider, global_config)
     if "local" in config:
         raise ValueError("Use an isolated harness_build_sandbox to build a harness commit")
@@ -65,36 +63,30 @@ def _build_in_sandbox(
     return version, digest
 
 
-def build_harness(
-    name: str, repo: str, commit: str, *, settings: DictConfig, global_config: DictConfig
-) -> HarnessBuild:
-    """Publish a complete build atomically and verify its identity before every reuse."""
-    root = Path(global_config.get(CACHE_DIR_KEY_NAME) or CACHE_DIR).resolve() / "harness_builds" / name
+def build_harness(name: str, repo: str, commit: str, *, sandbox_provider: str | None) -> HarnessBuild:
+    """Build once per source and check the selected artifact before each use."""
+    root = Path(get_global_config_dict()[CACHE_DIR_KEY_NAME]) / "harness_builds" / name
     directory = root / hashlib.sha256(f"{repo}@{commit}".encode()).hexdigest()
     artifact = directory / ("opencode" if name == "opencode" else "openclaw.tgz")
-    if not directory.exists():
-        root.mkdir(parents=True, exist_ok=True)
-        provider = settings.get("sandbox_provider") or "sandbox"
-        if "harness_build_sandbox" in global_config:
-            provider = "harness_build_sandbox"
-        with tempfile.TemporaryDirectory(dir=root) as staging:
-            target = Path(staging) / artifact.name
-            version, digest = _build_in_sandbox(
-                name, repo, commit, target, provider=provider, global_config=global_config
-            )
-            if digest != _digest(target):
-                raise ValueError(f"Downloaded {name} artifact digest mismatch for {repo}@{commit}")
-            # Providers can copy the host mode but change ownership to root on upload.
-            target.chmod(0o644)
-            manifest = {"repo": repo, "commit": commit, "version": version, "sha256": digest}
-            (target.parent / "manifest.json").write_text(json.dumps(manifest))
-            try:
-                target.parent.rename(directory)
-            except OSError:
-                # Another supervisor may have published first. Validate its actual bytes below.
-                if not directory.exists():
-                    raise
-    build = HarnessBuild(**json.loads((directory / "manifest.json").read_text()), path=str(artifact))
+    manifest = directory / "manifest.json"
+    with install_lock(directory.with_suffix(".lock")):
+        if not directory.exists():
+            with tempfile.TemporaryDirectory(dir=root) as staging:
+                target = Path(staging) / artifact.name
+                version, digest = _build_in_sandbox(name, repo, commit, target, sandbox_provider)
+                build = HarnessBuild(repo=repo, commit=commit, version=version, sha256=digest, path=str(artifact))
+                if digest != _digest(target):
+                    raise ValueError(f"Downloaded {name} artifact digest mismatch for {repo}@{commit}")
+                target.chmod(0o644)  # Uploads can preserve the mode but change the owner.
+                (target.parent / manifest.name).write_text(build.model_dump_json(exclude={"path"}))
+                try:
+                    target.parent.rename(directory)
+                    return build
+                except OSError:
+                    # install_lock can run unlocked on shared filesystems. Verify the winner below.
+                    if not directory.exists():
+                        raise
+    build = HarnessBuild(**json.loads(manifest.read_text()), path=str(artifact))
     if (build.repo, build.commit, build.sha256) != (repo, commit, _digest(artifact)):
         raise ValueError(f"Cached {name} source or digest mismatch for {repo}@{commit}. Remove {directory} and retry.")
     return build

@@ -53,7 +53,7 @@ def _lookup(url: str, key: str) -> str:
     return value
 
 
-def resolve_harness_version(agent: str, config: DictConfig, *, global_config: DictConfig | None = None) -> str | None:
+def resolve_harness_version(agent: str, config: DictConfig) -> str | None:
     """Set the installer's concrete version. Return the source to pass to the Hermes worker, if selected."""
     entrypoint = agent
     agent, config = harness_version_target(agent, config)
@@ -68,9 +68,7 @@ def resolve_harness_version(agent: str, config: DictConfig, *, global_config: Di
     if source := harness_commit_source(name, config):
         if entrypoint != agent:
             raise ValueError(f"Use {agent} directly for a Git commit. {entrypoint} installs releases only.")
-        if global_config is None:
-            raise ValueError(f"Building {name} requires the supervisor's sandbox configuration")
-        build = build_harness(name, *source, settings=config, global_config=global_config)
+        build = build_harness(name, *source, sandbox_provider=config.get("sandbox_provider"))
         # Keep the SHA for interpolations and retries. Only the worker needs the package version.
         with open_dict(config):
             config[field] = build.commit

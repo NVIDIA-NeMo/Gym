@@ -9,7 +9,11 @@ import pytest
 import requests
 from omegaconf import OmegaConf
 
-from nemo_gym.config.global_config import GlobalConfigDictParser, GlobalConfigDictParserConfig
+from nemo_gym.config.global_config import (
+    GlobalConfigDictParser,
+    GlobalConfigDictParserConfig,
+    scoped_global_config_dict,
+)
 from nemo_gym.config.harness_version import agent_bundle_pin
 from nemo_gym.server_runtime.supervisor import harness_build
 from nemo_gym.server_runtime.supervisor import harness_version as versions
@@ -280,7 +284,7 @@ def test_cli_version_override_on_inherited_agent(agent, monkeypatch):
 def test_commit_builds_are_pinned_across_restarts_and_verified_on_reuse(tmp_path, monkeypatch, name, upstream):
     builds = []
 
-    def build(name, repo, commit, destination, **kwargs):
+    def build(name, repo, commit, destination, provider):
         builds.append((repo, commit))
         data = f"{repo}@{commit}".encode()
         destination.write_bytes(data)
@@ -295,7 +299,8 @@ def test_commit_builds_are_pinned_across_restarts_and_verified_on_reuse(tmp_path
         config = OmegaConf.create({f"{name}_version": sha.upper()})
         if repo == fork:
             config[f"{name}_repo"] = fork + ".git"
-        versions.resolve_harness_version(f"{name}_agent", config, global_config=settings)
+        with scoped_global_config_dict(settings):
+            versions.resolve_harness_version(f"{name}_agent", config)
         assert config[f"{name}_version"] == config.harness_build.commit == sha
         assert config[f"{name}_repo"] == config.harness_build.repo == repo
         artifact = Path(config.harness_build.path)
@@ -303,8 +308,8 @@ def test_commit_builds_are_pinned_across_restarts_and_verified_on_reuse(tmp_path
         assert config.harness_build.sha256 == hashlib.sha256(artifact.read_bytes()).hexdigest()
     assert builds == [(official, first), (fork, first), (fork, second)]
     artifact.write_bytes(f"{fork}@{second}".encode())
-    with pytest.raises(ValueError, match="digest"):
-        versions.resolve_harness_version(f"{name}_agent", config, global_config=settings)
+    with scoped_global_config_dict(settings), pytest.raises(ValueError, match="digest"):
+        versions.resolve_harness_version(f"{name}_agent", config)
 
 
 @pytest.mark.parametrize(
@@ -324,14 +329,15 @@ def test_invalid_source_never_falls_back_to_a_release(repo, revision):
         versions.resolve_harness_version("opencode_agent", config)
 
 
-def test_failed_build_does_not_publish_a_package(tmp_path, monkeypatch):
+@pytest.mark.parametrize("provider", ["sandbox", "harness_build_sandbox"])
+def test_failed_build_does_not_publish_a_package(tmp_path, monkeypatch, provider):
     settings = OmegaConf.create({"openclaw_version": "a" * 40})
-    config = OmegaConf.create({"cache_dir": str(tmp_path), "sandbox": {"docker": {}}})
+    config = OmegaConf.create({"cache_dir": str(tmp_path), provider: {"docker": {}}})
     builder = MagicMock()
     sandbox = builder.return_value.__enter__.return_value
     sandbox.exec.return_value = Mock(error_type=None, return_code=128, stderr="remote: not our ref")
     monkeypatch.setattr(harness_build, "Sandbox", builder)
-    with pytest.raises(ValueError, match="not our ref"):
-        versions.resolve_harness_version("openclaw_agent", settings, global_config=config)
+    with scoped_global_config_dict(config), pytest.raises(ValueError, match="not our ref"):
+        versions.resolve_harness_version("openclaw_agent", settings)
     assert "harness_build" not in settings
     assert not list(tmp_path.rglob("openclaw.tgz"))
