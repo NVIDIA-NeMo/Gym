@@ -3,10 +3,13 @@
 """Preparation against a small stand-in for the upstream repository (no upstream content is used)."""
 
 import hashlib
+import http.client
 import io
 import json
 import sys
+import urllib.error
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -171,6 +174,60 @@ def test_load_source_downloads_once_into_the_cache(
     assert P.load_source("results/r3.json", cache_dir=cache) == data
     assert requested == [P.SOURCE_URL + "results/r3.json"]
     assert (cache / P.REVISION / "results/r3.json").read_bytes() == data
+
+
+def _http_error(status: int, reason: str) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError(P.SOURCE_URL, status, reason, {}, None)
+
+
+@pytest.fixture
+def host(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """A file host that raises ``errors`` in turn, then serves ``body``. Only sleeping moves its clock."""
+    host = SimpleNamespace(errors=[], body=b"", requests=0, sleeps=[])
+
+    def urlopen(url: str, timeout: float) -> io.BytesIO:
+        host.requests += 1
+        if host.errors:
+            raise host.errors.pop(0)
+        return io.BytesIO(host.body)
+
+    monkeypatch.setattr(P.urllib.request, "urlopen", urlopen)
+    clock = SimpleNamespace(monotonic=lambda: sum(host.sleeps), sleep=host.sleeps.append)
+    monkeypatch.setattr(P, "time", clock, raising=False)
+    return host
+
+
+@pytest.mark.parametrize(
+    "errors",
+    [
+        [_http_error(503, "Backend.max_conn reached"), _http_error(503, "Backend.max_conn reached")],
+        [_http_error(429, "Too Many Requests"), urllib.error.URLError(ConnectionResetError("reset"))],
+        [http.client.IncompleteRead(b"half"), TimeoutError("timed out")],
+    ],
+)
+def test_load_source_waits_for_a_busy_host(
+    stand_in: Path, tmp_path: Path, host: SimpleNamespace, errors: list[Exception]
+) -> None:
+    host.errors, host.body = list(errors), (stand_in / "results/r3.json").read_bytes()
+    assert P.load_source("results/r3.json", cache_dir=tmp_path / "cache") == host.body
+    assert host.requests == 3
+    first, second = host.sleeps
+    assert 1 <= first <= 3 and 2 <= second <= 6
+
+
+def test_load_source_fails_at_once_on_a_missing_file(stand_in: Path, host: SimpleNamespace) -> None:
+    host.errors = [_http_error(404, "Not Found")]
+    with pytest.raises(RuntimeError, match=f"{P.SOURCE_URL}results/r3.json: HTTP Error 404"):
+        P.load_source("results/r3.json")
+    assert host.requests == 1 and host.sleeps == []
+
+
+def test_load_source_gives_up_on_a_host_that_stays_busy(stand_in: Path, tmp_path: Path, host: SimpleNamespace) -> None:
+    host.errors = [_http_error(503, "Backend.max_conn reached") for _ in range(100)]
+    with pytest.raises(RuntimeError, match=f"{P.SOURCE_URL}results/r3.json: HTTP Error 503"):
+        P.load_source("results/r3.json", cache_dir=tmp_path / "cache")
+    assert 200 <= sum(host.sleeps) <= 300
+    assert not (tmp_path / "cache").exists()
 
 
 def test_split_prompt_and_rubric_lines() -> None:
