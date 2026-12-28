@@ -434,6 +434,16 @@ test("a stdio tool call has a deadline", async (t) => {
   await assert.rejects(a.tools[0].execute("a", { text: "x" }), (e) => e.name === "TimeoutError");
 });
 
+test("a stdio server's discovery waits the discovery deadline, not a tool call's", async (t) => {
+  // A server that starts but is not ready to answer initialize, as one still loading would be.
+  const silent = STDIO_SERVER.replace('if (message.method === "initialize") {', 'if (false) {');
+  const server = { ...stdioServer(t, { script: silent }), timeout: 60000, discovery_timeout: 200 };
+  const started = Date.now();
+  await assert.rejects(registerGymTools(agent(), { magic: server }), (e) =>
+    e.message.startsWith("magic: TimeoutError at stdio command "));
+  assert.ok(Date.now() - started < 10000);
+});
+
 test("a started stdio server is stopped when another required server fails setup", async (t) => {
   const pidDir = mkdtempSync(join(tmpdir(), "gym-mcp-pid-"));
   t.after(() => rmSync(pidDir, { recursive: true, force: true }));
