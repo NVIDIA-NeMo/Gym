@@ -14,9 +14,14 @@
 # limitations under the License.
 
 import asyncio
+import contextlib
 import json
 import logging
+import os
 import shutil
+import subprocess
+import uuid
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, Callable
 
@@ -1513,3 +1518,78 @@ def test_service_options_and_pull_policy_become_run_flags(fake_binary: str) -> N
     assert provider.pull_policy_options("always") == {"run_args": ["--pull", "always"]}
     with pytest.raises(ValueError, match="always, missing or never"):
         provider.pull_policy_options("Always")
+
+
+# --------------------------------------------------------------------------- #
+# Disk limit against a real Docker daemon
+# --------------------------------------------------------------------------- #
+_DISK_LIMIT_IMAGE = os.environ.get("GYM_TEST_DOCKER_DISK_LIMIT_IMAGE")
+real_docker_disk_limit = pytest.mark.skipif(
+    shutil.which("docker") is None or not _DISK_LIMIT_IMAGE,
+    reason="needs docker and GYM_TEST_DOCKER_DISK_LIMIT_IMAGE, an image with sh and dd such as busybox",
+)
+
+
+@contextlib.asynccontextmanager
+async def _sandbox_asking_for_one_gib(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> AsyncIterator[tuple[AsyncSandbox, bool]]:
+    """A sandbox on the real daemon that asks for ``disk_gib=1``, with a bind mount at ``/bind`` and a named volume
+    at ``/vol``, and whether the daemon set the limit on its container."""
+    docker = shutil.which("docker")
+    volume = f"nemo-gym-disk-limit-{uuid.uuid4().hex[:12]}"
+    bind = tmp_path / "bind"
+    bind.mkdir()
+    spec = SandboxSpec(
+        image=_DISK_LIMIT_IMAGE,
+        resources={"disk_gib": 1},
+        provider_options={"volumes": [f"{bind}:/bind", f"{volume}:/vol"]},
+    )
+    sandbox = AsyncSandbox(docker_provider.DockerProvider())
+    try:
+        with caplog.at_level(logging.WARNING, logger=docker_provider.LOGGER.name):
+            await sandbox.start(spec)
+        inspect = subprocess.run(
+            [docker, "inspect", "--format", "{{json .HostConfig.StorageOpt}}", sandbox._handle.sandbox_id],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        yield sandbox, (json.loads(inspect.stdout or "null") or {}).get("size") == "1G"
+    finally:
+        await sandbox.stop()
+        subprocess.run([docker, "volume", "rm", "-f", volume], capture_output=True, timeout=60)
+
+
+async def _write_mib(sandbox: AsyncSandbox, mib: int, path: str) -> SandboxExecResult:
+    """Write ``mib`` MiB of random bytes to ``path`` in the sandbox, then remove the file."""
+    result = await sandbox.exec(f"dd if=/dev/urandom of={path} bs=1M count={mib}", timeout_s=900)
+    await sandbox.exec(f"rm -f {path}", timeout_s=120)
+    return result
+
+
+@real_docker_disk_limit
+async def test_real_docker_limits_the_writable_layer_and_not_the_mounts(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    async with _sandbox_asking_for_one_gib(tmp_path, caplog) as (sandbox, limited):
+        if not limited:
+            pytest.skip("this Docker daemon does not enforce a container size limit")
+        assert _disk_limit_warnings(caplog) == []
+        assert (await _write_mib(sandbox, 200, "/within")).return_code == 0
+        assert (await _write_mib(sandbox, 1100, "/past")).return_code != 0  # past the 1 GiB limit
+        assert (await _write_mib(sandbox, 1100, "/bind/past")).return_code == 0  # a bind mount is not covered
+        assert (await _write_mib(sandbox, 1100, "/vol/past")).return_code == 0  # nor is a named volume
+        assert (await _write_mib(sandbox, 200, "/again")).return_code == 0  # the sandbox outlives the failed write
+
+
+@real_docker_disk_limit
+async def test_real_docker_starts_and_reports_a_limit_the_daemon_cannot_enforce(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    async with _sandbox_asking_for_one_gib(tmp_path, caplog) as (sandbox, limited):
+        if limited:
+            pytest.skip("this Docker daemon enforces a container size limit")
+        (warning,) = _disk_limit_warnings(caplog)
+        assert f"resources.disk_gib=1 for image={_DISK_LIMIT_IMAGE!r} is not enforced" in warning
+        assert (await _write_mib(sandbox, 200, "/within")).return_code == 0

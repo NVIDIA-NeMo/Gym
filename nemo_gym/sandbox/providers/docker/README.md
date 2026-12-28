@@ -302,3 +302,14 @@ operation. A few tests exercise the real subprocess plumbing with harmless binar
 (`echo`, `cat`, `sleep`), each guarded with `@pytest.mark.skipif(shutil.which(...) is None)`;
 real end-to-end tests are additionally guarded on a reachable Docker daemon. Async tests need
 no decorator (`asyncio_mode = "auto"`).
+
+Two tests of the [disk limit](#disk-limit) run against a real daemon and are skipped unless
+`GYM_TEST_DOCKER_DISK_LIMIT_IMAGE` names an image with `sh` and `dd`:
+
+```bash
+GYM_TEST_DOCKER_DISK_LIMIT_IMAGE=busybox pytest tests/unit_tests/sandbox/test_docker_provider.py -k real_docker
+```
+
+One runs where the daemon enforces the limit, the other where it does not. On a daemon that enforces it, the
+test writes 1.1 GiB at a time to the container, to a bind mount under the pytest temporary folder and to a named
+volume, and removes each.
