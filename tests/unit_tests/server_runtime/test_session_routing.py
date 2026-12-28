@@ -927,17 +927,15 @@ class TestOwnershipLifetime:
             stored = b.post("/store", json={"value": 1})
             session_id = b.session(stored)[SESSION_ID_KEY]
             cookie = stored.cookies[b.cookie_name]
+            windows = b.app.state.nemo_gym_resources_session_lifetimes._until
             for _ in range(4):
                 clock[0] += 0.15
                 assert a.post("/store", json={"value": 2}, cookie=cookie).json() == {"worker": "b"}
+                # The owner records a request after it replies: let its window start before the clock moves on.
+                _wait_until(lambda: windows.get(session_id) == pytest.approx(clock[0] + 0.3))
             still_owned = _owner(socket_dir, session_id)
-
-            def released() -> bool:
-                # The owner records a request after it replies, so its last window can start after this point.
-                clock[0] += 0.31
-                return _owner(socket_dir, session_id) is None
-
-            _wait_until(released)
+            clock[0] += 0.31
+            _wait_until(lambda: _owner(socket_dir, session_id) is None)
 
         assert still_owned == b.routing_id
 
