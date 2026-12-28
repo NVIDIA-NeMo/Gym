@@ -60,6 +60,9 @@ The recipe connects GEPA to NeMo Gym through an evaluator in [optimize.py](optim
 
 To reuse the pattern, supply an evaluator that places candidates in your task input
 and returns scores and useful feedback. NeMo Gym runs the tasks; GEPA controls the search.
+To use an existing Gym benchmark, load its tasks with `plan_benchmark(...)`, define
+separate train/validation/test sets, and adapt baseline and candidate placement and
+evaluator feedback to that benchmark.
 
 Graded rewards pass through unchanged, including zero for wrong answers. Masked, ungraded, nonfinite,
 and failed outcomes (including model failures) abort with diagnostics; this small
