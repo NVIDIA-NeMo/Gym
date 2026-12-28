@@ -48,6 +48,11 @@ RUNNER_CHECKS = {"check_execution_error", "record_unreadable"}
 NO_CANONICAL_CALL_CHECKS = MODEL_CALL_CHECKS | {"rollout_ended_on_failed_model_call"}
 
 
+@pytest.fixture(autouse=True)
+def known_commit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(health, "installed_gym_commit", lambda: "checker")
+
+
 def _record(
     task: int,
     rollout: int,
@@ -201,7 +206,7 @@ def test_invocation_owned_calls_are_observed_without_turns(tmp_path: Path) -> No
         ("model_call_zero_completion_tokens", [{"model_call_id": "c1"}], _call(tokens_out=0)),
         ("model_call_missing_token_counts", [{"model_call_id": "c1"}], _call(tokens_out=None)),
         ("trajectory_capture_mismatch", [{"model_call_id": "missing"}], _call()),
-        ("model_call_runaway_generation", [{"model_call_id": "c1"}], _call(finish_reason="length", response={})),
+        ("model_call_runaway_generation", [{"model_call_id": "c1"}], _call(finish_reason="repetition", response={})),
     ],
 )
 def test_invocation_owned_call_checks_fire_without_turns(
@@ -310,7 +315,7 @@ def test_all_registered_semantic_checks_fire_on_synthetic_artifacts(tmp_path: Pa
         (_record(6, 0, usage={"input_tokens": 99, "output_tokens": 99}), [_call()]),
         (
             _record(7, 0, usage={"input_tokens": 3, "output_tokens": 2}),
-            [_call(finish_reason="length", response={})],
+            [_call(finish_reason="repetition", response={})],
         ),
         (_record(8, 0, usage={"input_tokens": 3, "output_tokens": 2}), [_call(status_code=500)]),
         (_record(8, 1, usage={"input_tokens": 3, "output_tokens": 2}), [_call(status_code=408)]),
@@ -1205,7 +1210,7 @@ def test_zero_token_call_is_flagged_and_nonempty_length_response_is_exempt(tmp_p
         ),
     ],
 )
-def test_current_capture_length_limit_reasons_trigger_runaway_generation(
+def test_current_capture_length_limit_reasons_are_model_budget_exhaustion(
     tmp_path: Path, response: dict, expected_reason: str
 ) -> None:
     call = build_model_call_record(
@@ -1223,10 +1228,10 @@ def test_current_capture_length_limit_reasons_trigger_runaway_generation(
     )
 
     [digest] = run_health_checks(rollout_path, workers=1).rollouts
-    [finding] = [item for item in digest.findings if item.check == "model_call_runaway_generation"]
-
     assert call["finish_reason"] == expected_reason
-    assert finding.detail == {"finish_reason": expected_reason}
+    assert not digest.findings
+    assert digest.responses == {"selected": ["c1"], "faulted": []}
+    assert digest.model_call_errors == 0
 
 
 _REASONING_ONLY = {
@@ -1261,18 +1266,12 @@ _ACTIONABLE = {
 
 
 @pytest.mark.parametrize(
-    ("response", "flagged"),
-    [
-        *((response, True) for response in _REASONING_ONLY.values()),
-        *((response, False) for response in _ACTIONABLE.values()),
-    ],
+    "response",
+    [*_REASONING_ONLY.values(), *_ACTIONABLE.values()],
     ids=[*_REASONING_ONLY, *_ACTIONABLE],
 )
-def test_a_length_limited_call_with_only_reasoning_is_a_runaway_generation(
-    tmp_path: Path, response: dict, flagged: bool
-) -> None:
-    """Reasoning gives the agent nothing to act on; an answer or a tool call does. A later call's recovery does not
-    erase the clipped one."""
+def test_a_length_limited_call_is_not_a_runaway_generation(tmp_path: Path, response: dict) -> None:
+    """Exhausting the budget is a model outcome even if the model never produced an actionable answer."""
     clipped = _call(
         model_call_id="clipped", response_id="r-clipped", started_at=1.0, finish_reason="length", response=response
     )
@@ -1293,7 +1292,8 @@ def test_a_length_limited_call_with_only_reasoning_is_a_runaway_generation(
     [digest] = run_health_checks(rollout_path, workers=1).rollouts
 
     flagged_calls = [f.locator["call_id"] for f in digest.findings if f.check == "model_call_runaway_generation"]
-    assert flagged_calls == (["clipped"] if flagged else [])
+    assert flagged_calls == []
+    assert digest.responses == {"selected": ["clipped", "recovered"], "faulted": []}
 
 
 @pytest.mark.parametrize("dialect", ["chat", "responses"])
@@ -1479,7 +1479,7 @@ def test_a_messages_turn_with_only_thinking_is_not_hollow(tmp_path: Path, conten
             {"native_finish_reason": "repetition"},
             True,
         ),
-        ("length", {"output": [{"type": "reasoning", "summary": []}]}, {}, True),
+        ("length", {"output": [{"type": "reasoning", "summary": []}]}, {}, False),
         ("stop", {"output_text": "kept"}, {}, False),
     ],
     ids=["explicit-stop", "native-finish", "saved-reasoning-cap", "usable-control"],
@@ -2084,9 +2084,9 @@ def test_a_rollout_ending_on_a_context_overflow_is_not_flagged(tmp_path, overflo
     [INVALID_OUTPUT_BUDGETS["answered_locally"], CONTEXT_OVERFLOWS["answered_locally"]],
     ids=["invalid-budget", "context-overflow"],
 )
-@pytest.mark.parametrize("with_clipped", [True, False], ids=["beside-a-clipped-call", "alone"])
+@pytest.mark.parametrize("with_repetition", [True, False], ids=["beside-a-repetition-stop", "alone"])
 def test_a_length_refusal_without_a_saved_body_leaves_runaway_generation_observed(
-    tmp_path: Path, refusal: dict, with_clipped: bool
+    tmp_path: Path, refusal: dict, with_repetition: bool
 ) -> None:
     """The engine refused before generating anything, so a missing body is no missing evidence, and another call's
     runaway generation is still found."""
@@ -2101,18 +2101,18 @@ def test_a_length_refusal_without_a_saved_body_leaves_runaway_generation_observe
         )
     ]
     refs = [{"model_call_id": "refusal"}]
-    if with_clipped:
+    if with_repetition:
         reasoning = {"type": "reasoning", "summary": [{"type": "summary_text", "text": "partial"}]}
         calls.append(
             _call(
-                model_call_id="clipped",
-                response_id="r-clipped",
+                model_call_id="repetition",
+                response_id="r-repetition",
                 started_at=2.0,
-                finish_reason="length",
+                finish_reason="repetition",
                 response={"output": [reasoning]},
             )
         )
-        refs.append({"model_call_id": "clipped"})
+        refs.append({"model_call_id": "repetition"})
     record = _record(0, 0, refs=refs, usage={"input_tokens": 6, "output_tokens": 4})
     rollout_path = _write_fixture(tmp_path, [(record, calls)])
 
@@ -2120,7 +2120,7 @@ def test_a_length_refusal_without_a_saved_body_leaves_runaway_generation_observe
 
     assert "model_call_runaway_generation" not in digest.unobserved
     flagged = [f.locator["call_id"] for f in digest.findings if f.check == "model_call_runaway_generation"]
-    assert flagged == (["clipped"] if with_clipped else [])
+    assert flagged == (["repetition"] if with_repetition else [])
 
 
 @pytest.mark.parametrize("invalid", INVALID_OUTPUT_BUDGETS.values(), ids=INVALID_OUTPUT_BUDGETS.keys())
@@ -2236,6 +2236,48 @@ _CANCELLED = {"tokens_in": None, "tokens_out": None, **FAILED_ATTEMPTS["cancelle
 def _ended(record: dict, ending: dict) -> dict:
     record["response"].update(ending)
     return record
+
+
+@pytest.mark.parametrize("kind", ["agent_timeout", "agent_limit", "model_output_limit", "model_context_limit"])
+def test_a_limit_ended_rollout_without_a_usage_total_is_not_left_unobserved(tmp_path, kind):
+    """A limit can end a run inside a step whose usage was never stored, so the agent states no usage total: the token
+    count check has nothing to compare, and the rollout is healthy on its other checks."""
+    record = _ended(_record(0, 0), {"status": "incomplete", "metadata": _agent_outcome(kind)})
+
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, [_call()])]), workers=1).rollouts
+
+    assert "rollout_token_count_mismatch" not in digest.unobserved
+    assert digest.verdict == "healthy"
+
+
+@pytest.mark.parametrize(
+    "ending",
+    [
+        {"status": "completed"},
+        {"status": "incomplete"},
+        {"status": "failed", "metadata": _agent_outcome("model_request_error", status_code=500)},
+        {"status": "incomplete", "metadata": {"ng_agent_outcome": "{not json"}},
+    ],
+    ids=["completed", "incomplete_without_an_outcome", "failed_on_a_model_error", "unreadable_outcome"],
+)
+def test_a_missing_usage_total_stays_unobserved_when_no_limit_ended_the_rollout(tmp_path, ending):
+    record = _ended(_record(0, 0), ending)
+
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, [_call()])]), workers=1).rollouts
+
+    assert "rollout_token_count_mismatch" in digest.unobserved
+    assert digest.verdict == "unobserved"
+
+
+def test_a_limit_ended_rollout_that_states_a_usage_total_is_still_compared(tmp_path):
+    record = _ended(
+        _record(0, 0, usage={"input_tokens": 30, "output_tokens": 2}),
+        {"status": "incomplete", "metadata": _agent_outcome("agent_timeout")},
+    )
+
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, [_call()])]), workers=1).rollouts
+
+    assert "rollout_token_count_mismatch" in {finding.check for finding in digest.findings}
 
 
 @pytest.mark.parametrize("ending", AGENT_LIMIT_ENDINGS.values(), ids=AGENT_LIMIT_ENDINGS.keys())
@@ -3457,7 +3499,6 @@ def test_uncertain_or_real_generations_keep_quality_checks(tmp_path, mutation):
     assert {
         "model_call_missing_token_counts",
         "model_call_zero_completion_tokens",
-        "model_call_runaway_generation",
     } <= {f.check for f in digest.findings}
 
 
@@ -3799,6 +3840,7 @@ def test_a_disabled_check_is_recorded_as_disabled_not_as_a_healthy_run(tmp_path:
     health._health_check_collected_rollouts(rollout_path, config, disabled=True)
 
     run = json.loads((tmp_path / "quality_summary.json").read_text())["run"]
+    assert "health_check" not in run.get("provenance", {})
     assert run["artifacts"]["state"] == "disabled"
     assert run["artifacts"]["state_reason"] == "disable_health_check is set"
     assert run["artifacts"]["healthy"] is None
@@ -3975,7 +4017,9 @@ def test_a_provisional_summary_without_a_reason_leaves_healthy_unknown(tmp_path:
 
     summary_path = health.write_provisional_summary(rollout_path, {(0, 0), (1, 0)})
 
-    artifacts = json.loads(summary_path.read_text())["run"]["artifacts"]
+    run = json.loads(summary_path.read_text())["run"]
+    assert "health_check" not in run.get("provenance", {})
+    artifacts = run["artifacts"]
     assert (artifacts["partial"], artifacts["expected"], artifacts["missing"], artifacts["healthy"]) == (
         True,
         2,
@@ -4551,6 +4595,31 @@ def test_an_unverified_selected_call_leaves_the_response_population_unknown(tmp_
     assert json.loads(result.summary_path.read_text())["run"]["stats"]["responses"]["unknown"] == 1
 
 
+def test_recheck_records_the_checker_and_preserves_collection_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rollout_path = _write_fixture(tmp_path, [(_record(0, 0), [_call()])])
+    collection = tmp_path / "rollouts_provenance.json"
+    collection.write_text('{"gym_commit": "collector"}')
+    monkeypatch.setattr(health, "HEALTH_CHECK_VERSION", "1.9")
+    result = run_health_checks(rollout_path, workers=1)
+    first = json.loads(result.summary_path.read_bytes())["run"]["provenance"]["health_check"]
+    assert first == {"version": "1.9", "gym_commit": "checker"}
+    verdicts = result.verdicts_path.read_bytes()
+
+    def unreadable_commit() -> str:
+        raise OSError("Git unavailable")
+
+    monkeypatch.setattr(health, "HEALTH_CHECK_VERSION", "1.10")
+    monkeypatch.setattr(health, "installed_gym_commit", unreadable_commit)
+    health.health_check_run_dir(tmp_path, workers=1)
+
+    rechecked = json.loads(result.summary_path.read_bytes())["run"]["provenance"]["health_check"]
+    assert rechecked == {"version": "1.10", "gym_commit": None}
+    assert json.loads(collection.read_bytes()) == {"gym_commit": "collector"}
+    assert result.verdicts_path.read_bytes() == verdicts
+
+
 def _assert_report_input_digests(summary: dict, rollout_path: Path) -> None:
     import hashlib
 
@@ -4559,6 +4628,10 @@ def _assert_report_input_digests(summary: dict, rollout_path: Path) -> None:
         "failures_jsonl_fpath": rollout_path.with_name("rollouts_failures.jsonl"),
         "materialized_inputs_jsonl_fpath": rollout_path.with_name("rollouts_materialized_inputs.jsonl"),
         "resolved_config_yaml_fpath": rollout_path.with_name("rollouts_resolved_config.yaml"),
+    }
+    assert summary["run"]["provenance"].pop("health_check") == {
+        "version": health.HEALTH_CHECK_VERSION,
+        "gym_commit": "checker",
     }
     assert summary["run"]["provenance"].pop("rollout_artifact_digests") == [
         {key: hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None for key, path in files.items()}
@@ -4845,10 +4918,10 @@ def result_text(root: Path) -> str:
 @pytest.mark.parametrize(
     ("updates", "expected"),
     [
-        # A stream that stopped on its output budget is selected and faulted as truncated.
+        # A stream that stopped on its output budget remains selected without a health fault.
         (
             {"response_status": "incomplete", "error_category": "incomplete", "finish_reason": "max_output_tokens"},
-            {"selected": ["c1"], "faulted": ["c1"]},
+            {"selected": ["c1"], "faulted": []},
         ),
         ({"response_status": "incomplete", "error_category": "incomplete", "finish_reason": "length"}, None),
         # Failed, cancelled and transport-failed calls stay trial matters, not selected responses.
@@ -4858,13 +4931,13 @@ def result_text(root: Path) -> str:
         ({"response_status": "incomplete", "error_category": "incomplete", "finish_reason": "stop"}, []),
     ],
 )
-def test_an_output_budget_incomplete_stream_is_a_selected_truncated_response(
+def test_an_output_budget_incomplete_stream_is_a_selected_healthy_response(
     tmp_path: Path, updates: dict, expected
 ) -> None:
     rows = [(_record(0, 0, refs=[{"model_call_id": "c1"}]), [_call(**updates)])]
     result = run_health_checks(_write_fixture(tmp_path, rows), output_dir=tmp_path / "report", workers=1)
     if expected is None:
-        expected = {"selected": ["c1"], "faulted": ["c1"]}
+        expected = {"selected": ["c1"], "faulted": []}
     elif expected == []:
         expected = {"selected": [], "faulted": []}
     assert [d.responses for d in result.rollouts] == [expected]
@@ -4876,7 +4949,7 @@ def test_an_output_budget_incomplete_stream_is_a_selected_truncated_response(
         ({"role": "assistant", "content": None, "refusal": "I can't help with that."}, "stop", []),
         ({"role": "assistant", "content": None, "refusal": "   "}, "stop", ["c1"]),
         ({"role": "assistant", "content": None, "refusal": ""}, "stop", ["c1"]),
-        ({"role": "assistant", "content": None, "refusal": "I can't help with that."}, "length", ["c1"]),
+        ({"role": "assistant", "content": None, "refusal": "I can't help with that."}, "length", []),
     ],
 )
 def test_a_chat_refusal_is_usable_output(tmp_path: Path, message: dict, finish_reason: str, faulted: list) -> None:
@@ -4888,7 +4961,7 @@ def test_a_chat_refusal_is_usable_output(tmp_path: Path, message: dict, finish_r
 
 @pytest.mark.parametrize(
     ("stream_status", "expected_selected", "expected_faulted"),
-    [("incomplete", 1, 1), ("completed", 1, 0), ("failed", 0, 0)],
+    [("incomplete", 1, 0), ("completed", 1, 0), ("failed", 0, 0)],
 )
 def test_raw_responses_stream_capture_preserves_response_population(
     tmp_path, stream_status, expected_selected, expected_faulted
@@ -5047,12 +5120,12 @@ def test_chat_tool_identity_is_required_in_persisted_response_population(tmp_pat
     ],
 )
 @pytest.mark.parametrize("finish_reason", ["stop", "length"])
-def test_chat_actionable_output_and_length_fault_remain_distinct(tmp_path, message, finish_reason):
+def test_chat_actionable_output_is_healthy_at_its_generation_budget(tmp_path, message, finish_reason):
     response = {"choices": [{"finish_reason": finish_reason, "message": message}]}
     path = _write_fixture(tmp_path, [(_record(0, 0), [_call(response=response, finish_reason=finish_reason)])])
     before = path.read_bytes()
     result = run_health_checks(path, output_dir=tmp_path / "report", workers=1)
-    assert result.rollouts[0].responses == {"selected": ["c1"], "faulted": ["c1"] if finish_reason == "length" else []}
+    assert result.rollouts[0].responses == {"selected": ["c1"], "faulted": []}
     assert path.read_bytes() == before
 
 

@@ -75,8 +75,12 @@ def inspect_compaction(
 
     check(
         "event",
-        lambda: len(events) == len(helper_ids) == int(expected)
-        and all(e.get("outcome") == "completed" and e.get("trigger") == "automatic" for e in events),
+        lambda: (
+            len(events) == int(expected)
+            and bool(helper_ids) == expected
+            and len(set(helper_ids)) == len(helper_ids)
+            and all(e.get("outcome") == "completed" and e.get("trigger") == "automatic" for e in events)
+        ),
         "$.ng_agent_observations.records",
         "expected one completed automatic compaction, or none in the control",
         depends_on=("compaction.schema",),
@@ -109,9 +113,9 @@ def inspect_compaction(
     )
 
     def summary_reused() -> bool:
-        if summary not in (events[0].get("summary") or "") or helper_ids[0] not in expected_ids:
+        if summary not in (events[0].get("summary") or "") or not all(i in expected_ids for i in helper_ids):
             return False
-        following = expected_ids[expected_ids.index(helper_ids[0]) + 1 :]
+        following = expected_ids[max(expected_ids.index(i) for i in helper_ids) + 1 :]
         if not following:
             return False
         resumed = [

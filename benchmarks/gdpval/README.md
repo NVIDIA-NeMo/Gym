@@ -80,7 +80,8 @@ The task sandbox runs on OpenSandbox:
   do not share one by accident
 
 The agent runs inside the sandbox and calls the model and resources servers from there, so pass
-`++use_absolute_ip=true` when the servers' default addresses are not reachable from the sandbox.
+`++use_absolute_ip=true` when the servers' default addresses are not reachable from the sandbox. With a model sidecar
+(see `resources_servers/gdpval/README.md`) it calls only the resources server.
 
 By default deliverables are graded by a **panel** of judges (GPT-5.5, Gemini 3.1
 Pro Preview, Claude Opus 4.8), one sampled per call. See
@@ -415,8 +416,15 @@ The benchmark config sets these Stirrup agent keys on
 | `prompt_estimator_truncate_history_thinking` | unset | unset | Prompt estimator only; never sent to the model. Set it to `true` for checkpoints whose chat template drops reasoning from assistant turns before the last user turn, so the estimate matches. |
 | `min_compaction_summary_words` | `50` | `1` | Minimum words in a context-compaction summary, which rejects near-empty summaries that would erase progress on long sessions. After 3 rejected attempts the agent raises an error instead of replacing its history. |
 | `truncation_recovery` | `true` | `false` | After a call spends its whole completion budget without a usable tool call, run the next call with thinking disabled and a one-time instruction to act now. The budget is unchanged and the instruction is not recorded in the trajectory. Disabling thinking needs a model server that forwards request `chat_template_kwargs` (`forward_request_chat_template_kwargs: true` on `vllm_model`); otherwise only the instruction is sent. |
+| `sandbox_runner_timeout_seconds` | `12600` | `12600` | GDPVal's time limit per task: how long the run may take after Stirrup's install. Every preset uses the same limit (see [Run another harness](#run-another-harness)). |
 
 ## Run another harness
+
+Every preset gives a task the same time limit, 12,600 s for the harness run, so that scores under `gdpval` differ
+only by the harness: Stirrup's `sandbox_runner_timeout_seconds`, and the `timeout` of Codex, NOOA (`nooa.yaml`,
+and `atom.yaml`, which loads it), OpenClaw, OpenCode, OpenHands and Pi. The environment server's
+`default_episode_timeout_seconds` (18,000 s) bounds the whole episode, so the remaining 5,400 s cover starting the
+sandbox, the harness install before the run and the judging after it.
 
 `benchmarks/gdpval/pi.yaml` runs [Pi](../../responses_api_agents/pi_agent/README.md) in place of Stirrup, with the
 same resources server, judges and multi-stage driver as `config.yaml`:
@@ -580,11 +588,11 @@ Replace `opencode` with `openclaw` for OpenClaw.
 `benchmarks/gdpval/nooa.yaml` runs [NOOA](../../responses_api_agents/nooa_agent/README.md) in the task sandbox the
 resources server lends it. Follow the [NOOA GDPval tutorial](../../fern/versions/latest/pages/evaluation-tutorials/nooa-gdpval.mdx)
 to configure the policy model, prepare the data, and run the benchmark.
-NOOA calls the task tools as methods in its Python cell, such as `await self.finish(reason=..., paths=[...])`, through
+NOOA calls the task tools as methods in its Python cell, such as `await self.task_tools.finish(reason=..., paths=[...])`, through
 the resources server's HTTP routes.
 
 - NOOA's own task instruction ends a run with `return_result(TaskResult(...))`, which submits no files. The rows
-  therefore use `prompts/nooa.yaml`: `prompts/harness-neutral.yaml` plus one sentence that names `self.finish` and says
+  therefore use `prompts/nooa.yaml`: `prompts/harness-neutral.yaml` plus one sentence that names `self.task_tools.finish` and says
   to call it before `return_result`. A run that ends with `return_result` alone is judged as an empty submission.
 - As for the other harnesses, the prompt and the harness differ from the certified Stirrup setup, so these are not
   AA v2 scores.

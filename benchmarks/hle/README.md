@@ -34,10 +34,10 @@ Downloads `cais/hle`, filters to text-only questions, and writes
 ### Vision (multimodal) subset
 
 HLE's image questions are exposed as a variant config in this directory,
-`config_vision.yaml`, i.e. the benchmark `hle/config_vision`:
+`config_vision.yaml`, i.e. the benchmark `hle/vision`:
 
 ```bash
-gym eval prepare --benchmark hle/config_vision
+gym eval prepare --benchmark hle/vision
 ```
 
 This downloads the full `cais/hle` split (2500 questions: the same 2158 text
@@ -61,7 +61,7 @@ python benchmarks/hle/prepare.py --include-vision
 Evaluating the vision variant requires a vision-capable policy model:
 
 ```bash
-gym env start --model-type vllm_model --benchmark hle/config_vision
+gym env start --model-type vllm_model --benchmark hle/vision
 ```
 
 ## Running servers
@@ -75,7 +75,7 @@ gym env start \
 Requires `policy_base_url` / `policy_api_key` / `policy_model_name` in
 `env.yaml` (or passed as CLI overrides).
 
-For the vision variant use `--benchmark hle/config_vision` (agent
+For the vision variant use `--benchmark hle/vision` (agent
 `hle_vision_equivalence_llm_judge_simple_agent`) with a vision-capable policy
 model.
 
@@ -118,6 +118,16 @@ Use `--benchmark hle/opencode` or `hle/pi` for Python tools without search, or
 These text-only presets preserve standard preparation and grading, with the
 Explanation/Answer/Confidence instructions in a single user message and one repeat.
 Keep collection repeats at one.
+
+Results under one taskset are compared as one measurement. HLE gives the model no tools, so the sandboxed presets
+have tasksets of their own: `hle/opencode` and `hle/pi`, where the model can run code in the harness's sandbox, run
+the catalog entry `hle/code_execution` ([`code_execution/manifest.yaml`](code_execution/manifest.yaml), whose config
+is `opencode.yaml`), and `hle/opencode_search` and `hle/pi_search`, which add Tavily search, run `hle/tavily_search`
+([`tavily_search/manifest.yaml`](tavily_search/manifest.yaml), whose config is `opencode_search.yaml`). OpenCode and
+Pi share each of these tasksets although their built-in tools differ, and the 14,400 s budget, which HLE does not
+set, goes with the harness. `gym list benchmarks` lists `opencode.yaml` as `hle/code_execution` and
+`opencode_search.yaml` as `hle/tavily_search`; `--benchmark hle/opencode` and `hle/opencode_search` still select
+them. Each deprecated `*_legacy_agent` preset takes the taskset of the session preset it copies.
 
 `hle/opencode` and `hle/opencode_search` run `opencode_agent` through this benchmark's `single_agent_turn_legacy`
 Environment Server. Each session creates its own sandbox from `OPENCODE_SANDBOX_IMAGE`, the offline science image

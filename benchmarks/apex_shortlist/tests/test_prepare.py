@@ -39,3 +39,23 @@ def test_prepared_rows_declare_task_id_in_the_math_with_judge_schema(monkeypatch
 
     assert report.clean
     assert "task_id" not in dict(report.unknown_keys)
+
+
+def test_the_code_execution_headline_averages_every_attempt() -> None:
+    # The code-execution entry runs each question 16 times, so its headline metric must average all 16 attempts, not
+    # read only the first: here the first attempt fails and the other 15 pass.
+    from pathlib import Path
+
+    from nemo_gym.environment import load_manifest
+    from nemo_gym.metrics import compute_pass_majority_metrics
+
+    manifest = load_manifest(Path(__file__).resolve().parents[1] / "code_execution" / "manifest.yaml")
+    (dataset,) = manifest.datasets
+    rewards = [0.0] + [1.0] * (dataset.num_repeats - 1)
+    metrics, *_ = compute_pass_majority_metrics(
+        [[{"reward": reward} for reward in rewards]], score_fn=lambda r: {"symbolic_accuracy": r["reward"]}
+    )
+
+    assert dataset.num_repeats == 16
+    assert metrics[manifest.primary_metric] == 100 * 15 / 16
+    assert metrics["pass@1[avg-of-1]/symbolic_accuracy"] == 0

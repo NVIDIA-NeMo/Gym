@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # 03 - Run a sweep against any OpenAI-compatible endpoint. No Slurm, no sbatch, no GPUs.
 #
 # Takes a URL instead of allocating the policy: any reachable vLLM, gateway, or hosted API.

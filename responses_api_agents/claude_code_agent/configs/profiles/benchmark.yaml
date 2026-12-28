@@ -28,9 +28,10 @@ claude_code_agent:
         name: policy_model
       model: ${policy_model_name}
       anthropic_api_key: ""
-      # Sandbox sessions require an exact CLI version. This one waits about 5 seconds for MCP servers, so a
-      # required MCP grant that connects more slowly fails the activation; 2.1.292 waits up to MCP_TIMEOUT.
-      claude_code_version: "2.1.108"
+      # Sandbox sessions require an exact CLI version. How long the CLI waits for MCP servers depends on the
+      # version (2.1.292 up to MCP_TIMEOUT, 2.1.108 about 5 seconds); a required MCP grant that connects more
+      # slowly fails the activation.
+      claude_code_version: "2.1.312"
       sandbox_provider: sandbox
       # Grade what the model knows: the sandbox reaches only the model server, as with the deprecated agents.
       # This refuses a required MCP grant: set model_and_tools to open each grant's host too. The CLI is

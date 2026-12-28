@@ -35,11 +35,13 @@ from nemo_gym.client import ServerClient
 from nemo_gym.core import (
     EpisodeId,
     FailureHeader,
+    ModelCallSampling,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseOutputMessage,
     NgFailureEvent,
     RequestFailureLog,
     TaskId,
+    encode_model_sampling,
     rebuild_failure,
 )
 from nemo_gym.data.tasks.harbor import load_task, materialize_task
@@ -437,7 +439,7 @@ def test_direct_run_without_resources_rejected_before_execution(setup):
     agent.server_client.post.assert_not_called()
 
 
-@pytest.mark.parametrize("option", ["no-sandbox", "required-tool", "no-model", "unpinned"])
+@pytest.mark.parametrize("option", ["no-sandbox", "required-tool", "no-model", "unpinned", "openclaw_config"])
 def test_unsupported_seed_rejected_before_connection(setup, option):
     agent, sandbox = setup
     body = seed().model_dump(mode="json")
@@ -447,6 +449,9 @@ def test_unsupported_seed_rejected_before_connection(setup, option):
         agent.config.model_server = None
     elif option == "unpinned":
         agent.config.openclaw_version = "latest"
+    elif option == "openclaw_config":
+        agent.config.openclaw_version = "2026.11.5"
+        agent.config.openclaw_config = {"agents": {"defaults": {"compaction": {"enabled": False}}}}
     else:
         body["tool_accesses"] = [
             {"kind": "direct_http", "name": "tools", "base_url": "http://resources", "required": True}
@@ -454,6 +459,35 @@ def test_unsupported_seed_rejected_before_connection(setup, option):
     with TestClient(agent.setup_webserver()) as client:
         assert client.post("/v1/agent_sessions", json=body).status_code == 422
     sandbox.exec.assert_not_awaited()
+
+
+def test_unsupported_compaction_rejected_before_connection(setup: tuple[OpenClawAgent, Sandbox]) -> None:
+    agent, sandbox = setup
+    agent.config.openclaw_version = "2026.7.1"
+    agent.config.compaction_enabled = False
+    with (
+        patch("responses_api_agents.openclaw_agent.app.AsyncSandbox.connect", new_callable=AsyncMock) as connect,
+        TestClient(agent.setup_webserver()) as client,
+    ):
+        response = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+    assert response.status_code == 422
+    assert "2026.8.1" in response.json()["detail"]
+    connect.assert_not_awaited()
+    sandbox.exec.assert_not_awaited()
+
+
+def test_sandbox_compaction_settings_reach_openclaw(setup: tuple[OpenClawAgent, Sandbox]) -> None:
+    agent, sandbox = setup
+    agent.config.openclaw_version = "2026.8.1"
+    agent.config.compaction_mode = "safeguard"
+    agent.config.compaction_enabled = False
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        created.raise_for_status()
+        client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"}).raise_for_status()
+        client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"])).raise_for_status()
+    config = json.loads(sandbox.files[f"{sandbox.directory}/home/.openclaw/openclaw.json"])
+    assert config["agents"]["defaults"]["compaction"] == {"mode": "safeguard", "enabled": False}
 
 
 def test_several_workers_seed_sessions(setup):
@@ -464,6 +498,45 @@ def test_several_workers_seed_sessions(setup):
         created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
         assert created.status_code == 200, created.text
         assert created.json()["agent_session_id"] in agent._session_records
+
+
+@pytest.mark.parametrize("version", ["2026.6.11", "2026.9.4"])
+def test_unsupported_max_does_not_consume_the_sandbox_activation(setup, version):
+    agent, sandbox = setup
+    agent.config.openclaw_version = version
+    sampling = encode_model_sampling(ModelCallSampling(reasoning_effort="max"))
+    with TestClient(agent.setup_webserver()) as client:
+        assert client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).status_code == 200
+        result = client.post(
+            f"/ng-rollout/openclaw-smoke-a2/ng-sampling/{sampling}/v1/responses", json={"input": "task"}
+        )
+        assert result.status_code == 422
+        assert "2026.9.5" in result.json()["detail"]
+        assert next(iter(agent._session_records.values())).state.task is None
+
+
+@pytest.mark.parametrize("effort", ["low", "none", "medium", "max"])
+def test_row_effort_sets_solver_thinking(setup, effort):
+    agent, sandbox = setup
+    if effort == "max":
+        agent.config.openclaw_version = "2026.9.5"
+    agent.config.thinking = "high"
+    sampling = encode_model_sampling(ModelCallSampling(reasoning_effort=effort))
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        assert created.status_code == 200, created.text
+        result = client.post(
+            f"/ng-rollout/openclaw-smoke-a2/ng-sampling/{sampling}/v1/responses", json={"input": "task"}
+        )
+        assert result.status_code == 200, result.text
+    command = staged(sandbox)["command"]
+    assert command[command.index("--thinking") + 1] == ("off" if effort == "none" else effort)
+    config = json.loads(sandbox.files[f"{sandbox.directory}/home/.openclaw/openclaw.json"])
+    model = config["models"]["providers"]["nemo"]["models"][0]
+    assert model.get("thinkingLevelMap") == ({"max": "max"} if effort == "max" else None)
+    if effort == "max":
+        assert model["compat"]["supportsReasoningEffort"] is True
+    assert agent.config.thinking == "high"
 
 
 @pytest.mark.parametrize(("context_window", "max_output_tokens"), [(None, 32768), (32768, 32768)])
@@ -3651,6 +3724,7 @@ def test_memory_search_setting_and_tool_search_follow_the_pinned_release(setup, 
         response.raise_for_status()
         client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"])).raise_for_status()
     config = json.loads(sandbox.files[f"{sandbox.directory}/home/.openclaw/openclaw.json"])
+    assert "compaction" not in config["agents"]["defaults"]
     if relocated:
         assert config["memory"] == {"search": {"enabled": False}}
         assert "memorySearch" not in config["agents"]["defaults"]

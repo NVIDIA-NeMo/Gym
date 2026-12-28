@@ -463,6 +463,8 @@ class CVDPAgent(SimpleResponsesAPIAgent):
                     url_path=f"/{output_function_call.name}",
                     json=json.loads(output_function_call.arguments),
                     cookies=resources_server_cookies,
+                    # The model named this path: without the run's token it reaches no route that requires it.
+                    send_run_token=False,
                 )
                 # We don't raise for status here since it's a valid return for the API to error e.g. if the model outputs an invalid call or something.
                 resources_server_cookies = api_response.cookies

@@ -39,9 +39,10 @@ score, which is their sum, and the result names them as ``reward_components`` (k
 failed agent response whose harness classified the cause (``ng_agent_outcome``) goes through
 ``agent_outcome_policy`` before verification, as on ``single_agent_turn``: by default a
 transport or unknown cause is retried ungraded instead of scoring 0, and a request the endpoint refused for
-invalid run settings fails as ``model_request_rejected``. A task that cannot be set up is a handled episode
-failure: terminal when the task itself is at fault (unknown task, changed folder, unsupported
-settings), retryable when the sandbox provider failed.
+invalid run settings fails as ``model_request_rejected``. A single-turn episode whose sandbox the provider confirms
+killed at its memory limit during the agent's turn scores 0 without a verifier (``candidate_oom_outcome``). A task
+that cannot be set up is a handled episode failure: terminal when the task itself is at fault (unknown task, changed
+folder, unsupported settings), retryable when the sandbox provider failed.
 """
 
 import asyncio
@@ -96,6 +97,7 @@ from nemo_gym.agents import (
     AgentSeedSessionRequest,
     AgentSeedSessionResponse,
     AgentSessionCapabilitiesResponse,
+    ModelSidecarConfig,
     OutcomeAction,
     agent_outcome_credentials_rejected,
     agent_outcome_policy,
@@ -114,9 +116,12 @@ from nemo_gym.config import (
 from nemo_gym.core import (
     EPISODE_FAILED,
     MODEL_REQUEST_REJECTED,
+    PROVIDER_OOM_KILLED,
     BaseEpisodeRequest,
     BaseEpisodeResponse,
     FailureBoundary,
+    FailureClass,
+    FailureReport,
     ModelCallSampling,
     NeMoGymResponse,
     NgFailureEvent,
@@ -169,8 +174,10 @@ from nemo_gym.server_runtime import (
     is_handled_episode_failure,
 )
 from nemo_gym.trajectory import (
+    NG_AGENT_SANDBOX_OBSERVATION_KEY,
     AgentObservationBundle,
     AtifExportError,
+    SandboxObservation,
     TrajectoryRecord,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
@@ -352,6 +359,7 @@ class HarborEnvironmentServerConfig(BaseEnvironmentServerConfig):
     tasksets: dict[str, HarborTasksetConfig] = Field(default_factory=dict)
     # Name of the top-level sandbox provider block in the merged config.
     sandbox_provider: str = "sandbox"
+    model_sidecar: ModelSidecarConfig | None = None
     sandbox_ready_timeout_s: float = Field(default=900, gt=0)
     # The sandbox outlives the episode's full budget (setup, queued agent work, verification) and the
     # final cleanup, so both must be finite here.
@@ -386,6 +394,7 @@ class HarborEnvironmentServerConfig(BaseEnvironmentServerConfig):
     # against it; the sandbox lifetime covers both. Off ignores task timeouts.
     enforce_task_timeouts: bool = True
     # Seconds a harness may spend setting itself up in the sandbox before the task's `[agent].timeout_sec` starts.
+    # With `model_sidecar` set, the episode budget adds its `start_timeout_s`: the harness starts the sidecar then.
     harness_setup_allowance_s: float = Field(default=300, ge=0)
     # Seconds a step's `workdir/setup.sh` may run before the step fails (Harbor bounds it by nothing but the trial's
     # own timeout). Unset: the step's agent budget, `[steps.agent].timeout_sec` else `[agent].timeout_sec`, the
@@ -749,9 +758,9 @@ class HarborEnvironmentServer(
     def _post_seed_budget_s(self, task: HarborTask) -> float:
         """What an episode may take once its sandbox is ready: the per-task deadline.
 
-        The harness's setup, `[agent].timeout_sec`, the `[[verifier.collect]]` hooks (run one after the
-        other in both verifier modes, each within its own `timeout_sec` plus the exec grace), then
-        `[verifier].timeout_sec` with its grace, plus a second sandbox start (and overlay) for a separate
+        The harness's setup (:meth:`_harness_setup_budget_s`), `[agent].timeout_sec`, the `[[verifier.collect]]`
+        hooks (run one after the other in both verifier modes, each within its own `timeout_sec` plus the exec
+        grace), then `[verifier].timeout_sec` with its grace, plus a second sandbox start (and overlay) for a separate
         verifier. A multi-step task sums that per step, plus the bound of each step's `setup.sh` when it ships
         one (:meth:`_step_setup_budget_s`) and the worst case of its `[steps.healthcheck]` when it declares one
         (:meth:`_step_healthcheck_budget_s`). The seed is not counted: its own bounds are the sandbox ready timeout
@@ -764,7 +773,7 @@ class HarborEnvironmentServer(
             # has them, the task's hooks and the step's own, and the step's verifier, plus a verifier sandbox start
             # (and overlay) for every turn that verifies separately.
             budget = sum(
-                self.config.harness_setup_allowance_s
+                self._harness_setup_budget_s()
                 + self._step_setup_budget_s(task, turn)
                 + self._step_healthcheck_budget_s(turn)
                 + task.config.step_agent_timeout_sec(turn.config)
@@ -781,7 +790,7 @@ class HarborEnvironmentServer(
                         budget += task.config.environment.build_timeout_sec
             return budget
         budget = (
-            self.config.harness_setup_allowance_s
+            self._harness_setup_budget_s()
             + task.config.agent.timeout_sec
             + hooks
             + task.config.verifier.timeout_sec
@@ -793,6 +802,11 @@ class HarborEnvironmentServer(
             if _verifier_gets_overlay(task, separate):
                 budget += task.config.environment.build_timeout_sec
         return budget
+
+    def _harness_setup_budget_s(self) -> float:
+        """The harness's setup allowance, plus the model sidecar's start window when the agent's sandbox has one."""
+        sidecar = self.config.model_sidecar
+        return self.config.harness_setup_allowance_s + (sidecar.start_timeout_s if sidecar else 0.0)
 
     def _seed_bound_s(self, task: HarborTask) -> float:
         """The most the seed may take before the task's own deadline opens: every sandbox start it may make
@@ -947,7 +961,9 @@ class HarborEnvironmentServer(
                 )
                 progress.stage = "verification"
                 try:
-                    outcome = await self._verified_outcome(session, request, agent_response)
+                    outcome = candidate_oom_outcome(agent_response) or await self._verified_outcome(
+                        session, request, agent_response
+                    )
                 except HTTPException as error:
                     raise self._failure(
                         stage="verification",
@@ -2172,6 +2188,50 @@ def _reported_cause(response: NeMoGymResponse) -> AgentOutcome | None:
     reported none, an ``unknown`` one, or malformed metadata."""
     outcome = reported_agent_outcome(response)
     return outcome if outcome is not None and failure_kinds.is_registered(outcome.failure_kind) else None
+
+
+def candidate_oom_outcome(response: NeMoGymResponse) -> dict[str, Any] | None:
+    """The reward fields of an agent turn whose own commands ran the task's sandbox out of memory, else ``None``.
+
+    The harness reports such a turn (``report_agent_sandbox_oom`` on the agent) as a ``failed`` response of the failure
+    kind ``provider_oom_killed``. It counts only when the response confirms the kill as the candidate's: its sandbox
+    observation is the agent's, at the agent stage, with the outcome ``oom``, and its ``failure_report`` holds that
+    observation's failure as the sandbox provider's ``provider_oom_killed``, observed and not selected, with nothing
+    omitted. The sandbox is gone, so ``test.sh`` cannot run in it; the turn is the model's result under the task's
+    memory limit: 0, unmasked, with the ``count_as_zero`` decision attributed to the model, so it is neither retried
+    nor left ungraded. An OOM kill at the seed, of a separate verifier's sandbox or during the harness's setup, and a
+    report that does not confirm it, keep their existing handling.
+    """
+    outcome = reported_agent_outcome(response)
+    if response.status != "failed" or outcome is None or outcome.failure_kind != PROVIDER_OOM_KILLED:
+        return None
+    try:
+        observation = SandboxObservation.model_validate_json(
+            (response.metadata or {}).get(NG_AGENT_SANDBOX_OBSERVATION_KEY, "")
+        )
+        report = FailureReport.model_validate((response.model_extra or {}).get("failure_report"))
+    except ValidationError:
+        return None
+    event = report.events.get(observation.failure_id) if observation.failure_id is not None else None
+    if not (
+        observation.role == "agent"
+        and observation.stage == "agent"
+        and observation.outcome == "oom"
+        and event is not None
+        and event.boundary == FailureBoundary.SANDBOX
+        and event.failure_kind == PROVIDER_OOM_KILLED
+        and not report.omitted
+        and report.failure_id is None
+    ):
+        return None
+    return {
+        "reward": 0.0,
+        "mask_sample": False,
+        "failure_kind": PROVIDER_OOM_KILLED,
+        "failure_reason": "The sandbox provider killed the task's sandbox at its memory limit during the agent's turn",
+        "failure_outcome_action": OutcomeAction.COUNT_AS_ZERO,
+        "failure_outcome_attribution": FailureClass.MODEL,
+    }
 
 
 def _opensandbox_message(exc: Exception) -> str | None:

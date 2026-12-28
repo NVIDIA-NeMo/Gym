@@ -11,15 +11,18 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import AsyncExitStack, closing
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 import stirrup.core.agent as stirrup_agent
+from mcp import types
 from stirrup.clients.utils import to_openai_tools
 
+from responses_api_agents.stirrup_agent import mcp_tools, sandbox_runner
 from responses_api_agents.stirrup_agent import nemo_agent as runner_agent
-from responses_api_agents.stirrup_agent import sandbox_runner
 from responses_api_agents.stirrup_agent.nemo_agent import NeMoAgent
 from responses_api_agents.stirrup_agent.sandbox import HARNESS_FILES, _stopped_without_output
 from responses_api_agents.stirrup_agent.sandbox_runner import (
@@ -30,7 +33,16 @@ from responses_api_agents.stirrup_agent.sandbox_runner import (
     remote_tool,
     run,
 )
-from responses_api_agents.stirrup_agent.tests.fakes import _TOOLS, _call, _ModelServer, _Resources, _resources_app
+from responses_api_agents.stirrup_agent.tests.fakes import (
+    _TOOLS,
+    _call,
+    _exa_app,
+    _malformed_exa_app,
+    _ModelServer,
+    _Resources,
+    _resources_app,
+)
+from responses_api_agents.stirrup_agent.web_tools import WebToolsSettings
 
 
 @pytest.fixture(autouse=True)
@@ -158,6 +170,29 @@ def test_the_summarization_cutoff_reaches_stirrup(tmp_path, resources, monkeypat
     assert seen["context_summarization_cutoff"] == (math.inf if cutoff is None else cutoff)
 
 
+@pytest.mark.parametrize("strip", [True, False])
+def test_an_assistant_turn_goes_back_to_the_model_as_written_unless_stripping_is_on(tmp_path, resources, strip):
+    """Training on recorded tokens needs each call to continue the previous one as the model wrote it; by default an
+    unparsed tool-call block is removed from the history sent back."""
+    workdir = tmp_path / "root"
+    workdir.mkdir()
+    reply = 'Checking first.\n<tool_call>{"name": "code_exec", "arguments": {"cmd": "true"}}</tool_call>'
+    model = _ModelServer(
+        [{"role": "assistant", "content": reply}, _call("finish", json.dumps({"reason": "done", "paths": []}))]
+    )
+    payload = _payload(model.base_url, resources.base_url, workdir)
+    payload["client"]["strip_unparsed_tool_blocks"] = strip
+    try:
+        asyncio.run(run(payload, tmp_path, Observer()))
+    finally:
+        model.close()
+    assert len(model.requests) == 2
+    (assistant,) = [m for m in model.requests[1]["messages"] if m["role"] == "assistant"]
+    content = assistant["content"]
+    text = content if isinstance(content, str) else "".join(part["text"] for part in content)
+    assert ("<tool_call>" in text) is (not strip)
+
+
 async def _cancelled_after_the_model_hangs(payload: dict, tmp_path: Path, model: _ModelServer) -> dict:
     task = asyncio.ensure_future(run(payload, tmp_path, Observer()))
     assert await asyncio.to_thread(model.blocked.wait, 30), "the model was never called"
@@ -184,6 +219,62 @@ def test_a_cancelled_run_reports_the_turns_it_completed(tmp_path, resources, mar
     assert [item["type"] for item in output["output_items"]].count("function_call") == 1
     assert [t["tool_name"] for t in output["observations"]["tool_calls"]] == ["code_exec"]
     assert (workdir / "report.txt").read_text() == "draft\n"
+
+
+@pytest.mark.parametrize("cancel", [True, False], ids=["supervisor-stop", "disconnect-timeout"])
+async def test_completed_finish_survives_slow_mcp_disconnect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel: bool
+) -> None:
+    disconnecting = asyncio.Event()
+    closed: list[tuple[str, bool]] = []
+
+    async def discover(
+        stack: AsyncExitStack, connection: dict, *, timeout: float, limit_delete: object
+    ) -> tuple[AsyncMock, list[types.Tool]]:
+        owner = asyncio.current_task()
+
+        async def disconnect() -> None:
+            disconnecting.set()
+            try:
+                await asyncio.sleep(1)
+                pytest.fail("MCP disconnect was not bounded by the cleanup budget")
+            finally:
+                closed.append((connection["url"], asyncio.current_task() is owner))
+
+        stack.push_async_callback(disconnect)
+        return AsyncMock(), [types.Tool(name="list", input_schema={"type": "object"})]
+
+    monkeypatch.setattr(mcp_tools, "_discover", discover)
+    monkeypatch.setattr(mcp_tools, "_DISCONNECT_TIMEOUT_S", 0.1)
+    with closing(_ModelServer([_call("finish", '{"reason":"Ready.","paths":[]}')])) as model:
+        payload = {
+            **_payload(model.base_url, "", tmp_path),
+            "tools": [],
+            "code_exec": False,
+            "finish_tool_names": None,
+            "finish_reason_as_answer": True,
+            "mcp_accesses": [
+                {"name": name, "required": True, "connection": {"url": name, "headers": {}}}
+                for name in ("files", "docs")
+            ],
+        }
+        async with asyncio.timeout(5):
+            task = asyncio.create_task(run(payload, tmp_path, Observer()))
+            await disconnecting.wait()
+            if cancel:
+                task.cancel()
+            output = await task
+
+    assert closed == [("docs", True), ("files", True)]
+    assert not task.cancelling()
+    assert output["stop_reason"] is None and not output["finish_accepted"]
+    assert output["observations"]["status"] == "completed"
+    assert output["observations"]["model_response_ids"] == ["chatcmpl-1"]
+    assert output["usages"][0]["total_tokens"] == 15
+    call, result, answer = output["output_items"]
+    assert call["name"] == "finish" and call["call_id"] == result["call_id"]
+    assert result["type"] == "function_call_output"
+    assert answer["role"] == "assistant" and answer["content"][0]["text"] == "Ready."
 
 
 async def _cancelled_while_a_tool_call_runs(payload: dict, tmp_path: Path, started: Path) -> dict:
@@ -349,6 +440,104 @@ def _run_main(tmp_path: Path, payload: dict) -> dict:
     input_path.write_text(json.dumps(payload))
     main(str(input_path), str(output_path))
     return json.loads(output_path.read_text())
+
+
+def test_teardown_failure_cannot_replace_a_saved_finish(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    saved = []
+
+    def fail_on_close() -> None:
+        saved.append(json.loads((tmp_path / "output.json").read_text()))
+        raise ConnectionError("disconnected")
+
+    async def connect(stack: AsyncExitStack, *args: object, **kwargs: object) -> tuple[list, list]:
+        stack.callback(fail_on_close)
+        return [], []
+
+    monkeypatch.setattr(mcp_tools, "connect_mcp_tools", connect)
+    with closing(_ModelServer([_call("finish", '{"reason":"Ready.","paths":[]}')])) as model:
+        payload = _payload(model.base_url, "", tmp_path)
+        payload.update(tools=[], finish_tool_names=None, finish_reason_as_answer=True, mcp_accesses=[{}])
+        output = _run_main(tmp_path, payload)
+
+    assert saved == [output]
+    assert output["observations"]["status"] == "completed"
+    assert output["output_items"][-1]["content"][0]["text"] == "Ready."
+
+
+def test_web_tools_are_answered_by_the_runner_and_not_the_resources_server(tmp_path, calls, resources):
+    seen = []
+    exa = _Resources(_exa_app(seen))
+    model = _ModelServer(
+        [
+            _call("web_search", json.dumps({"query": "gdp"})),
+            _call("fetch_web_page", json.dumps({"url": "https://stats.test/gdp"})),
+            _call("web_search", json.dumps({"q": "gdp"})),
+            _call("finish", json.dumps({"reason": "done", "paths": []})),
+        ]
+    )
+    payload = _payload(model.base_url, resources.base_url, tmp_path)
+    payload["web_tools"] = WebToolsSettings(base_url=exa.base_url).model_dump()
+    try:
+        output = asyncio.run(run(payload, tmp_path, Observer()))
+    finally:
+        model.close()
+        exa.close()
+
+    results = [item["output"] for item in output["output_items"] if item["type"] == "function_call_output"]
+    assert results[0] == (
+        "<results>\n<result>\n<title>GDP</title>\n<url>https://stats.test/gdp</url>\n<content>GDP grew.</content>"
+        "\n</result>\n</results>"
+    )
+    assert results[1] == "<web_fetch><url>https://stats.test/gdp</url><body>GDP grew.</body></web_fetch>"
+    # A call the tool's arguments reject reaches the model as the resources server's 422 would.
+    assert results[2] == (
+        "Tool arguments are not valid: query: Field required (type=missing). "
+        'Submitted arguments (first 500 chars): \'{"q": "gdp"}\''
+    )
+    # Only the finish call reaches the resources server, and the API gets neither its cookies nor a key.
+    assert [name for name, *_ in calls] == ["finish"]
+    assert seen == [("/search", None, None), ("/contents", None, None)]
+
+
+def test_the_model_continues_after_a_malformed_web_reply(tmp_path, calls, resources):
+    exa = _Resources(_malformed_exa_app())
+    model = _ModelServer(
+        [
+            _call("web_search", json.dumps({"query": "gdp"})),
+            _call("finish", json.dumps({"reason": "done", "paths": []})),
+        ]
+    )
+    payload = _payload(model.base_url, resources.base_url, tmp_path)
+    payload["web_tools"] = WebToolsSettings(base_url=exa.base_url).model_dump()
+    try:
+        output = asyncio.run(run(payload, tmp_path, Observer()))
+    finally:
+        model.close()
+        exa.close()
+
+    results = [item["output"] for item in output["output_items"] if item["type"] == "function_call_output"]
+    assert results[0] == "<error>search failed: a reply whose results are not a list</error>"
+    assert len(model.requests) == 2
+    assert [name for name, *_ in calls] == ["finish"]
+
+
+def test_the_model_sees_the_web_tools_description_from_the_settings(tmp_path, resources):
+    model = _ModelServer([_call("finish", json.dumps({"reason": "done"}))])
+    payload = _payload(model.base_url, resources.base_url, tmp_path)
+    payload["web_tools"] = WebToolsSettings(
+        base_url="http://search.test", search_description="Look things up."
+    ).model_dump()
+    try:
+        asyncio.run(run(payload, tmp_path, Observer()))
+    finally:
+        model.close()
+
+    tools = {t["function"]["name"]: t["function"] for t in model.requests[0]["tools"]}
+    rows = {t["name"]: t for t in _TOOLS}
+    assert tools["web_search"]["description"] == "Look things up."
+    assert tools["fetch_web_page"]["description"] == WebToolsSettings(base_url="").fetch_description
+    assert tools["web_search"]["parameters"] == rows["web_search"]["parameters"]
+    assert tools["finish"]["description"] == rows["finish"]["description"]
 
 
 def test_task_tool_calls_retry_the_connection_before_the_request_is_sent(tmp_path, resources, monkeypatch):
@@ -566,8 +755,8 @@ def test_a_model_server_error_that_is_not_a_rejected_request_still_fails_the_run
 def test_a_timed_out_command_is_a_timeout_observation_and_the_model_sees_the_failure(tmp_path, resources, monkeypatch):
     init = LocalShell.__init__
 
-    def short_timeout(self, *args):
-        init(self, *args)
+    def short_timeout(self, *args, **kwargs):
+        init(self, *args, **kwargs)
         self._shell_timeout = 1
 
     monkeypatch.setattr(sandbox_runner.LocalShell, "__init__", short_timeout)

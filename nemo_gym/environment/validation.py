@@ -38,6 +38,7 @@ from nemo_gym.config.global_config import (
 )
 from nemo_gym.core.episode_types import MaterializedTask, is_materialized_task_row
 from nemo_gym.data.prompt import apply_prompt_to_row, load_prompt_config, validate_prompt_compatibility
+from nemo_gym.data.taskset_renames import RENAMED_TASKSETS
 from nemo_gym.environment.manifest import (
     LEGACY_MODALITY_REMOVED_IN,
     DatasetKind,
@@ -864,6 +865,25 @@ class TaskInputObject(BaseModel):
     model_config = ConfigDict(extra="allow")
 
 
+def _row_environment_server(taskset: object, taskset_environment_servers: Mapping[str, str]) -> str | None:
+    """The environment server a prepared row's taskset routes to, following a rename as collation does.
+
+    Collation runs a row prepared under an old taskset as its dataset's taskset when that is one of the old name's new
+    names (``RENAMED_TASKSETS``). The config's routes name its datasets' tasksets, so an old name resolves to the new
+    names this config routes, when they all route to one kind of environment server.
+    """
+    if not isinstance(taskset, str):
+        return None
+    if taskset in taskset_environment_servers:
+        return taskset_environment_servers[taskset]
+    servers = {
+        taskset_environment_servers[new]
+        for new in RENAMED_TASKSETS.get(taskset, ())
+        if new in taskset_environment_servers
+    }
+    return servers.pop() if len(servers) == 1 else None
+
+
 def _validate_task_row(
     dataset: ManifestDataset,
     line_number: int,
@@ -887,7 +907,7 @@ def _validate_task_row(
             "are not supported for materialized task rows."
         )
     task_input = row.get("task_input")
-    environment_server = taskset_environment_servers.get(row["task_id"].get("taskset"))
+    environment_server = _row_environment_server(row["task_id"].get("taskset"), taskset_environment_servers)
     input_model = (
         SingleAgentTurnTaskInput if environment_server in SINGLE_AGENT_TURN_ENVIRONMENT_SERVERS else TaskInputObject
     )

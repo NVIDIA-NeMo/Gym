@@ -27,7 +27,6 @@ from nemo_gym.models import (
     synthesize_chat_completion_sse,
     synthesize_responses_sse,
 )
-from nemo_gym.sandbox import AsyncSandbox, SandboxSpec, register_provider
 from nemo_gym.server_runtime import (
     ResourcesCloseSessionRequest,
     ResourcesSeedSessionRequest,
@@ -299,7 +298,13 @@ class Probe:
                             "id": f"msg_{uuid4().hex}",
                             "role": "assistant",
                             "status": "completed",
-                            "content": [{"type": "output_text", "text": self.compaction_summary, "annotations": []}],
+                            "content": [
+                                {
+                                    "type": "output_text",
+                                    "text": reply.get("text", self.compaction_summary),
+                                    "annotations": [],
+                                }
+                            ],
                         }
                     ]
                 elif reply["kind"] == "tool":
@@ -698,85 +703,29 @@ class OpenClawProbe(ContextOverflowProbe):
 
 
 @dataclass
-class NOOAProbe(Probe):
-    """Seed and close the sandbox through Resources; NOOA runs its ordinary borrower path."""
+class OpenClawSafeguardProbe(OpenClawProbe):
+    """Supply the prescribed history and split-turn summaries with quality checks enabled."""
 
-    sandbox: AsyncSandbox | None = field(default=None, init=False)
-    native_tool_calls: list[dict] = field(default_factory=list, init=False)
-
-    def __post_init__(self) -> None:
-        from .nooa import BorrowableLocalProvider
-
-        super().__post_init__()
-        register_provider("conformance_local", BorrowableLocalProvider, override=True)
-
-    def save(self) -> None:
-        super().save()
-        path = self.directory / "witness.json"
-        witness = json.loads(path.read_text())
-        witness["native_tool_calls"] = self.native_tool_calls
-        path.write_text(json.dumps(witness, indent=2) + "\n")
-
-    def _observe_tool_results(self, body: dict) -> None:
-        super()._observe_tool_results(body)
-        # CodeActV2 acknowledges a cell first and reports its execution in a later
-        # user-side PythonOutput event. Witness the feedback the model actually sees.
-        execution_path = self.directory / "native_executions.jsonl"
-        executions = (
-            [json.loads(line) for line in execution_path.read_text().splitlines()] if execution_path.exists() else []
-        )
-        scripted_ids = {call["id"] for call in self.tool_calls}
-        if self.finish_call:
-            scripted_ids.add(self.finish_call["id"])
-        calls = {
-            item["call_id"]: item
-            for item in body.get("input", [])
-            if isinstance(item, dict) and item.get("type") == "function_call"
-        }
-        self.native_tool_calls = []
-        for execution in executions:
-            if execution["id"] in scripted_ids:
-                continue
-            request = calls.get(execution["id"], {})
-            self.native_tool_calls.append({**execution, "name": request.get("name"), "outputs": []})
-        for call in self.tool_calls + self.native_tool_calls:
-            outputs = [
-                item["content"]
-                for item in body.get("input", [])
-                if isinstance(item, dict)
-                and item.get("role") == "user"
-                and isinstance(item.get("content"), str)
-                and f"PythonOutput(tool_call_id={call['id']!r}," in item["content"]
-            ]
-            if outputs:
-                call["outputs"] = outputs
-                call["result_seen"] = any(call["token"] in output for output in outputs) if "token" in call else True
-
-    async def seed_sandbox(self) -> dict:
-        from .nooa import BorrowableLocalProvider, install_observer
-
-        if self.sandbox is None:
-            if (self.directory / "native_executions.jsonl").exists():
-                raise FileExistsError("NOOA execution witness must belong to a fresh episode")
-            self.sandbox = AsyncSandbox(
-                BorrowableLocalProvider(concurrency=1), SandboxSpec(workdir=str(self.directory / "workspace"))
+    def _next_reply(self, index: int) -> dict:
+        reply = super()._next_reply(index)
+        if reply["kind"] != "summary":
+            return reply
+        if self.compaction_response_ids:
+            text = (
+                "Turn context: The user requested shell checks and a final CONFORMANCE_DONE report. "
+                "All shell checks executed; the next step is to provide that report."
             )
-            await self.sandbox.start()
-            await install_observer(self.sandbox)
-        return {
-            "sandbox_access": {
-                "connection": {
-                    "kind": "direct",
-                    "provider_config_ref": "probe_sandbox",
-                    "descriptor": await self.sandbox.serialize(),
-                },
-                "workdir": str(self.directory / "workspace"),
-            }
-        }
-
-    async def close_sandbox(self) -> None:
-        if self.sandbox is not None:
-            await self.sandbox.stop()
+        else:
+            task = self.scenario.task()["responses_create_params"]["input"][0]["content"]
+            identifiers = "\n".join(f"{call['token']} {call['marker']} {call['id']}" for call in self.tool_calls)
+            text = (
+                f"## Decisions\n{self.compaction_summary}\n\n"
+                "## Open TODOs\nReport CONFORMANCE_DONE.\n\n"
+                "## Constraints/Rules\nRun the requested shell checks.\n\n"
+                f'## Pending user asks\nLatest user request context: "{task}"\n{task}\n\n'
+                f"## Exact identifiers\n{identifiers}"
+            )
+        return {**reply, "text": text}
 
 
 @dataclass

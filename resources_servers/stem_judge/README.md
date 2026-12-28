@@ -2,12 +2,13 @@
 
 LLM-as-judge rewards for STEM RL.
 
-The answer-row judge prompt (`prompt_templates/stem_v11.txt`) is the prompt of
+The answer-row judge prompt (`prompt_templates/stem_v11.txt`) is adapted from
 Grigor Nalbandyan's `stem_llm_judge` resources server, branch
 `gnalbandyan/stem_llm_judge` at
 [d002fd98a175865e465699bb434ddcf691bffbb6](https://github.com/NVIDIA-NeMo/Gym/tree/d002fd98a175865e465699bb434ddcf691bffbb6/resources_servers/stem_llm_judge)
-in this repository (`prompt_templates/stem_llm_judge.txt`, byte for byte);
-`stem_v11` is the name the offline judge study below used for it. The verdict
+in this repository (`prompt_templates/stem_llm_judge.txt`). The offline study
+called that prompt `stem_v11`. The shared template now revises three rules
+on chemical structure, stereochemistry and reaction mechanisms. The verdict
 patterns, the problem-extraction regex and the question, truncation and step
 helpers are adapted from that server's `app.py`. The verdict patterns capture
 the same verdicts but are rewritten so degenerate judge text cannot make them
@@ -63,7 +64,9 @@ failure and the row is masked (`mask_sample`) instead of scored.
 - **Question:** the last user message. A content list contributes its text
   blocks. `question_extract_regex` (or `extract_problem_from_prompt`, which
   strips a fixed instruction preamble ending in `Answer: {your final answer}`)
-  narrows it to the problem.
+  narrows it to the problem. The question-bank preset also removes the trailing
+  boxed-answer instruction appended by its rollout templates. Original task
+  requirements and the policy's stored input are preserved.
 - **Reference:** `expected_answer`. The prompt asks the judge to compare with
   it, but a judge can still overrule a reference that contradicts the question
   itself (in a smoke test, an inverted explanation reference was judged a typo). The prompts put it on a line of its own, so
@@ -79,6 +82,7 @@ failure and the row is masked (`mask_sample`) instead of scored.
 
 | Field | Meaning |
 |---|---|
+| `question` | Original question, when available. The question-bank preset preserves a boxed instruction authored in this text when removing the policy template suffix. |
 | `expected_answer` | The reference answer. When it is absent or null, a scalar `metadata.expected_answer` is used. Required on answer rows; a rubric row without one shows the judge `(none)`. |
 | `answer_format` | `boxed` or `free`. Defaults to `default_answer_format`. |
 | `rubric` | Optional list of `{"id", "points", "criterion"}`. Negative points are penalties. Points must be finite and non-zero, the ids unique, and at least one criterion must have positive points; a malformed rubric fails request validation. |
@@ -102,14 +106,16 @@ should usually be `free`. Other row fields are kept in the verify response. See
 | `max_answer_chars` | `16000` | Applies whenever the judge sees the whole final answer. |
 | `rubric_reward`, `rubric_pass_fraction` | `fraction`, `1.0` | |
 | `extract_problem_from_prompt`, `question_extract_regex` | off | See "What the judge sees". A regex that does not compile fails at startup. |
+| `strip_boxed_answer_instruction` | off | Remove the question-bank rollout instruction from the judge's question. Enabled in the question-bank preset. |
+| `share_inflight_answer_judgments` | off | In the question-bank preset, overlapping identical model requests for answer rows in the same `_ng_group_id` and attempt share one call per server worker. The preset’s flat `/run` adapter forwards these coordinates to verification. Each rollout receives its own verification result. Completed calls are released. Verification with per-rollout model-call observation or partial-rollout checkpoint attribution uses separate calls. |
 | `generation_log_dir`, `generation_log_filename` | `null`, `stem_judge_generations.jsonl` | One JSONL record per rollout, with the status, what the judge saw, and its output. Each server process writes `<name>.<host>.<pid>.jsonl`; a directory that cannot be written fails startup. |
 
-The shipped defaults are the setup the offline STEM judge study measured:
-stem_v11 on the whole final answer, with reward 0 when there is no box. The
-study used 2,000 STEM rollouts from earlier RL runs and judged 1,950 of them:
+The offline STEM judge study used the original stem_v11 on the whole final answer,
+with reward 0 when there was no box. It judged 1,950 of 2,000 STEM rollouts from
+earlier RL runs. Before the chemistry edits, the comparison was as follows:
 
-- On 1,947, the server sends the same judge prompt as the study.
-- On 1, the prompt differs only by a leading newline the server strips.
+- On 1,947, the server sent the same judge prompt as the study.
+- On 1, the prompt differed only by a leading newline the server stripped.
 - The other 2 are degenerate answers of 291K and 321K characters. The study
   judged them; the server scores them 0 (`answer_too_long`).
 
@@ -157,6 +163,31 @@ to the shipped config's `policy_model`.
 commands: the policy `nvidia/nemotron-3.5-lightning-30b-a3b` and the judge
 `nvidia/nemotron-3-ultra-550b-a55b`.
 
+## Question-bank training routes
+
+For mixed question-bank training, use
+`--config resources_servers/stem_judge/configs/question_bank_training.yaml`
+with the policy connection flags and `--config judge.yaml` from [Running](#running).
+Both verifiers compare the last boxed answer with the reference. The preset already
+routes both to `judge_model`, so omit the `++` override.
+
+| Dataset `task_source` | Agent | How the answer is graded |
+| --- | --- | --- |
+| `question_bank_math` | `math_with_judge_simple_agent` | A supported Math-Verify match earns full credit. Other comparisons go to the judge. |
+| `question_bank_semantic` | `stem_judge_simple_agent` | Send the selected answer directly to the judge, including numeric answers. |
+
+Point `judge.yaml` at a reasoning-capable backend that supports JSON output and high
+reasoning effort. To reproduce the training request budget with the vLLM model
+server, set `refit_output_budget_to_window: false` in its judge connection.
+
+The training preset requests temperature 1, high reasoning effort and up to 32,768
+output tokens on both routes. A judge can return correct, incorrect or unresolved.
+An unresolved or incomplete judgment has reward 0 and sets `mask_sample` for the
+trainer. A completed incorrect judgment has reward 0 and remains eligible for training.
+For flat rows, use the dataset's `task_source` or the explicit agent name. For materialized
+tasks, map each `task_id.taskset` in `environment_server_routes` to
+`math_with_judge_environment_server` (math) or `stem_judge_environment_server` (semantic).
+
 ## Question-bank grading options
 
 The question-bank preset uses the same resources server, agent and rubric grader.
@@ -169,7 +200,7 @@ usual model arguments. It includes the base config and overrides its answer opti
 | `extra_answer_rules` | `[]` | A list of additional instructions for model-judged answer rows. |
 | `verdict_mode` | `binary` | `yes_no_unresolved` adds abstention. An explicit no is a measured zero. An abstention or unparseable verdict has unknown correctness and sets `mask_sample=true`. |
 | `verdict_format` | `line` | `json` saves the verdict, reason code and supporting evidence on model-judged answer rows. |
-| `box_parser` | `exact` | `last_command` recognizes whitespace before the opening brace, skips escaped commands, and rejects a malformed final box even when an earlier one is valid. |
+| `box_parser` | `exact` | `last_command` takes the last unescaped outer box, preserving nested boxes verbatim. It allows whitespace before the opening brace and rejects a malformed final box even when an earlier one is valid. |
 | `boxed_judge_input` | `final_answer` | `box` grades the extracted answer. Free-answer rows use their full final message. |
 | `math_verify` | Disabled | Disabled. Set `math_verify: {}` on a math environment to check boxed answer comparisons. A match earns 1 immediately. A nonmatch or timeout sends the same extracted box to the LLM judge. |
 
@@ -186,6 +217,12 @@ On NeMo RL main, `grpo.masked_reward_policy: exclude` excludes masked samples fr
 If recovery rejudges a saved answer, a parsed `unresolved` verdict completes the
 regrade once. The saved answer stays masked with unknown correctness. A malformed
 judge reply leaves the original answer eligible for another grading attempt.
+
+A judge reply marked incomplete or reporting more tokens than its output limit
+also leaves the answer ungraded. A completed reply exactly at the limit is eligible.
+An unparseable three-way rubric masks the rollout. When the grader sets the
+instance mask, it reserves `prior_instance_mask` to restore the previous setting
+on a successful regrade. Older exports without that record keep their existing mask.
 
 An omitted `math_verify` in the resolved configuration means the shortcut is disabled.
 With `math_verify: {}`, STEM checks the complete box and reference before awarding

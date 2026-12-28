@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # NeMo Gym — top-level convenience targets.
 # Fern docs targets live at the root so contributors don't have to remember
 # the exact `cd fern && npx … fern-api` invocations. CI workflows under
