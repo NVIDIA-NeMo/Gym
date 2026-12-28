@@ -851,9 +851,11 @@ def rows(name, skip=0):
                                 and value["failure_kind"] == "model_request_error"
                                 and type(value["status_code"]) is int and 400 <= value["status_code"] <= 599):
                                 outcome = json.dumps(value)
-                            # The agent's own deadline (is_graded_agent_deadline reads it), not an operator's stop.
-                            if value == {"failure_kind": AGENT_TIMEOUT} and ROLLOUT_STOP_MARKER not in metadata:
-                                outcome = json.dumps(value)
+                            # The agent's own deadline (is_graded_agent_deadline reads it), not an operator's stop;
+                            # AgentOutcome's JSON with or without its unset status_code, and nothing else.
+                            if (value in ({"failure_kind": AGENT_TIMEOUT}, {"failure_kind": AGENT_TIMEOUT, "status_code": None})
+                                    and ROLLOUT_STOP_MARKER not in metadata):
+                                outcome = json.dumps({"failure_kind": AGENT_TIMEOUT})
                         except (TypeError, ValueError, RecursionError):
                             pass
                         selected[key]["metadata"] = {"ng_agent_outcome": outcome}
@@ -878,6 +880,9 @@ def rows(name, skip=0):
             if name == "rollouts.jsonl" and "_ng_result_type" in r:
                 # The environment server type that produced the row, with or without a trajectory.
                 selected["_ng_result_type"] = r["_ng_result_type"]
+            if name == "rollouts.jsonl" and r.get("turn_reward_strategy") in ("mean", "final"):
+                # A multi-step Harbor episode's roll-up (is_graded_agent_deadline leaves it as graded).
+                selected["turn_reward_strategy"] = r["turn_reward_strategy"]
             # Operation evidence only: prompts, answers, conversations and model payloads stay on the run host.
             trajectory = r.get("ng_trajectory")
             if name == "rollouts.jsonl" and isinstance(trajectory, dict):

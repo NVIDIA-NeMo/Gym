@@ -411,6 +411,12 @@ def test_a_graded_harbor_result_cut_at_its_deadline_reads_the_server_faults_of_i
         lambda row: row.update(failure_kind="agent_limit"),
         lambda row: row.update(_ng_failure_id="missing"),
         lambda row: row.update(failure_outcome_action="count_as_zero", failure_outcome_attribution="evaluation"),
+        # A multi-step episode's reward rolls up steps that each had their own time limit.
+        lambda row: row.update(turn_reward_strategy="mean"),
+        # An outcome naming more than the deadline is not the deadline alone.
+        lambda row: row["response"].update(
+            metadata={"ng_agent_outcome": '{"failure_kind":"agent_timeout","detail":"x"}'}
+        ),
     ],
 )
 def test_only_an_unmasked_graded_harbor_result_the_agents_own_deadline_cut_is_read(change):
@@ -488,3 +494,51 @@ async def test_the_store_reopens_a_harbor_deadline_only_with_server_faults(tmp_p
     else:
         assert store.pending() == [] and len(store.selected("success")) == 1
         assert decision.counts == {IdentityState.SCORED: 1} and decision.action == RecoveryAction.NOOP
+
+
+@pytest.mark.parametrize("exclude_none", [True, False])
+@pytest.mark.parametrize("stopped", [False, True])
+async def test_the_store_and_the_collector_read_an_agent_timeout_outcome_with_or_without_its_status_code(
+    tmp_path, monkeypatch, exclude_none, stopped
+):
+    from nemo_gym.agents.agent_outcome import AgentOutcome
+
+    # A harness may serialize the outcome with its unset status_code ("status_code": null) or without it.
+    outcome = AgentOutcome(failure_kind="agent_timeout").model_dump_json(exclude_none=exclude_none)
+    assert ('"status_code":null' in outcome) is not exclude_none
+    result = {k: v for k, v in harbor_deadline(0, RETRIED_503).items() if not k.startswith("_ng_")}
+    result["response"]["metadata"] = {"ng_agent_outcome": outcome}
+    if stopped:
+        result["response"]["metadata"]["ng_rollout_stop"] = '{"reason":"budget"}'
+    decision, store, collected = await persist_producer_result(
+        tmp_path, monkeypatch, result, environment_type="harbor"
+    )
+    [projected] = collected.results
+    if stopped:
+        # An operator's stop leaves no deadline in the projection, and the row stays graded.
+        assert projected["response"]["metadata"] == {"ng_agent_outcome": None}
+        assert store.pending() == [] and len(store.selected("success")) == 1
+        assert decision.counts == {IdentityState.SCORED: 1} and decision.action == RecoveryAction.NOOP
+    else:
+        assert projected["response"]["metadata"] == {"ng_agent_outcome": '{"failure_kind": "agent_timeout"}'}
+        assert len(store.pending()) == 1 and store.attempt_count(store.pending()[0]) == 1
+        assert decision.counts == {IdentityState.RETRYABLE: 1} and decision.action == RecoveryAction.RESUBMIT
+        assert decision.evidence[0].failure_kind == AGENT_TIMEOUT_INFRASTRUCTURE
+
+
+@pytest.mark.parametrize(("strategy", "reward"), [("mean", 0.5), ("final", 0.0)])
+async def test_the_store_keeps_a_multi_step_harbor_episode_graded_when_its_last_step_hit_its_deadline(
+    tmp_path, monkeypatch, strategy, reward
+):
+    # An earlier step recovered from a 503; the last step then ran out of its own time limit with no fault of its own.
+    # The roll-up stays the episode's score: its model calls span every step, not the last step's window. The
+    # single-turn control is the RETRIED_503 case of the store test above, which resubmits.
+    result = {k: v for k, v in harbor_deadline(0, RETRIED_503, reward=reward).items() if not k.startswith("_ng_")}
+    result["turn_reward_strategy"] = strategy
+    decision, store, collected = await persist_producer_result(
+        tmp_path, monkeypatch, result, environment_type="harbor"
+    )
+    [projected] = collected.results
+    assert projected["turn_reward_strategy"] == strategy
+    assert store.pending() == [] and len(store.selected("success")) == 1
+    assert decision.counts == {IdentityState.SCORED: 1} and decision.action == RecoveryAction.NOOP

@@ -417,16 +417,22 @@ def _sandbox_or_tool_fault(
     return False
 
 
+# ``AgentOutcome(failure_kind="agent_timeout")`` as JSON, with or without its unset ``status_code``; the evidence
+# collector keeps exactly these and writes the first.
+_AGENT_TIMEOUT_OUTCOMES = ({"failure_kind": AGENT_TIMEOUT}, {"failure_kind": AGENT_TIMEOUT, "status_code": None})
+
+
 def _reports_agent_deadline(metadata: Mapping[str, Any]) -> bool:
     """Whether response metadata names the agent's own deadline: ``stop_reason: wall_time`` (Terminus 2), or an
-    ``ng_agent_outcome`` of ``agent_timeout`` (harnesses that report their limit through ``report_outcome``)."""
+    ``ng_agent_outcome`` of ``agent_timeout`` and nothing else (harnesses that report their limit through
+    ``report_outcome``)."""
     if metadata.get("stop_reason") == WALL_TIME_STOP_REASON:
         return True
     try:
         outcome = json.loads(metadata.get(AGENT_OUTCOME_MARKER) or "null")
     except (TypeError, ValueError, RecursionError):
         return False
-    return isinstance(outcome, Mapping) and outcome.get("failure_kind") == AGENT_TIMEOUT
+    return outcome in _AGENT_TIMEOUT_OUTCOMES
 
 
 def is_graded_agent_deadline(row: Mapping[str, Any]) -> bool:
@@ -436,12 +442,15 @@ def is_graded_agent_deadline(row: Mapping[str, Any]) -> bool:
     the response tells: it is ``incomplete`` and its metadata names the deadline (``_reports_agent_deadline``), with
     no operator's rollout stop marked beside it (``ROLLOUT_STOP_METADATA_KEY``), which ends a run the same way but on
     purpose. The row is unmasked, graded and names no failure: no selected failure event, no
-    failure kind and no applied decision.
+    failure kind and no applied decision. It is a single-turn episode (no ``turn_reward_strategy``): a multi-step
+    episode's reward rolls up its steps, each under its own time limit, while its model calls span every step, so a
+    fault an earlier step recovered from would be read against the last step's deadline.
     """
     reward, response = row.get("reward"), row.get("response")
     metadata = response.get("metadata") if isinstance(response, Mapping) else None
     return (
         row.get("_ng_result_type") == HARBOR_ENVIRONMENT_SERVER
+        and row.get("turn_reward_strategy") is None
         and row.get("mask_sample") is not True
         and type(reward) in (int, float)
         and math.isfinite(reward)
