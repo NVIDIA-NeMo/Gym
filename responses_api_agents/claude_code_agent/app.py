@@ -284,6 +284,16 @@ class ClaudeCodeAgentConfig(BaseResponsesAPIAgentConfig):
     # which ends the copy at its limit.
     sandbox_logs_dir: SandboxLogsDir | None = None
 
+    sandbox_scratch_root: str = "/tmp"
+
+    @field_validator("sandbox_scratch_root")
+    @classmethod
+    def _validate_scratch_root(cls, value: str) -> str:
+        path = PurePosixPath(value)
+        if not path.is_absolute() or len(path.parts) < 2 or ".." in path.parts or "\x00" in value:
+            raise ValueError("sandbox_scratch_root must be an absolute directory other than /")
+        return "/" + "/".join(path.parts[1:])
+
     @field_validator("extra_env", mode="before")
     @classmethod
     def _stringify_numbers(cls, value: Any) -> Any:
@@ -870,13 +880,16 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         spec = SandboxSpec(**{"workdir": "/app", **self.config.sandbox_config}) if owns_sandbox else None
         workdir = access.workdir if access else spec.workdir
         path = PurePosixPath(workdir or "")
+        scratch_root = self.config.sandbox_scratch_root
         root_workdir = self.config.allow_root_workdir and path == PurePosixPath("/")
         if (
             not path.is_absolute()
             or ".." in path.parts
             or "\x00" in workdir
-            or (path in (PurePosixPath("/"), PurePosixPath("/tmp")) and not root_workdir)
-            or str(path).startswith(("/tmp/nemo-gym-claude-sessions", "/tmp/nemo-gym-claude-runtime-"))
+            or (path in (PurePosixPath("/"), PurePosixPath("/tmp"), PurePosixPath(scratch_root)) and not root_workdir)
+            or str(path).startswith(
+                (f"{scratch_root}/nemo-gym-claude-sessions", f"{scratch_root}/nemo-gym-claude-runtime-")
+            )
         ):
             raise HTTPException(
                 422, "Claude sandbox workdir must be absolute and separate from runtime/session storage"
@@ -905,8 +918,8 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
             except BaseException:
                 await provider.aclose()
                 raise
-        directory = f"/tmp/nemo-gym-claude-sessions/{uuid4().hex}"
-        runtime = f"/tmp/nemo-gym-claude-runtime-{version}"
+        directory = f"{scratch_root}/nemo-gym-claude-sessions/{uuid4().hex}"
+        runtime = f"{scratch_root}/nemo-gym-claude-runtime-{version}"
         state = ClaudeCodeSandboxSession(
             request=body,
             runtime=runtime,
