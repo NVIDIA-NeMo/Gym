@@ -397,7 +397,8 @@ status is not `connected`, so the run ends at its first model request. After the
 itself: a required grant that it does not list as `connected`, or a run without an `init` event, fails the
 activation with HTTP 502 and an `agent_startup_failed` gap that names the servers and their status, so the turn is
 never graded. This holds when the run then timed out, too: only a run that timed out before the `init` event, or
-that failed for another reason, keeps that cause. An optional grant that did not connect is left out of the tools
+that failed for another reason, keeps that cause. The stop that `require_mcp_servers.sh` sends is not reported as a
+`harness_killed` gap. An optional grant that did not connect is left out of the tools
 and recorded as an `mcp_server_skipped` gap. The `harbor` Environment Server grants a task's MCP servers as
 required, so a Harbor task's server that does not connect fails the turn. A server lost later in the run shows up as
 failed tool calls. The connection check needs no tool in the image besides `bash` and `sleep`, which it finds on the
