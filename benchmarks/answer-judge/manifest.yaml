@@ -6,10 +6,28 @@ integration_profile: custom-gym-verifier
 domain: math
 description: 'Binary judgement of math proofs — the policy model reads a problem plus
   a candidate proof and outputs Judgement: Yes/No.'
-modality: text
+modality:
+- text
 licensing: unknown
 authors:
 - wedu-nvidia
+maintainers:
+- wedu-nvidia
+capabilities:
+- evaluation_and_judging
+- evaluation_and_judging/consistency_checking
+- evaluation_and_judging/error_analysis
+- reasoning
+- reasoning/quantitative_reasoning
+- reasoning/deductive_reasoning
+- instruction_and_format_following
+- instruction_and_format_following/structured_output
+domains:
+- mathematics
+primary_metric: unknown
+requirements:
+  gpu: false
+  network: no-network
 reward:
   range:
   - 0.0
@@ -26,6 +44,6 @@ datasets:
   prompt_config: benchmarks/prompts/judge/math.yaml
   num_repeats: 1
 model_server: policy_model
-canonical_split: benchmark
+canonical_split: full
 standard_prompt_config: benchmarks/prompts/judge/math.yaml
 lifecycle: active

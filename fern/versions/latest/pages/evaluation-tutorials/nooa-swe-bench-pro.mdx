@@ -10,68 +10,72 @@ verify, and closes Resources. Call the Environment Server's `/run`; NOOA
 no longer implements `/run` or assigns rewards. Sessions support one activation, with identical retries sharing it.
 Use one agent-server worker; independent sessions can still execute concurrently.
 
-The default harness is `nooa_bench.bench_agent:BenchAgent`, invoked through
-`responses_api_agents.nooa_agent.bench_agent_adapter:invoke_bench_agent`. The standard NOOA requirements
-install `nooa`, `nooa-cli`, and `nooa-bench` at the same revision. Normal `gym env prefetch` prepares
-these dependencies for the agent server; sandbox runtime preparation installs the same pinned packages.
+The Agent Server starts NOOA's own worker (`nooa_bench.gym_worker`), which runs the configured class through
+NOOA's harness protocol and calls its `solve(task)`. The `agent` setting names a harness class or a plain NOOA
+agent class as `module:Class`; the default is `nooa_bench.gym:BenchAgentHarness`, and `agent_kwargs` are the
+run's settings for it. The agent opens its own shell in the task's workspace. The NOOA agent requirements
+install `nooa`, `nooa-cli`, `nooa-bench`, and `nooa-atom` at the same revision. Normal `gym env prefetch` prepares
+these dependencies for the agent server; the runtime built for the sandbox holds the same pinned packages.
+The [`nooa_agent` README](https://github.com/NVIDIA-NeMo/Gym/blob/main/responses_api_agents/nooa_agent/README.md)
+lists every setting.
 
-## Execution modes
+## Where NOOA runs
 
-`nooa.execution_mode: embedded` runs NOOA in the agent server. Its Python execution can access files, processes,
-and network on that host; embedded mode provides no sandbox protection. Custom embedded invocation adapters
-must close their own processes and resources before returning; agent session close cannot track arbitrary
-host-side effects.
-
-`nooa.execution_mode: sandboxed` runs the complete NOOA agent in the Resources-provided sandbox. Resources must
-return direct `SandboxAccess`; NOOA never provisions or destroys the sandbox. NOOA prepares its runtime under
-`/opt/nemo-gym-nooa`, keeps session files under `/tmp/nemo-gym-nooa`, and executes in the supplied task workdir.
-NOOA closes its worker and session before Resources verifies; the Resources-owned sandbox remains available.
+The complete NOOA agent runs in the task sandbox, as `python -m nooa_bench.gym_worker`. `execution_mode` has one
+value, `sandboxed`, and can be left out. This SWE-bench Pro recipe borrows the sandbox from Resources through direct
+`SandboxAccess`, so Resources owns its cleanup. When no sandbox access is supplied, a NOOA agent configured with
+`sandbox_provider` creates and stops its own sandbox, which takes the sandbox provider's network rule. NOOA keeps
+session files under `/tmp/nemo-gym-nooa` and executes in the task workdir.
+NOOA closes its worker and session before Resources verifies; a Resources-owned sandbox remains available.
 Verification can inspect persisted artifacts after agent cleanup. Tasks whose verifier requires a
 NOOA-started service to remain live are not supported by this lifecycle.
 
-Cold runtime setup requires Linux x86_64 or aarch64 with glibc, `bash`, `tar`, `gzip`, `sha256sum`, `flock`,
-`tee`, `mv` with `-T` support, and writable `/opt/nemo-gym-nooa` and `/tmp`. The controller supplies Python;
-Alpine/musl images are not supported. Python packages normally require outbound access during cold installation.
-The NOOA SWE-bench Pro recipe instead requires a controller-prepared offline wheelhouse because its task sandbox
-allows only the Gym model-server host. Model and granted Resources URLs must be reachable from the sandbox;
+The Agent Server builds NOOA's runtime on its own host, for the sandbox's architecture
+(x86_64 or aarch64) and C library (glibc or musl), and copies it into the sandbox when the session is seeded. The
+sandbox needs no network for this and no Python of its own; it needs `bash`, `tar`, `gzip` and a writable `/tmp`.
+The Agent Server host needs `uv`, and package index and GitHub access the first time it builds for a platform.
+Set `runtime_python` to use an interpreter in the sandbox that already has NOOA.
+Model and granted Resources URLs must be reachable from the sandbox;
 configure `use_absolute_ip` / `default_host` for the deployment. No host virtual environment or provider
-credentials are copied into the runner.
+credentials are copied into the sandbox.
 
 ## Resource tools and observations
 
-Direct HTTP tool grants arrive through the agent session's `tool_accesses`. Generated `self.*` resource methods, `GymResponsesLLM`,
-and `GymTraceHooks` execute alongside NOOA. Model and resource cookies remain separate; final resource cookies
+Direct HTTP tool grants arrive through the agent session's `tool_accesses`; the agent accepts at most one per
+rollout. NOOA's worker turns the granted tools into one NOOA skill: a tool-calling agent gets them as function
+tools, and a code-writing agent such as Atom calls them from its Python as `await self.task_tools.<tool>(...)`.
+Model and resource cookies remain separate; final resource cookies
 return on close for verification. Model/resource infrastructure failures fail the episode instead of becoming a
-reward-zero response. Policy-budget exhaustion remains a gradable partial response.
+reward-zero response. A run that stops on `policy_budget_exceeded`, `max_output_tokens_exceeded`,
+`max_iterations_exceeded`, `loop_detected`, `retry_limit_exceeded` or `timeout_exceeded` returns an `incomplete`
+response, which Gym grades as an unfinished attempt. Every other stop that is not `completed` is `failed`.
 
-Hooks capture Python execution and nested resource calls. Sandbox results are exported on completion or handled
-errors; a hard kill can lose in-memory events. Sandbox-written results are agent-reported evidence, not trusted
+Every model call goes to Gym's model server, whose capture is the record of the rollout. The worker reports one
+observation per tool call or code cell, and writes the episode so far after every model call, so a worker that is
+killed leaves the records up to its last model call. Sandbox-written results are agent-reported evidence, not trusted
 training records. Resources remains responsible for rewards.
 
 ## Stateful resource example
 
-Use `resources_servers/example_session_state_mgmt/configs/example_session_state_mgmt_nooa.yaml` for an embedded
-real-model smoke of the instance-method resource bindings. Its materialized task rows are in
+`resources_servers/example_session_state_mgmt/configs/example_session_state_mgmt_nooa.yaml` runs the
+resource-tool bindings against a real model. It sets Gym's local sandbox provider, so the agent creates a
+sandbox that is a working folder on the agent server host, and NOOA's worker and its shell run there. Its
+materialized task rows are in
 `resources_servers/example_session_state_mgmt/data/example_nooa_tasks.jsonl`; other agents retain the original rows.
-The smoke requires `POLICY_BASE_URL`, `POLICY_API_KEY`, and `POLICY_MODEL_NAME`:
-
-```bash
-bash responses_api_agents/nooa_agent/smoke/run_stateful_e2e.sh
-```
-
-The script routes `nooa-counter` tasks to `example_session_state_mgmt_environment_server` and checks the server-side
-counter reward, model usage, resource calls, and trajectory. This example does not exercise sandbox provisioning.
+The config routes `nooa-counter` tasks to `example_session_state_mgmt_environment_server`.
+A run needs the policy model and all six model declarations on `example_session_state_mgmt_nooa_agent`:
+`context_window`, `max_output_tokens`, `temperature`, `top_p`, `reasoning_effort`, and `media_inputs`. Set them to
+the served model's actual capabilities and sampling settings. Use `none` for no reasoning setting, and a Hydra
+list such as `'[]'` for text-only media or `'[image]'` for image input.
+This example does not exercise a remote sandbox provider.
 
 ## SWE-bench Pro
 
 The recipe reuses the existing Resources-owned task sandbox, patch extraction, and separate grading sandbox.
-It restricts only the task sandbox on OpenSandbox; grading retains its original networking. Prepare the
-runtime outside the task sandbox before startup:
+It restricts only the task sandbox on OpenSandbox; grading retains its original networking. The runtime needs no
+preparation: the Agent Server builds it and copies it into the task sandbox. Prepare the data and run:
 
 ```bash
-export NOOA_SWE_RUNTIME_WHEELHOUSE=/absolute/path/to/new-owned-runtime-bundle
-python -m responses_api_agents.nooa_agent.offline_runtime \
-  --output "$NOOA_SWE_RUNTIME_WHEELHOUSE" --target x86_64/gnu
 python benchmarks/swebench/pro/prepare.py
 gym env start --config benchmarks/swebench/pro/nooa.yaml --config model-provider.yaml \
   --config nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
@@ -91,11 +95,15 @@ from the sandbox; its reference is derived from the NOOA agent configuration. Re
 an OpenSandbox deployment with `dns+nft` enforcement; unsupported providers fail explicitly. The policy
 allows all ports and routes on the model-server host, including any cohosted services. Preparation preserves upstream grading metadata in the shared flat dataset.
 The existing `single_agent_turn_legacy` adapter separates that metadata from the Responses request before
-invoking NOOA. See [NOOA SWE-bench Pro restricted networking](/main/agent-server/nooa-swe-networking) for offline
-build prerequisites and live isolation checks. Other SWE harnesses keep their existing network behavior.
+invoking NOOA. See [NOOA SWE-bench Pro restricted networking](/main/agent-server/nooa-swe-networking) for
+deployment requirements and live isolation checks. Other SWE harnesses keep their existing network behavior.
 
-The overall deadline belongs to the Environment Server (`default_episode_timeout_seconds`). The standard
-task contract has no separate NOOA agent deadline. This recipe sets the task sandbox TTL to **25,200 seconds
+To run Atom, NOOA's general-purpose agent, under its benchmark policy, pass `benchmarks/swebench/pro/atom.yaml` in
+place of `benchmarks/swebench/pro/nooa.yaml`. The agent instance keeps the name `swebench_pro_nooa_agent`.
+
+The overall deadline belongs to the Environment Server (`default_episode_timeout_seconds`). The agent's own
+time limit for one task is its `timeout` setting, the worker ceiling below; a task's `agent_timeout_sec` can
+shorten it. This recipe sets the task sandbox TTL to **25,200 seconds
 (seven hours)** through
 `swebench_pro_nooa_resources_server.resources_servers.swebench_pro.sandbox_config.ttl_s`.
 Override that Resources key when changing the budget; provider overlays do not set this TTL.
@@ -109,4 +117,4 @@ separate sandbox after patch extraction; a model-call limit alone is not a wall-
 NOOA has no model-call limit by default (`max_policy_calls: null`). Set a positive `max_policy_calls` to opt into a
 shared model-call budget for the rollout. The optional `resources_server` agent reference identifies the Resources
 server that owns the dataset and its schema. Runtime tool and sandbox access comes from the standard environment's
-agent session grants. The old `run_timeout_secs` agent configuration field is removed.
+agent session grants.

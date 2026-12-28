@@ -12,6 +12,7 @@ genebench_pro:
       datasets:
         - name: genebench_pro
           type: benchmark
+          taskset: genebench_pro
           jsonl_fpath: ${prepare_script_args.output_dir}/gym.jsonl
           prepare_script: benchmarks/genebench_pro/harbor/adapter.py
           prepare_project: benchmarks/genebench_pro

@@ -687,7 +687,9 @@ class _Client(ServerClient):
         elif url_path == "/close_session":
             response.body = orjson.dumps({"resources_session_id": kwargs["json"].resources_session_id})
         elif url_path == "/v1/agent_sessions/close":
-            response.body = orjson.dumps({"agent_session_id": kwargs["json"].agent_session_id})
+            payload = orjson.loads(response.body)
+            payload["agent_session_id"] = kwargs["json"].agent_session_id
+            response.body = orjson.dumps(payload)
         return response
 
 
@@ -947,14 +949,82 @@ def _seeded_participant_responses() -> list[_Response]:
 
 
 @pytest.mark.asyncio
+async def test_usersim_completion_before_the_first_assistant_turn_is_retryable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request = _request()
+    server, client = _lifecycle_server()
+    client.responses = [
+        *_seeded_participant_responses(),
+        _Response(_responses_body([])),
+        *(_Response({}) for _ in range(3)),
+    ]
+    runtime = SimpleNamespace(
+        advance=AsyncMock(
+            side_effect=[
+                usersim_external.ActivationRequest(
+                    activation_id="user-0",
+                    role="user",
+                    model_alias="user_model",
+                    messages=({"role": "user", "content": "Write the opening message."},),
+                    parameters={},
+                ),
+                usersim_external.EpisodeLifecycleComplete(
+                    result={
+                        "trajectory_id": "trajectory",
+                        "conversation_messages": [],
+                        "conversation_status": False,
+                    }
+                ),
+            ]
+        ),
+        close=AsyncMock(),
+    )
+    monkeypatch.setattr(usersim_external.ProbeEpisodeRuntime, "from_resolved_row", lambda *_args, **_kwargs: runtime)
+
+    response = await server.run_request(request)
+
+    assert response.result is None
+    assert response.failure is not None
+    assert response.failure.stage == "agent"
+    assert response.failure.terminal is False
+    record = _episode_record(response.model_dump(mode="json"))
+    assert record["_ng_failure_terminal"] is False
+    assert "without an assistant_model invocation" in record["_ng_failure_message"]
+    runtime.close.assert_awaited_once()
+    assert [(name, path) for name, path, _ in client.calls[3:]] == [
+        ("user", f"/ng-rollout/{request.episode_id.capture_key}/v1/responses"),
+        ("assistant", "/v1/agent_sessions/close"),
+        ("user", "/v1/agent_sessions/close"),
+        ("resources", "/close_session"),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_non_retryable_assistant_response_failure_is_verified_as_reward_zero(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     server, client = _lifecycle_server()
+    assistant_observations = {
+        "source": "assistant",
+        "records": [
+            {
+                "kind": "agent_invocation",
+                "invocation_id": "root",
+                "conversation": [{"role": "user", "content": "Who developed you?"}],
+                "model_calls": [
+                    {
+                        "model_ref": {"type": "responses_api_models", "name": "policy"},
+                        "response_id": "policy-response",
+                    }
+                ],
+            }
+        ],
+    }
     client.responses = [
         *_seeded_participant_responses(),
-        _Response({}),
-        _Response({}),
+        _Response({"agent_observations": assistant_observations}),
+        _Response({"agent_observations": {"source": "user", "records": []}}),
         _Response(
             {
                 "reward": 0.0,
@@ -979,6 +1049,12 @@ async def test_non_retryable_assistant_response_failure_is_verified_as_reward_ze
     assert response.result.reward == 0.0
     assert response.result.mask_sample is False
     assert response.result.usersim_result.simulation_outcome["failure_attribution"] == "assistant_model"
+    record = _episode_record(response.model_dump(mode="json"))
+    observations = record["ng_agent_observations"]
+    assert observations["source"] == "assistant"
+    (message,) = observations["records"][0]["conversation"]
+    assert (message["role"], message["content"]) == ("user", "Who developed you?")
+    assert observations["records"][0]["model_calls"][0]["response_id"] == "policy-response"
     assert "/verify" in [path for _, path, _ in client.calls]
 
     model = ModelServerRef(type="responses_api_models", name="support")

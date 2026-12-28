@@ -1,16 +1,5 @@
-# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 
 import asyncio
 import importlib.util
@@ -152,6 +141,45 @@ async def test_opensandbox_runs_an_argument_list_without_the_sandbox_shell() -> 
             assert (await sandbox.exec("true", timeout_s=30)).return_code == 99
             trip = await sandbox.exec(["cat", "/tmp/trip"], timeout_s=30)
             assert (trip.return_code, trip.stdout) == (0, "tripped\n"), trip
+    finally:
+        await sandbox.stop()
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(
+    os.environ.get("RUN_OPENSANDBOX_TESTS") != "1", reason="Set RUN_OPENSANDBOX_TESTS=1 for live tests"
+)
+@pytest.mark.parametrize("background_exec", [True, False])
+async def test_opensandbox_reports_a_program_it_cannot_start_with_a_shells_exit_status(background_exec: bool) -> None:
+    """execd's own launch messages for an argument list's program read as 127 (not found) or 126 (not executable)."""
+    from omegaconf import OmegaConf
+
+    from nemo_gym.sandbox.providers.opensandbox.provider import ARGV_SDK_REQUIREMENT, _sdk_sends_argv
+
+    if not _sdk_sends_argv():
+        pytest.skip(f"Running an argument list on OpenSandbox needs {ARGV_SDK_REQUIREMENT}")
+    config_path = Path(__file__).parents[3] / "nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml"
+    config = OmegaConf.to_container(OmegaConf.load(config_path), resolve=True)["sandbox"]
+    config["opensandbox"]["create"].update(retries=0, timeout_s=180, request_timeout_s=180)
+    config["opensandbox"]["operations"].update(
+        retries=0, background_poll_interval_s=1, background_exec=background_exec
+    )
+    sandbox = AsyncSandbox({"opensandbox": config["opensandbox"]})
+    try:
+        async with asyncio.timeout(300):
+            await sandbox.start(SandboxSpec(image="python:3.13-slim", ttl_s=300, ready_timeout_s=120))
+            for command, return_code in [
+                (["nosuch-program"], 127),
+                (["/nosuch/dir/program"], 127),
+                (["/etc/hostname/program"], 127),
+                (["/etc/hostname"], 126),
+                (["/etc"], 126),
+            ]:
+                result = await sandbox.exec(command, timeout_s=30)
+                assert (result.return_code, result.error_type) == (return_code, None), (command, result)
+            # The same programs as shell text, where the sandbox's shell reports them.
+            assert (await sandbox.exec("nosuch-program", timeout_s=30)).return_code == 127
+            assert (await sandbox.exec("/etc/hostname", timeout_s=30)).return_code == 126
     finally:
         await sandbox.stop()
 
@@ -1104,6 +1132,45 @@ def test_sync_sandbox_facade_uses_public_provider_api(tmp_path: Path) -> None:
             assert "sync loop is closed" in str(e)
         else:
             raise AssertionError("expected closed sync sandbox to reject further calls")
+
+
+class FakeSnapshotSandboxProvider(FakeSandboxProvider):
+    def __init__(self, marker: str = "default") -> None:
+        super().__init__(marker)
+        self.snapshot_calls: list[tuple[SandboxHandle, str | None]] = []
+        self.restored: list[tuple[str, SandboxSpec]] = []
+
+    async def snapshot(self, handle: SandboxHandle, *, name: str | None = None) -> str:
+        self.snapshot_calls.append((handle, name))
+        return f"snap-{len(self.snapshot_calls)}"
+
+    async def wait_snapshot_ready(self, snapshot_id: str) -> None:
+        return None
+
+    async def delete_snapshot(self, snapshot_id: str) -> None:
+        return None
+
+    async def list_snapshots(self, prefix: str) -> list[Any]:
+        return []
+
+    async def create_from_snapshot(self, snapshot_id: str, spec: SandboxSpec) -> SandboxHandle:
+        self.restored.append((snapshot_id, spec))
+        return await self.create(spec)
+
+
+def test_sync_sandbox_facade_snapshots_and_starts_from_a_snapshot() -> None:
+    provider_name = f"fake-snapshot-{uuid4().hex}"
+    register_provider(provider_name, FakeSnapshotSandboxProvider)
+    spec = SandboxSpec(image="image:tag")
+
+    with Sandbox({provider_name: {}}) as source:
+        source.start(spec)
+        provider = FakeSandboxProvider.last_instance
+        assert source.snapshot(name="group-a") == "snap-1"
+        assert provider.snapshot_calls == [(provider.created_handles[0], "group-a")]
+    with Sandbox({provider_name: {}}) as restored:
+        restored.start(spec, snapshot_id="snap-1")
+        assert FakeSandboxProvider.last_instance.restored == [("snap-1", spec)]
 
 
 def test_sync_loop_runner_close_is_idempotent() -> None:

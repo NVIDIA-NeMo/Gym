@@ -7,10 +7,28 @@ domain: other
 description: V-STaR video spatio-temporal reasoning (2,094 items, each asked as five tasks - what, when and where
   in two orders). Up to 16 frames 1 second apart are sent as images; the answer is judged, the time span scored by
   temporal IoU and the 0-1000 grid boxes by per-second IoU, combined into mAM and mLGM.
-modality: text, image
+modality:
+- text
+- image
 licensing: CC-BY-NC-SA-4.0
 authors:
 - Pulkit Khandelwal
+maintainers:
+- pulkitkumar95
+capabilities:
+- multimodal_input_understanding
+- multimodal_input_understanding/temporal_media_understanding
+- multimodal_input_understanding/scene_understanding
+- reasoning
+- reasoning/spatial_temporal_reasoning
+- instruction_and_format_following
+- instruction_and_format_following/structured_output
+domains:
+- general
+primary_metric: mAM
+requirements:
+  gpu: false
+  network: allowlist
 reward:
   range:
   - 0.0
@@ -28,4 +46,8 @@ datasets:
 model_server: policy_model
 canonical_split: test
 prompt_source: prepared
+adopted_from:
+  source: https://github.com/V-STaR-Bench/V-STaR
+  ref: 1894682b15be0a0c0c5ab24be6e8252743cd6c2f  # pragma: allowlist secret
+  reconciled: '2026-11-18'
 lifecycle: active

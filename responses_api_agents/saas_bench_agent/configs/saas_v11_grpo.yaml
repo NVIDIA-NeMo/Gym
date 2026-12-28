@@ -1,0 +1,43 @@
+config_paths:
+- benchmarks/saas_bench_v11/config.yaml
+saas_v11_purpose: grpo
+saas_v11_token_profile: legacy
+saas_v11_context_tokens: 65536
+saas_v11_output_tokens: 16384
+saas_training_capture_root: ${oc.env:SAAS_GRPO_CAPTURE_ROOT}
+saas_bench_agent:
+  responses_api_agents:
+    saas_bench_agent:
+      tasks_dir: ${oc.env:SAAS_GRPO_TASKS_DIR}
+      training_capture_root: ${saas_training_capture_root}
+      concurrency: ${oc.select:saas_bench_concurrency,8}
+      slot_capacity: ${oc.select:saas_bench_slot_capacity,8}
+      max_steps: ${oc.select:saas_bench_max_steps,6}
+      agent_timeout: ${oc.select:saas_bench_agent_timeout,3600}
+      episode_timeout: ${oc.select:saas_bench_episode_timeout,5400}
+      datasets:
+      - name: saas_bench_v11_train
+        type: train
+        jsonl_fpath: ${oc.env:SAAS_GRPO_DATASET}
+        license: TBD
+        prompt_config: null
+        num_repeats: 1
+saas_bench_environment_server:
+  environment_servers:
+    single_agent_turn_legacy:
+      entrypoint: app.py
+      agent_server:
+        type: responses_api_agents
+        name: saas_bench_agent
+      resources_server:
+        type: resources_servers
+        name: saas_bench_resources
+      default_episode_timeout_seconds: 5760
+      cleanup_timeout_seconds: 180
+saas_bench_resources:
+  resources_servers:
+    saas_bench:
+      llm_rubric_manifest: ${oc.env:SAAS_GRPO_RUBRIC_MANIFEST}
+      llm_judge_config_path: ${oc.env:SAAS_GRPO_JUDGE_CONFIG}
+      llm_judge_secret_file: ${oc.env:SAAS_GRPO_JUDGE_SECRET_FILE,null}
+      training_capture_root: ${saas_training_capture_root}

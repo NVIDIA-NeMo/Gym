@@ -6,10 +6,29 @@ integration_profile: custom-gym-verifier
 domain: other
 description: Molmo2-VideoTrackEval text-referred video point tracking (3,147 expressions in five categories).
   The model reports a point per visible matching object in frames 1 second apart, scored by mask-membership F1.
-modality: text, image
+modality:
+- text
+- image
 licensing: ODC-BY-1.0
 authors:
 - Pulkit Khandelwal
+maintainers:
+- pulkitkumar95
+capabilities:
+- multimodal_input_understanding
+- multimodal_input_understanding/scene_understanding
+- multimodal_input_understanding/temporal_media_understanding
+- multimodal_input_understanding/cross_modal_understanding
+- reasoning
+- reasoning/spatial_temporal_reasoning
+- instruction_and_format_following
+- instruction_and_format_following/structured_output
+domains:
+- general
+primary_metric: f1
+requirements:
+  gpu: false
+  network: no-network
 reward:
   range:
   - 0.0

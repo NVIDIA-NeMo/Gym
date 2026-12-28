@@ -45,6 +45,7 @@ from nemo_gym.agents import (
     AgentContinuationRequirements,
     AgentSeedSessionRequest,
     AgentSeedSessionResponse,
+    reported_agent_outcome,
 )
 from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import (
@@ -57,11 +58,17 @@ from nemo_gym.config import (
     get_first_server_config_dict,
 )
 from nemo_gym.core import (
+    AGENT_TIMEOUT,
     JUDGE_FAILED,
+    PROVIDER_OOM_KILLED,
+    EvaluationExclusion,
     FailureBoundary,
+    FailureClass,
+    FailureReport,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NgFailureEvent,
+    OutcomeAction,
     verifier_invocation_context,
 )
 from nemo_gym.metrics import compute_aggregate_metrics
@@ -79,10 +86,14 @@ from nemo_gym.server_runtime import (
     CleanupContext,
     handled_episode_failure,
 )
+from nemo_gym.trajectory import NG_AGENT_SANDBOX_OBSERVATION_KEY, SandboxObservation
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint, monotonic_timeout
 
 
 LOGGER = logging.getLogger(__name__)
+
+# An agent can see its time limit a moment before the deadline it was given, for example when a timer fires early.
+_TIME_LIMIT_SEEN_EARLY_SECONDS = 0.1
 
 
 class SWETConfig(BaseEnvironmentServerConfig):
@@ -106,12 +117,16 @@ class SWETConfig(BaseEnvironmentServerConfig):
     user_context_chars: int = Field(default=3000, gt=0)
     max_resumes: int = Field(default=15, ge=0, le=15)
     scoring_profile: Literal["reference", "judge_all"] = "reference"
+    accept_judge_refusals: bool = False
     protocol_profile: Literal["reference", "smoke"] = "reference"
     setup_timeout_seconds: float = Field(default=1800, gt=0, allow_inf_nan=False)
     activation_timeout_seconds: float = Field(default=1800, gt=0, allow_inf_nan=False)
     interaction_timeout_seconds: float = Field(default=4800, gt=0, allow_inf_nan=False)
     grading_timeout_seconds: float = Field(default=1800, gt=0, allow_inf_nan=False)
     cleanup_timeout_seconds: float = Field(default=300, gt=0, allow_inf_nan=False)
+    # The time kept, before the interaction deadline, for the candidate's reply to an activation that it stops at its
+    # own time limit. 0 gives the candidate the whole remaining budget, and the deadline close then ends the run.
+    activation_reply_reserve_seconds: float = Field(default=60, ge=0, allow_inf_nan=False)
 
 
 def memory_mib(value: str) -> int:
@@ -124,6 +139,28 @@ def memory_mib(value: str) -> int:
     if result <= 0:
         raise ValueError("Task memory must be positive")
     return result
+
+
+def candidate_memory_limit(response: NeMoGymResponse) -> bool:
+    """Only the provider-confirmed OOM of the executing candidate sandbox supplies the benchmark's zero."""
+    outcome = reported_agent_outcome(response)
+    if response.status != "failed" or outcome is None or outcome.failure_kind != PROVIDER_OOM_KILLED:
+        return False
+    observation = SandboxObservation.model_validate_json(
+        (response.metadata or {}).get(NG_AGENT_SANDBOX_OBSERVATION_KEY, "")
+    )
+    report = FailureReport.model_validate((response.model_extra or {}).get("failure_report"))
+    event = report.events.get(observation.failure_id)
+    return (
+        observation.role == "agent"
+        and observation.stage == "agent"
+        and observation.outcome == "oom"
+        and event is not None
+        and event.boundary == FailureBoundary.SANDBOX
+        and event.failure_kind == PROVIDER_OOM_KILLED
+        and not report.omitted
+        and report.failure_id is None
+    )
 
 
 @dataclass
@@ -147,6 +184,8 @@ class Episode:
     runtime: RuntimeProvisioner | None = None
     interaction_started: float | None = None
     interaction_deadline: float | None = None
+    # Whether the interaction budget, not the activation timeout, set the current activation's time limit.
+    budget_set_time_limit: bool = False
     cleanup_receipts: dict = field(default_factory=dict)
     dependency_token: str = field(default_factory=lambda: uuid4().hex + uuid4().hex)
     dependency_access: DependencyAccess | None = None
@@ -179,7 +218,16 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
         result.agent_metrics.update(benchmark)
         result.key_metrics = {
             name: benchmark[name]
-            for name in ("MeanJudge", "pass@1", "stable_solve_rate", "pass2", "graded", "masked", "missing")
+            for name in (
+                "MeanJudge",
+                "pass@1",
+                "stable_solve_rate",
+                "pass2",
+                "graded",
+                "masked",
+                "excluded",
+                "missing",
+            )
         }
         return result
 
@@ -202,6 +250,7 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
         steps = []
         stage = "seed"
         activation_attempted = False
+        candidate_oom = False
 
         async def release_runtime() -> None:
             if state.runtime:
@@ -307,6 +356,17 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
                 turn_deadline = min(monotonic() + self.config.activation_timeout_seconds, state.interaction_deadline)
                 activation_attempted = True
                 started = monotonic()
+                # The candidate stops itself before the interaction deadline, so that its own reply, with its output,
+                # usage and the agent outcome that names its time limit, arrives before the deadline close. It keeps
+                # at least half of what is left of the budget, so an activation that starts late still runs.
+                candidate_deadline = min(
+                    turn_deadline,
+                    max(
+                        state.interaction_deadline - self.config.activation_reply_reserve_seconds,
+                        (started + state.interaction_deadline) / 2,
+                    ),
+                )
+                state.budget_set_time_limit = candidate_deadline < turn_deadline
                 collection_deadline = min(
                     turn_deadline + self.config.cleanup_timeout_seconds, state.interaction_deadline
                 )
@@ -317,7 +377,9 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
                             self._activation_path(request),
                             json=next_input.model_copy(
                                 update={
-                                    "metadata": {"agent_timeout_sec": str(max(0.001, turn_deadline - monotonic()))},
+                                    "metadata": {
+                                        "agent_timeout_sec": str(max(0.001, candidate_deadline - monotonic()))
+                                    },
                                 }
                             ),
                             headers={AGENT_ACTIVATION_HEADER: str(activation_id)},
@@ -348,6 +410,9 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
                 if activation.activation_id != activation_id:
                     raise ValueError("Candidate returned an unexpected activation ID")
                 activations.append(activation)
+                if candidate_memory_limit(activation.response):
+                    candidate_oom = True
+                    break
                 if activation.response.status == "failed" or activation.response.error:
                     raise RuntimeError("Candidate execution failed: " + activation.response.model_dump_json())
                 stage = "agent"
@@ -359,9 +424,12 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
             stage = "cleanup"
             await agent_cleanup.close()
             stage = "verification"
-            # Interaction scoring is part of grading, so its captured calls belong to this verifier invocation.
-            with verifier_invocation_context(f"verify-{uuid4().hex}"):
-                verification = await self._verify(state, initial, activations)
+            if candidate_oom:
+                verification = self._candidate_oom_result(state, initial, activations)
+            else:
+                # Interaction scoring belongs to the verifier invocation.
+                with verifier_invocation_context(f"verify-{uuid4().hex}"):
+                    verification = await self._verify(state, initial, activations)
             trajectory = agent_close.trajectory
             if verification.get("judge_capture_episode"):
                 trajectory = await collect_judge_evidence(
@@ -620,7 +688,18 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
         if turn >= self.config.max_resumes:
             return UserTurn(activation_id=activation.activation_id, kind="stop", stop_reason="max_resumes")
         remaining = self._remaining_interaction_seconds(state)
-        if remaining <= 0:
+        # A candidate that stopped at its time limit inside the reply reserve was given what was left of the budget.
+        # Its agent outcome names that limit; the invocation's stop reason can name another error of the same run.
+        # When the budget set that limit, a stop the candidate saw a moment early still falls to the budget; a stop
+        # at the activation timeout keeps the exact boundary.
+        outcome = reported_agent_outcome(activation.response)
+        reserve = self.config.activation_reply_reserve_seconds
+        if state.budget_set_time_limit:
+            reserve += _TIME_LIMIT_SEEN_EARLY_SECONDS
+        budget_ended_activation = (
+            outcome is not None and outcome.failure_kind == AGENT_TIMEOUT and remaining <= reserve
+        )
+        if remaining <= 0 or budget_ended_activation:
             return UserTurn(
                 activation_id=activation.activation_id, kind="stop", stop_reason="session_budget_exhausted"
             )
@@ -744,6 +823,26 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
             metadata={"simulator_turn_discarded": True},
         )
 
+    def _candidate_oom_result(
+        self, state: Episode, initial: NeMoGymResponseCreateParamsNonStreaming, activations: list[CandidateTurn]
+    ) -> dict:
+        result = {
+            "responses_create_params": initial,
+            "response": episode_response(activations),
+            "task_id": state.task.task_id,
+            "reward": 0.0,
+            "mask_sample": False,
+            "evaluation_completed": True,
+            "judge_score": None,
+            "scoring_profile": self.config.scoring_profile,
+            "protocol_profile": self.config.protocol_profile,
+            "failure_kind": PROVIDER_OOM_KILLED,
+            "failure_outcome_action": OutcomeAction.COUNT_AS_ZERO,
+            "failure_outcome_attribution": FailureClass.MODEL,
+        }
+        (state.directory / "verification.json").write_text(SWETResult.model_validate(result).model_dump_json(indent=2))
+        return result
+
     async def _verify(
         self,
         state: Episode,
@@ -835,6 +934,37 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
                 )
         except TimeoutError:
             result["interaction_metrics_error"] = "Grading deadline exhausted"
+        if self.config.accept_judge_refusals and result.get("judge_failure_cause") == "judge_refused":
+            try:
+                async with asyncio.timeout(self.config.grading_timeout_seconds):
+                    result["retained_submission"] = await state.runtime.retain_submission(
+                        state.session_id, state.directory / "submission"
+                    )
+                (state.directory / "regrade-task.json").write_text(
+                    json.dumps(
+                        {
+                            "source_revision": SOURCE_REVISION,
+                            "task": state.task.model_dump(mode="json"),
+                            "scoring_profile": self.config.scoring_profile,
+                            "protocol_profile": self.config.protocol_profile,
+                            "submission": result["retained_submission"],
+                        },
+                        indent=2,
+                    )
+                )
+            except Exception as error:
+                LOGGER.exception("SWE-Together could not retain the refused submission")
+                result.update(
+                    judge_failure_cause="submission_retention_failed",
+                    refusal_retention_error=f"{type(error).__name__}: {error}",
+                )
+            else:
+                result["evaluation_exclusion"] = EvaluationExclusion(
+                    reason="judge_refused", policy="swe_together.accept_judge_refusals"
+                ).model_dump()
+                result["failure_kind"] = None
+                result.pop("_ng_failure_class")
+                result.pop("_ng_failure_judge_error")
         (state.directory / "auxiliary-model-calls.json").write_text(
             json.dumps({"simulator": state.simulator_model.calls, "interaction": auxiliary.calls}, indent=2)
         )

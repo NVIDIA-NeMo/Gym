@@ -19,11 +19,12 @@ from nemo_gym.data.tasks.harbor.dataset_config import (
     apply_dataset_config,
     read_dataset_config,
 )
-from nemo_gym.data.tasks.harbor.digest import content_hash, context_digest
+from nemo_gym.data.tasks.harbor.digest import content_hash, context_digest, dockerignore, is_ignored
 from nemo_gym.data.tasks.harbor.dockerfile import (
     BaseImageConfig,
     DockerfileNeedsBuild,
     ImageConfigRequired,
+    OverlayCopy,
     OverlayRun,
     OverlayWorkdir,
     parse_dockerfile,
@@ -163,7 +164,9 @@ class HarborTask:
 
     ``overlay`` is Gym-derived data, not a Harbor field: the Dockerfile's ``RUN`` lines
     (with the ``WORKDIR``, ``ENV`` and ``USER`` in effect for each) that the server runs
-    in the pulled base image at seed. Empty for a prebuilt image or a pull-mode Dockerfile.
+    in the pulled base image at seed, and its ``COPY`` lines (:class:`OverlayCopy`), whose sources the server
+    uploads from ``environment/`` at their place among the ``RUN`` lines. Empty for a prebuilt image or a
+    pull-mode Dockerfile.
 
     ``overlay_workdirs`` are the Dockerfile's ``WORKDIR`` instructions for an overlay-mode task,
     in order with the user in effect at each, so the server creates every one of them as a build
@@ -249,7 +252,7 @@ class HarborTask:
     workdir: str | None
     env: dict[str, str]
     user: str | None
-    overlay: tuple[OverlayRun, ...] = ()
+    overlay: tuple[OverlayRun | OverlayCopy, ...] = ()
     sandbox_user: str | None = None
     built_image: str | None = None
     context_id: str | None = None
@@ -354,7 +357,26 @@ def _build_required(dockerfile: Path, reason: Exception, root: Path) -> HarborTa
     )
 
 
-def dockerfile_base_image(task_folder: Path, declared_image: str | None) -> str | None:
+def copy_sources_need_build(context: Path, overlay: tuple[OverlayRun | OverlayCopy, ...]) -> str | None:
+    """Why the overlay cannot reproduce the ``COPY`` lines, or ``None``. The loader and the build planner both ask."""
+    ignored = dockerignore(context)
+    for step in (step for step in overlay if isinstance(step, OverlayCopy)):
+        for source in step.sources:
+            path = context / source
+            if path.is_symlink() or not path.exists():
+                return f"{step.command}: {source!r} is missing or a link"
+            # A linked folder higher up the path would upload files from outside the task; docker build keeps
+            # links inside the context, so such a source goes to a build.
+            if not path.resolve().is_relative_to(context.resolve()):
+                return f"{step.command}: {source!r} leaves the build context through a link"
+            if is_ignored(source):
+                return f"{step.command}: {source!r} is a name the task digest skips"
+            if source != "." and ignored(source):
+                return f"{step.command}: {source!r} is left out by .dockerignore"
+    return None
+
+
+def dockerfile_base_image(task_folder: Path, declared_image: str | None, *, allow_copy: bool = False) -> str | None:
     """The image whose recorded configuration the task's Dockerfile resolves against, if it has one.
 
     A prebuilt ``docker_image`` already holds whatever its Dockerfile's ``RUN`` lines did, so only a
@@ -365,7 +387,7 @@ def dockerfile_base_image(task_folder: Path, declared_image: str | None) -> str 
     if not dockerfile.is_file():
         return None
     try:
-        parsed = parse_dockerfile(dockerfile.read_text())
+        parsed = parse_dockerfile(dockerfile.read_text(), allow_copy=allow_copy)
     except (DockerfileNeedsBuild, UnicodeDecodeError):
         return None
     if declared_image is not None and parsed.has_runs:
@@ -393,6 +415,48 @@ def read_instruction(path: Path) -> str:
     while removed_canary and lines and not lines[0].strip():
         lines.pop(0)
     return "\n".join(lines)
+
+
+def _verifier_network_from_its_environment(path: Path, config: HarborTaskConfig) -> HarborTaskConfig:
+    """``config`` with a restriction on ``[verifier.environment]`` resolved into ``[verifier]``, as Harbor resolves it.
+
+    A ``[verifier.environment]`` makes verification separate. Harbor starts a separate verifier's sandbox under the
+    baseline of ``[verifier.environment]`` and switches to an explicit ``[verifier]`` policy only around grading
+    (``resolve_trial_network_plan``, ``Trial._phase_network_policy``); so ``allow_internet = false`` there alone leaves
+    the verifier without network throughout. Gym applies one policy for the verifier sandbox's whole lifetime, image
+    startup and health checks included: the ``[verifier]`` one, as the sandbox's egress policy at its creation (refused
+    at seed on a provider that cannot enforce one), reported as ``verifier_network``. So the environment's restriction
+    becomes the ``[verifier]`` policy when ``[verifier]`` names none, and the environment is left public. An explicit
+    ``[verifier]`` policy is kept only when it is the environment's (the same mode and ``allowed_hosts`` as written, so
+    Harbor makes no switch either); one Harbor would switch to around grading is refused rather than applied from the
+    sandbox's creation.
+
+    Each table's ``allowed_hosts`` is checked against its own ``network_mode`` first, so hosts on a ``[verifier]``
+    without an allowlist are refused rather than overwritten by the inherited policy. A multi-step task's steps resolve
+    their own verifier environments, so its ``[verifier.environment]`` is kept as written and a restriction there is
+    refused below.
+    """
+    verifier = config.verifier
+    environment = verifier.environment
+    if config.steps or environment is None or environment.network_mode == "public":
+        return config
+    for name, table in (("verifier", verifier), ("verifier.environment", environment)):
+        if table.allowed_hosts and table.network_mode != "allowlist":
+            raise HarborTaskError(f"{path}: [{name}] allowed_hosts is only valid when network_mode='allowlist'")
+    baseline = (environment.network_mode, list(environment.allowed_hosts or []))
+    explicit = (verifier.network_mode, list(verifier.allowed_hosts or []))
+    if verifier.network_mode is not None and explicit != baseline:
+        raise HarborTaskError(
+            f"{path}: the [verifier] network policy (network_mode={explicit[0]!r}, allowed_hosts={explicit[1]}) "
+            f"differs from the restricted [verifier.environment] one (network_mode={baseline[0]!r}, "
+            f"allowed_hosts={baseline[1]}). Harbor starts the separate verifier under [verifier.environment]'s policy "
+            "and switches to [verifier]'s only around grading; Gym applies one policy for the verifier sandbox's whole "
+            "lifetime, so a [verifier] policy that needs that switch is not supported (leave [verifier].network_mode "
+            "unset to inherit the environment's, or set the same policy)"
+        )
+    inherited = {"network_mode": environment.network_mode, "allowed_hosts": environment.allowed_hosts}
+    public = environment.model_copy(update={"network_mode": "public", "allowed_hosts": None})
+    return config.model_copy(update={"verifier": verifier.model_copy(update={**inherited, "environment": public})})
 
 
 def load_task(path: Path, *, root: Path | None = None, image_configs: Mapping[str, Any] | None = None) -> HarborTask:
@@ -433,6 +497,7 @@ def load_task(path: Path, *, root: Path | None = None, image_configs: Mapping[st
         config = apply_dataset_config(config, path.name, dataset)
     except ValueError as exc:
         raise HarborTaskError(str(exc)) from exc
+    config = _verifier_network_from_its_environment(path, config)
 
     phases = {"environment": config.environment, "agent": config.agent, "verifier": config.verifier}
     if config.verifier.environment is not None:
@@ -502,7 +567,7 @@ def load_task(path: Path, *, root: Path | None = None, image_configs: Mapping[st
     workdir = environment.workdir
     env = dict(environment.env)
     user: str | None = None
-    overlay: tuple[OverlayRun, ...] = ()
+    overlay: tuple[OverlayRun | OverlayCopy, ...] = ()
     overlay_workdirs: tuple[OverlayWorkdir, ...] = ()
     resolved = None
     base_known = False
@@ -537,7 +602,7 @@ def load_task(path: Path, *, root: Path | None = None, image_configs: Mapping[st
         except (OSError, UnicodeDecodeError) as exc:
             raise HarborTaskError(f"{dockerfile}: {exc}") from exc
         try:
-            parsed = parse_dockerfile(dockerfile_text)
+            parsed = parse_dockerfile(dockerfile_text, allow_copy=dataset.overlay_copy)
         except DockerfileNeedsBuild as exc:
             # Build mode: prepare built the context once and recorded the image next to the tasks. A task that
             # declares docker_image runs it, unless prepare built its own Dockerfile for it under `builds.force`
@@ -587,7 +652,12 @@ def load_task(path: Path, *, root: Path | None = None, image_configs: Mapping[st
             # image starts, so a moved tag cannot change the image under the recorded settings.
             pinned_image = str(record.get("image") or "") if base is not None else ""
             try:
-                resolved = resolve_dockerfile(parsed, base)
+                candidate = resolve_dockerfile(parsed, base)
+                reason = copy_sources_need_build(dockerfile.parent, candidate.runs)
+                if reason is not None:
+                    # A COPY the overlay cannot reproduce: the same build fallback as an unresolvable expansion.
+                    raise DockerfileNeedsBuild(reason)
+                resolved = candidate
             except ImageConfigRequired as exc:
                 raise HarborTaskError(
                     f"{dockerfile}: {exc}, and the configuration of base image {parsed.image!r} is not recorded "
@@ -601,7 +671,7 @@ def load_task(path: Path, *, root: Path | None = None, image_configs: Mapping[st
                     logger.debug("%s: %s; the declared image %s runs as is", dockerfile, exc, image)
                     base_known = False
                 else:
-                    # An expansion the overlay cannot resolve: a build, unless prepare already built it.
+                    # An expansion or COPY the overlay cannot reproduce: a build, unless prepare already built it.
                     built = recorded_builds().get(MAIN_SERVICE)
                     if built is None:
                         raise _build_required(dockerfile, exc, root) from exc

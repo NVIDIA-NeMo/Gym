@@ -42,6 +42,8 @@ class DirectHTTPToolAccess(BaseModel):
     name: str = Field(min_length=1, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
     required: bool
     base_url: AnyHttpUrl
+    # A tool host in this named member of the lent sandbox group. The agent checks the binding when it borrows.
+    sandbox_sidecar: str | None = Field(default=None, min_length=1, exclude_if=lambda value: value is None)
     cookies: dict[str, str] = Field(default_factory=dict)
     headers: dict[str, str] = Field(default_factory=dict)
 

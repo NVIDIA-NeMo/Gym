@@ -511,10 +511,10 @@ def test_an_opencode_2_download_is_kept_only_with_its_pinned_digest(sandbox, pin
 
 def test_an_opencode_2_download_without_a_digest_for_this_platform_is_refused(sandbox):
     root, env = sandbox
-    opencode2_release(root)
     result = install_opencode2(root, env, "unknown-arch=" + "0" * 64)
-    assert result.returncode == 1
+    assert result.returncode == os.EX_CONFIG
     assert "No pinned SHA-256 for opencode-linux-" in result.stderr
+    assert not (root / "packages.log").exists()
     assert not (root / "download.log").exists()
 
 

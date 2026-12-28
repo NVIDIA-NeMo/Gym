@@ -8,21 +8,25 @@ boundary so the suite runs on a login node without OSWorld installed.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List, Literal, Optional
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 import ray
 from fastapi.testclient import TestClient
+from omegaconf import OmegaConf
 
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME, AggregateMetricsRequest, ModelServerRef
-from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.core import FailureHeader, NeMoGymResponseCreateParamsNonStreaming, NgFailureEvent
 from responses_api_agents.osworld_agent.app import (
+    OSWORLD_GROUP_SNAPSHOT_PREFIX,
     OSWorldAgent,
     OSWorldAgentConfig,
     OSWorldRunRequest,
@@ -2627,3 +2631,237 @@ def test_a_sandbox_start_failure_keeps_its_own_fields_beside_the_generic_typing(
     ).model_dump(mode="json")
     assert _failure_event(row)["operation"] == "osworld.sandbox_start"
     assert (row["failure_kind"], row["sandbox_provider"]) == ("infrastructure_error", "docker")
+
+
+def _fork_request(rollout_index: int, *, active: list[int] | None = None, **extra: Any) -> OSWorldRunRequest:
+    return OSWorldRunRequest.model_validate(
+        {
+            **make_run_request(osworld_task=DEFAULT_OSWORLD_TASK).model_dump(),
+            "_ng_group_id": "group-7",
+            "_ng_group_attempt": 0,
+            "_ng_rollout_index": rollout_index,
+            "_ng_group_rollout_indices": [0, 1, 2] if active is None else active,
+            **extra,
+        }
+    )
+
+
+class TestForkRolloutGroups:
+    def test_fork_requires_a_sandbox_provider(self) -> None:
+        with pytest.raises(ValueError, match="fork_rollout_groups requires sandbox_provider"):
+            OSWorldAgent(config=make_config(fork_rollout_groups=True), server_client=MagicMock(spec=ServerClient))
+
+    def test_fork_refuses_multiple_workers(self) -> None:
+        from nemo_gym.server_runtime.base_server import refuse_unsupported_num_workers
+
+        agent = OSWorldAgent(
+            config=make_config(sandbox_provider="osworld_sandbox", fork_rollout_groups=True, num_workers=2),
+            server_client=MagicMock(spec=ServerClient),
+        )
+        with pytest.raises(ValueError, match="needs num_workers=1: fork_rollout_groups"):
+            refuse_unsupported_num_workers(agent)
+
+        single_worker = OSWorldAgent(
+            config=make_config(sandbox_provider="osworld_sandbox", fork_rollout_groups=True, num_workers=1),
+            server_client=MagicMock(spec=ServerClient),
+        )
+        refuse_unsupported_num_workers(single_worker)
+
+    @pytest.mark.parametrize("weights", [{"a": 0.0}, {"a": -1.0}, {"a": float("inf")}, {" ": 1.0}])
+    def test_image_weights_must_be_positive(self, weights: dict[str, float]) -> None:
+        with pytest.raises(ValueError, match="sandbox_image_weights"):
+            make_config(sandbox_image_weights=weights)
+
+    @patch("responses_api_agents.osworld_agent.app.with_sandbox_provider")
+    @patch("responses_api_agents.osworld_agent.app.get_first_server_config_dict")
+    @patch("responses_api_agents.osworld_agent.app._prepare_osworld_snapshot_remote")
+    @patch("responses_api_agents.osworld_agent.app._run_osworld_task_remote")
+    @patch("asyncio.to_thread")
+    async def test_one_setup_snapshot_serves_every_rollout_of_the_group(
+        self,
+        mock_to_thread,
+        mock_run_remote,
+        mock_prepare_remote,
+        mock_get_first_server_config_dict,
+        mock_with_sandbox_provider,
+    ) -> None:
+        prepare_future, run_future = MagicMock(name="prepare"), MagicMock(name="run")
+        mock_prepare_remote.options.return_value.remote.return_value = prepare_future
+        mock_run_remote.options.return_value.remote.return_value = run_future
+        mock_to_thread.side_effect = lambda _fn, future, **_kwargs: (
+            "snap-1" if future is prepare_future else dict(DEFAULT_RUN_RESULT)
+        )
+        provider = MagicMock()
+        provider.delete_snapshot = AsyncMock()
+
+        async def with_provider(config, call):
+            assert config == {"e2b": {"create": {"template": "base"}}}
+            return await call(provider)
+
+        mock_with_sandbox_provider.side_effect = with_provider
+        server_client = make_server_client(
+            mock_get_first_server_config_dict, osworld_sandbox={"e2b": {"create": {"template": "base"}}}
+        )
+        agent = OSWorldAgent(
+            config=make_config(
+                sandbox_provider="osworld_sandbox",
+                sandbox_spec={"image": "osworld-slim"},
+                fork_rollout_groups=True,
+                fork_post_setup_settle_s=20.0,
+                sandbox_image_weights={"osworld-slim-v2": 1.0},
+            ),
+            server_client=server_client,
+        )
+
+        responses = await asyncio.gather(*(agent.run(_fork_request(index)) for index in (2, 0, 1)))
+
+        assert [response.reward for response in responses] == [1.0, 1.0, 1.0]
+        assert mock_prepare_remote.options.return_value.remote.call_count == 1
+        task_config, prepare_kwargs = mock_prepare_remote.options.return_value.remote.call_args.args
+        assert task_config["id"] == "test-task-001"
+        assert prepare_kwargs["sandbox_provider_config"] == {"e2b": {"create": {"template": "base"}}}
+        assert prepare_kwargs["sandbox_spec"]["image"] == "osworld-slim-v2"
+        assert prepare_kwargs["post_setup_settle_s"] == 20.0
+        assert prepare_kwargs["snapshot_name"].startswith(OSWORLD_GROUP_SNAPSHOT_PREFIX)
+        started_from = [
+            call_args.args[1]["sandbox_snapshot_id"]
+            for call_args in mock_run_remote.options.return_value.remote.call_args_list
+        ]
+        assert started_from == ["snap-1", "snap-1", "snap-1"]
+        provider.delete_snapshot.assert_awaited_once_with("snap-1")
+
+        # Without the same-state requirement a re-sent row still gets a fresh guest.
+        assert (await agent.run(_fork_request(0))).reward == 1.0
+        assert "sandbox_snapshot_id" not in mock_run_remote.options.return_value.remote.call_args.args[1]
+        assert mock_prepare_remote.options.return_value.remote.call_count == 1
+
+    @patch("responses_api_agents.osworld_agent.app.with_sandbox_provider")
+    @patch("responses_api_agents.osworld_agent.app.get_first_server_config_dict")
+    @patch("responses_api_agents.osworld_agent.app._prepare_osworld_snapshot_remote")
+    @patch("responses_api_agents.osworld_agent.app._run_osworld_task_remote")
+    @patch("ray.get", side_effect=lambda ref, **_kwargs: ref)
+    async def test_flashreinforce_late_claim_requires_a_new_snapshot_for_all_siblings(
+        self, _get, run_remote, prepare_remote, get_config, with_provider, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("OSWORLD_FORK_ROLLOUT_GROUPS", raising=False)
+        configs = Path(__file__).resolve().parents[3] / "benchmarks/osworld/configs"
+        profile = OmegaConf.load(configs / "osworld_nemo_rl_agentenv_flashreinforce.yaml")
+        settings = profile.osworld_nano_omni_agent.responses_api_agents.osworld_agent
+        indices = [0, 1, 2, 3]
+        agent = OSWorldAgent(
+            config=make_config(
+                sandbox_provider="osworld_sandbox",
+                fork_rollout_groups=settings.fork_rollout_groups,
+                fork_require_snapshot=settings.fork_require_snapshot,
+                fork_claim_timeout_s=0.02,
+                concurrency=len(indices),
+            ),
+            server_client=make_server_client(get_config, osworld_sandbox={"e2b": {}}),
+        )
+        prepare = prepare_remote.options.return_value.remote
+        prepare.side_effect = ["snap-0", "snap-1"]
+        run = run_remote.options.return_value.remote
+        run.side_effect = lambda *_args: dict(DEFAULT_RUN_RESULT)
+        expired = asyncio.Event()
+        delete = AsyncMock(side_effect=lambda _snapshot_id: expired.set())
+
+        async def release(_config, call_provider):
+            await call_provider(SimpleNamespace(delete_snapshot=delete))
+
+        with_provider.side_effect = release
+
+        def request(index: int, attempt: int) -> OSWorldRunRequest:
+            return _fork_request(index, active=indices, _ng_group_attempt=attempt, rollout_purpose="training")
+
+        assert (await agent.run(request(0, 0))).reward == 1.0
+        # Wait for the real registry's timeout and cleanup, not a guessed sleep.
+        await asyncio.wait_for(expired.wait(), timeout=2)
+        with pytest.raises(NgFailureEvent, match="group-7:0:test-task-001") as late:
+            await agent.run(request(1, 0))
+        assert late.value.failure_kind == "infrastructure_error"
+        assert run.call_count == prepare.call_count == 1
+
+        # Mirror NeMo RL's prompt_group retry, including the sibling that already finished.
+        responses = await asyncio.gather(*(agent.run(request(index, 1)) for index in indices))
+        assert all(response.reward == 1.0 for response in responses)
+        assert prepare.call_count == 2
+        assert [c.args[1]["sandbox_snapshot_id"] for c in run.call_args_list] == ["snap-0"] + ["snap-1"] * 4
+        assert delete.await_args_list == [call("snap-0"), call("snap-1")]
+
+    @patch("responses_api_agents.osworld_agent.app.get_first_server_config_dict")
+    @patch.object(OSWorldAgent, "_run_rollout")
+    @patch.object(OSWorldAgent, "_claim_group_snapshot", return_value=None)
+    @pytest.mark.parametrize(
+        ("request_extra", "setup_error", "reason"),
+        [
+            ({"_ng_group_id": None}, None, "Missing _ng_group_id"),
+            ({"_ng_group_rollout_indices": [1]}, None, "must be unique and contain _ng_rollout_index"),
+            ({}, None, "rollout 0 already claimed"),
+            ({}, RuntimeError("snapshot refused"), "snapshot refused"),
+        ],
+    )
+    def test_required_snapshot_failure_reaches_the_caller_as_http_500(
+        self, claim, run, get_config, request_extra: dict, setup_error: Exception | None, reason: str
+    ) -> None:
+        claim.side_effect = setup_error
+        agent = OSWorldAgent(
+            config=make_config(
+                sandbox_provider="osworld_sandbox", fork_rollout_groups=True, fork_require_snapshot=True
+            ),
+            server_client=make_server_client(get_config, osworld_sandbox={"e2b": {}}),
+        )
+        app = agent.setup_webserver()
+        agent.setup_exception_middleware(app)
+        request = _fork_request(0, **request_extra)
+        response = TestClient(app).post("/run", json=request.model_dump(mode="json"))
+
+        assert response.status_code == 500
+        report = FailureHeader.decode(response.headers)
+        event = report.events[report.failure_id]
+        assert event.failure_kind == "infrastructure_error"
+        assert event.operation == "osworld.sandbox_fork_failure"
+        assert reason in event.failure_reason
+        run.assert_not_awaited()
+
+    @patch("responses_api_agents.osworld_agent.app.get_first_server_config_dict")
+    @patch("responses_api_agents.osworld_agent.app._prepare_osworld_snapshot_remote")
+    @patch("responses_api_agents.osworld_agent.app._run_osworld_task_remote")
+    @patch("asyncio.to_thread")
+    async def test_rows_without_group_identity_start_fresh(
+        self, mock_to_thread, mock_run_remote, mock_prepare_remote, mock_get_first_server_config_dict, caplog
+    ) -> None:
+        mock_run_remote.options.return_value.remote.return_value = MagicMock()
+        mock_to_thread.return_value = DEFAULT_RUN_RESULT
+        agent = OSWorldAgent(
+            config=make_config(sandbox_provider="osworld_sandbox", fork_rollout_groups=True),
+            server_client=make_server_client(mock_get_first_server_config_dict, osworld_sandbox={"e2b": {}}),
+        )
+
+        with caplog.at_level("WARNING", logger="nemo_gym.osworld_agent"):
+            await agent.run(make_run_request(osworld_task=DEFAULT_OSWORLD_TASK))
+            await agent.run(make_run_request(osworld_task=DEFAULT_OSWORLD_TASK))
+
+        mock_prepare_remote.options.return_value.remote.assert_not_called()
+        assert "sandbox_snapshot_id" not in mock_run_remote.options.return_value.remote.call_args.args[1]
+        warnings = [r for r in caplog.records if "_ng_group_rollout_indices" in r.message]
+        assert len(warnings) == 1
+
+    @patch("responses_api_agents.osworld_agent.app.get_first_server_config_dict")
+    @patch("responses_api_agents.osworld_agent.app._prepare_osworld_snapshot_remote")
+    @patch("responses_api_agents.osworld_agent.app._run_osworld_task_remote")
+    @patch("asyncio.to_thread")
+    async def test_a_failed_group_setup_is_an_infrastructure_failure(
+        self, mock_to_thread, mock_run_remote, mock_prepare_remote, mock_get_first_server_config_dict
+    ) -> None:
+        mock_prepare_remote.options.return_value.remote.return_value = MagicMock()
+        mock_to_thread.side_effect = RuntimeError("snapshot refused")
+        agent = OSWorldAgent(
+            config=make_config(sandbox_provider="osworld_sandbox", fork_rollout_groups=True),
+            server_client=make_server_client(mock_get_first_server_config_dict, osworld_sandbox={"e2b": {}}),
+        )
+
+        response = await agent.run(_fork_request(0, active=[0]))
+
+        assert response.verifier_metadata["osworld_termination_reason"] == "sandbox_fork_failure"
+        assert "snapshot refused" in response.verifier_metadata["osworld_error"]
+        mock_run_remote.options.return_value.remote.assert_not_called()

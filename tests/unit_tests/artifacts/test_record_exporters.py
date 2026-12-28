@@ -108,12 +108,26 @@ def _backend(artifacts: RunArtifacts, **overrides: Any) -> RecordingBackend:
 
 
 def test_flatten_aggregate_metrics_keeps_primitives_under_agent_prefixes() -> None:
-    assert flatten_aggregate_metrics(AGGREGATE_ENTRIES) == {
+    counts = {"looping/completed_total": 10, "looping/assessed_total": 8, "looping/flagged_total": 4}
+    entry = {
+        "agent_ref": {"name": "looping"},
+        "agent_metrics": {**counts, "looping/rate": 0.5, "looping/coverage": 0.8, "completed_total": 12},
+        "key_metrics": {**counts, "looping/rate": 0.5, "looping/coverage": 0.8, "completed_total": 12},
+    }
+    assert flatten_aggregate_metrics([*AGGREGATE_ENTRIES, entry]) == {
         "simple_agent/mean/reward": 0.5,
         "simple_agent/note": "ok",
         "key_metrics/simple_agent/pass@1": 0.25,
         "other_agent/mean/reward": 1.0,
+        "looping/looping/rate": 0.5,
+        "looping/looping/coverage": 0.8,
+        "looping/completed_total": 12,
+        "key_metrics/looping/looping/rate": 0.5,
+        "key_metrics/looping/looping/coverage": 0.8,
+        "key_metrics/looping/completed_total": 12,
     }
+    for metric_group in ("agent_metrics", "key_metrics"):
+        assert counts.items() <= entry[metric_group].items()
 
 
 class TestExport:
@@ -537,6 +551,32 @@ class TestRegisteredBackends:
         run.config.update.assert_called_once_with({"policy_api_key": "****", "model": "m"})
         run.finish.assert_called_once()
         assert orjson.loads(artifacts.export_done_fpath("wandb").read_bytes())["run_id"] == "wandb-run-1"
+
+    @pytest.mark.parametrize("failing_call", ["config.update", "log"])
+    def test_wandb_export_that_fails_to_upload_finishes_the_run_as_failed(
+        self, tmp_path: Path, monkeypatch: MonkeyPatch, failing_call: str
+    ) -> None:
+        artifacts = _make_run(tmp_path)
+        run = MagicMock(id="wandb-run-1")
+        target = run.config.update if failing_call == "config.update" else run.log
+        target.side_effect = RuntimeError("upload refused")
+        monkeypatch.setattr(wandb_module.wandb, "init", MagicMock(return_value=run))
+        monkeypatch.delenv("WANDB_API_KEY", raising=False)
+        config = OmegaConf.create(
+            {
+                "rollouts_jsonl_fpath": str(artifacts.rollouts_jsonl_fpath),
+                "results_dir": str(tmp_path / "results"),
+                "wandb_project": "proj",
+                "wandb_name": "nightly",
+                "wandb_api_key": "key",  # pragma: allowlist secret
+            }
+        )
+
+        result = WandbExporter.from_global_config(config).export(artifacts)
+
+        assert result.state is ExportState.FAILED
+        run.finish.assert_called_once_with(exit_code=1)
+        assert not artifacts.export_done_fpath("wandb").exists()
 
 
 def test_skip_exporters_leaves_live_exporters_unopened(monkeypatch: MonkeyPatch) -> None:

@@ -21,6 +21,7 @@ from typing import Any, Iterable
 
 
 _PRIMITIVE_TYPES = (bool, int, float, str, type(None))
+_LOOPING_COUNT_METRICS = frozenset({"looping/completed_total", "looping/assessed_total", "looping/flagged_total"})
 
 
 # MLflow's metric, parameter and tag key limit; checked against the optional SDK in its exporter tests.
@@ -109,6 +110,7 @@ def flatten_aggregate_metrics(
 
     Live runs and post-run export both build their metrics here, so a run looks the same in the backend
     either way: `<agent>/<metric>` and `key_metrics/<agent>/<metric>`, primitive values only.
+    Looping counts stay in aggregate files for pooling; backends receive their rate and coverage.
     """
     # Imported here because `global_config` imports this package to set up exporters.
     from nemo_gym.config.global_config import AGENT_REF_KEY_NAME
@@ -145,14 +147,14 @@ def flatten_aggregate_metrics(
             {
                 f"{agent_name}/{k}": v
                 for k, v in entry.get("agent_metrics", {}).items()
-                if isinstance(v, _PRIMITIVE_TYPES)
+                if isinstance(v, _PRIMITIVE_TYPES) and k not in _LOOPING_COUNT_METRICS
             }
         )
         metrics.update(
             {
                 f"key_metrics/{agent_name}/{k}": v
                 for k, v in entry.get("key_metrics", {}).items()
-                if isinstance(v, _PRIMITIVE_TYPES)
+                if isinstance(v, _PRIMITIVE_TYPES) and k not in _LOOPING_COUNT_METRICS
             }
         )
     if {_canonical_mlflow_key(key) for key in health_metrics} & {_canonical_mlflow_key(key) for key in metrics}:

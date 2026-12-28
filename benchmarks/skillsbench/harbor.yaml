@@ -15,6 +15,7 @@ skillsbench_harbor_agent:
       datasets:
       - name: skillsbench_official
         type: benchmark
+        taskset: skillsbench/harbor
         jsonl_fpath: benchmarks/skillsbench/data/skillsbench_official.jsonl
         prepare_script: benchmarks/skillsbench/prepare.py
         prepare_dependencies:

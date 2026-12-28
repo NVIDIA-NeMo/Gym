@@ -99,6 +99,8 @@ def harbor_zero(task: int, calls: list[dict]) -> dict:
 CLEAN = [call(0, 100), call(100, 400)]
 LAST_503 = [call(0, 100), call(100, 30, 503, error_category="upstream_error")]
 UPSTREAM_502 = [call(0, 100), call(100, 30, 200, upstream_status_code=502)]
+# A 504 that the model server raised itself after its stream had opened with status 200.
+LOCAL_504 = [call(0, 100), call(100, 30, 200, error_category="timeout", local_status_code=504)]
 CONNECTION = [call(0, 100), call(100, 30, None, error_category="connection")]
 PEER_DROP = [
     call(0, 100),
@@ -122,6 +124,7 @@ LONG_FAULTS = [call(0, 200, 500, error_category="upstream_error"), call(200, 300
         (CLEAN, False),
         (LAST_503, True),
         (UPSTREAM_502, True),
+        (LOCAL_504, True),
         (CONNECTION, True),
         (PEER_DROP, True),
         (EARLY_RECOVERED, False),
@@ -245,6 +248,7 @@ def test_the_collector_projects_the_failure_rows_calls_and_recovery_reclassifies
     assert projected[-1] == {
         "status_code": 503,
         "upstream_status_code": None,
+        "local_status_code": None,
         "error_category": "upstream_error",
         "failure_events": [],
         "started_at": 1100.0,
@@ -255,6 +259,21 @@ def test_the_collector_projects_the_failure_rows_calls_and_recovery_reclassifies
     assert d.identities[IdentityState.MODEL_FINAL] == [(1, 0)]
     assert [e.failure_kind for e in d.evidence] == [AGENT_TIMEOUT_INFRASTRUCTURE, "agent_timeout", "agent_timeout"]
     assert d.action == RecoveryAction.RESUBMIT
+
+
+def test_the_collector_projects_the_status_of_a_failure_that_the_model_server_raised(tmp_path) -> None:
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    (artifacts / "rollouts_materialized_inputs.jsonl").write_text(json.dumps(inventory(1)[0]) + "\n")
+    (artifacts / "rollouts.jsonl").write_text("")
+    (artifacts / "rollouts_failures.jsonl").write_text(json.dumps(timeout_row(0, LOCAL_504, kept=True)) + "\n")
+    raw = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", COLLECT_SCRIPT, str(tmp_path)], capture_output=True, text=True, check=True
+    )
+    collected = CollectedEvidence.model_validate_json(raw.stdout)
+    assert collected.failures[0]["_ng_collected_model_calls"][-1]["local_status_code"] == 504
+    d = decide_from_collected(collected, max_infra_retries=3, max_walltime_s=None, live_job=False)
+    assert [e.failure_kind for e in d.evidence] == [AGENT_TIMEOUT_INFRASTRUCTURE]
 
 
 async def test_the_store_reruns_an_answered_timeout_with_server_faults(tmp_path, monkeypatch) -> None:
