@@ -931,8 +931,13 @@ class TestOwnershipLifetime:
                 clock[0] += 0.15
                 assert a.post("/store", json={"value": 2}, cookie=cookie).json() == {"worker": "b"}
             still_owned = _owner(socket_dir, session_id)
-            clock[0] += 0.31
-            _wait_until(lambda: _owner(socket_dir, session_id) is None)
+
+            def released() -> bool:
+                # The owner records a request after it replies, so its last window can start after this point.
+                clock[0] += 0.31
+                return _owner(socket_dir, session_id) is None
+
+            _wait_until(released)
 
         assert still_owned == b.routing_id
 
