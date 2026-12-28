@@ -205,7 +205,8 @@ Under Atom's benchmark policy the receipt names the tools. A tool that cannot be
 ### MCP servers
 
 An MCP server granted to the rollout (an `mcp` tool access, for example a Harbor task's
-`[[environment.mcp_servers]]` with `task_mcp_grants` on) reaches the agent under the server's own name, because a
+`[[environment.mcp_servers]]`, which the `harbor` Environment Server grants) reaches the agent under the server's own
+name, because a
 task's instructions refer to its servers by name:
 
 - Atom connects it through its own MCP support and calls it as `await self.<server>.<tool>(...)`.
