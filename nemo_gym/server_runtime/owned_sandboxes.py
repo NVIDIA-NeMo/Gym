@@ -99,7 +99,7 @@ import anyio
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 
 from nemo_gym._moved_paths import moved_names_getattr
-from nemo_gym.config.config_types import BaseRunServerInstanceConfig
+from nemo_gym.config.config_types import BaseRunServerInstanceConfig, ConfigError
 from nemo_gym.config.global_config import SERVER_TYPE_KEYS, get_first_server_config_dict, get_global_config_dict
 from nemo_gym.sandbox.access import DirectSandboxConnection, SandboxAccess
 from nemo_gym.sandbox.api import STOP_TIMEOUT_S, AsyncSandbox
@@ -116,12 +116,14 @@ from nemo_gym.sandbox.providers.base import (
     ConnectableProvider,
     NetworkRule,
     SandboxProvider,
+    SandboxProviderOptionTypeError,
     SandboxSnapshotInUseError,
     SandboxSnapshotNotFoundError,
     SandboxSpec,
     SupportsSandboxNetworkRules,
     SupportsSandboxSnapshot,
     provider_capabilities,
+    sandbox_request_rejected,
 )
 from nemo_gym.sandbox.providers.registry import create_provider
 from nemo_gym.server_runtime._checkpoint.settings import checkpoint_settings
@@ -503,6 +505,19 @@ def check_lending(provider: object) -> None:
         raise ValueError(
             f"sandbox provider {_name_of(provider)!r} cannot lend a sandbox: no other process can connect to one"
         )
+
+
+def is_sandbox_config_error(error: BaseException) -> bool:
+    """Whether a sandbox failed to start on its configuration, a missing dependency or the provider's typed refusal of
+    the request, which every retry repeats.
+
+    The Environment Server fails an attempt on such an error for good, whether the sandbox is the agent's or a
+    verifier's. Any other failure to start one, such as an unreachable provider, may pass on a retry.
+    """
+    return (
+        isinstance(error, (ConfigError, ValueError, ImportError, SandboxProviderOptionTypeError))
+        or sandbox_request_rejected(error) is not None
+    )
 
 
 def check_provider(

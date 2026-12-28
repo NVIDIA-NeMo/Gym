@@ -55,7 +55,6 @@ from nemo_gym.core import (
 from nemo_gym.data import PromptConfig, fill_prompt, load_prompt_config
 from nemo_gym.metrics import compute_subset_metrics
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from nemo_gym.verification import call_judge
 from resources_servers.math_with_judge.app import (
     JudgeEvaluation,
     LibraryJudgeMathResourcesServer,
@@ -184,8 +183,7 @@ class PhysicsJudgeResourcesServer(LibraryJudgeMathResourcesServer):
                 temperature=responses_create_params.temperature or 0.0,
                 top_p=responses_create_params.top_p or 1.0,
             )
-            chat_response = await call_judge(
-                self.server_client,
+            chat_response = await self._call_judge(
                 server_name=config.judge_model_server.name,
                 url_path="/v1/chat/completions",
                 json=chat_params,
@@ -222,8 +220,7 @@ class PhysicsJudgeResourcesServer(LibraryJudgeMathResourcesServer):
                 return False, judge_evaluation
             return self._parse_verdict(content), judge_evaluation
 
-        judge_response = await call_judge(
-            self.server_client,
+        judge_response = await self._call_judge(
             server_name=config.judge_model_server.name,
             url_path="/v1/responses",
             json=responses_create_params,

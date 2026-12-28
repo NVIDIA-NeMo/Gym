@@ -47,6 +47,7 @@ class FakeHarness:
     async def execute(self, budget):
         self.budget = budget
         extra = {"ng_agent_observations": {"source": "miniswe", "records": []}}
+        extra |= {"harness_version": "2.4.6", "harness_patches": ["one", "two"]}
         return response_stub(), HarnessOutcome(reason="completed"), extra
 
     async def close(self) -> None:
@@ -143,6 +144,7 @@ def test_seed_connects_and_the_turn_runs_the_harness_on_that_sandbox(tmp_path, m
     payload = response.json()
     assert payload["output"][0]["content"][0]["text"] == "done"
     assert payload["metadata"]["miniswe_termination"] == "completed"
+    assert (payload["metadata"]["miniswe_version"], payload["metadata"]["miniswe_patches"]) == ("2.4.6", "one,two")
     assert payload["metadata"]["miniswe_agent_started"] == "true"
 
     (harness,) = FakeHarness.instances
@@ -663,7 +665,7 @@ def test_required_grants_outside_task_json_are_refused(monkeypatch, tmp_path, re
 
 @pytest.mark.parametrize("configured", [True, False])
 def test_a_required_grant_of_a_task_json_mcp_server_is_served(monkeypatch, tmp_path, configured):
-    """Harbor's task_mcp_grants: required grants the task's MCP servers, which mini-SWE starts from task.json."""
+    """Harbor grants the task's MCP servers as required; mini-SWE starts them itself from task.json."""
     agent, client, sandbox, provider, connect = make_agent(tmp_path, monkeypatch)
     body = seed_body()
     body["tool_accesses"] = [grant(TASK_CONTEXT["mcp_servers"][0]["name"], kind="mcp", required=True)]

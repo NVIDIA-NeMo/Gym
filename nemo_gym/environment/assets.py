@@ -7,6 +7,7 @@ import logging
 from pathlib import Path
 
 from nemo_gym import component_search_roots
+from nemo_gym.environment.catalog_renames import renamed_catalog_name, renamed_catalog_name_warning
 from nemo_gym.utils.text import did_you_mean
 
 
@@ -72,6 +73,31 @@ def _config_in_root(root: Path, flag: str, value: str, path: str, *, shadowed: b
 
 
 def asset_config_path(flag: str, value: str) -> str:
+    """Map a named asset (`name` or `name/flavor`) to its config path, following renamed catalog names.
+
+    A renamed benchmark name (:data:`~nemo_gym.environment.catalog_renames.RENAMED_CATALOG_NAMES`) is looked up as
+    itself first. When it selects no config, or the same config as the name that replaced it, it selects the
+    replacement's config with a deprecation warning. When it selects a config of its own, a run preset, it keeps
+    selecting that preset without a warning, even when the replacement does not resolve.
+    """
+    renamed = renamed_catalog_name(value, flag) if flag in _CATALOG_FLAGS else None
+    if renamed is None:
+        return _config_path_by_name(flag, value)
+    try:
+        selected = _config_path_by_name(flag, value)
+    except ValueError:
+        logger.warning(renamed_catalog_name_warning(value, renamed))
+        return _config_path_by_name(flag, renamed)
+    try:
+        replacement = _config_path_by_name(flag, renamed)
+    except ValueError:
+        return selected
+    if selected == replacement:
+        logger.warning(renamed_catalog_name_warning(value, renamed))
+    return selected
+
+
+def _config_path_by_name(flag: str, value: str) -> str:
     """Map a named asset (`name` or `name/flavor`) to its config path.
 
     Searches the roots from :func:`~nemo_gym.component_search_roots` (``NEMO_GYM_EXTRA_ROOTS`` +

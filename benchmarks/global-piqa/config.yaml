@@ -17,6 +17,7 @@ global_piqa_mcqa_simple_agent:
       datasets:
         - name: global-piqa
           type: benchmark
+          taskset: global-piqa
           jsonl_fpath: benchmarks/global-piqa/data/global-piqa_benchmark.jsonl
           prompt_config: benchmarks/global-piqa/prompts/default.yaml
           prepare_script: benchmarks/global-piqa/prepare.py

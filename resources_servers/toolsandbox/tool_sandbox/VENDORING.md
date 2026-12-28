@@ -6,7 +6,8 @@ This directory is a **vendored, modified** copy of Apple's ToolSandbox.
 - **Paper:** *ToolSandbox: A Stateful, Conversational, Interactive Evaluation
   Benchmark for LLM Tool Use Capabilities* — https://arxiv.org/abs/2408.04682
 - **Upstream copyright:** Copyright (C) 2024 Apple Inc. All Rights Reserved.
-- **License:** Apple custom source license — see [`LICENSE`](./LICENSE).
+- **License:** [Apple custom source license](./LICENSE), copied verbatim from
+  [upstream](https://github.com/apple/ToolSandbox/blob/165848b9a78cead7ca7fe7c89c688b58e6501219/LICENSE).
 - **Subcomponent notices:** see [`ACKNOWLEDGEMENTS`](./ACKNOWLEDGEMENTS)
   (referenced by `LICENSE`; lists the licenses of bundled third-party
   dependencies such as `ccy`, `anthropic-sdk-python`, etc.).

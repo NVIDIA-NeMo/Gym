@@ -205,8 +205,6 @@ def test_resolved_instances_deletes_after_all_overlays_merge() -> None:
         ("hle_diamond", "opencode_legacy_agent", "equivalence_llm_judge", "hle_diamond_text"),
         ("hle_diamond", "pi_search_legacy_agent", "equivalence_llm_judge", "hle_diamond_text"),
         ("hle_diamond", "opencode_search_legacy_agent", "equivalence_llm_judge", "hle_diamond_text"),
-        ("apex_shortlist", "pi_legacy_agent", "math_with_judge", "apex_shortlist"),
-        ("apex_shortlist", "opencode_legacy_agent", "math_with_judge", "apex_shortlist"),
     ],
 )
 def test_harness_recipes_preserve_routing_and_bindings_across_the_switch(

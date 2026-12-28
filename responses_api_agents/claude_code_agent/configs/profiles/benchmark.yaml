@@ -28,7 +28,7 @@ claude_code_agent:
       model: ${policy_model_name}
       anthropic_api_key: ""
       # Sandbox sessions require an exact CLI version.
-      claude_code_version: "2.1.108"
+      claude_code_version: "2.1.312"
       sandbox_provider: sandbox
       # Grade what the model knows: the sandbox reaches only the model server, as with the deprecated agents.
       # Claude takes no tool grants. The CLI is uploaded from the Agent Server, so setup needs no sandbox

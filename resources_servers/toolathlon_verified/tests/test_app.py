@@ -26,6 +26,7 @@ from resources_servers.toolathlon_verified.app import (
     UNAVAILABLE_MESSAGE,
     VERIFIER_FIXTURE,
     ToolathlonSeedRequest,
+    ToolathlonVerifiedResourcesServerConfig,
     ToolathlonVerifyRequest,
 )
 from resources_servers.toolathlon_verified.sandbox import PREPROCESS_LOG, ToolResult
@@ -119,6 +120,29 @@ async def test_a_rollout_runs_setup_relays_tools_and_is_graded_by_the_task_evalu
     assert world.trajectories[0]["messages"][-1] == {"role": "assistant", "content": "Done."}
     assert (world.running, world.stopped) == (0, 1)
     assert not world.server.has_session_state("session-1")
+
+
+@pytest.mark.asyncio
+async def test_the_task_container_gets_the_configured_resources(world: World) -> None:
+    world.server.config.sandbox_config["resources"] = {"cpu": 4, "memory_mib": 8192}
+    await seed(world)
+    resources = world.specs[0].resources
+    assert (resources.cpu, resources.memory_mib, resources.disk_gib) == (4.0, 8192, None)
+
+
+@pytest.mark.asyncio
+async def test_without_configured_resources_the_size_is_left_to_the_sandbox_provider(world: World) -> None:
+    await seed(world)
+    resources = world.specs[0].resources
+    assert (resources.cpu, resources.memory_mib, resources.disk_gib) == (None, None, None)
+
+
+def test_an_unknown_sandbox_config_or_resource_key_is_refused_at_startup(world: World) -> None:
+    settings = world.server.config.model_dump()
+    with pytest.raises(ValueError, match="Unknown sandbox resource keys: memory"):
+        ToolathlonVerifiedResourcesServerConfig(**settings | {"sandbox_config": {"resources": {"memory": "8Gi"}}})
+    with pytest.raises(ValueError, match="not \\['image'\\]"):
+        ToolathlonVerifiedResourcesServerConfig(**settings | {"sandbox_config": {"image": "other"}})
 
 
 @pytest.mark.asyncio

@@ -18,6 +18,7 @@ terminal_bench_2_1_terminus_2_sandboxed_agent:
       datasets:
         - name: terminal_bench_2_1
           type: benchmark
+          taskset: terminal_bench_2_1
           jsonl_fpath: benchmarks/terminal_bench_2_1/data/benchmark.jsonl
           prepare_script: benchmarks/terminal_bench_2_1/prepare.py
           num_repeats: 8

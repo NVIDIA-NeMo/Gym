@@ -410,6 +410,25 @@ class TestSandboxedServer:
         assert (resp.reward, resp.failure_reason, resp.mask_sample) == (0.0, FailureCode.NO_SQL_EXTRACTED, False)
         assert calls == []
 
+    @pytest.mark.parametrize(
+        "config",
+        [
+            {"dialect": "sqlite"},
+            {"dialect": "spark"},
+            {"dialect": "postgres"},
+            {"dialect": "postgres", "postgres_gold": True},
+            {"dialect": "mysql", "mysql_gold": True},
+        ],
+    )
+    async def test_multiple_sql_blocks_score_zero_without_sandbox(self, tmp_path, monkeypatch, databases_dir, config):
+        server = _sandbox_server(tmp_path, monkeypatch, databases_dir, **config)
+        calls = _failing_sandbox(monkeypatch, failures=0)
+        answer = _sql_block("SELECT 0") + "\n" + _sql_block(_GOLD)
+        resp = await server.verify(_make_verify_request(answer, gt_sql=_GOLD))
+        assert (resp.reward, resp.failure_reason, resp.mask_sample) == (0.0, FailureCode.MULTIPLE_SQL_BLOCKS, False)
+        assert resp.failure_kind is None and resp.extracted_sql is None
+        assert calls == []
+
     async def test_missing_database_is_masked(self, tmp_path, monkeypatch, databases_dir) -> None:
         server = _sandbox_server(tmp_path, monkeypatch, databases_dir)
         resp = await server.verify(_make_verify_request(_sql_block(_GOLD), db_id="NoSuchDB", gt_sql=_GOLD))

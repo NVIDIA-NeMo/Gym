@@ -74,13 +74,14 @@ Run the without-background condition separately:
 ```bash
 gym eval run \
   --model-type vllm_model \
-  --benchmark scicode_verified/configs/no_background \
+  --benchmark scicode_verified/no_background \
   --split benchmark \
   --output results/scicode_verified_without_background.jsonl \
   ++reuse_existing_data_preparation=true
 ```
 
-Do not merge the two conditions when reporting results. The canonical headline values are pass@1
+The without-background condition is its own catalog entry and taskset, `scicode_verified/no_background`, so its
+results never pool with the with-background condition's. Do not merge the two conditions when reporting results. The canonical headline values are pass@1
 whole-problem accuracy over 64 problems and subtask accuracy over 287 scored subproblems.
 
 ## Official skipped steps

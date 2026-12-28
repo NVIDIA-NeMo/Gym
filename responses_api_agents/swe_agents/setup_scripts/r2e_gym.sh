@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 set -e
 set -x
 
@@ -16,7 +18,9 @@ export UV_INSTALL_DIR="$uv_dir"
 export UV_PYTHON_INSTALL_DIR="$python_dir"
 if [ ! -f "$uv_dir/uv" ]; then
     echo "Installing uv to $uv_dir..."
-    curl -LsSf https://astral.sh/uv/install.sh | sh
+    # Pinned, and kept off the shell profiles: these copies are private to this setup and must
+    # not shadow the uv of the image or host that runs the setup.
+    curl -LsSf https://astral.sh/uv/0.13.8/install.sh | env UV_NO_MODIFY_PATH=1 sh
 else
     echo "uv already installed at $uv_dir"
 fi

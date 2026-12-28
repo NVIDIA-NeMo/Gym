@@ -7,6 +7,7 @@ synthetic_hospital_summarization_resources_server:
       datasets:
       - name: synthetic_hospital_summarization
         type: benchmark
+        taskset: synthetic_hospital_summarization
         jsonl_fpath: benchmarks/synthetic_hospital_summarization/data/synthetic_hospital_summarization_benchmark.jsonl
         prepare_script: benchmarks/synthetic_hospital_summarization/prepare.py
         prompt_config: benchmarks/synthetic_hospital_summarization/prompt.yaml

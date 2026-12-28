@@ -1,4 +1,6 @@
 # syntax=docker/dockerfile:1
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # Usage:
 #   Self-contained build (default: builds from main):
 #     docker buildx build -f docker/Dockerfile --tag <registry>/nemo-gym:latest --push .

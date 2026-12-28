@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # Assert the shard / reshard / merge / split / profile invariants against a real sweep.
 #
 # Run after changing anything in reward_profiling/infra/. Read-only with respect to SWEEP_DIR: everything

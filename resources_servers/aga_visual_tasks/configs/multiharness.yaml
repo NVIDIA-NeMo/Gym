@@ -61,6 +61,12 @@ aga_visual_tasks:
       value: Original visual reasoning with code-assisted tools
       sandbox_provider: sandbox
       sandbox_image: ${oc.env:AGA_SANDBOX_IMAGE,null}
+      delegated_verifier_sandbox:
+        targets: [aga_math_with_judge]
+        provider: sandbox
+        image: python:3.13-slim
+        ttl_s: 3600
+        resources: {memory_mib: 6144}
       image_root: ${oc.env:AGA_IMAGE_ROOT,null}
       resources_server_by_agent:
         math_with_judge_simple_agent: aga_math_with_judge
