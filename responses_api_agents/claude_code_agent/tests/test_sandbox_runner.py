@@ -53,6 +53,8 @@ def stage(
         "cwd": str(tmp_path),
         "env": {"GYM_VALUE": "it's set", **(env or {})},
         "settings": {},
+        "prompt": "task input",
+        "system_prompt": "be exact",
         "mcp_config": None,
         "skills_path": None,
     }
@@ -86,7 +88,10 @@ os.write(1,b'{"type":"result","subtype":"success","is_error":false}\\n')
     output, metadata = parse_stream_json(raw)
     assert output[0].content[0].text == "x" * 300000
     assert _invocation_outcome(metadata, result.returncode) == ("completed", None)
-    assert (tmp_path / "stderr.log").read_bytes().endswith(b"diagnostic\xff\nit's set|''")
+    stderr = (tmp_path / "stderr.log").read_bytes()
+    assert stderr.endswith(b"diagnostic\xff\nit's set|'task input'")  # the prompt is the CLI's stdin
+    assert (tmp_path / "prompt.txt").read_text() == "task input"
+    assert (tmp_path / "system_prompt.txt").read_text() == "be exact"
     runtime = adapter.parse_runtime_info(json.loads((tmp_path / "runtime.json").read_text()))
     assert runtime is not None and runtime.hostname and runtime.pid > 0
 

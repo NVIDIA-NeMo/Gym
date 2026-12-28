@@ -492,6 +492,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         system_prompt: Optional[str] = None,
         mcp_config: Optional[str] = None,
         skills_active: bool = False,
+        system_prompt_file: Optional[str] = None,
     ) -> list[str]:
         """Construct the ``claude`` CLI argv from config.
 
@@ -527,7 +528,9 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         effective_mcp_config = mcp_config if mcp_config is not None else self.config.mcp_config
         if effective_mcp_config:
             cmd += ["--mcp-config", effective_mcp_config]
-        if system_prompt:
+        if system_prompt_file:
+            cmd += ["--append-system-prompt-file", system_prompt_file]
+        elif system_prompt:
             cmd += ["--append-system-prompt", system_prompt]
         if self.config.allowed_tools:
             cmd += ["--allowedTools", self.config.allowed_tools]
@@ -1066,7 +1069,11 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
                 skills_path = self._configured_skills_path()
                 stdin = self.config.instruction_on_stdin
                 command = self._build_command(
-                    model, None if stdin else prompt, system, mcp_config=mcp_config, skills_active=bool(skills_path)
+                    model,
+                    None if stdin else prompt,
+                    mcp_config=mcp_config,
+                    skills_active=bool(skills_path),
+                    system_prompt_file=f"{directory}/system_prompt.txt" if system else None,
                 )
                 command[0] = state.runtime + "/claude"
                 artifacts = await state.execute(
@@ -1078,6 +1085,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
                         "mcp_config": self._get_static_mcp_config() if mcp_config else None,
                         "skills_path": skills_path,
                         **({"prompt": prompt} if stdin else {}),
+                        **({"system_prompt": system} if system else {}),
                     },
                     timeout=timeout,
                     close_timeout=self.config.session_close_timeout_seconds,
