@@ -638,6 +638,16 @@ Environment and execution:
   shared provider budget used by other Gym workloads.
 - `sandbox_require_kvm`, `sandbox_ready_timeout_s`, and
   `sandbox_ready_poll_s` control the OSWorld Sandbox startup gate.
+- `fork_rollout_groups` shares one setup snapshot across a prompt group.
+  It requires `num_workers: 1` and a provider that preserves running processes.
+  By default, a missing group identity, a duplicate claim, or a claim arriving
+  after `fork_claim_timeout_s` (measured from snapshot readiness) starts a fresh guest.
+  The [AgentENV FlashREINFORCE profile](../../benchmarks/osworld/configs/osworld_nemo_rl_agentenv_flashreinforce.yaml)
+  sets `fork_require_snapshot: true`. While forking is enabled, these cases and
+  snapshot preparation failures instead fail `/run` with HTTP 500 (`infrastructure_error`).
+  Configure NeMo RL with `rollout_recovery.target_level: prompt_group` so it
+  resends every `_ng_rollout_index` in `_ng_group_rollout_indices` with the same
+  `_ng_group_id` and an incremented `_ng_group_attempt` for a new shared snapshot.
 - `concurrency` limits simultaneous `/run` requests.
 - `max_steps`, `sleep_after_execution`, `step_timeout`, and `task_timeout`
   bound rollout work. `task_timeout` is the end-to-end Ray attempt deadline,

@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 
 # Inkling's official vLLM recipe requires the V2 model runner and enables the
 # FlashAttention CuTe DSL kernel cache to avoid recompiling kernels at startup.

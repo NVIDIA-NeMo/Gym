@@ -122,6 +122,12 @@ The account lock does not limit the request rate of an account. GitHub's seconda
 creation by one account, across tasks and runs; reduce the number of concurrent runs when rows masked as
 `github_rate_limited` or `preprocess_failed` appear.
 
+**Task container size.** A task container runs the task's MCP servers, and for some tasks a browser, so it needs
+several GB of memory. `sandbox_config.resources` sets `cpu`, `memory_mib` and `disk_gib` for every task container,
+for example `{cpu: 4, memory_mib: 8192}`. It is unset by default, which leaves the size to the sandbox provider. Set
+it on a provider whose default is smaller: OpenSandbox gives a sandbox 1 CPU and 2048 MiB, and a task container
+that exceeds its memory limit is killed, which ends the rollout with a verifier error.
+
 **Notion sign-in.** The Notion tasks' preprocess signs in through `.mcp-auth` in the account set. Its refresh
 token changes on every use, so a copy would go stale and would invalidate the account set's own. The folder is
 therefore never copied: bind-mount it at `/workspace/configs/.mcp-auth` in every task container with the sandbox

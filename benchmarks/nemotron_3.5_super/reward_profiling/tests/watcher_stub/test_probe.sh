@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # Exercises shard_outstanding() as it actually exists in 03_run_sharded.sh.
 # Run: bash test_probe.sh    (exit 0 = all pass)
 set -uo pipefail

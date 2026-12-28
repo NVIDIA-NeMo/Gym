@@ -84,6 +84,7 @@ if mode == "delegate":
                 "values ('d1', 's2', 'assistant', ?, 1)", (json.dumps(error),))
 con.commit()
 con.close()
+(root / "output-ready").touch()
 if mode == "extension":
     print("Failed to start extension 'developer': boom", file=sys.stderr)
 if mode == "extensions":
@@ -110,6 +111,8 @@ sys.exit({"crash": 3, "killed": 137}.get(mode, 0))
 
 class LocalSandbox:
     """Run every sandbox command on this host, except the installer, which writes the fake Goose."""
+
+    uploads_independent_of_execs = True
 
     def __init__(self):
         self.events = []
@@ -355,6 +358,7 @@ async def activate(
     delegate: bool = False,
     stop_before_launch: bool = False,
     stop_completed: bool = False,
+    expire_after_output: bool = False,
 ):
     server = agent(timeout=timeout, delegate=delegate, context_limit=262144)
     state, sandbox = session(tmp_path, mode)
@@ -372,10 +376,22 @@ async def activate(
         assert await state.session.expire(timeout=10, reason="budget", completed=stop_completed)
     endpoint = SimpleNamespace(base_url="http://model.invalid/ng-rollout/rollout-1/v1")
     with patch.object(GooseAgent, "model_endpoint", return_value=endpoint):
+        activation = asyncio.create_task(server._activate(state, request))
         try:
-            response = await asyncio.wait_for(server._activate(state, request), timeout=60)
+            if expire_after_output:
+                # Expire only after the fake CLI commits output, regardless of startup speed.
+                async with asyncio.timeout(30):
+                    while not (Path(state.root) / "output-ready").exists():
+                        assert not activation.done(), "Goose ended before committing output"
+                        await asyncio.sleep(0.01)
+                assert await state.session.expire(timeout=10)
+            response = await asyncio.wait_for(activation, timeout=60)
         except Exception as error:
             response = error
+        finally:
+            if not activation.done():
+                activation.cancel()
+                await asyncio.gather(activation, return_exceptions=True)
     seen_path = Path(state.root) / "seen.json"
     seen = json.loads(seen_path.read_text()) if seen_path.exists() else None
     close = await asyncio.wait_for(server._close_agent_session_state(state), timeout=60)
@@ -604,7 +620,9 @@ async def test_staging_creates_stdout_before_the_runner_opens_it(tmp_path):
 @pytest.mark.skipif(sys.platform != "linux", reason="Shared process supervisor requires Linux")
 @pytest.mark.parametrize(("mode", "output"), [("sleep", 3), ("hang", 0)])
 async def test_timeout_is_incomplete_with_or_without_output(tmp_path, mode, output):
-    response, close, _, state, _ = await activate(tmp_path, mode, timeout=3)
+    response, close, _, state, _ = await activate(
+        tmp_path, mode, timeout=60 if output else 3, expire_after_output=bool(output)
+    )
     assert state.session.cleanup["timed_out"]
     assert response.status == "incomplete"
     assert len(response.output) == output

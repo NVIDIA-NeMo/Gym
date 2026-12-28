@@ -250,6 +250,8 @@ def activation_state(tool_accesses, *, timed_out=False, return_code=0):
             workdir="/app",
             artifacts=None,
             cleanup={"timed_out": timed_out, "return_code": return_code, "cleanup_confirmed": True},
+            cleanup_receipt_missing=False,
+            launch_return_code=0,
             # No rollout stop ended the activation: a timeout here is the agent's own deadline.
             expired=False,
         ),
@@ -370,6 +372,8 @@ async def test_a_required_server_that_did_not_connect_fails_the_turn(monkeypatch
     assert error.value.status_code == 502
     assert error.value.detail == message
     assert ("agent_startup_failed", message) in gap_codes(state)
+    # The exit status 143 is the stop that the in-sandbox check sent, not a kill that nobody asked for.
+    assert "harness_killed" not in [code for code, _ in gap_codes(state)]
     sandbox = next(record for record in state.observations.records if record.kind == "sandbox")
     assert sandbox.outcome == "failed"
     assert sandbox.error_type == "required_mcp_server_unavailable"
@@ -396,6 +400,16 @@ async def test_a_required_server_without_an_init_event_fails_the_turn(monkeypatc
         "confirmed: magic"
     )
     assert "mcp_status_unavailable" in [code for code, _ in gap_codes(state)]
+
+
+@pytest.mark.asyncio
+async def test_a_kill_before_the_init_event_is_still_reported(monkeypatch):
+    # The in-sandbox check stops the CLI only after an init event, so a signal before one came from elsewhere.
+    state = activation_state([mcp_grant()], return_code=137)
+    mock_execute(monkeypatch, events())
+    with pytest.raises(HTTPException, match="without an init event"):
+        await respond(agent(), state)
+    assert ("harness_killed", "the Claude Code runner or Claude Code was killed by signal 9") in gap_codes(state)
 
 
 @pytest.mark.asyncio

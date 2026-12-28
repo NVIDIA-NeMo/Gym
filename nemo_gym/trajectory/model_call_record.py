@@ -273,6 +273,11 @@ class ModelCallRecord(BaseModel):
     local_response_reason: Optional[str] = None
     failure_report: FailureReport | None = None
     model_operations: list[ModelOperationObservation] | None = None
+    # The output budget the call asked for, the one sent after the adapter lowered it to fit the context window, and
+    # that refit as one event (``requested_max_tokens``, ``window``, ``applied_max_tokens``).
+    requested_max_tokens: int | None = None
+    applied_max_tokens: int | None = None
+    output_budget_refit: dict[str, int] | None = None
 
     # Wall-clock bounds around the downstream ASGI invocation, as UTC Unix timestamps. These are
     # for external trace correlation; durations use the monotonic latency fields below.
@@ -309,6 +314,13 @@ class ModelCallRecord(BaseModel):
     # Latency.
     latency_total_ms: Optional[float] = None
     latency_ttft_ms: Optional[float] = None
+
+
+def _output_budget_refit(value: object) -> dict[str, int] | None:
+    """The captured refit event when it holds only token counts; a malformed one is dropped, not the call."""
+    if isinstance(value, dict) and all(isinstance(key, str) and type(count) is int for key, count in value.items()):
+        return value
+    return None
 
 
 def build_model_call_record(exchange: dict[str, Any], *, call_index: int) -> ModelCallRecord:
@@ -367,6 +379,9 @@ def build_model_call_record(exchange: dict[str, Any], *, call_index: int) -> Mod
         local_response_reason=exchange.get("local_response_reason"),
         failure_report=exchange.get("failure_report"),
         model_operations=exchange.get("model_operations"),
+        requested_max_tokens=_token_count(exchange.get("requested_max_tokens")),
+        applied_max_tokens=_token_count(exchange.get("applied_max_tokens")),
+        output_budget_refit=_output_budget_refit(exchange.get("output_budget_refit")),
         started_at=exchange.get("started_at"),
         completed_at=exchange.get("completed_at"),
         request=raw_request if isinstance(raw_request, dict) else None,

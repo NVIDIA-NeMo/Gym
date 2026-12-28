@@ -8,10 +8,13 @@ Two shapes are recognized:
 - *Pull mode*: ``FROM <image>`` plus ``WORKDIR``, ``ENV``, ``USER`` or ``LABEL`` lines.
   Nothing changes the filesystem, so Gym runs the base image directly and applies the
   recorded settings at sandbox creation (:func:`base_image_only`).
-- *Overlay mode*: the same, plus ``RUN`` lines. Gym pulls the base image and runs the
+- *Overlay mode*: the same, plus ``RUN`` lines and, when the dataset opts in (``[gym] overlay_copy``),
+  plain ``COPY`` lines from the build context. Gym pulls the base image and runs the
   ``RUN`` lines inside the sandbox at seed, each with the ``WORKDIR``, ``ENV`` and
-  ``USER`` in effect at that point of the Dockerfile (:func:`overlay_image`). This is
-  the shape of SWE-bench style tasks: a published environment image plus setup commands.
+  ``USER`` in effect at that point of the Dockerfile, and uploads each ``COPY`` source from
+  ``environment/`` at its place among them (:func:`overlay_image`). This is
+  the shape of SWE-bench style tasks (a published environment image plus setup commands) and of
+  tasks that copy their input files into a stock image.
 
 ``ENV``, ``WORKDIR`` and ``USER`` are resolved the way ``docker build`` resolves them: the
 base image's own configuration (:class:`BaseImageConfig`, recorded from the registry at
@@ -25,7 +28,8 @@ raises :class:`ImageConfigRequired` when no configuration is given.
 An empty ``CMD []`` is accepted and ignored. An empty ``ENTRYPOINT []`` is accepted and
 recorded (``entrypoint_cleared``): the sandbox provider starts the image with its own keepalive
 either way, and the Harbor environment server runs the base image's recorded ``Entrypoint``
-beside it unless the Dockerfile cleared it. Anything else (``COPY``, ``ADD``, multi-stage ``FROM``,
+beside it unless the Dockerfile cleared it. With ``allow_copy``, ``COPY`` is accepted with literal sources inside
+the context and no flag, wildcard, URL, exec form or heredoc. Anything else (``ADD``, ``COPY`` beyond that, multi-stage ``FROM``,
 ``ARG``-templated images, heredoc ``RUN``, ``RUN --mount``, a real ``ENTRYPOINT`` or
 ``CMD``, ``HEALTHCHECK``, ``EXPOSE``, ``VOLUME``, ``SHELL``, ``STOPSIGNAL``, a ``FROM`` flag
 such as ``--platform``, an ``# escape=`` parser directive) needs a real build, which is not
@@ -155,12 +159,27 @@ class OverlayRun:
 
 
 @dataclass(frozen=True)
+class OverlayCopy:
+    """One ``COPY`` line. ``sources`` are normalised paths in the build context (``"."`` for all of it);
+    ``into_directory`` means the sources land inside ``destination`` (several sources or a trailing ``/``)."""
+
+    sources: tuple[str, ...]
+    destination: str
+    into_directory: bool = False
+
+    @property
+    def command(self) -> str:
+        """The line as a label for messages."""
+        return shlex.join(["COPY", *self.sources, self.destination])
+
+
+@dataclass(frozen=True)
 class OverlayWorkdir:
     """One ``WORKDIR`` instruction: the directory to create, owned by the user in effect at it.
 
     ``before`` is how many ``RUN`` lines precede the instruction, which places it among
-    :attr:`OverlayImage.runs`: the directory is made before run ``before`` (counting from 0),
-    or after the last run when no ``RUN`` follows it. Docker creates every ``WORKDIR`` whether or
+    :attr:`OverlayImage.runs`: the directory is made before step ``before`` (counting from 0, ``COPY``
+    steps included), or after the last step when no ``RUN`` or ``COPY`` follows it. Docker creates every ``WORKDIR`` whether or
     not a ``RUN`` uses it, so the finished image has them all.
     """
 
@@ -171,13 +190,13 @@ class OverlayWorkdir:
 
 @dataclass(frozen=True)
 class OverlayImage(BaseImage):
-    """A base image plus the ``RUN`` lines to apply at seed, in Dockerfile order.
+    """A base image plus the ``RUN`` and ``COPY`` lines to apply at seed, in Dockerfile order.
 
-    ``workdirs`` are the ``WORKDIR`` instructions, in order, each with the user in effect at it
+    ``runs`` holds both kinds (:class:`OverlayRun`, :class:`OverlayCopy`). ``workdirs`` are the ``WORKDIR`` instructions, in order, each with the user in effect at it
     and its place among the runs (see :class:`OverlayWorkdir`).
     """
 
-    runs: tuple[OverlayRun, ...] = ()
+    runs: tuple[OverlayRun | OverlayCopy, ...] = ()
     workdirs: tuple[OverlayWorkdir, ...] = ()
 
 
@@ -193,7 +212,8 @@ class Dockerfile:
 
     @property
     def has_runs(self) -> bool:
-        return any(instruction == "RUN" for instruction, _ in self.instructions)
+        """Whether the file changes the image's filesystem: a ``RUN`` or a ``COPY`` line (overlay, not pull mode)."""
+        return any(instruction in ("RUN", "COPY") for instruction, _ in self.instructions)
 
 
 def _logical_lines(text: str) -> list[str]:
@@ -428,6 +448,34 @@ def _run_command(arguments: str) -> str:
     return arguments
 
 
+_GLOB = re.compile(r"[*?\[]")
+
+
+def _copy_words(arguments: str) -> list[str]:
+    """The words of a ``COPY`` line (sources, then destination), still unexpanded; anything overlay mode does not
+    reproduce (a flag, an exec form, a heredoc) needs a build."""
+    if has_heredoc(arguments):
+        raise DockerfileNeedsBuild("COPY with a heredoc (<<EOF)")
+    words = split_words(arguments)
+    if words and words[0].startswith("--"):
+        raise DockerfileNeedsBuild(f"COPY {words[0].partition('=')[0]}")
+    if arguments.lstrip().startswith("["):
+        raise DockerfileNeedsBuild("COPY in exec form")
+    if len(words) < 2:
+        raise DockerfileNeedsBuild(f"COPY {arguments} (needs a source and a destination)")
+    return words
+
+
+def _copy_source(raw: str) -> str:
+    """A ``COPY`` source as a normalised path inside the build context."""
+    if not raw or _GLOB.search(raw) or "://" in raw:
+        raise DockerfileNeedsBuild(f"COPY source {raw!r} (wildcard, URL or empty)")
+    normalised = posixpath.normpath(raw.lstrip("/") or ".")
+    if normalised == ".." or normalised.startswith("../"):
+        raise DockerfileNeedsBuild(f"COPY source {raw!r} is outside the build context")
+    return normalised
+
+
 def _reject_escape_directive(text: str) -> None:
     """Refuse a Dockerfile whose leading comment block sets ``# escape=``.
 
@@ -446,8 +494,12 @@ def _reject_escape_directive(text: str) -> None:
             raise DockerfileNeedsBuild("# escape= directive")
 
 
-def parse_dockerfile(text: str) -> Dockerfile:
-    """Read a pull-mode or overlay-mode Dockerfile; raise :class:`DockerfileNeedsBuild` for anything else."""
+def parse_dockerfile(text: str, *, allow_copy: bool = False) -> Dockerfile:
+    """Read a pull-mode or overlay-mode Dockerfile; raise :class:`DockerfileNeedsBuild` for anything else.
+
+    ``allow_copy`` admits plain ``COPY`` lines into overlay mode (a dataset's ``[gym] overlay_copy``); without it
+    a ``COPY`` needs a build.
+    """
     _reject_escape_directive(text)
     image: str | None = None
     instructions: list[tuple[str, str]] = []
@@ -474,6 +526,9 @@ def parse_dockerfile(text: str) -> Dockerfile:
             raise DockerfileNeedsBuild(f"{instruction} before FROM")
         elif instruction == "RUN":
             instructions.append((instruction, _run_command(arguments)))
+        elif instruction == "COPY" and allow_copy:
+            _copy_words(arguments)  # validate the shape now; paths resolve later
+            instructions.append((instruction, arguments))
         elif instruction in ("WORKDIR", "USER"):
             if not arguments:
                 raise DockerfileNeedsBuild(f"{instruction} with no argument")
@@ -515,7 +570,7 @@ def resolve_dockerfile(dockerfile: Dockerfile, base: BaseImageConfig | None = No
         user = base.user
         shell = base.shell
     declared: dict[str, str] = {}
-    runs: list[OverlayRun] = []
+    runs: list[OverlayRun | OverlayCopy] = []
     workdirs: list[OverlayWorkdir] = []
     for instruction, arguments in dockerfile.instructions:
         expander = _Expander(env, known=known)
@@ -534,6 +589,26 @@ def resolve_dockerfile(dockerfile: Dockerfile, base: BaseImageConfig | None = No
                     env=dict(env),
                     user=user,
                     shell=None if argv is not None else shell,
+                )
+            )
+        elif instruction == "COPY":
+            *raw_sources, raw_destination = [expander.expand(word) for word in _copy_words(arguments)]
+            sources = tuple(_copy_source(source) for source in raw_sources)
+            if not raw_destination:
+                raise DockerfileNeedsBuild(f"COPY {arguments} (empty destination)")
+            if posixpath.isabs(raw_destination):
+                destination = posixpath.normpath(raw_destination)
+            elif workdir is None:
+                raise ImageConfigRequired(
+                    f"COPY to {raw_destination} is relative to the base image's working directory"
+                )
+            else:
+                destination = posixpath.normpath(posixpath.join(workdir, raw_destination))
+            runs.append(
+                OverlayCopy(
+                    sources=sources,
+                    destination=destination,
+                    into_directory=len(sources) > 1 or raw_destination.endswith("/"),
                 )
             )
         elif instruction == "ENV":
@@ -565,13 +640,13 @@ def resolve_dockerfile(dockerfile: Dockerfile, base: BaseImageConfig | None = No
     )
 
 
-def overlay_image(text: str, base: BaseImageConfig | None = None) -> OverlayImage | None:
-    """The base image, settings and ``RUN`` lines, or ``None`` when the file needs a build.
+def overlay_image(text: str, base: BaseImageConfig | None = None, *, allow_copy: bool = False) -> OverlayImage | None:
+    """The base image, settings and ``RUN`` and ``COPY`` lines, or ``None`` when the file needs a build.
 
     Raises :class:`ImageConfigRequired` when the file depends on a base image configuration and none is given.
     """
     try:
-        return resolve_dockerfile(parse_dockerfile(text), base)
+        return resolve_dockerfile(parse_dockerfile(text, allow_copy=allow_copy), base)
     except DockerfileNeedsBuild:
         return None
 

@@ -26,7 +26,6 @@ from nemo_gym.agents import (
     AgentSeedRejectedError,
     AgentSeedSessionRequest,
     OutcomeAction,
-    SandboxPythonRuntime,
     SandboxSession,
     agent_outcome_policy,
     parse_cleanup_receipt,
@@ -34,6 +33,7 @@ from nemo_gym.agents import (
 from nemo_gym.agents.base_responses_api_agent import _AgentSessionRecord
 from nemo_gym.client import ServerClient
 from nemo_gym.core import EpisodeId, NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, TaskId
+from nemo_gym.sandbox import SandboxPythonRuntime
 from nemo_gym.trajectory import AgentEpisode, AgentObservationBundle
 from responses_api_agents.hermes_agent import sandbox as hermes_sandbox
 from responses_api_agents.hermes_agent.app import (
@@ -2127,7 +2127,7 @@ async def test_invalid_images_fail_before_execution(agent, state, role, image, m
 
 @pytest.mark.parametrize("minor", [17, 27, None])
 async def test_hermes_explains_unsupported_glibc_before_downloading_wheels(tmp_path, minor):
-    from nemo_gym.agents import SandboxPlatform
+    from nemo_gym.sandbox import SandboxPlatform
 
     with pytest.raises(hermes_sandbox.HermesPlatformUnsupportedError, match=r"Hermes requires glibc 2\.28 or newer"):
         await hermes_sandbox._HERMES_RUNTIME._build_site_packages(

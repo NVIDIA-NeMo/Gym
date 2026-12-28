@@ -20,12 +20,14 @@ indic_ifeval_instruction_following_simple_agent:
       datasets:
         - name: indic_ifeval_trans
           type: benchmark
+          taskset: indic/ifeval
           jsonl_fpath: benchmarks/indic/ifeval/data/ifeval_benchmark.jsonl
           prepare_script: benchmarks/indic/ifeval/prepare.py
           num_repeats: 1
           license: Creative Commons Attribution 4.0 International
         - name: example
           type: example
+          taskset: indic/ifeval:example
           jsonl_fpath: benchmarks/indic/ifeval/data/example.jsonl
           num_repeats: 1
           license: Creative Commons Attribution 4.0 International

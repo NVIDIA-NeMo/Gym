@@ -21,6 +21,15 @@ tavily:
 hle_opencode_agent:
   responses_api_agents:
     opencode_agent:
+      # The taskset lives on the dataset entry, so this preset restates the dataset it inherits with its own taskset.
+      datasets:
+      - name: hle
+        type: benchmark
+        taskset: hle/tavily_search
+        jsonl_fpath: benchmarks/hle/data/hle_benchmark.jsonl
+        prompt_config: benchmarks/hle/prompts/opencode.yaml
+        prepare_script: benchmarks/hle/prepare.py
+        num_repeats: 1
       network_access: model_and_tools
       # OpenCode's defaults (30 s to connect, 60 s per call) are short for a page fetch; the run stays bounded by timeout.
       mcp_tool_timeout_seconds: 300

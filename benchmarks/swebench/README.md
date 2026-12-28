@@ -32,8 +32,8 @@ Adds multiple SWE benchmarks to Gym. These are useable across agents/harnesses.
 Use the `opencode.yaml` recipe of Verified, Multilingual, Pro or Multimodal. It runs `opencode_agent` through
 `single_agent_turn`, as `verified/hermes.yaml` and `multimodal/hermes.yaml` run Hermes and `multimodal/pi.yaml` runs
 Pi: the Resources Server starts the task sandbox, lends it to the agent session, and grades the captured patch after
-the agent closes. Rows reach it through the recipe's taskset (`swebench:verified`, `swebench:multilingual`,
-`swebench:pro`, `swebench:multimodal` or `swebench:multimodal_test`).
+the agent closes. Rows reach it through the recipe's taskset (`swebench/verified`, `swebench/multilingual`,
+`swebench/pro`, `swebench/multimodal` or `swebench/multimodal_test`, its catalog name).
 All three harnesses receive the Multimodal issue images as prompt images.
 
 The `opencode_legacy_agent.yaml` recipes of Verified, Multilingual, Pro and Multimodal are deprecated. They run
