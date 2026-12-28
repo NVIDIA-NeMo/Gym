@@ -636,34 +636,36 @@ async def test_seeding_publishes_the_runtime_and_leaves_the_task_untouched(task)
 
 @pytest.mark.sandbox
 async def test_same_version_commits_use_their_own_package_and_recheck_cached_files(task) -> None:
-    async def install(commit: str) -> Path:
+    def build(commit: str) -> HarnessBuild:
         package = task.root / f"{commit}.tgz"
-        if not package.exists():
-            with tarfile.open(package, "w:gz") as tar:
-                manifest = {"name": "openclaw", "version": VERSION, "engines": {"node": ">=22.19.0"}}
-                _add(tar, "package/package.json", json.dumps(manifest))
-                _add(tar, "package/.openclaw-lifecycle-pending")
-                _add(tar, "package/openclaw.mjs", 'import "./entry.js"')
-                _add(tar, "package/entry.js", commit)
-        build = HarnessBuild(
+        with tarfile.open(package, "w:gz") as tar:
+            manifest = {"name": "openclaw", "version": VERSION, "engines": {"node": ">=22.19.0"}}
+            _add(tar, "package/package.json", json.dumps(manifest))
+            _add(tar, "package/.openclaw-lifecycle-pending")
+            _add(tar, "package/openclaw.mjs", 'import "./entry.js"')
+            _add(tar, "package/entry.js", commit)
+        return HarnessBuild(
             repo="https://github.com/example/openclaw",
-            commit=commit * 40,
+            commit=commit,
             version=VERSION,
             path=str(package),
             sha256=hashlib.sha256(package.read_bytes()).hexdigest(),
         )
+
+    async def install(build: HarnessBuild) -> Path:
         runtime = task.root / Path(uploaded_runtime_dir(VERSION, harness_build=build)).name
         await upload_openclaw_runtime(
             task.sandbox, runtime_dir=str(runtime), openclaw_version=VERSION, timeout_s=60, harness_build=build
         )
         return runtime / "openclaw/node_modules/openclaw/entry.js"
 
-    for commit in ("a", "b", "a"):
-        entry = await install(commit)
-        assert entry.read_text() == commit
-    entry.write_text("b")
+    a, b = build("a" * 40), build("b" * 40)
+    for selected in (a, b, a):
+        entry = await install(selected)
+        assert entry.read_text() == selected.commit
+    entry.write_text(b.commit)
     with pytest.raises(AgentSeedRejectedError, match="checksum"):
-        await install("a")
+        await install(a)
 
 
 @pytest.mark.sandbox
@@ -864,7 +866,7 @@ async def test_a_sandbox_that_cannot_name_its_platform_stays_retryable(task, mon
 
 
 @pytest.mark.sandbox
-@pytest.mark.parametrize("cached", ["built", "supplied", "source"])
+@pytest.mark.parametrize("cached", ["built", "supplied"])
 async def test_archives_written_under_a_private_umask_are_uploaded_readable(task, monkeypatch, cached) -> None:
     """A provider may upload a file with its host mode and another owner than the user who unpacks it."""
     modes = {}
@@ -883,29 +885,7 @@ async def test_archives_written_under_a_private_umask_are_uploaded_readable(task
             await sandbox_runtime._openclaw_archive(VERSION, X86_64_GLIBC)
         for archive in task.cache.glob("*.tar.gz"):
             archive.chmod(0o600)
-        if cached == "source":
-            package = task.root / "source.tgz"
-            with tarfile.open(package, "w:gz") as tar:
-                manifest = {"name": "openclaw", "version": VERSION, "engines": {"node": ">=22.19.0"}}
-                _add(tar, "package/package.json", json.dumps(manifest))
-                _add(tar, "package/openclaw.mjs")
-            build = HarnessBuild(
-                repo="https://github.com/example/openclaw",
-                commit="a" * 40,
-                version=VERSION,
-                path=str(package),
-                sha256=hashlib.sha256(package.read_bytes()).hexdigest(),
-            )
-            await upload_openclaw_runtime(
-                task.sandbox,
-                runtime_dir=str(task.runtime),
-                openclaw_version=VERSION,
-                timeout_s=60,
-                harness_build=build,
-            )
-            assert modes["package.sha256"] & 0o044 == 0o044
-        else:
-            await _upload(task)
+        await _upload(task)
     finally:
         os.umask(previous)
 

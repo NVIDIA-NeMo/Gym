@@ -7,7 +7,7 @@
 # image must hold the shared libraries the official Node.js build links to, such as libstdc++.so.6.
 #
 # usage: install_uploaded_openclaw_runtime.sh RUNTIME_DIR SETUP_DIR OPENCLAW_VERSION [PACKAGE_MANIFEST_SHA256]
-# Source builds also need sha256sum to check the files listed in SETUP_DIR/package.sha256.
+# Source builds also need sha256sum to check the files listed in the uploaded package manifest.
 #
 # SETUP_DIR, a private directory beside RUNTIME_DIR, holds node.tar.gz and openclaw.tar.gz and is removed on exit.
 # For an image whose glibc is older than OpenClaw's exec tool needs, it also holds glibc.tar.gz: a newer glibc and
@@ -23,22 +23,16 @@ openclaw_version=$3
 manifest_sha256=${4:-}
 trap 'rm -rf "$setup_dir"' EXIT
 
-# Distinct commits can advertise the same version. Check the installed package against the selected tarball,
-# including when another seed has already published a runtime or wins the race to publish one.
+# Check both the package we unpacked and the one that won a possible race to publish.
 check_package() {
   if [ -n "$manifest_sha256" ]; then
     (
-      cd "$setup_dir" &&
-        printf '%s  package.sha256\n' "$manifest_sha256" | sha256sum -c - >/dev/null &&
-        cd "$1/openclaw/node_modules/openclaw" &&
-        sha256sum -c "$setup_dir/package.sha256" >/dev/null
+      cd "$1/openclaw" &&
+        echo "$manifest_sha256  package.sha256" | sha256sum -c - >/dev/null &&
+        cd node_modules/openclaw && sha256sum -c ../../package.sha256 >/dev/null
     ) || exit 78
   fi
 }
-if [ -n "$manifest_sha256" ] && [ -e "$runtime_dir" ]; then
-  check_package "$runtime_dir"
-  exit 0
-fi
 # npm, OpenClaw's install script and the CLI write under HOME, their caches and the temporary directory; keep them
 # out of the task's files.
 export HOME=$setup_dir/home

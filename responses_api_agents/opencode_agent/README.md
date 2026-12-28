@@ -6,8 +6,11 @@ sandbox; without one, requests run locally. Invalid or closed sessions fail.
 Episodes use an Environment Server; the default agent `/run` returns HTTP 422.
 Direct local `/v1/responses` remains available without a Resources binding.
 
-The agent runs OpenCode 1.19.6 by default. `opencode_version: "2.3.2"` selects [OpenCode 2](#opencode-2).
-Sandbox sessions also accept a [full Git commit SHA](#run-a-commit-in-a-sandbox) in `opencode_version`.
+The agent runs OpenCode 1.19.6 by default. `opencode_version: "2.3.2"` selects OpenCode 2 through the same
+adapter; see [OpenCode 2](#opencode-2) for what differs.
+Sandbox sessions also accept a [full commit SHA](../../fern/versions/latest/pages/evaluation/harness.mdx#test-a-commit-before-release) in `opencode_version`
+and an optional GitHub fork URL in `opencode_repo`. Use Linux x86_64 with glibc and `sha256sum` and leave
+`sandbox_executable_path` and `sandbox_executable_sha256` unset.
 
 The default was 1.17.11 before. A config without `opencode_version` now runs 1.19.6, so its scores are not comparable
 with earlier runs. A config that supplies OpenCode, or files built for one release of it, sets `opencode_version` to
@@ -529,31 +532,6 @@ excluded), so rollout collection joins captured calls to those turns, the harnes
 match each model call to its step, and the summary call stays on the compaction record. With
 `false`, collection builds one turn per captured call with no message ID, so every call is reported
 as an unmatched assistant message and the summary call of a compaction is counted as a step too.
-
-### Run a commit in a sandbox
-
-Add this override to a run that uses the OpenCode agent server. Quote the full 40-character commit SHA.
-Gym uses `https://github.com/anomalyco/opencode` when you omit `opencode_repo`.
-
-```yaml
-opencode_agent:
-  responses_api_agents:
-    opencode_agent:
-      opencode_version: "f4e363c8295fa90a03dddc451882fffe8fbce357"
-      # opencode_repo: https://github.com/your-account/opencode
-```
-
-To test an unpublished fix, uncomment `opencode_repo` and use the fork's HTTPS GitHub URL and commit SHA.
-For the next fix, change only the SHA, restart Gym and rerun the same task. Remove the repository override
-when selecting a release. Use only trusted commits because the build runs scripts from the repository.
-
-Gym builds the executable at startup in a fresh sandbox. Supply a networked Linux x86_64 image with glibc,
-Git, Node.js and npm. Gym installs the Bun version the repository declares in `packageManager`.
-The run's resolved config records the repository, commit and executable SHA-256.
-During session setup the agent server uploads the build to a Linux x86_64 sandbox with glibc,
-Bash and `sha256sum`. Leave `sandbox_executable_path` and `sandbox_executable_sha256` unset. The installer checks
-the executable digest and version before launch. Commits that report the same version have separate runtimes.
-Session setup and checkpoint restore reject a cached executable whose digest differs from the selected build.
 
 ### Offline sandbox runtimes and native model identity
 

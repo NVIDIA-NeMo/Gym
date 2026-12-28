@@ -6,7 +6,6 @@
 import hashlib
 import json
 import logging
-import re
 import shlex
 import tempfile
 from pathlib import Path
@@ -54,18 +53,15 @@ def _build_in_sandbox(
             if result.return_code != 0 or result.error_type is not None:
                 raise ValueError(
                     f"Could not build {name} from {repo}@{commit} (exit {result.return_code}, error={result.error_type}). "
-                    f"Check the revision, Git and Node.js installation and builder network access. "
                     f"{(result.stderr or result.stdout or '')[-2000:]}"
                 )
             sandbox.download(f"{root}/artifact", destination)
-            receipt = destination.parent / "receipt"
-            sandbox.download(f"{root}/receipt", receipt)
+            sandbox.download(f"{root}/receipt", destination.parent / "receipt")
         finally:
             cleanup = sandbox.exec(shlex.join(["rm", "-rf", "--", root, script]), timeout_s=120)
             if cleanup.error_type is not None or cleanup.return_code != 0:
                 LOG.warning("Failed to remove build directory %s: %s", root, cleanup.error_type or cleanup.stderr)
-    version, digest = receipt.read_text().split()
-    receipt.unlink()
+    version, digest = (destination.parent / "receipt").read_text().split()
     return version, digest
 
 
@@ -89,8 +85,7 @@ def build_harness(
             if digest != _digest(target):
                 raise ValueError(f"Downloaded {name} artifact digest mismatch for {repo}@{commit}")
             # Providers can copy the host mode but change ownership to root on upload.
-            if name == "opencode":
-                target.chmod(0o644)
+            target.chmod(0o644)
             manifest = {"repo": repo, "commit": commit, "version": version, "sha256": digest}
             (target.parent / "manifest.json").write_text(json.dumps(manifest))
             try:
@@ -99,11 +94,7 @@ def build_harness(
                 # Another supervisor may have published first. Validate its actual bytes below.
                 if not directory.exists():
                     raise
-    manifest = json.loads((directory / "manifest.json").read_text())
-    if manifest.get("repo") != repo or manifest.get("commit") != commit or manifest.get("sha256") != _digest(artifact):
+    build = HarnessBuild(**json.loads((directory / "manifest.json").read_text()), path=str(artifact))
+    if (build.repo, build.commit, build.sha256) != (repo, commit, _digest(artifact)):
         raise ValueError(f"Cached {name} source or digest mismatch for {repo}@{commit}. Remove {directory} and retry.")
-    version = manifest["version"]
-    pattern = r"\d+\.\d+\.\d+" if name == "opencode" else r"\d+\.\d+\.\d+(?:-\d+)?"
-    if not re.fullmatch(pattern, version):
-        raise ValueError(f"Unsupported {name} package version {version!r} at {repo}@{commit}")
-    return HarnessBuild(**manifest, path=str(artifact))
+    return build

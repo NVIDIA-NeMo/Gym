@@ -3,6 +3,8 @@
 
 """Locate harness version settings in native and wrapped agent configurations."""
 
+from __future__ import annotations
+
 import hashlib
 import re
 import shlex
@@ -26,9 +28,22 @@ class HarnessBuild(BaseModel, frozen=True):
 
     repo: str
     commit: str = Field(pattern=r"^[0-9a-f]{40}$")
-    version: str
+    version: str = Field(pattern=r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9]+)?$")
     path: str
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @staticmethod
+    def runtime_version(*, name: str, repo: str | None, version: str, build: HarnessBuild | None) -> str | None:
+        """Return the worker's package version, the pending SHA before resolution, or None for a release."""
+        if build:
+            if build.repo != repo or version not in (build.commit, build.version):
+                raise ValueError(f"Build does not match {name}_repo and {name}_version")
+            return build.version
+        if re.fullmatch(r"[0-9a-fA-F]{40}", version):
+            return version
+        if repo is not None:
+            raise ValueError(f"{name}_repo requires a full Git commit SHA in {name}_version")
+        return None
 
     @property
     def response_metadata(self) -> dict[str, str]:
@@ -66,24 +81,16 @@ def harness_commit_source(name: str, config: Mapping[str, object]) -> tuple[str,
     """Return the repository and full commit requested for a sandbox-built CLI, or None for a release."""
     if name not in _REPOSITORIES:
         return None
-    field = f"{name}_version"
-    requested = config.get(field)
+    requested, repo = config.get(f"{name}_version"), config.get(f"{name}_repo")
     if not isinstance(requested, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", requested):
-        if config.get(f"{name}_repo") is not None or config.get("harness_build") is not None:
-            raise ValueError(f"{name}_repo requires a full Git commit SHA in {field}")
-        if isinstance(requested, str) and re.fullmatch(r"[0-9a-fA-F]{7,39}", requested):
-            raise ValueError(f"{field} requires a full 40-character Git commit SHA")
+        if repo is not None or config.get("harness_build") or re.fullmatch(r"[0-9a-fA-F]+", str(requested)):
+            raise ValueError(f"{name}_repo requires a full 40-character Git commit SHA in {name}_version")
         return None
-    repo_field = f"{name}_repo"
-    repo = config.get(repo_field)
     if repo is None:
         repo = _REPOSITORIES[name]
-    if not isinstance(repo, str) or not re.fullmatch(
-        r"https://github\.com/[a-zA-Z0-9-]+/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*", repo
-    ):
-        raise ValueError(f"{repo_field} must be an HTTPS GitHub repository URL")
-    repo = repo.removesuffix(".git")
-    return repo, requested.lower()
+    if not isinstance(repo, str) or not re.fullmatch(r"https://github\.com/[a-zA-Z0-9-]+/[\w-][\w.-]*", repo):
+        raise ValueError(f"{name}_repo must be an HTTPS GitHub repository URL")
+    return repo.removesuffix(".git"), requested.lower()
 
 
 def hermes_repository(settings: Mapping[str, object]) -> str:

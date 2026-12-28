@@ -65,23 +65,18 @@ def deployed_harness_config(requested_config: DictConfig, deployed_config: DictC
     snapshot = OmegaConf.to_container(requested_config, resolve=False)
     parser = GlobalConfigDictParser()
     requested = {instance.name: instance for instance in parser._agent_instances(requested_config)}
-    deployed_agents = {instance.name: instance for instance in parser._agent_instances(deployed_config)}
-    # A standalone collector must not silently score a different commit running on an existing head server.
+    deployed_agents = parser._agent_instances(deployed_config)
+    # A standalone collector must check explicit pins before dispatching to an existing head server.
+    running = {(instance.name, instance.agent_type): instance.server_config for instance in deployed_agents}
     for local in requested.values():
         agent, settings = harness_version_target(local.agent_type, local.server_config)
-        name = agent.removesuffix("_agent")
-        if source := harness_commit_source(name, settings):
+        if source := harness_commit_source(agent.removesuffix("_agent"), settings):
             if agent != local.agent_type:
                 raise ValueError(f"Use {agent} directly for a Git commit. {local.agent_type} installs releases only.")
-            running = deployed_agents.get(local.name)
-            build = (
-                running.server_config.get("harness_build")
-                if running and running.agent_type == local.agent_type
-                else None
-            )
+            build = running.get((local.name, agent), {}).get("harness_build")
             if not build or (build.repo, build.commit) != source:
-                raise ValueError(f"Restart {local.name} with the requested {name} build {source[0]}@{source[1]}")
-    for instance in deployed_agents.values():
+                raise ValueError(f"Restart {local.name} with the requested build {source[0]}@{source[1]}")
+    for instance in deployed_agents:
         local = requested.get(instance.name)
         location = harness_version_location(instance.agent_type, instance.server_config)
         local_location = harness_version_location(local.agent_type, local.server_config) if local else None
@@ -100,21 +95,11 @@ def deployed_harness_config(requested_config: DictConfig, deployed_config: DictC
             if not deployed and block not in saved:
                 continue
             saved = saved.setdefault(block, {})
-        fields = [f"{name}_version"]
-        if name in {"hermes", "openclaw", "opencode"}:
-            fields.append(f"{name}_repo")
         if name in {"openclaw", "opencode"}:
             saved.pop("harness_build", None)
             if build := deployed.get("harness_build"):
-                saved[f"{name}_version"] = build.commit
-                saved[f"{name}_repo"] = build.repo
-                saved["harness_build"] = {
-                    "commit": build.commit,
-                    "sha256": build.sha256,
-                    "version": build.version,
-                }
-                continue
-        for field in fields:
+                saved["harness_build"] = {key: build[key] for key in ("commit", "version", "sha256")}
+        for field in (f"{name}_version", f"{name}_repo") if name != "pi" else ("pi_version",):
             if field in deployed:
                 saved[field] = deployed[field]
             else:

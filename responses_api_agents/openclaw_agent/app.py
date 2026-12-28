@@ -900,23 +900,13 @@ class OpenClawAgentConfig(BaseResponsesAPIAgentConfig):
     # mcp.servers.<name>.requestTimeoutMs (2026.6.11 and later read it; 2026.11.5 refuses the retired `timeout`).
     mcp_tool_timeout_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
 
-    @property
-    def _source_selected(self) -> bool:
-        # Before the supervisor builds the package, openclaw_version holds the commit SHA.
-        return self.harness_build is not None or re.fullmatch(r"[0-9a-fA-F]{40}", self.openclaw_version) is not None
-
     @model_validator(mode="after")
     def _one_sandbox_runtime_source(self) -> "OpenClawAgentConfig":
-        if self.harness_build and self.harness_build.repo != self.openclaw_repo:
-            raise ValueError("The OpenClaw build must come from openclaw_repo")
-        if build := self.harness_build:
-            if self.openclaw_version not in (build.commit, build.version):
-                raise ValueError("The build does not match openclaw_version")
-            self.openclaw_version = build.version
-        if self._source_selected:
+        if version := HarnessBuild.runtime_version(
+            name="openclaw", repo=self.openclaw_repo, version=self.openclaw_version, build=self.harness_build
+        ):
+            self.openclaw_version = version
             self.sandbox_runtime_upload = True
-        elif self.openclaw_repo is not None:
-            raise ValueError("openclaw_repo requires a full Git commit SHA in openclaw_version")
         if self.sandbox_runtime_upload and self.sandbox_runtime_dir:
             raise ValueError(
                 "sandbox_runtime_upload uploads a runtime and sandbox_runtime_dir names one already in the sandbox; "
@@ -1037,8 +1027,6 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             )
         if self.config.model_server is None:
             raise HTTPException(422, "OpenClaw sandbox execution requires a sandbox-reachable Gym model_server")
-        if self.config._source_selected and self.config.harness_build is None:
-            raise AgentSeedRejectedError("Resolve the OpenClaw commit with the Gym supervisor before session setup")
         if not self.config.openclaw_version or not re.fullmatch(
             r"\d+\.\d+\.\d+(?:-\d+)?", self.config.openclaw_version
         ):
@@ -1916,12 +1904,9 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             except Exception:
                 LOG.warning("Could not reconcile OpenClaw captured calls", exc_info=True)
                 state.observations.gaps.append(ObservationGap(code="model_call_reconciliation_failed"))
-        # Keep the CLI process receipt alongside the model and tool observations. The task may be graded
-        # after the sandbox has been released, including when two commits report the same CLI version.
         if result and (result["timed_out"] or result["error"] or result["return_code"] is not None):
-            timed_out = result["timed_out"]
             error_type = None
-            if not timed_out and (result["return_code"] or result["error"]):
+            if not result["timed_out"] and (result["error"] or result["return_code"]):
                 error_type = "server_error" if result["error"] else "process_exit"
             state.observations.records.append(
                 SandboxObservation(
@@ -1929,9 +1914,9 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                     stage="agent",
                     provider=state.session.sandbox.provider_name,
                     sandbox_id=state.session.sandbox.sandbox_id,
-                    outcome="timeout" if timed_out else "failed" if error_type else "completed",
-                    exit_code=None if timed_out else result["return_code"],
+                    outcome="timeout" if result["timed_out"] else "failed" if error_type else "completed",
                     error_type=error_type,
+                    exit_code=None if result["timed_out"] else result["return_code"],
                 )
             )
         if context_error:
@@ -2207,7 +2192,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         timeout: float | None = None,
     ) -> tuple[list[Any], dict[str, int], str]:
         """setup and run agent. returns (output_items, usage, model_name)."""
-        if self.config._source_selected:
+        if self.config.harness_build or re.fullmatch(r"[0-9a-fA-F]{40}", self.config.openclaw_version):
             raise HTTPException(422, "OpenClaw source builds require a sandbox session")
         timeout = self.config.timeout if timeout is None else timeout
         self._check_max_effort(local=True)
@@ -2607,7 +2592,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             raise HTTPException(
                 422, "Direct OpenClaw /run requires resources_server; use EnvironmentServer /run for sandbox sessions"
             )
-        if self.config._source_selected:
+        if self.config.harness_build or re.fullmatch(r"[0-9a-fA-F]{40}", self.config.openclaw_version):
             raise HTTPException(422, "OpenClaw source builds require a sandbox session")
         self._check_max_effort(local=True)
         self._check_compaction_version(local=True)
