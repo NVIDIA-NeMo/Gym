@@ -1290,10 +1290,11 @@ def live_docker_handle() -> Iterator[SandboxHandle]:
             image="ubuntu:22.04",
         )
     finally:
+        # A busy daemon can take as long to remove the container as to start it (30 s was not enough in CI).
         subprocess.run(
             ["docker", "rm", "-f", container_id],
             capture_output=True,
-            timeout=30,
+            timeout=180,
         )
 
 
