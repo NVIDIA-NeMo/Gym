@@ -44,7 +44,10 @@ import argparse
 import csv
 import hashlib
 import json
+import random
 import sys
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -272,10 +275,33 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+# The raw file host refuses connections for a while (HTTP 503) when one network sends
+# too many at once, as runs that start together do. Jittered retries over about five
+# minutes outlast it, and parallel runs do not retry in step.
+_DOWNLOAD_ATTEMPTS = 10
+_MAX_BACKOFF_S = 60
+
+
+def _is_transient(exc: OSError) -> bool:
+    """A 429, a 5xx or a connection-level error; any other HTTP status is final."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code == 429 or exc.code >= 500
+    return True
+
+
 def _download_public_csv(dest: Path) -> None:
     """Download the pinned CSV to *dest*, refusing a file whose sha256 is not the pinned one."""
     partial = dest.with_name(dest.name + ".partial")
-    urllib.request.urlretrieve(CSV_URL, partial)
+    for attempt in range(1, _DOWNLOAD_ATTEMPTS + 1):
+        try:
+            urllib.request.urlretrieve(CSV_URL, partial)
+            break
+        except OSError as exc:
+            if attempt == _DOWNLOAD_ATTEMPTS or not _is_transient(exc):
+                raise
+            delay = min(2**attempt, _MAX_BACKOFF_S) * random.uniform(0.5, 1.5)
+            print(f"Download of {CSV_URL} failed ({exc}); attempt {attempt + 1}/{_DOWNLOAD_ATTEMPTS} in {delay:.0f} s")
+            time.sleep(delay)
     digest = _sha256(partial)
     if digest != _CSV_SHA256:
         partial.unlink()
