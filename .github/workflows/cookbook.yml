@@ -1,7 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Runs every cookbook recipe's reference solutions in Docker sandboxes (tier 1 of the cookbook's CI).
+# Runs every cookbook recipe's reference solutions in Docker sandboxes (tier 1 of the cookbook's CI) and every
+# recipe's test_recipe.py. Its checks are non-blocking; a failed scheduled or manual run on main or a release branch
+# notifies the Gym alerts channel.
 # The recipe contract checks that need no sandbox run with the unit tests (tests/unit_tests/test_cookbook.py).
 
 name: Cookbook recipes
@@ -80,7 +82,8 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.relevant == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Longer than setup plus the two step timeouts below, so a recipe that hangs ends its step, not the job.
+    timeout-minutes: 60
     steps:
       # Later steps run pull-request code (setup, recipe tests, gym servers), so no token stays on disk.
       - name: Checkout repository
@@ -109,8 +112,8 @@ jobs:
           pytest tests/unit_tests/test_cookbook.py
 
       # Each solution must score 1. Input comes from /dev/null and output is not piped, so a server process
-      # that outlives the command cannot hold the step open. The step timeouts fail the job when a recipe hangs;
-      # the job timeout alone would cancel it, and a cancelled job sends no notification.
+      # that outlives the command cannot hold the step open. The step timeout fails the job and names this step
+      # when a recipe hangs.
       - name: Play reference solutions
         timeout-minutes: 30
         run: |
@@ -130,6 +133,11 @@ jobs:
       # A recipe that is not a task folder or dataset ships a test_recipe.py, which the recipe contract requires.
       - name: Run recipe tests
         timeout-minutes: 10
+        env:
+          # Only the nightly run gets the hosted-model key. A pull-request run executes pull-request code, so it
+          # gets none, and a recipe test that calls a hosted model skips there.
+          NVIDIA_INFERENCE_KEY: ${{ github.event_name == 'schedule' && secrets.NVIDIA_INFERENCE_KEY || '' }}
+          NVIDIA_INFERENCE_URL: ${{ github.event_name == 'schedule' && secrets.NVIDIA_INFERENCE_URL || '' }}
         run: |
           source .venv/bin/activate
           shopt -s nullglob
