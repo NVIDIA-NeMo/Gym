@@ -68,14 +68,14 @@ A recipe needs no CI of its own. The Cookbook recipes workflow (`.github/workflo
 
   def test_recipe(tmp_path: Path) -> None:
       result = subprocess.run(
-          ["bash", str(RECIPE / "run.sh"), str(tmp_path)], capture_output=True, text=True, timeout=300
+          ["bash", str(RECIPE / "run.sh"), str(tmp_path)], capture_output=True, text=True, timeout=120
       )
       assert result.returncode == 0, result.stderr
       assert (tmp_path / "metrics.json").is_file()
   ```
 
 - The workflow runs on a CPU runner with Docker, so the test must pass there.
-- A recipe that calls a hosted model reads `NVIDIA_INFERENCE_KEY` and `NVIDIA_INFERENCE_URL`. Only the nightly run sets them; a pull request run has neither, so skip the test when the key is unset:
+- A recipe that calls a hosted model reads `NVIDIA_INFERENCE_KEY` and `NVIDIA_INFERENCE_URL`. Only the nightly run sets them; a pull request run has neither, so skip the test when the key is unset. Use `pytestmark`, as below: a file that skips at import time collects no tests, and the workflow counts that as a failure:
 
   ```python
   import os
@@ -85,7 +85,7 @@ A recipe needs no CI of its own. The Cookbook recipes workflow (`.github/workflo
   pytestmark = pytest.mark.skipif(not os.environ.get("NVIDIA_INFERENCE_KEY"), reason="needs a hosted-model key")
   ```
 
-- Keep it short: all recipe tests share a 10-minute limit, and all task recipes a 30-minute limit.
+- Keep it short: each recipe test has a 5-minute limit, all recipe tests share a 10-minute limit, and all task recipes a 30-minute limit.
 - Before you push, run what the workflow runs: `pytest cookbook/<group>/<name>/test_recipe.py`, or `gym dataset validate cookbook/<group>/<name> --sandbox docker` for a task folder.
 - The cookbook checks do not block a merge, and their names say so: `Detect cookbook changes (non-blocking)`, `Validate recipe solutions (non-blocking)`, and `Cookbook gate (non-blocking)`, which sums up the other two.
 - A failed nightly or manual run on `main` or a release branch notifies the Gym alerts channel; a pull request shows its own failed check.

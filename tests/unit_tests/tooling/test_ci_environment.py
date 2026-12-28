@@ -907,8 +907,11 @@ def test_full_test_suite_pushes_images_only_from_main() -> None:
 def test_notify_failure_respects_send_notification_input() -> None:
     guard = "(github.event_name != 'workflow_dispatch' || inputs.send_notification)"
     for workflow_file in (CICD_MAIN_WORKFLOW, FULL_TEST_WORKFLOW, COOKBOOK_WORKFLOW):
-        jobs = yaml.safe_load(workflow_file.read_text())["jobs"]
-        assert guard in jobs["notify-failure"]["if"], workflow_file
+        workflow = yaml.safe_load(workflow_file.read_text())
+        assert guard in workflow["jobs"]["notify-failure"]["if"], workflow_file
+        # PyYAML reads the `on` key as the boolean True.
+        dispatch_input = workflow[True]["workflow_dispatch"]["inputs"]["send_notification"]
+        assert (dispatch_input["type"], dispatch_input["default"]) == ("boolean", True), workflow_file
 
 
 def test_notify_failure_fires_even_if_classify_changes_is_skipped() -> None:

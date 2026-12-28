@@ -82,7 +82,8 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.relevant == 'true'
     runs-on: ubuntu-latest
-    # Longer than setup plus the two step timeouts below, so a recipe that hangs ends its step, not the job.
+    # Longer than the step timeouts below added together, so a step that hangs ends as a failed step, not a
+    # cancelled job.
     timeout-minutes: 60
     steps:
       # Later steps run pull-request code (setup, recipe tests, gym servers), so no token stays on disk.
@@ -100,6 +101,7 @@ jobs:
             uv-${{ runner.os }}-
 
       - name: Install Gym
+        timeout-minutes: 10
         run: |
           source scripts/ci/setup_dev.sh
           uv sync --extra dev
@@ -107,6 +109,7 @@ jobs:
           dirname "$(command -v uv)" >> "$GITHUB_PATH"
 
       - name: Recipe contract
+        timeout-minutes: 5
         run: |
           source .venv/bin/activate
           pytest tests/unit_tests/test_cookbook.py
@@ -140,15 +143,19 @@ jobs:
           NVIDIA_INFERENCE_URL: ${{ github.event_name == 'schedule' && secrets.NVIDIA_INFERENCE_URL || '' }}
         run: |
           source .venv/bin/activate
+          if [[ "$GITHUB_EVENT_NAME" == "schedule" && -z "$NVIDIA_INFERENCE_KEY" ]]; then
+            echo "::warning::NVIDIA_INFERENCE_KEY is not set on this nightly run, so hosted-model recipe tests skip."
+          fi
           shopt -s nullglob
           tests=(cookbook/*/*/test_recipe.py)
           if (( ! ${#tests[@]} )); then
             echo "No recipe has a test_recipe.py."
           fi
-          # One pytest run per file: the files share a name, which a single run refuses to import twice.
+          # One pytest run per file: the files share a name, which a single run refuses to import twice. Each
+          # run has its own limit, so one slow recipe is named and the rest still run.
           failed=()
           for test in "${tests[@]}"; do
-            pytest "$test" || failed+=("$test")
+            timeout 5m pytest "$test" || failed+=("$test")
           done
           if (( ${#failed[@]} )); then
             printf '::error::Recipe tests failed: %s\n' "${failed[*]}"
