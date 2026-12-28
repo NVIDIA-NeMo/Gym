@@ -14,6 +14,8 @@
 # limitations under the License.
 
 import asyncio
+import json
+import logging
 import shutil
 from pathlib import Path
 from typing import Any, Callable
@@ -83,6 +85,13 @@ def _make_handle(
         published_ports=published_ports,
     )
     return SandboxHandle(sandbox_id=name, provider_name="docker", raw=inst)
+
+
+@pytest.fixture(autouse=True)
+def _forget_the_daemon_disk_limit_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    # What the provider learns about the daemon's disk limit is kept for the process, so each test starts without it.
+    monkeypatch.setattr(docker_provider, "_disk_limit_refusal", None)
+    monkeypatch.setattr(docker_provider, "_disk_limit_warning_logged", False)
 
 
 @pytest.fixture
@@ -162,7 +171,7 @@ def test_resource_flags() -> None:
     assert _contains_seq(flags, ["--memory", "1024m"])
     assert _contains_seq(flags, ["--memory-swap", "1024m"])  # hard cap: swap == memory
     assert _contains_seq(flags, ["--gpus", "1"])
-    # disk_gib and gpu_type have no flag.
+    # disk_gib depends on the daemon's storage driver (see _disk_limit_flags), and gpu_type has no flag.
     assert "50" not in flags and "h100" not in flags
 
     empty = SandboxResources()
@@ -311,12 +320,229 @@ async def test_create_skips_cgroup_resource_limits(fake_binary: str, monkeypatch
         return (0, "", "")
 
     provider, rec = _make_provider(monkeypatch, responder, create={"apply_resource_limits": False})
-    await provider.create(SandboxSpec(image="ubuntu:22.04", resources={"cpu": 2, "memory_mib": 1024, "gpu": 1}))
+    await provider.create(
+        SandboxSpec(image="ubuntu:22.04", resources={"cpu": 2, "memory_mib": 1024, "gpu": 1, "disk_gib": 30})
+    )
 
     run_argv = rec.calls[0]["argv"]
     assert "--cpus" not in run_argv
     assert "--memory" not in run_argv
+    assert "--storage-opt" not in run_argv
+    assert not any("info" in call["argv"] for call in rec.calls)  # the daemon is not asked about a limit not applied
     assert _contains_seq(run_argv, ["--gpus", "1"])  # passthrough is always applied
+
+
+# --------------------------------------------------------------------------- #
+# create: disk limit
+# --------------------------------------------------------------------------- #
+OVERLAY2_ON_XFS = {"Driver": "overlay2", "DriverStatus": [["Backing Filesystem", "xfs"], ["Supports d_type", "true"]]}
+OVERLAY2_ON_EXT4 = {"Driver": "overlay2", "DriverStatus": [["Backing Filesystem", "extfs"]]}
+CONTAINERD_IMAGE_STORE = {"Driver": "overlayfs", "DriverStatus": [["driver-type", "io.containerd.snapshotter.v1"]]}
+ROOTLESS_OVERLAY2_ON_XFS = {**OVERLAY2_ON_XFS, "SecurityOptions": ["name=seccomp,profile=builtin", "name=rootless"]}
+PQUOTA_REFUSAL = (
+    "docker: Error response from daemon: --storage-opt is supported only for overlay over xfs with 'pquota' "
+    "mount option.\nSee 'docker run --help'."
+)
+
+
+def _daemon(
+    info: dict[str, Any] | None, *, run_refusal: str | None = None
+) -> Callable[[list[str]], tuple[int, str, str]]:
+    """A Docker CLI whose ``docker info`` prints ``info`` (or fails when ``None``) and whose ``docker run`` refuses a
+    ``--storage-opt`` with ``run_refusal``."""
+
+    def responder(argv: list[str]) -> tuple[int, str, str]:
+        if argv[1] == "info":
+            return (0, json.dumps(info), "") if info is not None else (1, "", "Cannot connect to the Docker daemon")
+        if argv[1] == "run" and run_refusal is not None and "--storage-opt" in argv:
+            return (125, "", run_refusal)
+        if argv[1] == "exec":
+            return (0, docker_provider.READY_PROBE_EXPECTED, "")
+        return (0, "", "")
+
+    return responder
+
+
+def _calls(rec: RunRecorder, subcommand: str) -> list[list[str]]:
+    return [call["argv"] for call in rec.calls if call["argv"][1] == subcommand]
+
+
+def _disk_limit_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING and "disk_gib" in r.getMessage()]
+
+
+@pytest.mark.parametrize(
+    ("info", "refusal"),
+    [
+        (OVERLAY2_ON_XFS, ""),
+        (OVERLAY2_ON_EXT4, "storage driver 'overlay2' is on 'extfs', not on xfs"),
+        ({"Driver": "overlay2"}, "storage driver 'overlay2' is on 'unknown', not on xfs"),
+        (
+            CONTAINERD_IMAGE_STORE,
+            "the containerd image store (storage driver 'overlayfs') ignores a container size limit",
+        ),
+        (ROOTLESS_OVERLAY2_ON_XFS, "a rootless daemon sets no storage quota"),
+        # Docker takes a size on these too, but counts it another way, so the provider does not send it.
+        ({"Driver": "btrfs", "DriverStatus": [["Btrfs", ""]]}, "the storage driver is 'btrfs', not overlay2"),
+        ({"Driver": "zfs", "DriverStatus": None}, "the storage driver is 'zfs', not overlay2"),
+        ({"Driver": "vfs"}, "the storage driver is 'vfs', not overlay2"),
+        # A CLI that answers `docker info` in another shape, such as podman's, names no storage driver.
+        ({"host": {}, "store": {"graphDriverName": "overlay"}}, "the storage driver is 'unknown', not overlay2"),
+    ],
+)
+def test_storage_driver_refusal(info: dict[str, Any], refusal: str) -> None:
+    assert docker_provider._storage_driver_refusal(info) == refusal
+
+
+async def test_create_without_a_disk_request_does_not_ask_the_daemon(
+    fake_binary: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    provider, rec = _make_provider(monkeypatch, _daemon(OVERLAY2_ON_XFS))
+    with caplog.at_level(logging.DEBUG, logger=docker_provider.LOGGER.name):
+        await provider.create(SandboxSpec(image="ubuntu:22.04", resources={"cpu": 2, "memory_mib": 1024}))
+
+    assert _calls(rec, "info") == []
+    assert "--storage-opt" not in _calls(rec, "run")[0]
+    assert "disk_gib" not in caplog.text
+
+
+async def test_create_limits_the_writable_layer_where_the_daemon_enforces_it(
+    fake_binary: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    provider, rec = _make_provider(monkeypatch, _daemon(OVERLAY2_ON_XFS))
+    with caplog.at_level(logging.DEBUG, logger=docker_provider.LOGGER.name):
+        await provider.create(SandboxSpec(image="ubuntu:22.04", resources={"disk_gib": 30}))
+        await provider.create(SandboxSpec(image="ubuntu:22.04", resources={"disk_gib": 1}))
+
+    first, second = _calls(rec, "run")
+    assert _contains_seq(first, ["--storage-opt", "size=30G"])  # Docker reads G as GiB
+    assert _contains_seq(second, ["--storage-opt", "size=1G"])
+    assert first.index("--storage-opt") < first.index("ubuntu:22.04")
+    assert _calls(rec, "info") == [[FAKE_BINARY, "info", "--format", "{{json .}}"]]  # asked once
+    assert "disk_gib" not in caplog.text
+
+
+@pytest.mark.parametrize("disk_gib", [0, -5])
+async def test_create_rejects_a_disk_request_that_is_not_positive(
+    fake_binary: str, monkeypatch: pytest.MonkeyPatch, disk_gib: int
+) -> None:
+    provider, rec = _make_provider(monkeypatch, _daemon(OVERLAY2_ON_EXT4))
+    with pytest.raises(docker_provider.DockerCreateError, match=f"disk_gib must be greater than 0, got {disk_gib}"):
+        await provider.create(SandboxSpec(image="ubuntu:22.04", resources={"disk_gib": disk_gib}))
+    assert rec.calls == []
+
+
+@pytest.mark.parametrize(
+    ("info", "named"),
+    [
+        (OVERLAY2_ON_EXT4, "storage driver 'overlay2' is on 'extfs'"),
+        (CONTAINERD_IMAGE_STORE, "the containerd image store"),
+        (ROOTLESS_OVERLAY2_ON_XFS, "a rootless daemon"),
+        ({"Driver": "btrfs"}, "the storage driver is 'btrfs', not overlay2"),
+    ],
+)
+async def test_create_reports_once_a_disk_request_the_daemon_cannot_enforce(
+    fake_binary: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    info: dict[str, Any],
+    named: str,
+) -> None:
+    provider, rec = _make_provider(monkeypatch, _daemon(info))
+    # Agents build a provider for each rollout, so a second provider must not repeat the report either.
+    other, other_rec = _make_provider(monkeypatch, _daemon(info))
+    with caplog.at_level(logging.DEBUG, logger=docker_provider.LOGGER.name):
+        handle = await provider.create(SandboxSpec(image="ubuntu:22.04", resources={"disk_gib": 30, "cpu": 2}))
+        await provider.create(SandboxSpec(image="python:3.13", resources={"disk_gib": 20}))
+        await other.create(SandboxSpec(image="python:3.13", resources={"disk_gib": 20}))
+
+    assert handle.sandbox_id.startswith(docker_provider.CONTAINER_NAME_PREFIX)  # the sandbox still starts
+    runs = _calls(rec, "run") + _calls(other_rec, "run")
+    assert len(runs) == 3 and not any("--storage-opt" in argv for argv in runs)
+    assert _contains_seq(runs[0], ["--cpus", "2.0"])  # the other limits are still applied
+    assert len(_calls(rec, "info")) == 1 and _calls(other_rec, "info") == []
+
+    (warning,) = _disk_limit_warnings(caplog)
+    assert "resources.disk_gib=30 for image='ubuntu:22.04' is not enforced" in warning
+    assert named in warning
+    assert "xfs mounted with pquota" in warning
+    later = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG and "disk_gib=20" in r.getMessage()]
+    assert len(later) == 2
+
+
+async def test_create_starts_without_the_limit_when_docker_run_refuses_it(
+    fake_binary: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # `docker info` cannot tell an xfs mounted with pquota from one without; `docker run` refuses on the latter.
+    provider, rec = _make_provider(monkeypatch, _daemon(OVERLAY2_ON_XFS, run_refusal=PQUOTA_REFUSAL))
+    with caplog.at_level(logging.DEBUG, logger=docker_provider.LOGGER.name):
+        handle = await provider.create(SandboxSpec(image="ubuntu:22.04", resources={"disk_gib": 30, "cpu": 2}))
+        await provider.create(SandboxSpec(image="ubuntu:22.04", resources={"disk_gib": 30}))
+
+    refused, retried, later = _calls(rec, "run")
+    assert _contains_seq(refused, ["--storage-opt", "size=30G"])
+    assert retried == [arg for arg in refused if arg not in ("--storage-opt", "size=30G")]
+    assert handle.sandbox_id in retried and _contains_seq(retried, ["--cpus", "2.0"])
+    assert _calls(rec, "rm") == [[FAKE_BINARY, "rm", "-f", handle.sandbox_id]]  # the refused container is cleared
+    assert "--storage-opt" not in later  # the daemon is not asked for a limit again
+    (warning,) = _disk_limit_warnings(caplog)
+    assert "resources.disk_gib=30 for image='ubuntu:22.04' is not enforced: the daemon refused the limit" in warning
+    assert "supported only for overlay over xfs with 'pquota' mount option" in warning
+
+
+async def test_create_fails_as_before_when_docker_run_fails_for_another_reason(
+    fake_binary: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    provider, rec = _make_provider(monkeypatch, _daemon(OVERLAY2_ON_XFS, run_refusal="invalid reference format"))
+    with caplog.at_level(logging.DEBUG, logger=docker_provider.LOGGER.name):
+        with pytest.raises(docker_provider.DockerCreateError, match="invalid reference format"):
+            await provider.create(SandboxSpec(image="ubuntu:22.04", resources={"disk_gib": 30}))
+
+    assert len(_calls(rec, "run")) == 1  # not retried without the limit
+    assert "disk_gib" not in caplog.text
+    assert docker_provider._disk_limit_refusal == ""  # the daemon still counts as one that enforces the limit
+
+
+async def test_a_docker_run_that_times_out_with_the_limit_is_not_taken_for_a_refusal(
+    fake_binary: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def responder(argv: list[str]) -> tuple[int, str, str]:
+        if argv[1] == "run":
+            # As DockerProvider._run words it: the timeout quotes the command, the option among its arguments.
+            raise TimeoutError(f"docker command timed out after 600s: {argv}")
+        if argv[1] == "inspect":
+            return (1, "", "No such object")
+        return _daemon(OVERLAY2_ON_XFS)(argv)
+
+    provider, rec = _make_provider(monkeypatch, responder, create={"transport_retries": 0})
+    with caplog.at_level(logging.DEBUG, logger=docker_provider.LOGGER.name):
+        with pytest.raises(docker_provider.DockerCreateError, match="timed out") as raised:
+            await provider.create(SandboxSpec(image="ubuntu:22.04", resources={"disk_gib": 30}))
+
+    assert "--storage-opt" in str(raised.value)
+    assert len(_calls(rec, "run")) == 1  # not retried without the limit
+    assert "disk_gib" not in caplog.text
+    assert docker_provider._disk_limit_refusal == ""
+
+
+async def test_create_asks_again_after_docker_info_gave_no_answer(
+    fake_binary: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    answers: list[dict[str, Any] | None] = [None, OVERLAY2_ON_XFS]
+
+    def responder(argv: list[str]) -> tuple[int, str, str]:
+        return _daemon(answers.pop(0) if argv[1] == "info" else OVERLAY2_ON_XFS)(argv)
+
+    provider, rec = _make_provider(monkeypatch, responder)
+    with caplog.at_level(logging.WARNING, logger=docker_provider.LOGGER.name):
+        await provider.create(SandboxSpec(image="ubuntu:22.04", resources={"disk_gib": 30}))
+        await provider.create(SandboxSpec(image="ubuntu:22.04", resources={"disk_gib": 30}))
+
+    unlimited, limited = _calls(rec, "run")
+    assert "--storage-opt" not in unlimited
+    assert _contains_seq(limited, ["--storage-opt", "size=30G"])
+    (warning,) = _disk_limit_warnings(caplog)
+    assert "`docker info` did not describe the storage driver (code=1): Cannot connect to the Docker daemon" in warning
 
 
 async def test_create_security_flags(fake_binary: str, monkeypatch: pytest.MonkeyPatch) -> None:

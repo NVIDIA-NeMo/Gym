@@ -19,7 +19,8 @@ provider; for a managed remote pool, use `opensandbox`.)
   `create()` fails if the daemon is unreachable.
 - A container **image** Docker can run (`ubuntu:22.04`, `python:3.12-slim`, a registry ref,
   …). An apptainer-style `docker://` prefix is tolerated and stripped.
-- For GPUs: the NVIDIA Container Toolkit (`--gpus`). For CPU/memory limits: cgroups.
+- For GPUs: the NVIDIA Container Toolkit (`--gpus`). For CPU/memory limits: cgroups. For a disk limit: a
+  storage driver that enforces one (see [Disk limit](#disk-limit)).
 
 ## Quick start
 
@@ -94,7 +95,7 @@ docker:
 | `security_opt` | `[]` | `--security-opt` values, e.g. `["no-new-privileges"]` (blocks setuid escalation). |
 | `pids_limit` | `None` | Cap the container's process count (`--pids-limit`). |
 | `extra_run_args` | `[]` | Extra raw flags appended to `docker run`. |
-| `apply_resource_limits` | `true` | Apply CPU/memory flags from `SandboxSpec.resources`. |
+| `apply_resource_limits` | `true` | Apply CPU, memory and disk limits from `SandboxSpec.resources`. |
 | `publish_host` | `127.0.0.1` | Host address used for dynamic mappings declared by `SandboxSpec.ports`. |
 
 ### `exec` — `DockerExecConfig`
@@ -121,7 +122,7 @@ to skip. Same fields as the other providers: `command`, `expected_stdout`, `time
 | `env` | `--env KEY=VALUE` at `docker run` and re-applied on every `exec`. |
 | `workdir` | `-w` at `docker run` (created if absent) and default `exec` cwd. |
 | `files` | Seed files written in at `start()` (via the sandbox API's `upload`). |
-| `resources` | `cpu`→`--cpus`, `memory_mib`→`--memory` (+`--memory-swap`, hard cap), `gpu`→`--gpus <n>`. `disk_gib`/`gpu_type` ignored. |
+| `resources` | `cpu`→`--cpus`, `memory_mib`→`--memory` (+`--memory-swap`, hard cap), `gpu`→`--gpus <n>`, `disk_gib`→`--storage-opt size=<n>G` where the daemon enforces it (see [Disk limit](#disk-limit)). `gpu_type` ignored. |
 | `entrypoint` | Overrides the keep-alive: the container runs this as its main process instead. |
 | `ports` | Container TCP ports published on dynamic host ports and resolved with `sandbox.endpoint(port)`. |
 | `provider_options` | `volumes` (a `src:dst[:opts]` string or list → `-v` mounts) and `run_args` (extra `docker run` flags), applied per-sandbox. |
@@ -149,7 +150,8 @@ to skip. Same fields as the other providers: `command`, `expected_stdout`, `time
 - **`user`** maps to `--user` (`None`→container default, `"root"`/`0`→`--user 0`, else
   `--user <value>`).
 - **Resources** map to `--cpus`, `--memory <n>m` (+ a matching `--memory-swap` so it's a hard cap,
-  not 2x via swap), and `--gpus <n>`. `disk_gib` / `gpu_type` have no direct flag and are ignored.
+  not 2x via swap), `--gpus <n>`, and `--storage-opt size=<n>G` for `disk_gib` where the daemon enforces it
+  (see [Disk limit](#disk-limit)). `gpu_type` has no direct flag and is ignored.
 - **Status**: `running`/`paused`→`RUNNING`, `created`/`restarting`→`STARTING`,
   `exited`/`dead`/`removing`→`STOPPED`, missing container→`STOPPED`, timeout/other→`UNKNOWN`.
 - **PTY sessions** (`sandbox.pty.create` / `sandbox.pty.exec`, `SupportsSandboxPty`): one `docker exec -i -t`
@@ -192,6 +194,38 @@ to skip. Same fields as the other providers: `command`, `expected_stdout`, `time
   detected via stderr markers) returns `return_code=125` with `error_type` `"timeout"` /
   `"sandbox"`.
 
+## Disk limit
+
+`disk_gib` (whole GiB, 1 or more; zero or less fails `create()`) becomes `--storage-opt size=<disk_gib>G`, which
+Docker reads as GiB, when `create.apply_resource_limits` is on and the daemon enforces it. The provider reads the
+storage driver from `docker info` once per process, the first time a sandbox asks for a disk limit.
+
+| Daemon | `disk_gib` |
+|---|---|
+| `overlay2` on xfs mounted with `pquota` | Enforced. |
+| `overlay2` on xfs without `pquota` | Not enforced: `docker run` refuses the option and the sandbox starts without it. |
+| `overlay2` on another filesystem (ext4, …) | Not enforced. |
+| containerd image store (`driver-type io.containerd.snapshotter.v1`; default of a new Docker Engine 29 install) | Not enforced: Docker accepts the option and ignores it, so it is not sent. |
+| Rootless Docker | Not enforced: Docker sets no project quota from inside a user namespace, so the option is not sent. |
+| Other storage drivers (`btrfs`, `zfs`, `vfs`, `fuse-overlayfs`, `windowsfilter`) | Not enforced: the option is not sent. Docker takes a size on `btrfs`, `zfs` and `windowsfilter`, but counts it another way (on `btrfs` it includes the image's files). |
+
+- **Not enforced** means the sandbox starts and runs as before, and the provider logs one warning per process
+  naming the request, the image and the reason (`resources.disk_gib=30 for image='…' is not enforced: storage driver
+  'overlay2' is on 'extfs', not on xfs. …`); later sandboxes are logged at DEBUG.
+- **Scope**: the container's writable layer (files it adds or changes on top of the image; the image's own files do
+  not count). Bind mounts (`volumes`), named volumes, tmpfs mounts and the container's log are not covered. A write
+  past the limit fails inside the sandbox (`No space left on device`), and the sandbox keeps running. OpenSandbox
+  maps `disk_gib` to a Kubernetes `ephemeral-storage` limit instead, which also counts logs and disk-backed
+  `emptyDir` volumes and evicts the pod.
+- **Compatibility**: tasks and agent configs that already set `storage_mb` / `disk_gib` change behavior only on a
+  daemon that enforces the limit, where a sandbox that writes more than it declared now gets a failed write. Raise
+  the request, or set `create.apply_resource_limits: false` to drop CPU, memory and disk limits together. A request
+  of zero or less, ignored before, now fails on every daemon.
+- **Check a daemon**: `docker info --format '{{.Driver}} {{.DriverStatus}} {{.SecurityOptions}}'`, then
+  `docker run --rm --storage-opt size=1G busybox dd if=/dev/zero of=/big bs=1M count=1100` (the write fails where the
+  limit is enforced; `docker run` itself fails where `overlay2` has no project quotas; on the containerd image store
+  the write succeeds).
+
 ## Isolation & security
 
 **Docker containers share the host kernel — this is process/namespace isolation, not a VM.
@@ -206,7 +240,8 @@ microVM). For that reason:
   internal network via `network: <name>`).
 - Harden with `read_only: true`, `cap_drop: ["ALL"]`, `security_opt: ["no-new-privileges"]`, and
   `pids_limit: <n>` (fork-bomb guard). Enforce `resources` (`--cpus`/`--memory` — a hard cap, swap
-  disabled) so one sandbox can't starve the host.
+  disabled) so one sandbox can't starve the host; a disk limit applies only on some daemons (see
+  [Disk limit](#disk-limit)).
 - **Rootless Docker** narrows the blast radius (container root ≠ host root) and is recommended
   for shared machines; `docker cp` ownership and some `--user`/cgroup behaviors differ under it.
 - Every container is labeled `nemo-gym.sandbox=1`; if a run is killed uncleanly, reap leaks with
@@ -218,7 +253,8 @@ microVM). For that reason:
   `sleep` expires. Not enforced with a custom `entrypoint` (that process owns its lifetime).
 - **Distroless / no-shell images** — the default keep-alive and `sh -c` exec need a shell;
   set `keepalive_shell` / a custom `entrypoint` for images without `/bin/sh`.
-- **`disk_gib` / `gpu_type`** have no direct docker flag and are ignored.
+- **`disk_gib`** is enforced only on some storage drivers and reported elsewhere (see [Disk limit](#disk-limit));
+  **`gpu_type`** has no direct docker flag and is ignored.
 - **Runtime-failure detection is heuristic** — it keys off stderr markers, so a user command
   whose own output contains e.g. `Error response from daemon` could be misclassified.
 - **Command timeouts** return a timeout result and leave the sandbox running — it is reused across a

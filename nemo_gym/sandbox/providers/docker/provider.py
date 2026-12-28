@@ -6,6 +6,7 @@
 import asyncio
 import contextlib
 import ipaddress
+import json
 import logging
 import math
 import os
@@ -84,6 +85,14 @@ DOCKER_NAME_CONFLICT_MARKERS = (
     "is already in use by container",
 )
 DOCKER_RECONCILE_FORMAT = '{{index .Config.Labels "nemo-gym.sandbox"}}\t{{.Config.Image}}\t{{.State.Status}}'
+DOCKER_CONTAINERD_SNAPSHOTTER = "io.containerd.snapshotter.v1"
+# `docker run` refused the size limit: overlay2 is on an xfs without project quotas, which `docker info` does not show.
+DOCKER_NO_PROJECT_QUOTA_MARKER = "supported only for overlay over xfs with 'pquota' mount option"
+
+# Why this process's Docker daemon cannot limit a container's writable layer: None until the daemon has answered,
+# empty when it can. Kept for the process and not per provider, since agents build a provider for each rollout.
+_disk_limit_refusal: str | None = None
+_disk_limit_warning_logged = False
 
 
 class DockerCreateError(SandboxCreateError):
@@ -232,6 +241,49 @@ def _resource_limit_flags(resources: SandboxResources) -> list[str]:
 
 def _resource_passthrough_flags(resources: SandboxResources) -> list[str]:
     return ["--gpus", str(resources.gpu)] if resources.gpu else []
+
+
+def _storage_driver_refusal(info: Mapping[str, Any]) -> str:
+    """Why the daemon that printed this ``docker info`` cannot limit a container's writable layer; empty when it can.
+
+    ``docker run --storage-opt size=`` limits the writable layer with the overlay2 storage driver on xfs. The
+    containerd image store accepts the option and ignores it, and Docker sets no project quota from inside a user
+    namespace, so a rootless daemon is not asked. Whether the xfs is mounted with ``pquota`` is not in
+    ``docker info``, so ``docker run`` has the last word. btrfs and zfs take the option too, but count it their own
+    way (btrfs includes the image's files), so the provider does not send it there.
+    """
+    driver = str(info.get("Driver") or "unknown")
+    status = {str(pair[0]): str(pair[1]) for pair in info.get("DriverStatus") or [] if len(pair) == 2}
+    if status.get("driver-type") == DOCKER_CONTAINERD_SNAPSHOTTER:
+        return f"the containerd image store (storage driver {driver!r}) ignores a container size limit"
+    if driver != "overlay2":
+        return f"the storage driver is {driver!r}, not overlay2"
+    if any("name=rootless" in str(option) for option in info.get("SecurityOptions") or []):
+        return "a rootless daemon sets no storage quota"
+    backing = status.get("Backing Filesystem", "unknown")
+    return "" if backing == "xfs" else f"storage driver 'overlay2' is on {backing!r}, not on xfs"
+
+
+def _report_unenforced_disk_limit(disk_gib: int, image: str, refusal: str) -> None:
+    """Log a disk request that runs unenforced: a warning the first time in this process, at DEBUG after that."""
+    global _disk_limit_warning_logged
+    message = (
+        f"resources.disk_gib={disk_gib} for image={image!r} is not enforced: {refusal}. The sandbox runs with no "
+        "limit on its writable layer. The limit needs a Docker daemon with the overlay2 storage driver on xfs "
+        "mounted with pquota, that is not rootless and does not use the containerd image store."
+    )
+    if _disk_limit_warning_logged:
+        LOGGER.debug("%s", message)
+    else:
+        _disk_limit_warning_logged = True
+        LOGGER.warning("%s Later sandboxes are logged at DEBUG.", message)
+
+
+def _remember_refused_disk_limit(disk_gib: int, image: str, error: DockerCreateError) -> None:
+    """Report the limit ``docker run`` refused, and stop asking this process's daemon for one."""
+    global _disk_limit_refusal
+    _disk_limit_refusal = f"the daemon refused the limit ({error})"
+    _report_unenforced_disk_limit(disk_gib, image, _disk_limit_refusal)
 
 
 def _publish_arg(host: str, port: int) -> str:
@@ -461,8 +513,12 @@ class DockerProvider:
         # yet. The sandbox facade applies it to every exec instead (see AsyncSandbox.default_user).
         for key, value in spec.env.items():
             argv += ["--env", f"{key}={value}"]
+        disk_limit_flags: list[str] = []
         if cfg.apply_resource_limits:
             argv += _resource_limit_flags(spec.resources)
+            disk_limit_flags = await self._disk_limit_flags(spec.resources, image=image)
+        disk_limit_at = len(argv)
+        argv += disk_limit_flags
         argv += _resource_passthrough_flags(spec.resources)
         if cfg.network is not None:
             argv += ["--network", cfg.network]
@@ -491,7 +547,14 @@ class DockerProvider:
             keepalive_cmd = f"sleep {max(1, math.ceil(spec.ttl_s))}" if enforce_ttl else cfg.keepalive_cmd
             argv += ["--entrypoint", cfg.keepalive_shell, image, "-c", keepalive_cmd]
 
-        await self._run_create_with_reconciliation(argv, name=name, image=image)
+        try:
+            await self._run_create_with_reconciliation(argv, name=name, image=image)
+        except DockerCreateError as exc:
+            if not (disk_limit_flags and DOCKER_NO_PROJECT_QUOTA_MARKER in str(exc).lower()):
+                raise
+            _remember_refused_disk_limit(spec.resources.disk_gib, image, exc)
+            del argv[disk_limit_at : disk_limit_at + len(disk_limit_flags)]
+            await self._run_create_with_reconciliation(argv, name=name, image=image)
 
         handle = SandboxHandle(
             sandbox_id=name,
@@ -510,6 +573,42 @@ class DockerProvider:
             await self._cleanup_failed_create_handle(handle)
             raise
         return handle
+
+    async def _disk_limit_flags(self, resources: SandboxResources, *, image: str) -> list[str]:
+        """``--storage-opt size=<disk_gib>G`` (GiB) on a daemon that enforces it; elsewhere the request is
+        reported and the sandbox starts without the limit, as it did before the provider mapped ``disk_gib``.
+
+        Raises:
+            DockerCreateError: For a ``disk_gib`` of zero or less.
+        """
+        disk_gib = resources.disk_gib
+        if disk_gib is None:
+            return []
+        if disk_gib <= 0:
+            raise DockerCreateError(f"resources.disk_gib must be greater than 0, got {disk_gib!r}")
+        refusal = await self._daemon_disk_limit_refusal()
+        if refusal:
+            _report_unenforced_disk_limit(disk_gib, image, refusal)
+            return []
+        return ["--storage-opt", f"size={disk_gib}G"]
+
+    async def _daemon_disk_limit_refusal(self) -> str:
+        """Why the daemon cannot limit a container's writable layer, empty when it can; ``docker info`` is asked
+        until it answers, then the answer is kept for the process."""
+        global _disk_limit_refusal
+        if _disk_limit_refusal is not None:
+            return _disk_limit_refusal
+        try:
+            code, out, err = await self._run(
+                [self._binary, "info", "--format", "{{json .}}"], timeout_s=self._exec_config.default_timeout_s
+            )
+            info = json.loads(out) if code == 0 else None
+        except (TimeoutError, ValueError) as exc:
+            return f"`docker info` did not describe the storage driver ({exc})"
+        if not isinstance(info, Mapping):
+            return f"`docker info` did not describe the storage driver (code={code}): {err.strip()}"
+        _disk_limit_refusal = _storage_driver_refusal(info)
+        return _disk_limit_refusal
 
     async def _run_create_with_reconciliation(self, argv: list[str], *, name: str, image: str) -> None:
         """Run ``docker run`` without leaking a container when its response is lost.
