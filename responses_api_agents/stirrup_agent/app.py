@@ -55,7 +55,12 @@ from nemo_gym.sandbox import (
     create_provider,
     resolve_provider_config,
 )
-from nemo_gym.server_runtime import DirectHTTPToolAccess, MCPToolAccess
+from nemo_gym.server_runtime import (
+    DirectHTTPToolAccess,
+    MCPToolAccess,
+    mcp_grants_over,
+    unusable_required_grants,
+)
 from nemo_gym.trajectory import (
     AgentInvocation,
     AgentObservationBundle,
@@ -156,6 +161,9 @@ def _observations(output: Optional[dict[str, Any]], model_server: ModelServerRef
             failed(f"compactions[{index}]", error)
     return AgentObservationBundle(source="stirrup", records=records, gaps=gaps)
 
+
+# The MCP transport of the sandbox runner's client (mcp_tools.py).
+STIRRUP_MCP_TRANSPORTS = frozenset({"streamable_http"})
 
 _REMOVED_OPTIONS = [
     "judge_only",
@@ -433,6 +441,14 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
                     f"Stirrup does not support required MCP tool access: {', '.join(required)}. Set mcp_tools: true"
                 )
             mcp_accesses = []
+        elif unusable := unusable_required_grants(mcp_accesses, STIRRUP_MCP_TRANSPORTS):
+            raise AgentSeedRejectedError(
+                "Stirrup takes MCP tool access over streamable HTTP only; required grants it cannot use: "
+                + ", ".join(unusable)
+            )
+        else:
+            # An optional grant over another transport is left out.
+            mcp_accesses = mcp_grants_over(mcp_accesses, STIRRUP_MCP_TRANSPORTS)
         direct_accesses = [access for access in accesses if isinstance(access, DirectHTTPToolAccess)]
         if len(direct_accesses) > 1:
             raise HTTPException(422, "Stirrup supports at most one direct HTTP tool access")
