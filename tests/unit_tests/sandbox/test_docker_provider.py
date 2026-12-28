@@ -1577,7 +1577,11 @@ async def test_real_docker_limits_the_writable_layer_and_not_the_mounts(
             pytest.skip("this Docker daemon does not enforce a container size limit")
         assert _disk_limit_warnings(caplog) == []
         assert (await _write_mib(sandbox, 200, "/within")).return_code == 0
-        assert (await _write_mib(sandbox, 1100, "/past")).return_code != 0  # past the 1 GiB limit
+        past = await _write_mib(sandbox, 1100, "/past")  # past the 1 GiB limit
+        # The write itself failed for lack of space: a timeout or a failure to start `dd` is not the limit at work.
+        assert past.error_type is None and past.return_code not in (None, 0), past
+        output = (past.stderr or "") + (past.stdout or "")
+        assert "No space left on device" in output or "Disk quota exceeded" in output, past
         assert (await _write_mib(sandbox, 1100, "/bind/past")).return_code == 0  # a bind mount is not covered
         assert (await _write_mib(sandbox, 1100, "/vol/past")).return_code == 0  # nor is a named volume
         assert (await _write_mib(sandbox, 200, "/again")).return_code == 0  # the sandbox outlives the failed write
