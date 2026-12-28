@@ -94,7 +94,7 @@ from nemo_gym.sandbox import (
     upload_text,
 )
 from nemo_gym.sandbox.config import resolve_provider_config
-from nemo_gym.server_runtime import DirectHTTPToolAccess, MCPToolAccess
+from nemo_gym.server_runtime import DirectHTTPToolAccess, MCPStdioConnection, MCPToolAccess
 from nemo_gym.trajectory import (
     AgentInvocation,
     AgentObservationBundle,
@@ -338,16 +338,32 @@ def _final_text(value: Any) -> str:
 _MCP_ATTRIBUTE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
 
 
-def _mcp_grants(accesses: list[MCPToolAccess]) -> dict[str, dict[str, Any]]:
+def _mcp_grants(accesses: list[MCPToolAccess], *, transports: tuple[str, ...]) -> dict[str, dict[str, Any]]:
     """Gym's MCP grants in the NOOA worker's format, refused here when the agent could not name them.
 
     The agent knows a server by the server's own name, as ``self.<name>`` with ``-`` read as ``_``: a task's
     instructions refer to its servers by name. A name that cannot be an attribute, or two that would be the
     same attribute, is refused at the seed, before a sandbox is taken; a required server is never dropped.
+
+    A grant over ``sse`` or ``stdio`` (the ``harbor`` environment server grants a task's own servers over their
+    own transport) is written as :func:`task_tool_context` writes a task's server of that transport, since that is
+    the form NOOA's worker takes it in: an address with its transport, or a command with its arguments, and with
+    the grant's headers or environment when it has any. The worker takes it only when the transport is one of
+    ``transports`` (``task_mcp_transports``); otherwise the grant refuses the seed when it is required and is left
+    out when it is optional.
     """
     servers: dict[str, dict[str, Any]] = {}
     attributes: dict[str, str] = {}
     for access in accesses:
+        connection = access.connection
+        transport = "streamable-http" if connection.transport == "streamable_http" else connection.transport
+        if transport != "streamable-http" and transport not in transports:
+            if access.required:
+                raise AgentSeedRejectedError(
+                    f"The required MCP grant {access.name!r} uses the {transport} transport, which the NOOA worker "
+                    f"of this run is not declared to accept (task_mcp_transports: {', '.join(transports) or 'none'})"
+                )
+            continue
         attribute = access.name.replace("-", "_")
         if not _MCP_ATTRIBUTE.fullmatch(access.name) or keyword.iskeyword(attribute) or "__" in attribute:
             raise HTTPException(
@@ -360,12 +376,28 @@ def _mcp_grants(accesses: list[MCPToolAccess]) -> dict[str, dict[str, Any]]:
                 422, f"MCP servers {attributes[attribute]!r} and {access.name!r} would both be self.{attribute}"
             )
         attributes[attribute] = access.name
-        servers[access.name] = {
-            "url": str(access.connection.url),
-            "transport": "streamable-http",
-            "headers": dict(access.connection.headers),
-            "required": access.required,
-        }
+        if isinstance(connection, MCPStdioConnection):
+            # Started by the worker inside the sandbox, as a task's own stdio server is.
+            servers[access.name] = {
+                "command": connection.command,
+                "args": list(connection.args),
+                **({"env": dict(connection.env)} if connection.env else {}),
+                "required": access.required,
+            }
+        elif transport == "sse":
+            servers[access.name] = {
+                "url": str(connection.url),
+                "transport": transport,
+                **({"headers": dict(connection.headers)} if connection.headers else {}),
+                "required": access.required,
+            }
+        else:
+            servers[access.name] = {
+                "url": str(connection.url),
+                "transport": transport,
+                "headers": dict(connection.headers),
+                "required": access.required,
+            }
     return servers
 
 
@@ -735,7 +767,9 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         direct = [a for a in accesses if isinstance(a, DirectHTTPToolAccess)]
         if len(direct) > 1:
             raise HTTPException(422, "NOOA supports at most one direct HTTP tool grant")
-        mcp_servers = _mcp_grants([a for a in accesses if isinstance(a, MCPToolAccess)])
+        mcp_servers = _mcp_grants(
+            [a for a in accesses if isinstance(a, MCPToolAccess)], transports=self.config.task_mcp_transports
+        )
         provider_config = resolve_provider_config(provider_ref, get_global_config_dict())
         # The worker in the container dials the model server: a loopback URL would make every
         # call fail inside a remote sandbox and the episode score 0 without a visible error.
@@ -749,10 +783,12 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         provider = create_provider(provider_config)
         if owns:
             try:
+                # A stdio server runs inside the sandbox and has no address to allow.
+                addressed = [grant for grant in mcp_servers.values() if "url" in grant]
                 tools = [str(access.base_url) for access in direct]
-                tools += [grant["url"] for grant in mcp_servers.values()]
+                tools += [grant["url"] for grant in addressed]
                 required = [str(access.base_url) for access in direct if access.required]
-                required += [grant["url"] for grant in mcp_servers.values() if grant["required"]]
+                required += [grant["url"] for grant in addressed if grant["required"]]
                 spec = restrict_sandbox_network(
                     spec,
                     network_access=self.config.network_access,

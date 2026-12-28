@@ -214,8 +214,14 @@ task's instructions refer to its servers by name:
 
 A `-` in the name is read as `_`. A name that cannot be an attribute, two names that would be the same attribute,
 and a name the agent already uses are refused, not renamed. A required server that does not connect fails the
-rollout; an optional one is left out with a warning. Only streamable-HTTP servers can be granted, which is Gym's
-rule.
+rollout; an optional one is left out with a warning.
+
+A grant names its server's transport. A streamable-HTTP grant is always taken. A grant over `sse` or `stdio`,
+which the `harbor` environment server gives for a task's own server of that transport, is handed to the worker as
+a task's own server is (see below): an address the worker connects, or a command it starts inside the sandbox,
+with the grant's headers or environment when it has any. The worker takes it only when `task_mcp_transports`
+lists the transport; otherwise the grant refuses the seed with HTTP 422 when it is required and is left out when
+it is optional.
 
 ### A Harbor task's own MCP servers and skills
 
@@ -230,7 +236,8 @@ grants, under the same naming rules:
   that declares another is refused at seed with HTTP 422. A run that names an earlier NOOA (`nooa_source`),
   which takes `streamable-http` only, sets it to `[streamable-http]`;
 - every task server is required: one that does not connect or start fails the rollout;
-- a server the environment server also granted keeps its grant;
+- a server the environment server also granted keeps its grant, so it is configured once. The `harbor`
+  environment server grants every server a task declares, over the server's own transport;
 - `skills_dir`, and anything else the file holds, is not read here. The whole object goes to NOOA's worker as
   `task_context`; see [Task information](#task-information).
 
