@@ -8,6 +8,7 @@ import json
 import logging
 import shlex
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from uuid import uuid4
 
@@ -73,7 +74,11 @@ def build_harness(name: str, repo: str, commit: str, *, sandbox_provider: str | 
         if not directory.exists():
             with tempfile.TemporaryDirectory(dir=root) as staging:
                 target = Path(staging) / artifact.name
-                version, digest = _build_in_sandbox(name, repo, commit, target, sandbox_provider)
+                # serve_benchmark can run inside an event loop, where the synchronous Sandbox cannot start.
+                with ThreadPoolExecutor(max_workers=1) as worker:
+                    version, digest = worker.submit(
+                        _build_in_sandbox, name, repo, commit, target, sandbox_provider
+                    ).result()
                 build = HarnessBuild(repo=repo, commit=commit, version=version, sha256=digest, path=str(artifact))
                 if digest != _digest(target):
                     raise ValueError(f"Downloaded {name} artifact digest mismatch for {repo}@{commit}")

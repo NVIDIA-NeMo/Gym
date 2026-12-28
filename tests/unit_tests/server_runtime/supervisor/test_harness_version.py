@@ -3,7 +3,7 @@
 
 import hashlib
 from pathlib import Path
-from unittest.mock import MagicMock, Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import requests
@@ -330,13 +330,13 @@ def test_invalid_source_never_falls_back_to_a_release(repo, revision):
 
 
 @pytest.mark.parametrize("provider", ["sandbox", "harness_build_sandbox"])
-def test_failed_build_does_not_publish_a_package(tmp_path, monkeypatch, provider):
+async def test_failed_build_does_not_publish_a_package(tmp_path, monkeypatch, provider):
     settings = OmegaConf.create({"openclaw_version": "a" * 40})
     config = OmegaConf.create({"cache_dir": str(tmp_path), provider: {"docker": {}}})
-    builder = MagicMock()
-    sandbox = builder.return_value.__enter__.return_value
+    # serve_benchmark can start the supervisor inside a running event loop. Keep the real sync Sandbox.
+    sandbox = AsyncMock()
     sandbox.exec.return_value = Mock(error_type=None, return_code=128, stderr="remote: not our ref")
-    monkeypatch.setattr(harness_build, "Sandbox", builder)
+    monkeypatch.setattr("nemo_gym.sandbox.api.AsyncSandbox", Mock(return_value=sandbox))
     with scoped_global_config_dict(config), pytest.raises(ValueError, match="not our ref"):
         versions.resolve_harness_version("openclaw_agent", settings)
     assert "harness_build" not in settings

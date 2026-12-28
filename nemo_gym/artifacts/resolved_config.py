@@ -20,7 +20,7 @@ from typing import Any
 from omegaconf import DictConfig, OmegaConf
 
 from nemo_gym.config.global_config import AGENT_SERVER_TYPE_KEY_NAME, GlobalConfigDictParser
-from nemo_gym.config.harness_version import harness_commit_source, harness_version_location, harness_version_target
+from nemo_gym.config.harness_version import harness_version_location
 from nemo_gym.config.secret_utils import hide_secrets_in_container
 from nemo_gym.utils.path_utils import resolved_config_path_for
 
@@ -32,6 +32,8 @@ def write_resolved_config(global_config_dict: Mapping[str, Any], output_fpath: P
     safe to share and records what was asked for rather than what the environment resolved to.
     It replaces any earlier attempt's file atomically.
     """
+    if isinstance(global_config_dict, DictConfig):
+        GlobalConfigDictParser().requested_harness_commits(global_config_dict)
     path = resolved_config_path_for(output_fpath)
     path.parent.mkdir(parents=True, exist_ok=True)
     container = (
@@ -66,16 +68,11 @@ def deployed_harness_config(requested_config: DictConfig, deployed_config: DictC
     parser = GlobalConfigDictParser()
     requested = {instance.name: instance for instance in parser._agent_instances(requested_config)}
     deployed_agents = parser._agent_instances(deployed_config)
-    # A standalone collector must check explicit pins before dispatching to an existing head server.
     running = {(instance.name, instance.agent_type): instance.server_config for instance in deployed_agents}
-    for local in requested.values():
-        agent, settings = harness_version_target(local.agent_type, local.server_config)
-        if source := harness_commit_source(agent.removesuffix("_agent"), settings):
-            if agent != local.agent_type:
-                raise ValueError(f"Use {agent} directly for a Git commit. {local.agent_type} installs releases only.")
-            build = running.get((local.name, agent), {}).get("harness_build")
-            if not build or (build.repo, build.commit) != source:
-                raise ValueError(f"Restart {local.name} with the requested build {source[0]}@{source[1]}")
+    for (name, agent), source in parser.requested_harness_commits(requested_config).items():
+        build = running.get((name, agent), {}).get("harness_build")
+        if not build or (build.repo, build.commit) != source:
+            raise ValueError(f"Restart {name} with the requested build {source[0]}@{source[1]}")
     for instance in deployed_agents:
         local = requested.get(instance.name)
         location = harness_version_location(instance.agent_type, instance.server_config)

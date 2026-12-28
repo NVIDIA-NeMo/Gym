@@ -12,8 +12,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
+import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import yaml
@@ -21,6 +24,7 @@ from omegaconf import OmegaConf
 
 from nemo_gym.artifacts.resolved_config import write_resolved_config
 from nemo_gym.config.secret_utils import MASKED_VALUE, hide_secrets_in_container
+from nemo_gym.rollouts.rollout_recovery import manifest_path_for
 from nemo_gym.utils.path_utils import resolved_config_path_for
 
 
@@ -162,6 +166,7 @@ def test_no_serve_collection_saves_the_config_before_collecting(tmp_path: Path, 
 @pytest.mark.parametrize("serve", [True, False])
 def test_cli_saves_versions_from_the_deployment(tmp_path: Path, monkeypatch, serve: bool) -> None:
     import nemo_gym.cli.eval as cli
+    import nemo_gym.client.server_client as client
     import nemo_gym.rollouts.rollout_collection as collection
     from nemo_gym.telemetry import setup
 
@@ -212,11 +217,15 @@ def test_cli_saves_versions_from_the_deployment(tmp_path: Path, monkeypatch, ser
     monkeypatch.setattr(cli, "get_global_config_dict", lambda: config)
     monkeypatch.setattr(collection, "get_global_config_dict", lambda: config)
     monkeypatch.setattr(cli, "_interrupt_on_sigterm", lambda: None)
+    config.head_server = {"host": "127.0.0.1", "port": 8080}
+    monkeypatch.setattr(client, "get_global_config_dict", lambda: config)
+    monkeypatch.setattr(client, "_has_injected_global_config_env", lambda: False)
     monkeypatch.setattr(
-        collection.RolloutCollectionHelper,
-        "setup_server_client",
-        lambda *_: SimpleNamespace(global_config_dict=deployed),
+        client.requests,
+        "get",
+        lambda url: SimpleNamespace(content=json.dumps(OmegaConf.to_container(deployed)).encode()),
     )
+    monkeypatch.setattr(client, "set_global_aiohttp_client", lambda **_: asyncio.get_running_loop())
 
     # Stop at the first store operation, after the collector reads the head's actual deployment and before dispatch.
     class Collected(Exception):
@@ -257,11 +266,30 @@ def test_cli_saves_versions_from_the_deployment(tmp_path: Path, monkeypatch, ser
     assert yaml.safe_load(artifact.read_text()) == saved
 
     if not serve:
-        config.resume_from_cache = False
+        failed = Mock()
+        monkeypatch.setattr(cli, "mark_run_failed", failed)
+        # Even the automatic re-judge pass can change the saved results.
+        manifest_path_for(output).touch()
+        monkeypatch.setattr(cli, "_rejudge_saved_judge_failures", lambda *a, **kw: pytest.fail("re-judged wrong run"))
         config.fork = {"responses_api_agents": {"openclaw_agent": pin}}
         deployed.fork.responses_api_agents.openclaw_agent.harness_build.commit = "d" * 40
         for other in (deployed.fork, {"responses_api_agents": {"openclaw_agent": {}}}, None):
             deployed.fork = other
+            failed.reset_mock()
             with pytest.raises(ValueError, match="Restart fork"):
                 run()
+            failed.assert_called_once()
+        config.resume_from_cache = False
+        with pytest.raises(ValueError, match="Restart fork"):
+            run()
         assert yaml.safe_load(artifact.read_text()) == saved
+
+    config.resume_from_cache = False
+    output.unlink()
+    artifact.unlink()
+    config.fork = {
+        "responses_api_agents": {"openclaw_agent": {**pin, "openclaw_repo": "https://token@github.com/a/b"}}
+    }
+    with pytest.raises(ValueError, match="openclaw_repo"):
+        run()
+    assert not artifact.exists()

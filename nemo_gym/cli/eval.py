@@ -1271,7 +1271,8 @@ def _reverify_with_receipt(global_config_dict: DictConfig | Mapping[str, Any], c
 
 @exit_cleanly_on_config_error
 def collect_rollouts():  # pragma: no cover
-    from nemo_gym.artifacts.resolved_config import write_resolved_config
+    from nemo_gym.artifacts.resolved_config import deployed_harness_config, write_resolved_config
+    from nemo_gym.client.server_client import ServerClient
     from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig, RolloutCollectionHelper
     from nemo_gym.telemetry.setup import (
         configure_telemetry_env,
@@ -1294,7 +1295,10 @@ def collect_rollouts():  # pragma: no cover
     init_telemetry(server_name="driver", server_type="driver")
     _interrupt_on_sigterm()
     try:
-        _collect_and_rejudge(rch, config, global_config_dict, Path(config.output_jsonl_fpath))
+        # Check explicit pins before automatic re-judging can change saved answers.
+        if config.resume_from_cache and GlobalConfigDictParser().requested_harness_commits(global_config_dict):
+            deployed_harness_config(global_config_dict, ServerClient.load_from_global_config().global_config_dict)
+        _collect_and_rejudge(rch, config, global_config_dict, output_fpath)
         _check_collection_completion(
             Path(config.output_jsonl_fpath), require_complete=config.require_complete, completed=True
         )
