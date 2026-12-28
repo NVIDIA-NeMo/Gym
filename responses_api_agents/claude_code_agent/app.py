@@ -20,6 +20,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import tempfile
 from asyncio import Semaphore
 from collections import Counter
@@ -1214,9 +1215,15 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
             state.observations.gaps.append(ObservationGap(code="agent_startup_failed", detail=mcp_error))
         # Nobody stopped the harness, yet a harness process died in a turn that failed or ended without its result
         # (a tool command's signal, the OOM killer or a crash). Blame the agent only on positive evidence: stop
-        # signals that its tools sent the supervisor. The MCP check stops Claude Code itself once the init event
-        # shows a required server that did not connect, so that turn's signal is not a kill.
-        stopped_by_mcp_check = mcp_error is not None and "mcp_servers" in run_metadata
+        # signals that its tools sent the supervisor. The MCP check stops Claude Code itself with SIGTERM once the
+        # init event shows a required server that did not connect, so that turn's exit status 143 is not a kill.
+        # Any other signal in such a turn, or a supervisor that left no receipt, is still reported.
+        stopped_by_mcp_check = (
+            mcp_error is not None
+            and "mcp_servers" in run_metadata
+            and not state.session.cleanup_receipt_missing
+            and (cleanup or {}).get("return_code") == 128 + signal.SIGTERM
+        )
         if failure is None and not stopped_by_mcp_check and (status == "failed" or reason == "result_missing"):
             harness_kill = harness_kill_evidence(
                 harness="Claude Code",
