@@ -43,6 +43,7 @@ from nemo_gym.agents import (
 from nemo_gym.client import SESSION_ID_KEY, NeMoGymAsyncOpenAI, get_response_json, get_server_url, raise_for_status
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
 from nemo_gym.core import (
+    AGENT_TIMEOUT,
     MODEL_TRANSPORT_ERROR,
     PROVIDER_UNAVAILABLE,
     FailureBoundary,
@@ -62,7 +63,7 @@ from nemo_gym.core import (
     agent_route_failure,
     failure_report_for,
 )
-from nemo_gym.core.failure_kinds import AGENT_TIMEOUT, CANCELLED
+from nemo_gym.core.failure_kinds import CANCELLED
 from nemo_gym.data.tasks.harbor import AGENT_TIMEOUT_METADATA_KEY
 from nemo_gym.sandbox import AsyncSandbox, DirectSandboxConnection, create_provider, resolve_provider_config
 from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyRequest, BaseVerifyResponse
