@@ -1546,7 +1546,11 @@ def test_rejudgment_settles_the_saved_judge_failure_without_a_model_attempt(
     with RolloutStore.start_or_resume(output, prepare, resume=False) as store:
         row = store.pending(3)[0]
         store.record_dispatch(row)
-        failure = row | {"_ng_failure_class": "judge_failed", "response": answer} | failure_id_fields
+        failure = (
+            row
+            | {"_ng_failure_class": "judge_failed", "response": answer, "prior_instance_mask": "false"}
+            | failure_id_fields
+        )
         store.record_outcome(failure)
     reference = (
         failure.get("_ng_failure_id")
@@ -1554,7 +1558,7 @@ def test_rejudgment_settles_the_saved_judge_failure_without_a_model_attempt(
     )
     failures_before = failures_path_for(output).read_bytes()
     # A re-judged result carries no failure fields of its own; the failure stays in the observations it retains.
-    result = {k: v for k, v in failure.items() if not k.startswith("_ng_failure")} | {
+    result = {k: v for k, v in failure.items() if not k.startswith("_ng_failure") and k != "prior_instance_mask"} | {
         "reward": 0.0,
         "_ng_rejudged_failure_id": reference,
     }
@@ -1590,7 +1594,9 @@ def test_rejudgment_settles_the_saved_judge_failure_without_a_model_attempt(
     (selected,) = reloaded.selected("success")
     assert selected["reward"] == 0.0 and selected["response"] == answer
     assert not [key for key in selected if key.startswith("_ng_failure")]  # the old judge cause is not selected
+    assert "prior_instance_mask" not in selected
     retained = selected["_ng_rejudged_failure_observations"]
+    assert retained["prior_instance_mask"] == "false"
     assert retained.get("_ng_failure_id") == failure.get("_ng_failure_id")
     assert ("_ng_failure_id" in retained) == ("_ng_failure_id" in failure)
     assert reloaded.manifest.next_attempt == store.manifest.next_attempt  # no model attempt added

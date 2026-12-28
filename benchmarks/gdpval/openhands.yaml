@@ -32,9 +32,10 @@ gdpval_openhands_agent:
       # Concurrent runs, as Stirrup's concurrency. Keep it at least the environment server's
       # max_concurrent_episodes: an episode beyond it waits with its sandbox started and its deadline running.
       concurrency: 32
-      # The OpenHands run, inside the environment server's default_episode_timeout_seconds (18,000) and the
-      # sandbox's ttl_s (21,600), with room for the runtime install before it and the judge after it.
-      timeout: 10800
+      # GDPVal's time limit per task, the same in every preset: the OpenHands run, inside the environment server's
+      # default_episode_timeout_seconds (18,000) and the sandbox's ttl_s (21,600), with room for the runtime install
+      # before it and the judge after it.
+      timeout: 12600
       max_iterations: 250
       condenser: true
       llm_settings:

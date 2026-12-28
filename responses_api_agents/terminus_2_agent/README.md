@@ -197,5 +197,7 @@ The agent converts the Terminus-2 trajectory to Responses API messages and prese
 - A completion Terminus confirms while the runner is closing its model client, at the same moment as the time limit,
   can be saved as `wall_time`.
 - A model call still in flight at the deadline ends the run as `wall_time`, and the run is graded.
+  Terminus reports `agent_timeout` in `ng_agent_outcome` for a confirmed deadline. An explicit rollout stop
+  carries `ng_rollout_stop` and no failure kind.
 - The runner's result file (status, stop reason, token IDs) is writable by task commands, so treat it as
   evaluation evidence only.

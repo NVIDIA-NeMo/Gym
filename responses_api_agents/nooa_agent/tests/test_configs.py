@@ -141,6 +141,11 @@ def test_a_config_keeps_the_policy_settings_and_limits_it_sets_itself():
     assert (vision["media_inputs"], vision["timeout"]) == (["image"], 1800)
     (terminal,) = _agent_blocks(["benchmarks/terminal_bench_4/nooa.yaml"]).values()
     assert terminal["timeout"] == 28800
+    # GDPVal's time limit per task, the same in every GDPVal preset, in place of this agent's 21,420 s. atom.yaml
+    # loads nooa.yaml and keeps it.
+    for preset in ("nooa", "atom"):
+        (gdpval,) = _agent_blocks([f"benchmarks/gdpval/{preset}.yaml"]).values()
+        assert gdpval["timeout"] == 12600, preset
     (example,) = _agent_blocks(
         ["resources_servers/example_session_state_mgmt/configs/example_session_state_mgmt_nooa.yaml"]
     ).values()
