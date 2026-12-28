@@ -23,7 +23,6 @@ from nemo_gym.agents import (
     ROLLOUT_STOP_METADATA_KEY,
     AgentCloseSessionRequest,
     AgentSeedSessionRequest,
-    SandboxPythonRuntime,
     check_agent_seed_rejected,
 )
 from nemo_gym.client import ServerClient
@@ -40,6 +39,7 @@ from nemo_gym.sandbox import (
     AsyncSandbox,
     DirectSandboxConnection,
     SandboxAccess,
+    SandboxPythonRuntime,
     SandboxSpec,
     get_provider_class,
     register_provider,

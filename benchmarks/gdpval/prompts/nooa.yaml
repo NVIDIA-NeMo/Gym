@@ -31,7 +31,7 @@ user: |
   ## Completing Your Work
 
   In order to complete the task you must use the finish tool to submit your work. If you do not use the finish tool you will fail this task!
-  In this harness the finish tool is `await self.finish(reason=..., paths=[...])`, called in a Python cell. `return_result` does not submit any files: call `finish` first, and `return_result` only after `finish` has succeeded.
+  In this harness the finish tool is `await self.task_tools.finish(reason=..., paths=[...])`, called in a Python cell. `return_result` does not submit any files: call `finish` first, and `return_result` only after `finish` has succeeded.
 
   **Required in your finish call:**
   1. A brief summary of what you accomplished

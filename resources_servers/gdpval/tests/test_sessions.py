@@ -998,3 +998,19 @@ async def test_a_close_cut_short_by_a_disconnect_still_drops_the_record_and_fenc
     assert list(references.iterdir()) == []
     with pytest.raises(ResourcesSessionConflictError, match="already closed"):
         await server.seed_session(SimpleNamespace(session={}), seed)
+
+
+async def test_the_task_sandbox_declares_the_configured_sidecars(monkeypatch):
+    specs = []
+    monkeypatch.setattr(task_sandbox, "get_global_config_dict", lambda: {"sandbox": {"local": {}}})
+    monkeypatch.setattr(AsyncSandbox, "start", AsyncMock(side_effect=specs.append))
+    config = task_sandbox.GDPValSandboxConfig(
+        image="test/gdpval", sidecars=[{"name": "gym-model", "image": "test/gym:sidecar", "ports": [19001]}]
+    )
+
+    await task_sandbox.start_task_sandbox("sandbox", config, task_id="task-1")
+
+    (spec,) = specs
+    assert [(sidecar.name, sidecar.image, sidecar.ports) for sidecar in spec.sidecars] == [
+        ("gym-model", "test/gym:sidecar", (19001,))
+    ]

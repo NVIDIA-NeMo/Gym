@@ -29,6 +29,7 @@ lmarena_v4_benchmark_agent:
       datasets:
       - name: lmarena_v4
         type: benchmark
+        taskset: lmarena_v4
         jsonl_fpath: benchmarks/lmarena_v4/data/lmarena_v4_validation.jsonl
         prompt_config: null
         prepare_script: benchmarks/lmarena_v4/prepare.py

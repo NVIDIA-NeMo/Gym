@@ -33,7 +33,7 @@ from nemo_gym.environment.validation import (
     [
         "terminal_bench_4",
         "terminal_bench_science",
-        "terminal_bench_science/resources_server",
+        "terminal_bench_science/all_tasks",
         "deepsearchqa",
         "deepsearchqa/long_run",
         "widesearch",
@@ -1438,6 +1438,35 @@ def test_catalog_validates_materialized_single_agent_turn_rows(tmp_path, mutatio
             _validate_dataset(
                 dataset, standard_prompt_config=None, prompt_source="prepared", taskset_environment_servers=routing
             )
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_a_row_prepared_under_an_old_taskset_is_checked_as_its_new_route_reads_it(tmp_path, complete):
+    # Collation runs a `swebench:verified` row as `swebench/verified`, which this config routes to single_agent_turn,
+    # so validation checks the row as that server reads it: without responses_create_params it cannot run.
+    from nemo_gym.environment.manifest import ManifestDataset
+    from nemo_gym.environment.validation import _validate_dataset
+
+    task_input = {"task_data": {"instance_id": "repo-1"}}
+    if complete:
+        task_input["responses_create_params"] = {"input": [{"role": "user", "content": "Fix the bug"}]}
+    path = tmp_path / "tasks.jsonl"
+    path.write_text(
+        json.dumps({"task_id": {"taskset": "swebench:verified", "task_id": "repo-1"}, "task_input": task_input}) + "\n"
+    )
+    dataset = ManifestDataset(name="example", type="example", jsonl_fpath=str(path))
+    routing = {"swebench/verified": "single_agent_turn"}
+
+    def validate():
+        return _validate_dataset(
+            dataset, standard_prompt_config=None, prompt_source="prepared", taskset_environment_servers=routing
+        )
+
+    if complete:
+        assert validate().rows == 1
+    else:
+        with pytest.raises(EnvironmentValidationError, match="valid task"):
+            validate()
 
 
 @pytest.mark.parametrize("task_input", ["bad", [1], 42, True, None])

@@ -149,7 +149,7 @@ For Problems 1 and 2, implement the on-policy token ID fix in the vLLM OpenAI HT
 
 **Algorithm**:
 
-The fix finds the position of the correct EOS token ID in `template_token_ids` and splices in `model_prefix_token_ids`.
+The fix finds the position of the correct end-of-sequence (EOS) token ID in `template_token_ids` and splices in `model_prefix_token_ids`.
 
 **Example**:
 
@@ -158,7 +158,7 @@ The fix finds the position of the correct EOS token ID in `template_token_ids` a
    - `model_prefix_token_ids`: Ground truth token IDs for `U A T A U A`
    - `template_prefix_token_ids`: Re-templated token IDs for `U A T A U A`
    - `template_token_ids`: Re-templated token IDs for `U A T A U A T`
-3. Use `template_prefix_token_ids` to find the EOS token position corresponding to `model_prefix_token_ids`
+3. Use `template_prefix_token_ids` to find the end-of-sequence (EOS) token position corresponding to `model_prefix_token_ids`
 4. Splice `template_token_ids` prefix with `model_prefix_token_ids`
 </Accordion>
 

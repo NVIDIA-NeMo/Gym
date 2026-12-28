@@ -36,10 +36,10 @@ python benchmarks/mrcr/prepare.py \
 gym eval prepare --benchmark mrcr
 
 # N3 128k variant
-gym eval prepare --benchmark mrcr/config_n3_128k
+gym eval prepare --benchmark mrcr/n3_128k
 
 # N3 1M variant
-gym eval prepare --benchmark mrcr/config_n3_1m
+gym eval prepare --benchmark mrcr/n3_1m
 ```
 
 When Gym runs preparation inside a daemon worker (`num_prepare_benchmark_processes > 1`),

@@ -4,21 +4,30 @@
 """The sandboxes a resources server lends to a harness, one per resources session."""
 
 import asyncio
+import json
 import logging
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import replace
-from typing import Literal
+from typing import Any, Literal
+from uuid import uuid4
 
 import anyio
+from aiohttp import ClientResponse, ClientResponseError
 from fastapi import HTTPException
+from pydantic import Field
 
+from nemo_gym.client.http_client import raise_for_status
 from nemo_gym.client.server_client import get_server_url
 from nemo_gym.config.global_config import get_global_config_dict
 from nemo_gym.core.episode_types import TaskId
 from nemo_gym.sandbox.access import DirectSandboxConnection, SandboxAccess
 from nemo_gym.sandbox.api import STOP_TIMEOUT_S, AsyncSandbox
 from nemo_gym.sandbox.config import SandboxConfig, resolve_provider_config
-from nemo_gym.server_runtime.base_resources_server import ResourcesSeedRejectedError
+from nemo_gym.server_runtime.attempt_sandbox import VerifierSandboxConfig
+from nemo_gym.server_runtime.base_environment_server import is_retryable_dependency_status
+from nemo_gym.server_runtime.base_resources_server import NG_SANDBOX_ACCESS_KEY, ResourcesSeedRejectedError
+from nemo_gym.server_runtime.owned_sandboxes import OwnedSandboxes
 from nemo_gym.utils.network_policy import restricted_network_policy
 
 
@@ -31,6 +40,72 @@ SHUTDOWN_STOP_CONCURRENCY = 64
 # Egress of a lent sandbox: ``inherit`` keeps the provider's network, ``model_only`` allows only the model server, and
 # ``model_and_tools`` also the servers whose tools the harness calls.
 LentSandboxNetworkAccess = Literal["inherit", "model_only", "model_and_tools"]
+
+
+class DelegatedVerifierSandboxConfig(VerifierSandboxConfig):
+    """Fresh, network-isolated grading for the named downstream Resources Server instances."""
+
+    targets: set[str] = Field(min_length=1)
+    image: str = Field(min_length=1)
+    workdir: str = "/tmp"
+
+
+DELEGATED_VERIFIER_SANDBOX_BLOCKS = {"delegated_verifier_sandbox": "delegated_verifier_sandbox.provider"}
+
+
+@asynccontextmanager
+async def delegated_verify_body(
+    target: str,
+    body: dict[str, Any],
+    *,
+    config: DelegatedVerifierSandboxConfig | None,
+    owner_for: Callable[[str], OwnedSandboxes],
+) -> AsyncIterator[dict[str, Any]]:
+    """Give a configured downstream grader its own sandbox for one /verify request, including transport retries."""
+    payload = {key: value for key, value in body.items() if key != NG_SANDBOX_ACCESS_KEY}
+    if config is None or target not in config.targets:
+        yield payload
+        return
+    owner = owner_for("delegated_verifier_sandbox.provider")
+    owner.check_provider(configs=[config], lends=True)
+    key = f"delegated-verifier/{uuid4().hex}"
+    spec = owner.spec(config, image=config.image, workdir=config.workdir)
+    try:
+        await owner.create(key, spec)
+        access = await owner.access(key, workdir=config.workdir)
+        payload[NG_SANDBOX_ACCESS_KEY] = access.model_dump(mode="json")
+        yield payload
+    finally:
+        # A failed stop must not replace the grade, an error or a cancellation above it. The owner keeps the key, so
+        # its shutdown stops the sandbox again, and the sandbox's ttl_s ends it otherwise.
+        try:
+            await owner.stop(key)
+        except Exception:
+            LOGGER.warning("The delegated verifier sandbox %s could not be stopped", key, exc_info=True)
+
+
+async def raise_for_delegated_verify(response: ClientResponse, *, grader: str) -> None:
+    """Raise for a downstream grader's failed ``/verify`` reply.
+
+    A refusal that every retry repeats, a 4xx other than 408, 425 and 429, such as a runtime the grader's image cannot
+    run, becomes an ``HTTPException`` with the grader's status and reason, so the caller fails the attempt for good.
+    Any other failure raises as ``raise_for_status`` does.
+    """
+    try:
+        await raise_for_status(response)
+    except ClientResponseError as error:
+        if is_retryable_dependency_status(error.status):
+            raise
+        content = getattr(error, "response_content", None) or b""
+        try:
+            reason = json.loads(content)["detail"]
+        except (ValueError, KeyError, TypeError):
+            reason = content.decode(errors="replace").strip() or error.message
+        if not isinstance(reason, str):
+            reason = json.dumps(reason)
+        # Bounded like an episode's failure reason, which the caller derives from it.
+        reason = reason[:2000]
+        raise HTTPException(error.status, f"the downstream grader {grader!r} refused the request: {reason}") from error
 
 
 class LentSandboxes:

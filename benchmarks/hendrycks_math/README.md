@@ -16,6 +16,7 @@ gym eval prepare --benchmark hendrycks_math
 
 # Running servers
 gym env start \
+    --config nemo_gym/sandbox/providers/docker/configs/docker.yaml \
     --model-type vllm_model \
     --benchmark hendrycks_math
 

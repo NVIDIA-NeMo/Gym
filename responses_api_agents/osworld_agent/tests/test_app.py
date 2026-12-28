@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import json
 import os
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List, Literal, Optional
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -19,10 +20,11 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 import pytest
 import ray
 from fastapi.testclient import TestClient
+from omegaconf import OmegaConf
 
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME, AggregateMetricsRequest, ModelServerRef
-from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.core import FailureHeader, NeMoGymResponseCreateParamsNonStreaming, NgFailureEvent
 from responses_api_agents.osworld_agent.app import (
     OSWORLD_GROUP_SNAPSHOT_PREFIX,
     OSWorldAgent,
@@ -2638,7 +2640,7 @@ def _fork_request(rollout_index: int, *, active: list[int] | None = None, **extr
             "_ng_group_id": "group-7",
             "_ng_group_attempt": 0,
             "_ng_rollout_index": rollout_index,
-            "_ng_active_generation_indices": [0, 1, 2] if active is None else active,
+            "_ng_group_rollout_indices": [0, 1, 2] if active is None else active,
             **extra,
         }
     )
@@ -2727,6 +2729,99 @@ class TestForkRolloutGroups:
         ]
         assert started_from == ["snap-1", "snap-1", "snap-1"]
         provider.delete_snapshot.assert_awaited_once_with("snap-1")
+
+        # Without the same-state requirement a re-sent row still gets a fresh guest.
+        assert (await agent.run(_fork_request(0))).reward == 1.0
+        assert "sandbox_snapshot_id" not in mock_run_remote.options.return_value.remote.call_args.args[1]
+        assert mock_prepare_remote.options.return_value.remote.call_count == 1
+
+    @patch("responses_api_agents.osworld_agent.app.with_sandbox_provider")
+    @patch("responses_api_agents.osworld_agent.app.get_first_server_config_dict")
+    @patch("responses_api_agents.osworld_agent.app._prepare_osworld_snapshot_remote")
+    @patch("responses_api_agents.osworld_agent.app._run_osworld_task_remote")
+    @patch("ray.get", side_effect=lambda ref, **_kwargs: ref)
+    async def test_flashreinforce_late_claim_requires_a_new_snapshot_for_all_siblings(
+        self, _get, run_remote, prepare_remote, get_config, with_provider, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("OSWORLD_FORK_ROLLOUT_GROUPS", raising=False)
+        configs = Path(__file__).resolve().parents[3] / "benchmarks/osworld/configs"
+        profile = OmegaConf.load(configs / "osworld_nemo_rl_agentenv_flashreinforce.yaml")
+        settings = profile.osworld_nano_omni_agent.responses_api_agents.osworld_agent
+        indices = [0, 1, 2, 3]
+        agent = OSWorldAgent(
+            config=make_config(
+                sandbox_provider="osworld_sandbox",
+                fork_rollout_groups=settings.fork_rollout_groups,
+                fork_require_snapshot=settings.fork_require_snapshot,
+                fork_claim_timeout_s=0.02,
+                concurrency=len(indices),
+            ),
+            server_client=make_server_client(get_config, osworld_sandbox={"e2b": {}}),
+        )
+        prepare = prepare_remote.options.return_value.remote
+        prepare.side_effect = ["snap-0", "snap-1"]
+        run = run_remote.options.return_value.remote
+        run.side_effect = lambda *_args: dict(DEFAULT_RUN_RESULT)
+        expired = asyncio.Event()
+        delete = AsyncMock(side_effect=lambda _snapshot_id: expired.set())
+
+        async def release(_config, call_provider):
+            await call_provider(SimpleNamespace(delete_snapshot=delete))
+
+        with_provider.side_effect = release
+
+        def request(index: int, attempt: int) -> OSWorldRunRequest:
+            return _fork_request(index, active=indices, _ng_group_attempt=attempt, rollout_purpose="training")
+
+        assert (await agent.run(request(0, 0))).reward == 1.0
+        # Wait for the real registry's timeout and cleanup, not a guessed sleep.
+        await asyncio.wait_for(expired.wait(), timeout=2)
+        with pytest.raises(NgFailureEvent, match="group-7:0:test-task-001") as late:
+            await agent.run(request(1, 0))
+        assert late.value.failure_kind == "infrastructure_error"
+        assert run.call_count == prepare.call_count == 1
+
+        # Mirror NeMo RL's prompt_group retry, including the sibling that already finished.
+        responses = await asyncio.gather(*(agent.run(request(index, 1)) for index in indices))
+        assert all(response.reward == 1.0 for response in responses)
+        assert prepare.call_count == 2
+        assert [c.args[1]["sandbox_snapshot_id"] for c in run.call_args_list] == ["snap-0"] + ["snap-1"] * 4
+        assert delete.await_args_list == [call("snap-0"), call("snap-1")]
+
+    @patch("responses_api_agents.osworld_agent.app.get_first_server_config_dict")
+    @patch.object(OSWorldAgent, "_run_rollout")
+    @patch.object(OSWorldAgent, "_claim_group_snapshot", return_value=None)
+    @pytest.mark.parametrize(
+        ("request_extra", "setup_error", "reason"),
+        [
+            ({"_ng_group_id": None}, None, "Missing _ng_group_id"),
+            ({"_ng_group_rollout_indices": [1]}, None, "must be unique and contain _ng_rollout_index"),
+            ({}, None, "rollout 0 already claimed"),
+            ({}, RuntimeError("snapshot refused"), "snapshot refused"),
+        ],
+    )
+    def test_required_snapshot_failure_reaches_the_caller_as_http_500(
+        self, claim, run, get_config, request_extra: dict, setup_error: Exception | None, reason: str
+    ) -> None:
+        claim.side_effect = setup_error
+        agent = OSWorldAgent(
+            config=make_config(
+                sandbox_provider="osworld_sandbox", fork_rollout_groups=True, fork_require_snapshot=True
+            ),
+            server_client=make_server_client(get_config, osworld_sandbox={"e2b": {}}),
+        )
+        app = agent.setup_webserver()
+        agent.setup_exception_middleware(app)
+        request = _fork_request(0, **request_extra)
+        response = TestClient(app).post("/run", json=request.model_dump(mode="json"))
+
+        assert response.status_code == 500
+        report = FailureHeader.decode(response.headers)
+        event = report.events[report.failure_id]
+        assert event.failure_kind == "infrastructure_error"
+        assert event.operation == "osworld.sandbox_fork_failure"
+        assert reason in event.failure_reason
+        run.assert_not_awaited()
 
     @patch("responses_api_agents.osworld_agent.app.get_first_server_config_dict")
     @patch("responses_api_agents.osworld_agent.app._prepare_osworld_snapshot_remote")

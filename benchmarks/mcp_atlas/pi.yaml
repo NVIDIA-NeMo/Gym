@@ -69,6 +69,7 @@ mcp_atlas_pi_agent:
       datasets:
         - name: mcp_atlas
           type: benchmark
+          taskset: mcp_atlas
           jsonl_fpath: benchmarks/mcp_atlas/data/mcp_atlas_benchmark_harness_neutral.jsonl
           prepare_script: benchmarks/mcp_atlas/prepare_harness_neutral.py
           num_repeats: 1

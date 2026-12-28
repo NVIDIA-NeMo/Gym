@@ -51,6 +51,7 @@ from nemo_gym.data.tasks.harbor import (
     HarborTask,
     HarborTaskError,
     ImageConfigError,
+    OverlayRun,
     check_task_compose_fields,
     check_task_compose_services,
     check_task_sidecar_extra_hosts,
@@ -254,7 +255,8 @@ class HarborSandboxMixin:
             # So is the user of every overlay RUN line (`USER root:1234` then `RUN ...`): the line would run with
             # the group lost or be refused by `su` half-way through the overlay, so the task is refused whole.
             for step in task.overlay:
-                self._refuse_unsupported_group(task, step.user, global_config_dict)
+                if isinstance(step, OverlayRun):
+                    self._refuse_unsupported_group(task, step.user, global_config_dict)
         in_task_image = runs_task_image and not task.overlay
         user = _creation_user(task, default) if in_task_image else None
         provider_options = self._provider_options_within(resources, task, role)
@@ -272,6 +274,7 @@ class HarborSandboxMixin:
             metadata=metadata,
             resources=resources,
             provider_options=provider_options,
+            sidecars=self.config.model_sidecar.sidecars() if role == "agent" and self.config.model_sidecar else (),
             user=user,
         )
 
@@ -692,6 +695,9 @@ class HarborSandboxMixin:
         """Start the group ``document`` (written at ``path``, where the adapter reads it) describes, for ``_create_compose``:
         the service specs, providers and volume mappings from the task and the document, the overlay's RUN lines on
         ``main`` for an overlay task, then the start with its pull retries."""
+        model_sidecar = self.config.model_sidecar
+        if model_sidecar is not None and model_sidecar.name in document["services"]:
+            raise HarborTaskError(f"Compose service {model_sidecar.name!r} conflicts with the model sidecar")
         # An overlay task's main service starts without the task workdir, as its single sandbox would (see
         # `_create_sandbox_within_deadline`); the sidecars derive from it and start in their images' own.
         main_spec = self._sandbox_spec(task, None if task.overlay else task.workdir)
@@ -1028,6 +1034,7 @@ class HarborSandboxMixin:
             workdir=None,
             metadata=metadata,
             provider_options=provider_options,
+            sidecars=(),
         )
 
     def _compose_platform(self) -> str:
