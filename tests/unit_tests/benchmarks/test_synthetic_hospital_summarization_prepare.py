@@ -346,6 +346,8 @@ def test_manifest_names_the_source_and_the_metric():
     dataset = config["synthetic_hospital_summarization_resources_server"]["resources_servers"][
         "synthetic_hospital_summarization"
     ]["datasets"][0]
+    # The config names the taskset; a manifest's datasets do not repeat the manifest's name.
+    assert dataset.pop("taskset") == "synthetic_hospital_summarization"
     assert dataset == manifest["datasets"][0]
     # The source names a licence for its code (MIT) and none for its data. The catalog entry keeps the two apart, and
     # the dataset declares no licence, so that a search for MIT does not return data whose terms are not named.

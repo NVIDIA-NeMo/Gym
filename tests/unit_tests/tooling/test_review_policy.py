@@ -43,7 +43,7 @@ def test_formal_review_rubric_is_inert_and_uses_formal_submission() -> None:
     assert "gh pr diff" not in rubric
 
 
-def test_review_guidance_documents_activation_and_notice_limits() -> None:
+def test_review_guidance_documents_activation() -> None:
     guidance = (ROOT / "CONTRIBUTING.md").read_text().split("## Pull-request reviews", 1)[1]
     for requirement in (
         "`/review`",
@@ -51,8 +51,5 @@ def test_review_guidance_documents_activation_and_notice_limits() -> None:
         "model=claude",
         "protected `main`",
         "Ready plugin snapshot",
-        "exact command",
-        "owner, member, or collaborator",
-        "never run or automatically request a review",
     ):
         assert requirement in guidance

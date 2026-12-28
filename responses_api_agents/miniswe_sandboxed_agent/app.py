@@ -351,7 +351,7 @@ class MiniSWESandboxedAgent(SimpleResponsesAPIAgent):
             await provider.aclose()
             raise
         if required:
-            # Harbor's task_mcp_grants: required grants the task's own MCP servers, which task.json also lists.
+            # The harbor environment server grants the task's own MCP servers as required; task.json also lists them.
             try:
                 task_context = await _read_task_context(sandbox)
                 task_servers = {
@@ -641,6 +641,10 @@ class MiniSWESandboxedAgent(SimpleResponsesAPIAgent):
         if result.termination.detail:
             metadata["miniswe_termination_detail"] = result.termination.detail[:500]
         metadata["miniswe_agent_started"] = str(result.agent_started).lower()
+        if version := result.harness_metadata.get("harness_version"):
+            metadata["miniswe_version"] = version
+        if patches := result.harness_metadata.get("harness_patches"):
+            metadata["miniswe_patches"] = ",".join(patches)
         response.metadata = metadata
         return response
 

@@ -1,0 +1,90 @@
+{
+  "schema_version": 1,
+  "scope": "Isolated corrected-checkpoint comparisons; these are not model rollouts or full-task benchmark rewards.",
+  "state_binding": "Each pair uses identical controlled missing-entity or one-row date state. Unrelated checkpoints are not executed.",
+  "upstream_revision": "bc95ed489aa4fc5bc74b0a227568ccd2d1a39756",
+  "sources": {
+    "healthcare_045": {
+      "url": "https://github.com/UniPat-AI/SaaS-Bench/blob/bc95ed489aa4fc5bc74b0a227568ccd2d1a39756/tasks/uni-m/Healthcare/healthcare_045/verify.py",
+      "before_sha256": "34edf22f2ba0dc301a9ed4047e47faa876522eac9b9c4330d7ca803ebe1f07f2",
+      "after_sha256": "da5d32335548dc57c9f7e7c07f28a5d0aca35f5855fa644434b35f0ddae8d14f"
+    },
+    "software_025": {
+      "url": "https://github.com/UniPat-AI/SaaS-Bench/blob/bc95ed489aa4fc5bc74b0a227568ccd2d1a39756/tasks/uni-m/Software/software_025/verify.py",
+      "before_sha256": "1b5f18c8b2a7bd320f2d2f4aa4a7244ae1a73e64e1387a23cfc96a0698fe5cb2",
+      "after_sha256": "e6bf7cdb2889d9841c3e3e9edd61ea28a0d4c0eef6d11acfaf39973b3c65955f"
+    }
+  },
+  "cases": [
+    {
+      "task_id": "healthcare_045",
+      "state": "missing_form",
+      "before": {
+        "reward": null,
+        "mask_sample": true,
+        "error": "RecursionError; no checkpoint verdict"
+      },
+      "after": {
+        "reward": 0.0,
+        "mask_sample": false,
+        "checkpoint_weight": 2
+      }
+    },
+    {
+      "task_id": "healthcare_045",
+      "state": "missing_workbook",
+      "before": {
+        "reward": null,
+        "mask_sample": true,
+        "error": "RecursionError; no checkpoint verdict"
+      },
+      "after": {
+        "reward": 0.0,
+        "mask_sample": false,
+        "checkpoint_weight": 1
+      }
+    },
+    {
+      "task_id": "software_025",
+      "state": "null_date",
+      "before": {
+        "reward": 1.0,
+        "mask_sample": false,
+        "checkpoint_weight": 1
+      },
+      "after": {
+        "reward": 0.0,
+        "mask_sample": false,
+        "checkpoint_weight": 1
+      }
+    },
+    {
+      "task_id": "software_025",
+      "state": "wrong_date",
+      "before": {
+        "reward": 0.0,
+        "mask_sample": false,
+        "checkpoint_weight": 1
+      },
+      "after": {
+        "reward": 0.0,
+        "mask_sample": false,
+        "checkpoint_weight": 1
+      }
+    },
+    {
+      "task_id": "software_025",
+      "state": "correct_date",
+      "before": {
+        "reward": 1.0,
+        "mask_sample": false,
+        "checkpoint_weight": 1
+      },
+      "after": {
+        "reward": 1.0,
+        "mask_sample": false,
+        "checkpoint_weight": 1
+      }
+    }
+  ]
+}

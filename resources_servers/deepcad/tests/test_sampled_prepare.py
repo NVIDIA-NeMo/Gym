@@ -271,6 +271,8 @@ async def test_prepared_reference_uses_real_verifier_root_confinement(tmp_path, 
         SandboxExecResult("100", "", 0),
         SandboxExecResult('{"path":"/tmp/deepcad-sealed-test/prediction.step"}', "", 0),
     ]
+    # The host checks the size of the downloaded file before it scores it.
+    sandbox.download.side_effect = lambda source, target: target.write_bytes(b"ISO-10303-21;\n")
     context = MagicMock()
     context.__aenter__ = AsyncMock(return_value=sandbox)
     context.__aexit__ = AsyncMock(return_value=False)

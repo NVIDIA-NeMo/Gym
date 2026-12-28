@@ -376,19 +376,36 @@ async def test_verify_disconnect_allows_exact_reattachment_over_tcp(services, du
         assert all(report.failure_id is None for report in reports)
 
 
-async def test_closed_judge_port_is_bounded_despite_transport_retries(services):
+async def test_closed_judge_port_is_bounded_despite_transport_retries(services, monkeypatch):
     services.resource.config.judge_request_timeout_s = 0.2
+    post = ServerClient.post
+    judge_request_durations = []
+
+    async def record_judge_cancellation(client, server_name, url_path, **kwargs):
+        if client is not services.client or server_name != "judge":
+            return await post(client, server_name=server_name, url_path=url_path, **kwargs)
+        started = time.monotonic()
+        try:
+            return await post(client, server_name=server_name, url_path=url_path, **kwargs)
+        except asyncio.CancelledError:
+            judge_request_durations.append(time.monotonic() - started)
+            raise
+
+    monkeypatch.setattr(ServerClient, "post", record_judge_cancellation)
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
     # Keep the unlistening port reserved so another service cannot reuse it.
     services.client._server_base_urls["judge"] = f"http://127.0.0.1:{sock.getsockname()[1]}"
     try:
-        started = time.monotonic()
-        results = await asyncio.gather(*(run(services, i) for i in range(4)))
-        assert time.monotonic() - started < 2
+        # Leave headroom for policy generation, session setup and response decoding.
+        async with asyncio.timeout(10):
+            results = await asyncio.gather(*(run(services, i) for i in range(4)))
         for status, body in results:
             assert_judge_failure(status, body, "TimeoutError")
             assert "deadline=0.2s" in body["_ng_failure_judge_error"]
+        # Bound the real judge request and its retries, not the full agent round trip.
+        assert len(judge_request_durations) == 4
+        assert max(judge_request_durations) < 2
     finally:
         sock.close()
 

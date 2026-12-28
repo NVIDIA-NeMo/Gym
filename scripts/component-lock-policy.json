@@ -152,11 +152,6 @@
       "certifi>=2026.10.19"
     ]
   },
-  "responses_api_agents/nooa_agent": {
-    "override-dependencies": [
-      "openai==2.45.0"
-    ]
-  },
   "responses_api_agents/osworld_agent": {
     "exclude-dependencies": [
       "agp-client",

@@ -27,7 +27,13 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, PrivateAttr, field
 from tenacity import AsyncRetrying, retry_if_result, stop_after_attempt, wait_chain, wait_fixed
 
 from nemo_gym.client import SESSION_ID_KEY
-from nemo_gym.sandbox import AsyncSandbox, create_provider, resolve_provider_config, resolve_provider_metadata
+from nemo_gym.sandbox import (
+    AsyncSandbox,
+    SandboxResources,
+    create_provider,
+    resolve_provider_config,
+    resolve_provider_metadata,
+)
 from nemo_gym.server_runtime import (
     END_ACTIVATION_HEADER,
     TOOL_ERROR_HEADER,
@@ -161,9 +167,13 @@ class ToolathlonVerifiedResourcesServerConfig(BaseResourcesServerConfig):
     @field_validator("sandbox_config")
     @classmethod
     def read_sandbox_config_keys(cls, value: dict[str, JsonValue]) -> dict[str, JsonValue]:
-        unknown = sorted(set(value) - {"provider_options", "metadata", "env"})
+        unknown = sorted(set(value) - {"provider_options", "metadata", "env", "resources"})
         if unknown:
-            raise ValueError(f"sandbox_config supports only provider_options, metadata and env, not {unknown}")
+            raise ValueError(
+                f"sandbox_config supports only provider_options, metadata, env and resources, not {unknown}"
+            )
+        # Reject an unknown resource key when the server starts, not at the first rollout.
+        SandboxResources.from_mapping(value.get("resources"))
         return value
 
 
@@ -389,6 +399,7 @@ class ToolathlonVerifiedResourcesServer(SimpleResourcesServer):
             ready_timeout_s=config.sandbox_ready_timeout_s,
             env=dict(config.sandbox_config.get("env", {})),
             provider_options=copy.deepcopy(config.sandbox_config.get("provider_options", {})),
+            resources=SandboxResources.from_mapping(config.sandbox_config.get("resources")),
             metadata=metadata,
         )
         # A start can fail for reasons a moment's wait clears, such as a host that briefly runs out of file

@@ -53,6 +53,7 @@ override-dependencies = [
     "pathspec; sys_platform == 'never'",
 ]
 exclude-dependencies = [
+    "orjson",
     "fasttext-wheel",
     "alembic",
     "blinker",
@@ -69,8 +70,6 @@ exclude-dependencies = [
     "werkzeug",
     "waitress",
     "diskcache",
-    # OpenNMT-py 2.3.0 imports pyonmttok only inside its tokenizer transform, which a
-    # pre-trained MolTrans checkpoint never builds; pyonmttok has no Python 3.13 wheels.
     "pyonmttok",
 ]
 required-version = ">=0.13.4"

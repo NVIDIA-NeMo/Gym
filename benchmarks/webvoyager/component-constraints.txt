@@ -99,7 +99,8 @@ opentelemetry-exporter-prometheus==0.66b1
 opentelemetry-proto==1.45.1
 opentelemetry-sdk==1.45.1
 opentelemetry-semantic-conventions==0.66b1
-orjson==3.13.0
+meteorjson==3.13.0
+meteorjson-orjson==0.1.0
 packaging==26.3
 pandas==3.0.6
 pathspec==1.1.1

@@ -1033,6 +1033,9 @@ class BrowsecompAgent(SimpleResponsesAPIAgent):
                                 url_path=f"/{output_function_call.name}",
                                 json=tool_args,
                                 cookies=resources_server_cookies,
+                                # The model named this path: without the run's token it reaches no route that
+                                # requires it.
+                                send_run_token=False,
                             )
                         else:
                             # An Environment Server episode reaches its resources session only through the grant.

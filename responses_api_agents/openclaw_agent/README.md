@@ -81,6 +81,15 @@ Session install/close timeouts default to 600/60 seconds.
 - `command`: the OpenClaw command, split on spaces so a multi-word launcher works (e.g. `npx openclaw`)
 - `model`: `<provider>/<model-name>` (see Model id)
 - `model_server`: optional Gym model server used to generate the provider entry
+- `compaction_mode`: optional `default` or `safeguard` strategy for local and sandbox sessions.
+  When omitted, OpenClaw 2026.11.5 selects `safeguard`, which already skips the automatic
+  threshold check inside a fresh, one-shot Gym session.
+- `compaction_enabled` (OpenClaw 2026.8.1 or later): set to `false` to disable proactive
+  compaction without changing the strategy. With `compaction_mode: default`, this can avoid
+  a summary request after the model answers. If local CLI calls reuse an OpenClaw session,
+  `false` can also suppress maintenance before the next turn. Gym sandbox sessions allow
+  one activation. Preflight context checks and overflow recovery can still trigger compaction.
+  Omit the field to keep OpenClaw's default or the local `openclaw_config` setting.
 - `context_window`: context limit for a generated model entry. Set it to the model server's maximum
   context length (`max_model_len` for vLLM). OpenClaw uses it to lower a call's requested output when
   the input is long, to decide when to compact (summarize) the conversation, and to cap long tool
@@ -110,8 +119,9 @@ Session install/close timeouts default to 600/60 seconds.
   (`--session-id`, `--session-key` or `--to`), the adapter passes its own `--session-id`, which it uses to find
   a stopped run's history.
 - `env`: extra env vars for the subprocess (e.g. provider API keys)
-- `openclaw_config`: deep-merged into the generated `openclaw.json`
+- `openclaw_config`: deep-merged into the generated `openclaw.json` for local calls only.
 - `openclaw_version`: exact OpenClaw release or `"latest"`, resolved once at Gym startup.
+  A training row requesting `max` reasoning effort requires OpenClaw 2026.9.5 or later.
   Wrapped agents accept the setting under `agent_kwargs`. The concrete version reaches the task installer.
   The host installer honors `OPENCLAW_VERSION` and falls back to `setup_openclaw.DEFAULT_OPENCLAW_VERSION`.
   An already-installed `openclaw` is only
@@ -332,9 +342,9 @@ the task context file a Harbor environment server writes (`/tmp/.nemo-gym/task.j
 task declares becomes an `mcp.servers` entry beside the grants (a URL over streamable HTTP, or over SSE when the task
 says so; a `stdio` server is started by OpenClaw in the sandbox), and is probed like a required grant: a task server
 that does not connect fails the activation before any model call. A server the environment server also grants
-(Harbor's `task_mcp_grants`), under the same name and for the same streamable HTTP endpoint, is configured once: the
-grant's entry, with its headers and timeout, and it must connect whether or not the grant is required. The task's
-skills directory is loaded through
+(Harbor grants a task's streamable HTTP servers), under the same name and for the same streamable HTTP endpoint, is
+configured once: the grant's entry, with its headers and timeout, and it must connect whether or not the grant is
+required. The task's skills directory is loaded through
 `skills.load.extraDirs`, and the session's skill allow list names the skills in it, so none of OpenClaw's bundled
 skills reach the model. A declaration OpenClaw cannot be given (no name, no URL or command, the name of a grant
 for another endpoint, a relative skills path, a skills directory that is missing from the sandbox or cannot be
@@ -566,7 +576,7 @@ The registry also selects OpenClaw in the shared conformance CI matrix.
 See the [runner guide](../../scripts/harness_conformance/README.md) for reports and rerun flags.
 These probes use an agent-owned local sandbox and retained-output verification; borrowed sandbox
 and real process cleanup are covered separately by the adapter tests. To enable the optional
-real CLI termination test after the probe installer has run:
+real CLI replay, compaction and termination tests after the probe installer has run:
 
 ```bash
 export GYM_TEST_OPENCLAW_ENTRYPOINT=/tmp/nemo-gym-openclaw-node-24.22.3-2026.11.5/openclaw/node_modules/openclaw/openclaw.mjs

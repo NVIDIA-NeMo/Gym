@@ -33,10 +33,12 @@ automationbench:
       datasets:
         - name: example
           type: example
+          taskset: automationbench:example
           jsonl_fpath: benchmarks/automationbench/data/example.jsonl
           license: MIT
         - name: automationbench
           type: benchmark
+          taskset: automationbench
           jsonl_fpath: benchmarks/automationbench/data/automationbench-600.jsonl
           prepare_script: benchmarks/automationbench/prepare.py
           # prepare() imports automationbench_env from this directory's own

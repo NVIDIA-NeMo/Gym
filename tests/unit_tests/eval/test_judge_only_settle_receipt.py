@@ -139,11 +139,20 @@ async def test_an_unsupported_verifier_is_recorded_as_left_as_it_was(tmp_path, v
     assert helper.settlement == {"selected": 1, "unsupported": 1, "judged": 0, "settled": 0, "withdrawn": 0}
 
 
-def test_the_job_settles_refreshes_the_run_and_ends_with_a_receipt(tmp_path, monkeypatch, verifier, aggregation):  # noqa: F811
+@pytest.mark.parametrize("disable_aggregation", [False, True])
+def test_the_job_settles_refreshes_the_run_and_ends_with_a_receipt(
+    tmp_path, monkeypatch, verifier, aggregation, disable_aggregation
+) -> None:
     monkeypatch.setenv("SLURM_JOB_ID", "4242")
     output = _run(tmp_path, [verify_transport_masked(0), ungraded(1, judge_response="A")])
     (output.parent / "rollouts_resolved_config.yaml").write_text("fixture: true\n")
-    config = _job_config(output, settle_source_snapshot_json=_snapshot(output))
+    config = _job_config(
+        output, settle_source_snapshot_json=_snapshot(output), disable_aggregation=disable_aggregation
+    )
+    monkeypatch.setattr(
+        "nemo_gym.eval.rollout_reverification._load_reverified_results",
+        lambda *_: pytest.fail("the receipt job reloaded all saved grades before settlement"),
+    )
     run_config = {"config_paths": ["fixture.yaml"], "health_check_workers": 1}
 
     eval_cli._reverify_with_receipt(run_config, config)

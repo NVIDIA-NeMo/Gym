@@ -73,6 +73,7 @@ from nemo_gym.core import (
     NeMoGymResponseUsage,
     NeMoGymSummary,
     UnsupportedContentError,
+    current_model_call_reasoning_effort,
 )
 from nemo_gym.models import ChatCompletionsConverter
 from nemo_gym.sandbox import (
@@ -462,6 +463,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
     config: HermesAgentConfig
     # The harness runs inside the task sandbox and calls the model server from there.
     calls_model_from_sandbox: ClassVar[bool] = True
+    supports_row_reasoning_effort: ClassVar[bool] = True
     sem: Semaphore = None
     # Set of agents currently running run_conversation, plus a flag tracking whether the single
     # shared SIGTERM dispatcher has been installed on the event loop. See _ensure_sigterm_handler.
@@ -987,6 +989,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
                 part for part in (self.config.system_prompt, body.instructions, input_system) if part
             )
             or None,
+            "reasoning_effort": current_model_call_reasoning_effort(),
             "temperature": body.temperature if body.temperature is not None else self.config.temperature,
             "max_tokens": self.config.max_tokens,
         }

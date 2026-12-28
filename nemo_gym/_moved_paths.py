@@ -191,6 +191,9 @@ MOVED_MODULES: dict[str, MovedPath] = {
     "nemo_gym.orchestration.executors.kubernetes_script": MovedPath(
         new="nemo_gym.orchestration.executors.kubernetes.script", since="0.8.0"
     ),
+    # Sandbox primitives that depend only on nemo_gym.sandbox, moved below nemo_gym.verification, which uses them.
+    "nemo_gym.agents.utils.sandbox_python": MovedPath(new="nemo_gym.sandbox.python_runtime", since="0.8.0"),
+    "nemo_gym.server_runtime.sandbox_borrow": MovedPath(new="nemo_gym.sandbox.borrowing", since="0.8.0"),
 }
 
 
@@ -205,6 +208,11 @@ def _names(new: str, since: str, names: str) -> dict[str, MovedPath]:
 
 # Old module path -> {old name -> new location}, for names split out of a module that still exists.
 MOVED_NAMES: dict[str, dict[str, MovedPath]] = {
+    # Exported from these packages before their modules moved to nemo_gym.sandbox.
+    "nemo_gym.agents": _names(
+        "nemo_gym.sandbox", "0.8.0", "SandboxPlatform SandboxPythonRuntime probe_sandbox_platform"
+    ),
+    "nemo_gym.server_runtime": _names("nemo_gym.sandbox", "0.8.0", "BorrowedSandbox BorrowedSandboxError borrow"),
     "nemo_gym.server_runtime.owned_sandboxes": {
         "SandboxSessionCheckpointer": MovedPath(
             new="nemo_gym.server_runtime.owned_sandboxes:OwnedSandboxes", since="0.8.0"

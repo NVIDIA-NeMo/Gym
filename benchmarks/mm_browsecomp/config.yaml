@@ -19,6 +19,7 @@ browsecomp_benchmark_agent:
       datasets:
       - name: mm_browsecomp
         type: benchmark
+        taskset: mm_browsecomp
         jsonl_fpath: benchmarks/mm_browsecomp/data/mm_browsecomp_benchmark.jsonl
         prompt_config: null
         prepare_script: benchmarks/mm_browsecomp/prepare.py

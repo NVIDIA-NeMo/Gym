@@ -29,6 +29,8 @@ from typing import Any, Callable
 import anyio
 import pytest
 
+from nemo_gym.core.run_session_secrets import RUN_SESSION_SECRET_ENV_PREFIX
+from nemo_gym.core.run_token import RUN_TOKEN_ENV
 from nemo_gym.sandbox.api import AsyncSandbox
 from nemo_gym.sandbox.providers.base import (
     SandboxExecResult,
@@ -37,6 +39,7 @@ from nemo_gym.sandbox.providers.base import (
     SandboxStatus,
 )
 from nemo_gym.sandbox.providers.enroot import provider as enroot_provider
+from nemo_gym.server_runtime.episode_tokens import EPISODE_TOKEN_SECRET_ENV
 from tests.unit_tests.sandbox.cli_testing import is_running, requires_sh, stand_in_cli
 
 
@@ -338,6 +341,24 @@ def test_constructor_pins_enroot_env(fake_binary: str, tmp_path: Path) -> None:
     # Directories are created eagerly.
     assert (tmp_path / "home" / "data").is_dir()
     assert provider._sqsh_cache_dir.is_dir()
+
+
+def test_enroot_gets_no_run_secret_or_token(fake_binary: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The enroot CLI gets the server's environment without the run's secrets and token, so whatever it passes on
+    into a container, code a model wrote cannot read them there."""
+    secrets_of_the_run = {
+        RUN_SESSION_SECRET_ENV_PREFIX + "0123456789ABCDEF": "session-secret",
+        EPISODE_TOKEN_SECRET_ENV: "episode-secret",
+        RUN_TOKEN_ENV: "run-token",
+    }
+    for name, value in secrets_of_the_run.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("KEPT_FOR_ENROOT", "kept")
+
+    env = enroot_provider.EnrootProvider(create={"base_dir": str(tmp_path / "home")})._enroot_env
+
+    assert not set(secrets_of_the_run) & set(env)
+    assert env["KEPT_FOR_ENROOT"] == "kept"
 
 
 # --------------------------------------------------------------------------- #

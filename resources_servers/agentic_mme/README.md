@@ -199,10 +199,11 @@ With `sandbox_provider` set, each episode's seed lends the harness a sandbox, an
 whether it holds the task images. Two configs run OpenCode this way:
 
 - `benchmarks/agentic_mme/opencode.yaml`: the sandbox holds the task images under `images/`, and OpenCode works on
-  them with its own shell, Python (OpenCV, NumPy and Pillow) and read tool. Its scores are a separate track.
+  them with its own shell, Python (OpenCV, NumPy and Pillow) and read tool. Its scores are a separate track, so it is
+  its own catalog entry and taskset, `agentic_mme/code_execution`.
 - `benchmarks/agentic_mme/opencode_server_tools.yaml`: the sandbox is empty (`task_images_in_sandbox: false`), this
   server serves the 14 image tools over MCP, and OpenCode's own shell, file and web tools are off. The prompt and
-  tools match the Agentic-MME agent's, so its scores compare with `config.yaml`.
+  tools match the Agentic-MME agent's, so its scores compare with `config.yaml` and share its `agentic_mme` taskset.
 
 `sandbox_network_access` sets the lent sandbox's network. `opencode.yaml` uses `model_only`: the sandbox reaches only
 the policy model (`sandbox_model_server`), so OpenCode cannot install tools or look answers up on the internet, and it

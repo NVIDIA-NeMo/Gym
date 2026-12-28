@@ -21,6 +21,7 @@ from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
     AGENT_ROUTE_FAILED,
     HARNESS_TERMINATION_UNCONFIRMED,
+    PROVIDER_STATUS_UNAVAILABLE,
     FailureBoundary,
     FailureReportRow,
     NeMoGymFunctionCallOutput,
@@ -131,6 +132,10 @@ def project_native_trajectory(trajectory: dict) -> tuple[list[dict], list[dict]]
                     status="completed",
                 )
     return history, tools
+
+
+# How the mini-SWE that runs differs from the published ``harness_version``; every result records it.
+HARNESS_PATCHES = ("command_limit_holds_for_detached_processes",)
 
 
 class MiniSWEConfig(BaseModel):
@@ -389,6 +394,7 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
         run_result = None
         cleanup_failure = cleanup_termination = None
         execution_failure = None
+        sandbox_lost = False
         try:
             await self.sandbox.upload(local_config, f"{remote}/config.yaml")
             await self.sandbox.upload(
@@ -396,13 +402,18 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
             )
             # --wait keeps this single exec open until mini-SWE exits. There is
             # no host-side request loop or sandbox polling between model calls.
+            run_started = monotonic()
             run_result = await self.sandbox.exec(
                 f"setsid --fork --wait bash -c {quote(command)}",
                 user=self.context.user,
                 cwd=self.context.workdir,
                 timeout_s=budget,
             )
-            if run_result.error_type:
+            if run_result.error_type == "timeout" and monotonic() - run_started >= budget - min(1, budget / 10):
+                # The provider stopped the command at ``budget``: the agent used up its own time and is graded. A
+                # timeout reported earlier is the provider's own (a failed request), not the agent's.
+                termination = HarnessOutcome(reason="timeout")
+            elif run_result.error_type:
                 termination = HarnessOutcome(reason="infrastructure_error", detail=run_result.error_type)
                 execution_failure = NgFailureEvent(
                     boundary="agent",
@@ -419,12 +430,12 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
                 )
         except asyncio.CancelledError:
             termination = HarnessOutcome(reason="cancelled")
-        except TimeoutError:
-            termination = HarnessOutcome(reason="timeout")
         except Exception as error:
+            # A raised TimeoutError included: providers return the command's own timeout and raise only failed requests.
             termination = HarnessOutcome(reason="infrastructure_error", detail=f"{type(error).__name__}: {error}")
             execution_failure = agent_route_failure(error, operation="harness.run", stage="agent")
             execution_failure.__cause__ = error
+            sandbox_lost = isinstance(error, NgFailureEvent) and error.failure_kind == PROVIDER_STATUS_UNAVAILABLE
         finally:
             try:
                 await self.close()
@@ -481,6 +492,10 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
                 termination = HarnessOutcome(
                     reason="infrastructure_error", detail=status or "mini-SWE produced no trajectory"
                 )
+        # The sandbox gave no command status until the provider's recovery deadline, while mini-SWE was working: it
+        # records an exit status whenever its loop ends, a model-server error included. Without a saved trajectory it
+        # may never have started. Any other failed request (credentials, protocol, one timeout) is no such evidence.
+        lost_mid_run = sandbox_lost and native_trajectory is not None and not info.get("exit_status")
         if cleanup_termination is not None and termination.reason != "nonzero_exit":
             # Only a native limit or format stop settles the run without a submitted answer; otherwise, a submission
             # included, the failed cleanup is the run's failure.
@@ -517,18 +532,23 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
             if responses and all(r.usage is not None for r in responses)
             else None,
         )
-        extra = {"harness_version": info.get("mini_version")}
+        extra = {"harness_version": info.get("mini_version"), "harness_patches": list(HARNESS_PATCHES)}
         if execution_failure is not None:
             report = report_for_current_request(execution_failure)
-            if termination.reason != "infrastructure_error" or termination is cleanup_termination:
+            if termination.reason != "infrastructure_error" or (
+                termination is cleanup_termination and not lost_mid_run
+            ):
                 report = report.model_copy(update={"failure_id": None})
             extra.update(FailureReportRow.fields(report))
         if cleanup_failure is not None:
             report = report_for_current_request(cleanup_failure)
-            if termination is not cleanup_termination:
-                # The native limit stands as the result: the failed cleanup is an observation, not the run's cause.
+            if termination is not cleanup_termination or lost_mid_run:
+                # The native limit stands as the result, or the sandbox had already failed during the run: the failed
+                # cleanup is an observation, not the run's cause.
                 report = report.model_copy(update={"failure_id": None})
             FailureReportRow.merged_into(extra, report)
+        if lost_mid_run and FailureReportRow.FAILURE_ID in extra:
+            extra["sandbox_lost_mid_run"] = True
         if native_trajectory is not None:
             extra["mini_swe_trajectory"] = native_trajectory
             termination.artifacts = [str(self.directory / "trajectory.json")]

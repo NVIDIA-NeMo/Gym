@@ -64,6 +64,7 @@ visualwebarena_benchmark_agent:
       datasets:
         - name: visualwebarena
           type: benchmark
+          taskset: visualwebarena
           jsonl_fpath: benchmarks/visualwebarena/data/visualwebarena.jsonl
           prompt_config: null
           prepare_script: benchmarks/visualwebarena/prepare.py
