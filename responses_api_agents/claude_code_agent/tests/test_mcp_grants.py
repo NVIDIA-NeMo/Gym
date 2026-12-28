@@ -403,6 +403,18 @@ async def test_a_required_server_without_an_init_event_fails_the_turn(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_another_signal_in_a_turn_whose_required_server_did_not_connect_is_still_reported(monkeypatch):
+    # The in-sandbox check stops the CLI with SIGTERM (143). Signal 9 in the same turn, the OOM killer's for one, is
+    # not that stop.
+    state = activation_state([mcp_grant()], return_code=137)
+    mock_execute(monkeypatch, events(init_event(magic="failed"), ANSWER, SUCCESS))
+    with pytest.raises(HTTPException) as error:
+        await respond(agent(), state)
+    assert error.value.status_code == 502
+    assert ("harness_killed", "the Claude Code runner or Claude Code was killed by signal 9") in gap_codes(state)
+
+
+@pytest.mark.asyncio
 async def test_a_kill_before_the_init_event_is_still_reported(monkeypatch):
     # The in-sandbox check stops the CLI only after an init event, so a signal before one came from elsewhere.
     state = activation_state([mcp_grant()], return_code=137)
