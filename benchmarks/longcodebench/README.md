@@ -39,7 +39,7 @@ python benchmarks/longcodebench/prepare.py \
 gym eval prepare --benchmark longcodebench
 
 # Prepare benchmark data (N3 1M variant)
-gym eval prepare --benchmark longcodebench/config_n3_1m
+gym eval prepare --benchmark longcodebench/n3_1m
 
 # Running servers
 gym env start \

@@ -13,8 +13,8 @@ import pytest
 from packaging.requirements import Requirement
 
 from nemo_gym.agents import AgentSeedRejectedError, AgentSeedSessionRequest, SandboxSession
-from nemo_gym.agents.utils import sandbox_python
 from nemo_gym.core import EpisodeId, TaskId
+from nemo_gym.sandbox import python_runtime
 from responses_api_agents.mini_swe_agent import sandbox as sandbox_module
 from responses_api_agents.mini_swe_agent.sandbox import MINI_SWE_RUNTIME, MINI_SWE_VERSION, MiniSWESession
 
@@ -55,7 +55,7 @@ def test_the_runtime_is_the_pinned_harness_locked_independently_of_this_server(m
     assert MINI_SWE_RUNTIME.overrides == ("datasets; sys_platform == 'never'",)
     # The SWE-Gym fork /run uses lives in this server's environment and never shapes the sandbox runtime.
     directory = MINI_SWE_RUNTIME.directory
-    monkeypatch.setattr(sandbox_python, "_agent_environment_pins", lambda: ("litellm==1.74.15.post1",))
+    monkeypatch.setattr(python_runtime, "_agent_environment_pins", lambda: ("litellm==1.74.15.post1",))
     assert MINI_SWE_RUNTIME.pins == sandbox_module._requirement_lines(RUNTIME_DIR / "requirements.txt")
     assert dataclasses.replace(MINI_SWE_RUNTIME).directory == directory
 
@@ -89,7 +89,7 @@ async def test_install_reuses_a_runtime_that_passes_its_check_and_stages_the_har
 
 
 def sandbox_platform(monkeypatch, *, libc: str = "gnu", glibc_minor: int | None = 35) -> None:
-    platform = sandbox_python.SandboxPlatform(arch="x86_64", libc=libc, glibc_minor=glibc_minor)
+    platform = python_runtime.SandboxPlatform(arch="x86_64", libc=libc, glibc_minor=glibc_minor)
     monkeypatch.setattr(sandbox_module, "probe_sandbox_platform", AsyncMock(return_value=platform))
 
 

@@ -107,6 +107,17 @@ def message_content_to_text(content: Any) -> str:
     return "".join(part.get("text", "") for part in content or [] if isinstance(part, dict))
 
 
+def leading_message_text(content: Any) -> str:
+    """Return the text of a leading system or developer message: its non-empty text parts joined by a newline."""
+    if isinstance(content, str):
+        return content
+    return "\n".join(
+        part["text"]
+        for part in content or []
+        if isinstance(part, dict) and part.get("type") in ("input_text", "output_text", "text") and part.get("text")
+    )
+
+
 def _optional_token_count(value: Any) -> Optional[int]:
     """Return a provider-reported token count without coercing missing/invalid values to zero."""
     return value if type(value) is int and value >= 0 else None
@@ -600,7 +611,7 @@ class ChatCompletionsConverter(BaseModel):
         if instructions:
             leading_parts = [instructions]
             while state.messages and state.messages[0]["role"] in ("system", "developer"):
-                leading_parts.append(message_content_to_text(state.messages.pop(0)["content"]))
+                leading_parts.append(leading_message_text(state.messages.pop(0)["content"]))
             state.messages.insert(
                 0,
                 NeMoGymChatCompletionSystemMessageParam(content="\n\n".join(leading_parts), role="system"),

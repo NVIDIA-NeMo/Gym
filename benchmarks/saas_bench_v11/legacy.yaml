@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Explicit pre-v2 actor budgets; wrapper protocol remains v2.
+config_paths:
+- benchmarks/saas_bench_v11/config.yaml
+saas_v11_token_profile: legacy
+saas_v11_context_tokens: 65536
+saas_v11_output_tokens: 16384

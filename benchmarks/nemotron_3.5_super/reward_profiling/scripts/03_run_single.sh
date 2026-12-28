@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # 03 - Reward profiling in one Slurm job: a vLLM prefill/decode endpoint plus the Gym sweep driver.
 #
 # Forked from ../sbatch_external_vllm.sh; the vLLM half is unchanged, the eval half runs a sweep

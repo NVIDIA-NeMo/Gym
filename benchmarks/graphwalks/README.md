@@ -31,7 +31,7 @@ The N3 1M variant requires HF auth for the gated NVIDIA repo
 gym eval prepare --benchmark graphwalks
 
 # N3 1M variant
-gym eval prepare --benchmark graphwalks/config_n3_1m
+gym eval prepare --benchmark graphwalks/n3_1m
 ```
 
 For one-off custom builds (different tokenizer / cap / output path),

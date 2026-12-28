@@ -17,9 +17,11 @@ def validate_row(row: dict) -> None:
     for scenario in row["scenarios"]:
         if scenario["verdict"] not in ("fulfilled", "not_fulfilled"):
             raise ValueError("invalid scenario verdict in documentation results")
-        for identifier in [scenario["scenario"], *(c["id"] for c in scenario["checks"])]:
+        for identifier in [scenario["scenario"], *(c["id"] for c in scenario["checks"]), *scenario.get("runs", {})]:
             if not re.fullmatch(r"[a-z][a-z0-9_.-]*", identifier):
                 raise ValueError("invalid check or scenario identifier in documentation results")
+        if any(run["verdict"] not in ("fulfilled", "not_fulfilled") for run in scenario.get("runs", {}).values()):
+            raise ValueError("invalid run verdict in documentation results")
         for check in scenario["checks"]:
             if check["kind"] not in ("schema", "semantic", "behavioral", "health") or check["status"] not in (
                 "pass",
@@ -68,6 +70,10 @@ def scenario_details(scenarios: list[dict]) -> str:
             )
         if scenario.get("unsupported_reason"):
             result += " — not run: declared unsupported"
+        if scenario.get("runs"):
+            result += " — " + ", ".join(
+                f"{name}: {'✓' if run['verdict'] == 'fulfilled' else '✗'}" for name, run in scenario["runs"].items()
+            )
         lines.append(f"- `{scenario['scenario']}`: {result}")
     return "\n".join(lines) + "\n\n"
 

@@ -1,0 +1,38 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+config_paths:
+  - nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
+  - environment_servers/harbor/configs/harbor.yaml
+  - responses_api_agents/opencode_agent/configs/opencode_agent.yaml
+  - responses_api_models/vllm_model/configs/vllm_model.yaml
+use_absolute_ip: true
+absolute_ip_server_types: [responses_api_models]
+opencode_agent:
+  responses_api_agents:
+    opencode_agent:
+      opencode_version: 1.17.11
+      sandbox_executable_path: /opt/opencode/bin/opencode
+      sandbox_executable_sha256: 0254a429cd0e6cf0ba53fc01672cf98e4a8dc728f7fa94be88f1e4b3645e6ded  # pragma: allowlist secret
+      sandbox_plugin_dependencies_path: /opt/opencode/opencode-1.17.11-plugin-dependencies.tar.gz
+      sandbox_plugin_dependencies_sha256: 77b03eba45c8d7fe3d0a58bfc215f6fb99a1db4dd18a7e3d91fd29981fddafb1  # pragma: allowlist secret
+      timeout: 900
+      context_window: 131072
+      max_output_tokens: 131072
+      output_token_policy: remaining_context
+      image_input: true
+      opencode_config:
+        permission: {task: deny}
+policy_model:
+  responses_api_models:
+    vllm_model:
+      inline_tool_output_images: true
+      sampling_overrides: {max_tokens: null}
+harbor_environment_server:
+  environment_servers:
+    harbor:
+      agent_server: {type: responses_api_agents, name: opencode_agent}
+      sandbox_provider_options:
+        network_policy:
+          defaultAction: deny
+          egress:
+            - {action: allow, target: "${policy_model.responses_api_models.vllm_model.host}"}

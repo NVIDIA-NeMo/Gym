@@ -462,11 +462,11 @@ async def test_an_agents_completion_file_reads_its_rows_one_at_a_time(
     assert max(live.values()) < 6, live
 
 
-async def test_the_post_run_rejudge_check_reads_saved_rows_one_at_a_time(
+async def test_the_post_run_rejudge_check_and_binding_read_saved_rows_one_at_a_time(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """`gym eval run` looks for judge failures to settle after every collection, in the collecting process."""
-    from nemo_gym.eval.rollout_reverification import due_judge_failures
+    from nemo_gym.eval.rollout_reverification import bind_judge_failures, due_judge_failures
 
     _install_aggregating_server(monkeypatch)
     for root, size in ((tmp_path / "warm", 64), (tmp_path, _ROW)):
@@ -489,7 +489,9 @@ async def test_the_post_run_rejudge_check_reads_saved_rows_one_at_a_time(
     tracemalloc.start()
     try:
         before, _ = tracemalloc.get_traced_memory()
-        assert due_judge_failures(tmp_path / "run" / "rollouts.jsonl") == []
+        output = tmp_path / "run" / "rollouts.jsonl"
+        assert due_judge_failures(output) == []
+        assert bind_judge_failures(output)["failures"] == {}
     finally:
         tracemalloc.stop()
 

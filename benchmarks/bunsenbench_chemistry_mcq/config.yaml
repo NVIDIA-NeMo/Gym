@@ -14,6 +14,7 @@ bunsenbench_chemistry_mcq_benchmark_simple_agent:
       datasets:
       - name: bunsenbench_chemistry_mcq
         type: benchmark
+        taskset: bunsenbench_chemistry_mcq
         jsonl_fpath: benchmarks/bunsenbench_chemistry_mcq/data/bunsenbench_chemistry_mcq_benchmark.jsonl
         prompt_config: benchmarks/bunsenbench_chemistry_mcq/prompts/default.yaml
         prepare_script: benchmarks/bunsenbench_chemistry_mcq/prepare.py

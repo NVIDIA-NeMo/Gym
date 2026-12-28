@@ -273,7 +273,7 @@ def test_direct_config_is_discoverable_and_isolated() -> None:
     assert len(agent.datasets) == 1
     assert agent.datasets[0].license == "CC-BY-SA-4.0 AND LicenseRef-OpenMDW-1.1"
     manifest = EnvironmentManifest.model_validate(
-        OmegaConf.to_container(OmegaConf.load(BENCHMARK_DIR / "config_direct/manifest.yaml"))
+        OmegaConf.to_container(OmegaConf.load(BENCHMARK_DIR / "direct/manifest.yaml"))
     )
     assert manifest.licensing == agent.datasets[0].license
 
@@ -308,7 +308,8 @@ def test_subset_config_uses_its_own_preparation(subset: str) -> None:
     assert benchmark.dataset.jsonl_fpath.name == prepare_module._output_filename(subset)
     assert benchmark.num_repeats == 5
     manifest = EnvironmentManifest.model_validate(
-        OmegaConf.to_container(OmegaConf.load(BENCHMARK_DIR / name / "manifest.yaml"))
+        # The catalog entry leaves out the config file's `config_` prefix.
+        OmegaConf.to_container(OmegaConf.load(BENCHMARK_DIR / name.removeprefix("config_") / "manifest.yaml"))
     )
     assert manifest.licensing == config[benchmark.agent_name].responses_api_agents.simple_agent.datasets[0].license
 
@@ -386,7 +387,7 @@ def test_tier7_uses_synclaw_project_and_agent():
     assert benchmark.dataset.jsonl_fpath.name == prepare_module._output_filename("tier7")
     assert benchmark.num_repeats == 1
     manifest = EnvironmentManifest.model_validate(
-        OmegaConf.to_container(OmegaConf.load(BENCHMARK_DIR / "config_tier7/manifest.yaml"))
+        OmegaConf.to_container(OmegaConf.load(BENCHMARK_DIR / "tier7/manifest.yaml"))
     )
     assert manifest.agent_server == "synclaw_agent"
     assert manifest.resources_server == "synclaw"

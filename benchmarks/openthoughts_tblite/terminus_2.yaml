@@ -25,6 +25,7 @@ openthoughts_tblite_terminus_2_sandboxed_agent:
       datasets:
         - name: openthoughts_tblite
           type: benchmark
+          taskset: openthoughts_tblite/terminus_2
           jsonl_fpath: benchmarks/openthoughts_tblite/data/benchmark.jsonl
           prepare_script: benchmarks/openthoughts_tblite/prepare.py
           num_repeats: 3

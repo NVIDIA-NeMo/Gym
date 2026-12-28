@@ -13,6 +13,7 @@ librispeech_pc_asr_with_pc_simple_agent:
       datasets:
       - name: librispeech_pc
         type: benchmark
+        taskset: librispeech_pc
         jsonl_fpath: benchmarks/librispeech_pc/data/librispeech_pc_test_clean.jsonl
         prepare_script: benchmarks/librispeech_pc/prepare.py
         prompt_config: benchmarks/librispeech_pc/prompts/default.yaml

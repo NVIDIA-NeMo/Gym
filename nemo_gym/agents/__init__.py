@@ -71,6 +71,7 @@ if TYPE_CHECKING:
     from nemo_gym.agents.testing.checkpoint_conformance import HarnessFixture, check_harness_checkpointing
     from nemo_gym.agents.testing.failure_assertions import raises_agent_failure
     from nemo_gym.agents.utils.agent_context import resolve_agent_context_artifact
+    from nemo_gym.agents.utils.model_sidecar import ModelSidecarConfig, start_model_sidecar
     from nemo_gym.agents.utils.ordered_operations import ActivationConflictError, OrderedOperationLedger
     from nemo_gym.agents.utils.run_with_checkpoint_pauses import (
         LaunchFinished,
@@ -82,7 +83,6 @@ if TYPE_CHECKING:
     from nemo_gym.agents.utils.sandbox_logs import SandboxLogsDir, copy_sandbox_directory
     from nemo_gym.agents.utils.sandbox_network import SandboxNetworkAccess, restrict_sandbox_network
     from nemo_gym.agents.utils.sandbox_observation import lifecycle_observation
-    from nemo_gym.agents.utils.sandbox_python import SandboxPlatform, SandboxPythonRuntime, probe_sandbox_platform
     from nemo_gym.agents.utils.sandbox_session import (
         HARNESS_COMMAND_NOT_STARTED,
         HARNESS_RUNNER_FAILED,
@@ -112,6 +112,7 @@ if TYPE_CHECKING:
         abandon_launch,
         check_restored,
         exec_timeout,
+        harness_kill_evidence,
         harness_termination_failure,
         is_harness_termination_failure,
         parse_cleanup_receipt,
@@ -158,6 +159,7 @@ _PUBLIC_API = {
     "HarnessPauseResult": "utils.sandbox_session",
     "LaunchFinished": "utils.run_with_checkpoint_pauses",
     "LaunchStopped": "utils.run_with_checkpoint_pauses",
+    "ModelSidecarConfig": "utils.model_sidecar",
     "NothingCapturedError": "utils.sandbox_session",
     "NotResumable": "utils.supervisor_client",
     "OUTPUT_LOG_FILE": "utils.supervisor_client",
@@ -176,8 +178,6 @@ _PUBLIC_API = {
     "SandboxCommand": "utils.sandbox_session",
     "SandboxLogsDir": "utils.sandbox_logs",
     "SandboxNetworkAccess": "utils.sandbox_network",
-    "SandboxPlatform": "utils.sandbox_python",
-    "SandboxPythonRuntime": "utils.sandbox_python",
     "SandboxSession": "utils.sandbox_session",
     "SandboxSessionCheckpoint": "utils.sandbox_session",
     "SimpleResponsesAPIAgent": "base_responses_api_agent",
@@ -197,13 +197,13 @@ _PUBLIC_API = {
     "exec_idempotent": "utils.setup_retry",
     "exec_timeout": "utils.supervisor_client",
     "failure_outcome_policy": "agent_outcome",
+    "harness_kill_evidence": "utils.supervisor_client",
     "harness_termination_failure": "utils.supervisor_client",
     "is_harness_termination_failure": "utils.supervisor_client",
     "lifecycle_observation": "utils.sandbox_observation",
     "observe_sandbox_oom": "utils.sandbox_session",
     "parse_cleanup_receipt": "utils.supervisor_client",
     "prefer_oom_kill_setup": "utils.sandbox_session",
-    "probe_sandbox_platform": "utils.sandbox_python",
     "raises_agent_failure": "testing.failure_assertions",
     "resolve_agent_context_artifact": "utils.agent_context",
     "resolve_agent_timeout": "utils.task_timeout",
@@ -215,6 +215,7 @@ _PUBLIC_API = {
     "shell_assignments": "utils.sandbox_session",
     "stage_skills": "skills",
     "stage_task_skills": "utils.task_skills",
+    "start_model_sidecar": "utils.model_sidecar",
     "stop_and_confirm_cleanup": "utils.supervisor_client",
     "verification_failure_fields": "agent_tools",
     "verify_agent_response": "agent_tools",

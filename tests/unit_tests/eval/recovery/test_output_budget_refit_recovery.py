@@ -25,14 +25,21 @@ import pytest
 from nemo_gym.eval.recovery.evidence import CollectedEvidence
 from nemo_gym.eval.recovery.gate import trial_verdict
 from nemo_gym.eval.recovery.trials import _observed_trial_operations, recovered_attempt_joins
+from nemo_gym.rollouts.trajectory_builder import _build_trajectory_record
+from nemo_gym.trajectory.model_call_record import build_model_call_record
+from tests.unit_tests.eval.recovery.test_eval_recovery_gate import scored
+from tests.unit_tests.eval.recovery.test_output_budget_refit_facts import collect
 from tests.unit_tests.eval.recovery.test_recovered_policy_trial_gate import _collected, _decide, _policy_call
 
 
 EVENT_ID = "context-refusal"
 
 
-def _refitted(*, counted_prompt: bool = False) -> CollectedEvidence:
-    """The policy call's first request was refused (HTTP 400) and its resend under a lower budget answered."""
+def _refitted(*, counted_prompt: bool = False, tokenized: bool = False, chat: bool = False) -> CollectedEvidence:
+    """The policy call's first request was refused (HTTP 400) and its resend under a lower budget answered.
+
+    ``tokenized``: the answer's prompt token IDs were counted after it; ``chat``: a chat completion that stopped.
+    """
     collected = _collected()
     row = collected.results[0]
     row["ng_policy_model_server"] = "model"
@@ -45,7 +52,10 @@ def _refitted(*, counted_prompt: bool = False) -> CollectedEvidence:
         "failure_id": EVENT_ID,
     }
     count = answer | {"operation_id": "prompt-count", "final_attempt_id": "prompt-count-1"}
-    meta["model_operations"] = [refusal, *([count] if counted_prompt else []), answer]
+    ids = answer | {"operation_id": "prompt-ids", "final_attempt_id": "prompt-ids-1"}
+    meta["model_operations"] = [refusal, *([count] if counted_prompt else []), answer, *([ids] if tokenized else [])]
+    if chat:
+        meta.update(dialect="chat", response_status=None, finish_reason="stop")
     event = {
         "event_id": EVENT_ID,
         "boundary": "model",
@@ -70,21 +80,66 @@ def _refitted(*, counted_prompt: bool = False) -> CollectedEvidence:
     return collected
 
 
-@pytest.mark.parametrize("counted_prompt", [False, True])
-def test_a_refusal_recovered_by_an_output_budget_refit_is_no_trial_failure(counted_prompt):
-    collected = _refitted(counted_prompt=counted_prompt)
+@pytest.mark.parametrize("chat", [False, True])
+@pytest.mark.parametrize("counted_prompt, tokenized", [(False, False), (True, False), (False, True), (True, True)])
+def test_a_refusal_recovered_by_an_output_budget_refit_is_no_trial_failure(counted_prompt, tokenized, chat):
+    collected = _refitted(counted_prompt=counted_prompt, tokenized=tokenized, chat=chat)
     decision = _decide(collected)
     passed, reason, report = trial_verdict(decision, collected)
     assert passed is True, reason
     assert report["status"] == "PASS" and report["exact"] is True
-    assert "1 failed policy attempt(s) were retried and completed" in reason
+    # Not a retry in one operation, so not counted against the run's recovered attempts.
     policy: dict[str, int] = {}
     assert _observed_trial_operations(decision, collected, policy_recovery=policy)
-    assert policy == {"policy_recovered_attempts": 1, "policy_recovered_operations": 1}
-    assert recovered_attempt_joins(decision, collected) == {"attempts": 1, "operations": 1}
+    assert policy == {"policy_recovered_attempts": 0, "policy_recovered_operations": 0}
+    assert recovered_attempt_joins(decision, collected) == {"attempts": 0, "operations": 0}
     # The refusal stays on the call and the row for diagnostics.
     assert EVENT_ID in _policy_call(collected)["response_metadata"]["failure_report"]["events"]
     assert EVENT_ID in collected.results[0]["_ng_failure_events"]
+
+
+@pytest.mark.parametrize("chat", [False, True])
+@pytest.mark.parametrize("tokenized", [False, True])
+def test_a_captured_refit_reaches_the_trial_verdict(tmp_path, tokenized, chat):
+    # The run saves the call as its capture line, its row's model-call record and its trajectory; the collector
+    # projects that trajectory. The refit must survive each step for the verdict to see it.
+    collected = _refitted(tokenized=tokenized, chat=chat)
+    call = _policy_call(collected)
+    meta = call["response_metadata"]
+    refit = meta["output_budget_refit"]
+    fields = ("status_code", "dialect", "finish_reason", "model_ref", "failure_report", "model_operations")
+    exchange = {key: meta[key] for key in fields if key in meta} | {
+        "model_call_id": call["model_call_id"],
+        "requested_max_tokens": refit["requested_max_tokens"],
+        "applied_max_tokens": refit["applied_max_tokens"],
+        "output_budget_refit": refit,
+        "response": {"id": meta["response_id"]}
+        | ({"choices": [{"finish_reason": "stop"}]} if chat else {"status": meta["response_status"]}),
+    }
+    record = build_model_call_record(exchange, call_index=0).model_dump()
+    trajectory = _build_trajectory_record(
+        {"_ng_task_index": 0, "_ng_rollout_index": 0}, {"ng_model_call_capture": {"calls": [record]}}
+    )
+    saved = trajectory.model_calls[0].model_dump(mode="json")
+    row = scored(0) | {"ng_trajectory": {"task_id": "0", "rollout_id": "r", "model_calls": [saved]}}
+    [projected] = collect(tmp_path, [row]).results[0]["ng_trial_observations"]["model_calls"]
+    assert projected["response_metadata"]["output_budget_refit"] == refit
+
+    call["response_metadata"] = projected["response_metadata"]
+    passed, reason, report = trial_verdict(_decide(collected), collected)
+    assert passed is True, reason
+    assert report["status"] == "PASS" and report["exact"] is True
+
+
+def test_a_refit_does_not_stand_in_for_a_recovered_retry_no_scored_trial_joins():
+    collected = _refitted()
+    # The run also recovered a retry in a rollout no scored row keeps.
+    collected.quality["observed_upstream_recovery"].update(
+        observed_attempt_errors=2, observed_failed_operations=2, recovered_attempt_errors=1, recovered_operations=1
+    )
+    passed, reason, report = trial_verdict(_decide(collected), collected)
+    assert passed is None and "recovered attempts not joined" in reason, reason
+    assert report["status"] == "UNVERIFIED" and report["exact"] is False
 
 
 def _failed_resend(collected, meta):
@@ -152,6 +207,16 @@ def _resend_retried(collected, meta):
     meta["model_operations"][-1]["http_attempts"] = 2
 
 
+def _too_many_operations(collected, meta):
+    answer = meta["model_operations"][-1]
+    extra = [answer | {"operation_id": f"extra-{n}", "final_attempt_id": f"extra-{n}-1"} for n in range(3)]
+    meta["model_operations"].extend(extra)
+
+
+def _chat_cut_short(collected, meta):
+    meta.update(dialect="chat", response_status=None, finish_reason="length")
+
+
 def _another_model(collected, meta):
     collected.results[0]["ng_policy_model_server"] = "another-model"
 
@@ -171,6 +236,8 @@ def _another_model(collected, meta):
         _event_names_the_resend,
         _resend_reuses_the_attempt,
         _resend_retried,
+        _too_many_operations,
+        _chat_cut_short,
         _another_model,
     ],
 )

@@ -198,6 +198,16 @@ those processes may still change task files. The stop-time cutoff also has PID r
 cannot classify later service forks. It is not a security boundary.
 The supervisor and the runner above OpenCode are bash scripts, so a task agent's
 `pkill -f python3`, `pkill python3` or `killall python3` does not end OpenCode.
+The supervisor counts a SIGTERM, SIGINT or SIGHUP as a stop only once `stop.request` exists.
+It ignores such a signal that arrives earlier and counts it in its cleanup receipt.
+The agent server reports the count in a `harness_signals_ignored` observation gap.
+If a harness process dies anyway and nobody stopped it, the error of the failed run and its
+observation gaps say `harness_killed`: the supervisor left no receipt and the launch shell ended
+by a signal or its status is unknown, or the runner exited with 128+N, N up to 64 (it or OpenCode
+ended by signal N; 137 is also an OOM kill).
+The label is `agent_killed_harness` only with positive evidence that tools signalled the
+supervisor: at some point in the turn, the supervisor ignored a stop signal. It does not say that such
+a signal ended OpenCode: another kill, such as an OOM kill (137), may have done that.
 The CLI must exit before
 its SQLite database is copied to the agent server and exported there; services must use task-owned files rather than the
 agent session directory, which close removes. Capture requires confirmed termination.
@@ -275,6 +285,9 @@ adapter then omits `tools` and passes `permission` exactly as given.
 Setting `compaction.auto: false` keeps OpenCode from
 summarizing the session and continuing from the summary, in model calls that training cannot join
 to the scored call; a run that fills the context then ends with a context-limit error.
+With automatic compaction on, OpenCode 1 still exits 1 after it compacts away a context overflow and finishes;
+such a run, whose only error events name `ContextOverflowError` and whose last reply after the compaction summary
+finished with `stop`, is classified from its messages rather than failed for its exit code.
 `compaction.reserved` (a positive integer) is the token buffer OpenCode 1 keeps below `context_window`:
 automatic compaction starts after a call whose tokens reach `context_window` minus this buffer. Unset,
 the buffer is the smaller of 20000 and `max_output_tokens`. It moves only that trigger;
@@ -372,7 +385,8 @@ benchmark whose Resources server serves its tools over direct HTTP does not pair
 ## Task-container settings
 
 These sandbox-session settings are off by default. They run OpenCode the way a harness started in
-the task container runs it, for benchmarks that grade such a harness. Local calls ignore them. OpenCode 2
+the task container runs it, for benchmarks that grade such a harness. Local calls ignore them except
+`interleaved_reasoning_field` when using a model server. OpenCode 2
 sessions refuse `reasoning_effort`, `interleaved_reasoning_field`, `output_token_policy`,
 `declare_model_limits` and `argv_prompt_quoting`, which set OpenCode 1's provider configuration and launch.
 
@@ -382,7 +396,13 @@ sessions refuse `reasoning_effort`, `interleaved_reasoning_field`, `output_token
   `temperature` and `top_p` override sampling. Any other key there is refused (422), as is a task effort in an
   OpenCode 2 session.
 - `interleaved_reasoning_field`: the assistant-message field that replays each turn's reasoning
-  (default `reasoning_content`; set the field the endpoint reads, e.g. `reasoning`).
+  (default `reasoning_content`; set the field the endpoint reads, e.g. `reasoning`). `null` omits the adapter's
+  default field on supported paths (OpenCode 1 sandbox sessions and local calls through a model server; OpenCode 2
+  sandbox sessions refuse it as noted above). By default (`separate_reasoning_in_chat_replies: false`), Gym's
+  `vllm_model` serves reasoning inline in `content`, so OpenCode replays the field empty; under token capture with
+  `parent_resolution: source_history` that empty field stops each call from chaining to the one before it, so set
+  `null` there. When `separate_reasoning_in_chat_replies: true`, reasoning is served only in `reasoning_content`
+  without inline `<think>`, so setting `null` would drop prior reasoning and break `source_history`.
 - `output_token_policy: remaining_context`: requests carry no `max_tokens`, so the endpoint chooses the
   output budget from the context left (default `fixed`: `max_output_tokens`).
 - `declare_model_limits: false`: the model's size stays unknown to OpenCode, so it compacts only when
@@ -449,7 +469,9 @@ stricter, single-activation contract described above. The intentional difference
 | `env`, `extra_args`, custom `command` | Applied | Rejected at seed, not silently ignored |
 | Request controls | Existing local compatibility behavior | `temperature` and `top_p` applied with OpenCode 1.17.11 and 1.19.6; `max_output_tokens` (a per-call limit) accepted when at least the configured limit; other controls rejected explicitly |
 
-Both paths honor configured `thinking` and declare interleaved `reasoning_content`.
+Both paths honor configured `thinking`, and both OpenCode 1 sandbox sessions and local
+model-server calls honor `interleaved_reasoning_field` (default `reasoning_content`; `null`
+omits the adapter's default field; OpenCode 2 sandbox sessions refuse non-default values).
 Different prompt placement can affect results; this integration does not establish
 local/session score parity or migrate existing benchmark defaults.
 
@@ -864,3 +886,14 @@ activation: `"1"` means no checkpoint or crash caused a relaunch. The session's 
 per launch: `launch`, `reprompted`, `interrupted_tool_calls`, `outcome` (`finished` or `stopped`), `return_code` and
 `paused_s`, the time the activation has spent parked so far. The record of a launch that a restore brought back and the
 activation took over where it was also has `resumed_in_place: true`.
+
+
+### Task-local policy model sidecar
+
+For a borrowed task sandbox, `model_sidecar` serves the policy model from a sidecar of that sandbox, as for
+mini-SWE. OpenCode 1 and OpenCode 2 use the sidecar URL, including the episode's rollout prefix. Local execution is
+rejected. [Sandboxes](../../fern/versions/latest/pages/infrastructure/sandbox/index.mdx#model-server-sidecar) has the
+requirements and an owner and agent example.
+At checkpoints, these sessions use the existing episode restart path instead of restoring the harness in place:
+the sidecar supervisor and its attempt-specific model configuration are not part of OpenCode's exported state.
+MCP grants keep their configured routes and authorization independently of this model route.
