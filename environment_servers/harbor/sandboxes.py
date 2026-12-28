@@ -172,7 +172,9 @@ def _pull_retry_delay(attempt: int) -> float:
 
 
 # Providers whose sandboxes get only the environment the task sets (``SandboxSpec.env``), never the server's own.
-_TASK_ENV_ONLY_PROVIDERS = frozenset({"docker", "daytona", "e2b", "openshell"})
+# Docker, OpenShell, OpenSandbox and ECS Fargate do too unless their configuration adds some
+# (``_provider_environment_unknown``).
+_TASK_ENV_ONLY_PROVIDERS = frozenset({"daytona", "e2b"})
 
 
 def _provider_name(provider_config: Any) -> str | None:
@@ -374,19 +376,30 @@ class HarborSandboxMixin:
 
     def _provider_environment_unknown(self, task: HarborTask) -> bool:
         """Whether the provider that runs ``task``'s sandboxes may give them environment the task does not set, such
-        as a judge's key. Only the providers in ``_TASK_ENV_ONLY_PROVIDERS`` start a sandbox with the task's own
-        environment alone; any other may add some (Apptainer, Enroot, bwrap and the local provider start from the
-        server's own). ECS Fargate puts a nonempty ``extra_env`` in every container's environment, and a base
-        ``task_definition`` passes on its container's environment, which Gym cannot read. Both sandbox roles, the
+        as a judge's key. The providers in ``_TASK_ENV_ONLY_PROVIDERS`` start a sandbox with the task's own
+        environment alone. Four more do unless their configuration adds some: Docker's ``create.extra_run_args`` and
+        ``run_args`` (``--env``, ``--env-file``), OpenShell's credential ``providers``, OpenSandbox's ``setup.env``
+        and ``setup.commands``, and ECS Fargate's ``extra_env``, ``outside_endpoints`` (each a URL in a variable)
+        and base ``task_definition`` (its container's environment, which Gym cannot read). Any other provider may add
+        some (Apptainer, Enroot, bwrap and the local provider start from the server's own). Both sandbox roles, the
         agent's and a separate verifier's, start through :meth:`_provider_ref`, so one answer covers both."""
         provider_config = resolve_provider_config(self._provider_ref(task), get_global_config_dict())
         name = _provider_name(provider_config)
         if name is None or name in _TASK_ENV_ONLY_PROVIDERS:
             return False
-        if name != "ecs_fargate":
-            return True
-        options = provider_config["ecs_fargate"] or {}
-        return bool(options.get("extra_env")) or bool(options.get("task_definition"))
+        block = (provider_config[name] or {}) if name in ("docker", "opensandbox", "ecs_fargate") else {}
+        options = self.config.sandbox_provider_options
+        if name == "docker":
+            create = block.get("create") or {}
+            return bool(create.get("extra_run_args") or options.get("run_args"))
+        if name == "openshell":
+            return bool(options.get("providers"))
+        if name == "opensandbox":
+            setup = block.get("setup") or {}
+            return bool(setup.get("env") or setup.get("commands"))
+        if name == "ecs_fargate":
+            return bool(block.get("extra_env") or block.get("task_definition") or options.get("outside_endpoints"))
+        return True
 
     async def _create_sandbox(self, task: HarborTask, workdir: str | None, *, episode_key: str) -> AsyncSandbox:
         """Start the agent's sandbox, with the in-server image pull retries."""

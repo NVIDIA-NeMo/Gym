@@ -393,10 +393,11 @@ def compose_environment_from_host(task: HarborTask, overlay: HarborComposeOverla
     """Whether a Compose service's ``environment`` may hold a value from outside the task's files: ``main``'s, which
     a shared verifier's ``test.sh`` inherits, or a sidecar's, which ``test.sh`` can reach by service name (a judge
     handed a key). It may when a service in the task's Compose file or a job-level overlay file reads a variable other
-    than Gym's infrastructure set, or an overlay file gives a service an ``env_file``. The task's file is read with
-    its literal ``[environment].env`` values under the infrastructure set, as Compose interpolates it, an overlay file
-    with the infrastructure set alone; a service a file drops (``!reset``) reads nothing. A literal value and the
-    task's own ``env_file`` (read literally) are the task's. A file that does not read counts as host-derived."""
+    than Gym's infrastructure set, in its ``environment`` or any other field (``command``, ``entrypoint``, ...), or an
+    overlay file gives a service an ``env_file``. The task's file is read with its literal ``[environment].env``
+    values under the infrastructure set, as Compose interpolates it, an overlay file with the infrastructure set
+    alone; a service a file drops (``!reset``) reads nothing. A literal value and the task's own ``env_file`` (read
+    literally) are the task's. A file that does not read counts as host-derived."""
     infrastructure = literal_variables(infrastructure_variables(task)) or {}
     task_env = {
         str(key): str(value)
@@ -415,6 +416,11 @@ def compose_environment_from_host(task: HarborTask, overlay: HarborComposeOverla
                 if source != path and service.get("env_file") not in (None, RESET):
                     return True
                 if _environment_reads(str(name), service.get("environment"), known):
+                    return True
+                # Any other field the service interpolates (a judge's ``command: --key ${JUDGE_KEY}``).
+                reads = _ReadNames(known)
+                substitute_compose(service, reads)
+                if reads.names - set(known):
                     return True
         except (ComposeOverlayError, ComposeSubstitutionError):
             return True

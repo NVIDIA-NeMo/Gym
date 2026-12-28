@@ -176,16 +176,26 @@ async def test_a_shared_verifier_records_no_grade_when_compose_hands_main_a_host
     assert len(result.ng_verifier_invocations) == int(recorded or separate)
 
 
+@pytest.mark.parametrize(
+    ("judge", "host_value"),
+    [
+        ("environment:\n      KEY: ${JUDGE_KEY}", True),
+        ("command: [serve, --key, '${JUDGE_KEY}']", True),
+        ("command: [serve, --key, literal]", False),
+    ],
+)
+# The provider that runs Compose groups, with its shipped setup (no environment, no commands), and Docker.
+@pytest.mark.parametrize("provider", [{"opensandbox": {"setup": {"commands": [], "env": {}}}}, {"docker": {}}])
 @pytest.mark.parametrize("separate", [False, True])
 async def test_a_shared_verifier_records_no_grade_when_a_sidecar_it_can_call_holds_a_host_value(
-    tmp_path, monkeypatch, separate
+    tmp_path, monkeypatch, judge, host_value, provider, separate
 ):
     # test.sh can call a judge sidecar by service name; main itself stays literal.
+    monkeypatch.setattr("environment_servers.harbor.sandboxes.get_global_config_dict", lambda: {"sandbox": provider})
     environment_dir = tmp_path / "datasets" / "ds" / "hello" / "environment"
     environment_dir.mkdir(parents=True)
     (environment_dir / "docker-compose.yaml").write_text(
-        "services:\n  main:\n    environment:\n      CHECK: strict\n"
-        "  judge:\n    image: org/judge:1\n    environment:\n      KEY: ${JUDGE_KEY}\n"
+        f"services:\n  main:\n    environment:\n      CHECK: strict\n  judge:\n    image: org/judge:1\n    {judge}\n"
     )
     separate_toml = SEPARATE_IN_TASK_IMAGE_TOML + '\n[verifier.environment]\ndocker_image = "org/verifier:1"\n'
     toml = separate_toml if separate else TASK_TOML
@@ -200,31 +210,54 @@ async def test_a_shared_verifier_records_no_grade_when_a_sidecar_it_can_call_hol
     result = (await run_episode(server, task)).result
     assert result.reward == 1.0
     # A separate verifier stops the group before it runs, so it reaches no sidecar.
-    assert len(result.ng_verifier_invocations) == int(separate)
+    assert len(result.ng_verifier_invocations) == int(separate or not host_value)
+
+
+_JUDGE_ENDPOINT = {"env_var": "JUDGE_URL", "url": "http://127.0.0.1:8080/v1"}
 
 
 @pytest.mark.parametrize(
-    ("name", "provider", "recorded"),
+    ("name", "provider", "options", "recorded"),
     [
-        ("ecs_fargate", {"cluster": "c"}, True),
-        ("ecs_fargate", {"cluster": "c", "extra_env": {"JUDGE_KEY": "marker"}}, False),
+        ("ecs_fargate", {"cluster": "c"}, {}, True),
+        ("ecs_fargate", {"cluster": "c", "extra_env": {"JUDGE_KEY": "marker"}}, {}, False),
         # A base task definition's container environment is inherited and unknown to Gym.
-        ("ecs_fargate", {"cluster": "c", "task_definition": "base:3"}, False),
-        ("docker", {}, True),
+        ("ecs_fargate", {"cluster": "c", "task_definition": "base:3"}, {}, False),
+        # An outside endpoint reaches the sandbox as a URL in a variable.
+        ("ecs_fargate", {"cluster": "c"}, {"outside_endpoints": [_JUDGE_ENDPOINT]}, False),
+        ("ecs_fargate", {"cluster": "c"}, {"outside_endpoints": []}, True),
+        ("docker", {}, {}, True),
+        ("docker", {"create": {"extra_run_args": ["--env", "JUDGE_KEY=marker"]}}, {}, False),
+        ("docker", {}, {"run_args": ["-e", "JUDGE_KEY=marker"]}, False),
+        ("openshell", {}, {}, True),
+        # A credential provider authorizes the sandbox's requests to an outside service.
+        ("openshell", {}, {"providers": ["judge"]}, False),
+        # The shipped OpenSandbox block sets no environment and runs no commands.
+        ("opensandbox", {"setup": {"commands": [], "timeout_s": 600, "env": {}}}, {}, True),
+        ("opensandbox", {}, {}, True),
+        ("opensandbox", {"setup": {"env": {"JUDGE_KEY": "marker"}}}, {}, False),
+        ("opensandbox", {"setup": {"commands": ["echo marker > /etc/judge"]}}, {}, False),
+        ("daytona", {}, {}, True),
         # Apptainer starts the container from the server's own environment.
-        ("apptainer", {}, False),
+        ("apptainer", {}, {}, False),
     ],
 )
 @pytest.mark.parametrize("separate", [False, True])
 async def test_a_provider_that_may_add_environment_records_no_grade(
-    tmp_path, monkeypatch, name, provider, recorded, separate
+    tmp_path, monkeypatch, name, provider, options, recorded, separate
 ):
     monkeypatch.setattr(
         "environment_servers.harbor.sandboxes.get_global_config_dict", lambda: {"sandbox": {name: provider}}
     )
     separate_toml = SEPARATE_IN_TASK_IMAGE_TOML + '\n[verifier.environment]\ndocker_image = "org/verifier:1"\n'
     toml = separate_toml if separate else TASK_TOML
-    server, task, _, _ = make_server(tmp_path, monkeypatch, AgentSandbox() if separate else FakeSandbox(), toml=toml)
+    server, task, _, _ = make_server(
+        tmp_path,
+        monkeypatch,
+        AgentSandbox() if separate else FakeSandbox(),
+        toml=toml,
+        sandbox_provider_options=options,
+    )
 
     async def create_verifier(task, *, episode_key=None):
         server._sandboxes[f"{episode_key}/verifier"] = verifier = FakeSandbox()

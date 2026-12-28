@@ -675,6 +675,10 @@ def memory_overlay(tmp_path: Path, **extra) -> HarborComposeOverlay:
         (None, "judge:\n    image: org/judge:1\n    environment: [JUDGE_KEY]", "", True),
         (None, "judge:\n    image: org/judge:1\n    env_file: keys.env", "", True),
         (None, "judge:\n    image: org/judge:1\n    environment:\n      MODE: fast", "", False),
+        # A judge's other fields count too: a key handed on its command line, literal or Gym's infrastructure set.
+        ("main:\n    image: x\n  judge:\n    command: [serve, --key, '${JUDGE_KEY}']", None, "", True),
+        ("main:\n    image: x\n  judge:\n    command: [serve, --key, literal, '${TEST_DIR}']", None, "", False),
+        (None, "judge:\n    image: org/judge:1\n    entrypoint: [sh, -c, 'serve --key $JUDGE_KEY']", "", True),
         # A service the overlay drops reads nothing.
         (None, "judge: !reset null", "", False),
         # A file that does not read counts as host-derived: an unterminated interpolation, or YAML that does not parse.
