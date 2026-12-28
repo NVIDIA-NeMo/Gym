@@ -77,4 +77,5 @@ A recipe needs no CI of its own. The Cookbook recipes workflow (`.github/workflo
 - The workflow runs on a CPU runner with Docker and no model API key, so the test must pass there.
 - Keep it short: all recipe tests share a 10-minute limit, and all task recipes a 30-minute limit.
 - Before you push, run what the workflow runs: `pytest cookbook/<group>/<name>/test_recipe.py`, or `gym dataset validate cookbook/<group>/<name> --sandbox docker` for a task folder.
+- The cookbook checks do not block a merge, and their names say so: `Detect cookbook changes (non-blocking)`, `Validate recipe solutions (non-blocking)`, and `Cookbook gate (non-blocking)`, which sums up the other two.
 - A failed nightly run on `main` notifies the Gym alerts channel; a pull request shows its own failed check.

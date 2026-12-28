@@ -32,7 +32,7 @@ defaults:
 
 jobs:
   changes:
-    name: Detect cookbook changes
+    name: Detect cookbook changes (non-blocking)
     runs-on: ubuntu-latest
     outputs:
       relevant: ${{ steps.diff.outputs.relevant }}
@@ -76,7 +76,7 @@ jobs:
           fi
 
   validate:
-    name: Validate recipe solutions
+    name: Validate recipe solutions (non-blocking)
     needs: [changes]
     if: needs.changes.outputs.relevant == 'true'
     runs-on: ubuntu-latest
@@ -155,11 +155,32 @@ jobs:
           path: results/harbor/validation/
           if-no-files-found: ignore
 
+  # One check that sums up the cookbook run. It stays out of Nemo_CICD_Test, so a failure never blocks a merge.
+  cookbook-gate:
+    name: Cookbook gate (non-blocking)
+    needs: [changes, validate]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      # validate is skipped when a pull request touches nothing the recipes run on.
+      - name: Check the cookbook jobs
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          VALIDATE: ${{ needs.validate.result }}
+        run: |
+          if [[ "$CHANGES" == "success" && ( "$VALIDATE" == "success" || "$VALIDATE" == "skipped" ) ]]; then
+            echo "Cookbook recipes passed or did not need to run."
+          else
+            echo "::error::Cookbook recipes did not pass (changes: $CHANGES, validate: $VALIDATE). This check does not block a merge."
+            exit 1
+          fi
+
   # A pull request shows its own failed check; only a scheduled or manual run needs the alert.
   notify-failure:
     name: Notify recipe failure
     runs-on: ubuntu-latest
-    needs: [changes, validate]
+    needs: [changes, validate, cookbook-gate]
     environment: main
     permissions: {}
     if: >-
