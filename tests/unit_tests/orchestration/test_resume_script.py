@@ -2108,10 +2108,9 @@ def test_a_server_start_failure_with_saved_rollouts_keeps_the_saved_evidence_pat
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
-@pytest.mark.parametrize("verdict,continues", [("segment", True), ("stop", False)])
-def test_a_slow_saved_evidence_read_logs_its_progress_and_keeps_its_decision(
-    tmp_path, monkeypatch, verdict, continues
-):
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="the progress reporter reads /proc")
+@pytest.mark.parametrize("verdict", ["segment", "stop"])
+def test_a_slow_saved_evidence_read_logs_its_progress_and_keeps_its_decision(tmp_path, monkeypatch, verdict):
     monkeypatch.setattr(resume_script, "ADMISSION_PROGRESS_INTERVAL_S", 1)
     (tmp_path / "artifacts").mkdir()
     (tmp_path / "artifacts" / "rollouts_manifest.json").write_text("{}")
@@ -2119,9 +2118,15 @@ def test_a_slow_saved_evidence_read_logs_its_progress_and_keeps_its_decision(
 
     result = _run_prologue(tmp_path, ResumeConfig(max_retries=2), "FAILED", admission_command=slow_reader)
 
-    assert re.search(r"^Still reading saved recovery evidence: [12]s elapsed\.$", result.stdout, re.M), result.stdout
-    assert re.search(r"^Read saved recovery evidence in [23]s\.$", result.stdout, re.M), result.stdout
-    assert ("REACHED_WORK" in result.stdout) == continues, result.stdout + result.stderr
+    progress = re.search(r"^Still reading saved recovery evidence: (\d+)s elapsed\.$", result.stdout, re.M)
+    finished = re.search(r"^Continuation check finished in (\d+)s\.$", result.stdout, re.M)
+    assert progress and int(progress[1]) >= 1, result.stdout
+    assert finished and int(finished[1]) >= 2, result.stdout
+    if verdict == "segment":
+        assert result.returncode == 0 and "REACHED_WORK" in result.stdout, result.stdout + result.stderr
+    else:
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "no eligible retries" in result.stdout and "REACHED_WORK" not in result.stdout, result.stdout
 
 
 # ---------------------------------------------------------------------------

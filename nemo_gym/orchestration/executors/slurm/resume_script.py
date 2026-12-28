@@ -189,8 +189,6 @@ _incomplete_file="$OUTPUT_DIR/{incomplete_marker_name}"
 # The chain only stops here after a job that did not finish the run: a finished run's job COMPLETEs,
 # and its follow-up never starts. So the stop exits non-zero, and sacct does not read the run as done.
 _gym_stop_incomplete() {{
-    # A stop while the saved-evidence read runs ends its progress reporter, which would otherwise outlive the job.
-    [[ -z "${{_gym_admission_progress:-}}" ]] || kill "$_gym_admission_progress" 2>/dev/null
     if ! grep -q '^{accounting_unknown_prefix}' "$_incomplete_file" 2>/dev/null; then
         echo "$1" > "$_incomplete_file"
     fi
@@ -773,6 +771,7 @@ if [[ -n "$_gym_stop_reason" || ( -n "$_prev_slurm_job_id" && -e "$OUTPUT_DIR/ar
         # the stop text. Either way the whole stderr is copied to the job log through the saved descriptor.
         _gym_admission_err=$(mktemp 2>/dev/null) || _gym_admission_err=/dev/null
         _gym_admission_error() {{
+            kill "$_gym_admission_progress" 2>/dev/null
             cat "$_gym_admission_err" >&9 2>/dev/null
             local _gym_error
             _gym_error=$(grep -m 1 -iE 'error|fatal' "$_gym_admission_err" 2>/dev/null || tail -n 1 "$_gym_admission_err" 2>/dev/null)
@@ -781,28 +780,27 @@ if [[ -n "$_gym_stop_reason" || ( -n "$_prev_slurm_job_id" && -e "$OUTPUT_DIR/ar
             printf '; the chain does not retry it'
         }}
         exec 9>&2 2>"$_gym_admission_err"
-        # Progress lines while the reader runs. The waits use read's timeout, not sleep; _gym_stop_incomplete or the
-        # line after the read ends the loop, and it never changes the reader's decision.
+        # Progress lines while the reader runs, with Bash builtins only. The waits use read's timeout, not sleep;
+        # _gym_admission_error or the line after the read ends the loop, and it never changes the reader's decision.
         _gym_admission_start=$SECONDS
         (
             _gym_next={admission_progress_interval_s}
             while :; do
-                read -rt 1 <> <(:) || true
+                read -rt 1 || true
                 # The script has ended when its process is gone or is a zombie not yet reaped (kill -0 still succeeds).
-                _gym_state=$(sed 's/.*) //' /proc/$$/stat 2>/dev/null) || break
-                [[ "${{_gym_state%% *}}" != Z ]] || break
+                read -r _gym_state < "/proc/$$/stat" || break
+                [[ "${{_gym_state##*) }}" != 'Z '* ]] || break
                 if (( SECONDS - _gym_admission_start >= _gym_next )); then
                     echo "Still reading saved recovery evidence: $((SECONDS - _gym_admission_start))s elapsed."
                     _gym_next=$((_gym_next + {admission_progress_interval_s}))
                 fi
-            done
-        ) &
+            done <> <(:)
+        ) 2>/dev/null &
         _gym_admission_progress=$!
         _gym_admission_output=$({admission_command}) || _gym_stop_incomplete "Installed recovery runtime failed$(_gym_admission_error)"
         kill "$_gym_admission_progress" 2>/dev/null
         wait "$_gym_admission_progress" 2>/dev/null || true
-        _gym_admission_progress=
-        echo "Read saved recovery evidence in $((SECONDS - _gym_admission_start))s."
+        echo "Continuation check finished in $((SECONDS - _gym_admission_start))s."
         exec 2>&9 9>&-
         cat "$_gym_admission_err" >&2 2>/dev/null
         [[ "$_gym_admission_err" == /dev/null ]] || rm -f -- "$_gym_admission_err"
