@@ -29,7 +29,7 @@ This v2 benchmark leaves [`synthetic_hospital_summarization`](../synthetic_hospi
   - `OPPOSITE_POLARITY`: concept mentioned with contradicted/negated polarity.
   - `NOT_DOCUMENTED`: mentioned only to state it is absent/not documented in the record.
   - `MISSING`: not conveyed in the summary.
-- **Reward and metrics:** `reward = semantic_recall = supported_rate` (fraction of `must_include_findings` labeled `SUPPORTED`, bounded to `[0, 1]`). Primary metric is `mean/semantic_recall`. Rows and aggregates also report `supported_rate`, `opposite_polarity_rate`, `not_documented_rate`, `missing_rate`, `omission_rate`, `rouge_l`, `hallucination_rate`, `empty_answer_rate`, and `judge_failed_rate`.
+- **Reward and metrics:** `reward = semantic_recall = supported_rate` (fraction of `must_include_findings` labeled `SUPPORTED`, bounded to `[0, 1]`). Primary metric is `mean/semantic_recall`. Rows and aggregates also report `supported_rate`, `opposite_polarity_rate`, `not_documented_rate`, `missing_rate`, `omission_rate`, `rouge_l`, `hallucination_rate`, and `empty_answer_rate`. Masked judge failures are excluded from quality means and tracked in Gym's coverage metrics (`coverage/masked_rollouts`) and rollout failure records (`rollouts_failures.jsonl` / `FailureReportRow`).
 - An empty summary scores `0.0` (`missing_rate = 1.0`) without calling the judge, with `failure_kind` `synthetic_hospital_summarization_v2:empty_response`.
 - A judge that fails (HTTP/transport/timeout) or returns unparseable labels after `judge_max_attempts` masks the row as `judge_failed` (excluded from means; recoverable via `gym eval reverify --judge-failed-only`).
 
@@ -76,7 +76,7 @@ gym eval run --benchmark synthetic_hospital_summarization_v2 --config model.yaml
   ++model_call_capture_dir="$PWD/results/synthetic_hospital_summarization_v2/model-calls"
 ```
 
-Read `key_metrics` in `rollouts_aggregate_metrics.json`, together with `mean/summary_words`, `mean/summary_sentences`, `mean/cap_exceeded`, `mean/semantic_recall_per_100_words`, `empty_answer_rate`, and `judge_failed_rate`.
+Read `key_metrics` in `rollouts_aggregate_metrics.json`, together with `mean/summary_words`, `mean/summary_sentences`, `mean/cap_exceeded`, `mean/semantic_recall_per_100_words`, and `empty_answer_rate`; check Gym's coverage metrics (`coverage/masked_rollouts`) and rollout failure records (`rollouts_failures.jsonl`) for judge failures.
 
 ## Onboarding evidence
 

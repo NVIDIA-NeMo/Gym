@@ -262,7 +262,7 @@ class SyntheticHospitalSummarizationV2ResourcesServer(SimpleResourcesServer):
         raise AssertionError("judge_max_attempts must be positive")
 
     def compute_metrics(self, tasks: list[list[dict[str, Any]]]) -> dict[str, Any]:
-        """Report empty_answer_rate and judge_failed_rate; Gym's aggregate averages each row field."""
+        """Report empty_answer_rate over unmasked rows; Gym averages row fields and tracks masked coverage."""
         return aggregate_metrics(tasks)
 
     def compute_repeat_metrics(self, tasks: list[list[dict[str, Any]]]) -> dict[str, Any]:

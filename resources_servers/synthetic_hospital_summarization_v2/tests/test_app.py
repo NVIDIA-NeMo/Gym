@@ -146,6 +146,10 @@ async def test_plain_text_fallback_and_reasoning_stripping():
         "<think>only reasoning</think>",
         "<think>truncated reasoning",
         '{"summary": "   "}',
+        '{"summary": [], "notes": "polyuria and albuminuria"}',
+        '{"summary": [" ", "\\n"], "notes": "polyuria and albuminuria"}',
+        '{"summary": null, "notes": "polyuria and albuminuria"}',
+        '{"summary": {}, "notes": "polyuria and albuminuria"}',
     ],
 )
 async def test_empty_summary_scores_zero_without_calling_judge(text):
@@ -262,15 +266,60 @@ async def test_route_records_bound_llm_judge_grading():
     assert [item["response_id"] for item in operation["dependencies"]] == ["judge-route-1"]
 
 
-async def test_route_empty_answer_has_bound_record_without_judge_call():
+@pytest.mark.parametrize(
+    "text",
+    [
+        " ",
+        '{"summary": [], "notes": "polyuria and albuminuria"}',
+        '{"summary": [" ", "\\n"], "notes": "polyuria and albuminuria"}',
+        '{"summary": null, "notes": "polyuria and albuminuria"}',
+        '{"summary": {}, "notes": "polyuria and albuminuria"}',
+    ],
+)
+async def test_route_empty_answer_has_bound_record_without_judge_call(text):
     server = make_server()
     server.server_client.post = AsyncMock()
-    row = await _verify_route(server, request(" "))
+    row = await _verify_route(server, request(text))
     assert server.server_client.post.await_count == 0
     assert row["reward"] == 0.0 and row["failure_kind"] == EMPTY_ANSWER and row["mask_sample"] is False
     [invocation] = row["ng_verifier_invocations"]
     assert not invocation.get("grading_operations")
     assert invocation["grading_record"]["result_binding_sha256"] == grading_result_binding(row)
+
+
+@pytest.mark.parametrize(
+    "summary_text,marker_11,marker_12",
+    [
+        (
+            " ".join(f"\u201cSentence {i} notes finding {i}.\u201d" for i in range(1, 13)),
+            "Sentence 11",
+            "Sentence 12",
+        ),
+        (
+            " ".join(f'("Sentence {i} notes finding {i}.")' for i in range(1, 13)),
+            "Sentence 11",
+            "Sentence 12",
+        ),
+        (
+            "".join(f"第{i}句记录{i}{['。', '！', '？'][i % 3]}" for i in range(1, 13)),
+            "第11句",
+            "第12句",
+        ),
+    ],
+)
+async def test_route_sentence_cap_handles_unicode_and_nested_closing_punctuation(summary_text, marker_11, marker_12):
+    server = make_server()
+    payload = completion(labels_json([SUPPORTED] * 4), "judge-cap-unicode").model_dump(mode="json")
+    server.server_client.post = AsyncMock(return_value=_judge_http_reply(payload))
+    row = await _verify_route(server, request(json.dumps({"summary": summary_text})))
+    assert server.server_client.post.await_count == 1
+    prompt = server.server_client.post.call_args.kwargs["json"].messages[0]["content"]
+    assert row["summary_sentences"] == 12
+    assert row["capped_sentences"] == 10
+    assert row["sentence_cap_exceeded"] is True
+    assert row["cap_exceeded"] is True
+    assert marker_11 not in prompt
+    assert marker_12 not in prompt
 
 
 @pytest.mark.parametrize("failure", ["malformed_replies", "local_timeout", "http_401"])
@@ -298,6 +347,35 @@ async def test_route_judge_failures_carry_canonical_failure_id(failure):
     assert selected.boundary == FailureBoundary.RESOURCES_SERVER
 
 
+async def test_route_aggregate_metrics_excludes_masked_judge_failure_from_means():
+    server = make_server()
+    ok_payload = completion(labels_json([SUPPORTED] * 4), "judge-ok").model_dump(mode="json")
+    server.server_client.post = AsyncMock(side_effect=[_judge_http_reply(ok_payload), _judge_http_reply(status=401)])
+    valid_row = await _verify_route(server, request(json.dumps({"summary": FULL_SUMMARY})))
+    empty_row = await _verify_route(server, request('{"summary": [], "notes": "polyuria and albuminuria"}'))
+    failed_row = await _verify_route(server, request(json.dumps({"summary": FULL_SUMMARY})))
+    for task_index, row in enumerate((valid_row, empty_row, failed_row)):
+        row["_ng_task_index"] = task_index
+        row["_ng_rollout_index"] = 0
+
+    transport = ASGITransport(app=server.setup_webserver())
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/aggregate_metrics", json={"verify_responses": [valid_row, empty_row, failed_row]}
+        )
+    assert response.status_code == 200
+    agg = response.json()
+    agent_metrics = agg["agent_metrics"]
+    assert agent_metrics["coverage/masked_rollouts"] == 1
+    assert agent_metrics["coverage/measured_rollouts"] == 2
+    assert agent_metrics["coverage/measured_tasks"] == 2
+    assert agent_metrics["coverage/fully_masked_tasks"] == 1
+    assert agent_metrics["empty_answer_rate"] == pytest.approx(0.5)
+    assert "judge_failed_rate" not in agent_metrics
+    assert agent_metrics["mean/semantic_recall"] == pytest.approx(0.5)
+    assert agg["key_metrics"]["coverage/masked_rollouts"] == 1
+
+
 def test_server_metrics_and_invalid_config():
     server = make_server()
     tasks = [
@@ -305,10 +383,9 @@ def test_server_metrics_and_invalid_config():
         [{"failure_kind": EMPTY_ANSWER, "mask_sample": False}],
         [{"failure_kind": "judge_failed", "mask_sample": True}],
     ]
-    assert server.compute_metrics(tasks) == pytest.approx({"judge_failed_rate": 1 / 3, "empty_answer_rate": 0.5})
-    assert server.compute_repeat_metrics(tasks) == pytest.approx(
-        {"judge_failed_rate": 1 / 3, "empty_answer_rate": 0.5}
-    )
+    assert server.compute_metrics(tasks) == pytest.approx({"empty_answer_rate": 0.5})
+    assert server.compute_repeat_metrics(tasks) == pytest.approx({"empty_answer_rate": 0.5})
+    assert "judge_failed_rate" not in server.compute_metrics(tasks)
     assert server.get_key_metrics({"mean/semantic_recall": 0.75, "mean/cap_exceeded": 0.1}) == {
         "mean/semantic_recall": 0.75,
         "mean/cap_exceeded": 0.1,

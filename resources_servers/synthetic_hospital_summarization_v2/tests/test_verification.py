@@ -80,6 +80,14 @@ def test_answer_extraction_strips_reasoning_and_reads_parts():
         ('```json\n{"summary": "Fenced JSON summary."}\n```', "Fenced JSON summary."),
         ('Here is the JSON:\n{"summary": "Embedded JSON summary."}\nDone.', "Embedded JSON summary."),
         ('{"summary": ["Sentence one.", "Sentence two."]}', "Sentence one. Sentence two."),
+        ('{"summary": [], "notes": "polyuria and albuminuria"}', ""),
+        ('{"summary": [" ", "\\n"], "notes": "polyuria and albuminuria"}', ""),
+        ('{"summary": [null, "  "], "notes": "polyuria and albuminuria"}', ""),
+        ('{"summary": null, "notes": "polyuria and albuminuria"}', ""),
+        ('{"summary": {}, "notes": "polyuria and albuminuria"}', ""),
+        ('{"summary": false, "notes": "polyuria and albuminuria"}', ""),
+        ('{"summary": 0, "notes": "polyuria and albuminuria"}', ""),
+        ('{"summary": {"hpi": "Polyuria."}}', '{"hpi": "Polyuria."}'),
         ('{"summary": 42}', "42"),
         ("Plain text clinical summary without JSON.", "Plain text clinical summary without JSON."),
         ('{"other": "no summary key"}', '{"other": "no summary key"}'),
@@ -110,6 +118,41 @@ def test_split_sentences_protects_clinical_decimals_and_abbreviations():
     assert "1.2 mg/dL" in sentences[1] and "e.g." in sentences[1] and "vs." in sentences[1]
     assert "b.i.d." in sentences[2] and "q.d." in sentences[2] and "a.m." in sentences[2]
     assert sentences[3] == "Follow-up showed improvement?"
+
+
+@pytest.mark.parametrize(
+    "text,marker_10,marker_11",
+    [
+        (
+            " ".join(f"\u201cSentence {i} notes finding {i}.\u201d" for i in range(1, 13)),
+            "Sentence 10",
+            "Sentence 11",
+        ),
+        (
+            " ".join(f'("Sentence {i} notes finding {i}.")' for i in range(1, 13)),
+            "Sentence 10",
+            "Sentence 11",
+        ),
+        (
+            "".join(f"第{i}句记录{i}{['。', '！', '？'][i % 3]}" for i in range(1, 13)),
+            "第10句",
+            "第11句",
+        ),
+        (
+            " ".join(f"「第{i}句记录{i}。」" for i in range(1, 13)),
+            "第10句",
+            "第11句",
+        ),
+    ],
+)
+def test_cap_summary_handles_unicode_and_nested_closing_punctuation(text, marker_10, marker_11):
+    capped = cap_summary(text, max_sentences=10, max_words=250)
+    assert capped["summary_sentences"] == 12
+    assert capped["capped_sentences"] == 10
+    assert capped["sentence_cap_exceeded"] is True
+    assert capped["cap_exceeded"] is True
+    assert marker_10 in capped["capped_summary"]
+    assert marker_11 not in capped["capped_summary"]
 
 
 def test_cap_summary_enforces_sentence_and_word_caps_independently_and_together():
@@ -261,9 +304,10 @@ def test_aggregate_metrics_and_key_metrics():
     empty = {"failure_kind": EMPTY_ANSWER, "mask_sample": False}
     failed = {"failure_kind": "judge_failed", "mask_sample": True}
     metrics = aggregate_metrics([[ok, empty], [ok, failed]])
-    assert metrics == pytest.approx({"judge_failed_rate": 0.25, "empty_answer_rate": 1 / 3})
+    assert metrics == pytest.approx({"empty_answer_rate": 1 / 3})
+    assert "judge_failed_rate" not in metrics
     assert aggregate_metrics([]) == {}
-    assert aggregate_metrics([[failed]]) == {"judge_failed_rate": 1.0}
+    assert aggregate_metrics([[failed]]) == {}
     agent_metrics = {key: 0.5 for key in KEY_METRICS} | {"mean/reward": 0.5}
     assert key_metrics(agent_metrics) == {key: 0.5 for key in KEY_METRICS}
     assert key_metrics({"mean/reward": 0.5}) == {}

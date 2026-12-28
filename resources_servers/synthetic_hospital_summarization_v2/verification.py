@@ -66,7 +66,9 @@ _INTERNAL_DOT_ABBREV_RE = re.compile(
     r"\b(?:e\.g|i\.e|q\.d|b\.i\.d|t\.i\.d|q\.i\.d|p\.r\.n|h\.s|p\.o|i\.v|s\.q|a\.m|p\.m)(?=\.)",
     flags=re.IGNORECASE,
 )
-_SENTENCE_SPLIT_RE = re.compile(r"(?:(?<=[.!?])|(?<=[.!?][\"'\)\]]))\s+")
+_CLOSING_PUNCT = r"[\"'”’»›)\]}）］｝」』】》〉]*"
+_SENTENCE_BOUNDARY_RE = re.compile(rf"(?:([.!?]+{_CLOSING_PUNCT})\s+|([。！？]+{_CLOSING_PUNCT})\s*)")
+_MISSING_SUMMARY = object()
 
 
 def content_part_text(part: Any) -> str:
@@ -115,15 +117,15 @@ def _encodable(text: str) -> str:
 
 
 def _summary_field(candidate: str) -> Any:
-    """The ``summary`` value of a JSON object, or None when the text is another JSON value or lacks it."""
+    """The ``summary`` value of a JSON object, or ``_MISSING_SUMMARY`` when the text is another JSON value or lacks it."""
     data = json.loads(candidate, strict=False)
-    return data.get("summary") if isinstance(data, dict) else None
+    return data.get("summary", _MISSING_SUMMARY) if isinstance(data, dict) else _MISSING_SUMMARY
 
 
 def parse_summary(answer: str) -> str:
     """Extract ``summary`` from JSON (whole answer or first-to-last brace), falling back to plain text."""
     text = strip_markdown(answer)
-    summary = None
+    summary: Any = _MISSING_SUMMARY
     try:
         summary = _summary_field(text)
     except RecursionError:
@@ -135,15 +137,29 @@ def parse_summary(answer: str) -> str:
                 summary = _summary_field(match.group())
             except (ValueError, RecursionError):
                 pass
+    if summary is _MISSING_SUMMARY:
+        return _encodable(answer.strip())
+    if summary is None:
+        return ""
     if isinstance(summary, str):
         return _encodable(summary.strip())
-    if isinstance(summary, list) and summary:
-        joined = " ".join(str(item).strip() for item in summary if str(item).strip())
-        if joined:
-            return _encodable(joined)
-    if summary and not isinstance(summary, str):
-        return _encodable(json.dumps(summary))
-    return _encodable(answer.strip())
+    if isinstance(summary, list):
+        return _encodable(" ".join(str(item).strip() for item in summary if item is not None and str(item).strip()))
+    if isinstance(summary, dict):
+        return "" if not summary else _encodable(json.dumps(summary))
+    return "" if not summary else _encodable(json.dumps(summary))
+
+
+def _split_protected_sentences(protected: str) -> list[str]:
+    pieces: list[str] = []
+    start = 0
+    for match in _SENTENCE_BOUNDARY_RE.finditer(protected):
+        end = match.end(1) if match.group(1) is not None else match.end(2)
+        pieces.append(protected[start:end])
+        start = match.end()
+    if start < len(protected):
+        pieces.append(protected[start:])
+    return pieces
 
 
 def split_sentences(text: str) -> list[str]:
@@ -160,7 +176,7 @@ def split_sentences(text: str) -> list[str]:
         protected = _NON_TERMINAL_ABBREV_RE.sub(lambda m: m.group(0).replace(".", _SENTENCE_DOT_SENTINEL), protected)
         protected = _MAYBE_TERMINAL_ABBREV_RE.sub(lambda m: m.group(0).replace(".", _SENTENCE_DOT_SENTINEL), protected)
         protected = _INTERNAL_DOT_ABBREV_RE.sub(lambda m: m.group(0).replace(".", _SENTENCE_DOT_SENTINEL), protected)
-        for piece in _SENTENCE_SPLIT_RE.split(protected):
+        for piece in _split_protected_sentences(protected):
             restored = piece.replace(_SENTENCE_DOT_SENTINEL, ".").strip()
             if restored:
                 sentences.append(restored)
@@ -383,17 +399,11 @@ def unscored(findings: list[str]) -> dict[str, Any]:
 
 
 def aggregate_metrics(tasks: list[list[dict[str, Any]]]) -> dict[str, Any]:
-    """Report empty_answer_rate (over unmasked rows) and judge_failed_rate (over all rows)."""
-    all_rows = [row for task in tasks for row in task]
-    if not all_rows:
+    """Report empty_answer_rate over unmasked rows; masked failures live in Gym coverage and failure records."""
+    rows = [row for task in tasks for row in task if not row.get("mask_sample")]
+    if not rows:
         return {}
-    metrics: dict[str, Any] = {
-        "judge_failed_rate": sum(row.get("failure_kind") == "judge_failed" for row in all_rows) / len(all_rows),
-    }
-    unmasked = [row for row in all_rows if not row.get("mask_sample")]
-    if unmasked:
-        metrics["empty_answer_rate"] = sum(row.get("failure_kind") == EMPTY_ANSWER for row in unmasked) / len(unmasked)
-    return metrics
+    return {"empty_answer_rate": sum(row.get("failure_kind") == EMPTY_ANSWER for row in rows) / len(rows)}
 
 
 def key_metrics(agent_metrics: dict[str, Any]) -> dict[str, Any]:
