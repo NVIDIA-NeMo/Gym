@@ -16,6 +16,7 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CICD_MAIN_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "cicd-main.yml"
 CLASSIFY_CHANGES_ACTION = REPO_ROOT / ".github" / "actions" / "classify-changes" / "action.yml"
+COOKBOOK_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "cookbook.yml"
 FULL_TEST_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "full-test-suite.yml"
 GPU_E2E_CONFIG = REPO_ROOT / "tests" / "e2e" / "gpu_e2e.yaml"
 GPU_E2E_DATASET = REPO_ROOT / "tests" / "e2e" / "gpu_smoke.jsonl"
@@ -845,7 +846,7 @@ def test_notification_workflows_use_pinned_shared_summary_without_checkout() -> 
         "NVIDIA-NeMo/FW-CI-templates/.github/actions/notify-ci-failure@60ab30e64eef6e68648a3c6c31c7521ac686420b"
     )
     ref_scripts = []
-    for workflow_file in (CICD_MAIN_WORKFLOW, FULL_TEST_WORKFLOW):
+    for workflow_file in (CICD_MAIN_WORKFLOW, FULL_TEST_WORKFLOW, COOKBOOK_WORKFLOW):
         jobs = yaml.safe_load(workflow_file.read_text())["jobs"]
         notify = jobs["notify-failure"]
         steps = notify["steps"]
@@ -873,7 +874,7 @@ def test_notification_workflows_use_pinned_shared_summary_without_checkout() -> 
         assert "always() && !cancelled()" in notify["if"]
         assert "needs." not in notify["if"]
         assert "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'" in notify["if"]
-    assert ref_scripts[0] == ref_scripts[1]
+    assert len(set(ref_scripts)) == 1
 
 
 def test_full_test_suite_runs_on_schedule_and_dispatch_not_push() -> None:
@@ -905,7 +906,7 @@ def test_full_test_suite_pushes_images_only_from_main() -> None:
 
 def test_notify_failure_respects_send_notification_input() -> None:
     guard = "(github.event_name != 'workflow_dispatch' || inputs.send_notification)"
-    for workflow_file in (CICD_MAIN_WORKFLOW, FULL_TEST_WORKFLOW):
+    for workflow_file in (CICD_MAIN_WORKFLOW, FULL_TEST_WORKFLOW, COOKBOOK_WORKFLOW):
         jobs = yaml.safe_load(workflow_file.read_text())["jobs"]
         assert guard in jobs["notify-failure"]["if"], workflow_file
 

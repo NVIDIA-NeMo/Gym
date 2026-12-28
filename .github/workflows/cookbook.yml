@@ -16,6 +16,12 @@ on:
   schedule:
     - cron: "0 6 * * *"
   workflow_dispatch:
+    inputs:
+      send_notification:
+        description: Send a Slack notification to the Gym alerts channel on failure
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -103,8 +109,10 @@ jobs:
           pytest tests/unit_tests/test_cookbook.py
 
       # Each solution must score 1. Input comes from /dev/null and output is not piped, so a server process
-      # that outlives the command cannot hold the step open.
+      # that outlives the command cannot hold the step open. The step timeouts fail the job when a recipe hangs;
+      # the job timeout alone would cancel it, and a cancelled job sends no notification.
       - name: Play reference solutions
+        timeout-minutes: 30
         run: |
           source .venv/bin/activate
           failed=()
@@ -121,14 +129,22 @@ jobs:
 
       # A recipe that is not a task folder or dataset ships a test_recipe.py, which the recipe contract requires.
       - name: Run recipe tests
+        timeout-minutes: 10
         run: |
           source .venv/bin/activate
           shopt -s nullglob
           tests=(cookbook/*/*/test_recipe.py)
-          if (( ${#tests[@]} )); then
-            pytest "${tests[@]}"
-          else
+          if (( ! ${#tests[@]} )); then
             echo "No recipe has a test_recipe.py."
+          fi
+          # One pytest run per file: the files share a name, which a single run refuses to import twice.
+          failed=()
+          for test in "${tests[@]}"; do
+            pytest "$test" || failed+=("$test")
+          done
+          if (( ${#failed[@]} )); then
+            printf '::error::Recipe tests failed: %s\n' "${failed[*]}"
+            exit 1
           fi
 
       - name: Upload validation results
@@ -138,3 +154,36 @@ jobs:
           name: cookbook-validation-${{ github.run_id }}-${{ github.run_attempt }}
           path: results/harbor/validation/
           if-no-files-found: ignore
+
+  # A pull request shows its own failed check; only a scheduled or manual run needs the alert.
+  notify-failure:
+    name: Notify recipe failure
+    runs-on: ubuntu-latest
+    needs: [changes, validate]
+    environment: main
+    permissions: {}
+    if: >-
+      ${{
+        always() && !cancelled() && failure() &&
+        (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+        (github.event_name != 'workflow_dispatch' || inputs.send_notification)
+      }}
+    steps:
+      # Dispatches on feature branches must not alert the shared channel.
+      - name: Check ref is main or a release branch
+        id: ref_check
+        shell: bash
+        env:
+          REF: ${{ github.ref_name }}
+        run: |
+          if [[ "$REF" == "main" || "$REF" =~ ^r[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "allowed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Notify Gym alerts channel
+        if: steps.ref_check.outputs.allowed == 'true'
+        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/notify-ci-failure@60ab30e64eef6e68648a3c6c31c7521ac686420b
+        with:
+          needs-json: ${{ toJSON(needs) }}
+          webhook: ${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}
