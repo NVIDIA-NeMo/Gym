@@ -78,6 +78,20 @@ from nemo_gym.utils.path_utils import (
 )
 
 
+def _lost_sandbox_ungraded(row: Mapping[str, Any]) -> bool:
+    """Whether the sandbox was lost while the agent was still working and nothing graded what the agent left.
+
+    The response saved with that failure is then only the transcript up to the loss: the files it produced were in the
+    sandbox. The agent server sets ``sandbox_lost_mid_run`` only when the agent recorded no exit status, so an agent
+    that had already submitted keeps its answer, even when its grading failed too.
+    """
+    return (
+        row.get("sandbox_lost_mid_run") is True
+        and row.get("evaluation_completed") is False
+        and failure_stage(row) == "agent"
+    )
+
+
 def has_saved_generation(row: Mapping[str, Any]) -> bool:
     """Recognize retained response data, including a completed response with empty output.
 
@@ -85,6 +99,7 @@ def has_saved_generation(row: Mapping[str, Any]) -> bool:
     one output item or a status: a producer finished it, even with no assistant text. A response object with no
     output and no status is a placeholder, for example from an agent that never ran. So is a response an agent
     marked with ``NG_NO_GENERATION_METADATA``: its empty assistant message was built without any generation.
+    So is the failed attempt's response when ``_lost_sandbox_ungraded``.
     """
     record = row.get("_ng_failure_record")
     failure = record.get("failure") if isinstance(record, Mapping) else None
@@ -98,6 +113,8 @@ def has_saved_generation(row: Mapping[str, Any]) -> bool:
         if stage == "agent" and answer.get("status") == "failed":
             continue
         if is_no_generation_placeholder(answer):
+            continue
+        if key == "_ng_failure_response" and _lost_sandbox_ungraded(row):
             continue
         output = answer.get("output")
         if not isinstance(output, list):
