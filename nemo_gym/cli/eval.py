@@ -58,6 +58,7 @@ from nemo_gym.config.config_types import (
 from nemo_gym.config.global_config import (
     COMPONENT_NAME_KEY_NAME,
     JSON_OUTPUT_KEY_NAME,
+    POLICY_MODEL_KEY_NAME,
     QUERY_KEY_NAME,
     ROLLOUT_INDEX_KEY_NAME,
     TASK_INDEX_KEY_NAME,
@@ -66,6 +67,7 @@ from nemo_gym.config.global_config import (
     get_global_config_dict,
     rollout_run_labels,
 )
+from nemo_gym.config.secret_utils import url_without_credentials
 from nemo_gym.core.failure_kinds import MODEL_REQUEST_REJECTED
 from nemo_gym.data.tasks.harbor.build_plan import (
     BuildError,
@@ -376,6 +378,22 @@ def _validate_prepared_split_file_exists(input_jsonl_fpath: Path, split: str, ou
     )
 
 
+# The setting each kind of model server reads the name it sends upstream from.
+_MODEL_NAME_KEYS = ("model", "openai_model", "switchyard_model")
+
+
+def _policy_model_name(global_config_dict: DictConfig) -> str | None:
+    """The model name the policy model server sends upstream, or None when the config does not name one.
+
+    Read from the server's own config rather than from `policy_model_name`, which a config can bypass by naming
+    the model literally.
+    """
+    servers = OmegaConf.select(global_config_dict, f"{POLICY_MODEL_KEY_NAME}.responses_api_models") or {}
+    names = (server.get(key) for server in servers.values() for key in _MODEL_NAME_KEYS)
+    name = next(filter(None, names), None)
+    return None if name is None else url_without_credentials(str(name))
+
+
 @exit_cleanly_on_config_error
 def e2e_rollout_collection():  # pragma: no cover
     from nemo_gym.artifacts.resolved_config import record_deployed_harness_versions, write_resolved_config
@@ -458,6 +476,9 @@ def e2e_rollout_collection():  # pragma: no cover
 {f"Rollout collection driver: {driver_path}" if driver_path else ""}
 """
     )
+    policy_model_name = _policy_model_name(global_config_dict)
+    if policy_model_name is not None:
+        print(f"Policy model: {policy_model_name}")
     if driver_path:
         _remove_health_reports(output_fpath)
     _interrupt_on_sigterm()
