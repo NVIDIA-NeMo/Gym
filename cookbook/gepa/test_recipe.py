@@ -5,6 +5,7 @@
 
 import asyncio
 import json
+import socket
 from collections.abc import Iterator
 from contextlib import nullcontext
 from copy import deepcopy
@@ -21,8 +22,7 @@ from fastapi.testclient import TestClient
 from omegaconf import OmegaConf
 
 from nemo_gym.client import ServerClient, get_global_aiohttp_client, is_global_aiohttp_client_setup
-from nemo_gym.config import BaseServerConfig
-from nemo_gym.config.global_config import GlobalConfigDictParser
+from nemo_gym.config import BaseServerConfig, GlobalConfigDictParser
 from nemo_gym.data import apply_prompt_to_row, load_prompt_config
 from nemo_gym.environment import RolloutOutcome, TaskFailure, TaskRunner, plan_benchmark
 from nemo_gym.rollouts import RolloutCollectionHelper
@@ -176,10 +176,18 @@ def reflection_server() -> Iterator[SimpleNamespace]:
                     "responses_api_models": {"openai_model": {"host": "127.0.0.1", "port": self.server.server_port}}
                 }
             }
-            self.reply(200, yaml.safe_dump(config))
+            self.reply(200, yaml.safe_dump(getattr(state, "config", config)))
 
         def do_POST(self) -> None:
             state.paths.append(self.path)
+            if self.path == "/run":
+                state.episodes.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                body = state.episodes[-1]
+                self.reply(
+                    200,
+                    {"episode_id": body["episode_id"], "task_id": body["task"]["task_id"], "result": {"reward": 0.5}},
+                )
+                return
             assert self.path == "/v1/responses"
             state.inputs.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
             self.reply(state.status, state.body)
@@ -380,15 +388,6 @@ def test_real_gepa_selects_and_exports_the_prompt(
     "outcome,diagnostic",
     [
         (RolloutOutcome(reward=None), "reward=None"),
-        (
-            RolloutOutcome(
-                reward=0.0,
-                failure=TaskFailure(
-                    kind="model_context_limit", source="environment", delivery="delivered", reason="model failed"
-                ),
-            ),
-            "model failed",
-        ),
         (RolloutOutcome(reward=float("nan")), "reward=nan"),
         (RolloutOutcome(reward=float("inf")), "reward=inf"),
         (RolloutOutcome(reward=float("-inf")), "reward=-inf"),
@@ -554,3 +553,300 @@ def test_candidate_placement_preserves_identity_and_inputs(optimizer_module: Mod
     assert original[0]["content"] == "baseline"
     assert messages == [{"role": "system", "content": candidate}, original[1]]
     assert "reference-only" not in str(messages)
+
+
+@pytest.fixture
+def failure_case(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    optimizer_module: ModuleType,
+    reflection_server: SimpleNamespace,
+    small_plan: None,
+) -> SimpleNamespace:
+    """Exercise evaluator decisions with typed outcomes and real pooled HTTP connections."""
+    state = SimpleNamespace(outcomes=[], calls=[], sessions=[], feedback=None, backoffs=[])
+    original_sleep = asyncio.sleep
+
+    async def backoff(delay: float) -> None:
+        assert all(session.closed for session in state.sessions)
+        state.backoffs.append(delay)
+        await original_sleep(0)
+
+    def runner(rows: list[dict[str, object]], *, registry_server: BaseServerConfig) -> SimpleNamespace:
+        async def run_task(task_id: str) -> RolloutOutcome:
+            state.calls.append((deepcopy(rows), task_id))
+            session = get_global_aiohttp_client()
+            state.sessions.append(session)
+            async with session.get(f"http://{registry_server.host}:{registry_server.port}/") as reply:
+                await reply.read()
+            result = state.outcomes.pop(0)
+            if isinstance(result, BaseException):
+                raise result
+            return result
+
+        return SimpleNamespace(run_task=run_task)
+
+    def search(*, evaluator, dataset, config, **kwargs) -> SimpleNamespace:
+        state.score, state.feedback = evaluator("fixed candidate", dataset[0])
+        assert all(session.closed for session in state.sessions)
+        # Real reflector transition after all policy attempts have closed on their owner loop.
+        assert config.reflection.reflection_lm("reflect on this result") == "proposed prompt"
+        return SimpleNamespace(best_candidate="fixed candidate", to_dict=lambda: {})
+
+    def run(*outcomes: RolloutOutcome | BaseException) -> None:
+        state.outcomes = list(outcomes)
+        try:
+            optimizer_module.optimize(output_dir=tmp_path / "search", registry_server=reflection_server.registry)
+        finally:
+            assert all(session.closed for session in state.sessions)
+            assert not is_global_aiohttp_client_setup()
+            assert not any(thread.name == "nemo-gym-model-server-client" for thread in enumerate_threads())
+
+    monkeypatch.setattr(optimizer_module, "TaskRunner", runner)
+    monkeypatch.setattr(optimizer_module, "optimize_anything", search)
+    monkeypatch.setattr(optimizer_module.asyncio, "sleep", backoff)
+    state.run = run
+    return state
+
+
+def never_sent(**overrides: object) -> TaskFailure:
+    return TaskFailure(
+        **{
+            "kind": "agent_request_failed",
+            "source": "collector",
+            "delivery": "not_sent",
+            "reason": "Connection refused on every dispatch attempt",
+            "exception_type": "ClientConnectorError",
+            **overrides,
+        }
+    )
+
+
+def policy_failure(kind: str, **overrides: object) -> TaskFailure:
+    return TaskFailure(
+        **{
+            "kind": kind,
+            "source": "environment",
+            "delivery": "delivered",
+            "stage": "agent",
+            "reason": "specific policy outcome",
+            **overrides,
+        }
+    )
+
+
+def test_never_sent_failure_retries_exact_candidate_task_then_reflects(failure_case: SimpleNamespace) -> None:
+    failure_case.run(RolloutOutcome(reward=None, failure=never_sent()), RolloutOutcome(reward=0.25))
+    assert failure_case.score == 0.25
+    assert failure_case.calls[0] == failure_case.calls[1]
+    assert failure_case.backoffs == [1.0]
+    assert failure_case.sessions[0] is not failure_case.sessions[1]
+    (previous,) = failure_case.feedback["retried_failures"]
+    assert previous["kind"] == "agent_request_failed" and previous["delivery"] == "not_sent"
+    assert "refused" in previous["reason"]
+
+
+def test_never_sent_retry_budget_exhausts_with_both_causes(failure_case: SimpleNamespace) -> None:
+    with pytest.raises(RuntimeError, match="after 2/2 attempts") as error:
+        failure_case.run(
+            RolloutOutcome(reward=None, failure=never_sent(reason="first refusal")),
+            RolloutOutcome(reward=None, failure=never_sent(reason="second refusal")),
+        )
+    assert "first refusal" in str(error.value) and "second refusal" in str(error.value)
+    assert failure_case.calls[0] == failure_case.calls[1]
+    assert failure_case.backoffs == [1.0]
+    assert failure_case.feedback is None
+
+
+@pytest.mark.parametrize("reward", [0.0, 0.5, 1.0])
+def test_finite_grade_including_wrong_answer_zero_is_final(failure_case: SimpleNamespace, reward: float) -> None:
+    failure_case.run(RolloutOutcome(reward=reward, prompt="question", output="answer"))
+    assert failure_case.score == reward
+    assert failure_case.feedback == {"input": "question", "output": "answer", "reward": reward}
+    assert not failure_case.backoffs
+
+
+@pytest.mark.parametrize(
+    "kind", ["model_context_limit", "model_policy_response_timeout", "agent_limit", "agent_invalid_output"]
+)
+@pytest.mark.parametrize("stage", [None, "agent"])
+def test_explicit_model_failures_count_once_with_diagnostics(
+    failure_case: SimpleNamespace, kind: str, stage: str | None
+) -> None:
+    failure_case.run(RolloutOutcome(reward=None, failure=policy_failure(kind, stage=stage), output="partial answer"))
+    assert failure_case.score == 0.0
+    assert failure_case.feedback["failure"]["kind"] == kind
+    assert failure_case.feedback["failure"]["reason"] == "specific policy outcome"
+    assert failure_case.feedback["output"] == "partial answer"
+    assert not failure_case.backoffs
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        RolloutOutcome(reward=None, failure=never_sent(terminal=True)),
+        RolloutOutcome(reward=None, failure=never_sent(exception_type=None)),
+        RolloutOutcome(reward=None, failure=never_sent(exception_type="ClientConnectorDNSError")),
+        RolloutOutcome(reward=None, failure=never_sent(exception_type="ClientConnectorCertificateError")),
+        RolloutOutcome(reward=None, failure=never_sent(delivery="possibly_delivered")),
+        RolloutOutcome(reward=None, failure=never_sent(delivery="delivered")),
+        RolloutOutcome(reward=None, failure=never_sent(stage="admission")),
+        RolloutOutcome(reward=None, failure=never_sent(http_status=503)),
+        RolloutOutcome(reward=0.0, failure=never_sent()),
+        RolloutOutcome(reward=None, failure=never_sent(kind="environment_protocol_violation")),
+        RolloutOutcome(reward=None, failure=policy_failure("model_request_error", http_status=503)),
+        RolloutOutcome(
+            reward=None, failure=policy_failure("model_request_error", http_status=400, reason="unsupported top_p")
+        ),
+        RolloutOutcome(reward=None, failure=policy_failure("model_request_error", http_status=401)),
+        RolloutOutcome(reward=None, failure=policy_failure("model_request_rejected")),
+        RolloutOutcome(reward=None, failure=policy_failure("provider_oom_killed")),
+        RolloutOutcome(reward=None, failure=policy_failure("unknown")),
+        RolloutOutcome(reward=None, failure=policy_failure("")),
+        RolloutOutcome(reward=None, failure=policy_failure("agent_timeout")),
+        RolloutOutcome(reward=None, failure=policy_failure("model_server_queue_timeout")),
+        RolloutOutcome(
+            reward=None, failure=policy_failure("judge_failed", stage="verification"), output="saved answer"
+        ),
+        RolloutOutcome(reward=None, failure=policy_failure("agent_invalid_output", stage="verification")),
+        RolloutOutcome(reward=None, failure=policy_failure("agent_invalid_output", stage="seed")),
+        RolloutOutcome(reward=None, failure=policy_failure("model_context_limit", http_status=400)),
+        RolloutOutcome(reward=None, failure=policy_failure("model_context_limit", source="collector")),
+        RolloutOutcome(reward=0.0, failure=policy_failure("model_context_limit"), masked=True),
+        RolloutOutcome(reward=float("nan"), failure=policy_failure("model_context_limit")),
+        RolloutOutcome(reward=1.0, failure=policy_failure("agent_limit")),
+    ],
+)
+def test_faults_and_conflicting_contracts_neither_score_nor_replay(
+    failure_case: SimpleNamespace, outcome: RolloutOutcome
+) -> None:
+    with pytest.raises(RuntimeError, match="no valid score after 1/2 attempts") as error:
+        failure_case.run(outcome)
+    assert outcome.failure.kind in str(error.value)
+    assert not failure_case.backoffs
+    assert failure_case.feedback is None
+
+
+@pytest.mark.parametrize("during_construction", [False, True])
+def test_exception_after_retry_closes_pool_and_preserves_history(
+    failure_case: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    optimizer_module: ModuleType,
+    during_construction: bool,
+) -> None:
+    original = ValueError("broken producer")
+    runner = optimizer_module.TaskRunner
+
+    def construct(*args, **kwargs):
+        if failure_case.calls:
+            failure_case.sessions.append(get_global_aiohttp_client())
+            raise original
+        return runner(*args, **kwargs)
+
+    if during_construction:
+        monkeypatch.setattr(optimizer_module, "TaskRunner", construct)
+    with pytest.raises(ValueError, match="broken producer") as error:
+        failure_case.run(RolloutOutcome(reward=None, failure=never_sent(reason="first refusal")), original)
+    assert error.value is original
+    assert error.value.args == ("broken producer",)
+    (note,) = error.value.__notes__
+    assert "first refusal" in note and "agent_request_failed" in note and "not_sent" in note
+    assert "Task {'taskset': 'dates', 'task_id': '2'}" in note and "attempt 2/2" in note
+    assert "fixed candidate" not in note
+    traceback = error.value.__traceback__
+    while traceback.tb_next is not None:
+        traceback = traceback.tb_next
+    assert traceback.tb_frame.f_code.co_name == ("construct" if during_construction else "run_task")
+    assert all(session.closed for session in failure_case.sessions)
+    assert len(failure_case.sessions) == 2
+    assert failure_case.backoffs == [1.0]
+    assert failure_case.feedback is None
+
+
+def test_first_attempt_exception_is_unchanged(failure_case: SimpleNamespace) -> None:
+    original = ValueError("broken producer")
+    with pytest.raises(ValueError, match="^broken producer$") as error:
+        failure_case.run(original)
+    assert error.value is original
+    assert not hasattr(original, "__notes__")
+    assert all(session.closed for session in failure_case.sessions)
+    assert len(failure_case.sessions) == 1
+    assert not failure_case.backoffs
+
+
+@pytest.mark.parametrize("after_retry", [False, True])
+def test_cancellation_propagates_and_closes_pools(failure_case: SimpleNamespace, after_retry: bool) -> None:
+    original = asyncio.CancelledError("stop evaluation")
+    outcomes = [RolloutOutcome(reward=None, failure=never_sent())] if after_retry else []
+    with pytest.raises(asyncio.CancelledError) as error:
+        failure_case.run(*outcomes, original)
+    assert error.value is original
+    assert not hasattr(original, "__notes__")
+    assert len(failure_case.sessions) == (2 if after_retry else 1)
+    assert all(session.closed for session in failure_case.sessions)
+    assert failure_case.backoffs == ([1.0] if after_retry else [])
+
+
+@pytest.mark.parametrize(
+    "failure,reported_class",
+    [
+        (policy_failure("model_request_error", http_status=400), "model"),
+        (policy_failure("model_request_error", http_status=401), "model"),
+        (policy_failure("model_request_error", http_status=503), "evaluation"),
+        (policy_failure("provider_oom_killed"), "model"),
+        (policy_failure("model_context_limit", stage="verification"), "evaluation"),
+    ],
+)
+def test_reporting_class_is_not_recipe_scoring_permission(
+    failure_case: SimpleNamespace, failure: TaskFailure, reported_class: str
+) -> None:
+    from nemo_gym.core import classify_failure
+
+    assert (
+        classify_failure(failure_kind=failure.kind, stage=failure.stage, http_status=failure.http_status)
+        == reported_class
+    )
+    with pytest.raises(RuntimeError, match="no valid score"):
+        failure_case.run(RolloutOutcome(reward=None, failure=failure))
+
+
+@pytest.mark.usefixtures("small_plan")
+def test_real_task_runner_proves_never_sent_before_recipe_replay(
+    monkeypatch: pytest.MonkeyPatch,
+    optimizer_module: ModuleType,
+    reflection_server: SimpleNamespace,
+) -> None:
+    # Shorten the EXISTING connector window on CPU; keep real collector delivery evidence.
+    monkeypatch.setattr("nemo_gym.environment.in_process.task_runner._CONNECT_GRACE_S", 0.01)
+    with socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        unused_port = reserved.getsockname()[1]
+    server = {"host": "127.0.0.1", "port": unused_port, "name": "dates_environment"}
+    reflection_server.config = {
+        "environment_server_routes": {"dates": "dates_environment"},
+        "dates_environment": {"environment_servers": {"single_agent_turn": server}},
+    }
+    reflection_server.episodes = []
+    observed = []
+
+    class ObservedRunner(TaskRunner):
+        async def run_task(self, task_id: str) -> RolloutOutcome:
+            outcome = await super().run_task(task_id)
+            observed.append(outcome)
+            # The next attempt gets a fresh runner and reads the recovered route.
+            server["port"] = reflection_server.registry.port
+            return outcome
+
+    monkeypatch.setattr(optimizer_module, "TaskRunner", ObservedRunner)
+    row = optimizer_module.plan_benchmark("house_style_dates/search").rows[0]
+    with asyncio.Runner() as loop:
+        score, feedback = loop.run(optimizer_module.evaluate_task(row, registry_server=reflection_server.registry))
+    first, recovered = observed
+    assert first.reward is None
+    assert first.failure.kind == "agent_request_failed"
+    assert first.failure.delivery == "not_sent" and first.failure.source == "collector"
+    assert first.failure.exception_type == "ClientConnectorError"
+    assert score == recovered.reward == 0.5
+    assert feedback["retried_failures"][0]["delivery"] == "not_sent"
+    assert len(reflection_server.episodes) == 1  # The refused attempt could not start an episode.
+    assert not is_global_aiohttp_client_setup()

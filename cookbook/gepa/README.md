@@ -64,9 +64,24 @@ To use an existing Gym benchmark, load its tasks with `plan_benchmark(...)`, def
 separate train/validation/test sets, and adapt baseline and candidate placement and
 evaluator feedback to that benchmark.
 
-Graded rewards pass through unchanged, including zero for wrong answers. Masked, ungraded, nonfinite,
-and failed outcomes (including model failures) abort with diagnostics; this small
-recipe does not retry them or turn them into scores. GEPA's evaluation cache is
+Finite, unmasked graded rewards pass through unchanged, including wrong-answer zero;
+zero is never retried. As a recipe convention, explicitly identified policy context-limit,
+confirmed policy-response timeout, budget-limit, and malformed-output failures count as
+wrong (zero), with their kind and reason in reflection feedback. Setup/authentication errors,
+unsupported parameters, provider outages, judge faults, and ambiguous failures are not model zeros.
+Masked, missing, nonfinite, or conflicting grades stop the search with diagnostics.
+Stage-less policy-specific kinds rely on correct producer tagging: the outcome adapter
+may omit stage and other evidence.
+
+Only a nonterminal collector refused-connection or connect-timeout failure confirmed
+`not_sent` is retried, once after one second, with the same candidate and task.
+DNS, TLS, and unidentified connector faults stop. Each `TaskRunner` call already retries
+refused connections for up to 60 seconds and dropped calls twice; the extra attempt can
+therefore add another 60-second connection window. Delivered or possibly delivered failures
+(including provider 503s) stop; replay could duplicate an episode. Judge failures need
+saved-answer regrading, which this recipe does not implement. Retry history stays in feedback
+or the final error. Adapt these explicit boundaries when using another benchmark; reporting
+classification alone does not authorize scoring or replay. GEPA's evaluation cache is
 disabled because version 0.1.4 can reuse train entries during validation. Use a
 fresh output directory for each search; resuming a partial search is not supported.
 An aborted search does not export `best_prompt.yaml` or `search_history.json`.
