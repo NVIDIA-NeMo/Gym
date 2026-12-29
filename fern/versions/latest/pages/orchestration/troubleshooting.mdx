@@ -155,9 +155,15 @@ The copy to `job.output_path` failed. Check that the path is writable on the clu
 
 A message of `sbatch produced no result for this benchmark` means the shell session ended before reaching it.
 
+### Slurm's reply was lost
+
+**Error:** `Slurm's reply to submission <gym_job_id> was lost, so its jobs may be queued or running`
+
+The connection ended after Gym asked Slurm to queue the jobs, so Gym cannot tell whether Slurm accepted them. Do not submit again yet. Run `gym job status <gym_job_id>`: a benchmark Slurm accepted shows its job, and one it clearly refused is `FAILED` with Slurm's error. `UNKNOWN` means that nothing Gym can read settles it: Slurm may not have been asked, or it may have queued the job without saying so, for example after a timeout. If it stays `UNKNOWN`, look on the cluster before you submit again: `squeue --me --all -o "%i %j %T %Z"` and `sacct -S <the day you submitted> --format=JobID,JobName%60,State` list the job as `gym-<benchmark>` if Slurm has it. Stop a job you do not want with `gym job cancel <gym_job_id> <benchmark>`.
+
 ### Jobs are queued but the record could not be written
 
-**Error:** `Submitted jobs but could not write the manifest/resolved config under <dir>`
+**Error:** `Submitted jobs but could not write the manifest under <dir>`
 
 The jobs **are** queued. The message lists them as `<benchmark>=<job id>`. Write the IDs down before collecting results; the local index in `~/.cache/nemo-gym/jobs/` may still hold the record. See [Write order and failures](/orchestration/job-records#write-order-and-failures).
 

@@ -238,10 +238,38 @@ class BaseExecutor(ABC):
         The jobs are queued by the time this runs, so a failure has to name them
         or they are stranded with no record anywhere.
         """
+        self._add_provenance(record, config)
+
+        def write_resolved_config() -> None:
+            write_manifest(Path(record.run_dir) / RESOLVED_CONFIG_NAME, self._resolved_config_text(config))
+
+        self._store(record, write_manifest, "Submitted jobs", write_config=write_resolved_config)
+
+    def persist_pending(
+        self, record: SubmissionRecord, config: SubmitConfig, write_manifest: Callable[..., None]
+    ) -> None:
+        """Store the record and the resolved config before the executor queues anything.
+
+        A scheduler can accept a job whose reply never arrives. With these in place, the submission can still be
+        found, restored and cancelled. Once the reply is known, only the record changes: `persist_submitted()`
+        replaces it. Nothing is queued yet, so a failed write here simply fails the submit; the local index is written
+        last and never names a run directory without a manifest.
+        """
+        self._add_provenance(record, config)
+        write_manifest(Path(record.run_dir) / RESOLVED_CONFIG_NAME, self._resolved_config_text(config))
+        write_manifest(Path(record.run_dir) / MANIFEST_NAME, record.dumps())
+        record.write_local_index()
+
+    def persist_submitted(self, record: SubmissionRecord, write_manifest: Callable[..., None]) -> None:
+        """Replace the record `persist_pending()` stored, with `persist()`'s ordering and failure handling."""
+        self._store(record, write_manifest, "Submitted jobs")
+
+    @staticmethod
+    def _add_provenance(record: SubmissionRecord, config: SubmitConfig) -> None:
         from nemo_gym.rollouts.provenance import build_provenance
 
         # Capture submission-time settings; materialized input hashes are added by each run. The resolved
-        # config is left out here because it is written once, beside the manifest, below.
+        # config is left out here because it is written once, beside the manifest.
         try:
             record.provenance = build_provenance(
                 config.model_dump(mode="json", context={HOST_ENV_REFS: True})
@@ -250,13 +278,11 @@ class BaseExecutor(ABC):
             logger.warning("Submission provenance unavailable (%s).", type(error).__name__)
             record.provenance = {}
 
-        def write_resolved_config() -> None:
-            # `host:` values are written as their references, so the record is safe for other readers
-            # (e.g. certification under another account). The resolved secrets stay in job.sh only.
-            record_config = config.model_dump(mode="json", context={HOST_ENV_REFS: True})
-            write_manifest(Path(record.run_dir) / RESOLVED_CONFIG_NAME, yaml.safe_dump(record_config, sort_keys=False))
-
-        self._store(record, write_manifest, "Submitted jobs", write_config=write_resolved_config)
+    @staticmethod
+    def _resolved_config_text(config: SubmitConfig) -> str:
+        # `host:` values are written as their references, so the record is safe for other readers
+        # (e.g. certification under another account). The resolved secrets stay in job.sh only.
+        return yaml.safe_dump(config.model_dump(mode="json", context={HOST_ENV_REFS: True}), sort_keys=False)
 
     def persist_record(self, record: SubmissionRecord, write_manifest: Callable[..., None]) -> None:
         """Store an updated record in the same two places `persist()` does; the resolved config is unchanged."""

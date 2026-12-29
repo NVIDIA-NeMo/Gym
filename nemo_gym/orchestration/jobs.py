@@ -69,7 +69,7 @@ SCHEMA_VERSION = 1
 MANIFEST_NAME = "gym-job.json"
 
 # The fully-resolved submit config, written next to the manifest by every
-# executor via `BaseExecutor.persist()`. This is what was actually submitted
+# executor through `BaseExecutor`. This is what was actually submitted
 # (interpolations resolved, overrides applied) rather than the config file on
 # disk, which may have changed since, or the overrides, which are meaningless
 # without the file they were applied to.
@@ -114,8 +114,10 @@ class LogSource(BaseModel):
 class BenchmarkJob(BaseModel):
     """One benchmark's submission.
 
-    `job_id` is None exactly when the executor failed to enqueue this benchmark
-    (for the Slurm executor, a failed `sbatch`), in which case `error` says why.
+    `job_id` is None when the executor failed to enqueue this benchmark (for the
+    Slurm executor, a failed `sbatch`), in which case `error` says why. With no
+    `error` either, the scheduler's reply never arrived: the job may be queued or
+    running, and only the scheduler can tell.
     The other benchmarks in the same submission are unaffected -- one failure
     does not discard the record for the ones that did start.
 
@@ -283,8 +285,8 @@ INDEX_RESTORE_JOURNAL_NAME = "index-restores.jsonl"
 def restore_index_entry(gym_job_id: str, run_dir: str | Path) -> SubmissionRecord:
     """Rebuild this machine's job index entry for `gym_job_id` from the run directory's own record.
 
-    A recycled machine loses its index while the run directory keeps the `gym-job.json` that `persist()` wrote
-    there. That record is taken only as this submission's and this directory's: its `gym_job_id` is the one asked
+    A recycled machine loses its index while the run directory keeps the `gym-job.json` that the executor
+    wrote there. That record is taken only as this submission's and this directory's: its `gym_job_id` is the one asked
     for and names the directory, its `run_dir` is the directory, and every benchmark's `job_dir` lies inside it.
     An existing entry is kept as it is. One that names another run directory is refused: a copy of a run keeps the
     submission id, so the command would otherwise act on a directory it was not given. Each restore is journaled in
@@ -548,7 +550,7 @@ def list_submissions(*, limit: int | None = None) -> list[SubmissionRecord]:
 
 def load_submission_record(gym_job_id: str) -> SubmissionRecord:
     """The record of submission `gym_job_id`: the run's manifest when its run dir is on this machine, else
-    this machine's job index. Both are written by `BaseExecutor.persist()`."""
+    this machine's job index. Both are written by the executor when it submits."""
     index = local_index_dir() / f"{gym_job_id}.json"
     if not index.is_file():
         raise ValueError(
@@ -558,7 +560,14 @@ def load_submission_record(gym_job_id: str) -> SubmissionRecord:
     record = SubmissionRecord.load(json.loads(index.read_text(encoding="utf-8")))
     manifest = Path(record.run_dir) / MANIFEST_NAME
     if manifest.is_file():
-        record = SubmissionRecord.load(json.loads(manifest.read_text(encoding="utf-8")))
+        indexed, record = record, SubmissionRecord.load(json.loads(manifest.read_text(encoding="utf-8")))
+        # The manifest is written before the jobs are queued and replaced after. When only the second write failed,
+        # it still has neither an id nor an error for a job, and the index has the answer.
+        for job in indexed.benchmarks:
+            if (job.job_id or job.error) and any(
+                kept.benchmark == job.benchmark and not kept.job_id and not kept.error for kept in record.benchmarks
+            ):
+                record = record.with_benchmark(job)
     return record
 
 

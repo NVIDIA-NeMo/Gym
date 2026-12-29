@@ -107,11 +107,14 @@ from nemo_gym.orchestration.executors.slurm.resume_script import (
     RESUBMIT_ENV,
     RETRY_EXTENSION_MARKER,
     SCHEDULER_CAUSE_MARKER,
+    SUBMITTING_NAME,
     _walltime_to_seconds,
 )
 from nemo_gym.orchestration.executors.slurm.scheduler import (
     _JOB_ID_RE,
     _RESUBMIT_LOCK,
+    SBATCH_NO_ANSWER,
+    SBATCH_REFUSED,
     _parse_sbatch_results,
     _partition_time_limit,
     _sbatch_command,
@@ -821,6 +824,8 @@ class ChainRecovery:
                         "trap '_gym_restore_operator; _gym_restore_extension; _gym_restore_attempts; "
                         "_gym_restore_rerun_masked; _gym_restore_repin; "
                         "_gym_release_resubmit_lock' EXIT",
+                        f'[ ! -e {SUBMITTING_NAME} ] || fail "the submission still waits for sbatch to answer, so a '
+                        f'job may yet be queued; remove $PWD/{SUBMITTING_NAME} if no submit is running"',
                         # --all: without it squeue does not list jobs, ours included, in a hidden partition.
                         "workdirs=$(squeue --me --all --noheader --format=%Z) || fail 'squeue failed'",
                         'for d in $workdirs; do [ "$d" != "$PWD" ] || '
@@ -917,7 +922,7 @@ class ChainRecovery:
                         *restart_note,
                         f"export {RESUBMIT_ENV}=1",
                         "_gym_submit_started=1",
-                        _sbatch_command(benchmark, job_dir / "job.sh"),
+                        _sbatch_command(benchmark, job_dir / "job.sh", keep_answer=True),
                         # Same accepted job-ID grammar as _parse_sbatch_results, evaluated while the lock is held.
                         "if [[ $rc == 0 ]] && python3 -c "
                         + shlex.quote(
@@ -927,8 +932,8 @@ class ChainRecovery:
                         + ' "$out"; then _gym_submit_confirmed=1; fi',
                         # The scheduler's own refusal, not a lost reply, and the queue confirms nothing of this run is
                         # in it: no job was queued, so the chain's accounting stays known.
-                        'if [[ $rc != 0 ]] && [[ $out == *"Batch job submission failed"* ]] '
-                        "&& ! grep -qiE 'timed out|unable to contact|socket|zero bytes|connection' <<< \"$out\" "
+                        f'if [[ $rc != 0 ]] && [[ $out == *"{SBATCH_REFUSED}"* ]] '
+                        f"&& ! grep -qiE '{SBATCH_NO_ANSWER}' <<< \"$out\" "
                         "&& _gym_after=$(squeue --me --all --noheader --format=%Z); then _gym_submit_refused=1; "
                         'for d in $_gym_after; do [ "$d" != "$PWD" ] || _gym_submit_refused=0; done; fi',
                         'echo "__GYM_SUBMIT_REFUSED:$_gym_submit_refused"',

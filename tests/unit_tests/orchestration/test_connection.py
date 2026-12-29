@@ -169,10 +169,25 @@ def test_ssh_connection_writes_a_readable_file_under_a_private_umask(monkeypatch
     assert target.read_text() == '{"a": 1}\n'
 
 
+@pytest.mark.parametrize("mode", [{}, {"readable": True}, {"private": True}])
+def test_ssh_connection_dropped_while_sending_leaves_the_earlier_file_whole(monkeypatch: MonkeyPatch, tmp_path, mode):
+    # The remote bash runs whatever part of the script arrived, and ends a cut heredoc where the input ends.
+    target = tmp_path / "gym-job.json"
+    script = _script_for(monkeypatch, target, '{"job_id": "4201",\n "error": null}\n', **mode)
+    # Without the last line everything the write needs has arrived, so nothing shorter may write.
+    complete = len(script.rstrip("\n"))
+
+    for arrived in range(0, complete, 5):
+        target.write_text("the earlier record\n")
+        subprocess.run(["bash", "-s"], input=script[:arrived], text=True, capture_output=True)
+        assert target.read_text() == "the earlier record\n", script[:arrived]
+
+
 def test_ssh_connection_reports_a_short_readable_write_even_when_chmod_succeeds(monkeypatch: MonkeyPatch, tmp_path):
     # A file-size limit makes `cat` fail partway; the chmod after it still succeeds, so only the write's own
     # status can report the failure.
     target = tmp_path / "gym-job.json"
+    target.write_text("the earlier record\n")
     real_checked = connection_module._checked
 
     def limited(cmd, *, input=None, context="", timeout_s=None):
@@ -182,6 +197,26 @@ def test_ssh_connection_reports_a_short_readable_write_even_when_chmod_succeeds(
 
     with pytest.raises(RuntimeError, match="writing"):
         SSHConnection("login-01").write_text(target, '{"pad": "' + "x" * 4096 + '"}\n', readable=True)
+
+    assert target.read_text() == "the earlier record\n"
+    assert os.listdir(tmp_path) == [target.name]
+
+
+def test_local_connection_keeps_the_earlier_record_when_a_write_fails_partway(monkeypatch: MonkeyPatch, tmp_path):
+    target = tmp_path / "gym-job.json"
+    target.write_text("the earlier record\n")
+    write = Path.write_text
+
+    def disk_fills_up(path, content, **kwargs):
+        write(path, content[:4], **kwargs)
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(Path, "write_text", disk_fills_up)
+    with pytest.raises(OSError, match="No space left"):
+        LocalConnection().write_text(target, '{"a": 1}\n', readable=True)
+
+    assert target.read_text() == "the earlier record\n"
+    assert os.listdir(tmp_path) == [target.name]
 
 
 _SSH_BOUND_ENV = (

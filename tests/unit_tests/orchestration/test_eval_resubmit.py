@@ -534,6 +534,8 @@ def test_resubmit_only_queues_and_asks_the_job_to_reset_its_state(tmp_path: Path
     assert sorted(p.name for p in (job_dir / "artifacts").iterdir()) == ["rollouts_failures.jsonl"]
     assert (job_dir / RETRY_FILE_NAME).read_text() == "3\n"
     assert _sbatch_env(slurm_bin)["GYM_RESUBMIT"] == "1"
+    # What sbatch answered stays with the job, in case the reply is lost.
+    assert next(tmp_path.rglob(".gym_submitted_job")).read_text().split() == ["4242", ":0"]
 
 
 def _run_prologue(prologue: str, job_dir: Path, env: dict[str, str]) -> subprocess.CompletedProcess:

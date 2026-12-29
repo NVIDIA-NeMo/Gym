@@ -69,6 +69,12 @@ _JOB_SCRIPT_NAME = "job.sh"
 # The first line of the prologue, so a resubmit can tell a resumable job.sh from one without the chain.
 PROLOGUE_MARKER = "# --- Auto-resume chain ---"
 JOB_CHAIN_NAME = ".gym_job_chain"
+# What sbatch answered to the submission and to each resubmit, one `<answer>:<exit status>` line each, written on the
+# cluster as soon as sbatch returns: the reply can be lost on its way to the submitter. A job that has ended is only
+# found by its id, and the reason a job was refused is nowhere else.
+SUBMITTED_JOB_NAME = ".gym_submitted_job"
+# In a job directory while the submission waits for its sbatch to answer. Only a resubmit looks at it.
+SUBMITTING_NAME = ".gym_submitting"
 # Written by a segment that restarted the run fresh after a server failed to start before any rollout was saved,
 # named by that segment's job id: the next segment restarts it no more, so one such restart is the bound.
 FRESH_RESTART_MARKER_NAME = ".gym_fresh_restart"

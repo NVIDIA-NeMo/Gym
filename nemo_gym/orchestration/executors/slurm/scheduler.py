@@ -37,6 +37,8 @@ from nemo_gym.orchestration.executors.otel import (
 )
 from nemo_gym.orchestration.executors.slurm.resume_script import (
     RESUBMIT_LOCK_NAME,
+    SUBMITTED_JOB_NAME,
+    SUBMITTING_NAME,
     _walltime_to_seconds,
 )
 
@@ -110,6 +112,11 @@ _VALID_BENCHMARK_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 # whitespace-delimited token is checked against this, not the whole line.
 _JOB_ID_RE = re.compile(r"^\d+(;\S+)?$")
 
+# sbatch's own words for a job it did not queue, and for a failure to hear from the controller, which says nothing
+# about the job: Slurm can queue a job and still time out answering.
+SBATCH_REFUSED = "Batch job submission failed"
+SBATCH_NO_ANSWER = "timed out|unable to contact|socket|zero bytes|connection"
+
 # Held by `gym eval resubmit` from its scheduler check to its sbatch, so two resubmits cannot both queue a job.
 _RESUBMIT_LOCK = RESUBMIT_LOCK_NAME
 
@@ -139,24 +146,49 @@ def _chain_live_check(chain: list[str], live_error: str) -> list[str]:
     ]
 
 
-def _sbatch_command(benchmark: str, script: Path) -> str:
+def _sbatch_command(benchmark: str, script: Path, *, keep_answer: bool = False) -> str:
     """One `sbatch` that reports its own benchmark, exit status and output.
 
     `rc` is captured immediately: `$?` after the `tr` pipeline would be *tr's*
     status, which is zero however badly sbatch failed. `tr` flattens sbatch's
     multi-line error messages so the whole result stays on one marker line.
+
+    `keep_answer` also adds the output and exit status to a file beside the script, for a submitter that is gone before
+    it reads the marker. They are saved first: with nobody reading, printing the marker ends the shell. The job may be
+    queued by then, so a failed write is ignored.
     """
     if not _VALID_BENCHMARK_NAME.match(benchmark):
         raise ValueError(
             f"Invalid benchmark name {benchmark!r}: names must match {_VALID_BENCHMARK_NAME.pattern} "
             "so they can be reported back from the submit script."
         )
+    kept = shlex.quote(str(script.with_name(SUBMITTED_JOB_NAME)))
     return (
         # A job that inherits PWD keeps the symlinked path, while the first job of the run resolved it.
         f"out=$(env -u PWD sbatch --parsable {shlex.quote(str(script))} 2>&1); rc=$?; "
         "out=$(echo \"$out\" | tr '\\n' ' '); "
-        f'echo "{_MARKER}{benchmark}:$rc:$out"'
+        + (f'echo "$out:$rc" 2>/dev/null >> {kept} || true; ' if keep_answer else "")
+        + f'echo "{_MARKER}{benchmark}:$rc:$out"'
     )
+
+
+def _submit_commands(scripts: dict[str, Path]) -> list[str]:
+    """One `sbatch` per benchmark, with a marker in each job directory until its `sbatch` has answered.
+
+    The submission can already be found, and a resubmit that saw an empty queue meanwhile would queue a second job, so
+    it refuses while the marker is there. This is not the resubmit lock: the job waits for that one when it starts, and
+    it may start before `sbatch` answers. A resubmit in the moment between the record and the markers is not held back;
+    markers copied with the job scripts would be, but would stay behind when the submitter dies first. The trap removes
+    the markers left when the shell ends early, which it does at the first answer nobody reads.
+
+    In braces, bash reads every line before it runs one: a connection dropped while sending queues nothing, instead of
+    queueing a job whose answer is not kept.
+    """
+    markers = [shlex.quote(str(script.with_name(SUBMITTING_NAME))) for script in scripts.values()]
+    lines = ["{", f"trap {shlex.quote('rm -f ' + ' '.join(markers))} EXIT", f"touch {' '.join(markers)} || true"]
+    for (benchmark, script), marker in zip(scripts.items(), markers, strict=True):
+        lines += [_sbatch_command(benchmark, script, keep_answer=True), f"rm -f {marker} || true"]
+    return [*lines, "}"]
 
 
 def _parse_sbatch_results(output: str) -> dict[str, tuple[str | None, str | None]]:
@@ -183,6 +215,18 @@ def _parse_sbatch_results(output: str) -> dict[str, tuple[str | None, str | None
         else:
             results[benchmark] = (None, payload or f"sbatch exited {status}")
     return results
+
+
+def is_sbatch_unanswered(output: str) -> bool:
+    """Whether sbatch could not hear from the controller, which may have queued the job all the same."""
+    # Only the reason counts: a file or option name before it can hold one of these words.
+    _, failed, reason = output.partition(SBATCH_REFUSED)
+    return bool(failed) and re.search(SBATCH_NO_ANSWER, reason, re.IGNORECASE) is not None
+
+
+def is_sbatch_refusal(status: str, output: str) -> bool:
+    """Whether sbatch said that it queued nothing, rather than that it could not find out."""
+    return status != "0" and SBATCH_REFUSED in output and not is_sbatch_unanswered(output)
 
 
 def _submission_env_exports(compute: SlurmComputeConfig) -> list[str]:

@@ -289,11 +289,19 @@ def test_two_runs_in_the_same_second_get_different_run_dirs(tmp_path, monkeypatc
 
 
 def test_a_failed_manifest_write_fails_the_submit_and_names_queued_jobs(tmp_path, monkeypatch):
-    class _NoWrite(_FakeConnection):
-        def write_text(self, remote, content, **_):
-            raise RuntimeError("permission denied")
+    class _NoWriteOnceQueued(_FakeConnection):
+        queued = False
 
-    conn = _NoWrite(["__GYM_JOB:bench_a:0:111 \n__GYM_JOB:bench_b:0:222 "])
+        def run(self, commands):
+            self.queued = self.queued or any("sbatch" in command for command in commands)
+            return super().run(commands)
+
+        def write_text(self, remote, content, **kwargs):
+            if self.queued:
+                raise RuntimeError("permission denied")
+            super().write_text(remote, content, **kwargs)
+
+    conn = _NoWriteOnceQueued(["__GYM_JOB:bench_a:0:111 \n__GYM_JOB:bench_b:0:222 "])
     _install(monkeypatch, conn)
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
 
