@@ -190,6 +190,7 @@ from nemo_gym.rollouts.rollout_recovery import (
     resume_drift_path_for,
     run_lock,
     unsettled_masked_note,
+    validate_resume,
 )
 from nemo_gym.rollouts.rollout_recovery import (
     _get_max_rollout_attempts as _get_max_rollout_attempts,
@@ -4741,6 +4742,34 @@ executions → not run again (left to recovery)
                     else:
                         await asyncio.to_thread(report)
 
+    def _prepare_run_inputs(
+        self, config: RolloutCollectionConfig, deployment: DictConfig, selection: TaskSelection | None
+    ) -> tuple[list[dict], RunManifest]:
+        """Resolve routing against the running deployment for both resume checks and collection."""
+        rows = self._preprocess_rows_from_config(config, selection)
+        direct = [row for row in rows if NG_ENVIRONMENT_SERVER_KEY not in row]
+        if any(
+            (row.get(AGENT_REF_KEY_NAME) or {}).get("name") is None and row.get(TASK_SOURCE_KEY_NAME) is not None
+            for row in direct
+        ):
+            self.resolve_task_sources(direct, deployment)
+        if config.environment_routing_mode != "agent" or config.environment_server_routes:
+            self._stamp_environment_server_agent_refs(rows, deployment)
+        return rows, RunManifest.create(
+            _resolve_under_cwd_or_install(config.input_jsonl_fpath), rows, config.model_dump(), deployment
+        )
+
+    def validate_resume_for_rejudge(self, config: RolloutCollectionConfig) -> None:
+        """Check the saved run before a judge can consume attempts or append outcomes to it."""
+        deployment = ServerClient.load_from_global_config().global_config_dict
+        if self._requested_config is not None:
+            deployed_harness_config(self._requested_config, deployment)
+        if config.allow_unsafe_resume:
+            return
+        output = resolve_rollout_path(Path(config.output_jsonl_fpath), read_only=True)
+        _, current = self._prepare_run_inputs(config, deployment, _task_selection(config))
+        validate_resume(manifest_path_for(output), current, materialized_path_for(output), read_only=True)
+
     async def _run_locked_from_config(self, config: RolloutCollectionConfig) -> Tuple[List[Dict]]:
         output_fpath = Path(config.output_jsonl_fpath)
         failures_fpath = failures_path_for(output_fpath)
@@ -4808,24 +4837,8 @@ executions → not run again (left to recovery)
                     validate_batch([orjson.loads(line) for line in materialized_file if line.strip()])
 
         def prepare_inputs(selection: Optional[TaskSelection]) -> tuple[list[dict], RunManifest]:
-            input_rows = self._preprocess_rows_from_config(config, selection)
-            # Materialized inputs must contain resolved agent routing for custom
-            # drivers and for reproducible identity checks on resume.
-            direct_source_rows = [row for row in input_rows if NG_ENVIRONMENT_SERVER_KEY not in row]
-            if any(
-                (row.get(AGENT_REF_KEY_NAME) or {}).get("name") is None and row.get(TASK_SOURCE_KEY_NAME) is not None
-                for row in direct_source_rows
-            ):
-                self.resolve_task_sources(direct_source_rows, identity_client.global_config_dict)
-            if environment_server_client is not None:
-                self._stamp_environment_server_agent_refs(input_rows, environment_server_client.global_config_dict)
+            input_rows, manifest = self._prepare_run_inputs(config, identity_client.global_config_dict, selection)
             validate_batch(input_rows)
-            manifest = RunManifest.create(
-                _resolve_under_cwd_or_install(config.input_jsonl_fpath),
-                input_rows,
-                config.model_dump(),
-                identity_client.global_config_dict,
-            )
             return input_rows, manifest
 
         store = _start_or_resume_store(output_fpath, config, prepare_inputs)

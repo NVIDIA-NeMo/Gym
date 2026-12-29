@@ -894,14 +894,14 @@ def _collect_and_rejudge(
     because its sandbox deployment takes no creates up (``provider_create_unrecorded``: the pass cannot complete it)
     keep the error as raised. A custom ``rollout_collection_driver`` runs neither this pass nor this check.
 
-    A resumed run grades its saved answers again first, while its servers are up, and only then runs its policy
-    work: a recovery that resumes a run with both re-verifies the saved answers before the missing and retryable
-    rollouts run.
+    A resumed run checks the saved identity before grading saved answers again, then runs missing and retryable
+    rollouts. The collector checks the identity again under its own lock after the re-judgment pass.
     """
     from nemo_gym.core.failure_kinds import PROVIDER_CREATE_UNRECORDED
     from nemo_gym.rollouts import IncompleteEvaluationError, manifest_path_for
 
     if getattr(config, "resume_from_cache", False) and manifest_path_for(output).exists():
+        rch.validate_resume_for_rejudge(config)
         _rejudge_saved_judge_failures(global_config_dict, output, config, aggregate=False)
     try:
         asyncio.run(rch.run_from_config(config))
@@ -1271,8 +1271,7 @@ def _reverify_with_receipt(global_config_dict: DictConfig | Mapping[str, Any], c
 
 @exit_cleanly_on_config_error
 def collect_rollouts():  # pragma: no cover
-    from nemo_gym.artifacts.resolved_config import deployed_harness_config, write_resolved_config
-    from nemo_gym.client.server_client import ServerClient
+    from nemo_gym.artifacts.resolved_config import write_resolved_config
     from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig, RolloutCollectionHelper
     from nemo_gym.telemetry.setup import (
         configure_telemetry_env,
@@ -1295,9 +1294,6 @@ def collect_rollouts():  # pragma: no cover
     init_telemetry(server_name="driver", server_type="driver")
     _interrupt_on_sigterm()
     try:
-        # Check explicit pins before automatic re-judging can change saved answers.
-        if config.resume_from_cache and GlobalConfigDictParser().requested_harness_commits(global_config_dict):
-            deployed_harness_config(global_config_dict, ServerClient.load_from_global_config().global_config_dict)
         _collect_and_rejudge(rch, config, global_config_dict, output_fpath)
         _check_collection_completion(
             Path(config.output_jsonl_fpath), require_complete=config.require_complete, completed=True

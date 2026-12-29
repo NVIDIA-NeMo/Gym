@@ -293,3 +293,84 @@ def test_cli_saves_versions_from_the_deployment(tmp_path: Path, monkeypatch, ser
     with pytest.raises(ValueError, match="openclaw_repo"):
         run()
     assert not artifact.exists()
+
+
+@pytest.mark.parametrize("serve", [True, False])
+def test_changed_commit_refuses_resume_before_rejudging(tmp_path: Path, monkeypatch, serve: bool) -> None:
+    from unittest.mock import AsyncMock
+
+    import nemo_gym.cli.eval as cli
+    import nemo_gym.rollouts.rollout_collection as collection
+    from nemo_gym.client.server_client import ServerClient
+    from nemo_gym.eval.rollout_reverification import RolloutReverificationHelper
+    from nemo_gym.rollouts.rollout_recovery import ResumeRefusedError, RunManifest
+    from nemo_gym.rollouts.rollout_store import RolloutStore
+    from tests.unit_tests.eval.test_rejudge_saved_judge_failures import ANSWER, _settle
+    from tests.unit_tests.rollouts.test_rollout_collection import install_fake_server_client
+
+    output = tmp_path / "run.jsonl"
+    source = output.with_suffix("") / "preprocessed_datasets" / "train.jsonl"
+    source.parent.mkdir(parents=True)
+    source.write_text('{"agent_ref":{"name":"my_agent"},"responses_create_params":{"input":[]}}\n')
+    server = install_fake_server_client(monkeypatch, AsyncMock())
+    monkeypatch.setattr(ServerClient, "load_from_global_config", lambda *args: server)
+    config = OmegaConf.create({"output_jsonl_fpath": str(output), "disable_aggregation": True})
+    if serve:
+        config.split = "train"
+        config.reuse_existing_data_preparation = True
+        monkeypatch.setattr(cli.GlobalConfigDictParser, "filter_for_server_instance_configs", lambda *args: [])
+        monkeypatch.setattr(cli, "_validate_split_datasets_declared", lambda *args: None)
+        monkeypatch.setattr(cli, "ServerSupervisor", Mock)
+    else:
+        config.input_jsonl_fpath = str(source)
+    monkeypatch.setattr(cli, "get_global_config_dict", lambda: config)
+    monkeypatch.setattr(collection, "get_global_config_dict", lambda: config)
+    monkeypatch.setattr(cli, "_interrupt_on_sigterm", lambda: None)
+    monkeypatch.setattr(cli, "_finalize_live_exporters", lambda output: None)
+    for name in ("configure_telemetry_env", "init_telemetry", "shutdown_telemetry"):
+        monkeypatch.setattr(f"nemo_gym.telemetry.setup.{name}", lambda *args, **kwargs: None)
+
+    def deploy(commit: str) -> None:
+        repo = "https://github.com/example/openclaw"
+        pin = {"openclaw_repo": repo, "openclaw_version": commit}
+        build = {"commit": commit, "repo": repo, "sha256": "c" * 64, "version": "2026.11.5"}
+        config.my_agent = {"responses_api_agents": {"openclaw_agent": pin}}
+        deployed = {**pin, "harness_build": build}
+        server.global_config_dict.my_agent = {"responses_api_agents": {"openclaw_agent": deployed}}
+
+    deploy("a" * 40)
+    saved = collection.RolloutCollectionConfig.model_validate(dict(config) | {"input_jsonl_fpath": str(source)})
+    rows = collection.RolloutCollectionHelper()._preprocess_rows_from_config(saved)
+    manifest = RunManifest.create(source, rows, saved.model_dump(), server.global_config_dict)
+    with RolloutStore.start_or_resume(output, lambda: (rows, manifest), resume=False) as store:
+        [row] = store.pending()
+        store.record_dispatch(row)
+        failure = row | {
+            "_ng_failure_class": "judge_failed",
+            "_ng_failure_id": "judge-0",
+            "failure_kind": "judge_failed",
+            "mask_sample": True,
+            "reward": 0.0,
+            "response": ANSWER,
+        }
+        store.record_outcome(failure)
+    write_resolved_config(config, output)
+    judge = AsyncMock(side_effect=lambda _: _settle(output, failure, 1.0))
+    monkeypatch.setattr(RolloutReverificationHelper, "run_from_config", judge)
+
+    def artifacts() -> dict[Path, bytes]:
+        return {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file() and p.suffix != ".lock"}
+
+    run = cli.e2e_rollout_collection if serve else cli.collect_rollouts
+    config.resume_from_cache = True
+    before = artifacts()
+    deploy("b" * 40)
+    with pytest.raises(ResumeRefusedError, match="semantic settings differ"):
+        run.__wrapped__()
+    assert artifacts() == before
+    judge.assert_not_awaited()
+
+    deploy("a" * 40)
+    run()
+    judge.assert_awaited_once()
+    assert RolloutStore.read(output).coverage()["successful"] == 1
