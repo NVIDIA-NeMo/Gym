@@ -20,28 +20,32 @@ done
 # A search stuck in the kernel, as on a mount that stopped answering, survives SIGKILL and keeps its files open. It
 # gets pipes of its own, so that OpenCode's output still closes when this script ends.
 pipes=$directory/search.$$
-mkdir -- "$pipes" && mkfifo -- "$pipes/out" "$pipes/err" "$pipes/state" || exit 2
+mkdir -- "$pipes" && mkfifo -- "$pipes/out" "$pipes/err" "$pipes/state" "$pipes/open" || exit 2
 stop() {
   disown -a  # bash would report each killed job on stderr
   kill -KILL "$search" "$waiter" "$out" "$err" 2>/dev/null
   rm -rf -- "$pipes"
 }
 trap 'stop; exit 143' TERM INT HUP
-exec 3<&0 4<>"$pipes/state"
-cat <"$pipes/out" 3<&- 4<&- &
+# The background jobs below keep fd 5 open and never write to it. Fd 6 ends when the last of them does, which is after
+# rg has ended and all its output has been passed on, also the output of a process that rg left behind.
+exec 3<&0 4<>"$pipes/state" 5<>"$pipes/open" 6<"$pipes/open"
+cat <"$pipes/out" 3<&- 4<&- 6<&- &
 out=$!
-cat <"$pipes/err" >&2 3<&- 4<&- &
+cat <"$pipes/err" >&2 3<&- 4<&- 6<&- &
 err=$!
 {
-  "$rg" "$@" <&3 >"$pipes/out" 2>"$pipes/err" 3<&- 4<&- &
+  "$rg" "$@" <&3 >"$pipes/out" 2>"$pipes/err" 3<&- 4<&- 5<&- 6<&- &
   echo "$!" >&4
   wait "$!"
   echo "$?" >&4
 } </dev/null >/dev/null 2>&1 &
 waiter=$!
+exec 5<&-
 read -r search <&4
-if read -r -t "$seconds" status <&4; then
-  wait "$out" "$err"
+read -r -t "$seconds" <&6
+if [ "$?" -le 128 ]; then  # above 128 is the time limit
+  read -r status <&4
   rm -rf -- "$pipes"
   exit "$status"
 fi

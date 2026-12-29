@@ -75,14 +75,21 @@ def test_a_large_result_arrives_whole(rg):
     assert done.returncode == 0 and len(done.stdout) == 5_000_000
 
 
+def test_output_written_after_rg_ends_still_arrives(rg):
+    done = search(rg("{ sleep 0.3; echo late; } & echo early; exit 1", seconds=15))
+    assert (done.returncode, done.stdout, done.stderr) == (1, "early\nlate\n", "")
+
+
 @pytest.mark.parametrize(
     "body",
     [
         "echo first; exec sleep 60",
         # A search stuck in the kernel survives SIGKILL and keeps its output open, as this child does.
         "setsid sleep 5 & sleep 60",
+        # rg itself has ended, but a process it started still holds the output.
+        "sleep 5 &",
     ],
-    ids=["slow", "unkillable"],
+    ids=["slow", "unkillable", "left behind"],
 )
 def test_a_search_past_the_limit_is_stopped_and_says_so(rg, body, tmp_path):
     started = time.monotonic()
