@@ -26,6 +26,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import FrameType
+from typing import TYPE_CHECKING
 
 from nemo_gym import NEMO_GYM_EXTRA_ROOTS_ENV_VAR_NAME, _augment_sys_path
 from nemo_gym._moved_paths import moved_names_getattr
@@ -33,6 +34,10 @@ from nemo_gym.artifacts.exporter_registry import DEFAULT_RUN_EXPORTER, RUN_EXPOR
 from nemo_gym.cli.utils import exit_cleanly_on_config_error, exit_cleanly_on_job_error
 from nemo_gym.environment.assets import asset_config_path
 from nemo_gym.package_info import __description__
+
+
+if TYPE_CHECKING:
+    from nemo_gym.orchestration.api import SubmitConfig
 from nemo_gym.utils.text import did_you_mean
 from nemo_gym.utils.text import hydra_quote as _hydra_quote
 
@@ -516,22 +521,17 @@ def _reject_scratch_namespace_additions(overrides: list[str]) -> None:
             )
 
 
-@exit_cleanly_on_config_error
-def _eval_submit(args: argparse.Namespace, overrides: list[str]) -> None:
-    import rich
-    import yaml
+def _submit_config(config_path: Path, overrides: list[str], select: str | None = None) -> "SubmitConfig":
     from hydra import compose, initialize_config_dir
     from hydra.core.global_hydra import GlobalHydra
     from omegaconf import OmegaConf
     from pydantic import ValidationError
-    from rich.markup import escape
 
     from nemo_gym.config.config_types import ConfigError
-    from nemo_gym.orchestration.api import HOST_ENV_REFS, SubmitConfig
-    from nemo_gym.orchestration.submit import is_inspectable, submit
+    from nemo_gym.orchestration.api import SubmitConfig
 
     _reject_scratch_namespace_additions(overrides)
-    config_path = Path(args.config).resolve()
+    config_path = config_path.resolve()
     # Hydra composes by stem, so a missing path would surface from `compose` as a `MissingConfigException`
     # traceback whose search-path dump never names the offending path. Check up front instead.
     if not config_path.is_file():
@@ -552,12 +552,12 @@ def _eval_submit(args: argparse.Namespace, overrides: list[str]) -> None:
     driver = resolved.get("driver")
     available = driver.get("benchmarks") if isinstance(driver, dict) else None
     if (
-        args.select is not None
+        select is not None
         and isinstance(available, dict)
         and available
         and all(isinstance(name, str) for name in available)
     ):
-        selected = [name.strip() for name in args.select.split(",") if name.strip()]
+        selected = [name.strip() for name in select.split(",") if name.strip()]
         if not selected:
             raise ConfigError(
                 f"--select was given no benchmark names. Available: {', '.join(available)}. "
@@ -585,6 +585,85 @@ def _eval_submit(args: argparse.Namespace, overrides: list[str]) -> None:
             parts.append(f"invalid configuration: {'; '.join(invalid)}")
         raise ConfigError(f"Submit config '{config_path}' is invalid: {'. '.join(parts)}.") from e
 
+    return config
+
+
+@exit_cleanly_on_config_error
+def _eval_sweep(args: argparse.Namespace, overrides: list[str]) -> None:
+    """Validate every cell before dispatch and journal each independent submission."""
+    from uuid import uuid4
+
+    import yaml
+    from pydantic import BaseModel, ConfigDict, Field
+
+    from nemo_gym.config.config_types import ConfigError
+    from nemo_gym.orchestration.submit import submit
+
+    class Cell(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        config: Path
+        overrides: list[str] = []
+        select: str | None = None
+
+    class Sweep(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        cells: dict[str, Cell] = Field(min_length=1)
+
+    path = Path(args.config).resolve()
+    try:
+        sweep = Sweep.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
+    except (OSError, yaml.YAMLError, ValueError) as exc:
+        raise ConfigError(
+            f"Invalid sweep manifest {path}. Expected named cells with config, overrides and select."
+        ) from exc
+    configs = {
+        name: _submit_config(path.parent / cell.config, [*cell.overrides, *overrides], cell.select)
+        for name, cell in sweep.cells.items()
+    }
+    if args.resolve_only:
+        print(json.dumps({"cells": {name: list(config.driver.benchmarks) for name, config in configs.items()}}))
+        return
+    if args.dry_run:
+        for config in configs.values():
+            submit(config, dry_run=True)
+        return
+    sweep_id = f"sweep-{uuid4().hex}"
+    journal = path.with_name(f"{sweep_id}.jsonl")
+    failed = False
+    with journal.open("x", encoding="utf-8") as stream:
+        print(json.dumps({"sweep_id": sweep_id, "journal": str(journal)}), flush=True)
+        for name, config in configs.items():
+            entry = {"sweep_id": sweep_id, "cell": name}
+            print(json.dumps({**entry, "status": "submitting"}), file=stream, flush=True)
+            try:
+                record = submit(config)
+                if record is None:
+                    raise RuntimeError("No submission receipt")
+                receipt = {
+                    **entry,
+                    "gym_job_id": record.gym_job_id,
+                    "status": "failed" if record.failed else "submitted",
+                }
+            except Exception as exc:
+                # A lost submit reply may already have dispatched a job. Leave reconciliation to the operator.
+                receipt = {**entry, "status": "unknown", "error_type": type(exc).__name__}
+            print(json.dumps(receipt), file=stream, flush=True)
+            print(json.dumps(receipt), flush=True)
+            failed |= receipt["status"] != "submitted"
+    if failed:
+        raise ConfigError(f"Some sweep cells have failed or uncertain submissions. Check {journal} before retrying.")
+
+
+@exit_cleanly_on_config_error
+def _eval_submit(args: argparse.Namespace, overrides: list[str]) -> None:
+    import rich
+    import yaml
+    from rich.markup import escape
+
+    from nemo_gym.orchestration.api import HOST_ENV_REFS
+    from nemo_gym.orchestration.submit import is_inspectable, submit
+
+    config = _submit_config(Path(args.config), overrides, args.select)
     if args.resolve_only:
         # Same form persist() writes as the run's record, so the two diff and hash alike.
         if args.json:
@@ -1527,6 +1606,25 @@ COMMANDS = {
             REWARD_DIRECTION,
         ),
     ),
+    "env describe": Command(
+        target="nemo_gym.cli.env:describe_config",
+        summary="Print active server configuration schemas and defaults as JSON.",
+        flags=(
+            Flag(
+                register=lambda p: p.add_argument(
+                    "--config-paths",
+                    "--config",
+                    dest="config",
+                    action="append",
+                    required=True,
+                    help="Comma-separated config paths, repeatable.",
+                ),
+                translate_to_hydra=lambda args: [f"+config_paths=[{','.join(args.config)}]"],
+            ),
+            SEARCH_DIR,
+            JSON,
+        ),
+    ),
     "env resolve": Command(
         target="nemo_gym.cli.env:dump_config",
         summary="Resolve the final config from configs, flags, and overrides.",
@@ -1971,6 +2069,30 @@ COMMANDS = {
                 "Materialized inputs JSONL fed to rollout collection.",
             ),
             _value_flag("rollouts", "rollouts_jsonl_fpath", "Rollouts JSONL produced by collection."),
+        ),
+    ),
+    "eval sweep": Command(
+        target=_eval_sweep,
+        summary="Validate and submit named cells from a sweep manifest.",
+        flags=(
+            Flag(
+                register=lambda p: p.add_argument(
+                    "--config",
+                    "-c",
+                    required=True,
+                    help="YAML with cells.<name>.config and optional overrides and select.",
+                )
+            ),
+            Flag(
+                register=lambda p: p.add_argument(
+                    "--resolve-only", action="store_true", help="Validate all cells and list selected benchmarks."
+                )
+            ),
+            Flag(
+                register=lambda p: p.add_argument(
+                    "--dry-run", action="store_true", help="Render every cell without submitting."
+                )
+            ),
         ),
     ),
     "eval submit": Command(

@@ -808,7 +808,9 @@ def validate_server_configs(global_config_dict: DictConfig, server_types: Iterab
             problems.append(ServerConfigProblem(block_path, f"could not resolve the block: {error}"))
             continue
         try:
-            config_class.model_validate(server_config)
+            parsed = config_class.model_validate(server_config)
+            if global_config_dict.get("harbor_target") and hasattr(parsed, "validate_sandbox"):
+                parsed.validate_sandbox()
         except ValidationError as error:
             problems.extend(
                 ServerConfigProblem(
@@ -819,7 +821,59 @@ def validate_server_configs(global_config_dict: DictConfig, server_types: Iterab
                 )
                 for detail in error.errors()
             )
+        except ValueError as error:
+            problems.append(ServerConfigProblem(block_path, str(error), config_class.__name__))
     return problems
+
+
+@exit_cleanly_on_config_error
+def describe_config() -> None:
+    """Describe the active Hydra blocks without starting servers or exporting credentials."""
+    # Schema inspection uses declared defaults, never credentials inherited by this process.
+    OmegaConf.register_new_resolver("oc.env", lambda key, default=None: default, replace=True, use_cache=False)
+    try:
+        config = get_global_config_dict(
+            global_config_dict_parser_config=GlobalConfigDictParserConfig(
+                offline=True, hide_secrets=True, skip_load_from_dotenv=True
+            )
+        )
+        print(json.dumps(_describe_blocks(config), sort_keys=True))
+    finally:
+        OmegaConf.register_new_resolver("oc.env", _oc_env, replace=True, use_cache=False)
+
+
+def _describe_blocks(config: DictConfig) -> dict[str, object]:
+    from nemo_gym.config.secret_utils import hide_secrets_in_container
+
+    blocks = {}
+    for server in _configured_servers(config):
+        block = f"{server.top_level_path}.{server.server_type}.{server.name}"
+        entry = server.dir_path / server.entrypoint_fpath
+        try:
+            model = _entrypoint_config_class(entry, f"nemo_gym_describe.{block}")
+            schema = model.model_json_schema()
+        except Exception as error:
+            raise ConfigError(
+                f"Cannot describe {block} from {entry} ({type(error).__name__}). Check its dependencies."
+            ) from error
+        defaults = {
+            name: field["default"] for name, field in schema.get("properties", {}).items() if "default" in field
+        }
+        for name, field in model.model_fields.items():
+            key = (
+                next(iter(field.validation_alias.choices))
+                if hasattr(field.validation_alias, "choices")
+                else field.alias or name
+            )
+            if key in server.config or name in server.config:
+                try:
+                    value = server.config[key if key in server.config else name]
+                except OmegaConfBaseException:
+                    defaults.pop(key, None)
+                    continue
+                defaults[key] = OmegaConf.to_container(value, resolve=False) if OmegaConf.is_config(value) else value
+        blocks[block] = {"schema": schema, "defaults": hide_secrets_in_container(defaults)}
+    return blocks
 
 
 @exit_cleanly_on_config_error

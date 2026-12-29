@@ -16,6 +16,7 @@ import argparse
 import json
 import re
 import sys
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -23,7 +24,7 @@ from hydra.errors import ConfigCompositionException
 from pytest import MonkeyPatch
 
 import nemo_gym.orchestration.submit as submit_module
-from nemo_gym.cli.main import _eval_submit, build_parser, main
+from nemo_gym.cli.main import _eval_submit, _eval_sweep, build_parser, main
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.orchestration.api import SlurmComputeConfig, SubmitConfig
 from nemo_gym.orchestration.executors.base import BaseExecutor
@@ -58,6 +59,40 @@ def _capture_submit(monkeypatch: MonkeyPatch) -> dict:
 
     monkeypatch.setattr(submit_module, "submit", fake_submit)
     return captured
+
+
+def test_sweep_validates_before_dispatch_and_tracks_cells(tmp_path, monkeypatch: MonkeyPatch) -> None:
+    base = {"services": {"svc": SERVICE}, "compute": COMPUTE, "driver": DRIVER, "job": JOB}
+    (tmp_path / "base.yaml").write_text(yaml.safe_dump(base))
+    manifest = tmp_path / "sweep.yaml"
+    cells = {
+        "first": {"config": "base.yaml"},
+        "second": {"config": "base.yaml", "overrides": ["services.svc.model=other"]},
+    }
+    manifest.write_text(yaml.safe_dump({"cells": cells}))
+    seen = []
+
+    def submit(config):
+        seen.append(config.services["svc"].model)
+        return SimpleNamespace(gym_job_id=f"job-{len(seen)}", failed=[])
+
+    monkeypatch.setattr(submit_module, "submit", submit)
+    _eval_sweep(_args(manifest, resolve_only=True), [])
+    assert not seen
+    _eval_sweep(_args(manifest), [])
+    assert seen == ["org/model", "other"]
+    (journal,) = tmp_path.glob("sweep-*.jsonl")
+    receipts = [json.loads(line) for line in journal.read_text().splitlines()]
+    assert {row["sweep_id"] for row in receipts} == {journal.stem}
+    assert [(row["cell"], row["gym_job_id"]) for row in receipts if row["status"] == "submitted"] == [
+        ("first", "job-1"),
+        ("second", "job-2"),
+    ]
+    cells["second"]["select"] = "absent"
+    manifest.write_text(yaml.safe_dump({"cells": cells}))
+    with pytest.raises((ConfigError, SystemExit)):
+        _eval_sweep(_args(manifest), [])
+    assert seen == ["org/model", "other"]
 
 
 class TestEvalSubmitFlatConfig:
