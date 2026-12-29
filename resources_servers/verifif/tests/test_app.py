@@ -16,6 +16,7 @@
 """Unit tests for the VerifIF Resource Server."""
 
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -137,6 +138,29 @@ class TestTuringVIFApp:
         )
 
         with pytest.raises(JudgeError, match="judge timeout"):
+            asyncio.run(server.verify(request))
+
+    @pytest.mark.parametrize(
+        ("status", "body"),
+        [(401, b'{"error":{"code":"invalid_api_key"}}'), (429, b'{"error":{"code":"insufficient_quota"}}')],
+    )
+    def test_permanent_judge_failure_raises_judge_error(
+        self, monkeypatch: pytest.MonkeyPatch, status: int, body: bytes
+    ) -> None:
+        """A judge that rejects the key or has no quota left makes verify raise JudgeError too, not score the row."""
+        # Only the HTTP call is replaced, so the judge client itself raises its PermanentEndpointError.
+        reply = SimpleNamespace(status=status, content=SimpleNamespace(read=AsyncMock(return_value=body)))
+        monkeypatch.setattr("nemo_gym.client.openai_client.request", AsyncMock(return_value=reply))
+        server = self._create_server()
+        request = self._create_real_request(
+            instructions=[],
+            response_content="A polite answer.",
+            llm_judge=[
+                LLMJudgeItem(uid=1, content="Is the response polite?", source="user", is_misalignment_check=False)
+            ],
+        )
+
+        with pytest.raises(JudgeError, match=f"PermanentEndpointError: {status}, message="):
             asyncio.run(server.verify(request))
 
     def test_validator_imports(self) -> None:

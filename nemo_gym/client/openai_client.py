@@ -371,6 +371,10 @@ def _error_body_is_permanent_auth(content: bytes | str) -> bool:
 class PermanentEndpointError(ClientResponseError):
     """The upstream key is spent or unauthorized; further calls on this client skip the wire."""
 
+    def __str__(self) -> str:
+        # aiohttp's __str__ reads the URL from request_info, which is None here; the message already names the URL.
+        return f"{self.status}, message={self.message!r}"
+
 
 REQUEST_ID_HEADER = "X-Request-Id"
 
