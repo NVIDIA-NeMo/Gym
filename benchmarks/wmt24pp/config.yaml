@@ -17,6 +17,7 @@ wmt24pp_wmt_translation_simple_agent:
       datasets:
       - name: wmt24pp
         type: benchmark
+        taskset: wmt24pp
         jsonl_fpath: benchmarks/wmt24pp/data/wmt24pp_benchmark.jsonl
         prompt_config: benchmarks/wmt24pp/prompts/default.yaml
         prepare_script: benchmarks/wmt24pp/prepare.py

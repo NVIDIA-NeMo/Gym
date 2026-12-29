@@ -10,6 +10,7 @@ import os
 import pwd
 import shutil
 import socket
+import sysconfig
 import tempfile
 from pathlib import Path
 
@@ -105,7 +106,7 @@ def configure_cache(root: str) -> Path:
     paths = [str(cache / "npm-prefix/bin")]
     if helper:
         paths.extend(str(Path(helper) / directory) for directory in ("usr/bin", "usr/sbin"))
-        libraries = str(Path(helper) / "usr/lib/x86_64-linux-gnu")
+        libraries = str(Path(helper) / "usr/lib" / sysconfig.get_config_var("MULTIARCH"))
         existing_libraries = os.environ.get("LD_LIBRARY_PATH", "")
         os.environ["LD_LIBRARY_PATH"] = libraries + (os.pathsep + existing_libraries if existing_libraries else "")
         shell = Path(helper) / "usr/bin/busybox"

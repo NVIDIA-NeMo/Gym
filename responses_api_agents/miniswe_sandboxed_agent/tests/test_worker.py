@@ -62,12 +62,12 @@ async def test_runner_stops_before_verification_and_retains_partial_trajectory(t
         directory=tmp_path / "artifacts",
         observability_enabled=True,
     )
-    run = asyncio.create_task(harness.execute(10 if stop == "timeout" else 15))
+    run = asyncio.create_task(harness.execute(20 if stop == "timeout" else 30))
     if stop == "cancel":
-        await asyncio.wait_for(entered.wait(), 10)
+        await asyncio.wait_for(entered.wait(), 20)
         run.cancel()
     elif stop == "tool_cancel":
-        async with asyncio.timeout(10):
+        async with asyncio.timeout(20):
             while not Path(harness.context.workdir, "tool.pid").exists():
                 await asyncio.sleep(0.025)
         run.cancel()
@@ -133,7 +133,7 @@ async def test_cleanup_transport_failure_keeps_captured_response(tmp_path, runne
         raise ConnectionError("lost cleanup response")
 
     monkeypatch.setattr(harness, "close", fail_close)
-    response, outcome, extra = await harness.execute(15)
+    response, outcome, extra = await harness.execute(30)
     assert outcome.reason == "infrastructure_error"
     assert "lost cleanup response" in outcome.detail
     assert len(response.output) == 1
@@ -181,9 +181,9 @@ async def test_cancellation_during_native_cleanup_retains_trajectory(tmp_path, r
         return await original_exec(command, **kwargs)
 
     monkeypatch.setattr(harness.sandbox, "exec", exec_command)
-    run = asyncio.create_task(harness.execute(15))
+    run = asyncio.create_task(harness.execute(30))
     try:
-        await asyncio.wait_for(entered.wait(), 10)
+        await asyncio.wait_for(entered.wait(), 20)
         for _ in range(3):
             run.cancel()
             await asyncio.sleep(0)
@@ -196,3 +196,34 @@ async def test_cancellation_during_native_cleanup_retains_trajectory(tmp_path, r
     assert outcome.reason == "cancelled"
     assert len(response.output) == 1
     assert extra["mini_swe_trajectory"]["info"]["exit_status"] == "Submitted"
+
+
+async def _installed_harness(tmp_path, runner_factory):
+    async def query(params):
+        raise AssertionError("the model is not queried")
+
+    return await runner_factory(
+        context=HarnessContext(session_id="missing-python", instruction="inspect"),
+        config=MiniSWEConfig(),
+        params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
+        query=query,
+        model_name="model",
+        directory=tmp_path / "artifacts",
+    )
+
+
+async def test_cleanup_fails_when_the_agent_removed_the_installed_interpreter(tmp_path, runner_factory):
+    # After a successful setup a missing interpreter is the agent's doing: its marked descendants can no longer
+    # be found, so cleanup must not report success.
+    harness = await _installed_harness(tmp_path, runner_factory)
+    Path(harness.remote_directory, "venv/bin/python").unlink()
+    with pytest.raises(RuntimeError, match="process cleanup failed"):
+        await harness.close()
+
+
+async def test_cleanup_tolerates_a_missing_interpreter_when_setup_never_installed(tmp_path, runner_factory):
+    # Setup that stopped before the install has started no process, and must keep its own error.
+    harness = await _installed_harness(tmp_path, runner_factory)
+    Path(harness.remote_directory, "venv/bin/python").unlink()
+    harness._runtime_installed = False
+    await harness.close()

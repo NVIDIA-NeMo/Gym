@@ -39,10 +39,11 @@ import yaml
 from fastapi import HTTPException, Request
 from minisweagent.config import builtin_config_dir, get_config_path
 from minisweagent.run.extra.swegym_runner import _main as run_swegym
-from pydantic import ConfigDict, Field, JsonValue
+from pydantic import ConfigDict, Field, JsonValue, model_validator
 
 from nemo_gym.agents import (
     AGENT_TIMEOUT_METADATA_KEY,
+    ROLLOUT_STOP_METADATA_KEY,
     AgentCloseSessionResponse,
     AgentOutcome,
     AgentSeedRejectedError,
@@ -52,12 +53,15 @@ from nemo_gym.agents import (
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     Body,
+    ModelSidecarConfig,
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
     assert_model_url_reachable_from_sandbox,
+    check_sandbox_access_env,
     resolve_agent_timeout,
     restrict_sandbox_network,
+    start_model_sidecar,
 )
 from nemo_gym.config import (
     ModelServerRef,
@@ -67,7 +71,9 @@ from nemo_gym.config import (
 )
 from nemo_gym.core import (
     AGENT_INVALID_OUTPUT,
+    AGENT_LIMIT,
     AGENT_RUN_ERROR,
+    AGENT_TIMEOUT,
     MODEL_CONTEXT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
@@ -167,9 +173,21 @@ class MiniSWEAgentConfig(BaseResponsesAPIAgentConfig):
             "one refuses any value other than `inherit`."
         ),
     )
+    model_sidecar: ModelSidecarConfig | None = None
     sandbox_install_timeout_seconds: float = Field(default=900, gt=0, allow_inf_nan=False)
     # The longest a run may take; a task's own agent timeout can only shorten it.
     sandbox_runner_timeout_seconds: float = Field(default=28800, gt=0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def validate_model_sidecar(self) -> "MiniSWEAgentConfig":
+        if self.model_sidecar is not None and self.model_server.name != "policy_model":
+            raise ValueError("model_sidecar requires the policy_model vLLM model server")
+        if self.model_sidecar is not None and (
+            self.model_sidecar.max_lifetime_s
+            < self.sandbox_runner_timeout_seconds + self.session_close_timeout_seconds
+        ):
+            raise ValueError("model_sidecar.max_lifetime_s must cover the run and the session close")
+        return self
 
 
 class MiniSWEAgentRunRequest(BaseRunRequest):
@@ -254,8 +272,15 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
         return True
 
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
-        """Read the exit status mini-SWE 2.4.6 records when a model call fails; tested on that release."""
+        """Read the limit that ended the run, or the exit status mini-SWE 2.4.6 records when a model call fails.
+
+        Tested on that release. ``timed_out`` says the run's deadline stopped mini-SWE after a model call returned.
+        """
         exit_status = native_result.get("exit_status")
+        if native_result.get("timed_out") or exit_status == "TimeExceeded":
+            return AgentOutcome(failure_kind=AGENT_TIMEOUT)
+        if exit_status == "LimitsExceeded":
+            return AgentOutcome(failure_kind=AGENT_LIMIT)
         if _context_overflow(exit_status, str(native_result.get("error") or "")):
             return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
         status = native_result.get("status_code")
@@ -295,7 +320,11 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
             )
         mcp_grants = [access for access in grants if isinstance(access, MCPToolAccess)]
         owns_sandbox = body.sandbox_access is None
+        if self.config.model_sidecar is not None and self._token_id_capture_configured():
+            raise AgentSeedRejectedError("mini-SWE model_sidecar cannot export training-token capture")
         if owns_sandbox:
+            if self.config.model_sidecar is not None:
+                raise AgentSeedRejectedError("mini-SWE model_sidecar requires a borrowed task sandbox")
             if self.config.sandbox_provider is None:
                 raise AgentSeedRejectedError("mini-SWE requires sandbox_access or a configured sandbox_provider")
             provider_ref = self.config.sandbox_provider
@@ -310,6 +339,7 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
                 raise AgentSeedRejectedError(
                     "mini-SWE network_access applies only to a sandbox it starts, not a borrowed one"
                 )
+            check_sandbox_access_env(access, harness="mini-SWE")
             provider_ref = access.connection.provider_config_ref
             workdir = access.workdir
         if (
@@ -325,10 +355,11 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
         # mini-SWE calls the Model Server from inside the sandbox, where a loopback URL is the sandbox itself.
         try:
             provider_config = resolve_provider_config(provider_ref, global_config)
-            assert_model_url_reachable_from_sandbox(
-                self.resolve_model_base_url(self.config.model_server.name, body.episode_id.capture_key),
-                provider_name=next(iter(provider_config), None),
-            )
+            if self.config.model_sidecar is None:
+                assert_model_url_reachable_from_sandbox(
+                    self.resolve_model_base_url(self.config.model_server.name, body.episode_id.capture_key),
+                    provider_name=next(iter(provider_config), None),
+                )
             spec = None
             if owns_sandbox:
                 settings = dict(self.config.sandbox_config)
@@ -407,6 +438,14 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
             await state.install(timeout=self.config.sandbox_install_timeout_seconds)
             state.task_context = {} if owns_sandbox else await state.read_task_context()
             state.mcp_servers, state.required_mcp_servers = self._mcp_servers(mcp_grants, state.task_context)
+            if self.config.model_sidecar is not None:
+                state.session.model_sidecar = await start_model_sidecar(
+                    sandbox,
+                    global_config,
+                    self.config.model_sidecar,
+                    rollout_id=body.episode_id.capture_key,
+                    on_launch=state.session.hold_model_sidecar,
+                )
         except BaseException as error:
             try:
                 await state.close(self.config.session_close_timeout_seconds)
@@ -471,6 +510,9 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
         observations = state.observations or AgentObservationBundle(
             source="mini_swe", gaps=[ObservationGap(code="observation_capture_failed")]
         )
+        if (gap := state.session.model_sidecar_gap()) is not None:
+            observations = observations.model_copy(deep=True)
+            observations.gaps.append(gap)
         return AgentCloseSessionResponse(
             agent_session_id=state.request.agent_session_id,
             agent_observations=observations,
@@ -527,9 +569,12 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
             model_kwargs["extra_body"] = {"max_output_tokens": model_kwargs.pop("max_output_tokens")}
         directory = state.session.session_dir
         capture_key = state.request.episode_id.capture_key
+        sidecar = state.session.model_sidecar
+        model_base_url = self.resolve_model_base_url(self.config.model_server.name, capture_key)
+        if sidecar is not None:
+            model_base_url = sidecar.local_url(model_base_url)
         model_kwargs.update(
-            # The sandbox reaches the Model Server directly; the rollout prefix keeps its calls correlated.
-            api_base=self.resolve_model_base_url(self.config.model_server.name, capture_key),
+            api_base=model_base_url,
             api_key="gym",
             timeout=max(1, timeout),
             max_retries=0,
@@ -746,7 +791,16 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
         if projection.usage is None and (projection.responses or projection.model_calls):
             state.observations.gaps.append(ObservationGap(code="usage_unavailable"))
         response = self.report_rollout_stop(response, state.session)
-        return self.report_outcome(response, native_result)
+        # A rollout stop is not a limit: its response carries the stop's marker and no failure kind, whatever the
+        # run had saved as its own exit status when the stop arrived.
+        if ROLLOUT_STOP_METADATA_KEY in (response.metadata or {}):
+            return response
+        if response.status == "incomplete" and termination == "ContextWindowExceededError":
+            return self.report_context_limit(response)
+        # A deadline before any model call returned is failed (``AgentDeadline``): it stays ``unknown`` and is
+        # retried, because nothing shows the model had a chance to work.
+        deadline = timed_out and not failed and not state.session.expired
+        return self.report_outcome(response, {**native_result, "timed_out": deadline})
 
     async def responses(
         self,

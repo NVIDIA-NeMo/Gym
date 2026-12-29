@@ -114,10 +114,6 @@ def session(tmp_path, mode="normal"):
         "TASK_TEST": "task-value",
         "HOME": str(tmp_path / "task-home"),
         "XDG_CONFIG_HOME": str(tmp_path / "task-config"),
-        "POOL_REMOTE_SINK": "must-not-inherit",
-        "POOLSIDE_API_KEY": "must-not-inherit",
-        "OPENAI_BASE_URL": "http://must-not-inherit",
-        "OPENAI_API_KEY": "must-not-inherit",
     }
     sandbox = LocalSandbox()
     return PoolSession(

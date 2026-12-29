@@ -1,16 +1,5 @@
-# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 
 """Apptainer provider implementation."""
 
@@ -32,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar
 
+from nemo_gym.core.run_session_secrets import without_run_session_secrets
 from nemo_gym.sandbox.providers.base import (
     SandboxCapabilities,
     SandboxCreateError,
@@ -107,7 +97,9 @@ def _require_apptainer(bin_path: str | None = None) -> str:
 
 
 def _apptainer_subprocess_env(bin_path: str | None) -> dict[str, str]:
-    env = os.environ.copy()
+    # Apptainer passes this environment into the container, where code a model wrote runs, so the secrets a server
+    # signs its sessions with stay out of it.
+    env = without_run_session_secrets(os.environ)
     if bin_path:
         env["PATH"] = f"{bin_path}:{env.get('PATH', '')}"
     return env

@@ -113,11 +113,11 @@ with an installed Gym (`pip install nemo-gym` or `uv add nemo-gym`). Four rules 
    stops with an error naming both paths rather than silently using the built-in one. A directory without an
    entrypoint, such as a local copy of a built-in server's `data/`, is not treated as a server.
 2. **Your repository's own `pyproject.toml` is fine.** Gym treats the directory two levels above a server as a
-   Gym source checkout only if its `pyproject.toml` declares the `nemo-gym` project. Otherwise each server
-   venv gets Gym from your environment: your editable Gym checkout if Gym is installed from one, else the
-   version installed in your environment, from the package index. The server's own `nemo-gym` requirement,
-   in `requirements.txt` or in its `pyproject.toml` dependencies, is replaced by that Gym even with a version
-   pin, keeping its extras; other local paths such as `-e ../..` are kept.
+   Gym source checkout only if its `pyproject.toml` declares the `nemo-gym` project. Otherwise the server venv
+   uses the parent environment's editable checkout or recorded Git commit, when available. Other installs
+   resolve the parent's version from the package index. NeMo Gym replaces the server's own `nemo-gym`
+   requirement in `requirements.txt` or `pyproject.toml` and keeps its extras and other local paths such as
+   `-e ../..`.
 3. **`--agent` takes the agent instance name**, the top-level key in your config (for example
    `my_env_simple_agent`), not the agent type under `responses_api_agents` (for example `simple_agent`). An
    unknown name lists the agent instances in the run.
@@ -367,6 +367,25 @@ Checkpointing is off unless the top-level `checkpoint` block sets `enabled: true
 See [Make a Resources Server Checkpointable](/main/environment-tutorials/checkpointable-resources-server) and
 [Make a Harness Checkpointable](/main/agent-server/checkpointable-harness).
 
+### Keys Gym Reads from a Server Block
+
+Gym reads some keys of a server's block itself, whether or not the server's own config class declares them:
+
+- in every block, the keys Gym validates there, such as `entrypoint`, `host` and `port`
+- in the block of a resources server or an agent server, `datasets` and the catalog metadata, such as `description`,
+  `value` and `verified`
+- in the block of an agent server, the bindings `resources_server` and `model_server`
+- in the block of a resources server, the pairing declarations `allowed_agents` and `allowed_model_types`, and
+  `grading_mode`, which an environment manifest mirrors
+
+`nemo_gym.config` exports the key names `allowed_agents` and `allowed_model_types` as `ALLOWED_AGENTS_KEY_NAME` and
+`ALLOWED_MODEL_TYPES_KEY_NAME`.
+
+The config class of a resources server, an agent server or a model server ignores a key that it does not declare,
+unless the class forbids extra keys, so a misspelled setting keeps its default. A class that forbids extra keys
+refuses the keys that Gym reads too, unless it declares them.
+The config class of an environment server forbids extra keys, so its block holds only the fields of that class.
+
 ### Model Server Fields
 
 ```yaml
@@ -392,7 +411,7 @@ my_resource:                                  # Server ID (your choice — agent
     example_single_tool_call:                   # Implementation (must match a directory in resources_servers/)
       entrypoint: app.py                      # Python file to run
       domain: agent                           # Server category (see values below)
-      verified: false                         # Passed reward profiling and training checks (default: false)
+      verified: false                         # Benchmark has been baselined and reviewed (default: false)
       description: "Short description"        # Server description
       value: "What this improves"             # Training value provided
       allowed_agents: [my_agent]              # Optional: agents that score this task correctly
@@ -497,16 +516,40 @@ wandb_api_key: your-wandb-key
 
 Masking follows static config references to their source values, including shared header mappings and URL passwords, while keeping ordinary headers and unrelated unresolved expressions intact. It inspects supported `oc.env`, `oc.select` and static-input `oc.decode` expressions without evaluating resolvers. Dynamic references, custom resolvers and runtime-backed decoding such as `oc.decode` of an environment value cannot be inspected safely, so the route refuses to serve those credential configs. Use static references or the supported expressions for credential values, and static references for header mappings.
 
+### The Run's Token on Orchestration Routes
+
+**`require_run_token`** — Whether every Gym server answers its orchestration routes only for callers that send the run's token.
+
+- **Default:** `false`. The launcher (`gym env start`, or anything that starts servers through it) still makes one random token per run. Every server it starts gets the token through the `NEMO_GYM_RUN_TOKEN` environment variable, and Gym's server client sends it in the `X-NeMo-Gym-Run-Token` header with every call to another server. Nothing checks it, and the launcher writes no token file.
+- **Why:** code in a sandbox can often reach the servers over the network, and a caller's address does not tell it apart from the run's own servers: a provider's port forwarder can make sandbox traffic arrive from loopback.
+- **Routes it covers:**
+  - Agent servers: `/run`, `/aggregate_metrics`, `/v1/agent_sessions` (with `/close` and `/capabilities`), and `/rollouts/{rollout_id}/stop`.
+  - Resources servers: `/seed_session`, `/prepare_sandbox`, `/close_session`, `/verify`, `/aggregate_metrics`, `/reverify_mode`, the task state routes `/task_state` and `/task_state/release` on a server that serves them, and, on a server whose tools run in a tool sidecar, `/tool_sidecar/import_state`.
+  - Environment servers: `/run` and `/aggregate_metrics`, and `/reverify` on `single_agent_turn` and `single_agent_turn_legacy`.
+
+  A call without the token gets HTTP 401. Routes that code in a sandbox calls with a credential of its own stay open: tool routes (session cookie), `/mcp` (MCP session token), an Environment Server's tool routes (episode token), model inference, an agent's own routes and health checks. A server adds routes of its own through `run_token_routes()`. A server class whose routes code in a sandbox can reach can require the token in every run with `requires_run_token = True`.
+
+  An agent calls the tool a model selected without the token: a caller of the agent's `/v1/responses` chooses its tools, and the model may name any route, so a route that requires the token cannot be reached through a tool call. An agent that sends such a call with Gym's server client passes `send_run_token=False`.
+- **Clients in other processes:** with `require_run_token: true`, the launcher writes the token to a file under `~/.cache/nemo-gym/run-tokens/` (or the directory `NEMO_GYM_RUN_TOKEN_DIR` names) that only its user can read, once its head server holds its address, and removes it when the run stops; a run that is killed leaves it behind. On the launcher's host, a client that loads its config from the head server, such as `gym eval` started in another terminal, reads the token from that file and keeps the token of the head server it loaded its config from. On another host, or for a run whose servers require the token through their class alone, set `NEMO_GYM_RUN_TOKEN` in the client's environment, or set it before `gym env start` to give the run a token of your choice. An HTTP client other than Gym's sends the header itself.
+- **At startup:** with `require_run_token: true`, a server whose process has no token fails to start. The launcher refuses a reused venv (`skip_venv_if_present`) whose Gym does not send the token.
+
+The token never enters the config, so the head server never serves it. Docker, OpenSandbox, OpenShell and bwrap sandboxes do not get the server's environment. The local, Apptainer and Enroot providers leave the variable out of the environment they pass.
+
+<Warning>
+Code that the local or Apptainer provider runs shares the server's user, and its process table too unless Apptainer is started with `--containall`. So it can read the token from `/proc` or, when the run requires the token, from the token file: those providers do not keep the token from sandboxed code. The same holds for any process a server starts on its own host with its environment, such as a grader that runs model-written code as a child process or a harness that an agent starts on the agent's host: it inherits the token.
+</Warning>
+
 ### Multi-Node Configuration
 
 **`use_absolute_ip`** — Controls the default host servers bind to.
 
 - **Default:** `false` — servers use `127.0.0.1` (localhost).
 - **When to use:** Set to `true` for multi-node setups (e.g. multi-node Ray clusters) where servers must communicate across machines.
-- **Effect:** When `default_host` is unset, resolves and uses the host's IP address (`gethostbyname(gethostname())`) instead of localhost. If lookup fails or returns a loopback or unspecified address, configuration fails with guidance to set a reachable address.
+- **Effect:** When `default_host` is unset, resolves and uses the host's IP address (`gethostbyname(gethostname())`) instead of localhost. If lookup fails or returns a loopback or unspecified address, configuration fails with guidance to set a reachable address. A task-folder run is the exception (see **Harbor runs**).
 - **Explicit address:** `default_host` takes precedence over automatic lookup, whether `use_absolute_ip` is `true` or `false`. For example, `+default_host=192.0.2.20` selects that address without consulting hostname lookup. A server's own `host` setting still takes precedence over this shared default.
 - **Scoping:** `absolute_ip_server_types` (a list of server types: `responses_api_models`, `responses_api_agents`, `resources_servers`, `environment_servers`) limits the resolved address to those types. Every other server, and the head server whose `/global_config_dict_yaml` endpoint returns the merged configuration (credentials masked; see below), keeps `127.0.0.1`; a server's own `host` still wins. Unset or `null` (the default) moves every server, the head included, as before. The list only scopes the resolved address: an explicit `default_host` applies to every server regardless.
-- **Harbor runs:** `gym eval run <target> --agent <agent>` sets `use_absolute_ip: true` and `absolute_ip_server_types: [responses_api_models]` by default when the harness declares that it calls the model from inside the sandbox (`calls_model_from_sandbox = True` on its agent class, read from the agent's entrypoint source) or its configuration sets `sandbox_model_base_url`: the model server advertises the node's address, the head server, the agent server and the environment server stay on loopback. An explicit config file or command-line setting can override either default (`++absolute_ip_server_types=null` exposes every server). Oracle validation and host-side harnesses do not enable it.
+- **Harbor runs:** `gym eval run <target> --agent <agent>` sets `use_absolute_ip: true` and `absolute_ip_server_types: [responses_api_models]` by default when the harness declares that it calls the model from inside the sandbox (`calls_model_from_sandbox = True` on its agent class, read from the agent's entrypoint source) or its configuration sets `sandbox_model_base_url`: the model server advertises the node's address, the head server, the agent server and the environment server stay on loopback. A task-folder run on your machine (not a `--benchmark` run, and not one `gym eval submit` sends to a cluster) also sets `absolute_ip_route_fallback: true`: when hostname lookup fails or returns a loopback address, as on many laptops (a macOS `*.local` name, Debian and Ubuntu's `127.0.1.1`), the model server advertises the address of the interface the default route leaves through, with a warning, and configuration fails only when there is no such address. An explicit config file or command-line setting can override either default (`++absolute_ip_server_types=null` exposes every server). Oracle validation and host-side harnesses do not enable it.
+- **Exposure:** A server listens only on the address it gets, not on `0.0.0.0`, and any machine that can reach that address and port can call it. The model server checks no credential on incoming calls and forwards them upstream with its configured API key; the head server's `/global_config_dict_yaml` endpoint returns the merged configuration, with credentials masked unless `head_server_serve_credentials` is `true`. On a shared network, such as a laptop's Wi-Fi or VPN, move only the servers that must be reachable.
 
 **`sidecar`** — Optional block that starts a local HTTP/2 PING proxy so requests to NVCF endpoints survive the 340 second idle limit.
 
@@ -603,6 +646,7 @@ builds:
   platform: linux/amd64
   enabled: true
   force: false
+  storage_root: /tmp/my-user/nemo-gym-buildah
 ```
 
 | Key | Default | Description |
@@ -612,13 +656,14 @@ builds:
 | `platform` | `linux/amd64` | Platform asked of the tool, and the one prepare records base and Compose images for, even when nothing is built. Set it to your sandboxes' platform: the server refuses a Compose task whose images were recorded for another. An image that comes out for another platform is refused, and so is an amd64 level above the baseline, such as `linux/amd64/v3`. |
 | `enabled` | `true` | `false` never builds: a task that needs a build runs only on an image an earlier prepare recorded that fits this run. Others are listed in `skipped.json`, and `gym eval run` then stops unless you pass `--skip-unloadable`. |
 | `force` | `false` | Also build the Dockerfile of a task that declares `docker_image`, and run the built image, as Harbor's `--force-build` does. |
+| `storage_root` | `/raid/scratch/<user>/nemo-gym-buildah` when `/raid/scratch` exists, else `nemo-gym-buildah` in the system temp folder | Absolute folder where buildah keeps its layers. Set it to node-local disk with enough room when `/raid/scratch` is missing or not yours to write. It applies only when the tool, named or detected, is buildah; podman and docker ignore it. Gym's own `containers.conf` and `registries.conf` go in its `nemo-gym-config` subfolder, so files of yours in the folder are left alone. |
 
 The hash is Harbor's hash of the task's `environment/` folder (of `tests/` for a separate verifier), so identical
 folders share one image. The tool pulls base images and pushes built ones with its own login
 (`buildah login`, `podman login` or `docker login`).
 
 - **buildah** runs as the user who runs Gym, with `chroot` isolation and the `vfs` storage driver, under
-  `/raid/scratch/<user>/nemo-gym-buildah` when `/raid/scratch` exists, else in the system temp folder. It reads each
+  `builds.storage_root`, by default `/raid/scratch/<user>/nemo-gym-buildah` when `/raid/scratch` exists, else in the system temp folder. It reads each
   build context (`environment/`, or a Compose service's `build.context`) in place inside the dataset folder. Its
   heredoc support fails on Lustre, so keep a dataset whose Dockerfiles use heredocs on local disk while it builds.
 - **buildah and podman** run with Gym's own `containers.conf`, layered over the host's, and `registries.conf`, which

@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 _T0=$(date +%s 2>/dev/null || echo 0)
 if ! cd $WORKING_DIRECTORY 2>/dev/null; then echo "GIT_CLEANUP skipped reason=no_workdir wd=$WORKING_DIRECTORY"; exit 0; fi
 git config --global --add safe.directory $WORKING_DIRECTORY 2>/dev/null

@@ -23,7 +23,7 @@ from nemo_gym.data.tasks.harbor.registry import ImageConfigError, platform_pair
 
 # The top-level configuration block that sets Dockerfile builds up, and the settings it takes.
 BUILDS_KEY = "builds"
-BUILD_SETTINGS = ("tool", "repository", "platform", "enabled", "force")
+BUILD_SETTINGS = ("tool", "repository", "platform", "enabled", "force", "storage_root")
 HYDRA_QUIET_OVERRIDES = (
     "hydra.run.dir=.",
     "hydra.output_subdir=null",
@@ -42,7 +42,10 @@ class BuildOptions:
     in the Docker daemon). ``platform`` is passed to the tool (default ``linux/amd64``). With ``enabled``
     false nothing is built, and the tasks that need a build are skipped with the loader's message. With
     ``force``, a task's Dockerfile is built even when the task declares ``[environment].docker_image``, as
-    Harbor's ``--force-build`` does, and the task then runs the built image.
+    Harbor's ``--force-build`` does, and the task then runs the built image. ``storage_root`` is the absolute
+    folder buildah keeps its layers in (default: see
+    :func:`nemo_gym.data.tasks.harbor.build_plan.default_storage_root`), applied only when the resolved tool
+    (named or detected) is buildah; podman and docker ignore it.
     """
 
     enabled: bool = True
@@ -50,6 +53,7 @@ class BuildOptions:
     repository: str | None = None
     platform: str | None = None
     force: bool = False
+    storage_root: Path | None = None
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any] | None) -> "BuildOptions":
@@ -78,12 +82,16 @@ class BuildOptions:
         if tool is not None and tool not in BUILD_TOOLS:
             raise ValueError(f"`{BUILDS_KEY}.tool` must be one of {', '.join(BUILD_TOOLS)}; got {tool!r}")
         _check_platform(block)
+        storage_root = _build_setting(block, "storage_root")
+        if storage_root is not None and not Path(storage_root).is_absolute():
+            raise ValueError(f"`{BUILDS_KEY}.storage_root` must be an absolute path; got {storage_root!r}")
         return cls(
             enabled=flags["enabled"],
             tool=tool,
             repository=_build_setting(block, "repository") or os.environ.get(REPOSITORY_ENV) or None,
             platform=_build_setting(block, "platform"),
             force=flags["force"],
+            storage_root=Path(storage_root) if storage_root is not None else None,
         )
 
 
@@ -126,25 +134,37 @@ def _merged_cli_config(overrides: list[str], config_files: Sequence[Path] = ()) 
     ``+``/``++`` overrides. Nothing is resolved here, so a provider block's credentials are not needed to
     read a sibling key. The full global config is still parsed once, at dispatch, with the run config added.
     """
-    from omegaconf import OmegaConf
+    from nemo_gym.config.global_config import GlobalConfigDictParser
 
-    from nemo_gym.config.global_config import CONFIG_PATHS_KEY_NAME, GlobalConfigDictParser, _load_config_yaml
-
-    parser = GlobalConfigDictParser()
     saved_argv = sys.argv
     # A side-effect-free Hydra parse: no outputs/<date>/<time> run folder and no logging reconfiguration,
     # which the one parse at dispatch keeps as its own.
     sys.argv = [saved_argv[0], *overrides, *HYDRA_QUIET_OVERRIDES]
     try:
-        cli = parser.parse_global_config_dict_from_cli()
+        cli = GlobalConfigDictParser().parse_global_config_dict_from_cli()
     finally:
         sys.argv = saved_argv
-    OmegaConf.set_struct(cli, False)
+    return merged_config(cli, config_files)
+
+
+def merged_config(top: Any, config_files: Sequence[Path] = ()) -> Any:
+    """``top`` merged over what it names, unresolved: ``config_files``, then the files ``top``'s (or ``env.yaml``'s)
+    ``config_paths`` name with what they inherit, then ``env.yaml``, then ``top`` itself, which wins.
+
+    ``top`` is the command line for ``gym eval run`` and the caller's overrides with the benchmark's config path for
+    the in-process API, so both read a setting from the same layers in the same order.
+    """
+    from omegaconf import OmegaConf
+
+    from nemo_gym.config.global_config import CONFIG_PATHS_KEY_NAME, GlobalConfigDictParser, _load_config_yaml
+
+    top = OmegaConf.create(top)
+    OmegaConf.set_struct(top, False)
     dotenv_path = _resolve_under_cwd_or_install("env.yaml")
     dotenv = _load_config_yaml(dotenv_path) if dotenv_path.exists() else OmegaConf.create({})
-    config_paths = OmegaConf.merge(dotenv, cli).get(CONFIG_PATHS_KEY_NAME) or []
-    _, extra_configs = parser.load_extra_config_paths([str(path) for path in config_paths])
-    return OmegaConf.merge(*(_load_config_yaml(path) for path in config_files), *extra_configs, dotenv, cli)
+    config_paths = OmegaConf.merge(dotenv, top).get(CONFIG_PATHS_KEY_NAME) or []
+    _, extra_configs = GlobalConfigDictParser().load_extra_config_paths([str(path) for path in config_paths])
+    return OmegaConf.merge(*(_load_config_yaml(path) for path in config_files), *extra_configs, dotenv, top)
 
 
 def _block_from_overrides(overrides: list[str], key: str, *, config_files: Sequence[Path] = ()) -> Any:
@@ -152,14 +172,18 @@ def _block_from_overrides(overrides: list[str], key: str, *, config_files: Seque
     absent. Only that node's own interpolations are evaluated, so a provider block's credentials are not needed
     to read a sibling key; a node that is configured but does not resolve (``builds: ${missing_profile}``) is
     reported as a configuration error rather than read as absent. Merged as :func:`_merged_cli_config` does."""
+    return select_resolved(_merged_cli_config(overrides, config_files), key)
+
+
+def select_resolved(config: Any, key: str) -> Any:
+    """The ``key`` node (dotted) of ``config``, resolved as :func:`_block_from_overrides` describes."""
     from omegaconf import OmegaConf
     from omegaconf.errors import InterpolationResolutionError
 
     from nemo_gym.config.global_config import translate_interpolation_error
 
-    merged = _merged_cli_config(overrides, config_files)
     try:
-        block = OmegaConf.select(merged, key)
+        block = OmegaConf.select(config, key)
         if not OmegaConf.is_config(block):
             return block
         return OmegaConf.to_container(block, resolve=True)

@@ -21,16 +21,18 @@ that returns canned payloads per ``url_path`` so the full episode loop can be
 exercised without any live server.
 """
 
+import logging
 from typing import Any, Callable
 from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
-from pytest import fixture, mark, raises
+from pytest import LogCaptureFixture, fixture, mark, raises
 from tenacity import RetryError, wait_none
 
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef, ResourcesServerRef
 from nemo_gym.core import (
+    FailureHeader,
     NeMoGymEasyInputMessage,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseOutputMessage,
@@ -42,10 +44,13 @@ from responses_api_agents.toolsandbox_agent.app import (
     ToolSandboxAgentRunRequest,
     _assistant_text,
 )
+from tests.helpers.run_token import reply_to_a_call_with_the_run_token
 
 
 class _FakeResp:
     """Minimal stand-in for an aiohttp response the harness consumes."""
+
+    ok = True
 
     def __init__(self, payload: dict[str, Any]) -> None:
         self._payload = payload
@@ -129,6 +134,9 @@ def _empty_response() -> dict[str, Any]:
         "tool_choice": "auto",
         "tools": [],
     }
+
+
+_RUN_TOKEN = "fake-run-token-for-tests"
 
 
 def _step_payload(done: bool, obs: list[dict[str, Any]] | None = None) -> dict[str, Any]:
@@ -285,6 +293,9 @@ class TestApp:
         self, agent_config: ToolSandboxAgentConfig
     ) -> None:
         class _RejectedResp(_FakeResp):
+            ok = False
+            content = MagicMock(read=AsyncMock(return_value=b"boom"))
+
             def raise_for_status(self) -> None:
                 raise aiohttp.ClientResponseError(request_info=MagicMock(), history=(), status=500, message="boom")
 
@@ -318,6 +329,45 @@ class TestApp:
         )
         assert "failed model call" in recorded.failure_reason
         assert log.report.failure_id is None
+
+    async def test_a_failed_model_call_keeps_the_runs_token_out_of_logs_and_failure_reports(
+        self, agent_config: ToolSandboxAgentConfig, caplog: LogCaptureFixture
+    ) -> None:
+        """Every ServerClient call carries the run's token, and an aiohttp error keeps its request's headers. The
+        warning the run logs, the failure it records and the failure header its reply carries keep the status and the
+        failure's kind, and not the token."""
+        model_calls = []
+        async with reply_to_a_call_with_the_run_token(
+            _RUN_TOKEN, 500, {"detail": "the model is overloaded"}
+        ) as rejected:
+
+            async def post(*, server_name: str, url_path: str, json: Any = None, cookies: Any = None) -> Any:
+                if url_path == "/seed_session":
+                    return _FakeResp(_seed_payload())
+                if url_path == "/v1/responses":
+                    model_calls.append(1)
+                    return _FakeResp(_function_call_response()) if len(model_calls) == 1 else rejected
+                if url_path == "/step":
+                    return _FakeResp(_step_payload(done=False))
+                return _FakeResp({"message": "closed", "success": True})
+
+            agent = self._make_agent(agent_config, post)
+            with caplog.at_level(logging.WARNING), RequestFailureLog.capture() as log:
+                await agent.responses(self._run_request())
+
+        assert len(model_calls) == 2
+        (recorded,) = [e for e in log.report.events.values() if e.operation == "scored_despite_failure"]
+        assert (recorded.boundary.value, recorded.failure_kind, recorded.stage) == (
+            "agent",
+            "agent_run_error",
+            "agent",
+        )
+        assert "failed model call" in recorded.failure_reason and "status=500" in recorded.failure_reason
+        assert "Error calling /v1/responses" in caplog.text and "status=500" in caplog.text
+        exported = FailureHeader.encode(log.reply_report(None))
+        assert exported
+        for text in (caplog.text, recorded.failure_reason, *exported.values()):
+            assert _RUN_TOKEN not in text
 
     async def test_an_invalid_model_response_on_a_later_turn_ends_the_run_and_is_recorded(
         self, agent_config: ToolSandboxAgentConfig

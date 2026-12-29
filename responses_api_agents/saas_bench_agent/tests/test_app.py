@@ -70,6 +70,37 @@ def grader(agent):
     return agent
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed", [False, True])
+async def test_fallback_cleanup_uses_recorded_worker_storage(agent, tmp_path, monkeypatch, failed):
+    output = tmp_path / "cancelled"
+    state = output / "enroot-state"
+    state.mkdir(parents=True)
+    journal = state / "fixture.enroot.pid"
+    journal.write_text("0")
+    roots = {"ENROOT_DATA_PATH": str(tmp_path / "child/data"), "ENROOT_RUNTIME_PATH": str(tmp_path / "child/runtime")}
+    (output / "cleanup-environment.json").write_text(json.dumps(roots))
+    calls = []
+
+    async def wait():
+        return 1 if failed else 0
+
+    async def create(*args, **kwargs):
+        calls.append(kwargs["env"])
+        return types.SimpleNamespace(wait=wait, returncode=1 if failed else 0)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create)
+    parent = {"ENROOT_DATA_PATH": str(tmp_path / "parent/data")}
+    if failed:
+        with pytest.raises(RuntimeError, match="App cleanup failed"):
+            await agent._stop_recorded_apps(output, parent)
+        assert journal.exists()
+    else:
+        await agent._stop_recorded_apps(output, parent)
+    assert calls[0]["ENROOT_DATA_PATH"] == roots["ENROOT_DATA_PATH"]
+    assert calls[0]["ENROOT_RUNTIME_PATH"] == roots["ENROOT_RUNTIME_PATH"]
+
+
 def request(identity="repeat-0"):
     return SaasBenchRunRequest.model_validate(
         {
@@ -184,6 +215,7 @@ async def test_cancellation_reaps_actual_worker_process(agent, monkeypatch):
     original = asyncio.create_subprocess_exec
 
     async def launch(*args, **kwargs):
+        assert kwargs["stdin"] == asyncio.subprocess.DEVNULL
         process = await original(*args, **kwargs)
         child.append(process)
         created.set()

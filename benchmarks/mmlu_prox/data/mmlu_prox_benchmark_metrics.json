@@ -5,7 +5,9 @@
     "prepare_script": "benchmarks/mmlu_prox/prepare.py",
     "prompt_config": "benchmarks/prompts/generic/default.yaml",
     "num_repeats": 1,
-    "Number of examples": 0,
+    "prepare_project": null,
+    "prepare_dependencies": [],
+    "Number of examples": 341011,
     "Number of tools": {
         "Total # non-null values": 0,
         "Average": 0.0,
@@ -33,5 +35,25 @@
         "Min": 0.0,
         "Max": 0.0,
         "Standard deviation": 0.0
+    },
+    "question": {
+        "unique_count": 341011,
+        "total_count": 341011
+    },
+    "expected_answer": {
+        "unique_count": 10,
+        "total_count": 341011
+    },
+    "language": {
+        "unique_count": 29,
+        "total_count": 341011
+    },
+    "category": {
+        "unique_count": 14,
+        "total_count": 341011
+    },
+    "uuid": {
+        "unique_count": 341011,
+        "total_count": 341011
     }
 }
