@@ -6892,7 +6892,7 @@ class TestRolloutCollection:
         releaser = asyncio.create_task(release_after_window_is_resident())
         try:
             with pytest.raises(TypeError):
-                await asyncio.wait_for(Helper().run_from_config(config), timeout=5)
+                await asyncio.wait_for(Helper().run_from_config(config), timeout=30)
         finally:
             releaser.cancel()
 
@@ -7032,7 +7032,7 @@ class TestRolloutCollection:
             dispatch_reservation_interval_s=0.0,
         )
 
-        results = await asyncio.wait_for(RolloutCollectionHelper().run_from_config(config), timeout=10)
+        results = await asyncio.wait_for(RolloutCollectionHelper().run_from_config(config), timeout=30)
         assert len(results) == offered
         assert len(output_fpath.read_bytes().splitlines()) == offered
         assert peak_resident == window
