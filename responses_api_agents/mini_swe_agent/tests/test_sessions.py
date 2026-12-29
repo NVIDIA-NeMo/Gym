@@ -585,6 +585,7 @@ def test_the_payload_routes_every_model_call_through_the_rollout_and_forwards_sa
     payload = agent._activation_payload(state, params, timeout=60)
 
     assert payload["task"] == "You are helpful.\n\nWhat's the weather?"
+    assert payload["model_max_retries"] == 2
     assert payload["skills_dir"] == "/skills"
     assert payload["mcp"] == {"servers": ["task_tools"], "required": ["task_tools"]}
     assert payload["config"]["agent"] == {"step_limit": 500, "cost_limit": 0}
@@ -1204,7 +1205,8 @@ def test_a_tool_choice_the_bash_tool_cannot_serve_is_refused(agent, tool_choice)
     agent._validate_request(body(tool_choice="required"))
 
 
-async def test_a_model_call_that_saved_no_response_leaves_usage_unknown_with_a_gap(agent) -> None:
+@pytest.mark.parametrize("witnessed_rejection", [False, True])
+async def test_first_failed_model_call_usage_depends_on_witnessed_http_rejection(agent, witnessed_rejection) -> None:
     trajectory = {
         "info": {"exit_status": "RateLimitError", "model_stats": {"api_calls": 1}},
         "messages": [
@@ -1214,12 +1216,17 @@ async def test_a_model_call_that_saved_no_response_leaves_usage_unknown_with_a_g
         ],
     }
     state = state_for(agent)
-    finish_run(state, trajectory=trajectory, return_code=1)
+    output = {"error": {"type": "RateLimitError", "status_code": 429}} if witnessed_rejection else None
+    finish_run(state, trajectory=trajectory, return_code=1, output=output)
 
     response = await agent._activate(state, body())
 
-    assert (response.status, response.usage) == ("failed", None)
-    assert "usage_unavailable" in [gap.code for gap in state.observations.gaps]
+    assert response.status == "failed"
+    if witnessed_rejection:
+        assert response.usage.total_tokens == 0
+    else:
+        assert response.usage is None
+    assert ("usage_unavailable" in [gap.code for gap in state.observations.gaps]) == (not witnessed_rejection)
 
 
 async def test_an_optional_mcp_server_that_did_not_connect_is_a_gap(agent) -> None:

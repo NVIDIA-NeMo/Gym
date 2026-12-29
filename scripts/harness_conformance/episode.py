@@ -70,6 +70,13 @@ def _settings(
     return HARNESSES[harness].settings(directory, timeout, scenario, run=run)
 
 
+def _adapter_defaults(harness: str) -> DictConfig:
+    adapter = f"{harness}_agent"
+    configs = Path(__file__).resolve().parents[2] / "responses_api_agents" / adapter / "configs"
+    filename = HARNESSES[harness].config_file or f"{adapter}.yaml"
+    return OmegaConf.load(configs / filename)[adapter]["responses_api_agents"][adapter]
+
+
 def _config(
     harness: str,
     directory: Path,
@@ -83,11 +90,8 @@ def _config(
     def server(port: int) -> dict:
         return {"name": "unused", "host": "127.0.0.1", "port": port, "entrypoint": "app.py", "num_workers": 1}
 
-    defaults_path = (
-        Path(__file__).resolve().parents[2] / f"responses_api_agents/{harness}_agent/configs/{harness}_agent.yaml"
-    )
-    defaults = OmegaConf.load(defaults_path)[f"{harness}_agent"]["responses_api_agents"][f"{harness}_agent"]
     settings = _settings(harness, directory, timeout, scenario, run=run)
+    defaults = _adapter_defaults(harness)
     for module_name in settings.get("required_imports", []):
         importlib.import_module(module_name)
     mode = settings["session" if use_agent_sessions else "legacy"]
@@ -95,6 +99,7 @@ def _config(
         defaults if settings.get("inherit_adapter_defaults") else {},
         {key: defaults[key] for key in settings.get("inherit_adapter_fields", [])},
         server(ports["probe_agent"]),
+        {"entrypoint": defaults.entrypoint},
         {
             "name": "probe_agent",
             "concurrency": 1,
@@ -151,7 +156,8 @@ async def run_episode(
     *, harness: str, scenario_name: str, directory: Path, timeout: float, run: str | None = None
 ) -> None:
     """Start fresh servers and let Gym write the rollout without modifying the harness."""
-    module = importlib.import_module(f"responses_api_agents.{harness}_agent.app")
+    entrypoint = Path(_adapter_defaults(harness).entrypoint)
+    module = importlib.import_module(f"responses_api_agents.{harness}_agent.{entrypoint.stem}")
     agent_cls = getattr(module, HARNESSES[harness].agent)
     config_cls = agent_cls.model_fields["config"].annotation
     use_agent_sessions = agent_cls.supports_agent_sessions()
@@ -162,7 +168,7 @@ async def run_episode(
     runtime = check_runtime(harness, use_agent_sessions=use_agent_sessions)
     runtime["agent_interface"] = "agent_sessions" if use_agent_sessions else "legacy_run"
     runtime["adapter_sha256"] = digest_file(
-        Path(__file__).resolve().parents[2] / f"responses_api_agents/{harness}_agent/app.py"
+        Path(__file__).resolve().parents[2] / f"responses_api_agents/{harness}_agent" / entrypoint
     )
     (directory / "runtime.json").write_text(json.dumps(runtime, indent=2) + "\n")
     scenario = next(s for s in SCENARIOS if s.name == scenario_name)

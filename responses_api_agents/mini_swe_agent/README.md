@@ -143,8 +143,8 @@ task declares.
 ### Model calls
 
 Every model call goes to the rollout-prefixed Model Server URL as `openai/<model>`, with `x-session-id` set to the
-episode's capture key, which is also the reported invocation ID. LiteLLM's and mini-SWE's own retries are off; the
-Model Server keeps its retry policy. Request fields are handled as follows:
+episode's capture key, which is also the reported invocation ID. The session client allows two retries for transient Model Server failures.
+Set `model_max_retries: 0` to disable them. Mini-SWE makes one attempt through that client. Request fields are handled as follows:
 
 - Forwarded to every model call: `instructions`, `temperature`, `top_p`, `max_output_tokens`, `reasoning`, `parallel_tool_calls`, and
   `tool_choice` when it is `auto` or `required`. Any other `tool_choice` is refused with HTTP 422: the model is offered
