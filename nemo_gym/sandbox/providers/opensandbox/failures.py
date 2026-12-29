@@ -27,6 +27,9 @@ def opensandbox_failure(
     provider_status_reason: str | None = None,
     exit_code: int | None = None,
     http_status: int | None = None,
+    provider_state: str | None = None,
+    provider_state_age_s: int | None = None,
+    provider_state_error: str | None = None,
 ) -> NgFailureEvent:
     """Classify this operation's evidence, then construct its sandbox event.
 
@@ -92,4 +95,7 @@ def opensandbox_failure(
         provider_status_reason=provider_status_reason,
         exit_code=exit_code,
         http_status=status,
+        provider_state=provider_state,
+        provider_state_age_s=provider_state_age_s,
+        provider_state_error=provider_state_error,
     )

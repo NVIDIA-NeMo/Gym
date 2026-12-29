@@ -22,6 +22,17 @@ from nemo_gym.core.typed_exceptions import NgFailureEvent, failure_report_for
 from nemo_gym.rollouts.rollout_collection import _episode_record
 
 
+def test_unset_provider_state_is_not_written():
+    """A Gym version without these fields rejects an event that names them, even with no value."""
+    assert SandboxFailureDetails(sandbox_id="sb-1").model_dump(mode="json") == {
+        "sandbox_id": "sb-1",
+        "execution_id": None,
+        "provider": None,
+        "provider_status_reason": None,
+        "exit_code": None,
+    }
+
+
 @pytest.mark.parametrize(
     "boundary,details",
     [
@@ -34,6 +45,15 @@ from nemo_gym.rollouts.rollout_collection import _episode_record
                 provider="opensandbox",
                 provider_status_reason="OOMKilled",
                 exit_code=137,
+            ),
+        ),
+        (
+            "sandbox",
+            SandboxFailureDetails(
+                sandbox_id="sb-1",
+                provider_state="Running",
+                provider_state_age_s=12,
+                provider_state_error="SandboxApiException (HTTP 502)",
             ),
         ),
         ("model", ModelFailureDetails(provider_request_id="request-1", request_upload_complete=True)),

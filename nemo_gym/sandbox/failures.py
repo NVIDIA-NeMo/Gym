@@ -20,6 +20,9 @@ def sandbox_failure(
     exit_code: int | None = None,
     http_status: int | None = None,
     foreign_error: SdkErrorDetails | None = None,
+    provider_state: str | None = None,
+    provider_state_age_s: int | None = None,
+    provider_state_error: str | None = None,
 ) -> NgFailureEvent:
     """Build a sandbox event from explicit facts; callers raise it ``from cause``.
 
@@ -51,8 +54,22 @@ def sandbox_failure(
             if provider_status_reason is not None
             else None,
             exit_code=exit_code,
+            provider_state=provider_state,
+            provider_state_age_s=provider_state_age_s,
+            provider_state_error=provider_state_error,
         )
-        if any(value is not None for value in (sandbox_id, execution_id, provider, provider_status_reason, exit_code))
+        if any(
+            value is not None
+            for value in (
+                sandbox_id,
+                execution_id,
+                provider,
+                provider_status_reason,
+                exit_code,
+                provider_state,
+                provider_state_error,
+            )
+        )
         else None,
     )
     failure.__cause__ = cause

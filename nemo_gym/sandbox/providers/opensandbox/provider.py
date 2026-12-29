@@ -150,6 +150,32 @@ class _SandboxDeathNotice:
     provider_status_reason: str | None = None
 
 
+@dataclass
+class _LifecycleAnswers:
+    """What the lifecycle API said about a sandbox whose command status was lost, also when it proves no cause."""
+
+    state: str | None = None
+    answered_at: float = 0.0
+    # Why the latest request has no answer. None once a request succeeds.
+    error: str | None = None
+
+    def answered(self, state: Any, *, now: float) -> None:
+        self.state = str(getattr(state, "value", state))[:256] if state is not None else None
+        self.answered_at, self.error = now, None
+
+    def failed(self, error: BaseException) -> None:
+        """Keep the type and HTTP status only: the message of an SDK error can contain request data."""
+        status = error_to_http_status(error)
+        self.error = type(error).__name__[:200] + (f" (HTTP {status})" if status is not None else "")
+
+    def details(self, *, now: float) -> dict[str, Any]:
+        return {
+            "provider_state": self.state,
+            "provider_state_age_s": round(max(0.0, now - self.answered_at)) if self.state is not None else None,
+            "provider_state_error": self.error,
+        }
+
+
 # The single-pod template names its user container sandbox and its pod <sandbox-id>-0.
 # Pool allocations and aggregate multi-pod failures need a separate identity contract.
 _USER_CONTAINER = "sandbox"
@@ -3787,15 +3813,23 @@ class OpenSandboxProvider:
         return result
 
     async def _sandbox_death_evidence(
-        self, handle: SandboxHandle, *, deadline: float, poll: bool = True
+        self,
+        handle: SandboxHandle,
+        *,
+        deadline: float,
+        poll: bool = True,
+        answers: _LifecycleAnswers | None = None,
     ) -> _SandboxDeathNotice | None:
         """One evidence path for exec and PTY, bounded by the caller's existing deadline.
 
         Lifecycle reasons do not identify the affected container, so even OOMKilled
         establishes only unavailability. A recognized control-plane container report
         or optional inspect can confirm OOM for the current user container.
+        ``answers`` receives what the lifecycle API said, also when it proves nothing.
         """
         loop = asyncio.get_running_loop()
+        if answers is None:
+            answers = _LifecycleAnswers()
         terminal_notice = None
         inspected = False
         while (remaining := deadline - loop.time()) > 0:
@@ -3808,6 +3842,7 @@ class OpenSandboxProvider:
                         return evidence
                     status = getattr(info, "status", None)
                     state, reason = getattr(status, "state", None), getattr(status, "reason", None)
+                    answers.answered(state, now=loop.time())
                     if _to_sandbox_status(state) in {SandboxStatus.ERROR, SandboxStatus.STOPPED}:
                         # The lifecycle API exposes a workload reason without a container identity.
                         # Keep OOMKilled as evidence, but do not attribute a possible sidecar OOM.
@@ -3821,9 +3856,9 @@ class OpenSandboxProvider:
                             failure_kind=PROVIDER_UNAVAILABLE,
                             provider_status_reason=reason if isinstance(reason, str) else None,
                         )
-                except Exception:
+                except Exception as error:
                     # Optional diagnosis must not replace the original failure.
-                    pass
+                    answers.failed(error)
             # An early inspect can precede termination. Recheck once when lifecycle
             # first becomes terminal, using only the original deadline's remainder.
             if (
@@ -4006,6 +4041,7 @@ class OpenSandboxProvider:
         status_failure_deadline: float | None = None
         diagnostic_remaining_s = 0.0
         status_failure_error: NgFailureEvent | None = None
+        lifecycle_answers = _LifecycleAnswers()
         seen_running = False
         # Where the next read of the command's output for `on_stdout` starts (execd's byte cursor).
         log_cursor = 0
@@ -4055,8 +4091,10 @@ class OpenSandboxProvider:
             limits = [value for value in (deadline, status_failure_deadline) if value is not None]
             remaining = min(limits) - loop.time() if limits else None
             if remaining is not None and remaining <= 0:
+                state_details = {}
                 if status_failure_deadline is not None and (deadline is None or status_failure_deadline < deadline):
                     failure_kind = PROVIDER_STATUS_UNAVAILABLE
+                    state_details = lifecycle_answers.details(now=loop.time())
                     reason = (
                         "OpenSandbox command status unavailable beyond recovery deadline; command outcome is unknown"
                     )
@@ -4072,6 +4110,7 @@ class OpenSandboxProvider:
                     failure_kind=failure_kind,
                     cause=status_failure_error,
                     reason=reason,
+                    **state_details,
                 ) from status_failure_error
             try:
                 status = await self._await_sdk_call(
@@ -4104,6 +4143,7 @@ class OpenSandboxProvider:
                 )
                 observe_failure(failure)
                 if status_failure_deadline is None:
+                    lifecycle_answers = _LifecycleAnswers()
                     status_failure_deadline = loop.time() + self._operations.status_recovery_timeout_s
                     if deadline is not None:
                         status_failure_deadline = min(status_failure_deadline, deadline)
@@ -4124,6 +4164,7 @@ class OpenSandboxProvider:
                     handle,
                     deadline=diagnostic_deadline,
                     poll=failure.http_status == 410 and action != OutcomeAction.RETRY,
+                    answers=lifecycle_answers,
                 )
                 diagnostic_remaining_s = max(0.0, diagnostic_remaining_s - (loop.time() - diagnostic_started))
                 if evidence is not None:

@@ -23,6 +23,7 @@ import shlex
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from itertools import chain, repeat
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -3462,7 +3463,30 @@ async def test_exec_hard_cap_does_not_relabel_inner_timeouts(monkeypatch: pytest
     assert "hard cap" not in str(exc_info.value)
 
 
-async def test_status_loss_recovery_ends_before_long_agent_command_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+_RUNNING_SANDBOX = SimpleNamespace(status=SimpleNamespace(state="Running", reason=None, message=None))
+_UNREACHABLE = ConnectionError("https://sandbox.example/v1?key=private")
+
+
+@pytest.mark.parametrize(
+    ("first_answer", "later_answers", "told"),
+    [
+        (None, None, {}),
+        (_RUNNING_SANDBOX, _RUNNING_SANDBOX, {"provider_state": "Running", "provider_state_age_s": 0}),
+        (_UNREACHABLE, _UNREACHABLE, {"provider_state_error": "ConnectionError"}),
+        (
+            _RUNNING_SANDBOX,
+            _UNREACHABLE,
+            {"provider_state": "Running", "provider_state_age_s": 0, "provider_state_error": "ConnectionError"},
+        ),
+        (_UNREACHABLE, _RUNNING_SANDBOX, {"provider_state": "Running", "provider_state_age_s": 0}),
+    ],
+    ids=["no_lifecycle_api", "still_running", "unreachable", "running_then_unreachable", "answers_after_a_blip"],
+)
+async def test_lost_command_status_tells_what_the_lifecycle_api_said(
+    monkeypatch: pytest.MonkeyPatch, first_answer: Any, later_answers: Any, told: str
+) -> None:
+    """A lost status proves no cause, but its failure says whether the sandbox was still reported and in what state."""
+
     class FakeCommands:
         def __init__(self) -> None:
             self.run_calls = 0
@@ -3493,13 +3517,16 @@ async def test_status_loss_recovery_ends_before_long_agent_command_deadline(monk
     inspect = AsyncMock(return_value=None)
     monkeypatch.setattr(provider, "_control_plane_inspect_oom_evidence", inspect)
     commands = FakeCommands()
-    handle = opensandbox_provider.SandboxHandle(
-        sandbox_id="sandbox-status-loss", provider_name="opensandbox", raw=SimpleNamespace(commands=commands)
-    )
+    raw = SimpleNamespace(commands=commands)
+    if first_answer is not None:
+        raw.get_info = AsyncMock(side_effect=chain([first_answer], repeat(later_answers)))
+    handle = opensandbox_provider.SandboxHandle(sandbox_id="sandbox-status-loss", provider_name="opensandbox", raw=raw)
 
-    with raises_failure(PROVIDER_STATUS_UNAVAILABLE, match="unavailable beyond"):
+    with raises_failure(PROVIDER_STATUS_UNAVAILABLE, match="unavailable beyond") as lost:
         await provider.exec(handle, "long agent command", timeout_s=10_800)
 
+    details = lost.value.event.model_dump(mode="json")["details"]
+    assert {key: value for key, value in details.items() if key.startswith("provider_state")} == told
     assert commands.run_calls == 1
     assert len(commands.status_calls) >= 2
     assert set(commands.status_calls) == {"one-execution"}
@@ -3596,7 +3623,7 @@ async def test_background_diagnostic_retries_share_active_io_budget(monkeypatch:
         nonlocal now
         now += delay
 
-    async def diagnose(handle: Any, *, deadline: float, poll: bool) -> None:
+    async def diagnose(handle: Any, *, deadline: float, poll: bool, answers: Any) -> None:
         nonlocal now
         assert poll is False
         assert deadline <= started + 0.08
