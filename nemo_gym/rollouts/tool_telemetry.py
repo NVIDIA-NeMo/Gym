@@ -55,15 +55,16 @@ def record_tool_telemetry(result: Mapping[str, Any], dispatch_span_context: Opti
             )
         if dispatch_span_context is not None:
             trajectory = result.get(NG_TRAJECTORY_KEY) or {}
+            rollout_id = trajectory.get("capture_key") or trajectory.get("rollout_id")
             if tools:
-                _emit_tool_spans(tools, dispatch_span_context, rollout_id=trajectory.get("rollout_id"))
+                _emit_tool_spans(tools, dispatch_span_context, rollout_id=rollout_id)
             if trajectory.get("model_calls"):
-                _emit_model_spans(trajectory, dispatch_span_context)
+                _emit_model_spans(trajectory, dispatch_span_context, rollout_id=rollout_id)
     except Exception:
         logger.debug("Could not record tool telemetry.", exc_info=True)
 
 
-def _emit_model_spans(trajectory: Mapping[str, Any], parent: "SpanContext") -> None:
+def _emit_model_spans(trajectory: Mapping[str, Any], parent: "SpanContext", *, rollout_id: str | None) -> None:
     """Report captured request endpoints and upstream accounting even after the HTTP handler returned."""
     from opentelemetry import trace as otel_trace
     from opentelemetry.trace import NonRecordingSpan, set_span_in_context
@@ -83,7 +84,7 @@ def _emit_model_spans(trajectory: Mapping[str, Any], parent: "SpanContext") -> N
         usage = call.get("token_stats") or {}
         attempts = [op["http_attempts"] for op in metadata.get("model_operations") or [] if op.get("http_attempts")]
         attributes = {
-            "nemo.gym.rollout.id": trajectory.get("rollout_id"),
+            "nemo.gym.rollout.id": rollout_id,
             "nemo.gym.model.call_id": call.get("model_call_id"),
             "nemo.gym.model.agent_instance": call.get("agent_instance"),
             "nemo.gym.model.duration_ms": call.get("duration_ms")

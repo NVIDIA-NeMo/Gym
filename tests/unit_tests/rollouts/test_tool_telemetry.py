@@ -88,7 +88,7 @@ def test_capture_and_tool_share_the_dispatch_trace_and_rollout(telemetry, agent,
     dispatch, spans, _ = telemetry
     result = _result({**_tool("a", instance=agent), "model_call_id": "model"})
     result[NG_TRAJECTORY_KEY].update(
-        rollout_id="task-1",
+        capture_key="task-1",
         model_calls=[
             {
                 "agent_instance": agent,
