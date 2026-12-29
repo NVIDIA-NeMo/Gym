@@ -16,15 +16,18 @@
      pub echo: Option<bool>,
  
 -    /// Reasoning effort level for reasoning models (low, medium, high)
-+    /// Reasoning effort level for reasoning models (low, medium, high, max)
++    /// Reasoning effort level for reasoning models (low, medium, high, xhigh, max)
      #[serde(skip_serializing_if = "Option::is_none")]
      pub reasoning_effort: Option<ReasoningEffort>,
  
-@@ -858,6 +858,7 @@
+@@ -858,6 +858,10 @@
      Low,
      Medium,
      High,
 +    Max,
++    // `rename_all = "snake_case"` would spell this `x_high`.
++    #[serde(rename = "xhigh")]
++    XHigh,
  }
  
  // ============= Input/Output Items =============

@@ -29,10 +29,12 @@ from nemo_gym.client import ServerClient
 from nemo_gym.core import (
     EpisodeId,
     FailureHeader,
+    ModelCallSampling,
     NeMoGymResponseCreateParamsNonStreaming,
     NgFailureEvent,
     RequestFailureLog,
     TaskId,
+    encode_model_sampling,
     failure_report_for,
 )
 from responses_api_agents.copilot_agent.app import (
@@ -549,6 +551,33 @@ def test_leading_dash_prompt_is_passed_as_one_option_value(setup):
     assert result.status_code == 200 and closed.status_code == 200
     assert sandbox.payload["command"][1] == f"--prompt={prompt}"
     assert "-p" not in sandbox.payload["command"]
+
+
+def test_row_effort_cannot_silently_run_at_the_configured_copilot_effort(setup):
+    agent, sandbox = setup
+    agent.config.reasoning_effort = "high"
+    effort = encode_model_sampling(ModelCallSampling(reasoning_effort="medium"))
+    cap = encode_model_sampling(ModelCallSampling(max_output_tokens=96))
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        assert created.status_code == 200, created.text
+        path = "/ng-rollout/copilot-smoke-a2/ng-sampling/{}/v1/responses"
+        refused = client.post(path.format(effort), json={"input": "Fix the code"})
+        assert refused.status_code == 409, refused.text
+        assert "CopilotAgent" in refused.json()["detail"]
+        sandbox.launch.assert_not_awaited()
+        result = client.post(path.format(cap), json={"input": "Fix the code"})
+        assert result.status_code == 200, result.text
+        assert f"/ng-sampling/{cap}/" in sandbox.payload["env"]["COPILOT_PROVIDER_BASE_URL"]
+        sandbox.launch.assert_awaited_once()
+        closed = client.post(
+            "/v1/agent_sessions/close",
+            json={
+                "agent_session_id": created.json()["agent_session_id"],
+                "episode_id": seed().episode_id.model_dump(),
+            },
+        )
+        assert closed.status_code == 200, closed.text
 
 
 def test_configured_limits_reach_copilot(setup):

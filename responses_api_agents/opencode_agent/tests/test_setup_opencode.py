@@ -67,6 +67,7 @@ def test_opencode_install_uses_shared_default(monkeypatch: pytest.MonkeyPatch) -
     from responses_api_agents.opencode_sandboxed_agent.app import OpenCodeSandboxedAgentConfig
 
     versions = []
+    monkeypatch.delenv("GYM_OPENCODE_PLUGIN_ARCHIVE", raising=False)
     monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: None)
     monkeypatch.setattr(setup_opencode, "_npm_install", lambda npm, version: versions.append(version))
     install_runtime("opencode")

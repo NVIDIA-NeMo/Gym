@@ -474,7 +474,7 @@ def unsettled_chain_note(decision: RecoveryDecision) -> str:
     """The chain stopped before the run settled: how many rollouts are unsettled, by state, so the stop reads
     as an incomplete run and never as a finished one. Unsettled is wider than the coverage report's ``open`` (the
     count in the chain's own stop line): it also holds final failures that were not counted as zero."""
-    settled = (IdentityState.SCORED, IdentityState.MODEL_FINAL, IdentityState.OMITTED)
+    settled = (IdentityState.SCORED, IdentityState.MODEL_FINAL, IdentityState.OMITTED, IdentityState.EXCLUDED)
     unsettled = decision.expected - sum(decision.counts.get(state, 0) for state in settled)
     by_state = ", ".join(
         f"{count} {state}"

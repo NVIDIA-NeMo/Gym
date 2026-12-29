@@ -52,3 +52,6 @@ ipython
 pytest
 setuptools
 wheel
+
+# Serve third-party orjson imports with the maintained fork.
+meteorjson[orjson]>=3.13.0,<4

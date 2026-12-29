@@ -353,6 +353,6 @@ def test_the_documented_metric_keys_are_the_returned_keys() -> None:
     for group, modes in metrics.items():
         assert set(modes) == {"pass@1"}, group
         assert {key.replace("ara-eng", "<pair>") for key in modes["pass@1"]} == documented, group
-    # One empty answer out of two: the share is 50%, halved to 25% (the documented half-rate scaling convention).
-    assert metrics["cs-fleurs.mms"]["pass@1"]["no_answer"] == 25.0
+    # One empty answer out of two: the share is 50%.
+    assert metrics["cs-fleurs.mms"]["pass@1"]["no_answer"] == 50.0
     assert metrics["cs-fleurs.mms"]["pass@1"]["num_entries"] == 2

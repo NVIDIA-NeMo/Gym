@@ -3,6 +3,7 @@
 """Sessions: the state hooks in both settings, and the lent sandbox of the OpenCode setting, run on the local
 sandbox provider in a temporary directory."""
 
+import base64
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -311,6 +312,102 @@ def test_a_lending_server_lends_only_to_a_typed_episode_seed(root, stopped, body
     ],
 )
 def test_sandbox_settings_that_cannot_work_are_refused_at_startup(fields, message) -> None:
+    with pytest.raises(ValueError, match=message):
+        ChartographyResourcesServer(config=_config(**fields), server_client=MagicMock(spec=ServerClient))
+
+
+# ---------------------------------------------------------------------------
+# sandbox_chart_path: the task's chart written into the lent sandbox
+# ---------------------------------------------------------------------------
+
+CHART = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + bytes(17)
+JPEG_CHART = b"\xff\xd8\xff\xe0" + bytes(16)
+
+
+def _prompt(*images: bytes) -> dict:
+    parts = [{"type": "input_text", "text": QUESTION}]
+    for image in images:
+        kind = "png" if image.startswith(b"\x89PNG") else "jpeg"
+        parts.append(
+            {
+                "type": "input_image",
+                "detail": "auto",
+                "image_url": f"data:image/{kind};base64,{base64.b64encode(image).decode()}",
+            }
+        )
+    return {"input": [{"role": "user", "content": parts}]}
+
+
+def _seed_with(params: dict | None) -> dict:
+    return {**_seed().model_dump(mode="json"), **({"responses_create_params": params} if params is not None else {})}
+
+
+@pytest.mark.parametrize("image", [CHART, JPEG_CHART])
+def test_the_seed_writes_the_task_s_chart_at_the_configured_path(root, stopped, image) -> None:
+    root.mkdir(parents=True)
+    chart = root / "chart.png"
+    client = TestClient(_server(root, sandbox_chart_path=str(chart)).setup_webserver())
+
+    seeded = client.post("/seed_session", json=_seed_with(_prompt(image)))
+
+    assert seeded.status_code == 200, seeded.text
+    # The image's own bytes, whatever the path's extension.
+    assert chart.read_bytes() == image
+    assert client.post("/close_session", json=_close()).status_code == 200
+
+
+def test_without_sandbox_chart_path_the_seed_writes_no_chart(root, stopped) -> None:
+    root.mkdir(parents=True)
+    client = TestClient(_server(root).setup_webserver())
+    assert client.post("/seed_session", json=_seed_with(_prompt(CHART))).status_code == 200
+    assert list(root.iterdir()) == []
+    assert client.post("/close_session", json=_close()).status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("params", "message"),
+    [
+        (None, "needs the task's responses_create_params"),
+        (_prompt(), "its prompt holds 0 images"),
+        (_prompt(CHART, CHART), "its prompt holds 2 images"),
+        (
+            {
+                "input": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "input_image", "detail": "auto", "image_url": "https://example.com/c.png"}
+                        ],
+                    }
+                ]
+            },
+            "cannot read the task's prompt",
+        ),
+    ],
+)
+def test_a_seed_whose_chart_cannot_be_written_is_refused(root, stopped, params, message) -> None:
+    server = _server(root, sandbox_chart_path=str(root / "chart.png"))
+    client = TestClient(server.setup_webserver())
+
+    refused = client.post("/seed_session", json=_seed_with(params))
+
+    assert refused.status_code == 422, refused.text
+    assert message in refused.text
+    assert server._lent_sandboxes.get("session") is None
+    assert stopped == []
+
+
+@pytest.mark.parametrize(
+    ("fields", "message"),
+    [
+        ({"sandbox_chart_path": "/workspace/chart.png"}, "sandbox_chart_path applies to a lent sandbox"),
+        (
+            {"sandbox_provider": "sandbox", "sandbox_config": {"image": "i"}, "sandbox_chart_path": "chart.png"},
+            "must be an absolute path",
+        ),
+    ],
+)
+def test_a_sandbox_chart_path_that_cannot_work_is_refused_at_startup(fields, message) -> None:
     with pytest.raises(ValueError, match=message):
         ChartographyResourcesServer(config=_config(**fields), server_client=MagicMock(spec=ServerClient))
 

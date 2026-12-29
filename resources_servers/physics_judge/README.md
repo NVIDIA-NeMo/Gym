@@ -33,6 +33,7 @@ existing math_with_judge consumers (`aime24`, `aime25`, `gsm8k`,
 
 ```bash
 gym env start \
+    --config nemo_gym/sandbox/providers/docker/configs/docker.yaml \
     --model-type vllm_model \
     --resources-server physics_judge \
     --resources-server physics_judge/judge_openai

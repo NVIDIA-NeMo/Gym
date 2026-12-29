@@ -106,6 +106,18 @@ async def test_the_failure_that_ends_the_retries_is_raised_not_recorded() -> Non
     assert set(log.report.events) == {first.event_id, second.event_id}
 
 
+async def test_an_error_that_give_up_names_is_raised_without_another_attempt() -> None:
+    """A caller names the errors that no retry can change. The first of them ends the attempts, and it is raised
+    in place of the error of an attempt that came before it."""
+    sandbox = AsyncMock()
+    final = RuntimeError("the sandbox is gone")
+    sandbox.exec.side_effect = [ConnectionError("a"), final, OK]
+    with pytest.raises(RuntimeError) as raised:
+        await exec_idempotent(sandbox, "true", what="Probe", delay_s=0, give_up=lambda error: error is final)
+    assert raised.value is final
+    assert sandbox.exec.await_count == 2
+
+
 async def test_cancellation_is_never_retried() -> None:
     sandbox = AsyncMock()
     sandbox.exec.side_effect = asyncio.CancelledError()

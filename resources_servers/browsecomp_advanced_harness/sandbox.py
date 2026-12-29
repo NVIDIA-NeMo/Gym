@@ -12,8 +12,8 @@ from shlex import quote
 from time import monotonic
 from uuid import uuid4
 
-from nemo_gym.agents import SandboxCommand, SandboxPythonRuntime, SandboxSession
-from nemo_gym.sandbox import read_text, upload_text
+from nemo_gym.agents import SandboxCommand, SandboxSession
+from nemo_gym.sandbox import SandboxPythonRuntime, read_text, upload_text
 
 
 LOG = logging.getLogger(__name__)

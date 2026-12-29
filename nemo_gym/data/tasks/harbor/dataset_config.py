@@ -78,6 +78,8 @@ class GymDatasetConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    # Versioned identity emitted in dataset entries and rollout task_source; routing keeps the entry folder name.
+    name: str | None = Field(default=None, pattern=r"^\S(?:.*\S)?$")
     # One of Gym's dataset license values; required for the `train` and `validation` splits, Gym's rule
     # for every dataset. A hub dataset without one evaluates as a benchmark and never enters training.
     license: DatasetLicense | None = None
@@ -92,6 +94,10 @@ class GymDatasetConfig(BaseModel):
     # (one of Gym's domain values) and whether its rewards were baselined and reviewed.
     domain: Domain | None = None
     verified: bool = Field(default=False, strict=True)
+    # Run plain `COPY` lines of the tasks' Dockerfiles in overlay mode: the server uploads each source from
+    # `environment/` at seed, at its place among the `RUN` lines, instead of the Dockerfile needing a build. For
+    # providers that cannot build images (OpenSandbox) and Dockerfiles that copy input files into a stock image.
+    overlay_copy: bool = Field(default=False, strict=True)
     # Where a committed entry's tasks come from: a `harbor:<org>/<name>@<tag | sha256:digest>` or
     # `harbor:<dataset>@<version>` hub reference (:mod:`nemo_gym.data.tasks.harbor.hub`). `gym dataset pull <entry>`
     # fetches it into the entry's folder, and a pull of the reference itself lands there too, so one dataset never
@@ -177,11 +183,13 @@ class GymDatasetConfig(BaseModel):
         return (
             not self.shapes_tasks
             and self.defaults.num_repeats == 1
+            and self.name is None
             and self.license is None
             and self.type is None
             and self.allowed_agents is None
             and self.domain is None
             and not self.verified
+            and not self.overlay_copy
             and self.source is None
         )
 

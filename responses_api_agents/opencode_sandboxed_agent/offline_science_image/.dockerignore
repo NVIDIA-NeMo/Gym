@@ -2,6 +2,7 @@
 !Dockerfile
 !requirements.in
 !requirements.lock
+!exclusions.txt
 !sage-environment.yaml
 !sage-linux-64.lock
 !tools.md

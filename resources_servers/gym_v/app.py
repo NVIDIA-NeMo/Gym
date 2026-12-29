@@ -18,6 +18,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass
@@ -67,6 +68,18 @@ from resources_servers.gym_v.verifier_fixture import create_server, invoke
 
 logger = logging.getLogger(__name__)
 
+# These pinned wrappers were audited for cutoff credit. Each pays a single
+# final score and exposes a completion fraction.
+_COMPLETION_GAMES = frozenset(
+    {
+        "Games/Minesweeper-v0",
+        "Games/PegJump-v0",
+        "Games/RushHour-v0",
+        "Games/TowerOfHanoiMultiTurn-v0",
+        "Games/WordSearch-v0",
+    }
+)
+
 
 async def _run_in_threadpool_to_completion(func: Any, *args: Any, **kwargs: Any) -> Any:
     """Do not release a native-env lock while its worker thread is still running."""
@@ -100,6 +113,18 @@ class _SessionOperation:
     seed_finished: asyncio.Event = dataclass_field(default_factory=asyncio.Event)
     close_requested: bool = False
     discard_reward_requested: bool = False
+    horizon_terminated: bool = False
+    completion_finalized: bool = False
+    rushhour_start: float | None = None
+
+    def progress_reward(self, fraction: float) -> float:
+        """RushHour may start partway to the exit. Only pay for net progress."""
+        start = self.rushhour_start
+        if start is None:
+            return fraction
+        if fraction <= start:
+            return 0.0
+        return (fraction - start) / (1.0 - start)
 
 
 class GymVResourcesServer(SimpleResourcesServer):
@@ -223,6 +248,8 @@ class GymVResourcesServer(SimpleResourcesServer):
             async with operation.lock:
                 env = await _run_in_threadpool_to_completion(construct_env)
                 obs_dict, _info_dict = await _run_in_threadpool_to_completion(env.reset, seed=row.seed)
+                if row.env_id == "Games/RushHour-v0":
+                    operation.rushhour_start = await self._completion_fraction(env)
                 if set(obs_dict.keys()) != {"agent_0"}:
                     raise HTTPException(
                         status_code=400,
@@ -266,6 +293,8 @@ class GymVResourcesServer(SimpleResourcesServer):
             operation.close_requested = True
             if env is None:
                 env = constructed_env[0]
+            # A failed seed has no score to verify, even if teardown needs a later /close.
+            operation.discard_reward_requested = True
             self._discard_session_state(env_id)
             close_failed = False
             try:
@@ -316,6 +345,8 @@ class GymVResourcesServer(SimpleResourcesServer):
                     status_code=404,
                     detail=f"Unknown env_id={body.env_id}; was the session closed?",
                 )
+            if operation.completion_finalized:
+                raise ResourcesSessionConflictError("Episode has already finished.")
             if body.env_id not in self.env_id_to_failure:
                 try:
                     return await self._step_session(body)
@@ -339,6 +370,11 @@ class GymVResourcesServer(SimpleResourcesServer):
         # transport since Path A was removed. The schema's Pydantic validator
         # already enforces presence.
         answer = body.action_string
+        if env_id_str == "Games/WordSearch-v0":
+            # One word per turn. TextArena otherwise iterates multiple guesses in hash order.
+            guess = re.search(r"\[\d+(?:\s\d+){3}\]", answer)
+            if guess:
+                answer = guess.group()
 
         # These pinned MiniGrid wrappers reject malformed actions before stepping.
         # Validate at that boundary; never classify an arbitrary ValueError as a
@@ -382,6 +418,17 @@ class GymVResourcesServer(SimpleResourcesServer):
             raise ValueError("Simulator returned a nonfinite reward.")
         env_terminated = bool(terminated_dict.get("__all__", False))
         env_truncated = bool(truncated_dict.get("__all__", False))
+        self.env_id_to_turn_count[body.env_id] += 1
+        horizon_terminated = self._horizon_reached(body.env_id, row)
+        done = env_terminated or env_truncated or horizon_terminated
+        if done and env_id_str in _COMPLETION_GAMES:
+            operation = self.env_id_to_operation[body.env_id]
+            # One submission can contain both valid and invalid moves. Preserve
+            # the provider's terminal grade even if it flags a trailing error.
+            if not env_terminated:
+                reward = await self._completion_fraction(env)
+            reward = operation.progress_reward(reward)
+            operation.completion_finalized = True
         self._update_task_success(
             body.env_id,
             row,
@@ -390,13 +437,6 @@ class GymVResourcesServer(SimpleResourcesServer):
             info=self._agent_0_info(info_dict),
         )
         self.env_id_to_total_reward[body.env_id] += reward
-
-        done = env_terminated or env_truncated
-        self.env_id_to_turn_count[body.env_id] += 1
-
-        horizon_terminated = self._horizon_reached(body.env_id, row)
-        if horizon_terminated:
-            done = True
 
         obs_msg = observation_to_user_message(
             obs_dict["agent_0"],
@@ -440,6 +480,7 @@ class GymVResourcesServer(SimpleResourcesServer):
         # observes this after construction and tears down instead of publishing.
         operation.close_requested = True
         operation.discard_reward_requested |= body.discard_reward
+        operation.horizon_terminated |= body.horizon_terminated
         close_task = asyncio.create_task(self._complete_close(body.env_id, operation))
         try:
             # Request cancellation (for example, an agent-side timeout) must
@@ -464,6 +505,23 @@ class GymVResourcesServer(SimpleResourcesServer):
                 self.env_id_to_task_success.pop(env_id, None)
                 self._forget_operation(env_id, operation)
             return GymVCloseResponse(success=True, message="already closed")
+
+        # Agent-side recovery calls can consume the budget without calling /step.
+        # Only finalize a live game on a real budget cutoff, never an ordinary close.
+        if (
+            operation.horizon_terminated
+            and not operation.discard_reward_requested
+            and env_id not in self.env_id_to_failure
+            and self.env_id_to_task_row[env_id]["env_id"] in _COMPLETION_GAMES
+            and self.env_id_to_turn_count[env_id] > 0
+            and not operation.completion_finalized
+        ):
+            try:
+                self.env_id_to_total_reward[env_id] = operation.progress_reward(await self._completion_fraction(env))
+                operation.completion_finalized = True
+            except Exception as exc:
+                logger.exception("Gym-V horizon scoring failed for %s", env_id)
+                self.env_id_to_failure[env_id] = f"{type(exc).__name__}: {exc}"
 
         try:
             await _run_in_threadpool_to_completion(env.close)
@@ -621,6 +679,13 @@ class GymVResourcesServer(SimpleResourcesServer):
             task.result()
         except BaseException:
             logger.exception("Background Gym-V session close failed unexpectedly.")
+
+    @staticmethod
+    async def _completion_fraction(env: gym_v.Env) -> float:
+        progress = float(await _run_in_threadpool_to_completion(env.unwrapped._ta_env._get_percentage_completion))
+        if not 0 <= progress <= 1:
+            raise ValueError("Invalid Gym-V completion fraction.")
+        return progress
 
     def _horizon_reached(self, env_id: str, row: dict[str, Any]) -> bool:
         return bool(

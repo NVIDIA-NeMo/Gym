@@ -16,6 +16,7 @@
 import asyncio
 import json
 import logging
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -26,6 +27,7 @@ import pytest
 
 from nemo_gym.agents import restricted_network_policy
 from nemo_gym.client import ServerClient
+from nemo_gym.core import ModelCallSampling, encode_model_sampling, model_sampling_context
 from nemo_gym.trajectory import AgentInvocation, SandboxObservation, ToolCallObservation
 from nemo_gym.utils import IS_NEMO_GYM_FASTAPI_WORKER_KEY_NAME
 from responses_api_agents.pi_agent.app import PiAgentRunRequest, PiMCPServerConfig
@@ -147,6 +149,28 @@ def request_body():
     return PiAgentRunRequest.model_validate(
         {"_ng_rollout_id": "pi-rollout", "responses_create_params": {"input": "Compute 2+2"}}
     )
+
+
+@pytest.mark.parametrize(
+    ("effort", "expected"), [("medium", "medium"), ("low", "low"), ("none", "off"), ("max", "max")]
+)
+async def test_legacy_run_uses_the_row_effort(agent, effort, expected):
+    server, sandbox = agent
+    server.config.thinking = "high"
+    server.config.extra_args = ["--thinking", "high", "--"]
+    if effort == "max":
+        server.config.pi_version = "1.5.2"
+        server.config.env = {"PATH": "/sandbox/bin"}
+        sandbox.exec.return_value.stdout = "1.5.2"
+    with model_sampling_context(encode_model_sampling(ModelCallSampling(reasoning_effort=effort))):
+        await server.run(SimpleNamespace(cookies={}), request_body())
+    command = shlex.split(sandbox.exec.await_args.kwargs["command"])
+    end = command.index("--")
+    assert command[end - 2 : end] == ["--thinking", expected]
+    if effort == "max":
+        probe = next(call for call in sandbox.exec.await_args_list if "--version" in call.kwargs["command"])
+        assert probe.kwargs["env"]["PATH"] == sandbox.exec.await_args.kwargs["env"]["PATH"] == "/sandbox/bin"
+    assert server.config.extra_args == ["--thinking", "high", "--"]
 
 
 @pytest.mark.parametrize("cleanup_fails", [False, True])
@@ -491,8 +515,7 @@ async def test_a_returned_command_deadline_is_still_graded(agent):
 
 
 async def test_a_configured_rule_counts_a_provider_failure_as_a_zero_and_the_result_says_so(agent):
-    from nemo_gym.core import RequestFailureLog, StageOutcomePolicyConfig
-    from nemo_gym.core.outcome_policy import is_policy_counted_zero
+    from nemo_gym.core import RequestFailureLog, StageOutcomePolicyConfig, is_policy_counted_zero
 
     server, sandbox = agent
     server.config = server.config.model_copy(
@@ -542,7 +565,7 @@ async def test_the_default_policy_counts_an_agent_stage_oom_as_a_zero(agent):
     ids=["masked_verifier", "verifier_exception"],
 )
 async def test_a_selected_zero_does_not_depend_on_a_second_grading_call(agent, verifier_error):
-    from nemo_gym.core.outcome_policy import is_policy_counted_zero
+    from nemo_gym.core import is_policy_counted_zero
 
     server, sandbox = agent
 

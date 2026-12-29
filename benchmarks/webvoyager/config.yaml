@@ -45,6 +45,7 @@ webvoyager_benchmark_agent:
       datasets:
         - name: webvoyager
           type: benchmark
+          taskset: webvoyager
           jsonl_fpath: benchmarks/webvoyager/data/webvoyager.jsonl
           prompt_config: null
           prepare_script: benchmarks/webvoyager/prepare.py

@@ -160,7 +160,7 @@ def test_profile_defaults_match_terminal_bench_4_and_harbor():
     agent = config.terminal_bench_science_miniswe.responses_api_agents.miniswe_sandboxed_agent
     assert agent.resources_server.name == "terminal_bench_science"
     benchmark = next(dataset for dataset in agent.datasets if dataset.type == "benchmark")
-    # One trial per task, as terminal_bench_4/miniswe; ++num_repeats=3 runs the official protocol.
+    # One trial per task, as terminal_bench_4; ++num_repeats=3 runs the official protocol.
     assert benchmark.num_repeats == 1
     # Harbor's mini-swe-agent: no step cap, 30-second command timeout, task-owned 8-hour budget.
     assert (agent.harness.step_limit, agent.harness.step_timeout_sec, agent.agent_max_timeout_sec) == (0, 30, None)

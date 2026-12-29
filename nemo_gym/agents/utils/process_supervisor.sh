@@ -13,7 +13,9 @@
 # a CLI started in its own session or a service a tool daemonized during the stop. /proc is scanned
 # when the stop begins and on every polling round until nothing reached still runs.
 #
-# Not reached: processes that had already left the harness when the stop began (detached
+# With --subreaper-python the Linux supervisor adopts orphaned descendants, including detached services,
+# and cleans them up before its receipt on both natural and forced exits.
+# Otherwise not reached: processes that had already left the harness when the stop began (detached
 # services), which are left for the sandbox owner, and a process that leaves the harness between two
 # scans after dropping the marker from its environment. The receipt confirms that no reached
 # process can still run; it is not a sandbox-empty check. Its "stopped" field says the stop file,
@@ -75,7 +77,7 @@
 set +o errexit +o nounset +o pipefail
 
 usage() {
-    echo "usage: process_supervisor.sh --timeout S --cleanup-timeout S --receipt PATH --stop-file PATH [--expire-file PATH] [--pause-file PATH --paused PATH --continue-file PATH --continued PATH [--max-pause S] [--pause-mode stop|hold]] -- COMMAND..." >&2
+    echo "usage: process_supervisor.sh --timeout S --cleanup-timeout S --receipt PATH --stop-file PATH [--expire-file PATH] [--subreaper-python PATH] [--pause-file PATH --paused PATH --continue-file PATH --continued PATH [--max-pause S] [--pause-mode stop|hold]] -- COMMAND..." >&2
     exit 2
 }
 
@@ -164,11 +166,13 @@ scan() {
         leader=${group[pid]}
         if [[ -n ${kept[pid]} || $pid == "$$" ]]; then
             continue
+        elif ((subreaper_active)) && [[ ${parent[pid]} == "$$" ]]; then
+            inside[pid]=1
         elif [[ -n ${tracked[pid]} && ${tracked[pid]} == "${start[pid]}" ]]; then
             inside[pid]=1
         elif [[ -n ${groups[leader]+set} && ${start[leader]-${groups[leader]}} == "${groups[leader]}" ]]; then
             inside[pid]=1
-        elif ((preserving)) && marked "$pid" "${start[pid]}"; then
+        elif ((preserving && !subreaper_active)) && marked "$pid" "${start[pid]}"; then
             inside[pid]=1
         fi
     done
@@ -180,7 +184,7 @@ scan() {
             inside[pid]=1 changed=1
         done
     done
-    if ((!preserving)); then
+    if ((!preserving && !subreaper_active)); then
         for pid in "${!parent[@]}"; do
             [[ -z ${inside[pid]} && $pid != "$$" ]] && marked "$pid" "${start[pid]}" && preserved[pid]=${start[pid]}
         done
@@ -488,6 +492,11 @@ if [[ ${1-} == --abandon ]]; then
     exit
 fi
 
+subreaper_active=0
+if [[ ${1-} == --subreaper-active ]]; then
+    subreaper_active=1
+    shift
+fi
 arguments=("$@")
 while (($#)) && [[ $1 != -- ]]; do
     (($# >= 2)) || usage
@@ -495,6 +504,7 @@ while (($#)) && [[ $1 != -- ]]; do
     --timeout) timeout=$(centiseconds "$2") || { echo "--timeout must be finite and positive" >&2; exit 2; } ;;
     --cleanup-timeout) cleanup=$(centiseconds "$2") || { echo "--cleanup-timeout must be finite and positive" >&2; exit 2; } ;;
     --receipt) receipt=$2 ;;
+    --subreaper-python) subreaper_python=$2 ;;
     --stop-file) stop_file=$2 ;;
     --expire-file) expire_file=$2 ;;
     --pause-file) pause_file=$2 ;;
@@ -539,6 +549,19 @@ if [[ ${NEMO_GYM_SUPERVISOR-} != detached ]] && stat_fields $$ && [[ ${fields[2]
     done
     wait "$supervisor"
     exit
+fi
+
+# Linux reparents orphaned grandchildren to their nearest subreaper, even if they started their own
+# process group. Set it on this detached supervisor itself (the setting survives exec, not fork).
+if [[ -n ${subreaper_python-} ]] && ((!subreaper_active)); then
+    exec "$subreaper_python" -I -c '
+import ctypes, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+    err = ctypes.get_errno()
+    raise OSError(err, os.strerror(err))
+os.execv(sys.argv[1], [sys.argv[1], sys.argv[2], "--subreaper-active", *sys.argv[3:]])
+' "$BASH" "$0" "${arguments[@]}"
 fi
 
 return_code=null timed_out=false stopping=0 preserving=0 forced=0 foreign_signals=0 requested_stop=false
@@ -639,7 +662,7 @@ return_code=$?
 now
 deadline=$((NOW + cleanup))
 while :; do
-    if ((forced)); then
+    if ((forced || subreaper_active)); then
         scan || break
     else
         reached_alive || break

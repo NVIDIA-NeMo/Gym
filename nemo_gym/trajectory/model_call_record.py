@@ -77,6 +77,26 @@ def _usage_detail_token(
     return None
 
 
+def extract_cache_write_tokens(usage: Any) -> Optional[int]:
+    """Tokens written to the prompt cache; ``None`` when the provider reported no valid count, never 0.
+
+    Anthropic-compatible top-level ``cache_creation_input_tokens`` wins, an explicit 0 included. Then OpenAI's nested
+    ``cache_write_tokens`` (Responses ``input_tokens_details``, then Chat Completions ``prompt_tokens_details``), then
+    LiteLLM's ``prompt_tokens_details.cache_creation_tokens``.
+    """
+    if not isinstance(usage, Mapping):
+        return None
+    cache_creation = _token_count(usage.get("cache_creation_input_tokens"))
+    # Nested cache writes are a subset of the prompt count, so they never change tokens_in.
+    if cache_creation is None:
+        cache_creation = _usage_detail_token(
+            usage, ("input_tokens_details", "prompt_tokens_details"), ("cache_write_tokens",)
+        )
+    if cache_creation is None:
+        cache_creation = _usage_detail_token(usage, ("prompt_tokens_details",), ("cache_creation_tokens",))
+    return cache_creation
+
+
 def extract_token_stats(usage: Any) -> dict[str, Optional[int]]:
     """Normalize token totals across Responses, Chat Completions, and Anthropic Messages usage.
 
@@ -99,12 +119,6 @@ def extract_token_stats(usage: Any) -> dict[str, Optional[int]]:
     tokens_out = _token_count(usage.get("output_tokens"))
     if tokens_out is None:
         tokens_out = _token_count(usage.get("completion_tokens"))
-    cache_creation = _token_count(usage.get("cache_creation_input_tokens"))
-    if cache_creation is None:
-        # OpenAI reports cache writes as a subset of its prompt count, so they never change tokens_in.
-        cache_creation = _usage_detail_token(
-            usage, ("input_tokens_details", "prompt_tokens_details"), ("cache_write_tokens",)
-        )
     tokens_total = _token_count(usage.get("total_tokens"))
     if tokens_total is None and tokens_in is not None and tokens_out is not None:
         tokens_total = tokens_in + tokens_out
@@ -118,7 +132,7 @@ def extract_token_stats(usage: Any) -> dict[str, Optional[int]]:
         "tokens_out": tokens_out,
         "tokens_reasoning": tokens_reasoning,
         "tokens_total": tokens_total,
-        "cache_creation_tokens": cache_creation,
+        "cache_creation_tokens": extract_cache_write_tokens(usage),
     }
 
 
@@ -254,9 +268,16 @@ class ModelCallRecord(BaseModel):
     upstream_attempted: Optional[bool] = None
     response_source: Optional[Literal["upstream", "local"]] = None
     upstream_status_code: Optional[int] = None
+    # The status of a failure that the model server raised itself and reported in a stream.
+    local_status_code: Optional[int] = None
     local_response_reason: Optional[str] = None
     failure_report: FailureReport | None = None
     model_operations: list[ModelOperationObservation] | None = None
+    # The output budget the call asked for, the one sent after the adapter lowered it to fit the context window, and
+    # that refit as one event (``requested_max_tokens``, ``window``, ``applied_max_tokens``).
+    requested_max_tokens: int | None = None
+    applied_max_tokens: int | None = None
+    output_budget_refit: dict[str, int] | None = None
 
     # Wall-clock bounds around the downstream ASGI invocation, as UTC Unix timestamps. These are
     # for external trace correlation; durations use the monotonic latency fields below.
@@ -293,6 +314,13 @@ class ModelCallRecord(BaseModel):
     # Latency.
     latency_total_ms: Optional[float] = None
     latency_ttft_ms: Optional[float] = None
+
+
+def _output_budget_refit(value: object) -> dict[str, int] | None:
+    """The captured refit event when it holds only token counts; a malformed one is dropped, not the call."""
+    if isinstance(value, dict) and all(isinstance(key, str) and type(count) is int for key, count in value.items()):
+        return value
+    return None
 
 
 def build_model_call_record(exchange: dict[str, Any], *, call_index: int) -> ModelCallRecord:
@@ -347,9 +375,13 @@ def build_model_call_record(exchange: dict[str, Any], *, call_index: int) -> Mod
         upstream_attempted=exchange.get("upstream_attempted"),
         response_source=exchange.get("response_source"),
         upstream_status_code=exchange.get("upstream_status_code"),
+        local_status_code=exchange.get("local_status_code"),
         local_response_reason=exchange.get("local_response_reason"),
         failure_report=exchange.get("failure_report"),
         model_operations=exchange.get("model_operations"),
+        requested_max_tokens=_token_count(exchange.get("requested_max_tokens")),
+        applied_max_tokens=_token_count(exchange.get("applied_max_tokens")),
+        output_budget_refit=_output_budget_refit(exchange.get("output_budget_refit")),
         started_at=exchange.get("started_at"),
         completed_at=exchange.get("completed_at"),
         request=raw_request if isinstance(raw_request, dict) else None,

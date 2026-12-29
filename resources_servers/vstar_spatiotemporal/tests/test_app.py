@@ -306,6 +306,44 @@ def test_each_sub_task_has_its_own_reward() -> None:
     assert (minutes["reward"], minutes["predicted_span"]) == (1.0, [65.0, 665.0])
 
 
+def test_a_reply_without_an_answer_tag_is_scored_and_recorded() -> None:
+    bare = EXACT_TRACKS.removeprefix("<answer>").removesuffix("</answer>")
+    assert score_reply(EXACT_TRACKS, _metadata("spatial"))["answer_tag_found"] is True
+    untagged = score_reply(bare, _metadata("spatial"))
+    assert (untagged["reward"], untagged["spatial_miou"], untagged["answer_tag_found"]) == (1.0, 1.0, False)
+    assert score_reply("From 2 to 6", _metadata("temporal"))["answer_tag_found"] is False
+
+
+@pytest.mark.parametrize(("penalty", "reward"), [(0.0, 1.0), (0.25, 0.75), (1.0, 0.0)])
+def test_the_missing_answer_tag_penalty_withholds_reward_but_not_the_score(penalty: float, reward: float) -> None:
+    config = VstarResourcesServerConfig(
+        host="0.0.0.0", port=8080, entrypoint="", name="", missing_answer_tag_penalty=penalty
+    )
+    server = VstarResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    bare = EXACT_TRACKS.removeprefix("<answer>").removesuffix("</answer>")
+
+    untagged = asyncio.run(server.verify(_request("spatial", bare)))
+    assert untagged.reward == pytest.approx(reward)
+    assert (untagged.spatial_miou, untagged.answer_tag_found) == (1.0, False)
+
+    tagged = asyncio.run(server.verify(_request("spatial", EXACT_TRACKS)))
+    assert (tagged.reward, tagged.answer_tag_found) == (1.0, True)
+
+    span = asyncio.run(server.verify(_request("temporal", "From 2 to 6")))
+    assert span.reward == pytest.approx(reward) and span.temporal_iou == 1.0
+
+
+def test_the_answer_tag_rate_is_reported_per_sub_task() -> None:
+    rollouts = _item(0, 3, 0.8, 0.6, 0.4, 0.2)
+    for rollout in rollouts:
+        rollout["answer_tag_found"] = rollout["sub_task"] != "spatial"
+
+    metrics = aggregate_metrics(rollouts)
+
+    assert (metrics["answer_tag_rate_spatial"], metrics["answer_tag_rate_temporal"]) == (0.0, 1.0)
+    assert metrics["answer_tag_rate_mean"] == pytest.approx(4 / 5)
+
+
 @pytest.mark.parametrize(
     ("reply", "score"),
     [

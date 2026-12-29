@@ -447,7 +447,7 @@ def prepare_target(
     rows_path = output_dir / rows_name
     # A template's rows are labelled by the template (the taskset), not by the `rendered` folder they were loaded
     # from, which every parameterized dataset shares: the label is what groups and filters rows and results.
-    task_source = taskset if template is not None else _dataset_label(folder, dataset_root)
+    task_source = dataset.name or (taskset if template is not None else _dataset_label(folder, dataset_root))
     write_rows(tasks, taskset, rows_path, dataset_digest=identity.digest, task_source=task_source)
     skipped_note = f", skipped {len(errors)}" if errors else ""
     print(f"Materialized {len(tasks)} task(s) from {folder} into {rows_path}{skipped_note}")
