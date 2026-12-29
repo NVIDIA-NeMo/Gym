@@ -19,7 +19,8 @@ verifiers use harbor-rewardkit criteria, which changes the meaning of test count
 - `terminal_bench_4/opencode`: OpenCode in
   [`opencode_agent`](../../responses_api_agents/opencode_agent/README.md) agent sessions, on the same task
   folders and Harbor environment server, with the episode bound and setup allowance of the mini-SWE profile
-  and OpenCode's run limit raised to the tasks' 8-hour agent budget. A run that died while its sandbox still
+  and OpenCode's run limit raised to the tasks' 8-hour agent budget. `--concurrency` sets both the collector
+  and OpenCode limits (default 66, one pass over the dataset). A run that died while its sandbox still
   runs is graded as it stands (`verify_after_agent_error`), as a killed mini-SWE run is. OpenCode installs itself
   in the task sandbox with the image's package manager, which it cannot do in the three tasks whose image runs as a non-root user
   (`fp8-rmsnorm-gemm`, `risk-scorer-replay`, `rs-archive-clone`): leave them out with `--exclude-tasks`, or

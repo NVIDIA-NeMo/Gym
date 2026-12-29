@@ -3,6 +3,8 @@
 # sandbox, its Compose group and the separate verifier, and lends the sandbox to opencode_agent's agent session; each
 # row carries the official instruction and the task's own agent budget. See README.md, "Run".
 harbor_target: terminal_bench_4
+# Admit up to one pass over the 66 tasks by default. --concurrency overrides this for the collector and OpenCode.
+num_samples_in_parallel: 66
 config_paths:
 - responses_api_agents/opencode_agent/configs/opencode_agent.yaml
 
@@ -13,7 +15,7 @@ opencode_agent:
       timeout: ${oc.select:tb4_agent_max_timeout_sec,28800}
       # Harbor's deadline is already running when the session starts. Let the collector limit concurrency
       # so admitted tasks do not wait for one of the worker's eight default slots.
-      concurrency: 1024
+      concurrency: ${num_samples_in_parallel}
       # retro-console-soc runs on Fedora, where session setup cannot install ripgrep (it uses apt-get or apk), so
       # OpenCode downloads it on first use there. The Debian and Ubuntu images still get it from their package index.
       sandbox_ripgrep_download: true
