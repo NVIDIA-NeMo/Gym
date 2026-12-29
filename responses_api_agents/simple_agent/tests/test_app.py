@@ -1681,6 +1681,8 @@ class TestApp:
         async def post(*, server_name, url_path, **kwargs):
             if url_path == "/seed_session":
                 return _mock_response()
+            if url_path == "/close_session":
+                return _mock_response({})
             if server_name == "agent":
                 response = await server.responses(request, Response(), kwargs["json"])
                 return _mock_response(response.model_dump(mode="json"))
@@ -2023,6 +2025,7 @@ class TestApp:
         seed_response = AsyncMock()
         seed_response.ok = True
         seed_response.cookies = {"session": "seeded"}
+        seed_response.headers = {"x-ng-checkpoint-resources-session-id": "seeded-sid"}
 
         model_response_payload = {
             "id": "response_id",
@@ -2039,7 +2042,10 @@ class TestApp:
         model_response.cookies = {"session": "model"}
         model_response.read.return_value = json.dumps(model_response_payload).encode()
 
-        server.server_client.post.side_effect = [seed_response, model_response]
+        close_response = AsyncMock()
+        close_response.ok = True
+
+        server.server_client.post.side_effect = [seed_response, model_response, close_response]
 
         response = client.post(
             "/run",
@@ -2056,10 +2062,14 @@ class TestApp:
         assert [kwargs["url_path"] for kwargs in post_call_kwargs] == [
             "/seed_session",
             "/v1/responses",
+            "/close_session",
         ]
         assert post_call_kwargs[0]["server_name"] == "my resources server"
         assert post_call_kwargs[1]["server_name"] == "simple_agent"
         assert post_call_kwargs[1]["cookies"] == {"session": "seeded"}
+        assert post_call_kwargs[2]["server_name"] == "my resources server"
+        assert post_call_kwargs[2]["cookies"] == {"session": "model"}
+        assert post_call_kwargs[2]["json"]["resources_session_id"] == "seeded-sid"
 
 
 class _RecordingActivation:
@@ -2812,6 +2822,8 @@ def _route_legacy_run(server: SimpleAgent, server_client: MagicMock, calls: list
         if url_path.endswith("/get_weather"):
             return _mock_response(content="cold")
         if url_path == "/seed_session":
+            return _mock_response({})
+        if url_path == "/close_session":
             return _mock_response({})
         if url_path == "/verify":
             return _mock_response(kwargs["json"] | {"reward": 1.0})
@@ -3653,8 +3665,9 @@ async def test_a_skip_verification_run_parks_at_its_return_boundary_until_resume
     assert record["episode"]["next"] == "return" and record["episode"]["result"]["reward"] == 0.25
     assert first.reward == 0.25 and first.verification_skipped
     assert "resources /verify" not in first_calls
-    # Restored at its return step: no seed, model call, tool call, or verification runs again.
-    assert calls == []
+    assert "resources /close_session" in first_calls
+    # Restored at its return step: no seed, model call, tool call, or verification runs again; only closes the session.
+    assert calls == ["resources /close_session"]
     assert result.reward == 0.25 and result.response.output == first.response.output
 
 
@@ -3847,6 +3860,8 @@ class TestFinalOnModelTimeout:
         async def post(*, url_path, **kwargs):
             if url_path == "/seed_session":
                 return _mock_response()
+            if url_path == "/close_session":
+                return _mock_response({})
             assert url_path.endswith("/v1/responses"), "the rollout must not be verified"
             return _failed_reply(report)
 
@@ -3864,7 +3879,11 @@ class TestFinalOnModelTimeout:
         assert row["_ng_failure_events"][policy_timeout.event_id] == report.events[policy_timeout.event_id].model_dump(
             mode="json"
         )
-        assert server_client.post.await_count == 2
+        assert [c.kwargs["url_path"] for c in server_client.post.await_args_list] == [
+            "/seed_session",
+            "/v1/responses",
+            "/close_session",
+        ]
 
     async def test_run_keeps_other_policy_failures_retryable(self) -> None:
         server, server_client = _timeout_agent(final_on_model_timeout=True)
@@ -3933,6 +3952,8 @@ class TestServerQueueTimeout:
         async def post(*, url_path, **kwargs):
             if url_path == "/seed_session":
                 return _mock_response()
+            if url_path == "/close_session":
+                return _mock_response({})
             assert url_path.endswith("/v1/responses"), "the rollout must not be verified"
             return _failed_reply(failure_report_for(route_failure))
 
@@ -4748,3 +4769,151 @@ class TestContinuationSessions:
             "call-resp-1",
             "call-resp-3",
         ]
+
+
+async def test_run_skip_verification_closes_seeded_session_and_keeps_concurrent_session_open() -> None:
+    server, server_client = _make_agent(False)
+    server.config.skip_verification = True
+    server.config.skip_verification_reward = 0.5
+    server_client.global_config_dict = {"observability_enabled": True}
+
+    open_sessions: dict[str, str] = {}
+    closes: list[dict] = []
+    next_id = 0
+    both_seeded = asyncio.Event()
+    second_waiting = asyncio.Event()
+    release_second = asyncio.Event()
+
+    async def post(*, server_name, url_path, json=None, cookies=None, **kwargs):
+        nonlocal next_id
+        if url_path == "/seed_session":
+            next_id += 1
+            sid = f"simple-sid-{next_id}"
+            cookie_val = f"simple-cookie-{next_id}"
+            open_sessions[sid] = cookie_val
+            if len(open_sessions) == 2:
+                both_seeded.set()
+            resp = _mock_response({}, headers={"x-ng-checkpoint-resources-session-id": sid})
+            resp.cookies = {"resources_session": MagicMock(value=cookie_val)}
+            return resp
+        if url_path.endswith("/v1/responses"):
+            await both_seeded.wait()
+            if "/2-0/" in url_path:
+                second_waiting.set()
+                await release_second.wait()
+            payload = dict(_FINAL_RESPONSE)
+            payload["id"] = f"resp-{url_path}"
+            resp = _mock_response(payload)
+            resp.cookies = dict(cookies or {})
+            return resp
+        if url_path == "/close_session":
+            closes.append({"server_name": server_name, "json": json, "cookies": dict(cookies or {})})
+            sid = json["resources_session_id"]
+            assert open_sessions.get(sid) == (cookies or {}).get("resources_session")
+            del open_sessions[sid]
+            return _mock_response({"resources_session_id": sid})
+        raise AssertionError(f"Unexpected path {url_path}")
+
+    server_client.post = AsyncMock(side_effect=post)
+    body_1 = SimpleAgentRunRequest.model_validate(
+        {"responses_create_params": {"input": "q1"}, TASK_INDEX_KEY_NAME: 1, ROLLOUT_INDEX_KEY_NAME: 0}
+    )
+    body_2 = SimpleAgentRunRequest.model_validate(
+        {"responses_create_params": {"input": "q2"}, TASK_INDEX_KEY_NAME: 2, ROLLOUT_INDEX_KEY_NAME: 0}
+    )
+
+    task_1 = asyncio.create_task(server.run(MagicMock(cookies={}), body_1))
+    task_2 = asyncio.create_task(server.run(MagicMock(cookies={}), body_2))
+
+    await asyncio.wait_for(second_waiting.wait(), timeout=5)
+    result_1 = await asyncio.wait_for(task_1, timeout=5)
+
+    assert result_1.reward == 0.5
+    assert result_1.verification_skipped is True
+    assert result_1.response.id == "resp-/ng-rollout/1-0/v1/responses"
+    assert len(closes) == 1
+    assert closes[0]["json"]["episode_id"] == {"rollout_id": "1-0", "attempt": 0}
+    assert len(open_sessions) == 1
+    assert closes[0]["json"]["resources_session_id"] not in open_sessions
+
+    release_second.set()
+    result_2 = await asyncio.wait_for(task_2, timeout=5)
+
+    assert result_2.reward == 0.5
+    assert result_2.verification_skipped is True
+    assert result_2.response.id == "resp-/ng-rollout/2-0/v1/responses"
+    assert open_sessions == {}
+    assert len(closes) == 2
+    assert closes[1]["json"]["episode_id"] == {"rollout_id": "2-0", "attempt": 0}
+    assert closes[0]["json"]["resources_session_id"] != closes[1]["json"]["resources_session_id"]
+    assert closes[0]["cookies"] != closes[1]["cookies"]
+
+
+@pytest.mark.parametrize("skip_verification", [True, False])
+@pytest.mark.parametrize("error_type", [RuntimeError, asyncio.CancelledError])
+@pytest.mark.parametrize("close_fails", [False, True])
+async def test_run_closes_seeded_session_on_error_and_cancellation(
+    skip_verification: bool, error_type: type[BaseException], close_fails: bool
+) -> None:
+    server, server_client = _make_agent(False)
+    server.config.skip_verification = skip_verification
+    server_client.global_config_dict = {"observability_enabled": True}
+    closes: list[dict] = []
+    started = asyncio.Event()
+
+    async def post(*, server_name, url_path, json=None, cookies=None, **kwargs):
+        if url_path == "/seed_session":
+            resp = _mock_response({}, headers={"x-ng-checkpoint-resources-session-id": "simple-err-sid"})
+            resp.cookies = {"session": MagicMock(value="simple-err-cookie")}
+            return resp
+        if url_path.endswith("/v1/responses"):
+            if error_type is asyncio.CancelledError:
+                started.set()
+                await asyncio.Event().wait()
+            raise RuntimeError("loop boom")
+        if url_path == "/close_session":
+            closes.append({"json": json, "cookies": dict(cookies or {})})
+            if close_fails:
+                raise ConnectionError("close boom")
+            return _mock_response({})
+        raise AssertionError(f"Unexpected path {url_path}")
+
+    server_client.post = AsyncMock(side_effect=post)
+    body = SimpleAgentRunRequest.model_validate(
+        {"responses_create_params": {"input": "q"}, TASK_INDEX_KEY_NAME: 3, ROLLOUT_INDEX_KEY_NAME: 2}
+    )
+
+    if error_type is asyncio.CancelledError:
+        task = asyncio.create_task(server.run(MagicMock(cookies={}), body))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        with pytest.raises(RuntimeError, match="loop boom"):
+            await server.run(MagicMock(cookies={}), body)
+
+    assert closes == [
+        {
+            "json": {"resources_session_id": "simple-err-sid", "episode_id": {"rollout_id": "3-2", "attempt": 0}},
+            "cookies": {"session": "simple-err-cookie"},
+        }
+    ]
+
+
+async def test_run_does_not_close_session_when_seed_fails() -> None:
+    server, server_client = _make_agent(False)
+    server.config.skip_verification = True
+    calls: list[str] = []
+
+    async def post(*, url_path, **kwargs):
+        calls.append(url_path)
+        raise RuntimeError("seed boom")
+
+    server_client.post = AsyncMock(side_effect=post)
+    body = SimpleAgentRunRequest.model_validate({"responses_create_params": {"input": "q"}})
+
+    with pytest.raises(RuntimeError, match="seed boom"):
+        await server.run(MagicMock(cookies={}), body)
+
+    assert calls == ["/seed_session"]

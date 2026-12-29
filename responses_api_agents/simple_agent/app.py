@@ -117,13 +117,11 @@ from nemo_gym.server_runtime import (
     DirectHTTPToolAccess,
     LegacyRun,
     MCPToolAccess,
-    ResourcesCloseSessionRequest,
     RestoredAgentSession,
     RolloutIdRequiredError,
     StepType,
     is_retryable_dependency_status,
     require_rollout,
-    seed_resources_session_id,
     seed_restarts,
     seed_verify_step_type,
 )
@@ -1649,180 +1647,195 @@ class SimpleAgent(SimpleResponsesAPIAgent):
         def step(step_type: StepType) -> AbstractAsyncContextManager[None]:
             return legacy_run.step(step_type) if legacy_run is not None else nullcontext()
 
-        if stage == "seed":
-            await boundary({"next": "seed"})
-            # A seed creates a new session for a new cookie, so running it again after a crash is safe.
-            async with step("replay"):
-                seed_session_response = await self.server_client.post(
-                    server_name=self.config.resources_server.name,
-                    url_path="/seed_session",
-                    json=body.model_dump(),
-                    cookies=cookies,
-                )
-                await raise_for_status(seed_session_response)
-            cookies = _cookie_values(seed_session_response.cookies)
-            resources_session_id = seed_resources_session_id(seed_session_response.headers)
-            resources_verify_step_type = seed_verify_step_type(seed_session_response.headers)
-            if legacy_run is not None and seed_restarts(seed_session_response.headers):
-                # The resources server cannot capture its session, so this episode starts over after a crash.
-                await legacy_run.mark_restart()
-            stage = "loop"
-
-        if stage == "loop":
-            await boundary(
-                {
-                    "next": "loop",
-                    "cookies": _cookie_values(cookies),
-                    "resources_verify_step_type": resources_verify_step_type,
-                }
-            )
-            # The turn loop parks at its own boundaries and continues from them after a restore.
-            # It is the /run's one activation: a restore after its reply invokes it again and gets the same reply.
-            # Its activation is tracked by this worker, which holds the episode, so the call comes back here.
-            owner = getattr(request.app.state, "nemo_gym_routing_id", None) if legacy_run is not None else None
-            headers = {AGENT_ACTIVATION_HEADER: "1"} if legacy_run is not None else {}
-            if owner is not None:
-                headers[SESSION_OWNER_HEADER] = owner
-            loop_started = monotonic()
-            try:
-                async with step("replay"):
-                    response = await self.server_client.post(
-                        server_name=self.config.name,
-                        url_path=self.url_path_for_run("/v1/responses", body),
-                        json=self._strip_resource_only_metadata(body.responses_create_params),
-                        cookies=cookies,
-                        headers=headers,
-                    )
-                    await raise_for_status(response)
-                    model_response_json = await get_response_json(response)
-            except ClientResponseError as error:
-                failure = _policy_timeout_failure(error)
-                if failure is None:
-                    raise
-                result = self._model_timeout_row(failure, elapsed_s=monotonic() - loop_started)
-                try:
-                    result.update(failure_observations(json.loads(getattr(error, "response_content", None))))
-                except (TypeError, ValueError):
-                    pass
-                return JSONResponse(result, status_code=200)
-            cookies = _cookie_values(response.cookies)
-        elif stage in ("verify", "return"):
-            model_response_json = continuation["response"]
-            # The loop's events were observed by the request that ran it, so a replacement observes them again.
-            restore_saved_failure_report(dict(continuation))
-
-        trajectory = None
-        expected_rollout_id = self.rollout_id_from_run(body)
-        # The boundaries keep the response with its trajectory,
-        # so a /run restored at verify or return still reports it.
-        boundary_response_json = model_response_json
-        model_response_json = dict(model_response_json)
-        raw_trajectory = (
-            model_response_json.pop(_INTERNAL_TRAJECTORY_KEY, None) if expected_rollout_id is not None else None
+        session_open = stage != "seed"
+        needs_close = session_open and (
+            stage != "return"
+            or self.config.skip_verification
+            or self._closes_after_verify(legacy_run, resources_verify_step_type)
         )
-        if isinstance(raw_trajectory, dict):
-            trajectory = TrajectoryRecord.model_validate(raw_trajectory)
-            extra = body.model_extra or {}
-            task_id = next(
-                (
-                    str(extra[key])
-                    for key in ("task_id", "problem_id", "instance_id", "_ng_task_index")
-                    if extra.get(key) is not None
-                ),
-                "unknown",
-            )
-            rollout_id = expected_rollout_id or trajectory.rollout_id
-            trajectory = trajectory.model_copy(
-                update={
-                    "task_id": task_id,
-                    "rollout_id": rollout_id,
-                    "turns": [
-                        turn.model_copy(update={"task_id": task_id, "rollout_id": rollout_id})
-                        for turn in trajectory.turns
-                    ],
-                }
-            )
+        try:
+            if stage == "seed":
+                await boundary({"next": "seed"})
+                # A seed creates a new session for a new cookie, so running it again after a crash is safe.
+                async with step("replay"):
+                    seed_session_response = await self.server_client.post(
+                        server_name=self.config.resources_server.name,
+                        url_path="/seed_session",
+                        json=body.model_dump(),
+                        cookies=cookies,
+                    )
+                    await raise_for_status(seed_session_response)
+                cookies = _cookie_values(seed_session_response.cookies)
+                resources_session_id = self._resources_session_id_from_seed_sync(
+                    seed_session_response, cookies=cookies
+                )
+                resources_verify_step_type = seed_verify_step_type(seed_session_response.headers)
+                session_open = True
+                needs_close = True
+                if resources_session_id is None:
+                    resources_session_id = await self.resources_session_id_from_seed(
+                        seed_session_response, cookies=cookies
+                    )
+                if legacy_run is not None and seed_restarts(seed_session_response.headers):
+                    # The resources server cannot capture its session, so this episode starts over after a crash.
+                    await legacy_run.mark_restart()
+                stage = "loop"
 
-        if trajectory is not None:
-            request.state.nemo_gym_agent_trajectory = trajectory
-        verification_skipped: bool | None = None
-        if stage == "return":
-            # A /run restored at its return step returns the result it recorded, whether or not it verified.
-            result = continuation["result"]
-        elif self.config.skip_verification:
-            verification_skipped = True
-            result = body.model_dump() | {
-                "response": model_response_json,
-                "reward": float(self.config.skip_verification_reward),
-                "verification_skipped": True,
-            }
-            # The same boundary a verified result gets.
-            # A checkpoint that closed while the turn loop's reply was on its way back parks the /run here,
-            # so the commit still holds the episode, and a restore returns this result without running the loop again.
-            await boundary(
-                {
-                    "next": "return",
-                    "response": boundary_response_json,
-                    **with_saved_failure_report({}),
-                    "result": result,
-                    "cookies": _cookie_values(cookies),
-                    "resources_verify_step_type": resources_verify_step_type,
-                }
+            if stage == "loop":
+                await boundary(
+                    {
+                        "next": "loop",
+                        "cookies": _cookie_values(cookies),
+                        "resources_verify_step_type": resources_verify_step_type,
+                    }
+                )
+                # The turn loop parks at its own boundaries and continues from them after a restore.
+                # It is the /run's one activation: a restore after its reply invokes it again and gets the same reply.
+                # Its activation is tracked by this worker, which holds the episode, so the call comes back here.
+                owner = getattr(request.app.state, "nemo_gym_routing_id", None) if legacy_run is not None else None
+                headers = {AGENT_ACTIVATION_HEADER: "1"} if legacy_run is not None else {}
+                if owner is not None:
+                    headers[SESSION_OWNER_HEADER] = owner
+                loop_started = monotonic()
+                try:
+                    async with step("replay"):
+                        response = await self.server_client.post(
+                            server_name=self.config.name,
+                            url_path=self.url_path_for_run("/v1/responses", body),
+                            json=self._strip_resource_only_metadata(body.responses_create_params),
+                            cookies=cookies,
+                            headers=headers,
+                        )
+                        await raise_for_status(response)
+                        model_response_json = await get_response_json(response)
+                except ClientResponseError as error:
+                    failure = _policy_timeout_failure(error)
+                    if failure is None:
+                        raise
+                    result = self._model_timeout_row(failure, elapsed_s=monotonic() - loop_started)
+                    try:
+                        result.update(failure_observations(json.loads(getattr(error, "response_content", None))))
+                    except (TypeError, ValueError):
+                        pass
+                    return JSONResponse(result, status_code=200)
+                cookies = _cookie_values(cookies) | _cookie_values(response.cookies)
+            elif stage in ("verify", "return"):
+                model_response_json = continuation["response"]
+                # The loop's events were observed by the request that ran it, so a replacement observes them again.
+                restore_saved_failure_report(dict(continuation))
+
+            trajectory = None
+            expected_rollout_id = self.rollout_id_from_run(body)
+            # The boundaries keep the response with its trajectory,
+            # so a /run restored at verify or return still reports it.
+            boundary_response_json = model_response_json
+            model_response_json = dict(model_response_json)
+            raw_trajectory = (
+                model_response_json.pop(_INTERNAL_TRAJECTORY_KEY, None) if expected_rollout_id is not None else None
             )
-        else:
-            await boundary(
-                {
-                    "next": "verify",
-                    "response": boundary_response_json,
-                    **with_saved_failure_report({}),
-                    "cookies": _cookie_values(cookies),
-                    "resources_verify_step_type": resources_verify_step_type,
+            if isinstance(raw_trajectory, dict):
+                trajectory = TrajectoryRecord.model_validate(raw_trajectory)
+                extra = body.model_extra or {}
+                task_id = next(
+                    (
+                        str(extra[key])
+                        for key in ("task_id", "problem_id", "instance_id", "_ng_task_index")
+                        if extra.get(key) is not None
+                    ),
+                    "unknown",
+                )
+                rollout_id = expected_rollout_id or trajectory.rollout_id
+                trajectory = trajectory.model_copy(
+                    update={
+                        "task_id": task_id,
+                        "rollout_id": rollout_id,
+                        "turns": [
+                            turn.model_copy(update={"task_id": task_id, "rollout_id": rollout_id})
+                            for turn in trajectory.turns
+                        ],
+                    }
+                )
+
+            if trajectory is not None:
+                request.state.nemo_gym_agent_trajectory = trajectory
+            verification_skipped: bool | None = None
+            if stage == "return":
+                # A /run restored at its return step returns the result it recorded, whether or not it verified.
+                result = continuation["result"]
+            elif self.config.skip_verification:
+                verification_skipped = True
+                result = body.model_dump() | {
+                    "response": model_response_json,
+                    "reward": float(self.config.skip_verification_reward),
+                    "verification_skipped": True,
                 }
-            )
-            verification_skipped = False
+                # The same boundary a verified result gets.
+                # A checkpoint that closed while the turn loop's reply was on its way back parks the /run here,
+                # so the commit still holds the episode, and a restore returns this result without running the loop again.
+                await boundary(
+                    {
+                        "next": "return",
+                        "response": boundary_response_json,
+                        **with_saved_failure_report({}),
+                        "result": result,
+                        "cookies": _cookie_values(cookies),
+                        "resources_verify_step_type": resources_verify_step_type,
+                    }
+                )
+            else:
+                await boundary(
+                    {
+                        "next": "verify",
+                        "response": boundary_response_json,
+                        **with_saved_failure_report({}),
+                        "cookies": _cookie_values(cookies),
+                        "resources_verify_step_type": resources_verify_step_type,
+                    }
+                )
+                verification_skipped = False
+                if trajectory is not None:
+                    for invocation in trajectory.invocations:
+                        invocation.verification_skipped = False
+                verify_payload = body.model_dump() | {"response": model_response_json}
+                closes_after_verify = self._closes_after_verify(legacy_run, resources_verify_step_type)
+                async with step(resources_verify_step_type):
+                    verify_response = await self.server_client.post(
+                        server_name=self.config.resources_server.name,
+                        url_path="/verify",
+                        json=verify_payload,
+                        cookies=cookies,
+                        # A checkpoint does not wait for a replayable verification, so it may keep the boundary before it.
+                        # The resources server then keeps the session until the close below, so a restore can verify again.
+                        headers=({CHECKPOINT_CLOSE_FOLLOWS_HEADER: "1"} if closes_after_verify else {}),
+                    )
+                    await raise_for_status(verify_response)
+                    result = await get_response_json(verify_response)
+                if not closes_after_verify:
+                    needs_close = False
+                # Record the result so a restore never runs a state-changing verification twice.
+                await boundary(
+                    {
+                        "next": "return",
+                        "response": boundary_response_json,
+                        **with_saved_failure_report({}),
+                        "result": result,
+                        "cookies": _cookie_values(cookies),
+                        "resources_verify_step_type": resources_verify_step_type,
+                    }
+                )
             if trajectory is not None:
                 for invocation in trajectory.invocations:
-                    invocation.verification_skipped = False
-            verify_payload = body.model_dump() | {"response": model_response_json}
-            async with step(resources_verify_step_type):
-                verify_response = await self.server_client.post(
-                    server_name=self.config.resources_server.name,
-                    url_path="/verify",
-                    json=verify_payload,
-                    cookies=cookies,
-                    # A checkpoint does not wait for a replayable verification, so it may keep the boundary before it.
-                    # The resources server then keeps the session until the close below, so a restore can verify again.
-                    headers=(
-                        {CHECKPOINT_CLOSE_FOLLOWS_HEADER: "1"}
-                        if self._closes_after_verify(legacy_run, resources_verify_step_type)
-                        else {}
-                    ),
-                )
-                await raise_for_status(verify_response)
-                result = await get_response_json(verify_response)
-            # Record the result so a restore never runs a state-changing verification twice.
-            await boundary(
-                {
-                    "next": "return",
-                    "response": boundary_response_json,
-                    **with_saved_failure_report({}),
-                    "result": result,
-                    "cookies": _cookie_values(cookies),
-                    "resources_verify_step_type": resources_verify_step_type,
-                }
-            )
-        if self._closes_after_verify(legacy_run, resources_verify_step_type) and not self.config.skip_verification:
-            await self._close_legacy_resources_session(body, cookies, resources_session_id=resources_session_id)
-        if trajectory is not None:
-            for invocation in trajectory.invocations:
-                invocation.verification_skipped = verification_skipped
-            resolved = result.get("resolved")
-            if isinstance(resolved, bool) and trajectory.turns:
-                trajectory.turns[-1].resolved = resolved
-            else:
-                trajectory.gaps.append(ObservationGap(code="resolution_unavailable", invocation_id="root"))
-            result["ng_trajectory"] = trajectory.model_dump(mode="json")
-        return SimpleAgentVerifyResponse.model_validate(result)
+                    invocation.verification_skipped = verification_skipped
+                resolved = result.get("resolved")
+                if isinstance(resolved, bool) and trajectory.turns:
+                    trajectory.turns[-1].resolved = resolved
+                else:
+                    trajectory.gaps.append(ObservationGap(code="resolution_unavailable", invocation_id="root"))
+                result["ng_trajectory"] = trajectory.model_dump(mode="json")
+            return SimpleAgentVerifyResponse.model_validate(result)
+        finally:
+            if needs_close:
+                await self._close_legacy_resources_session(body, cookies, resources_session_id=resources_session_id)
 
     @staticmethod
     def _closes_after_verify(legacy_run: LegacyRun | None, resources_verify_step_type: StepType) -> bool:
@@ -1838,20 +1851,12 @@ class SimpleAgent(SimpleResponsesAPIAgent):
         A seed reply or restored boundary without one falls back to the /run's own session key. Session routing
         refuses that close with HTTP 409, so it cannot release the session.
         """
-        episode_id = EpisodeId.from_capture_key(require_rollout(self.rollout_id_from_run(body)))
-        try:
-            close_response = await self.server_client.post(
-                server_name=self.config.resources_server.name,
-                url_path="/close_session",
-                json=ResourcesCloseSessionRequest(
-                    resources_session_id=resources_session_id or f"{_LEGACY_SESSION_PREFIX}{episode_id.capture_key}",
-                    episode_id=episode_id,
-                ).model_dump(mode="json"),
-                cookies=cookies,
-            )
-            await raise_for_status(close_response)
-        except Exception:
-            LOG.warning("could not close the resources session of %s", episode_id.capture_key, exc_info=True)
+        await self.close_resources_session_for_run(
+            resources_server_name=self.config.resources_server.name,
+            body=body,
+            cookies=cookies,
+            resources_session_id=resources_session_id,
+        )
 
     async def aggregate_metrics(self, body: AggregateMetricsRequest = Body()) -> AggregateMetrics:
         """Proxy aggregate_metrics to the resources server."""

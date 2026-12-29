@@ -783,7 +783,10 @@ class TestRun:
             with pytest.raises(ClientResponseError) as raised:
                 await _run_with_episodes(agent, manifest, [error])
             assert raised.value.status == error.status
-            assert [c.kwargs["url_path"] for c in agent.server_client.post.await_args_list] == ["/seed_session"]
+            assert [c.kwargs["url_path"] for c in agent.server_client.post.await_args_list] == [
+                "/seed_session",
+                "/close_session",
+            ]
 
     async def test_a_confirmed_policy_timeout_is_typed_as_the_policys(self, tmp_path) -> None:
         operation_id = uuid4().hex
@@ -1264,3 +1267,150 @@ class TestRenderingKeepsTheEventLoopResponsive:
 
         assert calls == 2
         assert peak == 1
+
+
+class TestGdpPdfSkipVerificationSessionClose:
+    async def test_skip_verification_closes_seeded_session_and_keeps_concurrent_session_open(self) -> None:
+        agent = _agent(skip_verification=True, skip_verification_reward=0.35)
+        agent.server_client.global_config_dict = {"observability_enabled": True}
+        open_sessions: dict[str, str] = {}
+        closes: list[dict] = []
+        next_id = 0
+        both_seeded = asyncio.Event()
+        second_waiting = asyncio.Event()
+        release_second = asyncio.Event()
+
+        async def post(*, server_name, url_path, json=None, cookies=None, **kwargs):
+            nonlocal next_id
+            if url_path == "/seed_session":
+                next_id += 1
+                sid = f"gdp-sid-{next_id}"
+                cookie_val = f"gdp-cookie-{next_id}"
+                open_sessions[sid] = cookie_val
+                if len(open_sessions) == 2:
+                    both_seeded.set()
+                return SimpleNamespace(
+                    ok=True,
+                    cookies={"resources_session": cookie_val},
+                    headers={"x-ng-checkpoint-resources-session-id": sid},
+                )
+            if url_path == "/close_session":
+                closes.append({"server_name": server_name, "json": json, "cookies": dict(cookies or {})})
+                sid = json["resources_session_id"]
+                assert open_sessions.get(sid) == (cookies or {}).get("resources_session")
+                del open_sessions[sid]
+                return SimpleNamespace(ok=True, cookies={})
+            raise AssertionError(f"Unexpected path {url_path}")
+
+        agent.server_client.post = AsyncMock(side_effect=post)
+
+        async def fake_episode(params, *, rollout_id, resources_server_cookies, **kwargs):
+            await both_seeded.wait()
+            if rollout_id == "2-0":
+                second_waiting.set()
+                await release_second.wait()
+            return _response(f"answer-{rollout_id}"), None, None, resources_server_cookies
+
+        body_1 = SimpleAgentRunRequest.model_validate(
+            {"responses_create_params": {"input": "q1"}, "_ng_task_index": 1, "_ng_rollout_index": 0}
+        )
+        body_2 = SimpleAgentRunRequest.model_validate(
+            {"responses_create_params": {"input": "q2"}, "_ng_task_index": 2, "_ng_rollout_index": 0}
+        )
+
+        with patch.object(GdpPdfAgent, "_create_episode", side_effect=fake_episode):
+            task_1 = asyncio.create_task(agent.run(SimpleNamespace(cookies={}), body_1))
+            task_2 = asyncio.create_task(agent.run(SimpleNamespace(cookies={}), body_2))
+
+            await asyncio.wait_for(second_waiting.wait(), timeout=5)
+            result_1 = await asyncio.wait_for(task_1, timeout=5)
+
+            assert result_1.reward == 0.35
+            assert result_1.verification_skipped is True
+            assert result_1.response.output[0].content[0].text == "answer-1-0"
+            assert len(closes) == 1
+            assert closes[0]["json"]["episode_id"] == {"rollout_id": "1-0", "attempt": 0}
+            assert len(open_sessions) == 1
+            assert closes[0]["json"]["resources_session_id"] not in open_sessions
+
+            release_second.set()
+            result_2 = await asyncio.wait_for(task_2, timeout=5)
+
+        assert result_2.reward == 0.35
+        assert result_2.verification_skipped is True
+        assert result_2.response.output[0].content[0].text == "answer-2-0"
+        assert open_sessions == {}
+        assert len(closes) == 2
+        assert closes[1]["json"]["episode_id"] == {"rollout_id": "2-0", "attempt": 0}
+        assert closes[0]["json"]["resources_session_id"] != closes[1]["json"]["resources_session_id"]
+        assert closes[0]["cookies"] != closes[1]["cookies"]
+
+    @pytest.mark.parametrize("error_type", [RuntimeError, asyncio.CancelledError])
+    @pytest.mark.parametrize("close_fails", [False, True])
+    async def test_run_closes_seeded_session_on_error_and_cancellation(
+        self, error_type: type[BaseException], close_fails: bool
+    ) -> None:
+        agent = _agent(skip_verification=True)
+        agent.server_client.global_config_dict = {"observability_enabled": True}
+        closes: list[dict] = []
+        started = asyncio.Event()
+
+        async def post(*, server_name, url_path, json=None, cookies=None, **kwargs):
+            if url_path == "/seed_session":
+                return SimpleNamespace(
+                    ok=True,
+                    cookies={"session": "gdp-err-cookie"},
+                    headers={"x-ng-checkpoint-resources-session-id": "gdp-err-sid"},
+                )
+            if url_path == "/close_session":
+                closes.append({"json": json, "cookies": dict(cookies or {})})
+                if close_fails:
+                    raise ConnectionError("close failed")
+                return SimpleNamespace(ok=True, cookies={})
+            raise AssertionError(f"Unexpected path {url_path}")
+
+        agent.server_client.post = AsyncMock(side_effect=post)
+
+        async def failing_episode(*args, **kwargs):
+            if error_type is asyncio.CancelledError:
+                started.set()
+                await asyncio.Event().wait()
+            raise RuntimeError("episode failed")
+
+        body = SimpleAgentRunRequest.model_validate(
+            {"responses_create_params": {"input": "q"}, "_ng_task_index": 7, "_ng_rollout_index": 1}
+        )
+
+        with patch.object(GdpPdfAgent, "_create_episode", side_effect=failing_episode):
+            if error_type is asyncio.CancelledError:
+                task = asyncio.create_task(agent.run(SimpleNamespace(cookies={}), body))
+                await asyncio.wait_for(started.wait(), timeout=5)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                with pytest.raises(RuntimeError, match="episode failed"):
+                    await agent.run(SimpleNamespace(cookies={}), body)
+
+        assert closes == [
+            {
+                "json": {"resources_session_id": "gdp-err-sid", "episode_id": {"rollout_id": "7-1", "attempt": 0}},
+                "cookies": {"session": "gdp-err-cookie"},
+            }
+        ]
+
+    async def test_run_does_not_close_session_when_seed_fails(self) -> None:
+        agent = _agent(skip_verification=True)
+        calls: list[str] = []
+
+        async def post(*, url_path, **kwargs):
+            calls.append(url_path)
+            raise RuntimeError("seed failed")
+
+        agent.server_client.post = AsyncMock(side_effect=post)
+        body = SimpleAgentRunRequest.model_validate({"responses_create_params": {"input": "q"}})
+
+        with pytest.raises(RuntimeError, match="seed failed"):
+            await agent.run(SimpleNamespace(cookies={}), body)
+
+        assert calls == ["/seed_session"]

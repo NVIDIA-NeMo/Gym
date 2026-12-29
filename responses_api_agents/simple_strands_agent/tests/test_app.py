@@ -102,6 +102,7 @@ async def test_run_skips_verification() -> None:
     )
     client = MagicMock(spec=ServerClient)
     seed_response = AsyncMock(cookies={"session": "seeded"})
+    seed_response.headers = {"x-ng-checkpoint-resources-session-id": "strands-session"}
     agent_response = AsyncMock(cookies={"session": "agent"})
     agent_response.read.return_value = json.dumps(
         {
@@ -124,7 +125,8 @@ async def test_run_skips_verification() -> None:
             "tools": [],
         }
     ).encode()
-    client.post = AsyncMock(side_effect=[seed_response, agent_response])
+    close_response = AsyncMock(ok=True)
+    client.post = AsyncMock(side_effect=[seed_response, agent_response, close_response])
     agent = SimpleStrandsAgent(config=config, server_client=client)
 
     result = await agent.run(
@@ -139,7 +141,12 @@ async def test_run_skips_verification() -> None:
     assert [call.kwargs["url_path"] for call in client.post.call_args_list] == [
         "/seed_session",
         "/v1/responses",
+        "/close_session",
     ]
+    close_call = client.post.call_args_list[-1].kwargs
+    assert close_call["server_name"] == "reasoning_gym"
+    assert close_call["cookies"] == {"session": "seeded"}
+    assert close_call["json"]["resources_session_id"] == "strands-session"
 
 
 @pytest.mark.asyncio
@@ -214,3 +221,189 @@ async def test_run_ssa_terminates_on_cancellation(monkeypatch: pytest.MonkeyPatc
     with pytest.raises(asyncio.CancelledError):
         await task
     assert process.returncode == -signal.SIGTERM
+
+
+def _strands_agent(*, skip_verification: bool = True, skip_verification_reward: float = 0.25) -> SimpleStrandsAgent:
+    config = SimpleStrandsAgentConfig(
+        host="0.0.0.0",
+        port=8080,
+        entrypoint="",
+        name="simple_strands_agent",
+        model_server=ModelServerRef(type="responses_api_models", name="policy"),
+        resources_server=ResourcesServerRef(type="resources_servers", name="reasoning_gym"),
+        skip_verification=skip_verification,
+        skip_verification_reward=skip_verification_reward,
+    )
+    client = MagicMock(spec=ServerClient)
+    client.global_config_dict = {"observability_enabled": True}
+    return SimpleStrandsAgent(config=config, server_client=client)
+
+
+def _strands_response_bytes(text: str) -> bytes:
+    return json.dumps(
+        {
+            "id": f"resp-{text}",
+            "created_at": 1,
+            "model": "model",
+            "object": "response",
+            "status": "completed",
+            "output": [
+                {
+                    "id": "msg",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": text, "annotations": []}],
+                }
+            ],
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+        }
+    ).encode()
+
+
+@pytest.mark.asyncio
+async def test_run_skip_verification_closes_seeded_session_and_keeps_concurrent_session_open() -> None:
+    agent = _strands_agent(skip_verification=True, skip_verification_reward=0.6)
+    open_sessions: dict[str, str] = {}
+    closes: list[dict] = []
+    next_id = 0
+    both_seeded = asyncio.Event()
+    second_waiting = asyncio.Event()
+    release_second = asyncio.Event()
+
+    async def post(*, server_name, url_path, json=None, cookies=None, **kwargs):
+        nonlocal next_id
+        if url_path == "/seed_session":
+            next_id += 1
+            sid = f"strands-sid-{next_id}"
+            cookie_val = f"strands-cookie-{next_id}"
+            open_sessions[sid] = cookie_val
+            if len(open_sessions) == 2:
+                both_seeded.set()
+            resp = AsyncMock(ok=True, cookies={"resources_session": cookie_val})
+            resp.headers = {"x-ng-checkpoint-resources-session-id": sid}
+            resp.read.return_value = b"{}"
+            return resp
+        if url_path.endswith("/v1/responses"):
+            await both_seeded.wait()
+            if "/2-0/" in url_path:
+                second_waiting.set()
+                await release_second.wait()
+            resp = AsyncMock(ok=True, cookies={"agent_session": "agent-only"})
+            resp.read.return_value = _strands_response_bytes(url_path)
+            return resp
+        if url_path == "/close_session":
+            closes.append({"server_name": server_name, "json": json, "cookies": dict(cookies or {})})
+            sid = json["resources_session_id"]
+            assert open_sessions.get(sid) == (cookies or {}).get("resources_session")
+            del open_sessions[sid]
+            resp = AsyncMock(ok=True)
+            resp.read.return_value = b"{}"
+            return resp
+        raise AssertionError(f"Unexpected path {url_path}")
+
+    agent.server_client.post = AsyncMock(side_effect=post)
+    body_1 = SimpleStrandsAgentRunRequest.model_validate(
+        {"responses_create_params": {"input": "a"}, "_ng_task_index": 1, "_ng_rollout_index": 0}
+    )
+    body_2 = SimpleStrandsAgentRunRequest.model_validate(
+        {"responses_create_params": {"input": "b"}, "_ng_task_index": 2, "_ng_rollout_index": 0}
+    )
+
+    task_1 = asyncio.create_task(agent.run(SimpleNamespace(cookies={}), body_1))
+    task_2 = asyncio.create_task(agent.run(SimpleNamespace(cookies={}), body_2))
+
+    await asyncio.wait_for(second_waiting.wait(), timeout=5)
+    result_1 = await asyncio.wait_for(task_1, timeout=5)
+
+    assert result_1.reward == 0.6
+    assert result_1.model_extra["verification_skipped"] is True
+    assert result_1.response.output[0].content[0].text == "/ng-rollout/1-0/v1/responses"
+    assert len(closes) == 1
+    assert closes[0]["json"]["episode_id"] == {"rollout_id": "1-0", "attempt": 0}
+    assert len(open_sessions) == 1
+    assert closes[0]["json"]["resources_session_id"] not in open_sessions
+
+    release_second.set()
+    result_2 = await asyncio.wait_for(task_2, timeout=5)
+
+    assert result_2.reward == 0.6
+    assert result_2.model_extra["verification_skipped"] is True
+    assert result_2.response.output[0].content[0].text == "/ng-rollout/2-0/v1/responses"
+    assert open_sessions == {}
+    assert len(closes) == 2
+    assert closes[1]["json"]["episode_id"] == {"rollout_id": "2-0", "attempt": 0}
+    assert closes[0]["json"]["resources_session_id"] != closes[1]["json"]["resources_session_id"]
+    assert closes[0]["cookies"] != closes[1]["cookies"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("skip_verification", [True, False])
+@pytest.mark.parametrize("error_type", [RuntimeError, asyncio.CancelledError])
+@pytest.mark.parametrize("close_fails", [False, True])
+async def test_run_closes_seeded_session_on_error_and_cancellation(
+    skip_verification: bool, error_type: type[BaseException], close_fails: bool
+) -> None:
+    agent = _strands_agent(skip_verification=skip_verification)
+    closes: list[dict] = []
+    started = asyncio.Event()
+
+    async def post(*, server_name, url_path, json=None, cookies=None, **kwargs):
+        if url_path == "/seed_session":
+            resp = AsyncMock(ok=True, cookies={"session": "seeded-strands"})
+            resp.headers = {"x-ng-checkpoint-resources-session-id": "sid-strands-err"}
+            resp.read.return_value = b"{}"
+            return resp
+        if url_path.endswith("/v1/responses"):
+            if error_type is asyncio.CancelledError:
+                started.set()
+                await asyncio.Event().wait()
+            raise RuntimeError("strands failure")
+        if url_path == "/close_session":
+            closes.append({"json": json, "cookies": dict(cookies or {})})
+            if close_fails:
+                raise ConnectionError("close error")
+            return AsyncMock(ok=True)
+        raise AssertionError(f"Unexpected path {url_path}")
+
+    agent.server_client.post = AsyncMock(side_effect=post)
+    body = SimpleStrandsAgentRunRequest.model_validate(
+        {"responses_create_params": {"input": "a"}, "_ng_task_index": 4, "_ng_rollout_index": 1}
+    )
+
+    if error_type is asyncio.CancelledError:
+        task = asyncio.create_task(agent.run(SimpleNamespace(cookies={}), body))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        with pytest.raises(RuntimeError, match="strands failure"):
+            await agent.run(SimpleNamespace(cookies={}), body)
+
+    assert closes == [
+        {
+            "json": {"resources_session_id": "sid-strands-err", "episode_id": {"rollout_id": "4-1", "attempt": 0}},
+            "cookies": {"session": "seeded-strands"},
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_run_does_not_close_session_when_seed_fails() -> None:
+    agent = _strands_agent(skip_verification=True)
+    calls: list[str] = []
+
+    async def post(*, url_path, **kwargs):
+        calls.append(url_path)
+        raise RuntimeError("seed boom")
+
+    agent.server_client.post = AsyncMock(side_effect=post)
+    body = SimpleStrandsAgentRunRequest.model_validate({"responses_create_params": {"input": "a"}})
+
+    with pytest.raises(RuntimeError, match="seed boom"):
+        await agent.run(SimpleNamespace(cookies={}), body)
+
+    assert calls == ["/seed_session"]

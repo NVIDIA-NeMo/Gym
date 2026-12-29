@@ -648,41 +648,57 @@ class SimpleStrandsAgent(SimpleResponsesAPIAgent):
                 cookies=cookies,
             )
             await raise_for_status(seed_response)
-            cookies = seed_response.cookies
-            agent_response = await self.server_client.post(
-                server_name=self.config.name,
-                url_path=self.url_path_for_run("/v1/responses", body),
-                json=body.responses_create_params,
-                cookies=cookies,
-            )
-            await raise_for_status(agent_response)
-            cookies = agent_response.cookies
-            response_json = await get_response_json(agent_response)
-            if self.config.skip_verification:
-                result = body.model_dump() | {
-                    "response": response_json,
-                    "reward": float(self.config.skip_verification_reward),
-                    "verification_skipped": True,
-                }
-            else:
-                verify_response = await self.server_client.post(
-                    server_name=self.config.resources_server.name,
-                    url_path="/verify",
-                    json=body.model_dump() | {"response": response_json},
-                    cookies=cookies,
+            resources_cookies = self._cookie_values(seed_response.cookies)
+            resources_session_id = self._resources_session_id_from_seed_sync(seed_response, cookies=resources_cookies)
+            needs_close = True
+            try:
+                if resources_session_id is None:
+                    resources_session_id = await self.resources_session_id_from_seed(
+                        seed_response, cookies=resources_cookies
+                    )
+                agent_response = await self.server_client.post(
+                    server_name=self.config.name,
+                    url_path=self.url_path_for_run("/v1/responses", body),
+                    json=body.responses_create_params,
+                    cookies=resources_cookies,
                 )
-                await raise_for_status(verify_response)
-                result = await get_response_json(verify_response)
-            response = NeMoGymResponse.model_validate(response_json)
-            turns = sum(1 for item in response.output if getattr(item, "type", None) == "message")
-            last = response.output[-1] if response.output else None
-            return SimpleStrandsAgentVerifyResponse.model_validate(
-                result
-                | {
-                    "turns_used": turns,
-                    "finished_naturally": response.status == "completed" and getattr(last, "type", None) == "message",
-                }
-            )
+                await raise_for_status(agent_response)
+                response_json = await get_response_json(agent_response)
+                if self.config.skip_verification:
+                    result = body.model_dump() | {
+                        "response": response_json,
+                        "reward": float(self.config.skip_verification_reward),
+                        "verification_skipped": True,
+                    }
+                else:
+                    verify_response = await self.server_client.post(
+                        server_name=self.config.resources_server.name,
+                        url_path="/verify",
+                        json=body.model_dump() | {"response": response_json},
+                        cookies=resources_cookies,
+                    )
+                    await raise_for_status(verify_response)
+                    result = await get_response_json(verify_response)
+                    needs_close = False
+                response = NeMoGymResponse.model_validate(response_json)
+                turns = sum(1 for item in response.output if getattr(item, "type", None) == "message")
+                last = response.output[-1] if response.output else None
+                return SimpleStrandsAgentVerifyResponse.model_validate(
+                    result
+                    | {
+                        "turns_used": turns,
+                        "finished_naturally": response.status == "completed"
+                        and getattr(last, "type", None) == "message",
+                    }
+                )
+            finally:
+                if needs_close:
+                    await self.close_resources_session_for_run(
+                        resources_server_name=self.config.resources_server.name,
+                        body=body,
+                        cookies=resources_cookies,
+                        resources_session_id=resources_session_id,
+                    )
 
 
 if __name__ == "__main__":

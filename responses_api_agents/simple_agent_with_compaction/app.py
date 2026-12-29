@@ -205,47 +205,66 @@ class SimpleAgentWithCompaction(SimpleResponsesAPIAgent):
             _resend_after_disconnect=False,
         )
         await raise_for_status(seed_response)
-        cookies.update(seed_response.cookies)
-        seed_observations = await self._seed_session_response_messages(seed_response)
-        model_response, cookies = await self._create_episode(
-            body.responses_create_params,
-            logical_rollout_id=owner,
-            resources_server_cookies=cookies,
-            seed_observations=seed_observations,
-        )
-        payload = body.model_dump() | {"response": model_response.model_dump()}
-        if self.config.skip_verification:
-            verified = payload | {"reward": float(self.config.skip_verification_reward), "verification_skipped": True}
-        else:
-            payload["response"]["output"] = [
-                *(item.model_dump() for item in seed_observations),
-                *payload["response"]["output"],
-            ]
-            verify_response = await self.server_client.post(
-                server_name=self.config.resources_server.name,
-                url_path="/verify",
-                json=SimpleAgentWithCompactionVerifyRequest.model_validate(payload).model_dump(),
-                cookies=cookies,
-                _resend_after_disconnect=False,
+        seed_cookies = self._cookie_values(seed_response.cookies)
+        cookies = self._cookie_values(cookies) | seed_cookies
+        resources_session_id = self._resources_session_id_from_seed_sync(seed_response, cookies=seed_cookies)
+        needs_close = True
+        try:
+            if resources_session_id is None:
+                resources_session_id = await self.resources_session_id_from_seed(seed_response, cookies=seed_cookies)
+            seed_observations = await self._seed_session_response_messages(seed_response)
+            model_response, cookies = await self._create_episode(
+                body.responses_create_params,
+                logical_rollout_id=owner,
+                resources_server_cookies=cookies,
+                seed_observations=seed_observations,
             )
-            await raise_for_status(verify_response)
-            verified = await get_response_json(verify_response)
-        # Reward belongs to the ordinary verifier; this metadata never grants validity.
-        # Project only after verification: the framework already captures processed media,
-        # while the verifier above still sees every observation occurrence.
-        # Preserve verifier annotations, just as simple_agent does. Only the media
-        # transport projection is ours; capture evidence remains in shared capture.
-        transport_response = dict(verified["response"])
-        transport_response["output"] = _without_raw_images(transport_response["output"])
-        input_echo = dict(verified["responses_create_params"])
-        input_echo["input"] = _without_raw_images(input_echo["input"])
-        return SimpleAgentWithCompactionVerifyResponse.model_validate(
-            verified
-            | {
-                "response": transport_response,
-                "responses_create_params": input_echo,
-            }
-        )
+            payload = body.model_dump() | {"response": model_response.model_dump()}
+            if self.config.skip_verification:
+                verified = payload | {
+                    "reward": float(self.config.skip_verification_reward),
+                    "verification_skipped": True,
+                }
+            else:
+                payload["response"]["output"] = [
+                    *(item.model_dump() for item in seed_observations),
+                    *payload["response"]["output"],
+                ]
+                verify_response = await self.server_client.post(
+                    server_name=self.config.resources_server.name,
+                    url_path="/verify",
+                    json=SimpleAgentWithCompactionVerifyRequest.model_validate(payload).model_dump(),
+                    cookies=cookies,
+                    _resend_after_disconnect=False,
+                )
+                await raise_for_status(verify_response)
+                verified = await get_response_json(verify_response)
+                needs_close = False
+            # Reward belongs to the ordinary verifier; this metadata never grants validity.
+            # Project only after verification: the framework already captures processed media,
+            # while the verifier above still sees every observation occurrence.
+            # Preserve verifier annotations, just as simple_agent does. Only the media
+            # transport projection is ours; capture evidence remains in shared capture.
+            transport_response = dict(verified["response"])
+            transport_response["output"] = _without_raw_images(transport_response["output"])
+            input_echo = dict(verified["responses_create_params"])
+            input_echo["input"] = _without_raw_images(input_echo["input"])
+            return SimpleAgentWithCompactionVerifyResponse.model_validate(
+                verified
+                | {
+                    "response": transport_response,
+                    "responses_create_params": input_echo,
+                }
+            )
+        finally:
+            if needs_close:
+                await self.close_resources_session_for_run(
+                    resources_server_name=self.config.resources_server.name,
+                    body=body,
+                    cookies=cookies,
+                    resources_session_id=resources_session_id,
+                    extra_post_kwargs={"_resend_after_disconnect": False},
+                )
 
     async def aggregate_metrics(self, body: AggregateMetricsRequest = Body()) -> AggregateMetrics:
         if self.config.skip_verification:
