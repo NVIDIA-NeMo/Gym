@@ -41,6 +41,8 @@ def _build_in_sandbox(name: str, repo: str, commit: str, destination: Path, prov
     spec = SandboxSpec(
         image="node:24.22.3-bookworm",
         ttl_s=3600,
+        # OpenClaw's bundler allows a 12 GiB V8 heap. Leave room for native memory and child processes.
+        resources={"memory_mib": 16 * 1024} if name == "openclaw" else {},
         files={script: _BUILD_SCRIPT.read_text()},
         metadata=resolve_provider_metadata(provider, global_config),
     )

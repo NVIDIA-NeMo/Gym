@@ -15,6 +15,8 @@ from nemo_gym.config.global_config import (
     scoped_global_config_dict,
 )
 from nemo_gym.config.harness_version import agent_bundle_pin
+from nemo_gym.sandbox.providers.base import SandboxExecResult
+from nemo_gym.sandbox.testing import FakeSandboxProvider
 from nemo_gym.server_runtime.supervisor import harness_build
 from nemo_gym.server_runtime.supervisor import harness_version as versions
 from nemo_gym.utils import release_metadata
@@ -333,11 +335,19 @@ def test_invalid_source_never_falls_back_to_a_release(repo, revision):
 async def test_failed_build_does_not_publish_a_package(tmp_path, monkeypatch, provider):
     settings = OmegaConf.create({"openclaw_version": "a" * 40})
     config = OmegaConf.create({"cache_dir": str(tmp_path), provider: {"docker": {}}})
-    # serve_benchmark can start the supervisor inside a running event loop. Keep the real sync Sandbox.
-    sandbox = AsyncMock()
-    sandbox.exec.return_value = Mock(error_type=None, return_code=128, stderr="remote: not our ref")
-    monkeypatch.setattr("nemo_gym.sandbox.api.AsyncSandbox", Mock(return_value=sandbox))
+    # serve_benchmark can start the supervisor inside a running event loop. Keep both sandbox wrappers.
+    builder = FakeSandboxProvider()
+    builder.create = AsyncMock(wraps=builder.create)
+    builder.exec = AsyncMock(
+        side_effect=[
+            SandboxExecResult(stdout="", stderr="remote: not our ref", return_code=128),
+            SandboxExecResult(stdout="", stderr="", return_code=0),
+        ]
+    )
+    monkeypatch.setattr("nemo_gym.sandbox.api.create_provider", lambda _: builder)
     with scoped_global_config_dict(config), pytest.raises(ValueError, match="not our ref"):
         versions.resolve_harness_version("openclaw_agent", settings)
+    assert builder.create.await_args.args[0].resources.memory_mib == 16 * 1024
+    assert len(builder.closed) == 1
     assert "harness_build" not in settings
     assert not list(tmp_path.rglob("openclaw.tgz"))
