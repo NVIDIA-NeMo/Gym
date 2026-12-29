@@ -1184,9 +1184,9 @@ gym eval export mlflow \
 
 `evalrdl` uploads one run: the whole directory the rollouts file is in. For a submitted job that is the benchmark's
 directory, which also holds telemetry, logs and other exports. Everything there is part of the upload (the
-rollouts and their sidecars, health reports, model-call captures and any benchmark-specific files), except Slurm scripts:
-`job.sh`, and any other file outside `artifacts` and `model-calls` that starts as a batch script. These belong
-to the job and are owner-only. To leave them out, the export hard-links the other files into a temporary directory beside the run;
+rollouts and their sidecars, health reports, model-call captures and any benchmark-specific files), except a submitted
+job's Slurm scripts: any file outside its `artifacts` and `model-calls` that starts as a batch script. These belong to
+the job and are owner-only. To leave them out, the export hard-links the other files into a temporary directory beside the run;
 an account that may not write there copies them to its own temporary directory, which `TMPDIR` sets. The SDK also writes a
 compressed archive of the run to the temporary directory. Keep each run in a directory of its own (the export is refused when the directory holds another
 rollouts file, because EvalRDL would read both as one run). The run still needs `<stem>_aggregate_metrics.json` and
@@ -1203,7 +1203,7 @@ service stops accepting an old client, the export fails and names the environmen
 | Setting | Description |
 | --- | --- |
 | `+rollouts_jsonl_fpath=PATH` | The run's rollouts JSONL. |
-| `+run_dir=PATH` | Directory to upload; it must contain the rollouts file. Defaults to the benchmark's directory for the rollouts of a submitted job, and otherwise to the directory the rollouts file is in. Slurm scripts in it are left out, also when you set it. |
+| `+run_dir=PATH` | Directory to upload; it must contain the rollouts file. Defaults to the benchmark's directory for the rollouts of a submitted job, and otherwise to the directory the rollouts file is in. A submitted job's Slurm scripts are left out, also when you set it. |
 | `+label=TEXT` | Label for the uploaded run. |
 | `+tags=[a,b]` | Tags for the uploaded run. |
 | `+meta.KEY=VALUE` | Extra metadata for the uploaded run. |

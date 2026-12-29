@@ -25,14 +25,17 @@ from pydantic import Field, field_validator
 from nemo_gym.artifacts.exporters.base import ExportResult, unexportable_reason
 from nemo_gym.artifacts.exporters.isolated import ExportPreparationError, IsolatedExporter
 from nemo_gym.artifacts.run_artifacts import RunArtifacts
-from nemo_gym.artifacts.run_files import ARTIFACTS_DIRNAME, JOB_SCRIPT_FILENAME, MODEL_CALLS_DIRNAME
+from nemo_gym.artifacts.run_files import (
+    ARTIFACTS_DIRNAME,
+    JOB_SCRIPT_FILENAME,
+    LOGS_DIRNAME,
+    MODEL_CALLS_DIRNAME,
+)
 from nemo_gym.config.config_types import RunExportConfig
 
 
 logger = logging.getLogger(__name__)
 
-# What the tasks and the model produced: a Slurm script in here is part of a result, not the job's.
-_OUTPUT_DIRNAMES = (ARTIFACTS_DIRNAME, MODEL_CALLS_DIRNAME)
 _STAGING_PREFIX = ".gym-export-"
 
 # Time the upload itself may take, before the wait for a verdict; past it the worker is killed.
@@ -59,9 +62,10 @@ def _is_slurm_script(path: Path) -> bool:
     return head.startswith(b"#!") and b"\n#SBATCH" in head
 
 
-def _link_tree(source: Path, target: Path, left_out: list[str], *, outputs: bool = False) -> None:
+def _link_tree(source: Path, target: Path, left_out: list[str], outputs: tuple[Path, ...]) -> None:
     """Hard-link the files of `source` into the new directory `target`, without Slurm scripts and unreadable files.
 
+    `outputs` are the directories with what the tasks and the model produced, whose Slurm scripts are results.
     Telemetry and rollouts can be tens of gigabytes, so a file is copied only where it cannot be linked. The directories
     do not take over the modes of `source`: removing a read-only one would change the modes of the run's own files.
     """
@@ -76,8 +80,8 @@ def _link_tree(source: Path, target: Path, left_out: list[str], *, outputs: bool
             elif not os.access(path, os.R_OK | os.X_OK if entry.is_dir() else os.R_OK):
                 left_out.append(entry.path)
             elif entry.is_dir():
-                _link_tree(path, copy, left_out, outputs=outputs or entry.name in _OUTPUT_DIRNAMES)
-            elif entry.is_file() and not outputs and _is_slurm_script(path):
+                _link_tree(path, copy, left_out, outputs)
+            elif entry.is_file() and not any(map(path.is_relative_to, outputs)) and _is_slurm_script(path):
                 left_out.append(entry.path)
             elif entry.is_file():
                 try:
@@ -104,8 +108,8 @@ class EvalRDLExportConfig(RunExportConfig):
         description=(
             "Directory to upload as the run; it must contain the rollouts file. "
             "Defaults to the benchmark's directory for the rollouts of a submitted job, and otherwise to the "
-            "directory the rollouts file is in. Slurm scripts in it are left out: they belong to the "
-            "job and are owner-only."
+            "directory the rollouts file is in. A submitted job's Slurm scripts are left out: they "
+            "belong to the job and are owner-only."
         ),
     )
     url: Optional[str] = Field(
@@ -163,16 +167,16 @@ class EvalRDLExporter(IsolatedExporter):
 
         The SDK cannot leave a file out and archives a symbolic link as a link, so that directory holds hard links.
         """
-        files = [path for path in run_dir.iterdir() if path.is_file() and os.access(path, os.R_OK)]
-        # Another account may not be able to read `job.sh` itself.
-        is_job = (run_dir / JOB_SCRIPT_FILENAME).exists() or any(map(_is_slurm_script, files))
-        if run_dir.name in _OUTPUT_DIRNAMES or not is_job:
+        outputs = (run_dir / ARTIFACTS_DIRNAME, run_dir / MODEL_CALLS_DIRNAME)
+        # Every submission creates `artifacts/` and `logs/`. In any other directory a Slurm script may be a result.
+        beside_artifacts = (run_dir / LOGS_DIRNAME, run_dir / JOB_SCRIPT_FILENAME)
+        if not outputs[0].is_dir() or not any(path.exists() for path in beside_artifacts):
             return run_dir
         # Inside the run's directory, so that the files can be linked.
         parent = run_dir if os.access(run_dir, os.W_OK | os.X_OK) else None
         self._staging = tempfile.TemporaryDirectory(prefix=_STAGING_PREFIX, dir=parent)
         staged, left_out = Path(self._staging.name, run_dir.name), []
-        _link_tree(run_dir, staged, left_out)
+        _link_tree(run_dir, staged, left_out, outputs)
         logger.info("Left out of the upload (Slurm scripts and unreadable files): %s", ", ".join(sorted(left_out)))
         return staged
 

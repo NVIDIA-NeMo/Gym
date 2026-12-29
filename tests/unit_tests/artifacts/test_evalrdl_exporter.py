@@ -768,6 +768,46 @@ class TestSubmittedJob:
 
         assert self._uploaded(fake_sdk) == JOB_FILES
 
+    @pytest.mark.parametrize("name", ["artifacts", "model-calls"])
+    def test_a_benchmark_named_like_an_output_directory_uploads_no_script(
+        self, job: RunArtifacts, tmp_path: Path, fake_sdk: dict[str, Any], name: str
+    ) -> None:
+        bench_dir = job.artifacts_dir.parent.rename(job.artifacts_dir.parent.with_name(name))
+        renamed = RunArtifacts(bench_dir / "artifacts" / job.rollouts_jsonl_fpath.name)
+
+        _exporter(renamed, tmp_path).export(renamed)
+
+        assert self._uploaded(fake_sdk) == JOB_FILES
+
+    def test_a_copied_job_with_only_a_nested_script_uploads_no_script(
+        self, job: RunArtifacts, tmp_path: Path, fake_sdk: dict[str, Any]
+    ) -> None:
+        bench_dir = job.artifacts_dir.parent
+        (bench_dir.parent / "gym-job.json").unlink()
+        for name in JOB_SCRIPTS - {"startup-hardening/spooled"}:
+            (bench_dir / name).unlink()
+        (bench_dir / "old" / "artifacts").mkdir(parents=True)
+        (bench_dir / "old" / "artifacts" / "job.sh").write_text(BATCH_SCRIPT)
+
+        _exporter(job, tmp_path, run_dir=str(bench_dir)).export(job)
+
+        assert self._uploaded(fake_sdk) == JOB_FILES
+
+    @pytest.mark.parametrize("name", ["answer.sh", "job.sh", "task-1/submit.sh"])
+    def test_a_local_run_keeps_the_scripts_its_tasks_produced(
+        self, tmp_path: Path, fake_sdk: dict[str, Any], name: str
+    ) -> None:
+        results = tmp_path / "results"
+        (results / name).parent.mkdir(parents=True)
+        (results / name).write_text(BATCH_SCRIPT)
+        artifacts = _make_run(results)
+
+        _exporter(artifacts, tmp_path).export(artifacts)
+
+        call = _sdk_call(fake_sdk)
+        assert call["path"] == str(results)
+        assert name in call["tree"]
+
     def test_a_directory_without_scripts_is_uploaded_itself(
         self, job: RunArtifacts, tmp_path: Path, fake_sdk: dict[str, Any]
     ) -> None:
