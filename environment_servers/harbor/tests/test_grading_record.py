@@ -13,15 +13,18 @@ import pytest
 
 from environment_servers.harbor.app import HarborEpisodeRequest
 from environment_servers.harbor.tests.conftest import (
+    IMAGE_CONFIGS,
     SEPARATE_IN_TASK_IMAGE_TOML,
     TASK_TOML,
     AgentSandbox,
+    FakeCompose,
     FakeSandbox,
     agent_response,
     episode,
     make_server,
     run_episode,
 )
+from nemo_gym.data.tasks.harbor import load_task
 from nemo_gym.sandbox import SandboxExecResult
 from nemo_gym.trajectory import grading_result_binding
 from tests.unit_tests.eval.recovery.test_harbor_verifier_record_coverage import (
@@ -266,6 +269,58 @@ async def test_a_provider_that_may_add_environment_records_no_grade(
     monkeypatch.setattr(server, "_create_verifier_sandbox", create_verifier)
     result = (await run_episode(server, task)).result
     assert result.verifier_mode == ("separate" if separate else "shared") and result.reward == 1.0
+    assert len(result.ng_verifier_invocations) == int(recorded)
+
+
+# A judge sidecar that reserves a GPU, so startup runs it on the GPU block while main stays on the task's.
+_GPU_JUDGE_COMPOSE = """
+services:
+  main:
+    image: org/agent:1
+  judge:
+    image: org/api:1
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              capabilities: [gpu]
+              count: 1
+"""
+
+
+@pytest.mark.parametrize(("injected", "recorded"), [(None, True), ("sandbox", False), ("sandbox_gpu", False)])
+async def test_a_shared_verifier_records_no_grade_when_any_block_its_group_runs_on_may_add_environment(
+    tmp_path, monkeypatch, injected, recorded
+):
+    # test.sh can call the judge by service name, so a key the GPU block alone sets reaches it as much as main's.
+    blocks = {
+        ref: {"opensandbox": {"setup": {"env": {"JUDGE_KEY": "marker"}}} if ref == injected else {}}
+        for ref in ("sandbox", "sandbox_gpu")
+    }
+    monkeypatch.setattr("environment_servers.harbor.sandboxes.get_global_config_dict", lambda: blocks)
+    server, task, _, _ = make_server(
+        tmp_path,
+        monkeypatch,
+        toml=TASK_TOML.replace("cpus = 1", 'docker_image = "org/agent:1"\ncpus = 1'),
+        gpu_sandbox_provider="sandbox_gpu",
+    )
+    (task.path / "environment" / "docker-compose.yaml").write_text(_GPU_JUDGE_COMPOSE)
+    (task.path.parent / "compose-images.json").write_text(json.dumps(IMAGE_CONFIGS))
+    task = load_task(task.path)
+    server.config.tasksets["ds"].tasks["hello"] = task.digest
+    compose = FakeCompose({"main": FakeSandbox(), "judge": FakeSandbox()})
+
+    async def start_compose(task, episode_key):
+        # The group starts from the document startup routes each service by.
+        compose.document = server._compose_document(task)
+        return compose
+
+    monkeypatch.setattr(server, "_create_compose", start_compose)
+    result = (await run_episode(server, task)).result
+    assert server._provider_ref(task) == "sandbox"
+    assert server._sidecar_provider_ref(task, compose.document["services"]["judge"]) == "sandbox_gpu"
+    assert result.verifier_mode == "shared" and result.reward == 1.0
     assert len(result.ng_verifier_invocations) == int(recorded)
 
 

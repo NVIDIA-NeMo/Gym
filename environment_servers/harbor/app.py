@@ -998,13 +998,13 @@ class HarborEnvironmentServer(
         # In a thread: a shared verifier's Compose check reads the task's Compose files. A check that fails leaves the
         # grade unrecorded rather than failing the graded episode.
         try:
-            result.ng_verifier_invocations = await asyncio.to_thread(self._verifier_invocations, session.task, result)
+            result.ng_verifier_invocations = await asyncio.to_thread(self._verifier_invocations, session, result)
         except Exception as error:
             LOGGER.warning("Could not record verification for %s (%s)", session.task.task_id, type(error).__name__)
         self._trace_score(session.task.task_id, episode_key, result)
         return HarborEpisodeResponse(episode_id=request.episode_id, task_id=request.task.task_id, result=result)
 
-    def _verifier_invocations(self, task: HarborTask, result: HarborEpisodeResult) -> list[VerifierInvocation]:
+    def _verifier_invocations(self, session: HarborSession, result: HarborEpisodeResult) -> list[VerifierInvocation]:
         """The single-turn episode's verification as the shared verify path records a resources server's: one
         completed verifier invocation whose grading record names this server, carries the score and binds the
         graded response and score (``grading_result_binding``).
@@ -1017,10 +1017,12 @@ class HarborEnvironmentServer(
         counts: ``[verifier].env`` and the sandbox's own table, ``[environment.env]`` for a shared verifier (it runs in
         the agent's sandbox) or a separate one without a ``[verifier.environment]`` (it inherits it), else
         ``[verifier.environment].env`` (:meth:`_create_verifier_sandbox`), the sandbox provider's own configuration
-        when it may add environment (:meth:`_provider_environment_unknown`), and, for a shared verifier, any Compose
+        when it may add environment (:meth:`_provider_environment_unknown`; for a shared verifier, that of every
+        Compose service it can reach too, a GPU sidecar's block included), and, for a shared verifier, any Compose
         service's ``environment`` that reads a host value, ``main``'s it inherits and a sidecar's it can call
         (:func:`compose_environment_from_host`).
         """
+        task = session.task
         sandbox_env = task.config.environment.env
         if result.verifier_mode == "separate" and task.config.verifier.environment is not None:
             sandbox_env = task.config.verifier.environment.env
@@ -1031,7 +1033,7 @@ class HarborEnvironmentServer(
             or not result.verifier_rewards
             or result.verifier_return_code is None
             or any(has_env_templates(env) for env in env_tables)
-            or self._provider_environment_unknown(task)
+            or self._provider_environment_unknown(task, session.compose if result.verifier_mode == "shared" else None)
             or (result.verifier_mode == "shared" and compose_environment_from_host(task, self.config.compose_overlay))
         ):
             return []

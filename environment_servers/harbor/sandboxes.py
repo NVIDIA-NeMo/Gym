@@ -173,7 +173,7 @@ def _pull_retry_delay(attempt: int) -> float:
 
 # Providers whose sandboxes get only the environment the task sets (``SandboxSpec.env``), never the server's own.
 # Docker, OpenShell, OpenSandbox and ECS Fargate do too unless their configuration adds some
-# (``_provider_environment_unknown``).
+# (``_block_may_add_environment``).
 _TASK_ENV_ONLY_PROVIDERS = frozenset({"daytona", "e2b"})
 
 
@@ -374,16 +374,27 @@ class HarborSandboxMixin:
         provider_config = resolve_provider_config(self._provider_ref(task), global_config_dict)
         return _provider_name(provider_config) or getattr(provider_config, "name", None)
 
-    def _provider_environment_unknown(self, task: HarborTask) -> bool:
-        """Whether the provider that runs ``task``'s sandboxes may give them environment the task does not set, such
-        as a judge's key. The providers in ``_TASK_ENV_ONLY_PROVIDERS`` start a sandbox with the task's own
-        environment alone. Four more do unless their configuration adds some: Docker's ``create.extra_run_args`` and
-        ``run_args`` (``--env``, ``--env-file``), OpenShell's credential ``providers``, OpenSandbox's ``setup.env``
-        and ``setup.commands``, and ECS Fargate's ``extra_env``, ``outside_endpoints`` (each a URL in a variable)
-        and base ``task_definition`` (its container's environment, which Gym cannot read). Any other provider may add
-        some (Apptainer, Enroot, bwrap and the local provider start from the server's own). Both sandbox roles, the
-        agent's and a separate verifier's, start through :meth:`_provider_ref`, so one answer covers both."""
-        provider_config = resolve_provider_config(self._provider_ref(task), get_global_config_dict())
+    def _provider_environment_unknown(self, task: HarborTask, compose: AsyncSandboxCompose | None = None) -> bool:
+        """Whether a provider that runs sandboxes the verifier can reach may give them environment the task does not
+        set, such as a judge's key. Both sandbox roles, the agent's and a separate verifier's, start through
+        :meth:`_provider_ref`. A shared verifier can also reach every service of the episode's Compose group
+        (``compose``), so the block each service started on counts too, routed as at startup
+        (:meth:`_sidecar_provider_ref` over the group's document): a GPU sidecar's block, say."""
+        refs = {self._provider_ref(task)}
+        if compose is not None:
+            services = compose.document["services"]
+            refs |= {self._sidecar_provider_ref(task, service) for name, service in services.items() if name != "main"}
+        global_config_dict = get_global_config_dict()
+        return any(self._block_may_add_environment(resolve_provider_config(ref, global_config_dict)) for ref in refs)
+
+    def _block_may_add_environment(self, provider_config: Any) -> bool:
+        """Whether one resolved provider block may start a sandbox with environment the task does not set. The
+        providers in ``_TASK_ENV_ONLY_PROVIDERS`` start a sandbox with the task's own environment alone. Four more do
+        unless their configuration adds some: Docker's ``create.extra_run_args`` and ``run_args`` (``--env``,
+        ``--env-file``), OpenShell's credential ``providers``, OpenSandbox's ``setup.env`` and ``setup.commands``, and
+        ECS Fargate's ``extra_env``, ``outside_endpoints`` (each a URL in a variable) and base ``task_definition``
+        (its container's environment, which Gym cannot read). Any other provider may add some (Apptainer, Enroot,
+        bwrap and the local provider start from the server's own)."""
         name = _provider_name(provider_config)
         if name is None or name in _TASK_ENV_ONLY_PROVIDERS:
             return False
