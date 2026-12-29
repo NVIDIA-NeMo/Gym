@@ -3,6 +3,8 @@
 
 """Compare pooled suite repeats against independent numerical and artifact evidence."""
 
+import os
+import stat
 from pathlib import Path
 from statistics import mean, variance
 
@@ -128,18 +130,66 @@ def test_empty_source_collection_is_rejected(tmp_path: Path, role: str) -> None:
 
 
 @pytest.mark.parametrize("across_sides", [False, True])
-def test_duplicate_aggregate_aliases_cannot_add_repeat_observations(tmp_path: Path, across_sides: bool) -> None:
+@pytest.mark.parametrize(
+    ("artifact", "link"), [("aggregate", "symlink"), ("aggregate", "hardlink"), ("rollouts", "hardlink")]
+)
+def test_duplicate_source_aliases_cannot_add_repeat_observations(
+    tmp_path: Path, across_sides: bool, artifact: str, link: str
+) -> None:
     baseline = _source(tmp_path / "baseline", [0.2, 0.4])
     candidate = _source(tmp_path / "candidate", [0.4, 0.6])
-    duplicated = _source(tmp_path / "duplicated", [0.4, 0.6])
-    alias = aggregate_metrics_path_for(Path(duplicated["rollouts"]))
+    duplicated = _source(tmp_path / "duplicated", [0.2, 0.4])
+    source, alias = Path(baseline["rollouts"]), Path(duplicated["rollouts"])
+    if artifact == "aggregate":
+        source, alias = aggregate_metrics_path_for(source), aggregate_metrics_path_for(alias)
     alias.unlink()
-    alias.symlink_to(aggregate_metrics_path_for(Path(baseline["rollouts"])))
+    if link == "symlink":
+        alias.symlink_to(source)
+    else:
+        alias.hardlink_to(source)
     path = _suite(
         tmp_path, [baseline] if across_sides else [baseline, duplicated], [duplicated] if across_sides else [candidate]
     )
-    with pytest.raises(ConfigError, match="reuses the same aggregate file and agent.*independent source"):
+    with pytest.raises(ConfigError, match=f"reuses the same {artifact} file and agent.*independent source"):
         _compare(path)
+
+
+@pytest.mark.parametrize("rollout_state", ["missing", "symlink_loop", "not_a_directory"])
+def test_distinct_aggregates_can_be_compared_with_unavailable_rollouts(tmp_path: Path, rollout_state: str) -> None:
+    baseline = _source(tmp_path / "baseline", [0.2, 0.4])
+    candidate = _source(tmp_path / "candidate", [0.4, 0.6])
+    for source in (baseline, candidate):
+        rollouts = Path(source["rollouts"])
+        rollouts.unlink()
+        if rollout_state == "symlink_loop":
+            rollouts.symlink_to(rollouts)
+        elif rollout_state == "not_a_directory":
+            rollouts.symlink_to(aggregate_metrics_path_for(rollouts) / rollouts.name)
+
+    result = _compare(_suite(tmp_path, [baseline], [candidate]))
+
+    assert result.overall.statistics.delta == pytest.approx(20)
+
+
+def test_distinct_aggregates_can_be_compared_with_zero_inodes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    baseline = _source(tmp_path / "baseline", [0.2, 0.4])
+    candidate = _source(tmp_path / "candidate", [0.4, 0.6])
+    aggregates = {aggregate_metrics_path_for(Path(source["rollouts"])) for source in (baseline, candidate)}
+    original_stat = Path.stat
+
+    def zero_inode(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        info = original_stat(path, follow_symlinks=follow_symlinks)
+        if path not in aggregates:
+            return info
+        fields = list(info)
+        fields[stat.ST_INO] = 0
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(Path, "stat", zero_inode)
+
+    result = _compare(_suite(tmp_path, [baseline], [candidate]))
+
+    assert result.overall.statistics.delta == pytest.approx(20)
 
 
 def test_every_source_can_select_a_different_explicit_agent_and_server(tmp_path: Path) -> None:
