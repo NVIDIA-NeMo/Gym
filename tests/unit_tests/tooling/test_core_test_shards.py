@@ -72,6 +72,37 @@ def test_real_collection_keeps_each_file_and_parameter_exactly_once(tmp_path):
         assert sum(any(node.startswith(f"test_{index}.py::") for node in shard) for shard in shards) == 1
 
 
+@pytest.mark.parametrize("shard", [None, 0, 1, 2, 3])
+def test_required_test_files_are_checked_before_sharding(tmp_path: Path, shard: int | None) -> None:
+    (tmp_path / "pytest.ini").write_text("[pytest]\n")
+    recipe = tmp_path / "test_recipe.py"
+    recipe.write_text("def test_recipe():\n    assert True\n")
+    command = [
+        sys.executable,
+        "-m",
+        "pytest",
+        "-p",
+        "scripts.ci.core_test_shards",
+        "--collect-only",
+        "-q",
+        "--core-required-test-file=test_recipe.py",
+    ]
+    if shard is not None:
+        command.extend([f"--core-shard-index={shard}", "--core-num-shards=4"])
+    env = dict(os.environ, PYTHONPATH=str(ROOT), PYTEST_ADDOPTS="")
+    result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True)
+    # A shard may own no files; the required test must exist in the complete collection.
+    assert result.returncode in (0, 5), result.stdout + result.stderr
+    recipe.write_text("# Accidentally removed or renamed every test.\n")
+    result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert result.returncode == 4, result.stdout + result.stderr
+    assert "Required core test files collected no tests: test_recipe.py" in result.stderr
+    recipe.unlink()
+    result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert result.returncode == 4
+    assert "Required core test files collected no tests: test_recipe.py" in result.stderr
+
+
 def test_four_workers_preserve_file_ownership_and_combine_coverage(tmp_path: Path) -> None:
     """Run actual xdist workers with sharding enabled and check coverage of every assigned file."""
     from coverage import CoverageData
@@ -153,8 +184,11 @@ def test_core_launcher_uses_four_workers_and_preserves_shard_and_coverage_option
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     uv = bin_dir / "uv"
-    uv.write_text("#!/bin/sh\nexit 0\n")
+    uv.write_text('#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$CI_INSTALL_CAPTURE"\n')
     uv.chmod(0o755)
+    python = bin_dir / "python"
+    python.write_text('#!/bin/sh\nprintf \'%s\\n\' "$*" > "$CI_PREFLIGHT_CAPTURE"\n')
+    python.chmod(0o755)
     command = bin_dir / "ng_dev_test"
     command.write_text(
         "#!/usr/bin/env python3\nimport json, os\nfrom pathlib import Path\n"
@@ -168,6 +202,9 @@ def test_core_launcher_uses_four_workers_and_preserves_shard_and_coverage_option
         os.environ,
         PATH=f"{bin_dir}:{os.environ['PATH']}",
         CI_CAPTURE=str(capture),
+        CI_INSTALL_CAPTURE=str(tmp_path / "installs.txt"),
+        CI_PREFLIGHT_CAPTURE=str(tmp_path / "preflight.txt"),
+        VIRTUAL_ENV=str(Path(sys.executable).parent.parent),
         GYM_CI_JUNIT_DIR=str(tmp_path / "junit reports"),
         PYTEST_ADDOPTS="-n 99",
         OMP_NUM_THREADS="64",
@@ -179,6 +216,13 @@ def test_core_launcher_uses_four_workers_and_preserves_shard_and_coverage_option
     assert "--dist=loadfile" in options
     assert "--core-shard-index=2" in options and "--core-num-shards=4" in options
     assert "--cov-fail-under=0" in options
+    assert "--core-required-test-file=cookbook/gepa/test_recipe.py" in options
+    assert "--core-required-test-file=benchmarks/house_style_dates/tests/test_prepare.py" in options
+    assert (tmp_path / "preflight.txt").read_text().strip() == "-c import gepa.optimize_anything"
+    installs = (tmp_path / "installs.txt").read_text().splitlines()
+    assert (
+        installs[-1] == f"pip install --python {Path(sys.executable).parent}/python -r cookbook/gepa/requirements.txt"
+    )
     assert f"--junitxml={tmp_path / 'junit reports/core.xml'}" in options
     for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
         assert recorded[name] == "1"

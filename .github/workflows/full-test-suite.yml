@@ -79,12 +79,16 @@ jobs:
           # installed- and missing-dependency paths, so they're synced here too.
           # Mirrors scripts/ci/core_unit_tests.sh, which syncs the same extras.
           uv sync --extra dev --extra ray --extra sandbox --extra openshell --extra telemetry --extra mlflow --extra wandb
+          uv pip install --python "$VIRTUAL_ENV/bin/python" -r cookbook/gepa/requirements.txt
+          python -c 'import gepa.optimize_anything'
 
       - name: Test
         run: |
           source .venv/bin/activate
           source scripts/ci/test_worker_env.sh
-          PYTEST_ADDOPTS='-m "not sandbox" -n 4 --dist=loadfile --cov-report= --cov-fail-under=0' ng_dev_test
+          PYTEST_ADDOPTS='-m "not sandbox" -n 4 --dist=loadfile --cov-report= --cov-fail-under=0
+            --core-required-test-file=cookbook/gepa/test_recipe.py
+            --core-required-test-file=benchmarks/house_style_dates/tests/test_prepare.py' ng_dev_test
           pytest --cov=. --cov-append --cov-report=term-missing \
             --cov-fail-under="$(python3 scripts/ci/cov_fail_under.py)" --durations=10 -m sandbox
 
