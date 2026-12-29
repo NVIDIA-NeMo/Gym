@@ -981,7 +981,8 @@ def test_a_record_of_any_shape_is_either_unavailable_or_output_the_export_accept
 
 def test_output_joins_the_models_captured_call_where_the_cli_display_cannot() -> None:
     """Training credits a rollout to the captured model call its last model-authored item names, by the call's ID and
-    content. A run stopped on a tool call matched nothing in the CLI's display: another ID, another command."""
+    content. Output that ends on a tool call names it by the model's own ID when it is built from the session record;
+    the CLI's display of that call has another ID and another command, and matches nothing."""
     arguments = json.dumps({"cmd": "sed -n '1,120p' SKILL.md", "workdir": "/workspace"})
     captured = TokenEntry(
         capture_key="rollout",
@@ -1002,8 +1003,8 @@ def test_output_joins_the_models_captured_call_where_the_cli_display_cannot() ->
         token_item_index=0,
     )
     stamp_lineage(captured, None, parent_resolution=ParentResolutionStatus.ROOT)
-    stopped_on_the_call = _session(_call("call_abc", "exec_command", arguments))
-    from_record = [item.model_dump(mode="json") for item in parse_codex_output(stopped_on_the_call).items]
+    ends_on_the_call = _session(_call("call_abc", "exec_command", arguments))
+    from_record = [item.model_dump(mode="json") for item in parse_codex_output(ends_on_the_call).items]
     command = {
         "id": "item_0",
         "type": "command_execution",

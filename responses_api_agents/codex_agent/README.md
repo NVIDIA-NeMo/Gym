@@ -362,9 +362,10 @@ see [Report a sandbox killed at its memory limit](../../fern/versions/latest/pag
 With the default `false`, the provider's failure is raised as the run's error. The episode is
 then not verified.
 
-Sessions build `response.output` from Codex's session record, so it shows the model's own tool calls. `codex exec
---json` reports each tool as the command Codex executed: `/bin/bash -lc '<cmd>'` with the shell's own quoting, without the
-model's other arguments (`workdir`, `yield_time_ms`), `write_stdin` polls merged into the first command's result, calls
+For a run that finished normally, a session builds `response.output` from Codex's session record, so it shows the
+model's own tool calls. `codex exec --json` reports each tool as the command Codex executed: `/bin/bash -lc '<cmd>'`
+with the shell's own quoting, without the model's other arguments (`workdir`, `yield_time_ms`), `write_stdin` polls
+merged into the first command's result, calls
 listed by completion rather than by when the model made them, and display IDs (`item_0`) for call IDs. The record holds
 each `function_call` and `custom_tool_call` as the model sent it, with its `name`, `namespace`, arguments (for
 `exec_command`, the `cmd` and `workdir` as written) and `call_id`, in the model's order, with each result under its call's ID,
@@ -393,62 +394,31 @@ kind are left out: the runtime events, turn settings, compaction summary and wor
 left out as well, because Codex adds such kinds between releases; the observations then carry an
 `unknown_session_records_skipped` gap that counts them by kind, and the agent server logs a warning.
 
-`response.output` falls back to the CLI events when the record cannot stand in for them: it is missing or unreadable
-(including a line whose values have a shape Codex does not write, or one nested too deeply to decode), holds a second
-session, a line with no kind, or a `response_item` with no payload or an item type with no mapping, has a call with a
-blank ID or name (the export of the trajectory rejects one), or has a result without an open call or a call ID used
-twice. When that output has tool calls, the observations carry a `tool_calls_in_executed_form` gap naming the reason, and
-the agent server logs a warning with it. The exported trajectory does not mark the fallback. Local `/run` execution
-still builds its output from the CLI events.
+The record is used only for a run that finished normally: Codex exited by itself with status 0, and its events end
+with `turn.completed`. A run did not finish normally when it ended at its time limit, by a rollout stop or because its
+session was closed, when Codex was killed, or when its cleanup receipt reports an error or no exit status. Codex hands
+each record line to a writer task and waits for that task when it shuts down by itself (0.144.4, 0.154.0, 0.155.1), so
+the record of a run that finished normally holds the whole run, while a run that was stopped or killed can end with
+lines unwritten for work the CLI has already reported. Codex bounds that wait, so a shutdown that ran out of time
+could still leave lines unwritten and exit with status 0; nothing reports that.
 
-The record also cannot stand in when it is behind the CLI events. Codex hands each record line to a writer task, so a
-run that is killed, for example at its time limit, can end with lines unwritten for work the CLI has already reported,
-and output built from that record would end before the run did. The CLI and the record do not match item for item, so
-three kinds that do are compared:
-- the CLI's `agent_message` items against the record's assistant messages, by count;
-- the CLI's finished `command_execution` items of the form `<shell> -lc '<cmd>'` (or `-c`) against the record's
-  `exec_command` calls, by the command's text: each call stands for one finished command of the same `cmd`;
-- the CLI's finished `mcp_tool_call` items against the record's calls in an `mcp__` namespace, by count.
+Every other run takes its whole `response.output` from the CLI events, including a run whose turn failed and one whose
+exit status is unknown: each finished item in the executed form, and each item the CLI had not ended as a call and a
+result with the status `incomplete`. For a command that was still running, that result is its output so far, which the
+model never read (empty with 0.144.4, 0.154.0 and 0.155.1, which report a command's output only when it ends). The
+plan is such an item too, because the CLI ends it only when the turn ends. The exported trajectory sets the result's
+`extra.nemo_gym.status` to `incomplete`. The record and the CLI events are never combined or compared.
 
-When the CLI shows a finished command that no call is left for, or more messages or MCP calls than the record holds,
-`response.output` is the CLI's, and the `tool_calls_in_executed_form` gap says what the record lacks, for example
-`the session record is behind the CLI events: it lacks 1 finished command, 1 agent message`. A command or MCP call
-that had not ended is not compared (the next paragraphs say what result its call gets), and a record that holds more
-than the CLI shows is used as it is. Commands and MCP calls are not compared when the record has a call of a tool
-other than `exec_command`, `write_stdin`, `update_plan`, `apply_patch`, `view_image`, a web search or an MCP tool,
-such as another shell tool: the CLI can show that call's work as commands or MCP calls of its own.
+A run that finished normally also takes its output from the CLI events when its record cannot stand in for them: it
+is missing or unreadable (including a line whose values have a shape Codex does not write, or one nested too deeply to
+decode), holds a second session, a line with no kind, or a `response_item` with no payload or an item type with no
+mapping, has a call with a blank ID or name (the export of the trajectory rejects one), or has a result without an
+open call or a call ID used twice.
 
-The CLI prints a command as its argv joined with shell quoting, which parses back to the call's `cmd` exactly, so a
-finished command of a complete record always has the text of its call.
-
-What this does not notice:
-- A missing finished command whose text is also that of a call the CLI shows no finished command for (the same
-  command called twice, one of them still running).
-- A missing MCP call, when the record also holds an MCP call that had not ended.
-- A missing message, when Codex compacted the context itself earlier in the run: it records its summary as an
-  assistant message that the CLI does not show.
-- A missing call of a tool that is not compared, such as a final `apply_patch`, `update_plan` or web search.
-
-Codex starts each call while the model's response streams and runs the calls of a batch at once where the tool
-allows it, but writes their results to the record only after the response ends, in call order; the CLI reports each
-tool when it ends. A run stopped before a result was written can therefore have it in the CLI events but not in the
-record. A call the record leaves without a result then takes the CLI's result for it (a command's output with its exit
-code when not 0, or an MCP tool's text or error) when both show the same call and no other call or CLI item, finished
-or not, matches it:
-- an `exec_command` call whose `cmd` is the command the CLI shows finished;
-- an MCP call whose namespace is `mcp__<server>` and whose name and arguments are the tool and arguments the CLI
-  shows, with each character of the server and tool names other than a letter, digit or `_` written as `_`, as Codex
-  names them for the model.
-
-Display IDs are never matched to calls by position. The observations carry a `tool_results_from_cli_events` gap
-naming those calls. An `apply_patch` or `update_plan` call stays without a result: the CLI shows the first only as the
-paths it changed, which does not identify the call, and the second without a result.
-
-A command the CLI shows still running, under the same rule, takes the output of the CLI's latest `item.updated` for it
-as a result with the status `incomplete`: the output so far, which the model never read. The gap marks its call
-`(partial)`, and the exported trajectory sets the result's `extra.nemo_gym.status` to `incomplete`. A command that showed
-no output stays without a result. Codex 0.144.4, 0.154.0 and 0.155.1 send `item.updated` only for the plan, not for a
-running command or MCP call, so with them a command that had not ended stays without a result, as does an MCP call.
+When output taken from the CLI events has tool calls, the observations carry a `tool_calls_in_executed_form` gap
+naming the reason (`the run did not finish normally, so its session record may be incomplete`, or what is wrong with
+the record), and the agent server logs a warning with it. The exported trajectory does not mark it. Local `/run`
+execution still builds its output from the CLI events.
 
 Native session transcripts supply tool-call IDs and outcomes. Codex disables its native HTTP 429 retries, so `sandbox_launcher.mjs` runs it behind a loopback forwarder on the runtime's Node that retries a 429 twice, honoring `Retry-After` up to 30 seconds. The forwarder retains request statuses and invocation correlation across retries; the cumulative totals in Codex's session files supplement CLI totals when a failed turn omits them. A turn stopped at its output or wall-time limit reports unknown usage, because neither total covers every call: Codex records no usage for an output-limited response and writes a call's token count only after the call's tools finish. A run stopped before any model call reports zero. Missing/default-zero cache and reasoning details remain unknown, with observation gaps.
 Compare CLI totals with captured model calls; do not interpret unavailable usage as zero.
