@@ -37,8 +37,8 @@ def optimize(*, output_dir: Path, registry_server: BaseServerConfig) -> Path:
     if prompt.system is None:
         raise ValueError("prompt.yaml must contain a system prompt")
     planned = plan_benchmark("house_style_dates/search")
-    train = [row for row in planned.rows if row["task_input"]["split"] == "train"]
-    validation = [row for row in planned.rows if row["task_input"]["split"] == "validation"]
+    train = [row for row in planned.rows if row["task_input"]["metadata"]["split"] == "train"]
+    validation = [row for row in planned.rows if row["task_input"]["metadata"]["split"] == "validation"]
     runner_rows = deepcopy(train + validation)
     task = TaskRunner(runner_rows, registry_server=registry_server)
     rows_by_id = {row["task_id"]["task_id"]: row for row in runner_rows}

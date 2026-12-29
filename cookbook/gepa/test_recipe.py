@@ -5,6 +5,9 @@
 
 import asyncio
 import json
+import os
+import subprocess
+import sys
 from collections.abc import Iterator
 from contextlib import nullcontext
 from copy import deepcopy
@@ -30,6 +33,53 @@ from resources_servers.string_match.app import StringMatchResourcesServer, Strin
 
 ROOT = Path(__file__).resolve().parent
 BENCHMARK = ROOT.parents[1] / "benchmarks/house_style_dates"
+
+
+def check_documented_held_out_preparation(
+    tmp_path: Path,
+    candidate_prompt: Path,
+    *,
+    candidate_system: str,
+    candidate_user_prefix: str = "Date: ",
+) -> None:
+    """Execute the README's Python block with real prepared tasks and the supplied candidate."""
+    from benchmarks.house_style_dates.prepare import prepare
+
+    benchmark = tmp_path / "benchmarks/house_style_dates"
+    prepare(output_dir=benchmark / "data")
+    (benchmark / "prompt.yaml").write_bytes((BENCHMARK / "prompt.yaml").read_bytes())
+    candidate = tmp_path / "results/gepa-house-style-dates/search/best_prompt.yaml"
+    candidate.parent.mkdir(parents=True)
+    candidate.write_bytes(candidate_prompt.read_bytes())
+    source = [json.loads(line) for line in (benchmark / "data/test.jsonl").read_text().splitlines()]
+    block = (ROOT / "README.md").read_text().split("python - <<'PY'\n", 1)[1].split("\nPY", 1)[0]
+    subprocess.run(
+        [sys.executable, "-c", block],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(ROOT.parents[1])},
+        check=True,
+        capture_output=True,
+        text=True,
+        errors="replace",
+    )
+    for name, prompt_path in (("baseline", benchmark / "prompt.yaml"), ("candidate", candidate)):
+        output = tmp_path / "results/gepa-house-style-dates" / name / "input.jsonl"
+        tasks = [json.loads(line) for line in output.read_text().splitlines()]
+        assert len(tasks) == len(source) == 48
+        system = load_prompt_config(str(prompt_path)).system if name == "baseline" else candidate_system
+        for original, task in zip(source, tasks, strict=True):
+            expected = deepcopy(original)
+            expected["task_input"]["responses_create_params"]["input"][0]["content"] = system
+            prefix = "Date: " if name == "baseline" else candidate_user_prefix
+            expected["task_input"]["responses_create_params"]["input"][1]["content"] = (
+                prefix + original["task_input"]["metadata"]["date_text"]
+            )
+            assert task == expected
+
+
+def test_documented_held_out_preparation_with_bundled_prompt(tmp_path: Path) -> None:
+    bundled = ROOT / "best_prompt.yaml"
+    check_documented_held_out_preparation(tmp_path, bundled, candidate_system=load_prompt_config(str(bundled)).system)
 
 
 def test_recipe_config_routes_search_taskset_to_the_configured_agent() -> None:
@@ -68,7 +118,7 @@ def test_optimizer_separates_train_validation_and_excludes_held_out_tasks(
         {
             "task_id": {"taskset": "house_style_dates", "task_id": f"{split}-{index}"},
             "task_input": {
-                "split": split,
+                "metadata": {"split": split},
                 "responses_create_params": {"input": [{"role": "system", "content": "baseline"}]},
             },
         }
@@ -76,7 +126,7 @@ def test_optimizer_separates_train_validation_and_excludes_held_out_tasks(
     ]
     original = deepcopy(rows)
     expected = {
-        split: {row["task_id"]["task_id"] for row in rows if row["task_input"]["split"] == split}
+        split: {row["task_id"]["task_id"] for row in rows if row["task_input"]["metadata"]["split"] == split}
         for split in ("train", "validation", "test", "example")
     }
     planned_names, evaluated = [], []
@@ -315,7 +365,7 @@ def test_real_gepa_selects_and_exports_the_prompt(
     recipe.mkdir()
     baseline = load_prompt_config(str(BENCHMARK / "prompt.yaml"))
     (recipe / "prompt.yaml").write_text(
-        yaml.safe_dump({"system": baseline.system, "user": "Normalize {{strictly}}: {date_text}"})
+        yaml.safe_dump({"system": baseline.system, "user": "Normalize {{strictly}}: {metadata[date_text]}"})
     )
     monkeypatch.setattr(optimizer_module, "_PROMPT", recipe / "prompt.yaml")
     planned = plan_benchmark("house_style_dates/search")
@@ -340,12 +390,12 @@ def test_real_gepa_selects_and_exports_the_prompt(
             system = messages[0]["content"]
             assert messages == [
                 {"role": "system", "content": system},
-                {"role": "user", "content": f"Normalize {{strictly}}: {row['date_text']}"},
+                {"role": "user", "content": f"Normalize {{strictly}}: {row['metadata']['date_text']}"},
             ]
             assert row["expected_answer"] not in system
-            assert task["task_id"]["task_id"] == row["id"]
+            assert task["task_id"]["task_id"] == row["metadata"]["id"]
             assert "agent_ref" not in task
-            calls.append((row["split"], system))
+            calls.append((row["metadata"]["split"], system))
             answer = row["expected_answer"] if system == proposed else "wrong"
             result = client.post("/verify", json={**row, "response": response(answer)})
             assert result.status_code == 200, result.text
@@ -369,18 +419,22 @@ def test_real_gepa_selects_and_exports_the_prompt(
     (reflection_input,) = reflection_server.inputs
     reflection_prompt = reflection_input["input"]
     assert "wrong" in reflection_prompt and "reward" in reflection_prompt
-    assert {row["task_input"]["split"] for row in planned.rows} == {"train", "validation"}
+    assert {row["task_input"]["metadata"]["split"] for row in planned.rows} == {"train", "validation"}
     assert {split for split, _ in calls} == {"train", "validation"}
     assert len({id(session) for session in sessions}) == len(sessions)
     assert all(session.closed for session in sessions)
     history = json.loads((best.parent / "search_history.json").read_text())
     assert history["val_aggregate_scores"] == [0.0, 1.0]
-    row = json.loads((BENCHMARK / "data/train.jsonl").read_text().splitlines()[0])
+    row = json.loads((BENCHMARK / "data/train.jsonl").read_text().splitlines()[0])["task_input"]
     rendered = apply_prompt_to_row(row, load_prompt_config(str(best)))
     assert rendered["responses_create_params"]["input"] == [
         {"role": "system", "content": proposed},
-        {"role": "user", "content": f"Normalize {{strictly}}: {row['date_text']}"},
+        {"role": "user", "content": f"Normalize {{strictly}}: {row['metadata']['date_text']}"},
     ]
+    # Exercise the documented held-out path with GEPA's freshly exported template too.
+    check_documented_held_out_preparation(
+        tmp_path / "held-out", best, candidate_system=proposed, candidate_user_prefix="Normalize {strictly}: "
+    )
 
 
 @pytest.mark.parametrize(
@@ -429,7 +483,7 @@ def test_ungraded_scores_abort_and_close_the_client(
                 {
                     "task_id": {"taskset": "dates", "task_id": "task"},
                     "task_input": {
-                        "split": "validation",
+                        "metadata": {"split": "validation"},
                         "responses_create_params": {
                             "input": [{"role": "system", "content": "baseline"}, {"role": "user", "content": "date"}]
                         },
@@ -457,7 +511,7 @@ def small_plan(monkeypatch: pytest.MonkeyPatch, optimizer_module: ModuleType) ->
         {
             "task_id": {"taskset": "dates", "task_id": str(index)},
             "task_input": {
-                "split": split,
+                "metadata": {"split": split},
                 "responses_create_params": {"input": [{"role": "system", "content": "baseline"}]},
             },
         }

@@ -143,7 +143,7 @@ python - <<'PY'
 import json
 from pathlib import Path
 
-from nemo_gym.data import apply_prompt_to_row, load_prompt_config, materialize_task
+from nemo_gym.data import apply_prompt_to_row, load_prompt_config
 
 rows = [json.loads(line) for line in Path("benchmarks/house_style_dates/data/test.jsonl").read_text().splitlines()]
 prompts = {
@@ -152,7 +152,7 @@ prompts = {
 }
 for name, prompt_path in prompts.items():
     prompt = load_prompt_config(prompt_path)
-    tasks = [materialize_task(apply_prompt_to_row(row, prompt), taskset="house_style_dates") for row in rows]
+    tasks = [{**row, "task_input": apply_prompt_to_row(row["task_input"], prompt)} for row in rows]
     output = Path("results/gepa-house-style-dates") / name / "input.jsonl"
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text("".join(json.dumps(task) + "\n" for task in tasks))

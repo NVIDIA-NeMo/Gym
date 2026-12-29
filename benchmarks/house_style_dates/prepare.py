@@ -65,7 +65,20 @@ def prepare(*, split: str = "test", output_dir: Path | None = None) -> Path:
     output_dir = output_dir if output_dir is not None else Path(__file__).resolve().parent / "data"
     output_dir.mkdir(parents=True, exist_ok=True)
     prompt = load_prompt_config(str(Path(__file__).resolve().parent / "prompt.yaml"))
-    rows = {name: [apply_prompt_to_row(row, prompt) for row in generate_split(name)] for name in SPLITS}
+    rows = {}
+    for name in SPLITS:
+        rows[name] = []
+        for row in generate_split(name):
+            task_input = {key: row[key] for key in ("expected_answer", "extraction_mode", "case_sensitive")}
+            task_input["metadata"] = {
+                key: row[key] for key in ("id", "task_id", "date_text", "ambiguous", "split", "seed")
+            }
+            rows[name].append(
+                {
+                    "task_id": {"taskset": "house_style_dates", "task_id": row["task_id"]},
+                    "task_input": apply_prompt_to_row(task_input, prompt),
+                }
+            )
     rows["search"] = rows["train"] + rows["validation"]
     rows["example"] = rows["train"][:5]
     for name, values in rows.items():

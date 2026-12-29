@@ -31,15 +31,16 @@ gym env validate house_style_dates
 The default config declares train and validation as such and test as the benchmark dataset.
 `house_style_dates/search` selects a combined train/validation input for `plan_benchmark`,
 which currently returns only benchmark-type rows. The original `split` field survives
-collation; the recipe passes the two partitions separately to GEPA. Test is absent from
+under `task_input.metadata`; the recipe passes the two partitions separately to GEPA. Test is absent from
 this search input. Both configurations use the same taskset and `single_agent_turn` environment server,
 so search and standalone evaluation preserve the full task identity.
 
 ## Task and scoring contract
 
 The benchmark reuses `simple_agent` and the `string_match` resources server. The template
-renders only `date_text` into the user message. The reference `expected_answer`, split,
-and seed remain task data and never enter the model prompt. Candidate placement changes
+renders only `metadata.date_text` into the user message. Prepared rows use a `task_id` envelope
+and `task_input`; descriptive fields (including source IDs, split, and seed) live in its `metadata`.
+The reference `expected_answer`, split, and seed never enter the model prompt. Candidate placement changes
 only the system message and preserves task identity and verifier settings.
 
 The resources server grades the full response against the ISO reference, case sensitively,
