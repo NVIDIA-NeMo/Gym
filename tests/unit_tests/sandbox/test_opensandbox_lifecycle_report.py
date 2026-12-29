@@ -95,6 +95,28 @@ def test_lifecycle_report_requires_current_unambiguous_control_plane_evidence(
         assert "lifecycle status confirms" in evidence.message
 
 
+@pytest.mark.parametrize(
+    ("info_id", "sandbox_id", "confirmed"),
+    [
+        ("c7-sandbox-oom", "c7-sandbox-oom", True),  # the router's id on both sides, the cell's id in the pod name
+        ("sandbox-oom", "c7-sandbox-oom", True),  # the cell answers with its own id
+        ("c7-sandbox-oom", "c8-sandbox-oom", False),
+        ("c7-previous-sandbox", "c7-previous-sandbox", False),
+        ("sandbox-oom", "x7-sandbox-oom", False),
+        ("sandbox-oom", "c-sandbox-oom", False),
+    ],
+    ids=["routed", "routed-cell-id", "other-cell", "stale-routed-sandbox", "other-prefix", "no-cell-number"],
+)
+def test_lifecycle_report_names_the_pod_by_the_cells_id_behind_a_routers_prefix(info_id, sandbox_id, confirmed):
+    info = SimpleNamespace(
+        id=info_id, status=SimpleNamespace(state="Failed", reason="FAILED", message=LIFECYCLE_REPORT)
+    )
+    evidence = _lifecycle_oom_evidence(info, sandbox_id=sandbox_id)
+    assert (evidence is not None) == confirmed
+    if evidence is not None:
+        assert evidence.failure_kind == PROVIDER_OOM_KILLED
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status_action", ["fail", "retry"])
 @pytest.mark.parametrize("body", ["oom", "sidecar", "oversized", "direct", "spoofed", "wrong-id", "delayed"])

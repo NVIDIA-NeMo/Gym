@@ -46,6 +46,16 @@ own rule: the other verification rules also decide inconclusive attempts. The ap
 saved with the result (`failure_outcome_action`, `failure_outcome_attribution`). A timeout reported only by the
 sandbox provider, and a golden patch past the limit, stay inconclusive.
 
+A verifier sandbox that the provider confirms OOM-killed after it started is an inconclusive attempt like any other
+sandbox loss: it is run again within the bound, and when every attempt ends that way the result stays ungraded and
+masked, attributed to the evaluation. A deployment that reads that outcome as the tests exhausting the sandbox's
+memory on the model's patch (`task_memory_multiplier` times the task's memory) can count it instead with the rule
+`outcome_policy.by_stage.verification.by_failure_kind.deepswe:test_memory_limit: count_as_zero`: the patch then scores
+0 with the failure kind `deepswe:test_memory_limit`, classified as the model's. The rule applies only when every
+attempt of the bound was such a kill; a kill before the sandbox was assigned, a mix with other inconclusive
+attempts, and a golden patch stay ungraded. `fail` for that kind is the default written out, and `retry` is refused
+at load.
+
 ## Oracle checkpoint
 
 Start the resources server with golden-patch mode enabled:
