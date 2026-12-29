@@ -11,6 +11,7 @@ benchmark (``test_<name>_benchmark.py``, discovered, not listed) is re-run with 
 """
 
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -32,6 +33,19 @@ def _parsed(value: str):
     override = OverridesParser.create().parse_override(f"+prepare_script_args.k={value}")
     assert not override.is_sweep_override(), f"{value!r} is a Hydra sweep, not a value"
     return override.value()
+
+
+def _without_core_shard_options(addopts: str) -> str:
+    """``PYTEST_ADDOPTS`` without the ``--core-shard-index`` / ``--core-num-shards`` options of the sharded CI job."""
+    return shlex.join(
+        token for token in shlex.split(addopts) if not token.startswith(("--core-shard-index", "--core-num-shards"))
+    )
+
+
+def test_the_inner_run_drops_the_core_shard_selection_of_the_outer_run() -> None:
+    addopts = '-m "not sandbox" -n 4 --dist=loadfile --core-shard-index=3 --core-num-shards=4 --color=yes'
+    assert _without_core_shard_options(addopts) == "-m 'not sandbox' -n 4 --dist=loadfile --color=yes"
+    assert _without_core_shard_options("") == ""
 
 
 def test_a_bracketed_override_is_a_list_that_arrives_as_a_listconfig() -> None:
@@ -75,6 +89,9 @@ def test_every_offline_prepare_test_passes_with_hydra_typed_arguments() -> None:
     if not tests:
         pytest.skip("no benchmark has a prepare() test yet")
     env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(REPOSITORY), os.environ.get("PYTHONPATH", "")])}
+    # The sharded core CI job passes its shard selection through PYTEST_ADDOPTS. The inner run covers a different set
+    # of files than the outer one, so inheriting the selection can deselect all of them (exit code 5, no tests).
+    env["PYTEST_ADDOPTS"] = _without_core_shard_options(env.get("PYTEST_ADDOPTS", ""))
     command = [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", "-o", "addopts="]
     if env.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD"):
         command += ["-p", "pytest_asyncio.plugin", "-p", "anyio"]

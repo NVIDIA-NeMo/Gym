@@ -78,6 +78,7 @@ widesearch_prime_agent_benchmark:
       datasets:
         - name: widesearch
           type: benchmark
+          taskset: widesearch/long_run
           jsonl_fpath: benchmarks/widesearch/data/widesearch_benchmark.jsonl
           prepare_script: benchmarks/widesearch/prepare.py
           license: MIT

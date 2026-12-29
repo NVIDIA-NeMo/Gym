@@ -111,6 +111,7 @@ constraint-dependencies = [
     "transformers>=5.17.0",
 ]
 exclude-dependencies = [
+    "orjson",
     "fasttext-wheel",
     "alembic",
     "blinker",

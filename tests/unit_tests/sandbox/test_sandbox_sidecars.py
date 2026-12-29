@@ -110,6 +110,13 @@ class SidecarProvider(PlainProvider):
         return "127.0.0.1"
 
 
+class UploadingSidecarProvider(SidecarProvider):
+    async def upload_sidecar_file(
+        self, handle: SandboxHandle, sidecar: str, source_path: Path, target_path: str
+    ) -> None:
+        self.sidecar_calls.append(("upload", handle.sandbox_id, sidecar, source_path.read_text(), target_path))
+
+
 _RECORDER = {
     "name": "recorder",
     "image": "recorder:1",
@@ -218,8 +225,8 @@ async def test_sidecar_requires_a_started_sandbox() -> None:
         sandbox.sidecar("recorder")
 
 
-async def test_sidecar_exec_and_download_delegate_to_provider(tmp_path: Path) -> None:
-    provider = SidecarProvider()
+async def test_sidecar_exec_and_file_transfers_delegate_to_provider(tmp_path: Path) -> None:
+    provider = UploadingSidecarProvider()
     sandbox = await AsyncSandbox(provider, SandboxSpec(image="task:1", sidecars=[_RECORDER])).start()
     sandbox_id = sandbox._require_handle().sandbox_id
     assert provider.created[0].sidecars[0].name == "recorder"
@@ -228,15 +235,30 @@ async def test_sidecar_exec_and_download_delegate_to_provider(tmp_path: Path) ->
     output: list[str] = []
     result = await sidecar.exec("serve", "--port", "9000", timeout_s=30, on_stdout=output.append)
     await sidecar.download("/var/log/record.jsonl", str(tmp_path / "record.jsonl"))
+    (tmp_path / "service.json").write_text('{"port": 9000}', encoding="utf-8")
+    await sidecar.upload(str(tmp_path / "service.json"), "/etc/service.json")
 
     assert result.stdout == "recorder: serve --port 9000"
     assert output == ["recorder started\n"]
     assert provider.sidecar_calls == [
         ("exec", sandbox_id, "recorder", ["serve", "--port", "9000"], 30),
         ("download", sandbox_id, "recorder", "/var/log/record.jsonl", tmp_path / "record.jsonl"),
+        ("upload", sandbox_id, "recorder", '{"port": 9000}', "/etc/service.json"),
     ]
     assert (tmp_path / "record.jsonl").read_text(encoding="utf-8") == "recorder:/var/log/record.jsonl"
     await sandbox.stop()
+
+
+async def test_provider_without_upload_still_executes_and_downloads(tmp_path: Path) -> None:
+    async with AsyncSandbox(SidecarProvider(), SandboxSpec(image="task:1", sidecars=[_RECORDER])) as sandbox:
+        await sandbox.start()
+        sidecar = sandbox.sidecar("recorder")
+        assert (await sidecar.exec("status", timeout_s=5)).return_code == 0
+        output = tmp_path / "record"
+        await sidecar.download("/record", output)
+        assert output.read_text() == "recorder:/record"
+        with pytest.raises(NotImplementedError, match="does not support file upload"):
+            await sidecar.upload(output, "/record")
 
 
 async def test_a_sidecar_url_is_where_the_sandbox_reaches_a_declared_port() -> None:

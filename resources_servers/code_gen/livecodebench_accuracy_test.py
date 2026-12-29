@@ -24,9 +24,9 @@ python resources_servers/code_gen/livecodebench_accuracy_test_prep.py
 
 Run the comp coding server via:
 ```bash
-config_paths="responses_api_models/openai_model/configs/openai_model.yaml,\
-resources_servers/code_gen/configs/code_gen.yaml"
-gym env start "+config_paths=[${config_paths}]"
+export CODE_GEN_SANDBOX_IMAGE='registry.example/code-gen-verifier:latest'
+gym env start --model-type openai_model --resources-server code_gen \
+    --config nemo_gym/sandbox/providers/docker/configs/docker.yaml
 ```
 """
 
@@ -37,11 +37,16 @@ from typing import Optional
 from tqdm.auto import tqdm
 
 from nemo_gym.client import ServerClient, get_response_json, raise_for_status
+from nemo_gym.config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME
 
 
-async def _single_post(semaphore: Semaphore, server_client: ServerClient, agent_name: str, url_path: str, f) -> dict:
+async def _single_post(semaphore: Semaphore, server_client: ServerClient, url_path: str, rows) -> dict:
     async with semaphore:
-        row = json.loads(next(f))
+        index, line = next(rows)
+        row = json.loads(line)
+        row.setdefault(TASK_INDEX_KEY_NAME, index)
+        row.setdefault(ROLLOUT_INDEX_KEY_NAME, 0)
+        expected_reward = row.pop("reward")
 
         # From LCB defaults in lcb_runner/runner/oai_runner.py and the cli args defaults
         row["responses_create_params"] = row["responses_create_params"] | {
@@ -55,14 +60,13 @@ async def _single_post(semaphore: Semaphore, server_client: ServerClient, agent_
         }
 
         response = await server_client.post(
-            agent_name,
+            "code_gen_environment_server",
             url_path=url_path,
             json=row,
         )
         await raise_for_status(response)
         result = await get_response_json(response)
 
-        expected_reward = row["reward"]
         actual_reward = result["reward"]
 
         mismatch_str = ""
@@ -73,15 +77,13 @@ async def _single_post(semaphore: Semaphore, server_client: ServerClient, agent_
         return result
 
 
-async def _test_accuracy_helper(
-    output_fpath: str, agent_name: str, url_path: str, num_concurrent_calls: Optional[int] = None
-) -> None:
+async def _test_accuracy_helper(output_fpath: str, url_path: str, num_concurrent_calls: Optional[int] = None) -> None:
     server_client = ServerClient.load_from_global_config()
 
     if not num_concurrent_calls:
-        num_concurrent_calls = server_client.global_config_dict["code_gen"]["resources_servers"]["code_gen"][
-            "num_processes"
-        ]
+        num_concurrent_calls = server_client.global_config_dict["code_gen_environment_server"]["environment_servers"][
+            "single_agent_turn_legacy"
+        ]["max_concurrent_episodes"]
     semaphore = Semaphore(num_concurrent_calls)
     limit = None
 
@@ -93,9 +95,10 @@ async def _test_accuracy_helper(
         num_rows = min(num_rows, limit)
 
     with open(input_fpath) as f:
+        rows = enumerate(f)
         tasks = []
         for _ in range(num_rows):
-            task = _single_post(semaphore, server_client, agent_name, url_path, f)
+            task = _single_post(semaphore, server_client, url_path, rows)
             tasks.append(task)
 
         total_reward = 0.0
@@ -115,15 +118,13 @@ async def _test_accuracy_helper(
 async def verifier_accuracy_test():
     return await _test_accuracy_helper(
         output_fpath="resources_servers/code_gen/data/livecodebench_verify_accuracy_results.jsonl",
-        agent_name="code_gen",
-        url_path="/verify",
+        url_path="/reverify",
     )
 
 
 async def e2e_accuracy_test():
     return await _test_accuracy_helper(
         output_fpath="resources_servers/code_gen/data/livecodebench_e2e_accuracy_results.jsonl",
-        agent_name="code_gen_simple_agent",
         url_path="/run",
         num_concurrent_calls=16,
     )

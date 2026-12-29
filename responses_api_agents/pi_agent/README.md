@@ -99,10 +99,10 @@ benchmark whose Resources server serves its tools over direct HTTP does not pair
 
 ## Runtime and model requirements
 
-Use an exact `pi_version` (default **1.5.2**), and a Gym `model_server`.
+Use `pi_version: "1.5.2"` with a Gym `model_server`. Set `pi_version: "latest"` to resolve an exact release once at Gym startup. Wrapped presets take the setting under `agent_kwargs`.
 For a Resources-owned task sandbox, supply direct `SandboxAccess` with an absolute
 task working directory. Without access, configure agent-owned creation as noted below.
-Session setup rejects `pi_version: latest`. Pi's `resources_server` setting is required
+Pi's `resources_server` setting is required
 only for its compatibility `/run`, not agent sessions.
 
 Supported task images are Linux x86_64/aarch64 glibc or x86_64 musl/Alpine with
@@ -142,7 +142,8 @@ Pi provides its own sandbox tools. It can also use the Resources server's tools 
   differ by a `_<suffix>` (such as `web` and `web_v2`), since their tools could not be told apart. An optional
   grant with either problem is left out and recorded as an `mcp_server_skipped` observation gap. A tool name
   that does not fit is found only at setup in the sandbox.
-- Tool discovery waits up to 30 seconds per request. Each tool call waits up to
+- Tool discovery waits up to `sandbox_mcp_discovery_timeout_seconds` per request (default 30, and never more
+  than a tool call). Each tool call waits up to
   `sandbox_mcp_timeout_seconds` (default 300); a call that times out keeps running on the server, so set
   it above the slowest call the server makes. Tool errors from the server reach the model.
 - A required grant that Pi cannot set up stops Pi before the first model call. The error and an
@@ -271,10 +272,15 @@ detail, not a separate endpoint or a setup step users must run.
 - `workspace_root`: where per-request HOMEs are created and deleted
 - `thinking`: passed to `--thinking` (off, minimal, low, medium, high, xhigh)
 - `system_prompt`: appended via `--append-system-prompt`
+- `plain_system_prompt`: leave out of Pi's system prompt the part pointing at Pi's documentation, whose paths name
+  the runtime's folder (a `<docs>` section in Pi 1.5.2), and the date line Pi 0.80 adds before the working
+  directory at the end of its prompt, for tasks whose prompt sets their own time (default off). Pi 1.5.2, the version
+  `configs/pi_agent.yaml` pins, adds no date line, so there the option leaves out the documentation part only. The task's own
+  instructions stay as they are, a date line of theirs included.
 - `timeout`: seconds for the `pi` run
 - `extra_args`: extra Pi flags for local compatibility calls
 - `models_config`: provider configuration for local compatibility calls
-- `pi_version`: npm version to pin on install (null means latest on the local path; sandbox sessions require an exact version)
+- `pi_version`: Pi release to install. DeepSearchQA and WideSearch pin 0.80.2 for the Gym adapter installed by their sandbox setup command.
 - `resources_server`: required only for the agent's existing `/run` endpoint, not for sandbox sessions or direct `/v1/responses`
 - `sandbox_install_timeout_seconds`: sandbox runtime installation timeout (default 600)
 - `sandbox_runtime_dir`: absolute sandbox path of a preinstalled runtime to use instead of installing one
@@ -284,12 +290,14 @@ detail, not a separate endpoint or a setup step users must run.
 - `sandbox_bash_timeout_seconds`: maximum runtime of each sandbox bash tool call (default 900);
   shorter tool-requested deadlines are preserved
 - `sandbox_mcp_timeout_seconds`: maximum time of each call to a granted MCP tool (default 300)
+- `sandbox_mcp_discovery_timeout_seconds`: maximum time of each request that sets up the granted MCP tools
+  (default 30, at most `sandbox_mcp_timeout_seconds`); raise it for a server that may be busy for longer
 - `finish_tool_names`: granted MCP tools whose successful call ends a sandbox session's run; only one required
   grant may offer each (default none; uses Pi's `terminate`, available from Pi 0.69.0)
 - `session_close_timeout_seconds`: sandbox process cleanup timeout (default 60)
 - `thinking_level_map`: the generated model's Pi `thinkingLevelMap`, e.g. `{max: max}` so that
   `thinking: max` sends `reasoning_effort: "max"` (with `provider_compat.supportsReasoningEffort: true`).
-  `thinking: max` needs `pi_version` 0.80.6 or later (the default pin is 1.5.2)
+  `thinking: max` needs `pi_version` 0.80.6 or later (the default pin is 1.5.2). A training row requesting max is refused before Pi runs on an older version. For a local launcher with no exact pin, Gym checks its reported version on the first max request.
 - `provider_compat`: Pi compat flags merged over the generated provider's
   (`supportsDeveloperRole` and `supportsReasoningEffort` off)
 - `settings`: extra `settings.json` entries merged over Gym's, e.g. `{retry: {maxRetries: 10}}`
@@ -306,9 +314,15 @@ benchmarks that grade such a harness:
   events without the streaming deltas (`pi.txt`, written when the run is collected), its stderr
   (`pi_stderr.txt`) and, with `log_requests`,
   every model request without its conversation (`pi-requests.jsonl`; the first in full in
-  `pi-requests.first.json`)
+  `pi-requests.first.json`). For the directories that the setting accepts, see
+  [Keep harness records in a sandbox log directory](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#keep-harness-records-in-a-sandbox-log-directory).
 - `raise_oom_score_adj`: make Pi and its tools the memory-cgroup OOM killer's preferred victims
   (`oom_score_adj` 1000, or 0 when the sandbox starts below zero)
+- `report_agent_sandbox_oom`: return a `failed` response of the failure kind `provider_oom_killed` for a
+  run whose whole sandbox the provider reports killed at its memory limit while Pi ran, so that the
+  Environment Server's `agent_outcome_policy` decides the episode. By default the provider's failure is
+  raised as the run's error, and the episode is not verified. See
+  [Report a sandbox killed at its memory limit](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#report-a-sandbox-killed-at-its-memory-limit).
 - `verify_after_agent_error`: return a failed run (nonzero or signalled exit, a terminal error, no terminal
   assistant result) as a gradable `failed` response (`incomplete` at the deadline; the error is in
   `metadata.graded_agent_error`), as Harbor grades after any agent exit, when cleanup is confirmed, the
@@ -326,7 +340,13 @@ the adapter copies back (`events_exclude`). Pi's raw stdout in the session direc
 ## Results and limits
 
 Responses retain thinking text, tool calls/results, and Pi-reported usage, including cached
-input tokens. Model limits and timeouts preserve gradable partial work after successful agent close.
+input tokens and the summary call of each compaction, which Pi reports when the compaction ends. Model limits and
+timeouts preserve gradable partial work after successful agent close. Such a run is returned `incomplete` with the
+limit as its cause in `metadata.ng_agent_outcome`: `agent_timeout` when `timeout` stopped a run that was still
+working, `model_output_limit` when a length stop reaches the effective output cap, or `model_context_limit` for
+a context overflow or a shorter length stop. Under `fixed`, the effective cap is the smaller of `max_output_tokens`
+and any rollout cap. Under `remaining_context`, only the rollout cap applies. Without one, Gym classifies a
+length stop under that policy as `model_context_limit`.
 Reported provider errors retain partial output and a classified cause for the Environment Server to decide grading and episode retries; independent runtime failures remain execution errors;
 they must not be reported as incorrect solutions. When Pi's overflow recovery, including its recovery of a `length`
 reply cut below the output cap, fails on its compaction call, the run is reported as a provider error with an
@@ -358,8 +378,9 @@ evidence or failed release retains the handle for retry. Cleanup is cooperative,
 
 `auto_compaction` and `output_token_policy` apply to local runs and sandbox sessions alike. Under
 `output_token_policy`, `fixed` caps each request at `max_output_tokens`, and `remaining_context` drops the cap
-so the model server sizes the output from the context the request leaves. Both act on the Gym `model_server`
-provider. With an explicit Pi provider in `models_config`, Pi sends that model's `maxTokens` (16384 when unset) as the
+so the model server sizes the output from the context the request leaves. With either policy, Pi uses
+the effective rollout cap to distinguish an output-limit stop from a shorter reply that may need context
+recovery. Both policies act on the Gym `model_server` provider. With an explicit Pi provider in `models_config`, Pi sends that model's `maxTokens` (16384 when unset) as the
 cap, fitted to its `contextWindow` (128000 when unset). The optional per-call `bash_timeout`
 is local only; sandbox sessions use `sandbox_bash_timeout_seconds`. The dedicated
 `pi_sandboxed_agent` also uses this local adapter inside its sandbox and supplies

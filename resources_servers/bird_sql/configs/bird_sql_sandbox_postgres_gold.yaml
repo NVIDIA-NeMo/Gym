@@ -1,0 +1,48 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# bird_sql with every query run in a fresh sandbox (PostgreSQL, gold written in PostgreSQL).
+# For a dataset whose gold queries are written per dialect: both queries run on the image's PostgreSQL
+# server, which was loaded from the dataset's own dumps.
+#
+# Pass it with a sandbox provider config, and name the image the sandboxes start from
+# (resources_servers/bird_sql/README.md, "Running SQL in a sandbox"):
+#
+#   export BIRD_SQL_SANDBOX_IMAGE=<registry>/bird-sql-verifier@sha256:<digest>
+#   gym env start --config resources_servers/bird_sql/configs/bird_sql_sandbox_postgres_gold.yaml \
+#       --config nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml ...
+#
+# The dialect is a server setting, so each dialect is its own environment with its own agent name. To train on
+# several dialects at once, pass several of these files: a task row picks its environment through `agent_ref`.
+
+config_paths:
+  - resources_servers/bird_sql/configs/bird_sql.yaml
+
+bird_sql_sandbox_postgres_gold_resources_server:
+  _inherit_from: bird_sql_resources_server
+  resources_servers:
+    bird_sql:
+      dialect: postgres
+      postgres_gold: true
+      sandbox_provider: sandbox
+      # Per query. Above the server's default of 30 s: a sandbox runs on one CPU and reads its database from the
+      # image, and some BIRD train gold queries need 30 to 60 s there.
+      sql_execution_timeout_s: 120.0
+      verified: false
+
+bird_sql_sandbox_postgres_gold_simple_agent:
+  _inherit_from: bird_sql_simple_agent
+  responses_api_agents:
+    simple_agent:
+      resources_server:
+        name: bird_sql_sandbox_postgres_gold_resources_server
+
+bird_sql_sandbox_postgres_gold_environment_server:
+  _inherit_from: bird_sql_environment_server
+  environment_servers:
+    single_agent_turn_legacy:
+      resources_server:
+        type: resources_servers
+        name: bird_sql_sandbox_postgres_gold_resources_server
+      agent_server:
+        name: bird_sql_sandbox_postgres_gold_simple_agent

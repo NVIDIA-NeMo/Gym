@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 set -Eeuo pipefail
 
 EXPECTED_VM_SHA256=${EXPECTED_VM_SHA256:-6bf667a852b3c307f61d9f09c42559351f45e0607e428b4997becf534cf4d313}

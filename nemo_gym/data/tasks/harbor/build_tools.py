@@ -69,6 +69,8 @@ CONTAINERS_CONF_TEXT = "[containers]\nvolumes = []\n"
 # under registries.conf.d still load); see ImageBuilder.tool_env.
 CONTAINERS_REGISTRIES_CONF = "CONTAINERS_REGISTRIES_CONF"
 REGISTRIES_CONF_FILE = "registries.conf"
+# The folder under the storage root that holds the files tool_env writes, apart from anything else kept there.
+TOOL_CONFIG_DIR = "nemo-gym-config"
 # An unqualified FROM (``FROM oven/bun:1``) resolves to docker.io, as it does under ``docker compose build``. Debian
 # and Ubuntu ship a registries.conf with no unqualified-search registry, so buildah and podman otherwise refuse it.
 REGISTRIES_CONF_TEXT = 'unqualified-search-registries = ["docker.io"]\n'
@@ -144,7 +146,11 @@ class ImageBuilder:
             platform_pair(self.platform)
         except ImageConfigError as exc:
             raise BuildError(f"builds.platform: {exc}") from exc
-        self.storage_root = Path(storage_root) if storage_root is not None else default_storage_root()
+        # ``storage_root`` is buildah's layer store (builds.storage_root); podman and docker keep their images where
+        # the tool does, so for them the builder's own files stay in the default folder whatever was configured.
+        self.storage_root = (
+            Path(storage_root) if storage_root is not None and self.tool == "buildah" else default_storage_root()
+        )
         self._run = run or _run_default
         self._compose_checked = False
         self._tool_env: dict[str, str] | None = None
@@ -272,15 +278,16 @@ class ImageBuilder:
         ``/etc/localtime`` read-only into each one through ``containers.conf.d``), and buildah and podman apply
         those mounts to build steps too, so a Dockerfile that installs ``tzdata`` (Ubuntu with ``python3`` pulls
         it in) fails with ``mv: cannot move '/etc/localtime.dpkg-new' to '/etc/localtime': Device or resource
-        busy``. The builder writes a ``containers.conf`` with no default volumes under its storage root, once, and
+        busy``. The builder writes a ``containers.conf`` with no default volumes in its own folder under the storage
+        root (``TOOL_CONFIG_DIR``, so a file of the same name kept in the storage root is never touched), once, and
         hands it to the tool as ``CONTAINERS_CONF_OVERRIDE``, the layer containers-common applies over the host
         files. A ``CONTAINERS_CONF_OVERRIDE`` the caller already set is left as it is.
 
         Both tools resolve an unqualified ``FROM`` (``FROM oven/bun:1``) through the host's ``registries.conf``, and
         Debian's and Ubuntu's stock file defines no unqualified-search registry, so the build fails with
         ``short-name "oven/bun:1" did not resolve to an alias`` where ``docker compose build`` pulls from docker.io.
-        The builder writes a ``registries.conf`` naming docker.io as the one unqualified-search registry under its
-        storage root and hands it to the tool as ``CONTAINERS_REGISTRIES_CONF``. That file replaces the host's main
+        The builder writes a ``registries.conf`` naming docker.io as the one unqualified-search registry in that
+        folder and hands it to the tool as ``CONTAINERS_REGISTRIES_CONF``. That file replaces the host's main
         ``registries.conf`` (the drop-ins under ``registries.conf.d``, short-name aliases included, still load), so a
         site whose main file carries mirrors or blocked registries exports its own ``CONTAINERS_REGISTRIES_CONF``,
         which is left as it is. docker needs neither file and inherits the process environment.
@@ -289,14 +296,15 @@ class ImageBuilder:
             return None
         if self._tool_env is None:
             env = dict(os.environ)
-            self.storage_root.mkdir(parents=True, exist_ok=True)
+            folder = self.storage_root / TOOL_CONFIG_DIR
             for variable, name, text in (
                 (CONTAINERS_CONF_OVERRIDE, CONTAINERS_CONF_FILE, CONTAINERS_CONF_TEXT),
                 (CONTAINERS_REGISTRIES_CONF, REGISTRIES_CONF_FILE, REGISTRIES_CONF_TEXT),
             ):
                 if variable in os.environ:
                     continue
-                path = self.storage_root / name
+                folder.mkdir(parents=True, exist_ok=True)
+                path = folder / name
                 if not path.is_file() or path.read_text() != text:
                     path.write_text(text)
                 env[variable] = str(path)

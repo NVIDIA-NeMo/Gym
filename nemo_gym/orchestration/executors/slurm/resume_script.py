@@ -34,6 +34,7 @@ from nemo_gym.core.failure_kinds import (
     DRIVER_INSTALL_FAILED,
     ENVIRONMENT_PREPARE_FAILED,
     ENVIRONMENT_PROTOCOL_VIOLATION,
+    PROVIDER_CREATE_UNRECORDED,
     PROVIDER_CREDENTIALS_REJECTED,
     PROVIDER_QUOTA_EXHAUSTED,
     SERVER_SPINUP_TIMEOUT,
@@ -139,6 +140,10 @@ QUOTA_EXHAUSTED_REASON = (
 PROTOCOL_VIOLATION_REASON = (
     f"{ENVIRONMENT_PROTOCOL_VIOLATION}: an environment server answered with a reply the collector cannot use; "
     "the chain does not retry it; fix the server or the benchmark pairing, then gym eval submit again"
+)
+CREATE_UNRECORDED_REASON = (
+    f"{PROVIDER_CREATE_UNRECORDED}: the sandbox deployment recorded no sandbox for its recent create requests; "
+    "the chain does not retry it; fix the deployment, then continue with gym eval resubmit --recover"
 )
 RESUME_REFUSED_REASON = (
     f"{COLLECTION_RESUME_REFUSED}: the saved rollouts do not verify against this run's inputs and configuration; "
@@ -269,6 +274,7 @@ _gym_end_if_complete() {{
     fi
     rm -f "$_incomplete_file"
     echo "Run complete: the Store covers all $_gym_complete_rollouts expected rollouts and $_gym_export_note; job ${{SLURM_JOB_ID:-}} ends the chain with nothing to recover."
+    _gym_retire_own_sentinel "ended the complete run"
     _gym_record_own_allocation
     exit 0
 }}
@@ -460,6 +466,24 @@ _gym_record_own_allocation() {{
     [[ -z "${{_gym_own_allocation_recorded:-}}" && "${{SLURM_JOB_ID:-}}" =~ ^[0-9]+$ ]] || return 0
     _gym_own_allocation_recorded=1
     _gym_record_allocations "$SLURM_JOB_ID"
+}}
+# The sentinel the previous job queued for this job, once this job has handed the chain on (follow-up and sentinel
+# queued) or ended a complete run: its guard below would find nothing to do, so it is cancelled instead of waiting
+# for an allocation. Only the recorded follow-up of the previous job, in the chain, cancels the sentinel recorded
+# next to it; a sentinel that took over cancels nothing.
+_gym_retire_own_sentinel() {{
+    local _id _queued
+    [[ -z "${{_gym_sentinel_for:-}}" && "$_prev_slurm_job_id" =~ ^[0-9]+$ && "${{SLURM_JOB_ID:-}}" =~ ^[0-9]+$ ]] || return 0
+    _queued=$(head -n 1 "$OUTPUT_DIR/.gym_followup_queued.$_prev_slurm_job_id" 2>/dev/null) || return 0
+    [[ "$_queued" == "$SLURM_JOB_ID" ]] || return 0
+    grep -qxF -- "$SLURM_JOB_ID" "$OUTPUT_DIR/{job_chain_name}" 2>/dev/null || return 0
+    _id=$(head -n 1 "$OUTPUT_DIR/.gym_followup_sentinel.$_prev_slurm_job_id" 2>/dev/null) || return 0
+    [[ "$_id" =~ ^[0-9]{{1,15}}$ && "$_id" != "$SLURM_JOB_ID" ]] || return 0
+    if scancel "$_id"; then
+        echo "Cancelled sentinel $_id of job $_prev_slurm_job_id: job $SLURM_JOB_ID $1, so it has nothing to do."
+    else
+        echo "WARNING: could not cancel sentinel $_id of job $_prev_slurm_job_id; if it starts, its guard exits."
+    fi
 }}
 
 # The previous job queues a sentinel next to its follow-up F (afterany:F). F records itself in the chain before
@@ -702,6 +726,8 @@ if [[ "$_prev_slurm_job_id" != "" ]]; then
             _gym_stop_incomplete "Previous job $_prev_slurm_job_id ended $_prev_state: {quota_exhausted_reason}" ;;
         {environment_protocol_violation})
             _gym_stop_incomplete "Previous job $_prev_slurm_job_id ended $_prev_state: {protocol_violation_reason}" ;;
+        {provider_create_unrecorded})
+            _gym_stop_incomplete "Previous job $_prev_slurm_job_id ended $_prev_state: {create_unrecorded_reason}" ;;
         {server_start_failed})
             # A server that did not start (its port taken, for instance) before the run saved anything: there is
             # nothing to resume, and the failure is the infrastructure's, so the segment starts the run again fresh,
@@ -882,6 +908,7 @@ if [[ $_gym_queue_followup == 1 ]]; then
                 _sentinel_id="${{_sentinel_output##* }}"
                 if [[ "$_sentinel_id" =~ ^[0-9]+$ ]]; then
                     echo "$_sentinel_id" > "$OUTPUT_DIR/.gym_followup_sentinel.$SLURM_JOB_ID" || true
+                    _gym_retire_own_sentinel "queued follow-up $_next_id and its sentinel $_sentinel_id"
                 fi
                 echo "Follow-up sentinel queued: $_sentinel_id (afterany:$_next_id)"
             else
@@ -1137,6 +1164,8 @@ def render_resume_prologue(resume: ResumeConfig, *, admission_command: str = "fa
         environment_protocol_violation=ENVIRONMENT_PROTOCOL_VIOLATION,
         protocol_violation_reason=PROTOCOL_VIOLATION_REASON,
         quota_exhausted_reason=QUOTA_EXHAUSTED_REASON,
+        provider_create_unrecorded=PROVIDER_CREATE_UNRECORDED,
+        create_unrecorded_reason=CREATE_UNRECORDED_REASON,
         export_receipt_missing_reason=EXPORT_RECEIPT_MISSING_REASON,
         receipt_artifacts=" ".join(f"{key}:{name}" for key, name in _RECEIPT_ARTIFACTS),
     )

@@ -48,6 +48,7 @@ from nemo_gym.agents import (
     SandboxCommand,
     SandboxSession,
     SimpleResponsesAPIAgent,
+    check_sandbox_access_env,
     resolve_agent_timeout,
 )
 from nemo_gym.client import get_response_json, raise_for_status
@@ -539,6 +540,10 @@ class PrimeAgent(SimpleResponsesAPIAgent):
                 raise AgentSeedRejectedError("Prime Agent requires direct SandboxAccess")
             if access.user is not None:
                 raise AgentSeedRejectedError("Prime Agent does not support a SandboxAccess user override")
+            # Variables with these prefixes could redirect Prime Agent's configuration or model calls.
+            check_sandbox_access_env(
+                access, harness="Prime Agent", reserved_prefixes=("PRIME_AGENT_", "PI_", "OPENAI_")
+            )
             provider_ref = access.connection.provider_config_ref
             workdir = access.workdir
         path = PurePosixPath(workdir) if isinstance(workdir, str) else None
@@ -659,11 +664,8 @@ class PrimeAgent(SimpleResponsesAPIAgent):
         command = self._build_command(user_message, system_prompt, Path(state.session.session_dir) / "daemon.sock")
         command[: len(self.config.command_parts)] = [f"{state.runtime}/bin/node", f"{state.runtime}/{CLI}"]
         access = state.request.sandbox_access
-        env = {
-            key: value
-            for key, value in (access.env if access else {}).items()
-            if not key.startswith(("PRIME_AGENT_", "PI_", "OPENAI_"))
-        }
+        # SandboxAccess.env, which the seed has checked with check_sandbox_access_env.
+        env = dict(access.env) if access else {}
         # Prime Agent's models, tools and state live in the session directory, so tool shells keep the task's HOME.
         env |= {
             "PRIME_AGENT_CODING_AGENT_DIR": state.agent_dir,

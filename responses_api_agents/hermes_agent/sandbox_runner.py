@@ -92,10 +92,10 @@ def _run(payload: dict[str, Any], session_dir: Path, *, output_path: Path | None
     _use_model_server(payload["model_base_url"], api_key)
 
     try:
-        from .model_kwargs import configure_model_calls
+        from .model_kwargs import configure_model_calls, retained_terminal_response_id
         from .sandbox_observer import SESSION_TOKEN_COUNTERS, SandboxHermesObserver
     except ImportError:
-        from model_kwargs import configure_model_calls
+        from model_kwargs import configure_model_calls, retained_terminal_response_id
         from sandbox_observer import SESSION_TOKEN_COUNTERS, SandboxHermesObserver
     from run_agent import AIAgent
     from tools.delegate_tool_config import gateway_delegation_inline_scope
@@ -105,6 +105,10 @@ def _run(payload: dict[str, Any], session_dir: Path, *, output_path: Path | None
 
     # Hermes runs top-level delegations in the background and delivers their results between turns, which a
     # one-turn run never reaches. The joined delegate_task finishes its children inside the tool call.
+    effort = payload.get("reasoning_effort")
+    reasoning_config = {"enabled": effort != "none"}
+    if effort and effort != "none":
+        reasoning_config["effort"] = effort
     with gateway_delegation_inline_scope(True):
         agent = AIAgent(
             base_url=payload["model_base_url"],
@@ -113,7 +117,7 @@ def _run(payload: dict[str, Any], session_dir: Path, *, output_path: Path | None
             provider="custom",
             api_mode="chat_completions",
             request_overrides={"temperature": payload["temperature"]} if payload["temperature"] is not None else {},
-            reasoning_config={"enabled": True},
+            reasoning_config=reasoning_config,
             skip_background_review=True,
             max_iterations=payload["max_turns"],
             max_tokens=payload["max_tokens"],
@@ -124,7 +128,11 @@ def _run(payload: dict[str, Any], session_dir: Path, *, output_path: Path | None
             skip_memory=True,
             save_trajectories=False,
         )
-    configure_model_calls(agent, preserve_reasoning_history=payload["chat_template_kwargs_enabled"])
+    configure_model_calls(
+        agent,
+        preserve_reasoning_history=payload["chat_template_kwargs_enabled"],
+        retain_inline_tokens_on_tool_id_change=payload.get("retain_inline_tokens_on_tool_id_change", False),
+    )
     observer = SandboxHermesObserver().instrument(agent, capture_summaries=True)
     result = None
     error = None
@@ -179,6 +187,11 @@ def _run(payload: dict[str, Any], session_dir: Path, *, output_path: Path | None
     # Hermes omits aggregates on early returns. Preserve its actual counters, including zero
     # before any completed call, without manufacturing usage absent from the runtime.
     result = dict(result)
+    terminal_response_id = retained_terminal_response_id(agent, result)
+    if terminal_response_id is not None:
+        result["terminal_response_id"] = terminal_response_id
+    else:
+        result.pop("terminal_response_id", None)
     for field, counter in SESSION_TOKEN_COUNTERS.items():
         count = getattr(agent, counter, None)
         if field not in result and type(count) is int and count >= 0:

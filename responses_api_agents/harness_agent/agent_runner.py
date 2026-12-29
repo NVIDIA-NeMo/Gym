@@ -55,9 +55,13 @@ def main() -> None:
     cfg_raw = cfg_raw.replace("__WORK_DIR__", str(WORK_DIR))
     cfg_data = json.loads(cfg_raw)
 
+    if hermes_source := rc.get("hermes_source"):
+        os.environ["HERMES_SPEC"] = hermes_source
     module = importlib.import_module(rc["agent_module"])
     agent_class = getattr(module, rc["agent_class"])
     config_class = getattr(module, rc["agent_config_class"])
+    if hermes_source and "hermes_version" not in config_class.model_fields:
+        raise ValueError("The Gym adapter installed in this sandbox does not support hermes_version")
 
     if cwd := rc.get("cwd"):
         os.chdir(cwd)

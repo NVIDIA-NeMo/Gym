@@ -1,16 +1,5 @@
-# Copyright (c) 2025, NVIDIA CORPORATION, PLACEHOLDER.  All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 import json
 import logging
 from collections.abc import Sequence
@@ -21,6 +10,7 @@ from pydantic import ConfigDict, Field, ValidationError
 from tenacity import retry, stop_after_attempt, wait_exponential_jitter
 
 from nemo_gym.agents import BaseResponsesAPIAgentConfig, SimpleResponsesAPIAgent
+from nemo_gym.client import raise_for_status
 from nemo_gym.config import ModelServerRef, ResourcesServerRef
 from nemo_gym.core import (
     NeMoGymEasyInputMessage,
@@ -143,7 +133,7 @@ class AviaryAgent(SimpleResponsesAPIAgent):
             url_path="/seed_session",
             json=seed_request,
         )
-        reset_response.raise_for_status()
+        await raise_for_status(reset_response)
         seed_session_response = AviarySeedSessionResponse.model_validate(await reset_response.json())
         if not seed_session_response.obs:
             raise ValueError("No observations in seed session response")
@@ -192,7 +182,7 @@ class AviaryAgent(SimpleResponsesAPIAgent):
                         json=agent_state,
                         cookies=model_server_cookies,
                     )
-                    raw_model_response.raise_for_status()
+                    await raise_for_status(raw_model_response)
                     model_server_cookies = raw_model_response.cookies
                     model_response_json = await raw_model_response.json()
                 except (json.JSONDecodeError, aiohttp.ClientResponseError) as e:

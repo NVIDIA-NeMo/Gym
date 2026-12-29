@@ -1,6 +1,6 @@
 # VIALS: Visual Interpretation of Artifacts in the Life Sciences
 
-VIALS contains 161 scientific-image questions and 174 image panels. Preparation
+VIALS 2.0.0 contains 161 scientific-image questions and 174 image panels. Preparation
 exports native Harbor task folders. Gym's `environment_servers/harbor` owns
 sandbox setup, verification, and cleanup; the reusable `direct_vision_agent`
 reads public question/image files and calls a Gym Model Server once, without
@@ -55,7 +55,7 @@ python -m benchmarks.vials.prepare
 ```
 
 Preparation downloads `handshake-ai-research/VIALS`, configuration `tasks`, split
-`test`, revision `9657bf84c6f6e470e1c31123afe3f9152c3655bd`, without filtering or
+`test`, revision `e00888dd16e45c0b81ec073ba7aa2309848c99fb`, without filtering or
 S3 credentials. It writes `benchmarks/vials/data/vials/`, including `dataset.toml`,
 161 tasks, private reference solutions, and image attribution. Generated tasks
 are excluded from Git. Set `VIALS_HARBOR_IMAGE` to use another shared base image.
@@ -176,7 +176,7 @@ use sandbox and model fakes; they do not establish live provider compatibility.
 ## Sources and licenses
 
 - Upstream code: `002a0d25031f02a760da5d14f2c29bbd26eb06e4` (MIT).
-- Dataset: `9657bf84c6f6e470e1c31123afe3f9152c3655bd` (CC-BY-4.0).
+- Dataset (v2.0.0): `e00888dd16e45c0b81ec073ba7aa2309848c99fb` (CC-BY-4.0).
 - Judge prompts/parser retain upstream notices in the verifier's `upstream.py`.
 - See `UPSTREAM_LICENSE`, root `ATTRIBUTIONS.md`, and `attributions.csv`.
 

@@ -108,12 +108,26 @@ def _backend(artifacts: RunArtifacts, **overrides: Any) -> RecordingBackend:
 
 
 def test_flatten_aggregate_metrics_keeps_primitives_under_agent_prefixes() -> None:
-    assert flatten_aggregate_metrics(AGGREGATE_ENTRIES) == {
+    counts = {"looping/completed_total": 10, "looping/assessed_total": 8, "looping/flagged_total": 4}
+    entry = {
+        "agent_ref": {"name": "looping"},
+        "agent_metrics": {**counts, "looping/rate": 0.5, "looping/coverage": 0.8, "completed_total": 12},
+        "key_metrics": {**counts, "looping/rate": 0.5, "looping/coverage": 0.8, "completed_total": 12},
+    }
+    assert flatten_aggregate_metrics([*AGGREGATE_ENTRIES, entry]) == {
         "simple_agent/mean/reward": 0.5,
         "simple_agent/note": "ok",
         "key_metrics/simple_agent/pass@1": 0.25,
         "other_agent/mean/reward": 1.0,
+        "looping/looping/rate": 0.5,
+        "looping/looping/coverage": 0.8,
+        "looping/completed_total": 12,
+        "key_metrics/looping/looping/rate": 0.5,
+        "key_metrics/looping/looping/coverage": 0.8,
+        "key_metrics/looping/completed_total": 12,
     }
+    for metric_group in ("agent_metrics", "key_metrics"):
+        assert counts.items() <= entry[metric_group].items()
 
 
 class TestExport:
