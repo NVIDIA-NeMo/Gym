@@ -24,8 +24,9 @@ def finding_names(findings: list[Any]) -> list[str]:
     names = []
     for finding in findings or []:
         if isinstance(finding, str):
-            if finding:
-                names.append(finding)
+            cleaned = finding.strip()
+            if cleaned:
+                names.append(cleaned)
         elif isinstance(finding, dict):
             if finding.get("excluded_nondiagnostic"):
                 continue
@@ -33,7 +34,9 @@ def finding_names(findings: list[Any]) -> list[str]:
             if name:
                 if not isinstance(name, str):
                     raise ValueError(f"finding name must be a string, got {name!r}")
-                names.append(name)
+                cleaned = name.strip()
+                if cleaned:
+                    names.append(cleaned)
     return names
 
 

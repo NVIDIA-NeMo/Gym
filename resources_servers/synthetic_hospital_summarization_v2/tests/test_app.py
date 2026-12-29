@@ -219,12 +219,17 @@ async def test_reverify_clears_previous_failure_fields():
         "failure_reason": "old",
         "_ng_failure_class": "judge_failed",
         "_ng_failure_judge_error": "old",
+        "_ng_failure_id": "stale-id",
+        "_ng_failure_events": {"stale-id": {"failure_kind": "judge_failed"}},
     }
     server = make_server()
     with patch(CALL_JUDGE, AsyncMock(return_value=completion())):
         result = await server.verify(SyntheticHospitalSummarizationV2VerifyRequest.model_validate(data))
+    dumped = result.model_dump()
     assert result.reward == 1.0 and result.evaluation_completed and not result.mask_sample
-    assert result.failure_kind is None and "_ng_failure_class" not in result.model_dump()
+    assert result.failure_kind is None
+    for stale_key in ("_ng_failure_class", "_ng_failure_judge_error", "_ng_failure_id", "_ng_failure_events"):
+        assert stale_key not in dumped
 
 
 def _judge_http_reply(payload: dict | None = None, *, status: int = 200):

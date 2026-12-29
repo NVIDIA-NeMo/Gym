@@ -133,7 +133,9 @@ class SyntheticHospitalSummarizationV2ResourcesServer(SimpleResourcesServer):
         findings = finding_names(body.must_include_findings)
         incomplete = body.response.incomplete_details
         fields = (
-            body.model_dump(exclude={"_ng_failure_class", "_ng_failure_judge_error"})
+            body.model_dump(
+                exclude={"_ng_failure_class", "_ng_failure_judge_error", "_ng_failure_id", "_ng_failure_events"}
+            )
             | capped_info
             | {
                 "summary": summary,

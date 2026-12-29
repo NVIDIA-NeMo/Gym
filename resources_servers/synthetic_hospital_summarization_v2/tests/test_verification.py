@@ -6,6 +6,7 @@
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -71,6 +72,23 @@ def test_answer_extraction_strips_reasoning_and_reads_parts():
     assert answer_text(SimpleNamespace(output=[message("user msg", role="user")])) == ""
     assert answer_text(SimpleNamespace(output=[message("reasoning</think>Actual summary.")])) == "Actual summary."
     assert answer_text(SimpleNamespace(output=[message("Actual summary.<thinking>cut off")])) == "Actual summary."
+    assert answer_text(SimpleNamespace(output=[message("<think>a<think>b</think>Final.")])) == "Final."
+    assert answer_text(SimpleNamespace(output=[message("<think>a<thinking>b</thinking>c")])) == ""
+
+
+def test_parsers_and_reasoning_stripper_run_in_linear_time_on_repetitive_inputs():
+    t0 = time.perf_counter()
+    assert answer_text(SimpleNamespace(output=[message("<think>" * 10000 + "x")])) == ""
+    assert answer_text(SimpleNamespace(output=[message("<thinking>" * 10000 + "x")])) == ""
+    braces = "{" * 32000 + "x"
+    assert parse_summary(braces) == braces
+    with pytest.raises(ValueError, match="JSON object"):
+        parse_json_object("a" + " " * 32000 + "x")
+    with pytest.raises(ValueError, match="JSON object"):
+        parse_json_object(braces)
+    with pytest.raises(ValueError, match="JSON object"):
+        parse_json_object('{"items": [{"i": ' + "9" * 5000 + ', "label": "SUPPORTED"}]}')
+    assert time.perf_counter() - t0 < 0.5
 
 
 @pytest.mark.parametrize(
@@ -153,6 +171,36 @@ def test_cap_summary_handles_unicode_and_nested_closing_punctuation(text, marker
     assert capped["cap_exceeded"] is True
     assert marker_10 in capped["capped_summary"]
     assert marker_11 not in capped["capped_summary"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "." * 16000 + "x",
+        "!" * 16000 + "x",
+        "?" * 16000 + "x",
+        "." * 8000 + '"' * 8000 + "x",
+        "!" * 8000 + "\u201d" * 8000 + "x",
+    ],
+)
+def test_cap_summary_scans_long_punctuation_runs_in_linear_time(text):
+    t0 = time.perf_counter()
+    capped = cap_summary(text, max_sentences=10, max_words=250)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.5
+    assert capped["summary_sentences"] == 1
+    assert capped["capped_sentences"] == 1
+    assert capped["cap_exceeded"] is False
+    assert capped["capped_summary"] == text
+
+
+def test_split_sentences_preserves_null_bytes_when_capping():
+    text = " ".join(f"Note {i}\u0000A1c 7.2%." for i in range(1, 13))
+    capped = cap_summary(text, max_sentences=10, max_words=250)
+    assert capped["summary_sentences"] == 12
+    assert capped["capped_sentences"] == 10
+    assert "\u0000" in capped["capped_summary"]
+    assert "7.2%" in capped["capped_summary"]
 
 
 def test_cap_summary_enforces_sentence_and_word_caps_independently_and_together():
@@ -290,7 +338,9 @@ def test_rouge_and_hallucination_and_finding_names():
     assert finding_names(
         [
             "Fever",
+            "   ",
             {"display_name": "Cough"},
+            {"display_name": "  "},
             {"name": "Rash"},
             {"display_name": "Skip", "excluded_nondiagnostic": True},
         ]

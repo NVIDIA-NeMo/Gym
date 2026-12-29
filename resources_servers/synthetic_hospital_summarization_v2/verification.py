@@ -49,8 +49,7 @@ KEY_METRICS = (
     "mean/cap_exceeded",
 )
 
-_REASONING_BLOCK = re.compile(r"<(think|thinking)>.*?</\1>", flags=re.DOTALL)
-_REASONING_OPENING = re.compile(r"<(?:think|thinking)>")
+_REASONING_OPENING = re.compile(r"<(think|thinking)>")
 _REASONING_CLOSING = re.compile(r"</(?:think|thinking)>")
 
 _SENTENCE_DOT_SENTINEL = "\u0000"
@@ -67,7 +66,7 @@ _INTERNAL_DOT_ABBREV_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _CLOSING_PUNCT = r"[\"'”’»›)\]}）］｝」』】》〉]*"
-_SENTENCE_BOUNDARY_RE = re.compile(rf"(?:([.!?]+{_CLOSING_PUNCT})\s+|([。！？]+{_CLOSING_PUNCT})\s*)")
+_SENTENCE_BOUNDARY_RE = re.compile(rf"(?:([.!?]+{_CLOSING_PUNCT})(\s+)?|([。！？]+{_CLOSING_PUNCT})\s*)")
 _MISSING_SUMMARY = object()
 
 
@@ -93,9 +92,35 @@ def last_assistant_text(response: Any) -> str:
     return ""
 
 
+def _strip_reasoning_blocks(text: str) -> str:
+    """Remove closed ``<think>...</think>`` and ``<thinking>...</thinking>`` blocks in linear time."""
+    if "<think" not in text:
+        return text
+    pieces: list[str] = []
+    cursor = 0
+    missing_close: set[str] = set()
+    for match in _REASONING_OPENING.finditer(text):
+        if match.start() < cursor:
+            continue
+        tag = match.group(1)
+        if tag in missing_close:
+            continue
+        close_tag = f"</{tag}>"
+        close_pos = text.find(close_tag, match.end())
+        if close_pos == -1:
+            missing_close.add(tag)
+            continue
+        pieces.append(text[cursor : match.start()])
+        cursor = close_pos + len(close_tag)
+    if not pieces:
+        return text
+    pieces.append(text[cursor:])
+    return "".join(pieces)
+
+
 def answer_text(response: Any) -> str:
     """What the policy model answered: its last assistant message, without reasoning left in the text."""
-    text = _REASONING_BLOCK.sub("", last_assistant_text(response))
+    text = _strip_reasoning_blocks(last_assistant_text(response))
     text = _REASONING_CLOSING.split(text)[-1]
     opening = _REASONING_OPENING.search(text)
     return text if opening is None else text[: opening.start()]
@@ -116,6 +141,15 @@ def _encodable(text: str) -> str:
     return text.encode("utf-8", "replace").decode("utf-8")
 
 
+def _brace_span(text: str) -> str | None:
+    """Return the substring from the first ``{`` to the last ``}`` in linear time, when both exist."""
+    start = text.find("{")
+    if start == -1:
+        return None
+    end = text.rfind("}")
+    return text[start : end + 1] if end > start else None
+
+
 def _summary_field(candidate: str) -> Any:
     """The ``summary`` value of a JSON object, or ``_MISSING_SUMMARY`` when the text is another JSON value or lacks it."""
     data = json.loads(candidate, strict=False)
@@ -131,10 +165,10 @@ def parse_summary(answer: str) -> str:
     except RecursionError:
         pass
     except ValueError:
-        match = re.search(r"\{.*\}", text, re.DOTALL)
-        if match:
+        span = _brace_span(text)
+        if span is not None:
             try:
-                summary = _summary_field(match.group())
+                summary = _summary_field(span)
             except (ValueError, RecursionError):
                 pass
     if summary is _MISSING_SUMMARY:
@@ -154,7 +188,12 @@ def _split_protected_sentences(protected: str) -> list[str]:
     pieces: list[str] = []
     start = 0
     for match in _SENTENCE_BOUNDARY_RE.finditer(protected):
-        end = match.end(1) if match.group(1) is not None else match.end(2)
+        if match.group(1) is not None:
+            if match.group(2) is None:
+                continue
+            end = match.end(1)
+        else:
+            end = match.end(3)
         pieces.append(protected[start:end])
         start = match.end()
     if start < len(protected):
@@ -172,12 +211,15 @@ def split_sentences(text: str) -> list[str]:
         para = " ".join(paragraph.split())
         if not para:
             continue
-        protected = _DECIMAL_RE.sub(_SENTENCE_DOT_SENTINEL, para)
-        protected = _NON_TERMINAL_ABBREV_RE.sub(lambda m: m.group(0).replace(".", _SENTENCE_DOT_SENTINEL), protected)
-        protected = _MAYBE_TERMINAL_ABBREV_RE.sub(lambda m: m.group(0).replace(".", _SENTENCE_DOT_SENTINEL), protected)
-        protected = _INTERNAL_DOT_ABBREV_RE.sub(lambda m: m.group(0).replace(".", _SENTENCE_DOT_SENTINEL), protected)
+        sentinel = _SENTENCE_DOT_SENTINEL
+        if sentinel in para:
+            sentinel = next((chr(cp) for cp in range(0xE000, 0xF900) if chr(cp) not in para), sentinel)
+        protected = _DECIMAL_RE.sub(sentinel, para)
+        protected = _NON_TERMINAL_ABBREV_RE.sub(lambda m: m.group(0).replace(".", sentinel), protected)
+        protected = _MAYBE_TERMINAL_ABBREV_RE.sub(lambda m: m.group(0).replace(".", sentinel), protected)
+        protected = _INTERNAL_DOT_ABBREV_RE.sub(lambda m: m.group(0).replace(".", sentinel), protected)
         for piece in _split_protected_sentences(protected):
-            restored = piece.replace(_SENTENCE_DOT_SENTINEL, ".").strip()
+            restored = piece.replace(sentinel, ".").strip()
             if restored:
                 sentences.append(restored)
     return sentences
@@ -210,20 +252,35 @@ def cap_summary(
     word_cap_exceeded = summary_words > max_words
     cap_exceeded = sentence_cap_exceeded or word_cap_exceeded
 
+    if not cap_exceeded:
+        return {
+            "capped_summary": cleaned,
+            "summary_words": summary_words,
+            "summary_sentences": summary_sentences,
+            "capped_words": summary_words,
+            "capped_sentences": summary_sentences,
+            "sentence_cap_exceeded": False,
+            "word_cap_exceeded": False,
+            "cap_exceeded": False,
+        }
+
     capped = " ".join(sentences[:max_sentences]) if sentence_cap_exceeded else cleaned
     capped_word_list = capped.split()
     if len(capped_word_list) > max_words:
         capped = " ".join(capped_word_list[:max_words])
+        capped_words = max_words
+    else:
+        capped_words = len(capped_word_list)
 
     return {
         "capped_summary": capped,
         "summary_words": summary_words,
         "summary_sentences": summary_sentences,
-        "capped_words": len(capped.split()),
+        "capped_words": capped_words,
         "capped_sentences": len(split_sentences(capped)),
         "sentence_cap_exceeded": sentence_cap_exceeded,
         "word_cap_exceeded": word_cap_exceeded,
-        "cap_exceeded": cap_exceeded,
+        "cap_exceeded": True,
     }
 
 
@@ -240,19 +297,21 @@ def judge_prompt(summary: str, findings: list[str]) -> str:
 
 def parse_json_object(text: str) -> dict[str, Any]:
     """Extract a JSON object from a judge reply, tolerating markdown fences and a missing closing brace."""
-    stripped = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip(), flags=re.IGNORECASE)
+    stripped = re.sub(r"^```(?:json)?\s*", "", text.strip(), flags=re.IGNORECASE)
+    if stripped.endswith("```"):
+        stripped = stripped[:-3].rstrip()
     candidates = [stripped]
     first_brace = stripped.find("{")
     if first_brace != -1:
         candidates.append(stripped[first_brace:])
-    match = re.search(r"\{.*\}", stripped, flags=re.DOTALL)
-    if match is not None:
-        candidates.append(match.group(0))
+    span = _brace_span(stripped)
+    if span is not None:
+        candidates.append(span)
     candidates += [candidate + "}" for candidate in candidates]
     for candidate in candidates:
         try:
             parsed = json.loads(candidate)
-        except (json.JSONDecodeError, RecursionError):
+        except (ValueError, RecursionError):
             continue
         if isinstance(parsed, dict):
             return parsed
