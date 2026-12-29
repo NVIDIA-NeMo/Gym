@@ -1250,8 +1250,14 @@ def test_service_options_and_pull_policy_become_run_flags(fake_binary: str) -> N
         provider.pull_policy_options("Always")
 
 
-@pytest.fixture
-def live_docker_handle() -> Iterator[SandboxHandle]:
+# The live upload tests need only a shell, `test`, `cat` and `sleep`.
+LIVE_DOCKER_IMAGE = "busybox:1.36"
+
+
+@pytest.fixture(scope="module")
+def live_docker_image() -> str:
+    """The image of the live upload tests, pulled once: a slow registry then costs one pull, not a container
+    start that times out in every test."""
     if shutil.which("docker") is None:
         pytest.skip("Docker CLI is not available")
 
@@ -1264,6 +1270,24 @@ def live_docker_handle() -> Iterator[SandboxHandle]:
     if info.returncode != 0:
         pytest.skip("Docker daemon is not available")
 
+    try:
+        pulled = subprocess.run(
+            ["docker", "pull", LIVE_DOCKER_IMAGE],
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.skip(f"docker pull {LIVE_DOCKER_IMAGE} did not finish in 600 s")
+
+    if pulled.returncode != 0:
+        pytest.skip(f"docker pull {LIVE_DOCKER_IMAGE} failed: {pulled.stderr.strip()[-500:]}")
+
+    return LIVE_DOCKER_IMAGE
+
+
+@pytest.fixture
+def live_docker_handle(live_docker_image: str) -> Iterator[SandboxHandle]:
     result = subprocess.run(
         [
             "docker",
@@ -1272,7 +1296,7 @@ def live_docker_handle() -> Iterator[SandboxHandle]:
             "-d",
             "--network",
             "none",
-            "ubuntu:22.04",
+            live_docker_image,
             "sleep",
             "300",
         ],
@@ -1287,7 +1311,7 @@ def live_docker_handle() -> Iterator[SandboxHandle]:
     try:
         yield _make_handle(
             name=container_id,
-            image="ubuntu:22.04",
+            image=live_docker_image,
         )
     finally:
         # A busy daemon can take as long to remove the container as to start it (30 s was not enough in CI).
