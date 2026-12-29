@@ -29,7 +29,7 @@ from typing import Any, Callable, ClassVar, Optional
 from uuid import uuid4
 
 from fastapi import HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 
 from nemo_gym.agents import (
     AGENT_TIMEOUT_METADATA_KEY,
@@ -374,7 +374,9 @@ class HermesAgentConfig(BaseResponsesAPIAgentConfig):
     model: Optional[str] = None
     concurrency: int = 32
     max_turns: int = 90
-    max_tokens: Optional[int] = None
+    max_tokens: int | None = Field(default=None, gt=0, validation_alias=AliasChoices("max_output_tokens", "max_tokens"))
+    model_call_timeout_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    image_input: bool = Field(default=True, description="Allow inline images in user messages.")
     enabled_toolsets: Optional[list[str]] = None
     disabled_toolsets: Optional[list[str]] = None
     temperature: float | None = None
@@ -392,7 +394,8 @@ class HermesAgentConfig(BaseResponsesAPIAgentConfig):
         ),
     )
     sandbox_install_timeout_seconds: float = Field(default=900, gt=0, allow_inf_nan=False)
-    sandbox_runner_timeout_seconds: float = Field(default=21600, gt=0, allow_inf_nan=False)
+    sandbox_runner_timeout_seconds: float = Field(default=21600, gt=0, allow_inf_nan=False,
+        validation_alias=AliasChoices("execution_timeout_seconds", "sandbox_runner_timeout_seconds"))
     session_close_timeout_seconds: float = Field(default=30, gt=0, allow_inf_nan=False)
     system_prompt: Optional[str] = None
     compression_enabled: bool = True
@@ -405,7 +408,7 @@ class HermesAgentConfig(BaseResponsesAPIAgentConfig):
     # compression_threshold of it. Unset, Hermes probes the endpoint, which the Gym model server does not
     # answer, and falls back to its window for a model name it recognizes, else 256,000 tokens. Hermes refuses
     # windows under 64,000 tokens.
-    context_length: Optional[int] = Field(default=None, ge=64_000)
+    context_length: int | None = Field(default=None, ge=64_000, validation_alias=AliasChoices("context_window", "context_length"))
     chat_template_kwargs_enabled: bool = True
     retain_inline_tokens_on_tool_id_change: bool = Field(
         default=False,
@@ -414,6 +417,12 @@ class HermesAgentConfig(BaseResponsesAPIAgentConfig):
     api_key: Optional[str] = None
     delegation_max_iterations: int = 50
     checkpoints_enabled: bool = False
+
+    @model_validator(mode="after")
+    def _check_output_limit(self) -> "HermesAgentConfig":
+        if self.context_length and self.max_tokens and self.max_tokens > self.context_length:
+            raise ValueError("max_output_tokens cannot exceed context_window")
+        return self
 
 
 class HermesAgentRunRequest(BaseRunRequest):
@@ -821,6 +830,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
                 self.config.model_server.name, rollout_id, trained=False
             ),
             "terminal_timeout": self.config.terminal_timeout,
+            "model_call_timeout_seconds": self.config.model_call_timeout_seconds,
         }
 
     async def _run_sandbox_episode(
@@ -960,6 +970,8 @@ class HermesAgent(SimpleResponsesAPIAgent):
                     continue
                 if part_type != "input_image":
                     raise HTTPException(422, f"Hermes does not support content part {part_type!r}")
+                if not self.config.image_input:
+                    raise HTTPException(422, "Enable image_input to send images to Hermes")
                 if item.role != "user":
                     raise HTTPException(422, "Hermes accepts images only in user messages")
                 uri = part.get("image_url") if isinstance(part, dict) else getattr(part, "image_url", None)

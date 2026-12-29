@@ -349,6 +349,8 @@ def _vllm_base_flags(service: VllmServiceConfig) -> str:
         cmd += f" --served-model-name {shlex.quote(service.served_model_name)}"
     if service.pipeline_parallel_size > 1:
         cmd += f" --pipeline-parallel-size {service.pipeline_parallel_size}"
+    if args := service.serving_args():
+        cmd += " " + shlex.join(args)
     if service.extra_args:
         cmd += " " + service.extra_args
     return cmd
@@ -482,8 +484,9 @@ def _build_vllm_ray_serve_command(
         gateway_args += " --trust-remote-code"
     if service.served_model_name:
         gateway_args += f" --served-model-name {shlex.quote(service.served_model_name)}"
-    if service.extra_args:
-        gateway_args += f" --extra-args {shlex.quote(service.extra_args)}"
+    extra_args = f"{shlex.join(service.serving_args())} {service.extra_args}".strip()
+    if extra_args:
+        gateway_args += f" --extra-args {shlex.quote(extra_args)}"
 
     # Embeds the gateway's source directly rather than git-cloning/installing nemo_gym into the
     # vLLM container - no driver.gym_install needed for this path.
@@ -1504,7 +1507,11 @@ def build_sbatch_script(
     # in the job directory without constraining cwd.
     output_path = f"+output_jsonl_fpath={remote_bench_dir}/{ARTIFACTS_DIRNAME}/{ROLLOUTS_FILENAME}"
     policy_type = config.driver.policy_model_type
-    extra_flags = [f"--model-type {shlex.quote(policy_type)}"] if config.driver.policy_model and policy_type else []
+    extra_flags = (
+        [f"--model-type {shlex.quote(policy_type)}"]
+        if (config.driver.policy_model or config.driver.remote_endpoint) and policy_type
+        else []
+    )
     driver_env = dict(config.driver.env)
     if instrumented:
         driver_env = {

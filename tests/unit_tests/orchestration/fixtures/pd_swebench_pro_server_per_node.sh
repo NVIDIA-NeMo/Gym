@@ -107,7 +107,7 @@ POLICY_PID=$!
 # Wait for policy-prefill (try multiple health endpoints)
 echo "Waiting for policy-prefill at http://localhost:8001..."
 POLICY_PREFILL_READY=0
-for _i in $(seq 1 12); do
+for _i in $(seq 1 360); do
     if curl -sf "http://localhost:8001/health" > /dev/null 2>&1; then
         echo "  policy-prefill ready."
         POLICY_PREFILL_READY=1
@@ -120,7 +120,7 @@ for _i in $(seq 1 12); do
     sleep 5
 done
 if [ $POLICY_PREFILL_READY -eq 0 ]; then
-    echo "ERROR: policy-prefill did not become healthy after 12 attempts."
+    echo "ERROR: policy-prefill did not become healthy after 360 attempts."
     exit 1
 fi
 
@@ -128,7 +128,7 @@ fi
 # Wait for policy-decode (try multiple health endpoints)
 echo "Waiting for policy-decode at http://${gym_nodes[4]}:8002..."
 POLICY_DECODE_READY=0
-for _i in $(seq 1 12); do
+for _i in $(seq 1 360); do
     if curl -sf "http://${gym_nodes[4]}:8002/health" > /dev/null 2>&1; then
         echo "  policy-decode ready."
         POLICY_DECODE_READY=1
@@ -141,7 +141,7 @@ for _i in $(seq 1 12); do
     sleep 5
 done
 if [ $POLICY_DECODE_READY -eq 0 ]; then
-    echo "ERROR: policy-decode did not become healthy after 12 attempts."
+    echo "ERROR: policy-decode did not become healthy after 360 attempts."
     exit 1
 fi
 

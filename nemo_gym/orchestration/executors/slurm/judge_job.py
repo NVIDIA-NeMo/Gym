@@ -459,7 +459,11 @@ class JudgeJobs:
                 shlex.quote(str(output)),
                 "--settle-receipt",
                 shlex.quote(str(receipt)),
-                *([f"--model-type {shlex.quote(policy_type)}"] if config.driver.policy_model and policy_type else []),
+                *(
+                    [f"--model-type {shlex.quote(policy_type)}"]
+                    if (config.driver.policy_model or config.driver.remote_endpoint) and policy_type
+                    else []
+                ),
                 # A judge failure whose saved attempts are spent keeps its masked row; the rest are judged.
                 "+skip_spent_judge_failures=True",
                 *flatten_run_args(run),
