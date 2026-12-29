@@ -38,8 +38,10 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_START_DATE = "1900-01-01"
 PAGE_SIZE = 100
-TOKEN_RE = re.compile(r'"(?:[^"]|"")*"|\S+')
+QUOTED_PHRASE_RE = re.compile(r'^"(?:[^"]|"")*"$')
 BAREWORD_RE = re.compile(r"^[A-Za-z0-9_]+$")
+# Uppercase FTS5 operators must be quoted when used as literal terms, prefix stems, or exclusions.
+FTS5_RESERVED_KEYWORDS = frozenset({"AND", "OR", "NOT", "NEAR"})
 
 _COVERAGE_UNSET = object()
 
@@ -153,44 +155,103 @@ def _quote_fts(value: str) -> str:
     return f'"{value.replace(chr(34), chr(34) * 2)}"'
 
 
+def _tokenize_query(query: str) -> list[str]:
+    tokens: list[str] = []
+    index = 0
+    length = len(query)
+    while index < length:
+        while index < length and query[index].isspace():
+            index += 1
+        if index >= length:
+            break
+
+        start = index
+        if query[index] == '"' or (query[index] == "-" and index + 1 < length and query[index + 1] == '"'):
+            index += 2 if query[index] == "-" else 1
+            closed = False
+            while index < length:
+                if query[index] == '"':
+                    if index + 1 < length and query[index + 1] == '"':
+                        index += 2
+                        continue
+                    index += 1
+                    closed = True
+                    break
+                index += 1
+            if not closed:
+                raise ValueError("Unterminated quoted phrase")
+
+            suffix_start = index
+            while index < length and not query[index].isspace():
+                index += 1
+            suffix = query[suffix_start:index]
+            if suffix:
+                if any(character in suffix for character in "()"):
+                    raise ValueError("Parentheses are not supported")
+                if suffix.startswith("*") and '"' not in suffix:
+                    raise ValueError("Wildcards are not supported on quoted phrases")
+                raise ValueError("Malformed quoted phrase")
+            tokens.append(query[start:index])
+        else:
+            while index < length and not query[index].isspace():
+                index += 1
+            tokens.append(query[start:index])
+    return tokens
+
+
 def _translate_term(token: str) -> str:
+    if token.startswith('"'):
+        if token.endswith("*") and QUOTED_PHRASE_RE.fullmatch(token[:-1]):
+            raise ValueError("Wildcards are not supported on quoted phrases")
+        if not QUOTED_PHRASE_RE.fullmatch(token):
+            raise ValueError("Unterminated quoted phrase")
+        phrase = token[1:-1].replace('""', '"')
+        if "*" in phrase:
+            raise ValueError("Wildcards are not supported on quoted phrases")
+        return _quote_fts(phrase)
+    if any(character in token for character in "()"):
+        raise ValueError("Parentheses are not supported")
+    if '"' in token:
+        raise ValueError("Malformed quoted phrase")
     prefix = token.endswith("*")
     value = token[:-1] if prefix else token
     if not value:
         raise ValueError("Wildcard requires a non-empty prefix")
     if "*" in value:
         raise ValueError("Wildcards are supported only at the end of a term")
-    if token.startswith('"'):
-        if prefix:
-            raise ValueError("Wildcards are not supported on quoted phrases")
-        if not token.endswith('"') or len(token) < 2:
-            raise ValueError("Unterminated quoted phrase")
-        return _quote_fts(token[1:-1].replace('""', '"'))
-    translated = value if BAREWORD_RE.fullmatch(value) else _quote_fts(value)
+    if BAREWORD_RE.fullmatch(value) and value not in FTS5_RESERVED_KEYWORDS:
+        translated = value
+    else:
+        translated = _quote_fts(value)
     return f"{translated}*" if prefix else translated
 
 
 def translate_query(query: str) -> str:
     if not query.strip():
         raise ValueError("Query must not be empty")
-    if any(character in query for character in "()"):
-        raise ValueError("Parentheses are not supported")
+    if "\x00" in query:
+        raise ValueError("Query must not contain NUL characters")
 
     groups: list[list[str]] = [[]]
     exclusions: list[str] = []
     negate_next = False
-    for raw in TOKEN_RE.findall(query):
+    for raw in _tokenize_query(query):
         if raw == "OR":
+            if negate_next:
+                raise ValueError("NOT must be followed by a search term")
             if not groups[-1]:
                 raise ValueError("OR must follow a search term")
             groups.append([])
-            negate_next = False
             continue
         if raw == "AND":
             raise ValueError("Explicit AND is unsupported; use spaces for implicit AND")
         if raw == "NOT":
+            if negate_next:
+                raise ValueError("NOT must be followed by a search term")
             negate_next = True
             continue
+        if raw == "-":
+            raise ValueError("Exclusion '-' must be followed by a search term")
 
         excluded = negate_next or raw.startswith("-")
         negate_next = False
