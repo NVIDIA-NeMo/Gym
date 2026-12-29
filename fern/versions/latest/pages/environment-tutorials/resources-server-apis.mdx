@@ -119,7 +119,7 @@ return ResourcesSeedSessionResponse(
 )
 ```
 
-The `single_agent_turn` Environment Server appends a nonempty observation
+By default, the `single_agent_turn` Environment Server appends a nonempty observation
 verbatim as one user message after a copy of the authored
 `responses_create_params.input`. A nonempty string input becomes the first user
 message; an empty string contributes no message. List inputs keep their items
@@ -129,16 +129,42 @@ an empty string leaves the agent request unchanged.
 When a server does not set `observation`, serialization omits the field to preserve
 existing seed responses. An explicitly supplied `null` or empty string remains in the response.
 
+Set `seed_observation: replace_input` on the Environment Server when the Resources
+Server builds the whole prompt at the seed. A nonempty observation then replaces
+the authored input in the agent request: the agent receives the observation as its
+one user message, and no item of the authored input, a system message included.
+The rest is as in the default mode, `append_to_input`. Model settings,
+`instructions` and tools stay as authored, `/verify` receives the original
+authored request, and without an observation the agent request is unchanged.
+A Resources Server whose observation is the whole prompt should therefore fail
+its seed when it cannot build that prompt.
+
+```yaml
+environment_servers:
+  single_agent_turn:
+    seed_observation: replace_input
+```
+
+In both modes the `responses_create_params` of a saved rollout is the authored
+request, as `/verify` returns it. The input the agent received starts the
+invocation's conversation in `ng_agent_observations`, for a harness that records
+it (see [Rollout Evidence](/main/observability/rollout-evidence)).
+
 The observation is retained with the episode's session handles, so restoring at
-agent invocation still supplies it once without seeding again. This consumption
+agent invocation still supplies it once without seeding again. An episode whose
+agent borrows a sandbox that the Resources seed lent is the exception: a restore
+seeds its sessions again and uses that reply's observation, so a Resources Server
+must return its observation on every seed of a session. This consumption
 behavior belongs to `single_agent_turn`; other Environment Servers and Agent
 Servers must define how they use a seed observation.
 
 <Note>
-When Resources supplies the prompt, leave the authored user input empty for an
-agent that accepts only one user message. For example, use
-`responses_create_params: {input: ""}`. Adding an authored user prompt as well
-would send two user messages.
+When Resources supplies the prompt and the agent accepts only one user message,
+set `seed_observation: replace_input`. The rows can then carry a nonempty
+authored input, which another tool that reads the dataset can require. In the
+default mode, leave the authored user input empty instead, for example
+`responses_create_params: {input: ""}`: an authored user prompt would reach the
+agent as a second user message.
 </Note>
 
 ### Direct HTTP Tool-Calling Protocol
@@ -520,7 +546,13 @@ calculator_agent:
 The Agent Server's `resources_server.name` must match the top-level Resources Server instance name.
 
 For an Environment Server, add `taskset: <name>` to the dataset
-declaration and map that name in `environment_server_routes`. The normal
+declaration and map that name in `environment_server_routes`. Name the taskset after the
+catalog entry the tasks belong to, `<catalog name>[:<label>]`: the manifest's `name`, such
+as `swebench/pro`, optionally followed by a run-local label such as a split (`:train`) or a
+harness route (`:opencode`) when one run sends the same tasks to two harnesses. Tasks
+scored separately get their own catalog name, not a label. A repository check
+(`tests/unit_tests/test_taskset_names.py`) holds every config a manifest points at, and every
+run preset beside it, to this rule. The normal
 `gym dataset collate` and `gym eval run --benchmark ...` paths then convert prepared
 flat rows to `task_id` and `task_input`; no separate conversion command is needed.
 Collation leaves task-owned fields flat inside `task_input`; each Environment Server
@@ -536,8 +568,11 @@ collation keeps the rows flat, they route as they would without a taskset, and e
 row and its result record the name in `_ng_taskset`. Results of episode requests
 record it there too. With `taskset`, collation also
 accepts already materialized rows whose `task_id.taskset` matches the dataset's
-declaration and preserves their task input. A mismatched taskset is rejected
-rather than silently rerouted. Already materialized input may also be passed
+declaration and preserves their task input. Rows prepared under a taskset that was
+since renamed (`nemo_gym/data/taskset_renames.py`) are accepted when the dataset's
+taskset is one of the old name's new names: they run under the new name, with a
+warning that names the file, the old taskset and the new one. Any other mismatched
+taskset is rejected rather than silently rerouted. Already materialized input may also be passed
 directly with `--input` to bypass collation.
 
 For example, add these keys to a config whose `swebench_pro_hermes` Environment
@@ -545,7 +580,7 @@ Server binds the `swebench_pro_hermes_resources_server` instance:
 
 ```yaml
 environment_server_routes:
-  swebench_pro: swebench_pro_hermes
+  swebench/pro: swebench_pro_hermes
 
 swebench_pro_hermes_resources_server:
   resources_servers:
@@ -553,7 +588,7 @@ swebench_pro_hermes_resources_server:
       datasets:
         - name: swebench_pro
           type: benchmark
-          taskset: swebench_pro
+          taskset: swebench/pro
           jsonl_fpath: benchmarks/swebench/data/swebench_pro_benchmark.jsonl
           prepare_script: benchmarks/swebench/pro/prepare.py
 ```
@@ -563,7 +598,8 @@ taskset in every mode. They reject run-level `+responses_create_params.*`
 overrides, `num_repeats_add_seed`, and run-level `skills`. Set response parameters
 in the source row before collation; benchmark prompt configs still apply to input messages.
 
-The task's qualified ID is `<taskset>/<id>`. The ID is taken from `task_id`,
+The task's qualified ID is `<taskset>/<id>`. A taskset can contain `/` itself, so read
+the taskset from `task_id.taskset` rather than by splitting the qualified ID. The ID is taken from `task_id`,
 `problem_id`, or `instance_id`, in that order. Without an explicit ID, an existing
 `_ng_task_index` takes precedence; otherwise collation uses a zero-based source-row
 index across all datasets of the same type, before repeats. Adding or reordering

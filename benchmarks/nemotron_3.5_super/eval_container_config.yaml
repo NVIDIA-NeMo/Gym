@@ -76,9 +76,9 @@ swebench_multilingual_opencode_sandboxed_agent:
   responses_api_agents:
     opencode_sandboxed_agent:
       datasets: []
-deepswe_opencode_agent:
-  responses_api_agents:
-    opencode_agent:
+deepswe_opencode_resources_server:
+  resources_servers:
+    deepswe:
       datasets: []
 terminal_bench_2_1_terminus_2_sandboxed_agent:
   responses_api_agents:

@@ -19,8 +19,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from nemo_gym.agents import AgentSeedRejectedError, SandboxPlatform
-from nemo_gym.sandbox import AsyncSandbox, LocalProvider, SandboxSpec
+from nemo_gym.agents import AgentSeedRejectedError
+from nemo_gym.sandbox import AsyncSandbox, LocalProvider, SandboxPlatform, SandboxSpec
 from responses_api_agents.openclaw_agent import sandbox_runtime
 from responses_api_agents.openclaw_agent.sandbox_runtime import (
     EXEC_TOOL_UNAVAILABLE,

@@ -38,7 +38,7 @@ owner:
 | Setting | Comes from | Goes to |
 | --- | --- | --- |
 | **From the model card** | | |
-| Sampling (`temperature`, `top_p`, `top_k`, `min_p`, ...) | The card, else the checkpoint's `generation_config.json` | The server default for what a benchmark leaves unset: `--generation-config auto`, or `--override-generation-config` in `extra_args` where the card and the file disagree. Never the client's `sampling_overrides`; the benchmark's own values win (section 3). |
+| Sampling (`temperature`, `top_p`, `top_k`, `min_p`, ...) | The card's evaluation settings for the benchmark and reasoning mode run, else the checkpoint's `generation_config.json` | The server default for what a benchmark leaves unset: `--generation-config auto`, or `--override-generation-config` in `extra_args` only when the card's value applies to every benchmark and reasoning mode using this serving config. A value for one benchmark (Qwen3.6-27B: temperature 1.0 for Terminal-Bench 2.0) gets that run its own serving config; the other runs keep the checkpoint defaults. Never the client's `sampling_overrides`; the benchmark's own values win (section 3). |
 | Chat template | The checkpoint's own; another only when the card names it | `--chat-template <path>` in `extra_args`, only in that case (section 2). |
 | Reasoning on or off, and the switch's name | The card, and the template (`chat_template.jinja`) | `chat_template_kwargs` on the client, unless the benchmark sets it (section 3). |
 | Output budget | Never the card: the benchmark's | Nothing to set; record the card's value (section 3). |
@@ -55,6 +55,14 @@ the model reasons (and which vLLM reasoning parser its family uses), its tool-ca
 vLLM tool-call parser), whether its chat template has a reasoning switch and what it is called, and
 whether its repository ships a `generation_config.json`.
 
+Take sampling or reasoning settings from a card sentence only when it ties them to evaluation or named
+benchmarks (a "recommended sampling" table, "for evaluation use ..."), and only for the benchmark and reasoning
+mode you are reproducing. A setting reported for one benchmark stays scoped to that benchmark and never becomes the
+server default for others (Qwen3.6-27B reports temperature 1.0 for Terminal-Bench 2.0 and 0.6 for QwenClawBench).
+A sampling field with no applicable recommendation keeps the checkpoint default. A quickstart or usage snippet is one
+example call: do not read sampling, a token limit or the reasoning switch from it. Say in your notes where
+each value came from.
+
 Without a model card, read the checkpoint itself: `chat_template.jinja` (or `chat_template` in
 `tokenizer_config.json`) for the reasoning switch and the tool-call format, `generation_config.json`
 for sampling, and `config.json` or `tokenizer_config.json` for the context length. The parser names
@@ -70,7 +78,12 @@ sees no tool call, and every rollout ends in a format error and scores 0.0.
 ## 2. Write the policy service
 
 Write everything site-specific (images, paths, account, partition, hosts) as `${oc.env:VAR}` and
-export the variables before you submit. Fill the angle-bracket values first: a placeholder does not
+export the variables before you submit. The serving image must match the GPU nodes. Check on a GPU node in the
+target partition, not the login node, which can have a different CPU architecture or no GPU: the image's
+architecture must match `uname -m` (an ARM64 cluster such as Grace, GB200 or GB300 needs an arm64 image), and its
+vLLM and CUDA build must support the GPU's `nvidia-smi --query-gpu=compute_cap --format=csv`, natively or through
+forward-compatible PTX ([CUDA compatibility guide](https://docs.nvidia.com/cuda/blackwell-compatibility-guide/index.html#application-compatibility-on-blackwell-architecture)).
+Do not copy an image tag from a recipe for other hardware. Fill the angle-bracket values first: a placeholder does not
 validate. This is the smallest config that resolves and runs:
 
 ```yaml
@@ -249,15 +262,15 @@ config points at it instead of restating it.
 ### Where a benchmark's evaluation config lives
 
 `gym list benchmarks` prints every selectable benchmark; the name it prints is the `--benchmark` value,
-variant included (`ifeval`, `aalcr/config_v1_1`, `livecodebench/v6_2408_2505/config`). A directory that
+variant included (`ifeval`, `aalcr/v1_1`, `livecodebench/v6_2408_2505`). A directory that
 only groups variants is not selectable itself. Each benchmark is a directory `benchmarks/<benchmark>/` in
 the Gym commit that `driver.gym_install.ref` pins. Most hold one `config.yaml`. Some hold one config per
 harness or setting, `benchmarks/<benchmark>/<flavor>.yaml`, which `gym eval run --benchmark
 <benchmark>/<flavor>` loads, and a few hold variants in subdirectories,
 `benchmarks/<benchmark>/<variant>/`. A variant directory often holds only a `manifest.yaml` whose
 `config_path`, relative to it, names a YAML beside it: AA-LCR v1.1 is
-`benchmarks/aalcr/config_v1_1/manifest.yaml` with `config_path: ../config_v1_1.yaml`, and `--benchmark
-aalcr/config_v1_1` loads `benchmarks/aalcr/config_v1_1.yaml`. Name the YAML file itself, never the
+`benchmarks/aalcr/v1_1/manifest.yaml` with `config_path: ../config_v1_1.yaml`, and `--benchmark
+aalcr/v1_1` loads `benchmarks/aalcr/config_v1_1.yaml`. Name the YAML file itself, never the
 directory. The benchmark's README names the config to use. Most directories also have these files:
 
 - The config (`config.yaml` or a flavor file) is the evaluation config. Through its own `config_paths`
@@ -281,7 +294,7 @@ code are part of what the run measures. The commit pins the prepare code, not da
 downloads: check the URL in the prepare script, and compare runs' materialized inputs.
 
 The key under `driver.benchmarks` is the job's label for the benchmark, not the `--benchmark` selector,
-and has no slash: for `aalcr/config_v1_1` use a label such as `aalcr_v1_1`, with
+and has no slash: for `aalcr/v1_1` use a label such as `aalcr_v1_1`, with
 `benchmarks/aalcr/config_v1_1.yaml` in both `config_paths` lists.
 
 Do not copy the benchmark's config into the submit config; name it. Put the file that

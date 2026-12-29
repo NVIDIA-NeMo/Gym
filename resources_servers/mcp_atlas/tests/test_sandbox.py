@@ -16,7 +16,14 @@ from aiohttp import web
 from nemo_gym.sandbox import SandboxExecResult, SandboxSpec
 from resources_servers.mcp_atlas import sandbox as sandbox_module
 from resources_servers.mcp_atlas.credentials import SERVICE_ENV_NAMES, CredentialConfigurationError
-from resources_servers.mcp_atlas.sandbox import SandboxError, SandboxPool, call_sandbox_tool, sandbox_tool_names
+from resources_servers.mcp_atlas.sandbox import (
+    SandboxError,
+    SandboxPool,
+    SandboxReplyTimeoutError,
+    call_sandbox_tool,
+    sandbox_tool_names,
+    sandbox_tools_healthy,
+)
 from resources_servers.mcp_atlas.tests.fake_agent_environment import FakeAgentEnvironment, free_port
 
 
@@ -491,7 +498,7 @@ async def test_opensandbox_uses_only_exec_and_private_loopback_without_host_leas
         assert arguments["expression"] not in command
         assert set(env) == {sandbox_module.HTTP_REQUEST_ENV}
         assert json.loads(env[sandbox_module.HTTP_REQUEST_ENV]) == created[0].requests[-1]
-        assert timeout_s == 8 and preserve is False
+        assert timeout_s == 3 + sandbox_module.HTTP_EXEC_HEADROOM_S + 5 and preserve is False
         host_http.assert_not_awaited()
     finally:
         await sandboxes.close()
@@ -646,8 +653,9 @@ def test_caller_cannot_supply_the_reserved_request_environment() -> None:
 
 @pytest.mark.parametrize("suppresses_cancellation", [False, True])
 async def test_bridge_deadline_cancels_and_drains_one_exec_before_rejecting_a_late_response(
-    suppresses_cancellation: bool,
+    suppresses_cancellation: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(sandbox_module, "HTTP_EXEC_HEADROOM_S", 0)
     sandboxes, created = exec_pool()
     cancelled = asyncio.Event()
     finished = asyncio.Event()
@@ -698,7 +706,72 @@ async def test_bridge_deadline_cancels_and_drains_one_exec_before_rejecting_a_la
         await sandboxes.close()
 
 
-async def test_bridge_deadline_stops_a_real_helper_despite_continuous_socket_data() -> None:
+async def test_a_reply_deadline_reported_from_inside_the_sandbox_is_told_apart_from_the_host_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sandboxes, created = exec_pool()
+    stalled = asyncio.Event()
+    try:
+        box = await sandboxes.start("s1", servers=["calculator"], tools=["calculator_calculate"])
+        budgets = []
+
+        async def helper_reports_timeout(command, **kwargs):
+            budgets.append(kwargs["timeout_s"])
+            return SandboxExecResult('{"error":"timeout","message":"sandbox HTTP request timed out"}', "", 0)
+
+        created[0].exec = helper_reports_timeout
+        # The server got the request and did not reply: the helper says so within the provider's headroom.
+        with pytest.raises(SandboxReplyTimeoutError):
+            await call_sandbox_tool(box, "calculator_calculate", {}, timeout_s=3)
+        assert budgets == [3 + sandbox_module.HTTP_EXEC_HEADROOM_S + 5]
+
+        async def provider_stalls(*args, **kwargs):
+            await stalled.wait()
+
+        # A provider that stalls before the helper runs ends at the host's deadline: the stage is unknown.
+        monkeypatch.setattr(sandbox_module, "HTTP_EXEC_HEADROOM_S", 0.01)
+        created[0].exec = provider_stalls
+        with pytest.raises(asyncio.TimeoutError) as dispatch:
+            await call_sandbox_tool(box, "calculator_calculate", {}, timeout_s=0.02)
+        assert not isinstance(dispatch.value, SandboxReplyTimeoutError)
+        # So does one that stalls delivering a request too large to pass inline.
+        created[0].upload = provider_stalls
+        large = {"code": "x" * (sandbox_module.HTTP_REQUEST_INLINE_LIMIT + 1)}
+        with pytest.raises(asyncio.TimeoutError) as upload:
+            await call_sandbox_tool(box, "calculator_calculate", large, timeout_s=0.02)
+        assert not isinstance(upload.value, SandboxReplyTimeoutError)
+    finally:
+        stalled.set()
+        await sandboxes.close()
+
+
+@pytest.mark.parametrize(
+    ("response", "healthy"),
+    [
+        ((200, {"status": "health_and_client_connection_ok"}), True),
+        (
+            (200, {"status": "health_and_client_connection_health_check_failed", "error": "tools did not answer"}),
+            False,
+        ),
+        ((200, {"status": "health_and_client_connection_timeout"}), False),
+        ((500, {"status": "health_and_client_connection_ok"}), False),
+        ((200, "ok"), False),
+    ],
+)
+async def test_tools_are_healthy_only_when_the_server_reports_the_healthy_status(response, healthy: bool) -> None:
+    sandboxes, created = exec_pool()
+    try:
+        box = await sandboxes.start("s1", servers=["calculator"], tools=["calculator_calculate"])
+        created[0].http_responses = {"/health": response}
+        assert await sandbox_tools_healthy(box) is healthy
+    finally:
+        await sandboxes.close()
+
+
+async def test_bridge_deadline_stops_a_real_helper_despite_continuous_socket_data(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sandbox_module, "HTTP_EXEC_HEADROOM_S", 0)
     stop = asyncio.Event()
     chunks = []
 

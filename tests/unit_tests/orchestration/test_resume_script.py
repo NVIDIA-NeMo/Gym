@@ -27,6 +27,7 @@ from pathlib import Path
 import pytest
 
 from nemo_gym.orchestration.api import ResumeConfig
+from nemo_gym.orchestration.executors.slurm import resume_script
 from nemo_gym.orchestration.executors.slurm.resume_script import (
     ACCOUNTING_UNKNOWN_PREFIX,
     CHAIN_END_JOURNAL_NAME,
@@ -1296,6 +1297,76 @@ def test_a_sentinel_leaves_a_follow_up_that_stopped_the_chain_or_claimed_its_suc
     assert _sbatch_calls(tmp_path) == []
 
 
+def _queued_by_job_100(tmp_path, follow_up: str = "200", sentinel: str = "150") -> None:
+    """Job 100 queued follow-up ``follow_up`` and its sentinel ``sentinel`` and recorded both."""
+    (tmp_path / ".gym_job_chain").write_text("100\n")
+    (tmp_path / ".gym_followup_queued.100").write_text(f"{follow_up}\n")
+    (tmp_path / ".gym_followup_sentinel.100").write_text(f"{sentinel}\n")
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+@pytest.mark.parametrize("scancel_fails", ["", "150"], ids=["cancelled", "scancel-failed"])
+def test_a_follow_up_that_hands_the_chain_on_cancels_the_sentinel_queued_for_it(tmp_path, scancel_fails):
+    _write_inventory(tmp_path)
+    _queued_by_job_100(tmp_path)
+    result = _run_prologue(tmp_path, ResumeConfig(), "TIMEOUT", sentinel_id="998", scancel_fails=scancel_fails)
+
+    assert result.returncode == 0 and "REACHED_WORK" in result.stdout, result.stdout + result.stderr
+    assert [call.split()[0] for call in _sbatch_calls(tmp_path)] == [
+        "--dependency=afternotok:200",
+        "--dependency=afterany:999",
+    ]
+    # Only sentinel 150 of job 100: 200's own follow-up 999 and sentinel 998 now protect the chain.
+    assert _scancel_calls(tmp_path) == ["150"]
+    if scancel_fails:
+        assert "WARNING: could not cancel sentinel 150 of job 100" in result.stdout
+    else:
+        assert (
+            "Cancelled sentinel 150 of job 100: job 200 queued follow-up 999 and its sentinel 998, "
+            "so it has nothing to do." in result.stdout
+        )
+    assert (tmp_path / ".gym_job_chain").read_text() == "100\n200\n"
+    assert (tmp_path / ".gym_followup_sentinel.100").read_text() == "150\n"
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+@pytest.mark.parametrize("case", ["other-follow-up", "no-sentinel-receipt", "sentinel-took-over", "sbatch-failed"])
+def test_a_follow_up_keeps_the_sentinel_it_cannot_prove_obsolete(tmp_path, case):
+    _write_inventory(tmp_path)
+    extra_env = None
+    if case == "other-follow-up":
+        _queued_by_job_100(tmp_path, follow_up="300")
+    elif case == "no-sentinel-receipt":
+        _queued_by_job_100(tmp_path)
+        (tmp_path / ".gym_followup_sentinel.100").unlink()
+    elif case == "sentinel-took-over":
+        # This job is the sentinel job 100 queued for follow-up 777, which died before it recorded itself.
+        _queued_by_job_100(tmp_path, follow_up="777", sentinel="200")
+        extra_env = _sentinel_of("13")
+    else:
+        _queued_by_job_100(tmp_path)
+    result = _run_prologue(
+        tmp_path, ResumeConfig(), "TIMEOUT", sbatch_fails=case == "sbatch-failed", extra_env=extra_env
+    )
+
+    assert "REACHED_WORK" in result.stdout, result.stdout + result.stderr
+    assert _scancel_calls(tmp_path) == []
+    assert "Cancelled sentinel" not in result.stdout
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+def test_a_follow_up_that_finds_the_run_complete_cancels_the_sentinel_queued_for_it(tmp_path, monkeypatch):
+    _finished_run(tmp_path, monkeypatch)
+    _queued_by_job_100(tmp_path)
+    result = _run_prologue(tmp_path, ResumeConfig(), "TIMEOUT")
+
+    assert result.returncode == 0 and "REACHED_WORK" not in result.stdout, result.stdout + result.stderr
+    assert "job 200 ends the chain with nothing to recover" in result.stdout
+    assert "Cancelled sentinel 150 of job 100: job 200 ended the complete run" in result.stdout
+    assert _scancel_calls(tmp_path) == ["150"]
+    assert _sbatch_calls(tmp_path) == []
+
+
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
 def test_a_finished_run_clears_the_provisional_line(tmp_path):
     (tmp_path / ".gym_job_chain").write_text("100\n")
@@ -1532,6 +1603,22 @@ def test_inspection_names_a_chain_stopped_on_an_exhausted_grading_quota(tmp_path
     assert collected.chain_continuation_note == line
     assert "the chain recorded: Previous job 100 ended FAILED: provider_quota_exhausted" in decision.reason
     assert "gym eval resubmit --recover" in decision.reason
+
+
+def test_inspection_names_a_chain_stopped_on_a_deployment_that_records_no_creates(tmp_path):
+    from nemo_gym.eval.recovery.planner import decide_from_collected
+    from nemo_gym.orchestration.executors.slurm.resume_script import CREATE_UNRECORDED_REASON
+    from tests.helpers.recovery_evidence import collect, ident, write_job_dir
+
+    job = write_job_dir(tmp_path / "job", n=2, results=[ident(0, reward=1.0)], failures=[])
+    line = f"Previous job 100 ended FAILED: {CREATE_UNRECORDED_REASON}"
+    (job / INCOMPLETE_MARKER_NAME).write_text(line + chr(10))
+    collected = collect(job)
+    decision = decide_from_collected(collected, max_infra_retries=3, max_walltime_s=None, live_job=False)
+
+    assert collected.chain_continuation_note == line
+    assert "the chain recorded: Previous job 100 ended FAILED: provider_create_unrecorded" in decision.reason
+    assert decision.chain_stop_kind == "provider_create_unrecorded"
 
 
 # ---------------------------------------------------------------------------
@@ -2018,6 +2105,28 @@ def test_a_server_start_failure_with_saved_rollouts_keeps_the_saved_evidence_pat
     assert "restarting the run fresh" not in result.stdout
     assert not (tmp_path / f"{FRESH_RESTART_MARKER_NAME}.200").exists()
     assert result.returncode == 1 and "no eligible retries" in result.stdout
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="the progress reporter reads /proc")
+@pytest.mark.parametrize("verdict", ["segment", "stop"])
+def test_a_slow_saved_evidence_read_logs_its_progress_and_keeps_its_decision(tmp_path, monkeypatch, verdict):
+    monkeypatch.setattr(resume_script, "ADMISSION_PROGRESS_INTERVAL_S", 1)
+    (tmp_path / "artifacts").mkdir()
+    (tmp_path / "artifacts" / "rollouts_manifest.json").write_text("{}")
+    slow_reader = f"{shlex.quote(sys.executable)} -c 'import time; time.sleep(2.5)'; echo __GYM_CONTINUATION:{verdict}"
+
+    result = _run_prologue(tmp_path, ResumeConfig(max_retries=2), "FAILED", admission_command=slow_reader)
+
+    progress = re.search(r"^Still reading saved recovery evidence: (\d+)s elapsed\.$", result.stdout, re.M)
+    finished = re.search(r"^Continuation check finished in (\d+)s\.$", result.stdout, re.M)
+    assert progress and int(progress[1]) >= 1, result.stdout
+    assert finished and int(finished[1]) >= 2, result.stdout
+    if verdict == "segment":
+        assert result.returncode == 0 and "REACHED_WORK" in result.stdout, result.stdout + result.stderr
+    else:
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "no eligible retries" in result.stdout and "REACHED_WORK" not in result.stdout, result.stdout
 
 
 # ---------------------------------------------------------------------------

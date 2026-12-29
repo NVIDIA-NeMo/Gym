@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # 03 - Collect against an already-running vLLM Slurm job. The fast loop when iterating.
 #
 # Starts every Gym server for the sweep inside that job's allocation, then resumes from the

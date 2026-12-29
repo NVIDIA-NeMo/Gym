@@ -180,26 +180,9 @@ Define a canonical state projection rather than comparing every internal field. 
 
 For formal mathematics, successful compilation is a deterministic correctness signal. The verifier builds a complete proof file from the task statement and generated proof, invokes the compiler in a sandbox, and checks both process status and benchmark-specific forbidden constructs.
 
-[`math_formal_lean`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/math_formal_lean) uses this flow:
+Compilation success alone may not be sufficient if the language permits placeholders or unsound escape hatches. A Lean verifier, for example, must also reject proofs left incomplete with `sorry`. Apply the equivalent policy for the formal system you use.
 
-```python
-predicted_proof = build_lean4_proof(
-    generation=body.response.output_text,
-    data_point={"header": body.header, "formal_statement": body.formal_statement},
-    config=self._proof_build_config,
-)
-
-compiler_output = await self._sandbox_client.execute_lean4(
-    code=predicted_proof,
-    timeout=self.config.compilation_timeout,
-)
-proof_status = determine_proof_status(compiler_output)
-reward = 1.0 if proof_status == "completed" else 0.0
-```
-
-Compilation success alone may not be sufficient if the language permits placeholders or unsound escape hatches. The Lean verifier also inspects output for incomplete proofs such as `sorry`. Apply the equivalent policy for the formal system you use.
-
-Compiler diagnostics are useful observations, not only failures. `math_formal_lean` returns structured error feedback so an agent can revise the proof in a later turn.
+Compiler diagnostics are useful observations, not only failures. Return them as structured error feedback so an agent can revise the proof in a later turn.
 
 ---
 

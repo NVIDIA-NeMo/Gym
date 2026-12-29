@@ -1,16 +1,5 @@
-# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 
 """Provider registration utilities.
 
@@ -123,6 +112,12 @@ def create_provider(config: Mapping[str, Any]) -> SandboxProvider:
 
     provider_class = get_provider_class(provider_name)
     return provider_class(**dict(provider_kwargs))
+
+
+def builtin_provider_name(provider: SandboxProvider) -> str | None:
+    """Return the shipped provider's name when its actual implementation matches the registry's built-in class."""
+    loader = _BUILTIN_PROVIDER_LOADERS.get(provider.name)
+    return provider.name if loader is not None and type(provider) is loader() else None
 
 
 def provider_service_option_fields(name: str) -> frozenset[str]:

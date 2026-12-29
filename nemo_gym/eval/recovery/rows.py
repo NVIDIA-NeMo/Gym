@@ -50,6 +50,7 @@ from nemo_gym.agents.agent_outcome import (
     OutcomeAction,
 )
 from nemo_gym.artifacts.run_artifacts import ACCEPTED_STAGE_OMISSION, accepted_stage_omission
+from nemo_gym.core.evaluation_exclusion import accepted_evaluation_exclusion
 from nemo_gym.core.failure_kinds import (
     AGENT_TIMEOUT_INFRASTRUCTURE,
     ENVIRONMENT_PROTOCOL_VIOLATION,
@@ -216,6 +217,9 @@ def decide_recovery(
     # completion pass grades it again.
     saved_results: set[Identity] = set()
     for identity in sorted(expected_set):
+        if identity in result_rows and (exclusion := accepted_evaluation_exclusion(result_rows[identity])):
+            evidence.append(IdentityEvidence(identity=identity, state=IdentityState.EXCLUDED, reason=exclusion.reason))
+            continue
         if identity in result_rows:
             row = result_rows[identity]
             if row.get("_ng_omitted_rollout") is True:
@@ -767,6 +771,12 @@ def decide_recovery(
                 RecoveryAction.NOOP,
                 f"{counts[IdentityState.SKIPPED]} result(s) not graded by configuration ({JUDGE_SKIPPED}); "
                 f"nothing is re-judged or rerun{': ' + reasons[0] if reasons else ''}",
+            )
+        if counts.get(IdentityState.EXCLUDED):
+            return decision(
+                RecoveryAction.NOOP,
+                f"every identity is settled; {counts[IdentityState.EXCLUDED]} retained result(s) "
+                "excluded by benchmark policy, with no automatic re-judgment or rerun",
             )
         if counts.get(IdentityState.OMITTED):
             return decision(

@@ -23,11 +23,13 @@ class FakeAgentEnvironment:
         self.tools = tools
         self.results = results
         self.calls: list[dict[str, Any]] = []
+        # What ``/health`` reports; upstream answers HTTP 200 with a failure status when its tools are not reachable.
+        self.health_status = "health_and_client_connection_ok"
         self._runner: web.AppRunner | None = None
         self.port = 0
 
     async def _health(self, _: web.Request) -> web.Response:
-        return web.json_response({"status": "health_and_client_connection_ok"})
+        return web.json_response({"status": self.health_status})
 
     async def _list_tools(self, _: web.Request) -> web.Response:
         return web.json_response([{"name": name, "description": "", "inputSchema": {}} for name in self.tools])

@@ -47,7 +47,8 @@ using the shared math agent, prompt, and symbolic verifier used by English
 gym eval prepare --benchmark indic/math_500
 
 # Start servers with your configured vLLM endpoint.
-gym env start --benchmark indic/math_500 --model-type vllm_model
+gym env start --benchmark indic/math_500 --model-type vllm_model \
+    --config nemo_gym/sandbox/providers/docker/configs/docker.yaml
 
 # In another terminal, collect and score responses.
 gym eval run --no-serve \
@@ -60,7 +61,8 @@ gym eval run --no-serve \
 English and Indic may be selected together in either order:
 
 ```bash
-gym env start --benchmark math-500 --benchmark indic/math_500 --model-type vllm_model
+gym env start --benchmark math-500 --benchmark indic/math_500 --model-type vllm_model \
+    --config nemo_gym/sandbox/providers/docker/configs/docker.yaml
 ```
 
 Both datasets are retained. The English agent remains

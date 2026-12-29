@@ -11,7 +11,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, field_validator
 
 from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, AgentOutcome
-from nemo_gym.core import AGENT_INVALID_OUTPUT, AGENT_LIMIT
+from nemo_gym.core import AGENT_INVALID_OUTPUT, AGENT_LIMIT, AGENT_TIMEOUT, MODEL_OUTPUT_LIMIT
 
 
 _PROTOCOL = "critpt-finish-v1"
@@ -103,7 +103,7 @@ def _termination(response: dict[str, Any]) -> Submission | None:
             outcome = AgentOutcome.model_validate(_object(metadata[AGENT_OUTCOME_METADATA_KEY]))
         except (ValueError, TypeError, RecursionError):
             return _INVALID
-        if outcome.failure_kind not in (AGENT_LIMIT, AGENT_INVALID_OUTPUT):
+        if outcome.failure_kind not in (AGENT_LIMIT, AGENT_TIMEOUT, MODEL_OUTPUT_LIMIT, AGENT_INVALID_OUTPUT):
             return _INCOMPLETE
     # The agent stopped after the finish tool accepted an answer it could not report: the evidence is lost, not absent.
     if (
