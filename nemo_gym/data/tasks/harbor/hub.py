@@ -59,6 +59,10 @@ _NAME_SEPARATORS = ("/", "\\", "\0")
 class HubError(ValueError):
     """The reference cannot be resolved or fetched."""
 
+    def __init__(self, *args: object, keep_manifest: bool = False) -> None:
+        super().__init__(*args)
+        self.keep_manifest = keep_manifest
+
 
 def is_hub_ref(target: str) -> bool:
     return target.startswith(REF_PREFIX)
@@ -413,7 +417,12 @@ def refuse_unrecorded_folders(folder: Path, known: set[str], *, what: str, error
 
 
 def _refuse_dropped_folders(
-    folder: Path, previous: dict[str, tuple[str, str, str]], names: set[str], dataset: RegistryDataset
+    folder: Path,
+    previous: dict[str, tuple[str, str, str]],
+    names: set[str],
+    dataset: RegistryDataset,
+    *,
+    same_ref: bool = False,
 ) -> None:
     """Refuse the task folders a previous fetch pinned for tasks that ``dataset`` no longer lists.
 
@@ -426,6 +435,13 @@ def _refuse_dropped_folders(
     """
     dropped = sorted(name for name in previous if name not in names and (folder / name / "task.toml").is_file())
     if dropped:
+        if same_ref:
+            raise HubError(
+                f"Task folder(s) {', '.join(dropped)} in {folder} were left by a previous fetch of {dataset.name}: "
+                f"that fetch pinned them and {dataset.reference} does not list them; move only those task folder(s) "
+                f"aside, keep {MANIFEST_FILE}, and run the fetch again",
+                keep_manifest=True,
+            )
         raise HubError(
             f"Task folder(s) {', '.join(dropped)} in {folder} were fetched for another version of {dataset.name}: a "
             f"previous fetch pinned them and {dataset.reference} does not list them; move them aside and run again "
@@ -460,13 +476,25 @@ def _refuse_repinned_folders(folder: Path, repinned: dict[str, tuple[str, str]],
 
 
 def _check_kept_folders(folder: Path, kept: list[str], previous: Manifest | None, digests: dict[str, str]) -> None:
-    """Hash the task folders a fetch keeps and refuse one whose content differs from the manifest.
+    """Hash the task folders a fetch keeps and refuse any that are unverified or differ from the manifest.
 
-    A rewritten manifest records what is on disk, so without this check a fetch that adds a task would
-    bless a hand-edited folder next to it. A folder recorded without a digest (a manifest written
-    before digests existed) is accepted and recorded now.
+    A rewritten manifest records what is on disk, so without this check a fetch that rewrites the manifest would
+    bless a hand-edited folder next to it, or a folder whose previous fetch was interrupted before its digest was
+    recorded. Only a legacy pin-only manifest (``not previous.records_content``) lacks digests by design and is
+    upgraded by hashing the folders it recorded.
     """
     recorded = previous.task_digests if previous is not None else {}
+    if previous is not None and previous.records_content:
+        unrecorded = sorted(name for name in kept if recorded.get(name) is None)
+        if unrecorded:
+            folders = ", ".join(str(folder / name) for name in unrecorded)
+            raise HubError(
+                f"Task folder(s) {', '.join(unrecorded)} ({folders}) have no recorded digest in "
+                f"{folder / MANIFEST_FILE}: a previous fetch was interrupted before verifying their content. "
+                f"Move only those task folder(s) aside, keep {MANIFEST_FILE}, and run again to restore them from "
+                "their pinned commit",
+                keep_manifest=True,
+            )
     for name in kept:
         digests[name] = content_hash(folder / name)
         expected = recorded.get(name)
@@ -512,6 +540,11 @@ def fetch_dataset(dataset: RegistryDataset, root: Path, *, folder: Path | None =
     if (folder / MANIFEST_FILE).is_symlink():
         raise HubError(f"Dataset manifest must not be a symlink: {folder / MANIFEST_FILE}")
     manifest = _read_manifest(folder)
+    if manifest is not None and manifest.source != REGISTRY_SOURCE:
+        raise HubError(
+            f"{folder / MANIFEST_FILE} names source {manifest.source!r}, not a registry fetch "
+            f"({REGISTRY_SOURCE}); move the folder aside, or delete it, and run again"
+        )
     previous = _read_manifest_pins(manifest)
     # The record names another reference than this fetch's (another version of the dataset: a committed entry's
     # source moved, or the registry's pick did), so the folder holds that version's fetch; one that records no
@@ -564,14 +597,24 @@ def fetch_dataset(dataset: RegistryDataset, root: Path, *, folder: Path | None =
 
     _refuse_repinned_folders(folder, repinned, dataset)
     # A manifest that records another reference for these pins (one written before the reference was recorded, or a
-    # version the registry lists with the same tasks) is rewritten with this fetch's, so a run by the entry's name
-    # finds the fetch it declares on record (nemo_gym.data.tasks.harbor.prepare._check_fetch_record).
-    rerecord = manifest is not None and manifest.ref != dataset.reference
-    if by_repo or not dataset.tasks or rerecord:
-        # The manifest is about to be rewritten: a folder it would not pin must not be there (one a previous fetch
-        # pinned for a task this version does not list is named as such, with the version), and the kept folders
-        # must still be what it recorded.
-        _refuse_dropped_folders(folder, previous, names, dataset)
+    # version the registry lists with the same tasks), or that still records tasks this version no longer lists (the
+    # registry revised this version in place to drop a task), is checked and rewritten so leftover folders are refused
+    # and removed pins do not remain on record (nemo_gym.data.tasks.harbor.prepare._check_fetch_record).
+    rerecord = manifest is not None and (manifest.ref != dataset.reference or bool(manifest.tasks.keys() - names))
+    # Even when the reference and task list are unchanged, a kept folder whose digest was never recorded in a
+    # content-recording manifest (an interrupted fetch/repair) cannot be trusted on disk and must be refused.
+    unverified_kept = (
+        manifest is not None
+        and manifest.records_content
+        and any(manifest.tasks[name].get("digest") is None for name in kept)
+    )
+    if by_repo or not dataset.tasks or rerecord or unverified_kept:
+        # The manifest is about to be rewritten (or an unverified kept folder must be refused): a folder it would not
+        # pin must not be there (one a previous fetch pinned for a task this version does not list is named as such,
+        # with the version), and the kept folders must still be what it recorded.
+        _refuse_dropped_folders(
+            folder, previous, names, dataset, same_ref=manifest is not None and manifest.ref == dataset.reference
+        )
         refuse_unrecorded_folders(folder, names, what="registry")
         _check_kept_folders(folder, kept, manifest, digests)
     for (git_url, commit), tasks in by_repo.items():

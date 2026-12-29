@@ -560,10 +560,24 @@ def with_entry_hint(exc: Exception, entry: DatasetEntry | None, folder: Path) ->
     ``manifest.toml``, not the README, YAML files and ``dataset.toml`` the entry commits, and that another version is
     pulled by changing ``source`` in that ``dataset.toml``. The manifest check's refusal
     of an interrupted fetch (``run the fetch again``) names the pull to run again instead, wherever the folder is:
-    the fetch finishes it, and deleting what it landed would throw the partial fetch away. Returns ``exc`` itself for
-    every other folder, and when the message does not name the folder."""
+    the fetch finishes it, and deleting what it landed would throw the partial fetch away. A :class:`HubError` with
+    ``keep_manifest=True`` (whose recovery relies on the pins in ``manifest.toml``, such as an unverified kept task
+    folder or a same-reference dropped task folder) likewise names the pull to run again and skips the folder-deletion
+    hint so ``manifest.toml`` stays in place. Returns ``exc`` itself for every other folder, and when the message does
+    not name the folder."""
     if entry is None or str(folder) not in str(exc):
         return exc
+    if isinstance(exc, HubError) and exc.keep_manifest:
+        message = str(exc)
+        retry = "and run again to restore them from their pinned commit"
+        if message.endswith(_FETCH_AGAIN):
+            message = f"{message.removesuffix(_FETCH_AGAIN)}run `gym dataset pull {entry.name}` again"
+        elif message.endswith(retry):
+            message = (
+                f"{message.removesuffix(retry)}"
+                f"and run `gym dataset pull {entry.name}` again to restore them from their pinned commit"
+            )
+        return type(exc)(message, keep_manifest=True)
     if str(exc).endswith(_FETCH_AGAIN):
         return type(exc)(f"{str(exc).removesuffix(_FETCH_AGAIN)}run `gym dataset pull {entry.name}` again")
     if folder != entry.folder:
